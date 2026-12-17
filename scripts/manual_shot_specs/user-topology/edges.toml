@@ -1,0 +1,36 @@
+# A valid and a refused line on one canvas (user-topology.html, "Red vs green edges"):
+# user2's "Path check" from piece story-topologies of `make seed-manual`: the sample
+# firewall's line to sample DUT 1, which the patch switch joins, and its line to the
+# sample router, which no cable reaches. Opened through user2's Mine filter (piece
+# accounts-and-prefs), so the link is on the list's first page whatever else the
+# stack holds.
+alt = "A topology canvas: a firewall in the middle, joined on the left to a DUT by a green line labelled with its layer and its hop count, and on the right to a router by a red line labelled with its layer and no path."
+user = "user2"
+route = "/topology"
+clip = '.react-flow'
+viewport = [1440, 640]
+margin = [0, 0, 0, 0]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Path check" s]'
+
+[[steps]]
+action = "expect"
+selector = 'span:text-is("no path")'
+
+# View only, nothing saved: the palette is folded to its title bar.
+[[steps]]
+action = "click"
+selector = 'div:has(> div > span:text-is("Equipment")) button[title="Collapse"]'
+
+[[pins]]
+n = 1
+selector = 'span:text-matches("^\\d+ hops$")'
+side = "b"
+
+[[pins]]
+n = 2
+selector = 'span:text-is("no path")'
+side = "b"

@@ -60,10 +60,13 @@ change because another piece took a device):
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
   "HA failover pair" (the first two AVAILABLE load balancers by name, with an L1 and
-  an L2 edge, and the two sample DUTs, unlinked), and "VPC peering" (the first
-  AVAILABLE server). Every pick is among the devices user2 can see (Lab Bravo's on the
-  standard seed); the switches, which a non-admin's device listing leaves out
-  (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
+  an L2 edge, and the two sample DUTs, unlinked), "VPC peering" (the first
+  AVAILABLE server), and "Path check" (sample DUT 1, the sample firewall, and the
+  sample router, the firewall linked at L1 to the DUT, which the patch switch joins,
+  and at L2 to the router, which no cable reaches). Every pick is among the devices
+  user2 can see (Lab Bravo's on the standard seed); the sample gear, switches
+  included, which a non-admin's device listing leaves out (INV-VIS-4), is read as the
+  superadmin. The marker: user2 owns it (checked on each
   listed row, whatever the listing's filter does), its name is the story's, and its
   canvas has at least one node and every node id starts with TOPOLOGY_MARK, which the
   story puts on the nodes it saves and the editor never gives a node it adds (a clone
@@ -1076,12 +1079,13 @@ def _ensure_config_history(story: Story, device_id: str) -> int:
     return written
 
 
-# -- story-topologies: user2's three topologies (permanent) ----------------------------
+# -- story-topologies: user2's four topologies (permanent) -----------------------------
 
 TOPO_SPINE = "Spine-leaf"
 TOPO_HA = "HA failover pair"
 TOPO_VPC = "VPC peering"
-STORY_TOPOLOGIES = (TOPO_SPINE, TOPO_HA, TOPO_VPC)
+TOPO_PATHS = "Path check"
+STORY_TOPOLOGIES = (TOPO_SPINE, TOPO_HA, TOPO_VPC, TOPO_PATHS)
 LB_PATTERN = re.compile(r"^[A-Z]+-LB - ")
 SRV_PATTERN = re.compile(r"^[A-Z]+-SRV - ")
 # The L3 switch's routing intent on the Spine-leaf canvas (the Routing panel): one
@@ -1101,10 +1105,21 @@ SPINE_ROUTES = [
         "virtual_router": "default",
     },
 ]
+# The lines of the two story canvases, by node: on Spine-leaf the L3 switch (0) to its
+# two uplink routers (1, 2) at Layer 3, and each of those to one more router (3, 4);
+# on HA failover pair the two load balancers (0, 1) at Layer 1 and Layer 2, with the
+# two DUTs (2, 3) unlinked until the fork story joins them (`with_failover_edge`).
+SPINE_LINKS = [(0, 1, "L3"), (0, 2, "L3"), (1, 3, "L1"), (2, 4, "L2")]
+HA_LINKS = [(0, 1, "L1"), (0, 1, "L2")]
+# On Path check the sample firewall (1) to sample DUT 1 (0), which the patch switch
+# joins, and to the sample router (2), which no cable reaches: a line with a path and
+# a line with none (the red and green line figure).
+PATH_LINKS = [(0, 1, "L1"), (1, 2, "L2")]
 TOPOLOGY_DESCRIPTIONS = {
     TOPO_SPINE: "A spine switch with two routed leaves (the manual's sample)",
     TOPO_HA: "Two load balancers in an HA pair, two firewalls on the patch switch",
     TOPO_VPC: "One server for a VPC peering test",
+    TOPO_PATHS: "A firewall with one line that has a path and one that has none",
 }
 
 
@@ -1196,7 +1211,7 @@ def _gear(story: Story) -> dict[str, dict]:
     """The sample gear by name, read once per run as the superadmin (a non-admin's
     device listing holds Management devices only, INV-VIS-4, so user2's would miss
     the switches); refused when a piece of it is missing."""
-    names = (L3_SWITCH_NAME, PATCH_SWITCH_NAME, *DUT_NAMES)
+    names = (L3_SWITCH_NAME, PATCH_SWITCH_NAME, *DUT_NAMES, FIREWALL_NAME, CONFIG_DEVICE_NAME)
 
     def read() -> dict[str, dict]:
         listing = fetch_all_items(story.admin, f"{BASE}/inventory/devices")
@@ -1224,16 +1239,20 @@ def story_canvases(story: Story) -> dict[str, dict]:
     lookup = {d["id"]: d for d in [*visible_devices(story), *devices.values()]}
     spine = build_canvas(
         [l3["id"], leaves[0]["id"], leaves[1]["id"], more[0]["id"], more[1]["id"]],
-        [(0, 1, "L3"), (0, 2, "L3"), (1, 3, "L1"), (2, 4, "L2")],
+        SPINE_LINKS,
         lookup,
     )
     spine["nodes"][0]["data"]["l3"] = {"routes": SPINE_ROUTES}
     duts = [devices[n]["id"] for n in DUT_NAMES]
-    ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], [(0, 1, "L1"), (0, 1, "L2")], lookup)
+    ha = build_canvas([pair[0]["id"], pair[1]["id"], *duts], HA_LINKS, lookup)
     vpc = build_canvas([server[0]["id"]], [], lookup)
-    return {
-        name: marked_canvas(c) for name, c in ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc))
-    }
+    paths = build_canvas(
+        [duts[0], devices[FIREWALL_NAME]["id"], devices[CONFIG_DEVICE_NAME]["id"]],
+        PATH_LINKS,
+        lookup,
+    )
+    made = ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc), (TOPO_PATHS, paths))
+    return {name: marked_canvas(c) for name, c in made}
 
 
 def canvas_device_ids(canvas: dict | None) -> list[str]:
@@ -1249,7 +1268,7 @@ def canvas_device_ids(canvas: dict | None) -> list[str]:
 def seed_story_topologies(story: Story) -> str:
     """The `story-topologies` piece; returns its summary line.
 
-    Each of the three is found among user2's own topologies by its name and the
+    Each of the four is found among user2's own topologies by its name and the
     story's mark (`own_topologies`, which refuses an unmarked one of a story name).
     One that is missing is created as user2 under its provisional name and then given
     its marked canvas and its real name in one save; a topology of the provisional
@@ -1298,7 +1317,8 @@ def seed_story_topologies(story: Story) -> str:
 
 def story_canvas_refusal(story: Story, name: str, topology: dict) -> None:
     """Refuse a marked story topology whose canvas lacks a device the story books on
-    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf";
+    it: both sample DUTs on "HA failover pair", the sample L3 switch on "Spine-leaf",
+    sample DUT 1, the sample firewall, and the sample router on "Path check";
     and a "VPC peering" whose canvas is not one node naming a server user2 can see (a
     clone of another story topology carries the mark too)."""
     if name == TOPO_VPC:
@@ -1317,7 +1337,11 @@ def story_canvas_refusal(story: Story, name: str, topology: dict) -> None:
             )
         return
     gear = _gear(story)
-    needs = {TOPO_HA: DUT_NAMES, TOPO_SPINE: (L3_SWITCH_NAME,)}.get(name, ())
+    needs = {
+        TOPO_HA: DUT_NAMES,
+        TOPO_SPINE: (L3_SWITCH_NAME,),
+        TOPO_PATHS: (DUT_NAMES[0], FIREWALL_NAME, CONFIG_DEVICE_NAME),
+    }.get(name, ())
     present = set(canvas_device_ids(topology.get("canvas_data")))
     missing = [n for n in needs if str(gear[n]["id"]) not in present]
     if missing:

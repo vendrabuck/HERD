@@ -1,0 +1,40 @@
+# The Wiring tab of user2's live-edited booking (user-live-editing.html, "The Wiring
+# tab"). Needs `make seed-manual`, piece fork-story: the booking's wiring holds ACTIVE
+# L1 and L2 rows and one FAILED L1 row on the sample patch switch, which is told to
+# refuse every cross-connect. The background retry adds attempts to that row each
+# minute until it parks, about three minutes after the seed run; capture after that.
+# Opening the tab reads only.
+alt = "The Reservation dialog on its Wiring tab: the applied fork version, a red count of failed rows, the Retry failed button, then the L1 cross-connects section with an ACTIVE row and a FAILED row whose error is printed under its attempt count, and the L2 VLAN memberships section with ACTIVE rows."
+user = "user2"
+route = "/reservations"
+clip = 'role=dialog[name="Reservation" s]'
+viewport = [1280, 1500]
+margin = [28, 64, 28, 64]
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Failover drill on the HA pair$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Reservation" s] >> role=button[name="Wiring" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Retry failed" s]'
+
+[[pins]]
+n = 1
+selector = 'div.border:has(> div > span:text-is("ACTIVE")) >> nth=0'
+side = "r"
+
+[[pins]]
+n = 2
+selector = 'div.border:has(> div > span:text-is("FAILED"))'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Retry failed" s]'
+side = "l"

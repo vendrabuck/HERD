@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+  keepPreviousData,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { CanceledError } from "axios";
 import toast from "react-hot-toast";
 import type {
@@ -177,6 +184,52 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * showed, the fork now exists, so the Wiring tab's rows are read again; the
  * tab's fork read, held while the refusal showed, starts on its own.
  */
+/**
+ * Any user's reservation by id, for an admin (`GET /reservations/?all=true`,
+ * whose search matches a reservation whose id starts with the term). The one
+ * reservation `GET /reservations/{id}` would not give an admin, since that
+ * route answers its owner only. Null when no reservation has the id.
+ */
+async function fetchAnyReservation(id: string): Promise<Reservation | null> {
+  const params = new URLSearchParams({ skip: "0", limit: "5", all: "true", search: id });
+  const resp = await apiClient.get<PaginatedResponse<Reservation>>("/reservations/", { params });
+  return resp.data.items.find((r) => r.id === id) ?? null;
+}
+
+const adminLookup = (id: string) => ({
+  queryKey: ["reservations", "admin-lookup", id],
+  queryFn: () => fetchAnyReservation(id),
+  staleTime: 60 * 1000,
+});
+
+/** The reservations behind a refusal's ids, for an admin to read them by name. */
+export function useAdminReservationsByIds(ids: string[]) {
+  return useQueries({ queries: ids.map(adminLookup) });
+}
+
+/**
+ * The same lookup outside a component (a refusal that arrives after its
+ * dialog closed): each reservation that could be read, by id; one that could
+ * not is left out, so it is named by its short id.
+ */
+export async function readAdminReservationsByIds(
+  queryClient: QueryClient,
+  ids: string[],
+): Promise<Map<string, Reservation>> {
+  const found = new Map<string, Reservation>();
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const reservation = await queryClient.fetchQuery(adminLookup(id));
+        if (reservation) found.set(id, reservation);
+      } catch {
+        // Left out: named by its short id.
+      }
+    }),
+  );
+  return found;
+}
+
 export function useReservation(
   id: string | null | undefined,
   options?: { pollWhileInFlight?: boolean },

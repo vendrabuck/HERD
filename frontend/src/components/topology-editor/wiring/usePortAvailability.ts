@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
-import { computeCabledNames } from "./portAvailability";
+import { computeBackboneNames, computeCabledNames } from "./portAvailability";
 import { loadState, noEntries } from "@/lib/loadState";
 import type { Port } from "@/types/port.types";
 import type { Connection } from "@/types/connection.types";
@@ -38,6 +38,9 @@ export interface PortSideData {
   isLoading: boolean;
   // Port names with a registered physical connection (see portAvailability).
   cabled: Set<string>;
+  // Port names that end a shared connection (ADR 0019 BB-PROT-6): shown as
+  // backbone and never the end of a drawn link.
+  backbone: Set<string>;
   // Set when this side's ports or its connections failed to load (the ports
   // failure wins when both did); null otherwise.
   loadError: PortSideLoadError | null;
@@ -152,6 +155,15 @@ export function usePortAvailability(
     [targetConns, targetDeviceId],
   );
 
+  const sourceBackbone = useMemo(
+    () => computeBackboneNames(sourceConns ?? NO_CONNECTIONS, sourceDeviceId),
+    [sourceConns, sourceDeviceId],
+  );
+  const targetBackbone = useMemo(
+    () => computeBackboneNames(targetConns ?? NO_CONNECTIONS, targetDeviceId),
+    [targetConns, targetDeviceId],
+  );
+
   const sourceLoadError = useSideLoadError(sourcePortsQuery, sourceConnsQuery);
   const targetLoadError = useSideLoadError(targetPortsQuery, targetConnsQuery);
 
@@ -160,18 +172,20 @@ export function usePortAvailability(
       ports: sourcePorts ?? NO_PORTS,
       isLoading: sourceLoading,
       cabled: sourceCabled,
+      backbone: sourceBackbone,
       loadError: sourceLoadError,
     }),
-    [sourcePorts, sourceLoading, sourceCabled, sourceLoadError],
+    [sourcePorts, sourceLoading, sourceCabled, sourceBackbone, sourceLoadError],
   );
   const target: PortSideData = useMemo(
     () => ({
       ports: targetPorts ?? NO_PORTS,
       isLoading: targetLoading,
       cabled: targetCabled,
+      backbone: targetBackbone,
       loadError: targetLoadError,
     }),
-    [targetPorts, targetLoading, targetCabled, targetLoadError],
+    [targetPorts, targetLoading, targetCabled, targetBackbone, targetLoadError],
   );
   // A side whose connections failed reads as unknown, never as "nothing
   // cabled": every port would otherwise show, and act, as free to cable.

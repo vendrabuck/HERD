@@ -1,7 +1,7 @@
 """`make seed-manual`'s later pieces (seedtools/manual.py): the manual's story.
 
 The invariant: after any run that exits 0 the stack holds every piece's state (the
-sample gear with its refusing patch switch, user2's three topologies, the live-edited
+sample gear with its refusing patch switch, user2's four topologies, the live-edited
 HA booking with its fork history and a FAILED wiring row, a finished, a future, and
 another owner's booking, three rows waiting in Purpose Review, user2's bell and
 settings, the empty account and the saved list settings); a run on a stack that holds
@@ -544,7 +544,7 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
         "sample-gear: 6 devices (Manual sample L3 switch, Manual sample patch switch refusing "
         "connect_ports, 2 DUTs, Manual sample router, Manual sample firewall by admin1), "
         "5 cables, 0 config version(s) written now",
-        "story-topologies: 3 topologies for user2, 0 created, 0 canvases saved",
+        "story-topologies: 4 topologies for user2, 0 created, 0 canvases saved",
         f"fork-story: reused reservation {drill['id'][:8]} for user2 on 'HA failover pair': "
         "0 fork step(s) now, wiring 3 rows, the failover link FAILED",
         f"reservation-variety: finished booking {spine['id'][:8]} on 'Spine-leaf' kept "
@@ -830,7 +830,8 @@ def test_an_uplink_port_someone_cabled_is_refused_and_left(populated, monkeypatc
 def test_the_topologies_need_the_gear(populated, monkeypatch):
     assert _refusal(populated.clone(), monkeypatch, only=("story-topologies",)) == (
         "the stack has no Manual sample L3 switch, Manual sample patch switch, Manual sample "
-        "DUT 1, Manual sample DUT 2; run the sample-gear piece first"
+        "DUT 1, Manual sample DUT 2, Manual sample firewall, Manual sample router; run the "
+        "sample-gear piece first"
     )
 
 
@@ -1049,8 +1050,9 @@ def test_a_node_without_the_mark_unmarks_the_whole_canvas():
     [
         ("HA failover pair", "Manual sample DUT 2", "fork-story"),
         ("Spine-leaf", "Manual sample L3 switch", "reservation-variety"),
+        ("Path check", "Manual sample router", "story-topologies"),
     ],
-    ids=["HA pair without a DUT", "spine-leaf without its switch"],
+    ids=["HA pair without a DUT", "spine-leaf without its switch", "path check without its router"],
 )
 def test_a_marked_topology_whose_canvas_lost_a_story_device_is_refused_before_booking(
     storied, monkeypatch, name, lost, piece
@@ -1146,7 +1148,7 @@ def test_a_run_stopped_between_creating_a_topology_and_saving_it_is_finished_nex
     code, out, err = _run(stack, monkeypatch, only=("story-topologies",))
     assert (code, err) == (0, "")
     assert "Finishing topology: Spine-leaf (a stopped run's)" in out
-    assert "story-topologies: 3 topologies for user2, 2 created, 3 canvases saved" in out
+    assert "story-topologies: 4 topologies for user2, 3 created, 4 canvases saved" in out
     assert names() == sorted(manual.STORY_TOPOLOGIES)
     assert all(
         manual.is_story_canvas(_topology(stack, n)["canvas_data"]) for n in manual.STORY_TOPOLOGIES

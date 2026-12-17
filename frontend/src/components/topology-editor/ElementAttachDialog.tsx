@@ -75,6 +75,8 @@ export function ElementAttachDialog({
       const cabled = source.cabled.has(port.name);
       if (selected.has(port.id)) {
         map.set(port.id, { status: "session-wired", cabled });
+      } else if (source.backbone.has(port.name)) {
+        map.set(port.id, { status: "backbone", cabled });
       } else if (wiredIds.has(port.id)) {
         map.set(port.id, { status: "canvas-wired", cabled });
       } else {
@@ -82,7 +84,7 @@ export function ElementAttachDialog({
       }
     }
     return map;
-  }, [source.ports, source.cabled, selected, existingWiredPortIds]);
+  }, [source.ports, source.cabled, source.backbone, selected, existingWiredPortIds]);
 
   // Multi-select toggle (ADR 0012 "Editing surface"): unlike WiringDialog's
   // arm-then-pair-with-the-other-column model, a click here just flips one
@@ -94,7 +96,7 @@ export function ElementAttachDialog({
   const handleToggle = useCallback(
     (port: Port) => {
       const visual = visuals.get(port.id);
-      if (visual?.status === "canvas-wired") return;
+      if (visual?.status === "canvas-wired" || visual?.status === "backbone") return;
       setSelected((prev) => {
         const next = new Map(prev);
         if (next.has(port.id)) {

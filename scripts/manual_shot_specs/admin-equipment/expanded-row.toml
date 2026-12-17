@@ -1,0 +1,41 @@
+# An expanded device row on the Inventory page as admin3 sees it (admin-equipment.html,
+# "See ports right in the table"). Needs `make seed-manual`, piece sample-gear (the
+# "Manual sample firewall", which admin1 creates, with ports eth1 to eth8 and eth1
+# cabled to the sample patch switch) and piece accounts-and-prefs (admin3's saved
+# inventory search names it, so it is the one row listed). The chevron click
+# expands the row with reads only.
+alt = "The Inventory page as an admin: the filter panel with the saved search, then the table with one device row expanded, showing its hardware, health, dates, audit, and device groups at the left and its ports with what each is connected to at the right."
+user = "admin3"
+route = "/inventory"
+clip = 'section:has(> div > h2:text-matches("^All Devices"))'
+viewport = [1440, 1100]
+margin = [16, 16, 0, 32]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(a:text-is("Manual sample firewall")) >> role=button[name="Expand ports" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=link[name="Manual sample patch switch, 0/0/3" s]'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Collapse ports" s]'
+side = "t"
+
+[[pins]]
+n = 2
+selector = 'role=link[name="Manual sample patch switch, 0/0/3" s]'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'span:text-is("Not connected") >> nth=0'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'role=region[name="Filters" s]'
+side = "l"

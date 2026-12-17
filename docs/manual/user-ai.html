@@ -84,37 +84,25 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal">
-              <div class="mhead"><h2>Generate topology with AI</h2><span class="x">&times;</span></div>
-              <div class="mbody">
-                <p style="font-size:14px;color:var(--gray-600);margin:0 0 16px;">Describe the topology you want. The AI will pick available devices from your inventory and return a proposal you can review before committing to the canvas. Only devices free for the whole window below are chosen.</p>
-                <div class="hd-field"><label class="hd-label">Prompt</label>
-                  <div class="hd-textarea" data-anno="1" data-anno-pin="r" data-anno-arrow style="min-height:74px;color:var(--gray-700);">Build a high-availability firewall pair with two downstream switches, each switch on its own VLAN.</div>
-                </div>
-                <div class="hd-row2">
-                  <div class="hd-field"><label class="hd-label">Start time</label><div class="hd-input">2026-05-31 15:00</div></div>
-                  <div class="hd-field"><label class="hd-label">End time</label><div class="hd-input">2026-05-31 19:00</div></div>
-                </div>
-                <div class="hd-field"><label class="hd-label">Reference files (optional)</label>
-                  <div style="display:flex;align-items:center;gap:10px;font-size:13px;color:var(--gray-700);"><span class="hd-btn secondary sm" data-anno="2" data-anno-pin="l" data-anno-arrow>Choose Files</span><span>No file chosen</span></div>
-                  <p class="hd-help">Accepted: .pdf, .txt, .md, .json, .xml, .tgz, .tar.gz. Up to 5 files, 5 MB each.</p>
-                </div>
-              </div>
-              <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="3" data-anno-pin="t" data-anno-arrow>Generate</span></div>
-            </div>
-          </div></div>
+        <!-- shot:user-ai/prompt:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-ai/prompt.png" width="800" height="632" alt="The Generate topology with AI dialog: its explanation, the Prompt box with a sample request typed in, the Start time and End time fields, the Reference files picker with the accepted file types, and the Cancel and Generate buttons." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:11.12%;top:33.94%;width:77.75%;height:21.84%" data-anno="1" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:11.12%;top:75.71%;width:77.75%;height:3.16%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:77.58%;top:85.84%;width:11.3%;height:5.7%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-ai/prompt.png">Open the full-size image</a>
+        <!-- shot:user-ai/prompt:end -->
       </div>
-      <p class="shotcap"><b>The AI prompt dialog.</b></p>
+      <p class="shotcap"><b>The AI prompt dialog,</b> opened from a topology with Use AI, with a sample request typed in. Start time and End time hold their defaults.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The prompt.</b> Describe the lab. Name counts ("a pair of firewalls") and exact template names if you know them &mdash; the AI is forbidden from inventing templates.</li>
-      <li><b>Reference files (optional).</b> Attach a design PDF, a config snippet, or a test plan instead of pasting walls of text. They're treated as context, not commands. If a file is refused, see <a href="troubleshooting.html#ai">AI upload refusals in Troubleshooting</a>.</li>
-      <li><b>Generate.</b> The AI reads your inventory, drafts a plan, and resolves it against real device ids. A few seconds of loading, then the preview appears.</li>
+      <li><b>The prompt.</b> Describe the lab. Name counts ("a pair of firewalls") and exact template names if you know them; the AI is forbidden from inventing templates.</li>
+      <li><b>Reference files (optional).</b> Attach a design PDF, a config snippet, or a test plan instead of pasting walls of text. They're treated as context, not commands.</li>
+      <li><b>Generate.</b> The AI reads your inventory, drafts a plan, and resolves it against real device ids; when it answers, the preview appears.</li>
     </ol>
+    <p>The file picker lists the accepted types and limits under it. If a file is refused, see <a href="troubleshooting.html#ai">AI upload refusals in Troubleshooting</a>.</p>
 
     <p><b>The window.</b> Start time and End time say when you will book the lab; they default to now + 1 hour and now + 5 hours. The AI is offered only devices that are free for that whole window: a device someone has booked for part of it is left out, even when it is idle right now. For a window that starts within the reservation start grace (5 minutes by default) plus 15 minutes, which leaves you time to review the proposal before you commit it, only devices that are Available right now count; a device that is reserved right now is not offered. Even so, a commit can be refused for a device that is in use by the time you commit, for example because another booking started in the meantime, or because you committed more than 15 minutes after generating; the message names the device. Generate again. A window a booking could not have is refused before anything is generated, with the same message the booking would get: a start in the past (beyond the start grace), a start further ahead than bookings allow (365 days by default), or a window longer than the longest booking (30 days by default). If HERD cannot check the bookings, nothing is generated and you are asked to retry.</p>
 
@@ -150,13 +138,13 @@
           </div>
         </div>
       </div>
-      <p class="shotcap"><b>A proposal awaiting your verdict.</b> Dashed nodes are not yet committed.</p>
+      <p class="shotcap"><b>A proposal awaiting your verdict.</b> Dashed nodes are not yet committed. Drawn, not captured: a proposal exists only in your browser after a model answers, so no stored sample can be brought onto the screen.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Ghost nodes.</b> The proposed devices, resolved to real inventory. Dashed border + "PROPOSED" tag = preview only.</li>
+      <li><b>Ghost nodes.</b> The proposed devices, resolved to real inventory. A dashed border and the "PROPOSED" tag mean preview only.</li>
       <li><b>The proposal bar.</b> Shows the purpose, the device and edge counts (the edges include each element attachment), any notes from the AI, and your three choices.</li>
-      <li><b>An element ghost.</b> A proposed VLAN segment with two attachments. Same dashed preview, same verdict; the element side has no ports, so HERD picks the device-side port for each attachment.</li>
+      <li><b>An element ghost.</b> A proposed VLAN segment with two attachments, previewed and decided like the devices. The element side has no ports, so HERD picks the device-side port for each attachment.</li>
     </ol>
 
     <p>A proposal can also include <b>network elements</b>, the same four types as the canvas palette, with devices attached to them. They arrive as ghost nodes beside the device ghosts, and you review and commit them the same way; committing keeps them. HERD, not the model, picks which device port each attachment uses: ports are taken in port-name order, skipping any the proposal already used on that device. <a href="user-topology.html#elements">Network elements &rarr;</a></p>
@@ -198,7 +186,7 @@
           </div></div>
         </div>
       </div>
-      <p class="shotcap"><b>The "Commit AI proposal" dialog.</b> Start/end use date-time pickers and start from the generate dialog's window. The line under them is the availability check; when a proposed device is booked, the <b>Busy in this window</b> list takes its place.</p>
+      <p class="shotcap"><b>The "Commit AI proposal" dialog.</b> Start/end use date-time pickers and start from the generate dialog's window. The line under them is the availability check; when a proposed device is booked, the <b>Busy in this window</b> list takes its place. Drawn, not captured: the dialog opens only from Accept on a proposal, which needs a model's answer.</p>
     </figure>
 
     <ol class="legend">
