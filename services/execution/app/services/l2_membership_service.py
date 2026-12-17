@@ -1488,11 +1488,12 @@ async def park_stale_l2_build_unless_number_held(
       exactly as when no membership holds the number, but no removal is driven. The
       release-direction retry later settles the parked row by WIRE-LEDGER-16 (another
       reservation's ACTIVE row on the port: released with no driver call). The build
-      in flight finds its failure write refused (the claim it wrote is gone). Its
-      success flip loses to the reconcile's reservation-wide release of the allocation
-      it used, and its add is undone, its live-holder check first; when that allocation
-      is kept (an ACTIVE member on it, or another pending join of the reservation), the
-      flip lands instead and records the row ACTIVE (the #1481 limit). A row already
+      in flight finds its failure write refused (the claim it wrote is gone). When
+      it records its success before the reservation-wide check that ends the reconcile,
+      or that check keeps the allocation it used (an ACTIVE member on it, or another
+      pending join of the reservation), its flip lands and records the row ACTIVE (the
+      #1481 limit); otherwise the flip loses to that check's release and its add is
+      undone, its live-holder check first. A row already
       intended RELEASED (a release retry's claim) is left as it is, nothing written.
 
     Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`

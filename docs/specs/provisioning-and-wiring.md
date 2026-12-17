@@ -2060,12 +2060,13 @@ switch.
   membership holds the number (`FAILED` intended `RELEASED`, attempts 0,
   `WIRING_STALE_BUILD_REASON`, that claim cleared, no hold), but its park is declined,
   so no removal is driven. The build's failure write is then refused (its claim is
-  gone). The reservation-wide check that ends the reconcile (WIRE-VLAN-4) releases the
-  allocation the build resolved unless something else keeps it (an `ACTIVE` member, or
-  another pending join of the reservation); the build's success then loses to that
-  release and its add is undone, the undo's own live-holder check first, and otherwise
-  the success flip records the row `ACTIVE` with its intent gone (the #1481 limit,
-  section 13). The release-direction retry settles the parked row with no driver call
+  gone). What its success does depends on its order with the reservation-wide check that
+  ends the reconcile (WIRE-VLAN-4), which releases the allocation the build resolved
+  unless something else keeps it (an `ACTIVE` member, or another pending join of the
+  reservation). If the build records before that check, or the allocation is kept, the
+  success flip records the row `ACTIVE` with its intent gone (the #1481 limit,
+  section 13); otherwise it loses to the release and its add is undone, the undo's own
+  live-holder check first. The release-direction retry settles the parked row with no driver call
   by WIRE-LEDGER-16, since another reservation's `ACTIVE` row is on the port. A row
   under a live claim that is already intended `RELEASED` (a release retry's claim) is
   left as it stands, its claim included. With no such holder the row is parked as
