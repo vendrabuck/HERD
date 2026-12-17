@@ -730,6 +730,64 @@ async def test_loop_backs_off_on_tick_failure(monkeypatch):
     assert sleeps == [10], "a failed tick doubles the base interval"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tick, sweep, expected_sleep",
+    [
+        (AsyncMock(return_value={}), AsyncMock(return_value={}), 5),
+        (AsyncMock(side_effect=RuntimeError("db down")), AsyncMock(return_value={}), 10),
+        (AsyncMock(return_value={}), AsyncMock(side_effect=RuntimeError("bug")), 5),
+    ],
+    ids=["healthy", "failed-tick", "failed-sweep"],
+)
+async def test_loop_runs_the_lag_sweep_after_every_tick_and_its_failure_changes_no_backoff(
+    monkeypatch, tick, sweep, expected_sleep
+):
+    """Issue #2107: the wiring lag sweep runs once per loop, after the tick, whether
+    the tick succeeded or raised; a sweep that raises is logged and leaves the tick's
+    back-off as it was."""
+    monkeypatch.setattr(settings, "wiring_retry_interval_seconds", 5)
+    sleeps: list[float] = []
+
+    async def fake_sleep(d):
+        sleeps.append(d)
+        raise asyncio.CancelledError
+
+    sessions = _db_session_factory()
+    with (
+        patch("app.services.wiring_retry_service.run_wiring_retry_tick", new=tick),
+        patch("app.services.wiring_retry_service.run_wiring_lag_sweep", new=sweep),
+        patch("app.services.wiring_retry_service.asyncio.sleep", new=fake_sleep),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await run_wiring_retry_loop(sessions)
+    sweep.assert_awaited_once_with(sessions)
+    assert sleeps == [expected_sleep]
+
+
+@pytest.mark.asyncio
+async def test_loop_ends_on_a_cancellation_raised_inside_the_lag_sweep():
+    sleeps: list[float] = []
+
+    async def fake_sleep(d):
+        sleeps.append(d)
+
+    with (
+        patch(
+            "app.services.wiring_retry_service.run_wiring_retry_tick",
+            new=AsyncMock(return_value={}),
+        ),
+        patch(
+            "app.services.wiring_retry_service.run_wiring_lag_sweep",
+            new=AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        patch("app.services.wiring_retry_service.asyncio.sleep", new=fake_sleep),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await run_wiring_retry_loop(_db_session_factory())
+    assert sleeps == []
+
+
 # --- Poller-only / enable split ---------------------------------------------
 
 
