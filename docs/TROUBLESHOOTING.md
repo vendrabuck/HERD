@@ -387,6 +387,17 @@ Inventory refuses an admin device delete while wiring still depends on the devic
 - `409` with `"error": "device_cabled"` (checked after the one above): a cabling connection still names the device on either end. `connection_count` is the true total and `connection_ids` a sample of up to 10. Delete the cables first (Administration, then Connections), then delete the device.
 - `503` "Could not verify device is not in use": the reservations or cabling service could not be asked, or cabling answered without the connection fields (an older cabling image). The delete fails closed; check both services' health, and after an upgrade confirm cabling was rebuilt.
 
+### The Connections page refuses to share a chain, or to delete or create a cable
+
+Sharing acts on a whole chain: the cable and every cable reached through devices with no driver, such as patch panels. The refusals, each shown in words with device, port, and reservation names:
+
+- `422` (`sharing_not_switch_to_switch`, `sharing_layer1_channel`): an end of the chain is a server, a Layer 3 switch, a device inventory does not know, a Layer 1 switch, or the chain loops back to one switch. A server cabled to the same patch panel as a trunk makes every trunk through that panel unshareable, because HERD records no pairing between a panel's ports.
+- `409 sharing_ports_wired`: execution still holds wiring (a row not released) on a port of the chain. `409 sharing_ports_claimed`: an active reservation wires one of its ports. Wait until those reservations end or are released.
+- `409 shared_link_in_use`: making the chain exclusive while more than one active reservation uses it.
+- `409 sharing_chain_differs` or `sharing_chain_changed`: the chain changed since the page showed it; reload the list and confirm again.
+- `409 shared_chain_delete`, `409 sharing_chain_joined`: deleting one cable of a longer shared chain, or creating an exclusive cable at a device the chain runs through, is refused; make the chain exclusive first.
+- `503`: inventory or execution could not answer, so nothing was changed; retry.
+
 ### Deleting or renaming a port is refused with `409 port_cabled` or `503`
 
 Inventory refuses to delete a port, or to change its name, while a cabling connection names it (issue #1023). Cabling records a cable's two ports by name, not by inventory's port id, so a deleted or renamed port would leave the cable naming a port that no longer exists. There is no force flag.
@@ -508,6 +519,10 @@ No physical cabling path between the two DUTs through known L1 switches. Either:
 
 - Physical cabling really doesn't connect them (use a different path).
 - The relevant L1 switches and cabling entries are missing from inventory; ask an admin to add them.
+
+### A line shows red "its Layer 1 cable is taken by another line"
+
+Two links between different device pairs may not share a cable that has a Layer 1 switch at one end, because one cross-connect cannot carry both. The editor's check found that this line has a cable path only through a cable another pair of the canvas already uses (`layer1_path_taken`). In a live edit, a Commit with such a line is refused with `409 fork_links_unwireable` before anything is built or released; an activation builds the other links and logs one `fork_links_unwireable` warning. Re-draw the line on other ports, or ask an admin to record another Layer 1 cable. A link that was wired before this rule existed keeps its path.
 
 ### L1/L2 edge shows "uncabled port"
 
@@ -708,6 +723,10 @@ refused, even when the caller owns another reservation that holds the device. Dr
 field or send the right reservation. `503 Could not verify the reservation; nothing was
 scheduled. Retry the request.` means the reservations service could not answer; the
 inventory log line `Reservation check for schedule on device ... failed` says why.
+
+### A manual port action answers `409 port_protected`, `422 This device has a protected port ...`, or `503 Could not read the device's protected ports from cabling`
+
+A protected port is an end of a connection an admin shared between two switches (ADR 0019). HERD never puts one in a reservation's VLAN and never cross-connects it, so `POST /api/execution/execute` and a run retry refuse `connect_ports` and `add_to_vlan` on it with `409 port_protected` before any run row is written, and refuse `disconnect_ports` and `remove_from_vlan` on it too, since HERD removes such a port from a cross-connect or a VLAN only to undo its own wiring. Port names are compared without regard to case or surrounding spaces; a vendor alias such as `Et1` for `eth1` is not recognized. To act on the port, an admin makes the chain exclusive again on the Connections page (refused while more than one active reservation uses it). The 422 means the call named a port some way other than as a string under `port`, `port_a`, or `port_b`, or carried a key other than those and `vlan_id` and `tag`, on a device that has a protected port; send the ports in those fields only. The 503 means cabling gave no usable answer to `GET /internal/protected-ports` (a 404 included, from a cabling older than the route): nothing was run, and a retry works once cabling answers. The same cause defers every wiring pass whose fork names a device, and after the fifth delivery dead-letters it (see [OPERATIONS.md](OPERATIONS.md#upgrade-path)).
 
 ### `POST /api/execution/execute` answers `422 reservation_id must reference a reservation ...`
 
