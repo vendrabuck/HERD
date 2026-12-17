@@ -38,7 +38,7 @@ the protected ports from the connections list every role already gets, so no rou
 added (TOPO-SHARE-14 to TOPO-SHARE-16).
 
 Execution's half (BB-PROT-2 to BB-PROT-5 and the unreleased-ports route cabling calls) is
-built too; section 2.7 says where its rules live. Not built yet: BB-FAIL-1, and phases 2 to 6.
+built too; section 2.7 says where its rules live. BB-FAIL-1 is built (RES-FORK-21 to RES-FORK-23 in `docs/specs/reservations.md`). Not built yet: phases 2 to 6.
 
 This record holds two specifications for work that has not been built: a feature
 specification (Part 1) and a functional specification (Part 2). They are here and not in

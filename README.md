@@ -27,9 +27,9 @@ The figure covers only work done through HERD. A session opened directly on a de
 
 ## What it looks like
 
-![Topology editor showing a seeded six-switch ring topology](docs/img/topology.png)
+![Topology editor on a seeded topology: a Layer 3 switch at the top linked to two routers, each linked to one more router below it, every line labelled with its layer and hop count](docs/manual/assets/shots/user-topology/editor.png)
 
-*The topology editor with a seeded demo topology: the L1, L2, and L3 edge-layer picker and the Use AI, Reserve Topology, Save, and History actions in the toolbar, the equipment palette on the left, and six switches with their links on the canvas.*
+*The topology editor on the seeded Spine-leaf topology: the L1, L2, and L3 edge-layer picker and the Use AI, Reserve Topology, Save, and History actions in the toolbar, the equipment palette on the left, and five devices on the canvas with each line labelled by its layer and hop count.*
 
 | Inventory | Sign-in |
 |---|---|
@@ -37,7 +37,7 @@ The figure covers only work done through HERD. A session opened directly on a de
 
 *The inventory list with its search and status, template, and topology filters; the sign-in page.*
 
-These are captures of the seeded stack a passing `make everything` leaves running, taken in a headless browser at 1440 by 900 (the sign-in capture is cropped to the form). Every name in them comes from the seed or the test suites and is fictional.
+The inventory and sign-in captures are of the seeded stack a passing `make everything` leaves running, taken in a headless browser at 1440 by 900 (the sign-in capture is cropped to the form); the editor capture is the manual's own figure, taken from the stack `make seed-manual` builds. Every name in them comes from the seed or the test suites and is fictional.
 
 What HERD does, feature by feature, is in [FEATURES.md](FEATURES.md); what is planned is in [PLANNED_FEATURES.md](PLANNED_FEATURES.md).
 
