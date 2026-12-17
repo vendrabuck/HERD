@@ -8,7 +8,13 @@
 # tool allows. The window is a fixed date that was in the future when this was
 # written; once it has passed, recapture with a later one. AI purpose classification
 # is off on the capture stack, so the form shows no suggestion line and sends no
-# suggestion request.
+# suggestion request, which is what the caption says. Where classification is on (the
+# nightly's stack, with the scripted AI mock), the form opened from the editor sends
+# POST /api/ai/classify-purpose/preview by itself; it asks the model, so it is on none
+# of the guard's allowlists, the guard blocks it, and the form shows "Suggestion
+# unavailable". tolerate_blocked lets `make manual-screenshots-check` pass there, while
+# a capture there still fails, so the image is never taken in that state.
+tolerate_blocked = ["POST /api/ai/classify-purpose/preview"]
 alt = "The Create Reservation dialog: the count of devices selected, the Dynamic instances block with its Add dynamic instance link, the Start time and End time fields filled in, the line saying none of the devices is booked in this window, the Purpose field, the Purpose category drop-down at Unclassified, and the Cancel and Create buttons."
 user = "user2"
 route = "/topology"
@@ -86,4 +92,4 @@ side = "r"
 [[pins]]
 n = 6
 selector = 'role=button[name="Create" s]'
-side = "t"
+side = "r"
