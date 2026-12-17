@@ -114,6 +114,91 @@ describe("useForkAutosave", () => {
     expect(putForkCanvasMock).not.toHaveBeenCalled();
   });
 
+  // The editor stores each line's pathfind answer on the line after every
+  // load; that is not an edit, so opening live edit writes nothing. Every
+  // other line field still counts, and a PUT sent for an edit carries the
+  // answer along with the rest of the canvas.
+  describe("a line's path answer", () => {
+    function withLine(data: Record<string, unknown>, label = "a"): CanvasData {
+      return {
+        ...canvasWith(label),
+        edges: [{ id: "e-1", source: "n-1", target: "n-2", type: "layerEdge", data }] as CanvasData["edges"],
+      };
+    }
+    const LINE = { layer: "L1", source_port_name: "eth1", target_port_name: "eth2" };
+
+    function renderWith(canvas: CanvasData) {
+      return renderHook(
+        (props: { canvas: CanvasData }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+        { initialProps: { canvas } },
+      );
+    }
+
+    it("landing after the load is not an edit: no PUT, no flush on unmount", async () => {
+      const { rerender, unmount } = renderWith(withLine(LINE));
+      rerender({ canvas: withLine({ ...LINE, pathValid: true, pathHopCount: 3 }) });
+      await vi.advanceTimersByTimeAsync(3000);
+      rerender({ canvas: withLine({ ...LINE, pathValid: false, pathHopCount: 0 }) });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+      unmount();
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+    });
+
+    // The stored line is what the draft was last saved with, not a line the editor
+    // just drew: the seed stores an unresolved `pathValid: null` and no hop count,
+    // and an editor-saved fork stores the answer of an earlier load. In both the
+    // answer of this load differs, and still opening live edit writes nothing.
+    it.each([
+      ["the seed's unresolved answer", { ...LINE, pathValid: null }, { pathValid: true, pathHopCount: 3 }],
+      [
+        "a stale stored answer",
+        { ...LINE, pathValid: true, pathHopCount: 2 },
+        { pathValid: false, pathHopCount: 0 },
+      ],
+      ["a stored answer with no hop count", { ...LINE, pathValid: true }, { pathValid: true, pathHopCount: 3 }],
+    ])("a stored line with %s answered on load: no PUT, no flush on unmount", async (_what, stored, answer) => {
+      const { rerender, unmount } = renderWith(withLine(stored));
+      rerender({ canvas: withLine({ ...LINE, ...answer }) });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+      unmount();
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+    });
+
+    it("an edit after it sends one PUT carrying the answer", async () => {
+      const { rerender } = renderWith(withLine(LINE));
+      const answered = withLine({ ...LINE, pathValid: true, pathHopCount: 3 });
+      rerender({ canvas: answered });
+      const edited = withLine({ ...LINE, pathValid: true, pathHopCount: 3 }, "moved");
+      rerender({ canvas: edited });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+      expect(putForkCanvasMock).toHaveBeenCalledWith(RES_ID, edited);
+    });
+
+    it.each([
+      ["its layer", { ...LINE, layer: "L2" }],
+      ["a port", { ...LINE, source_port_name: "eth9" }],
+      ["whether its ports are cabled", { ...LINE, portsCabled: true }],
+    ])("a change to %s is still an edit", async (_what, data) => {
+      const { rerender } = renderWith(withLine(LINE));
+      rerender({ canvas: withLine({ ...data, pathValid: true, pathHopCount: 3 }) });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("an edit undone before the delay sends nothing", async () => {
+      const { rerender } = renderWith(withLine(LINE));
+      rerender({ canvas: withLine(LINE, "moved") });
+      await vi.advanceTimersByTimeAsync(1000);
+      rerender({ canvas: withLine({ ...LINE, pathValid: true, pathHopCount: 3 }) });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+    });
+  });
+
   // flush() (issue #622 review): entering a fork-history preview/diff disables
   // autosave via `enabled`, and the debounce effect's own cleanup only CANCELS
   // a pending timer on that transition, it never sends one. flush() is the fix:

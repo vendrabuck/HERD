@@ -35,7 +35,9 @@ it unchanged, as the service answers them (`release_reservation` and
 `cancel_reservation` in services/reservations/app/services/reservation_service.py
 return such a row as it is). Listed devices carry
 `status` AVAILABLE and `topology_type` PHYSICAL, the values the seed's canvases
-default to, so the canvases are unchanged.
+default to, so the canvases are unchanged. A device answered by the create, the
+listing, or the read by id carries `created_by_name`, the username of the account
+that created it (null for one the fake did not create through the route).
 
 `FakeStack.state()` is the seeded population with every server-made id replaced by
 the name it belongs to, so two runs compare equal exactly when they created the
@@ -81,6 +83,10 @@ class FakeStack:
         self.drivers: dict[str, dict] = {}
         self.templates: dict[str, dict] = {}
         self.devices: dict[str, dict] = {}
+        # Who created each device (inventory's `created_by_name`), kept apart from
+        # the device rows so the population digest of test_seed_full_run.py, which
+        # pins a seed run before the fake recorded it, is unchanged.
+        self.device_creators: dict[str, str] = {}
         self.ports: dict[str, list[str]] = {}
         self.connections: list[dict] = []
         self.topologies: dict[str, dict] = {}
@@ -103,6 +109,8 @@ class FakeStack:
         self.now: datetime | None = None
         self.enforce_device_group_boundaries = True
         self.requests: list[tuple[str, str]] = []
+        # Each request's method, path, and the email of the caller it named.
+        self.request_callers: list[tuple[str, str, str]] = []
         self.in_flight = 0
         self.peak_in_flight = 0
         self.fail_on: tuple[str, str, int, int] | None = None
@@ -187,6 +195,7 @@ class FakeStack:
         "drivers",
         "templates",
         "devices",
+        "device_creators",
         "ports",
         "connections",
         "topologies",
@@ -249,6 +258,7 @@ class FakeStack:
         if request.headers.get("content-type", "").startswith("application/json"):
             body = json.loads(request.content or b"null")
         caller = self._caller(request.headers.get("authorization", ""))
+        self.request_callers.append((method, path, caller["email"]))
         for pattern, handler in self._routes:
             match = pattern.fullmatch(f"{method} {path}")
             if match:
@@ -466,14 +476,18 @@ class FakeStack:
         items = [t for t in self.templates.values() if kind is None or t["template_type"] == kind]
         return self._page(items, query)
 
-    def _create_device(self, body, **_):
+    def _create_device(self, body, caller, **_):
         if any(d["name"] == body["name"] for d in self.devices.values()):
             return httpx.Response(409, json={"detail": "exists"})
         device = {"id": self._id(), **body}
         self.devices[device["id"]] = device
+        self.device_creators[device["id"]] = caller["username"]
         self.ports[device["id"]] = []
         self.device_groups["No Pool"]["devices"].add(device["id"])
-        return httpx.Response(201, json=device)
+        return httpx.Response(201, json=self._device_answer(device))
+
+    def _device_answer(self, device: dict) -> dict:
+        return {**device, "created_by_name": self.device_creators.get(device["id"])}
 
     def _list_devices(self, query, caller, **_):
         # A non-admin in no user group but "Not Grouped" sees no device (INV-VIS-1);
@@ -484,14 +498,15 @@ class FakeStack:
         if caller.get("role") == "user" and not grouped:
             return self._page([], query)
         listed = [
-            {"status": "AVAILABLE", "topology_type": "PHYSICAL", **d} for d in self.devices.values()
+            {"status": "AVAILABLE", "topology_type": "PHYSICAL", **self._device_answer(d)}
+            for d in self.devices.values()
         ]
         return self._page(listed, query)
 
     def _get_device(self, did, **_):
         if did not in self.devices:
             return httpx.Response(404, json={"detail": "Device not found"})
-        return httpx.Response(200, json=self.devices[did])
+        return httpx.Response(200, json=self._device_answer(self.devices[did]))
 
     def _replace_driver_file(self, did, **_):
         driver = next((d for d in self.drivers.values() if d["id"] == did), None)
