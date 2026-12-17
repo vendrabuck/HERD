@@ -20,15 +20,10 @@ selector = 'role=link[name="Path check" s]'
 action = "expect"
 selector = 'span:text-is("no path")'
 
-# View only, nothing saved: the palette is folded to its title bar and the canvas is
-# zoomed out from the fit-view zoom, which draws a small topology at twice its size.
+# View only, nothing saved: the palette is folded to its title bar.
 [[steps]]
 action = "click"
 selector = 'div:has(> div > span:text-is("Equipment")) button[title="Collapse"]'
-
-[[steps]]
-action = "click"
-selector = '.react-flow__controls-zoomout'
 
 [[pins]]
 n = 1

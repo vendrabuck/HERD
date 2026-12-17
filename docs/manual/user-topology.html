@@ -71,11 +71,11 @@
       <div class="shot-frame">
         <!-- shot:user-topology/list:start -->
         <div class="shot-stage shot-real">
-          <img src="assets/shots/user-topology/list.png" width="1440" height="395" alt="The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user&#x27;s four topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:88.36%;top:17.29%;width:8.31%;height:9.11%" data-anno="1" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:3.33%;top:30.45%;width:16.67%;height:52.66%" data-anno="2" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:66.12%;top:48.94%;width:5.18%;height:4.05%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:21.11%;top:30.45%;width:75.56%;height:12.15%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <img src="assets/shots/user-topology/list.png" width="1440" height="444" alt="The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user&#x27;s four topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:88.36%;top:15.38%;width:8.31%;height:8.11%" data-anno="1" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.33%;top:27.09%;width:16.67%;height:46.85%" data-anno="2" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:66.12%;top:43.54%;width:5.18%;height:3.6%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:21.11%;top:27.09%;width:75.56%;height:10.81%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/user-topology/list.png">Open the full-size image</a>
         <!-- shot:user-topology/list:end -->
@@ -116,7 +116,7 @@
         <a class="shot-full" href="assets/shots/user-topology/editor.png">Open the full-size image</a>
         <!-- shot:user-topology/editor:end -->
       </div>
-      <p class="shotcap"><b>The topology editor</b> on user2's "Spine-leaf": a Layer 3 switch and four routers, joined by lines with their layer and hop labels. The switch and one router are selected, so the note beside Connect selected names the pair. The switch is on this canvas although the palette never lists one; see <a href="#palette">the palette</a>.</p>
+      <p class="shotcap"><b>The topology editor</b> on user2's "Spine-leaf": a Layer 3 switch on top, linked at Layer 3 to two routers, each of which links to one more router below it, one at Layer 1 and one at Layer 2. Every line carries its layer and its hop count. The switch and one router are selected, so the note beside Connect selected names the pair. The switch is on this canvas although the palette never lists one; see <a href="#palette">the palette</a>.</p>
     </figure>
 
     <ol class="legend">
@@ -308,14 +308,14 @@
       <div class="shot-frame">
         <!-- shot:user-topology/edges:start -->
         <div class="shot-stage shot-real">
-          <img src="assets/shots/user-topology/edges.png" width="1440" height="509" alt="A topology canvas: one pair of device nodes joined by a green line labelled with its layer and its hop count, another pair joined by a red line labelled with its layer and no path." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:35.47%;top:50.3%;width:5.33%;height:7.2%" data-anno="1" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:58.39%;top:50.3%;width:5.79%;height:7.2%" data-anno="2" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <img src="assets/shots/user-topology/edges.png" width="1440" height="509" alt="A topology canvas: a firewall in the middle, joined on the left to a DUT by a green line labelled with its layer and its hop count, and on the right to a router by a red line labelled with its layer and no path." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:29.13%;top:48.98%;width:4.13%;height:5.59%" data-anno="1" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:67.02%;top:47.71%;width:4.49%;height:5.59%" data-anno="2" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/user-topology/edges.png">Open the full-size image</a>
         <!-- shot:user-topology/edges:end -->
       </div>
-      <p class="shotcap"><b>A valid line and a refused one</b> on a topology the standard seed holds, opened as an admin with the palette folded: a path joins the left pair and none joins the right pair.</p>
+      <p class="shotcap"><b>A valid line and a refused one</b> on user2's "Path check", with the palette folded: a firewall in the middle, joined to a DUT on the left through the patch switch, and to a router on the right that no cable reaches.</p>
     </figure>
 
     <ol class="legend">
