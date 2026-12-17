@@ -71,6 +71,11 @@ def test_wiring_tab_renders_panel(admin_browser, base_url, transient_reservation
             )
         )
     )
+    # Nothing refused this reservation's wiring, so no refusal notice may show
+    # (RES-FORK-22): a regression that refused every reservation fails here.
+    assert (
+        admin_browser.find_elements(By.CSS_SELECTOR, "[data-testid='wiring-refusal-notice']") == []
+    )
     # The error state must NOT be showing.
     assert (
         admin_browser.find_elements(

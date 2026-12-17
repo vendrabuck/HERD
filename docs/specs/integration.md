@@ -164,13 +164,16 @@ event (section 8.3). Dead-letter copies go to the four subjects below, retained 
 |---|---|---|---|---|
 | `herd.reservations.*` (every reservation event) | reservations | integration (`integration-webhooks-consumer`) | POSTs the message to every active subscription listing its `event` name | INTEG-CONSUME-1, INTEG-HOOK-11 to INTEG-HOOK-23, INTEG-HOOK-27 |
 | `herd.health.status_changed` (`device.health_transition`) | execution | integration (`integration-webhooks-health-consumer`) | the same | INTEG-CONSUME-1, INTEG-HOOK-11 |
-| `herd.reservations.created`, `updated`, `cancelled`, `completed`, `failed`, `expiring_soon` | reservations | notifications (`notifications-consumer`) | one notification to the reservation's owner, on each channel they enabled | INTEG-ROUTE-1, INTEG-ROUTE-3 to INTEG-ROUTE-6, INTEG-PREFS-9 |
+| `herd.reservations.created`, `updated`, `cancelled`, `completed`, `failed`, `expiring_soon`, `wiring_refused` | reservations | notifications (`notifications-consumer`) | one notification to the reservation's owner, on each channel they enabled | INTEG-ROUTE-1, INTEG-ROUTE-3 to INTEG-ROUTE-6, INTEG-ROUTE-8, INTEG-PREFS-9 |
 | `herd.reservations.provision_requested`, `wiring_changed` | reservations | notifications | nothing; acked | INTEG-ROUTE-2 |
 | `herd.health.status_changed` (`device.health_transition`) | execution | notifications (`notifications-health-consumer`) | one notification to every admin and every active holder of the device | INTEG-HEALTH-1 to INTEG-HEALTH-7 |
 
 Only the seven event names in `KNOWN_EVENT_TYPES` can be subscribed (INTEG-HOOK-3), so a
-`provision_requested` or `wiring_changed` message reaches the webhook consumer and is
-delivered to no one.
+`provision_requested`, `wiring_refused`, or `wiring_changed` message reaches the webhook
+consumer and is delivered to no one. `reservation.wiring_refused` is not a public event
+by decision: it tells one owner about their own reservation, the way the in-app bell
+does, and a user who wants it outside HERD turns on their own outbound channels
+(INTEG-PREFS-9).
 
 ## 7. Internal API
 
@@ -966,7 +969,8 @@ runtime of section 8.5 (issue #1350); startup in `services/notifications/app/mai
 ### 8.8 Event routing
 
 **What it does.** A reservation's owner is told when it goes live, changes in a way that
-matters, is cancelled, completes, fails, or is about to end.
+matters, is cancelled, completes, fails, or is about to end, and when its wiring was
+not set up.
 
 **Surfaces.** `build_messages` in `services/notifications/app/services/event_router.py`.
 
@@ -1018,6 +1022,22 @@ matters, is cancelled, completes, fails, or is about to end.
   acked. \
   Enforced in: `services/notifications/app/services/event_router.py` (`_format_end_time`); `services/common/herd_common/timeutil.py` (`to_utc_instant`) \
   Pinned by: `services/notifications/tests/test_event_router.py` (`test_format_end_time_renders_the_utc_instant`, `test_format_end_time_ignores_the_host_zone`, `test_format_end_time_returns_an_unusable_string_unchanged`, `test_format_end_time_missing_or_non_string_is_unknown_end`, `test_every_end_time_message_states_the_utc_instant`, `test_unusable_end_time_still_notifies`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_stored_end_time_text_is_the_utc_instant_and_bad_values_ack`)
+
+- **INTEG-ROUTE-8.** `reservation.wiring_refused` produces one message for the
+  payload's `user_id`, titled `Wiring not set up`, with the body `Reservation <first
+  eight characters of the id> is active, but its wiring was not set up: <cause>
+  <next>`. The cause is `a port it needs is in use by another active booking.` for the
+  reason `port_claimed`, `its topology uses a device that is not in the reservation.`
+  for `device_not_in_reservation`, and `its topology could not be wired as drawn.` for
+  `other` and for any other value, a non-string included. The next sentence is `HERD
+  keeps trying in the background.` only for `port_claimed` with `retrying` the JSON
+  boolean true, and `Open its Wiring tab to see what to do.` otherwise. The text is
+  built from the id, the reason, and that flag only, so no port, device, other booking,
+  or upstream text reaches any channel (`reservations.md` RES-FORK-23). The event key is
+  in `DEFAULT_EVENT_TYPES`, on unless the user stored it off, including for stored
+  preferences that predate it (INTEG-PREFS-1). \
+  Enforced in: `services/notifications/app/services/event_router.py` (`_render_wiring_refused`, `_WIRING_REFUSAL_CAUSES`, `_RENDERERS`); `services/notifications/app/schemas/preferences.py` (`DEFAULT_EVENT_TYPES`, `with_defaults`) \
+  Pinned by: `services/notifications/tests/test_event_router.py` (`test_wiring_refused_event_tells_the_owner_the_fixed_cause`, `test_wiring_refused_event_reads_any_other_value_as_the_plainest_text`, `test_wiring_refused_text_carries_nothing_but_the_fixed_words`, `test_wiring_refused_without_a_user_id_is_skipped`); `services/notifications/tests/test_preferences.py` (`test_wiring_refused_is_a_default_event_type`, `test_stored_preferences_predating_the_wiring_key_receive_it_on`, `test_explicit_opt_out_of_wiring_refused_is_kept`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_a_wiring_refusal_reaches_its_owner_once_in_app_and_honors_the_opt_out`); `frontend/src/test/pages/SettingsPage.test.tsx` (`shows the wiring refusal event on by default and sends an opt-out explicitly`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
 
 **Out of scope.** When reservations stages each event (`reservations.md`, section 6).
 
@@ -1350,8 +1370,9 @@ kinds on the Settings page.
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`, `listShowsUnread`, `somethingUnread`, `rowsAreObjects`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`, `a list answer holding a row that is %s, while the count read %s, is a failed list read: the bell renders with the panel closed, the panel shows the load error, and a later good answer recovers`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
 - **INTEG-UI-5.** The Settings page shows the in-app toggle, the three outbound toggles
-  (off unless stored on), and one toggle per event kind for the seven kinds notifications
-  renders (`Reservation failed` since #1077), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
+  (off unless stored on), and one toggle per event kind for the eight kinds notifications
+  renders (`Reservation failed` since #1077, `Wiring not set up` for
+  `reservation.wiring_refused`), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
   `Failed to save preferences`. When the preferences read fails, the Notifications
   section shows `Could not load your notification preferences.` with the server's reason
   and Retry, and no toggles and no Save, so a save never replaces the stored choices with
@@ -1361,7 +1382,7 @@ kinds on the Settings page.
   preferences already shown fails, the toggles stay and `Could not refresh your
   notification preferences.` with Retry shows above them. \
   Enforced in: `frontend/src/pages/SettingsPage.tsx` (`SettingsPage`, `EVENT_LABELS`, `OUTBOUND_CHANNELS`, `handleSave`) \
-  Pinned by: `frontend/src/test/pages/SettingsPage.test.tsx` (`shows a loading state then renders all event toggles`, `shows the failed event on by default and sends an opt-out explicitly`, `renders outbound channel toggles defaulting off`, `toggling and saving sends the new payload to the API`, `toasts an error when the save call fails`); `tests/e2e/test_settings_page.py` (`test_settings_event_toggle_round_trip`, `test_settings_email_channel_round_trip`, `test_settings_shows_failed_event_toggle_checked_by_default`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the stored preferences, not the defaults`, `a failed profile load shows its load error instead of loading forever`, `SettingsPage: preferences answered with HTML show the alert and no form or Save`, `SettingsPage: preferences answered with a JSON list show the alert and no form`, `keeps the record on screen and says the refresh failed, with Retry`)
+  Pinned by: `frontend/src/test/pages/SettingsPage.test.tsx` (`shows a loading state then renders all event toggles`, `shows the failed event on by default and sends an opt-out explicitly`, `shows the wiring refusal event on by default and sends an opt-out explicitly`, `renders outbound channel toggles defaulting off`, `toggling and saving sends the new payload to the API`, `toasts an error when the save call fails`); `tests/e2e/test_settings_page.py` (`test_settings_event_toggle_round_trip`, `test_settings_email_channel_round_trip`, `test_settings_shows_failed_event_toggle_checked_by_default`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the stored preferences, not the defaults`, `a failed profile load shows its load error instead of loading forever`, `SettingsPage: preferences answered with HTML show the alert and no form or Save`, `SettingsPage: preferences answered with a JSON list show the alert and no form`, `keeps the record on screen and says the refresh failed, with Retry`)
 - **INTEG-UI-10.** A bell action (Delete, marking a notification read by clicking it, Mark
   all read) that the server refuses or that gets no usable answer says so in the open
   panel, in a `role="alert"` line under its header, and the list and the unread count are

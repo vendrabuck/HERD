@@ -9,11 +9,14 @@ once, a successful create clears the counter, and unrelated reservations are not
 cross-contaminated by another reservation's counter.
 """
 
+import asyncio
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from app.database import Base, engine
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
@@ -45,9 +48,11 @@ async def setup_db():
     # by D3 of the 2026-09-04 fork endpoint-membership fix); reset them around every
     # test so tests do not leak state into each other.
     expiration._fork_backstop_attempts.clear()
+    expiration._fork_backstop_last_asked.clear()
     reservation_service._fork_membership_refused.clear()
     yield
     expiration._fork_backstop_attempts.clear()
+    expiration._fork_backstop_last_asked.clear()
     reservation_service._fork_membership_refused.clear()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
@@ -148,7 +153,9 @@ async def test_different_reservation_unaffected():
     stuck = await _insert_active()
     healthy = await _insert_active()
 
-    async def fake_create(reservation_id, topology_id, created_by=None, member_device_ids=None):
+    async def fake_create(
+        reservation_id, topology_id, created_by=None, member_device_ids=None, **_
+    ):
         return reservation_id == healthy
 
     create = AsyncMock(side_effect=fake_create)
@@ -244,3 +251,109 @@ async def test_membership_refusal_pruned_when_reservation_leaves_active():
         await _backstop_missing_forks(known_fork_ids=set())
 
     assert rid not in reservation_service._fork_membership_refused
+
+
+# --- The cost of one tick is bounded (RES-FORK-14) -----------------------------------
+
+
+def _port_claim() -> reservation_service.ForkMembershipRefused:
+    """What `_create_reservation_fork` raises for cabling's port-claim 409."""
+    detail = {"conflicts": [{"device_id": str(uuid.uuid4()), "port": "p9"}]}
+    return reservation_service._fork_create_refused(httpx.Response(409, json={"detail": detail}))
+
+
+def test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds():
+    assert expiration._FORK_BACKSTOP_BATCH == 5
+    assert expiration._FORK_BACKSTOP_CREATE_DEADLINE_SECONDS == 10.0
+
+
+async def test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn():
+    """Twelve rows and a cabling that fails every create: each tick makes exactly
+    _FORK_BACKSTOP_BATCH calls, one per row with no retry and no backoff, and the
+    rotation asks every row within ceil(12 / 5) = 3 ticks, least recently asked first."""
+    rows = sorted([await _insert_active() for _ in range(12)])
+    create = AsyncMock(side_effect=RuntimeError("cabling down"))
+    sleep = AsyncMock()
+    batch = expiration._FORK_BACKSTOP_BATCH
+    asked_per_tick: list[list[uuid.UUID]] = []
+    with (
+        patch.object(reservation_service, "_create_reservation_fork", create),
+        patch.object(asyncio, "sleep", sleep),
+    ):
+        for _ in range(3):
+            before = create.await_count
+            await _backstop_missing_forks(known_fork_ids=set())
+            asked_per_tick.append([c.args[0] for c in create.await_args_list[before:]])
+
+    sleep.assert_not_awaited()
+    assert [len(tick) for tick in asked_per_tick] == [batch, batch, batch]
+    assert all(len(set(tick)) == len(tick) for tick in asked_per_tick)
+    assert asked_per_tick[0] == rows[:5]
+    assert asked_per_tick[1] == rows[5:10]
+    # The two never asked go first, then the three asked longest ago.
+    assert asked_per_tick[2] == rows[10:] + rows[:3]
+    assert {rid for tick in asked_per_tick for rid in tick} == set(rows)
+    assert expiration._fork_backstop_attempts == {
+        rid: (2 if rid in rows[:3] else 1) for rid in rows
+    }
+
+
+async def test_rows_cabling_keeps_refusing_never_starve_a_new_row():
+    """A full batch of port-claimed rows that cabling refuses every tick is asked again
+    and again, yet a row that starts waiting later is asked on the very next tick."""
+    refused = [await _insert_active() for _ in range(expiration._FORK_BACKSTOP_BATCH)]
+    newcomer_ids: list[uuid.UUID] = []
+
+    async def create(reservation_id, *args, **kwargs):
+        if reservation_id in refused:
+            raise _port_claim()
+        return 1
+
+    with patch.object(reservation_service, "_create_reservation_fork", create):
+        await _backstop_missing_forks(known_fork_ids=set())
+        assert set(expiration._fork_backstop_last_asked) == set(refused)
+        newcomer_ids.append(await _insert_active())
+        asked = AsyncMock(wraps=create)
+        with patch.object(reservation_service, "_create_reservation_fork", asked):
+            await _backstop_missing_forks(known_fork_ids=set())
+
+    first_asked = asked.await_args_list[0].args[0]
+    assert first_asked == newcomer_ids[0]
+    assert asked.await_count == expiration._FORK_BACKSTOP_BATCH
+
+
+@pytest.mark.timeout(60)
+async def test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline(caplog):
+    """A cabling that never answers: every create is cancelled at the deadline, the
+    tick asks only the batch, and it ends within batch * deadline plus one second of
+    scheduling slack (2.25 s), under the 3 s that one wait per row would take."""
+    for _ in range(12):
+        await _insert_active()
+    cancelled = 0
+
+    async def hang(*args, **kwargs):
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+
+    deadline = 0.25
+    with (
+        patch.object(reservation_service, "_create_reservation_fork", hang),
+        patch.object(expiration, "_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS", deadline),
+        caplog.at_level(logging.ERROR, logger="app.services.reservation_service"),
+    ):
+        started = time.monotonic()
+        await _backstop_missing_forks(known_fork_ids=set())
+        elapsed = time.monotonic() - started
+
+    batch = expiration._FORK_BACKSTOP_BATCH
+    assert cancelled == batch
+    assert elapsed < batch * deadline + 1.0
+    failed = [
+        r for r in caplog.records if getattr(r, "action", None) == "reservation_fork_create_failed"
+    ]
+    assert len(failed) == batch
+    assert sorted(expiration._fork_backstop_attempts.values()) == [1] * batch

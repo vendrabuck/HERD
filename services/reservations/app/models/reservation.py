@@ -195,6 +195,24 @@ class Reservation(Base):
     long_running_note: Mapped[str | None] = mapped_column(
         String(LONG_RUNNING_NOTE_MAX_LENGTH), nullable=True
     )
+    # Cabling's last refusal of this reservation's fork create (migration 0025): the
+    # reason HERD did not wire an ACTIVE reservation. Stored by
+    # reservation_service._record_wiring_refusal only, as
+    # {"reason", "ports", "ports_omitted"}: a fixed reason code, the conflicting ports
+    # as validated {device_id, port} pairs (at most WIRING_REFUSAL_MAX_PORTS, the rest
+    # counted in ports_omitted), never cabling's message and never the id of the
+    # booking holding a port. SQL NULL when there is no refusal; `none_as_null=True`
+    # is load-bearing for the same reason as on pending_fork_prune_device_ids.
+    # wiring_refused_at is when the stored value last changed. Both are cleared when a
+    # fork is created or the sweep sees one. The column is mapped as
+    # `wiring_refusal_record` so that `wiring_refusal` can be the answer every
+    # reservation response reads (the property below).
+    wiring_refusal_record: Mapped[dict | None] = mapped_column(
+        "wiring_refusal", JSON(none_as_null=True), nullable=True
+    )
+    wiring_refused_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Devices live in the `reservation_devices` join table (single source of truth).
     # selectin eager-loads them with the parent so reading `device_ids` during async
@@ -222,6 +240,94 @@ class Reservation(Base):
         cascade="all, delete-orphan",
         lazy="selectin",
     )
+
+    @property
+    def wiring_refusal(self) -> dict | None:
+        """The `wiring_refusal` a reservation response carries (RES-FORK-21), built
+        from the stored record by `wiring_refusal_answer`. It knows nothing of the
+        caller: a route that answers another user's reservation withholds it
+        (the calendar's `_withhold_wiring_refusal`)."""
+        return wiring_refusal_answer(
+            self.wiring_refusal_record,
+            self.wiring_refused_at,
+            status=self.status,
+            topology_id=self.topology_id,
+            device_ids=self.device_ids,
+        )
+
+
+# The fork-create refusal reasons a reservation records (RES-FORK-21). Only
+# `port_claimed` is retried by the sweep (RES-FORK-2).
+WIRING_REFUSAL_PORT_CLAIMED = "port_claimed"
+WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION = "device_not_in_reservation"
+WIRING_REFUSAL_OTHER = "other"
+WIRING_REFUSAL_REASONS = (
+    WIRING_REFUSAL_PORT_CLAIMED,
+    WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
+    WIRING_REFUSAL_OTHER,
+)
+
+
+def wiring_refusal_retrying(reason: object, topology_id: uuid.UUID | None) -> bool:
+    """Whether the sweep asks cabling again for a reservation refused for `reason`
+    (RES-FORK-2): a port claim on a reservation with a topology, the rows the sweep's
+    missing-fork backstop reads. The answer's `retrying` and the
+    reservation.wiring_refused event's `retrying` both come from here."""
+    return reason == WIRING_REFUSAL_PORT_CLAIMED and topology_id is not None
+
+
+# The most conflicting ports one record stores; the rest are only counted.
+WIRING_REFUSAL_MAX_PORTS = 50
+# The longest port name a record stores: cabling's own column width for a port
+# (`fork_connections.port_a` and `port_b`, String(255)), so an honest name always fits.
+WIRING_REFUSAL_PORT_MAX_LENGTH = 255
+
+
+def wiring_refusal_answer(
+    record: object,
+    refused_at: datetime | None,
+    *,
+    status: ReservationStatus,
+    topology_id: uuid.UUID | None,
+    device_ids: list[uuid.UUID],
+) -> dict | None:
+    """The answer's `wiring_refusal` for one reservation (RES-FORK-21), or None.
+
+    None unless the reservation is ACTIVE and has a stored record with its time.
+    `ports` names only the stored conflicts on a device in the reservation's own
+    device set as it is now; every other stored conflict (a transit device the owner
+    may not be allowed to see, issue #1008) and every conflict past the stored bound
+    is only counted in `other_ports`. `retrying` is true for a port claim on a
+    reservation with a topology, the rows the sweep's missing-fork backstop retries.
+    A stored value of an unknown shape answers the reason `other` and lists nothing
+    it cannot read.
+    """
+    if status != ReservationStatus.ACTIVE or not isinstance(record, dict) or refused_at is None:
+        return None
+    reason = record.get("reason")
+    if reason not in WIRING_REFUSAL_REASONS:
+        reason = WIRING_REFUSAL_OTHER
+    stored = record.get("ports")
+    stored = stored if isinstance(stored, list) else []
+    own = {str(device_id) for device_id in device_ids}
+    ports = [
+        {"device_id": entry["device_id"], "port": entry["port"]}
+        for entry in stored
+        if isinstance(entry, dict)
+        and isinstance(entry.get("device_id"), str)
+        and entry["device_id"] in own
+        and isinstance(entry.get("port"), str)
+    ]
+    omitted = record.get("ports_omitted")
+    if not isinstance(omitted, int) or isinstance(omitted, bool) or omitted < 0:
+        omitted = 0
+    return {
+        "reason": reason,
+        "retrying": wiring_refusal_retrying(reason, topology_id),
+        "ports": ports,
+        "other_ports": len(stored) - len(ports) + omitted,
+        "refused_at": refused_at,
+    }
 
 
 class ReservationDevice(Base):

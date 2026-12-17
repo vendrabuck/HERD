@@ -10,12 +10,14 @@ import {
   WIRING_ROW_STATUSES_AT_REST,
   newestInFlightSince,
   pollWhileInFlight,
+  reservationDetailInFlightSince,
   reservationInFlight,
   reservationInFlightSince,
   statusPollInterval,
   wiringApplyPending,
   wiringInFlight,
   wiringInFlightSince,
+  wiringRefusalRetryingSince,
 } from "@/lib/statusPolling";
 import type { WiringConnectionStatus, WiringStatusResponse } from "@/types/reservation.types";
 
@@ -211,5 +213,59 @@ describe("the slow rate for work in flight a long time (issue #1331)", () => {
     expect(wiringInFlightSince(pending, { ...context, reservationInFlightSince: NOW }, T0 + 5)).toBe(NOW);
     // Nothing in flight: null.
     expect(wiringInFlightSince(wiring({ last_applied_fork_version: 3 }), context, null)).toBeNull();
+  });
+});
+
+// RES-FORK-21: a wiring refusal the server retries keeps the open reservation
+// refreshing, dated from its refused_at, so its notice goes once it clears.
+describe("a wiring refusal in flight", () => {
+  const REFUSED_AT = "2026-06-15T11:00:00Z";
+  function refused(retrying: unknown, overrides: Record<string, unknown> = {}) {
+    return {
+      ...resv("ACTIVE", PAST, FUTURE),
+      wiring_refusal: {
+        reason: "port_claimed",
+        retrying,
+        ports: [],
+        other_ports: 1,
+        refused_at: REFUSED_AT,
+        ...overrides,
+      } as never,
+    };
+  }
+
+  it("is in flight from refused_at while the server retries", () => {
+    expect(wiringRefusalRetryingSince(refused(true))).toBe(Date.parse(REFUSED_AT));
+    expect(reservationDetailInFlightSince(refused(true), NOW)).toBe(Date.parse(REFUSED_AT));
+  });
+
+  it("is at rest when the server does not retry, or says so in no boolean", () => {
+    expect(wiringRefusalRetryingSince(refused(false))).toBeNull();
+    expect(wiringRefusalRetryingSince(refused("true"))).toBeNull();
+    expect(reservationDetailInFlightSince(refused(false), NOW)).toBeNull();
+  });
+
+  it("is at rest with no refusal, and for a reservation that is not ACTIVE", () => {
+    expect(reservationDetailInFlightSince({ ...resv("ACTIVE", PAST, FUTURE), wiring_refusal: null }, NOW)).toBeNull();
+    expect(reservationDetailInFlightSince(resv("ACTIVE", PAST, FUTURE), NOW)).toBeNull();
+    expect(wiringRefusalRetryingSince({ ...refused(true), status: "COMPLETED" })).toBeNull();
+  });
+
+  it("counts a refused_at that does not parse as recent", () => {
+    expect(wiringRefusalRetryingSince(refused(true, { refused_at: "soon" }))).toBeNaN();
+  });
+
+  it("takes the newer of the refusal and the reservation's own transition", () => {
+    // An ACTIVE reservation past its end is in flight from its end.
+    const ended = { ...refused(true), end_time: "2026-06-15T11:30:00Z" };
+    expect(reservationDetailInFlightSince(ended, NOW)).toBe(Date.parse("2026-06-15T11:30:00Z"));
+  });
+
+  it("slows to the slow rate once the refusal is older than the threshold", () => {
+    const since = wiringRefusalRetryingSince(refused(true))!;
+    expect(statusPollInterval(since, since + 1000)).toBe(STATUS_POLL_INTERVAL_MS);
+    expect(statusPollInterval(since, since + STATUS_POLL_STALE_THRESHOLD_MS + 1)).toBe(
+      STATUS_POLL_SLOW_INTERVAL_MS,
+    );
   });
 });

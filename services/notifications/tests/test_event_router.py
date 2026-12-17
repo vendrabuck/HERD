@@ -364,3 +364,105 @@ async def test_unusable_end_time_still_notifies(event_type, end_time):
     assert len(messages) == 1
     expected = end_time if isinstance(end_time, str) else "unknown end"
     assert expected in messages[0].body
+
+
+# --- reservation.wiring_refused (RES-FORK-23, INTEG-ROUTE-8) --------------------------
+
+_WIRING_RID = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+_STILL = "Reservation 0f1e2d3c is active, but its wiring was not set up: "
+_OPEN_TAB = "Open its Wiring tab to see what to do."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "retrying", "body"),
+    [
+        (
+            "port_claimed",
+            True,
+            _STILL + "a port it needs is in use by another active booking. "
+            "HERD keeps trying in the background.",
+        ),
+        (
+            "port_claimed",
+            False,
+            _STILL + "a port it needs is in use by another active booking. " + _OPEN_TAB,
+        ),
+        (
+            "device_not_in_reservation",
+            False,
+            _STILL + "its topology uses a device that is not in the reservation. " + _OPEN_TAB,
+        ),
+        ("other", False, _STILL + "its topology could not be wired as drawn. " + _OPEN_TAB),
+    ],
+    ids=["port-claimed-retrying", "port-claimed-not-retrying", "device", "other"],
+)
+async def test_wiring_refused_event_tells_the_owner_the_fixed_cause(reason, retrying, body):
+    user_id = _user()
+    event = {
+        "event": "reservation.wiring_refused",
+        "reservation_id": _WIRING_RID,
+        "user_id": user_id,
+        "reason": reason,
+        "retrying": retrying,
+        "event_id": str(uuid.uuid4()),
+    }
+    [msg] = await event_router.build_messages(event)
+    assert str(msg.user_id) == user_id
+    assert msg.event_type == "reservation.wiring_refused"
+    assert msg.title == "Wiring not set up"
+    assert msg.body == body
+    assert msg.data == event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "retrying"),
+    [
+        ("<script>port_claimed</script>", True),
+        (None, True),
+        (["port_claimed"], False),
+        ("port_claimed", "true"),
+        ("port_claimed", 1),
+    ],
+    ids=["unknown-reason", "no-reason", "list-reason", "string-retrying", "integer-retrying"],
+)
+async def test_wiring_refused_event_reads_any_other_value_as_the_plainest_text(reason, retrying):
+    """An unknown reason reads as `other`, and `retrying` counts only as JSON true."""
+    event = {
+        "event": "reservation.wiring_refused",
+        "reservation_id": _WIRING_RID,
+        "user_id": _user(),
+        "reason": reason,
+        "retrying": retrying,
+    }
+    [msg] = await event_router.build_messages(event)
+    expected_cause = (
+        "a port it needs is in use by another active booking. "
+        if reason == "port_claimed"
+        else "its topology could not be wired as drawn. "
+    )
+    assert msg.body == _STILL + expected_cause + _OPEN_TAB
+
+
+@pytest.mark.asyncio
+async def test_wiring_refused_text_carries_nothing_but_the_fixed_words():
+    leak = "eth1 on core-sw-9 held by reservation 7c1d; cabling said 409 password=hunter2"
+    event = {
+        "event": "reservation.wiring_refused",
+        "reservation_id": _WIRING_RID,
+        "user_id": _user(),
+        "reason": "port_claimed",
+        "retrying": True,
+        "ports": [{"device_id": str(uuid.uuid4()), "port": leak}],
+        "detail": leak,
+    }
+    [msg] = await event_router.build_messages(event)
+    assert leak not in msg.title + msg.body
+    assert "eth1" not in msg.body
+
+
+@pytest.mark.asyncio
+async def test_wiring_refused_without_a_user_id_is_skipped():
+    event = {"event": "reservation.wiring_refused", "reservation_id": _WIRING_RID}
+    assert await event_router.build_messages(event) == []
