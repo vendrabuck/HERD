@@ -113,6 +113,40 @@ def _render_failed(event: dict) -> tuple[str, str]:
     )
 
 
+# The cause each fixed reason of reservation.wiring_refused names (RES-FORK-23), the
+# same causes the reservation's Wiring tab gives. A reason not listed reads as `other`.
+_WIRING_REFUSAL_CAUSES = {
+    "port_claimed": "a port it needs is in use by another active booking.",
+    "device_not_in_reservation": "its topology uses a device that is not in the reservation.",
+    "other": "its topology could not be wired as drawn.",
+}
+WIRING_REFUSED_TITLE = "Wiring not set up"
+
+
+def _render_wiring_refused(event: dict) -> tuple[str, str]:
+    """Tell the owner their ACTIVE reservation's wiring was refused (RES-FORK-23).
+
+    Built only from the reservation's short id, the payload's fixed `reason` (one of
+    the three causes; any other value, a non-string included, reads as `other`), and
+    `retrying`, which says HERD keeps trying only for a port claim whose `retrying` is
+    the JSON boolean true, so no port, device, other booking, or upstream text can
+    reach any channel.
+    """
+    reason = event.get("reason")
+    if not isinstance(reason, str) or reason not in _WIRING_REFUSAL_CAUSES:
+        reason = "other"
+    after = (
+        "HERD keeps trying in the background."
+        if reason == "port_claimed" and event.get("retrying") is True
+        else "Open its Wiring tab to see what to do."
+    )
+    cause = _WIRING_REFUSAL_CAUSES[reason]
+    return (
+        WIRING_REFUSED_TITLE,
+        f"{_reservation_label(event)} is active, but its wiring was not set up: {cause} {after}",
+    )
+
+
 def _render_expiring_soon(event: dict) -> tuple[str, str]:
     return (
         "Reservation expiring soon",
@@ -168,6 +202,7 @@ _RENDERERS = {
     "reservation.completed": _render_completed,
     "reservation.failed": _render_failed,
     "reservation.expiring_soon": _render_expiring_soon,
+    "reservation.wiring_refused": _render_wiring_refused,
     "device.health_transition": _render_health_transition,
 }
 

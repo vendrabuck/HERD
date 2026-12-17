@@ -352,13 +352,16 @@ async def get_calendar_reservations(
     Each bound is first converted to the UTC instant it names, a naive value taken as
     UTC (RES-CAL-4), so the span check and the query compare instants whatever offset
     the client wrote; a bound with no UTC equivalent is a 422 before any lookup.
+
+    The only route that answers other users' reservations to a non-admin, so it
+    withholds each one's `wiring_refusal` (RES-FORK-21, `_withhold_wiring_refusal`).
     """
     range_start = _as_utc(range_start, "range_start")
     range_end = _as_utc(range_end, "range_end")
     role = payload.get("role", "user")
+    user_id = uuid.UUID(payload["sub"])
     visible_device_ids = None
     if role not in ("admin", "superadmin"):
-        user_id = uuid.UUID(payload["sub"])
         try:
             visible_device_ids = await _fetch_visible_device_ids_strict(
                 user_id, credentials.credentials
@@ -367,7 +370,7 @@ async def get_calendar_reservations(
             raise HTTPException(status_code=503, detail=CALENDAR_VISIBILITY_UNAVAILABLE) from None
 
     try:
-        return await list_calendar_reservations(
+        reservations = await list_calendar_reservations(
             db,
             range_start=range_start,
             range_end=range_end,
@@ -377,6 +380,25 @@ async def get_calendar_reservations(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    return _withhold_wiring_refusal(
+        [ReservationResponse.model_validate(r) for r in reservations],
+        user_id,
+        is_admin=role in ("admin", "superadmin"),
+    )
+
+
+def _withhold_wiring_refusal(
+    answers: list[ReservationResponse], caller_id: uuid.UUID, *, is_admin: bool
+) -> list[ReservationResponse]:
+    """Null the `wiring_refusal` of every answer the caller does not own, unless the
+    caller is an admin (RES-FORK-21): the refusal is the owner's and an admin's, like
+    the fork itself (RES-FORK-4). Every other route that answers a reservation
+    answers only the owner or an admin."""
+    if not is_admin:
+        for answer in answers:
+            if answer.user_id != caller_id:
+                answer.wiring_refusal = None
+    return answers
 
 
 def _window_conflict_response(exc: WindowConflict) -> JSONResponse:

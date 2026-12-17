@@ -472,6 +472,15 @@ A non-admin sees and books a dynamic template only when its hypervisor names a d
 
 The dynamic template's hypervisor has **Enabled** unticked (issue #1033). Re-enable it under **Admin > Hypervisors**, or book a template on another hypervisor. A booking taken before the hypervisor was disabled stays `PENDING_PROVISION` and fails at the provision timeout; execution logs `dynamic_instance_hypervisor_disabled` for it and creates nothing.
 
+### Wiring tab says `Wiring was not set up.`
+
+When the reservation started, cabling refused to set up its wiring, so it is `ACTIVE` with no wiring. The tab says why:
+
+- A port is in use by another active booking. The tab names each such port on the reservation's own devices and only counts any other port the wiring needs. The tab says "HERD keeps trying in the background.": the expiration sweep asks again on its regular check (at most 5 waiting reservations a check, in turn), and the wiring is set up once the port is free (for example when the other booking ends). The owner's detail modal checks on its own.
+- The topology uses a device that is not in this reservation, or the topology could not be wired as drawn. The tab says "HERD does not keep trying by itself.": the sweep asks once more only after the reservations service restarts. Opening the Wiring tab tries again once, with the reservation's current devices and the topology's latest saved version. Add the missing device with **Edit Resources**, or correct the topology and save it, then open the reservation's Wiring tab again. Or release the reservation and book again; a new booking whose topology uses a device it does not include is refused when it is made, so include every device the topology uses.
+
+While the notice shows, **Edit topology** is disabled: the editor cannot load a fork that was never created. The owner also gets one notification titled "Wiring not set up" for each new refusal (unless they turned it off in **Settings**); a retry that hears the same answer sends nothing more.
+
 ### Reservation stuck in `PENDING`
 
 A `PENDING` reservation activates automatically when its start time passes. If it's past start time and still `PENDING`:
