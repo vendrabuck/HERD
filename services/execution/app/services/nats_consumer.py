@@ -307,7 +307,7 @@ def _wiring_port_decision(
     protected port. Any other refusal means the protected set was not read for the
     switch, so the pass is deferred (ProtectedPortsUnavailable), never guessed."""
     decision = clear_port_operation(
-        action, switch_id, ports, protected=protected, ledger_undo=False
+        action, switch_id, ports, protected=protected, ledger_undo=False, fold_names=False
     )
     if isinstance(decision, PortClearance):
         return decision
@@ -372,7 +372,9 @@ def _wiring_undo_clearance(action: str, switch_id, ports: tuple) -> PortClearanc
     (BB-PROT-4): `disconnect_ports` or `remove_from_vlan` undoing HERD's own change.
     None only for a switch id that is not a UUID, which `_run_driver_with_retry` then
     refuses."""
-    decision = clear_port_operation(action, switch_id, ports, protected=None, ledger_undo=True)
+    decision = clear_port_operation(
+        action, switch_id, ports, protected=None, ledger_undo=True, fold_names=False
+    )
     return decision if isinstance(decision, PortClearance) else None
 
 

@@ -2721,7 +2721,13 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   failing) removes nothing either. The event is delivered again after 1, 5, 15, and 60
   seconds and dead-lettered at the fifth delivery (WIRE-CONSUME-10, WIRE-CONSUME-11);
   after that the next pass of the reservation (a save, or a version gap that forces a
-  full reconcile) or a replay of the dead letter applies it. The terminal teardown never
+  full reconcile) or a replay of the dead letter applies it. Until one of those or the
+  terminal teardown runs, nothing performs the pass's deferred removals: the retry
+  channels select only FAILED rows, and the rows those removals would release are still
+  `ACTIVE`, so the reservation keeps the removed link wired and its Wiring tab shows it
+  live, while cabling, which counts a port as claimed only while an active fork's
+  connection names it, already lets another reservation claim the freed ports. The same
+  holds when the fork read itself fails (issue #2107). The terminal teardown never
   reads, so an ending reservation's removals never wait (WIRE-PROT-6). A failed read is
   not remembered. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `_protected_ports_body`, `ProtectedPortsUnavailable`, `get_protected_ports`) \
@@ -2801,6 +2807,16 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   characters, or holds a NUL. \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_unreleased_ports`, `_require_internal_token`, `UNRELEASED_PORTS_MAX`, `WiringPortRef`) \
   Pinned by: `services/execution/tests/test_unreleased_ports_route.py` (`test_no_ports_or_more_than_two_hundred_is_422`, `test_a_malformed_body_is_422`, `test_the_route_takes_only_the_internal_token`)
+- **WIRE-PROT-10.** Wiring (the reconcile, the membership walk, and both retry channels)
+  compares a port name with a protected one exactly, as the wiring ledger and cabling
+  compare names, and a ledger undo, the teardown's included, compares none
+  (WIRE-PROT-6): inventory lets one device hold `ETH1` and `eth1` as two
+  ports, so a live `eth1` is never left out of a VLAN, refused, or removed because `ETH1`
+  became protected, and `eth1` becoming protected leaves `ETH1` alone. Only the manual
+  paths compare without regard to case or surrounding spaces (CFG-EXEC-19), through the
+  one caller that passes `fold_names=True` to `clear_port_operation`. \
+  Enforced in: `services/execution/app/services/protected_ports.py` (`clear_port_operation`, `port_name_key`); `services/execution/app/services/nats_consumer.py` (`_wiring_port_decision`, `_wiring_undo_clearance`) \
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_membership_walk_compares_port_names_exactly`, `test_a_live_member_is_not_cut_when_its_case_cousin_becomes_protected`, `test_a_retry_compares_port_names_exactly`); `services/execution/tests/test_protected_ports.py` (`test_exact_names_keep_a_case_cousin_of_a_protected_port_apart`); `services/execution/tests/test_protected_port_call_sites.py` (`test_only_the_manual_path_compares_port_names_without_case`)
 
 **Out of scope.** Which ports are protected and the refusal to make a held port shared
 (cabling, `topology.md`); a port's display as "backbone" (BB-PROT-6, a later phase).

@@ -762,8 +762,10 @@ async def _assert_ports_unprotected(
     `remove_from_vlan`, the device's protected ports are read from cabling first, once,
     and the ports the call names (`protected_ports.named_ports`) are judged by
     `clear_port_operation` against that read, never as a ledger undo, so a removal is
-    refused here too: 503 `PROTECTED_PORTS_UNAVAILABLE_DETAIL` when cabling gives no
-    usable answer (`ProtectedPortsUnavailable`, logged by class name); 409
+    refused here too. Names are compared without regard to case or surrounding spaces
+    (`fold_names` True; no other caller asks for it): 503
+    `PROTECTED_PORTS_UNAVAILABLE_DETAIL` when cabling gives no usable answer
+    (`ProtectedPortsUnavailable`, logged by class name); 409
     `PROTECTED_PORT_BUILD_DETAIL` or `PROTECTED_PORT_UNDO_DETAIL` when it names a
     protected port; 422 `PORT_ARGUMENTS_UNJUDGEABLE_DETAIL` when its arguments cannot be
     judged and the device has at least one protected port. On a device with none, any
@@ -785,7 +787,7 @@ async def _assert_ports_unprotected(
         )
         raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
     decision = clear_port_operation(
-        action, device_id, ports, protected=protected, ledger_undo=False
+        action, device_id, ports, protected=protected, ledger_undo=False, fold_names=True
     )
     if isinstance(decision, PortClearance):
         return decision

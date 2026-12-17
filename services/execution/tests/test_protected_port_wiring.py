@@ -315,6 +315,35 @@ async def test_a_cabling_outage_releases_nothing_that_is_live():
     assert [(r.port, r.status) for r in await _rows(L2PortAssignment)] == [("0/0/1", "ACTIVE")]
 
 
+# --- port names in wiring are compared exactly ---------------------------------------
+
+# One switch may hold `ETH1` and `eth1` as two ports: inventory has no rule against it,
+# and the ledger and cabling both compare names exactly. Only the manual path folds case.
+COUSIN_WIRES = [_wire(DUT1, "eth0", SW_L2, "eth1"), _wire(DUT2, "eth0", SW_L2, "ETH1")]
+
+
+@pytest.mark.parametrize("shared, member", [("ETH1", "eth1"), ("eth1", "ETH1")])
+async def test_the_membership_walk_compares_port_names_exactly(shared, member):
+    ctx = _reader(COUSIN_WIRES, _protected({SW_L2: (shared,)}))
+    assert await _derive_l2_memberships(COUSIN_WIRES, ctx) == {(SW_L2, member)}
+
+
+@pytest.mark.parametrize(
+    "shared, driven, status",
+    [("ETH1", [], "ACTIVE"), ("eth1", [("remove_from_vlan", "eth1")], "RELEASED")],
+    ids=["case-cousin-shared", "the-port-itself-shared"],
+)
+async def test_a_live_member_is_not_cut_when_its_case_cousin_becomes_protected(
+    shared, driven, status
+):
+    wires = [_wire(DUT1, "eth0", SW_L2, "eth1")]
+    await _pass(wires)
+    sandbox = _Sandbox()
+    await _pass(wires, _protected({SW_L2: (shared,)}), sandbox=sandbox, version=2)
+    assert [(a, k["port"]) for _d, a, k in sandbox.port_calls()] == driven
+    assert [(r.port, r.status) for r in await _rows(L2PortAssignment)] == [("eth1", status)]
+
+
 # --- BB-PROT-3 in the shared applies (the retry channels' shape) ---------------------
 
 
@@ -580,6 +609,22 @@ async def test_a_retry_drives_a_cross_connect_on_an_ordinary_port(channel):
     assert sandbox.port_calls() == [(SW_L1, "connect_ports", {"port_a": "1/1", "port_b": "1/2"})]
     async with TestSessionLocal() as s:
         assert (await s.get(L1ConnectionAssignment, row_id)).status == "ACTIVE"
+
+
+@pytest.mark.parametrize("channel", ["manual", "tick"])
+@pytest.mark.parametrize(
+    "shared, driven", [("GE1", True), ("ge1", False)], ids=["case-cousin", "itself"]
+)
+async def test_a_retry_compares_port_names_exactly(channel, shared, driven):
+    wires = [_wire(DUT1, "eth0", SW_L1, "ge1", "e1"), _wire(SW_L1, "ge2", DUT2, "eth0", "e1")]
+    row_id = await _seed_failed_l1("ge1", "ge2")
+    sandbox = _Sandbox()
+    await _retry(channel, _reader(wires, _protected({SW_L1: (shared,)})), sandbox)
+    connect = (SW_L1, "connect_ports", {"port_a": "ge1", "port_b": "ge2"})
+    assert sandbox.port_calls() == ([connect] if driven else [])
+    async with TestSessionLocal() as s:
+        row = await s.get(L1ConnectionAssignment, row_id)
+    assert row.status == ("ACTIVE" if driven else "FAILED")
 
 
 @pytest.mark.parametrize("channel", ["manual", "tick"])

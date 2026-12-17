@@ -7,8 +7,9 @@ dry run, and the config-schema read; `_run_sandbox` only by `_run_driver_with_re
 the recipe step; `_drive_run` only by `run_driver_action`. The recipe step, the dry run,
 and the schema read run only fixed actions, none a port action. Only
 `protected_ports` builds a `PortClearance`, a ledger-undo clearance is asked for only by
-the wiring applies, and every `_run_driver_with_retry` call whose action is not a fixed
-non-port action passes a clearance.
+the wiring applies, port names are compared without case (`fold_names=True`) only by the
+manual path's `_assert_ports_unprotected`, and every `_run_driver_with_retry` call whose
+action is not a fixed non-port action passes a clearance.
 
 The table half drives the two choke points with each port action: with no clearance, or
 one for another action, device, or port set, no driver child starts; with the clearance
@@ -248,6 +249,16 @@ def test_only_the_wiring_applies_ask_for_a_ledger_undo_clearance():
     }
 
 
+def test_only_the_manual_path_compares_port_names_without_case():
+    fold_sites = set()
+    for module, fn, call in _calls("clear_port_operation"):
+        fold_names = _argument(call, 99, "fold_names")
+        assert isinstance(fold_names, ast.Constant), (module, fn)
+        if fold_names.value is True:
+            fold_sites.add((module, fn))
+    assert fold_sites == {("services/execution_service.py", "_assert_ports_unprotected")}
+
+
 # The functions that drive a port action through the wiring choke, and the two whose
 # action is a variable that is never a port action (route methods, VLAN definitions).
 PORT_ACTION_DRIVERS = {"_apply_one_port_action", "_apply_one_vlan_action", "_undo_lost_join"}
@@ -302,6 +313,7 @@ def _clearance(action, device=SWITCH, ports=None):
         PORTS[action] if ports is None else ports,
         protected=ProtectedPorts({device: ()}),
         ledger_undo=False,
+        fold_names=False,
     )
     assert isinstance(decision, PortClearance)
     return decision
@@ -423,6 +435,7 @@ def test_a_refusal_is_not_a_clearance():
         ("eth1",),
         protected=ProtectedPorts({SWITCH: ("eth1",)}),
         ledger_undo=False,
+        fold_names=False,
     )
     assert isinstance(decision, PortRefusal)
     assert not hasattr(decision, "admits")

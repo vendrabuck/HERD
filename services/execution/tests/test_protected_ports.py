@@ -76,14 +76,16 @@ PROTECTED = ProtectedPorts({SW: ("trunk1",)})
 @pytest.mark.parametrize("action", ["connect_ports", "add_to_vlan"])
 def test_a_build_on_a_protected_port_is_refused(action):
     decision = clear_port_operation(
-        action, SW, ("eth1", "trunk1"), protected=PROTECTED, ledger_undo=False
+        action, SW, ("eth1", "trunk1"), protected=PROTECTED, ledger_undo=False, fold_names=False
     )
     assert decision == PortRefusal(action, SW, REFUSED_PROTECTED, ("trunk1",))
 
 
 @pytest.mark.parametrize("action", ["connect_ports", "add_to_vlan"])
 def test_a_build_is_refused_even_when_called_a_ledger_undo(action):
-    decision = clear_port_operation(action, SW, ("trunk1",), protected=PROTECTED, ledger_undo=True)
+    decision = clear_port_operation(
+        action, SW, ("trunk1",), protected=PROTECTED, ledger_undo=True, fold_names=False
+    )
     assert isinstance(decision, PortRefusal) and decision.cause == REFUSED_PROTECTED
 
 
@@ -91,7 +93,9 @@ def test_a_build_is_refused_even_when_called_a_ledger_undo(action):
     "action", ["connect_ports", "add_to_vlan", "disconnect_ports", "remove_from_vlan"]
 )
 def test_an_ordinary_port_is_cleared_for_exactly_that_call(action):
-    decision = clear_port_operation(action, SW, ("eth1",), protected=PROTECTED, ledger_undo=False)
+    decision = clear_port_operation(
+        action, SW, ("eth1",), protected=PROTECTED, ledger_undo=False, fold_names=False
+    )
     assert decision == PortClearance(action, SW, frozenset({"eth1"}))
     assert decision.admits(action, SW.upper(), ["eth1"])
     assert not decision.admits(action, SW, ["eth1", "eth2"])
@@ -104,16 +108,20 @@ def test_an_ordinary_port_is_cleared_for_exactly_that_call(action):
 
 @pytest.mark.parametrize("action", ["disconnect_ports", "remove_from_vlan"])
 def test_a_removal_on_a_protected_port_is_refused_unless_it_undoes_the_ledger(action):
-    refused = clear_port_operation(action, SW, ("trunk1",), protected=PROTECTED, ledger_undo=False)
+    refused = clear_port_operation(
+        action, SW, ("trunk1",), protected=PROTECTED, ledger_undo=False, fold_names=False
+    )
     assert refused == PortRefusal(action, SW, REFUSED_PROTECTED, ("trunk1",))
-    cleared = clear_port_operation(action, SW, ("trunk1",), protected=None, ledger_undo=True)
+    cleared = clear_port_operation(
+        action, SW, ("trunk1",), protected=None, ledger_undo=True, fold_names=False
+    )
     assert cleared == PortClearance(action, SW, frozenset({"trunk1"}))
 
 
 @pytest.mark.parametrize("protected", [None, ProtectedPorts({SW2: ()})])
 def test_a_device_not_read_is_unknown_never_unprotected(protected):
     decision = clear_port_operation(
-        "connect_ports", SW, ("eth1",), protected=protected, ledger_undo=False
+        "connect_ports", SW, ("eth1",), protected=protected, ledger_undo=False, fold_names=False
     )
     assert decision == PortRefusal("connect_ports", SW, REFUSED_UNREAD)
 
@@ -121,7 +129,7 @@ def test_a_device_not_read_is_unknown_never_unprotected(protected):
 @pytest.mark.parametrize("ledger_undo", [False, True])
 def test_ports_that_cannot_be_judged_need_the_read(ledger_undo):
     decision = clear_port_operation(
-        "remove_from_vlan", SW, None, protected=None, ledger_undo=ledger_undo
+        "remove_from_vlan", SW, None, protected=None, ledger_undo=ledger_undo, fold_names=False
     )
     assert decision == PortRefusal("remove_from_vlan", SW, REFUSED_UNREAD)
 
@@ -130,7 +138,9 @@ def test_ports_that_cannot_be_judged_need_the_read(ledger_undo):
     "action", ["connect_ports", "add_to_vlan", "disconnect_ports", "remove_from_vlan"]
 )
 def test_ports_that_cannot_be_judged_are_refused_on_a_device_with_a_protected_port(action):
-    decision = clear_port_operation(action, SW, None, protected=PROTECTED, ledger_undo=False)
+    decision = clear_port_operation(
+        action, SW, None, protected=PROTECTED, ledger_undo=False, fold_names=False
+    )
     assert decision == PortRefusal(action, SW, REFUSED_UNJUDGEABLE)
 
 
@@ -139,7 +149,7 @@ def test_ports_that_cannot_be_judged_are_refused_on_a_device_with_a_protected_po
 )
 def test_ports_that_cannot_be_judged_are_cleared_on_a_device_with_none(action):
     decision = clear_port_operation(
-        action, SW, None, protected=ProtectedPorts({SW: ()}), ledger_undo=False
+        action, SW, None, protected=ProtectedPorts({SW: ()}), ledger_undo=False, fold_names=False
     )
     assert decision == PortClearance(action, SW, None)
     assert decision.admits(action, SW, None)
@@ -148,7 +158,12 @@ def test_ports_that_cannot_be_judged_are_cleared_on_a_device_with_none(action):
     assert not decision.admits(action, SW2, None)
     # A clearance for named ports never admits a call whose ports cannot be named.
     named = clear_port_operation(
-        action, SW, ("eth1",), protected=ProtectedPorts({SW: ()}), ledger_undo=False
+        action,
+        SW,
+        ("eth1",),
+        protected=ProtectedPorts({SW: ()}),
+        ledger_undo=False,
+        fold_names=False,
     )
     assert not named.admits(action, SW, None)
 
@@ -156,7 +171,7 @@ def test_ports_that_cannot_be_judged_are_cleared_on_a_device_with_none(action):
 @pytest.mark.parametrize("spelling", ["TRUNK1", " trunk1", "trunk1 ", "Trunk1"])
 def test_a_protected_port_is_matched_without_regard_to_case_or_spaces(spelling):
     decision = clear_port_operation(
-        "add_to_vlan", SW, (spelling,), protected=PROTECTED, ledger_undo=False
+        "add_to_vlan", SW, (spelling,), protected=PROTECTED, ledger_undo=False, fold_names=True
     )
     assert decision == PortRefusal("add_to_vlan", SW, REFUSED_PROTECTED, (spelling,))
 
@@ -164,9 +179,40 @@ def test_a_protected_port_is_matched_without_regard_to_case_or_spaces(spelling):
 def test_the_protected_set_is_matched_without_regard_to_case_too():
     protected = ProtectedPorts({SW: ("Ethernet1",)})
     decision = clear_port_operation(
-        "connect_ports", SW, ("ethernet1", "e2"), protected=protected, ledger_undo=False
+        "connect_ports",
+        SW,
+        ("ethernet1", "e2"),
+        protected=protected,
+        ledger_undo=False,
+        fold_names=True,
     )
     assert decision == PortRefusal("connect_ports", SW, REFUSED_PROTECTED, ("ethernet1",))
+
+
+# A device may hold `ETH1` and `eth1` as two ports (inventory has no rule against it).
+COUSINS = ProtectedPorts({SW: ("ETH1",)})
+
+
+@pytest.mark.parametrize("action", ["connect_ports", "add_to_vlan", "remove_from_vlan"])
+def test_exact_names_keep_a_case_cousin_of_a_protected_port_apart(action):
+    # Wiring's comparison: `eth1` is its own port, `ETH1` is the protected one.
+    cousin = clear_port_operation(
+        action, SW, ("eth1",), protected=COUSINS, ledger_undo=False, fold_names=False
+    )
+    assert cousin == PortClearance(action, SW, frozenset({"eth1"}))
+    shared = clear_port_operation(
+        action, SW, ("ETH1",), protected=COUSINS, ledger_undo=False, fold_names=False
+    )
+    assert shared == PortRefusal(action, SW, REFUSED_PROTECTED, ("ETH1",))
+
+
+@pytest.mark.parametrize("action", ["connect_ports", "add_to_vlan", "remove_from_vlan"])
+def test_folded_names_refuse_a_case_cousin_of_a_protected_port(action):
+    # The manual path's comparison: a typed `eth1` may mean the shared `ETH1`.
+    decision = clear_port_operation(
+        action, SW, ("eth1",), protected=COUSINS, ledger_undo=False, fold_names=True
+    )
+    assert decision == PortRefusal(action, SW, REFUSED_PROTECTED, ("eth1",))
 
 
 @pytest.mark.parametrize("spelling", ["Et1", "trunk1-2", "trunk1,trunk2", "trunk"])
@@ -178,20 +224,22 @@ def test_an_alias_a_range_or_a_list_is_not_recognized(spelling):
         (spelling,),
         protected=ProtectedPorts({SW: ("trunk1", "eth1")}),
         ledger_undo=False,
+        fold_names=True,
     )
     assert isinstance(decision, PortClearance)
 
 
 def test_a_device_id_that_is_not_a_uuid_is_refused():
     decision = clear_port_operation(
-        "connect_ports", "sw-1", ("e1",), protected=None, ledger_undo=True
+        "connect_ports", "sw-1", ("e1",), protected=None, ledger_undo=True, fold_names=False
     )
     assert isinstance(decision, PortRefusal) and decision.cause == REFUSED_UNREAD
 
 
 def test_a_non_port_action_names_no_port_and_is_cleared():
     assert isinstance(
-        clear_port_operation("login", SW, (), protected=None, ledger_undo=False), PortClearance
+        clear_port_operation("login", SW, (), protected=None, ledger_undo=False, fold_names=False),
+        PortClearance,
     )
 
 

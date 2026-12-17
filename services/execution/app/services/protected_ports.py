@@ -148,9 +148,11 @@ class PortRefusal:
 
 
 def port_name_key(port: str) -> str:
-    """The form two port names are compared in: surrounding spaces dropped, case folded,
-    so `ETH1` and ` eth1` name the port `eth1` does. A vendor alias (`Et1` for `eth1`),
-    a range (`eth1-2`), or a list inside one string is not recognized."""
+    """The form the manual path compares two port names in: surrounding spaces dropped,
+    case folded, so `ETH1` and ` eth1` name the port `eth1` does. A vendor alias (`Et1`
+    for `eth1`), a range (`eth1-2`), or a list inside one string is not recognized.
+    Wiring never uses it: its names come verbatim from cabling's connection rows, and
+    inventory lets one device hold `ETH1` and `eth1` as two ports."""
     return port.strip().casefold()
 
 
@@ -161,6 +163,7 @@ def clear_port_operation(
     *,
     protected: ProtectedPorts | None,
     ledger_undo: bool,
+    fold_names: bool,
 ) -> PortClearance | PortRefusal:
     """Decide whether a driver call may run `action` on `device_id` naming `ports`.
 
@@ -174,7 +177,11 @@ def clear_port_operation(
       when the device has at least one protected port, and cleared when it has none:
       no naming can reach a protected port the device does not have.
     - It is refused `protected` when it names a protected port (BB-PROT-3, BB-PROT-4),
-      comparing names by `port_name_key`, and cleared otherwise.
+      and cleared otherwise. With `fold_names` True (only the manual path,
+      `execution_service._assert_ports_unprotected`) names are compared by
+      `port_name_key`; with it False (wiring, the teardown, both retry channels) they are
+      compared exactly, as the wiring ledger and cabling compare them, so a live `eth1`
+      is never refused because `ETH1` on the same device is protected.
     """
     port_tuple = None if ports is None else tuple(ports)
     try:
@@ -192,8 +199,9 @@ def clear_port_operation(
         if held:
             return PortRefusal(action, device, REFUSED_UNJUDGEABLE)
         return PortClearance(action, device, None)
-    held_keys = {port_name_key(port) for port in held}
-    hit = tuple(sorted({port for port in port_tuple if port_name_key(port) in held_keys}))
+    key = port_name_key if fold_names else str
+    held_keys = {key(port) for port in held}
+    hit = tuple(sorted({port for port in port_tuple if key(port) in held_keys}))
     if hit:
         return PortRefusal(action, device, REFUSED_PROTECTED, hit)
     return PortClearance(action, device, frozenset(port_tuple))

@@ -271,6 +271,18 @@ async def test_a_protected_port_is_matched_without_regard_to_case_or_spaces(
     assert driver.sandbox == []
 
 
+@pytest.mark.parametrize("port, code", [("eth1", 409), ("eth2", 201)])
+async def test_a_case_cousin_of_a_protected_port_is_refused_on_the_manual_path(
+    client, cabling, driver, port, code
+):
+    # Wiring keeps `eth1` apart from a protected `ETH1` (WIRE-PROT-10); a person typing a
+    # name here may mean the shared port, so the manual path refuses the cousin.
+    cabling.answer = ("ETH1",)
+    resp = await _execute(client, "add_to_vlan", method_kwargs={"port": port, "vlan_id": 5})
+    assert resp.status_code == code, resp.text
+    assert len(driver.sandbox) == (1 if code == 201 else 0)
+
+
 async def test_a_vendor_alias_of_a_protected_port_is_not_recognized(client, cabling, driver):
     # The stated limit (CFG-EXEC-19): `Et48` is not read as `eth48`.
     resp = await _execute(client, "connect_ports", port_a="Et48", port_b="eth1")

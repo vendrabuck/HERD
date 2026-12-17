@@ -18,6 +18,7 @@ def cleared(action: str, switch_id, *ports: str) -> PortClearance:
         ports,
         protected=ProtectedPorts({str(switch_id): ()}),
         ledger_undo=False,
+        fold_names=False,
     )
     assert isinstance(decision, PortClearance), decision
     return decision
