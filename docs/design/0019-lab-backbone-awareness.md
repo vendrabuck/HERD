@@ -17,7 +17,8 @@ the rules below left open were made there:
 - BB-PATH-2 is built by storing each link's path on the fork version a save, an
   activation, or a device prune writes; a save keeps a link on it while its cables exist,
   whatever the link's edge id, and a fork saved before that keeps its links by its wires on
-  its first save (TOPO-PCHOICE-3);
+  its first save, where rarely one can move (see the limits of `docs/specs/topology.md`)
+  (TOPO-PCHOICE-3);
 - a link BB-PATH-3 leaves with no path is reported by validation as `layer1_path_taken`,
   refuses a fork save with 409 before anything is built, and at activation the other links
   are built and one warning is logged; validation places links in canvas order as such an

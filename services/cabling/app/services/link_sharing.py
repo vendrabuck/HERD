@@ -617,8 +617,20 @@ async def apply_sharing(
     # under them.
     await lock_port_keys(db, chain.ports())
     await lock_sharing_writes(db)
+    # The walk under the keys starts from the cable in memory and reads again only the
+    # cables at driverless devices, so the start cable itself is read again here: gone
+    # (a delete committed meanwhile) or with another value, the chain reads differently.
+    start_now = None
+    if not creating:
+        start_now = (
+            await db.execute(select(Connection.sharing).where(Connection.id == connection.id))
+        ).scalar_one_or_none()
     again = await walk_chain_cached(db, connection, chain.device_types, chain.unknown_devices)
-    if again is None or [c.id for c in again.cables] != chain.cable_ids:
+    if (
+        (not creating and start_now != connection.sharing)
+        or again is None
+        or [c.id for c in again.cables] != chain.cable_ids
+    ):
         raise HTTPException(
             status_code=409,
             detail={"error": "sharing_chain_changed", "message": CHAIN_CHANGED_MESSAGE},
