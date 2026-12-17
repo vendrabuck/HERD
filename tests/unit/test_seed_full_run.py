@@ -5,7 +5,9 @@ population in memory and reports it with every id replaced by a name, so these
 tests compare what two runs CREATED, not the order they created it in:
 
 - the population is the one the serial seed before issue #1307 created (its
-  digest on this fake is pinned) and the documented one (1,050 seed accounts
+  digest on this fake is pinned, each canvas line compared by its nodes and its
+  layer, since the seed now writes the editor's line shape, which is pinned on its
+  own) and the documented one (1,050 seed accounts
   with 50 admins, 1,067 devices plus the three ACL fixtures, the 5,495 L1 and
   1,441 L2 connections the one-request-per-row seed created, 60 topologies, the
   five groups and their memberships);
@@ -116,18 +118,77 @@ def test_the_full_run_creates_the_documented_population(clean_state):
 
 # The sha256 of `json.dumps(state, sort_keys=True)` for one clean run, as the
 # serial, one-request-per-row seed of main 2fefff6a (before issue #1307) produced it
-# on this same fake. To derive it again after a change to seed_fake_stack.py, run
-# that commit's seedtools (`git archive 2fefff6a seedtools`) against FakeStack and
-# hash its state the same way; never derive it from the seed under test. That seed
-# set no template icon, so the state's `template_icons` is left out of the hash; the
-# icons are pinned in tests/unit/test_seed_icons.py.
-SERIAL_SEED_STATE_SHA256 = "358e01176662c545922a17eff9d14c4849447048fa757251d21dfda21acc5808"
+# on this same fake, with each canvas line reduced to `_line_identity`. To derive it
+# again after a change to seed_fake_stack.py, run that commit's seedtools
+# (`git archive 2fefff6a seedtools`) against FakeStack and hash its state the same way
+# (`_hashed`); never derive it from the seed under test. That seed set no template
+# icon, so the state's `template_icons` is left out of the hash; the icons are pinned
+# in tests/unit/test_seed_icons.py. It wrote each line with only its layer (and
+# `isProposal: false`), and the seed now writes the editor's shape, so the digest
+# compares which lines join which nodes on which layer, and
+# `test_every_seeded_line_has_the_editor_shape` pins the shape.
+SERIAL_SEED_STATE_SHA256 = "a8f4d3d7433669dcf78afc8c13021eb9438878ef1c9595b5dce6e08150eec08e"
+
+
+def _line_identity(edge: dict) -> dict:
+    """A canvas line as the digest compares it: its two nodes and its layer (the
+    fake's state already drops every `id` key, a line's and a node's included)."""
+    return {k: edge.get(k) for k in ("source", "target")} | {
+        "layer": (edge.get("data") or {}).get("layer")
+    }
+
+
+def _hashed(state: dict) -> dict:
+    def topology(entry: str) -> str:
+        row = json.loads(entry)
+        canvas = row.get("canvas_data")
+        if canvas:
+            canvas["edges"] = [_line_identity(e) for e in canvas.get("edges") or []]
+        return json.dumps(row, sort_keys=True)
+
+    hashed = {k: v for k, v in state.items() if k != "template_icons"}
+    hashed["topologies"] = sorted(topology(e) for e in state["topologies"])
+    return hashed
 
 
 def test_the_population_is_the_one_the_serial_seed_created(clean_state):
-    hashed = {k: v for k, v in clean_state.items() if k != "template_icons"}
-    digest = hashlib.sha256(json.dumps(hashed, sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(_hashed(clean_state), sort_keys=True).encode()).hexdigest()
     assert digest == SERIAL_SEED_STATE_SHA256
+
+
+_SIDES = {"right": "left", "left": "right", "bottom": "top", "top": "bottom"}
+
+
+def test_every_seeded_line_has_the_editor_shape(seeded):
+    """Every line `make seed` stores is the editor's (seedtools.topologies.layer_edge):
+    type layerEdge, a handle on each node's facing side, and data holding only the
+    layer and an unresolved pathValid. Without the type the editor draws a plain grey
+    line with no layer badge or hop label."""
+    lines = 0
+    for topology in seeded.stack.topologies.values():
+        canvas = topology.get("canvas_data") or {}
+        at = {n["id"]: n["position"] for n in canvas.get("nodes") or []}
+        for edge in canvas.get("edges") or []:
+            lines += 1
+            assert edge["type"] == "layerEdge", edge
+            assert set(edge) == {
+                "id",
+                "source",
+                "target",
+                "sourceHandle",
+                "targetHandle",
+                "type",
+                "data",
+            }, edge
+            assert set(edge["data"]) == {"layer", "pathValid"} and edge["data"]["pathValid"] is None
+            assert _SIDES[edge["sourceHandle"]] == edge["targetHandle"], edge
+            dx = at[edge["target"]]["x"] - at[edge["source"]]["x"]
+            dy = at[edge["target"]]["y"] - at[edge["source"]]["y"]
+            if abs(dx) > abs(dy):
+                assert edge["sourceHandle"] == ("right" if dx > 0 else "left"), edge
+            else:
+                assert edge["sourceHandle"] == ("bottom" if dy >= 0 else "top"), edge
+    assert lines > 100
 
 
 def test_the_user_pool_width_does_not_change_the_population(monkeypatch, clean_state):

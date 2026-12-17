@@ -78,6 +78,7 @@ import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConn
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT } from "@/lib/forkLoad";
+import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
 const realSetTimeout = globalThis.setTimeout;
@@ -602,6 +603,87 @@ describe("TopologyEditorPage live-edit fork mode", () => {
       expect(body.edges).toHaveLength(1);
       for (const key of ["selected", "animated", "style", "zIndex"]) expect(body.edges[0]).not.toHaveProperty(key);
     }
+  });
+
+  // Opening live edit writes nothing: the pathfind answer the page stores on
+  // each line after the load is not an edit, so no draft PUT follows it, and
+  // the first PUT is the one a real edit sends. The stored line is in the
+  // shape a seed writes it (no `type`, no path answer), so the canvas the
+  // editor holds after the load differs from the stored one.
+  function seededLineFork() {
+    const line = {
+      id: "e-seeded",
+      source: "fork-node",
+      target: "fork-node-2",
+      data: { layer: "L1", source_port_name: "eth1", target_port_name: "eth2" },
+    };
+    return makeFork({
+      canvas_data: {
+        nodes: [forkNode("fork-node", "d-fork"), forkNode("fork-node-2", "d-fork-2")],
+        edges: [line],
+        selectedEdgeLayer: "L2",
+      },
+    });
+  }
+
+  function seededLineHandlers(draftBodies: Array<{ edges: Record<string, unknown>[] }>) {
+    return [
+      ...baseHandlers(seededLineFork(), { ...RESERVATION, device_ids: ["d-fork", "d-fork-2"] }),
+      http.post("/api/cabling/pathfind/batch", () =>
+        HttpResponse.json({ results: [{ reachable: true, hop_count: 3, paths: [] }] }),
+      ),
+      http.put(`/api/reservations/${RES_ID}/fork/canvas`, async ({ request }) => {
+        draftBodies.push(((await request.json()) as { canvas_data: (typeof draftBodies)[number] }).canvas_data);
+        return HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: null });
+      }),
+    ];
+  }
+
+  async function waitForPathAnswer() {
+    await waitFor(() =>
+      expect(useTopologyStore.getState().edges.find((e) => e.id === "e-seeded")?.data).toMatchObject({
+        pathValid: true,
+        pathHopCount: 3,
+      }),
+    );
+  }
+
+  it("opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one", async () => {
+    const draftBodies: Array<{ edges: Record<string, unknown>[] }> = [];
+    server.use(...seededLineHandlers(draftBodies));
+
+    renderPage();
+    await waitForCanvasReady();
+    await waitForPathAnswer();
+    await act(() => new Promise((resolve) => realSetTimeout(resolve, FORK_AUTOSAVE_DELAY_MS + 500)));
+    expect(draftBodies).toHaveLength(0);
+
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([
+          { id: "fork-node", type: "position", position: { x: 40, y: 40 }, dragging: false },
+        ]),
+      ),
+    );
+    await waitFor(() => expect(draftBodies).toHaveLength(1), { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 });
+    await act(() => new Promise((resolve) => realSetTimeout(resolve, FORK_AUTOSAVE_DELAY_MS + 500)));
+    expect(draftBodies).toHaveLength(1);
+    // The PUT carries the canvas whole, the line's path answer included.
+    expect(draftBodies[0].edges).toEqual([
+      expect.objectContaining({ id: "e-seeded", data: expect.objectContaining({ pathValid: true, pathHopCount: 3 }) }),
+    ]);
+  }, 15000);
+
+  it("leaving live edit after the path answers landed, with no edit, sends no draft PUT", async () => {
+    const draftBodies: Array<{ edges: Record<string, unknown>[] }> = [];
+    server.use(...seededLineHandlers(draftBodies));
+
+    const { unmount } = renderPage();
+    await waitForCanvasReady();
+    await waitForPathAnswer();
+    unmount();
+    await act(() => new Promise((resolve) => realSetTimeout(resolve, 200)));
+    expect(draftBodies).toHaveLength(0);
   });
 
   it("PATCH-adds a newly drawn device to the reservation BEFORE saving the fork (issue #701)", async () => {
