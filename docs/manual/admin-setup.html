@@ -127,30 +127,27 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal">
-              <div class="mhead"><h2>Upload Driver</h2><span class="x">&times;</span></div>
-              <div class="mbody">
-                <div class="hd-field"><label class="hd-label">Name</label><div class="hd-input" data-anno="1" data-anno-pin="r" data-anno-arrow>juniper-fw-mgmt</div></div>
-                <div class="hd-field"><label class="hd-label">Description</label><div class="hd-input" style="min-height:52px;color:var(--gray-500);">Juniper firewall management access</div></div>
-                <div class="hd-field"><label class="hd-label">Connection Type</label><div class="hd-select" data-anno="2" data-anno-pin="r" data-anno-arrow>Management</div></div>
-                <div class="hd-field"><label class="hd-label">File (.zip or .tar.gz)</label><div style="font-size:13px;color:var(--gray-500);white-space:nowrap;" data-anno="3" data-anno-pin="r" data-anno-arrow><span class="hd-btn secondary sm">Choose File</span> juniper-fw-mgmt.tar.gz</div></div>
-              </div>
-              <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Upload</span></div>
-            </div>
-          </div></div>
+        <!-- shot:admin-setup/driver-upload:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-setup/driver-upload.png" width="576" height="540" alt="The Upload Driver dialog with a name, a description, and the Management connection type filled in, the file picker, and the Cancel and Upload buttons." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:15.45%;top:25.65%;width:69.1%;height:7.04%" data-anno="1" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:59.72%;width:69.1%;height:6.67%" data-anno="2" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:73.8%;width:46.01%;height:5.19%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:71.29%;top:83.43%;width:13.26%;height:6.67%" data-anno="4" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-setup/driver-upload.png">Open the full-size image</a>
+        <!-- shot:admin-setup/driver-upload:end -->
       </div>
-      <p class="shotcap"><b>The driver upload dialog.</b></p>
+      <p class="shotcap"><b>The driver upload dialog</b>, filled in with a sample name, description, and connection type before a package is chosen.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Name.</b> Unique and descriptive, for example <code>juniper-fw-mgmt</code>. Templates reference it by this name. <b>Description</b> below it is optional.</li>
-      <li><b>Connection Type.</b> The big decision: <code>Management</code> for DUTs you reserve, <code>Layer 1 Switch</code>, <code>Layer 2 Switch</code>, or <code>Layer 3 Switch</code> for infrastructure, or <code>Hypervisor</code> for a dynamic-resources recipe driver.</li>
-      <li><b>The package.</b> A <code>.zip</code> or <code>.tar.gz</code>, at most 10 MB (<code>DRIVER_MAX_SIZE_BYTES</code>), with <code>driver.py</code> and <code>driver_metadata.json</code> at the archive's root. At upload HERD checks the file type, the size, and the archive's limits, and reads <code>driver_metadata.json</code> for the capabilities it declares; the driver code itself first runs when a device uses it.</li>
-      <li><b>Upload.</b> Stored locally (or in object storage if configured).</li>
+      <li><b>Name.</b> Unique and descriptive, for example <code>juniper-fw-mgmt</code>; templates reference the driver by this name.</li>
+      <li><b>Connection Type.</b> <code>Management</code> for DUTs you reserve, <code>Layer 1 Switch</code>, <code>Layer 2 Switch</code>, or <code>Layer 3 Switch</code> for infrastructure, or <code>Hypervisor</code> for a dynamic-resources recipe driver.</li>
+      <li><b>File (.zip or .tar.gz).</b> The driver package, at most 10 MB, with <code>driver.py</code> and <code>driver_metadata.json</code> at the archive's root.</li>
+      <li><b>Upload.</b> Stores the package, locally or in object storage if configured.</li>
     </ol>
+    <p><b>Description</b> is optional. The size limit is <code>DRIVER_MAX_SIZE_BYTES</code>. At upload HERD checks the file type, the size, and the archive's limits, and reads <code>driver_metadata.json</code> for the capabilities it declares; the driver code itself first runs when a device uses it.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
@@ -185,36 +182,25 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal wide">
-              <div class="mhead"><h2>Add or Remove Devices</h2><span class="x" data-anno="3" data-anno-pin="l" data-anno-arrow>&times;</span></div>
-              <div class="mbody">
-                <div class="hd-transfer">
-                  <div class="hd-tlist"><div class="tlh">Available Devices</div>
-                    <div class="tli"><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;background:var(--blue-600);flex:none;"></span>traffic-gen-03 <span style="color:var(--gray-400);font-size:11px;">Ixia XM2</span></div>
-                    <div class="tli"><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;flex:none;"></span>client-sw-22 <span style="color:var(--gray-400);font-size:11px;">EX2300</span></div>
-                  </div>
-                  <div class="hd-xfer" data-anno="1" data-anno-pin="t" data-anno-arrow><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg></span><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></span></div>
-                  <div class="hd-tlist" data-anno="2" data-anno-pin="r" data-anno-arrow><div class="tlh">Group Devices</div>
-                    <div class="tli"><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;flex:none;"></span>fw-edge-01 <span style="color:var(--gray-400);font-size:11px;">PA-3220</span></div>
-                    <div class="tli"><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;flex:none;"></span>fw-edge-02 <span style="color:var(--gray-400);font-size:11px;">PA-3220</span></div>
-                    <div class="tli"><span style="width:13px;height:13px;border:1px solid var(--gray-300);border-radius:3px;flex:none;"></span>leaf-sw-09 <span style="color:var(--gray-400);font-size:11px;">EX2300</span></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div></div>
+        <!-- shot:admin-setup/device-group-devices:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-setup/device-group-devices.png" width="896" height="488" alt="The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, the two arrow buttons in the middle, and the Group Devices list on the right holding the group&#x27;s three devices, each list with its own search box and count." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:48.21%;top:49.28%;width:3.57%;height:6.15%" data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:53.12%;top:23.36%;width:36.94%;height:65.78%" data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:87.87%;top:10.04%;width:2.2%;height:4.1%" data-anno="3" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-setup/device-group-devices.png">Open the full-size image</a>
+        <!-- shot:admin-setup/device-group-devices:end -->
       </div>
-      <p class="shotcap"><b>Adding devices to a device group.</b> Tick devices on one side, then click the arrow toward the other side.</p>
+      <p class="shotcap"><b>Adding devices to a device group.</b> The group's devices are on the right; one available device is ticked, which makes the right arrow active.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The arrows.</b> Tick one or more devices (each list has its own search box), then click the right arrow to add them to the group or the left arrow to take them out. Each click is saved at once and a toast reports it, for example "2 device(s) added".</li>
-      <li><b>Group Devices.</b> The group's members, each with its template's name. Adding a device to any group takes it out of <code>No Pool</code>. A device can live in several groups at once.</li>
-      <li><b>Close.</b> The dialog has no Save button: every move is already stored, so close it when you are done. The group exists; now grant access to it (next step).</li>
+      <li><b>The arrows.</b> Click the right arrow to add the ticked devices to the group, or the left arrow to take ticked group devices out. Each click is saved at once.</li>
+      <li><b>Group Devices.</b> The group's members, each with its template's name; each list has its own search box and a count.</li>
+      <li><b>Close.</b> The dialog has no Save button, because every move is already stored.</li>
     </ol>
+    <p>A toast reports each move, for example "2 device(s) added". Adding a device to any group takes it out of <code>No Pool</code>, and a device can live in several groups at once. Close the dialog when you are done: the group exists, and the next step grants access to it.</p>
     <p>User groups work the same way: <b>Administration</b>, then <b>User Groups</b>, <b>Create User Group</b>, a name, <b>Create</b>; then move people between <b>Available Users</b> and <b>Members</b> on the group's page, where each move is saved at once. New registrations auto-join <code>Not Grouped</code> until you move them. Anyone can list group names, which pickers and grants need, but opening a group to see its members and their emails is admin-only.</p>
 
     <p class="sectitle" id="users">Users and profiles</p>
@@ -239,37 +225,32 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal">
-              <div class="mhead"><h2>Register Hypervisor</h2><span class="x">&times;</span></div>
-              <div class="mbody">
-                <div class="hd-field"><label class="hd-label">Name</label><div class="hd-input">pve-lab-1</div></div>
-                <div class="hd-field"><label class="hd-label">Endpoint</label><div class="hd-input" data-anno="1" data-anno-pin="r" data-anno-arrow style="font-family:var(--font-mono);font-size:13px;">https://proxmox.example.local:8006</div></div>
-                <div class="hd-row2">
-                  <div class="hd-field"><label class="hd-label">Hypervisor Type</label><div class="hd-input" data-anno="2" data-anno-pin="b" data-anno-arrow>proxmox</div></div>
-                  <div class="hd-field"><label class="hd-label">Secret</label><div class="hd-select" data-anno="3" data-anno-pin="b" data-anno-arrow>pve-api-token (api_key)</div></div>
-                </div>
-                <div class="hd-field"><label class="hd-label">Bookable by device group</label><div class="hd-select" data-anno="5" data-anno-pin="l" data-anno-arrow>Admins only</div><div style="font-size:11px;color:var(--gray-500);margin-top:4px;">Users whose user groups have a permission on this device group can see and book the dynamic templates that use this hypervisor. Admins can always book them.</div></div>
-                <label style="display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--gray-700);"><span style="width:16px;height:16px;border-radius:4px;background:var(--blue-600);display:inline-flex;align-items:center;justify-content:center;"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="m5 13 4 4L19 7"/></svg></span> <span data-anno="6" data-anno-pin="r" data-anno-arrow>Enabled</span></label>
-                <div style="font-size:11px;color:var(--gray-500);margin-top:4px;">While disabled, bookings of this hypervisor's dynamic templates are refused and no new instances are created on it. Instances that already exist are still torn down.</div>
-              </div>
-              <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Register</span></div>
-            </div>
-          </div></div>
+        <!-- shot:admin-setup/hypervisor-register:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-setup/hypervisor-register.png" width="576" height="848" alt="The Register Hypervisor dialog with a name, an endpoint URL, the hypervisor type proxmox, and a secret filled in, the Bookable by device group list on Admins only, the Enabled box ticked, and the Cancel and Register buttons." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:15.45%;top:38.03%;width:69.1%;height:4.48%" data-anno="1" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:47.23%;width:69.1%;height:4.48%" data-anno="2" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:56.43%;width:69.1%;height:4.25%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:69.94%;top:89.45%;width:14.61%;height:4.25%" data-anno="4" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:65.39%;width:69.1%;height:4.25%" data-anno="5" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:15.45%;top:77.89%;width:2.78%;height:1.89%" data-anno="6" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-setup/hypervisor-register.png">Open the full-size image</a>
+        <!-- shot:admin-setup/hypervisor-register:end -->
       </div>
-      <p class="shotcap"><b>Registering a hypervisor</b> (Administration &rarr; Hypervisors). It joins the table with its type, endpoint, secret, a <b>Bookable by</b> column, and an <b>Enabled</b> column that reads Yes or No.</p>
+      <p class="shotcap"><b>Registering a hypervisor</b> (Administration, then Hypervisors, then <b>Register Hypervisor</b>), filled in with sample values. Once registered it joins the table with its type, endpoint, secret, a <b>Bookable by</b> column, and an <b>Enabled</b> column that reads Yes or No.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Endpoint.</b> The hypervisor's API URL. HERD's recipe driver talks to this, not to individual VMs.</li>
       <li><b>Hypervisor Type.</b> Free text matched by the recipe driver: <code>proxmox</code>, <code>vsphere</code>, <code>libvirt</code>, and so on.</li>
-      <li><b>Secret.</b> Credentials, referenced from the secrets store. Create the secret first (Administration, then Secrets; see <a href="#secrets">Secrets</a>), or this list is empty.</li>
-      <li><b>Register.</b> Deleting later fails while any template references it, same as drivers. It also fails while HERD still tracks an instance on the hypervisor, one being created or one whose teardown has not finished, even when the instance's template now names another hypervisor: the message starts "Cannot delete hypervisor: execution still tracks an instance on it". End the reservations that use it, wait for their teardown to finish, then delete again.</li>
-      <li><b>Bookable by device group.</b> <b>Admins only</b> (the default) or one of your device groups. With a group chosen, users whose user groups hold a permission on that group can see and book the dynamic templates that use this hypervisor; admins can always book them. To everyone else a template on the hypervisor is hidden and answers exactly like an unknown one. Every hypervisor that existed before 0.7.0 starts as Admins only until you assign a group.</li>
-      <li><b>Enabled.</b> While unticked, a booking of a template on this hypervisor is refused with a 422 naming the hypervisor, and execution creates no instance on it for a booking taken earlier. Instances that already exist are still torn down.</li>
+      <li><b>Secret.</b> Credentials from the secrets store, listed by name and type. Create the secret first (Administration, then Secrets; see <a href="#secrets">Secrets</a>), or the list offers nothing to pick.</li>
+      <li><b>Register.</b> Saves the hypervisor. Deleting it later has limits, described below.</li>
+      <li><b>Bookable by device group.</b> <b>Admins only</b> (the default) or one of your device groups; users with a permission on that group may then see and book the dynamic templates on this hypervisor.</li>
+      <li><b>Enabled.</b> While unticked, a booking of a template on this hypervisor is refused, and execution creates no instance on it for a booking taken earlier.</li>
     </ol>
+    <p>With a device group chosen under <b>Bookable by device group</b>, users whose user groups hold a permission on that group can see and book the dynamic templates that use this hypervisor; admins can always book them. To everyone else a template on the hypervisor is hidden and answers exactly like an unknown one. Every hypervisor that existed before 0.7.0 starts as Admins only until you assign a group. A booking refused because the hypervisor is disabled gets a 422 naming the hypervisor; instances that already exist on a disabled hypervisor are still torn down.</p>
+    <p>Deleting a hypervisor fails while any template references it, the same as drivers. It also fails while HERD still tracks an instance on the hypervisor, one being created or one whose teardown has not finished, even when the instance's template now names another hypervisor: the message starts "Cannot delete hypervisor: execution still tracks an instance on it". End the reservations that use it, wait for their teardown to finish, then delete again.</p>
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
@@ -280,26 +261,23 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div style="padding:20px;background:var(--gray-100);">
-            <div class="hd-card" style="max-width:560px;margin:0 auto;padding:16px;">
-              <div class="hd-row2">
-                <div class="hd-field"><label class="hd-label">Name</label><div class="hd-input">client-vm</div></div>
-                <div class="hd-field"><label class="hd-label">Type</label><div class="hd-select" data-anno="1" data-anno-pin="r" data-anno-arrow>Dynamic (Hypervisor)</div></div>
-              </div>
-              <div class="hd-field"><label class="hd-label">Recipe Driver</label><div class="hd-select" data-anno="2" data-anno-pin="r" data-anno-arrow>mock_hypervisor (Hypervisor)</div></div>
-              <div class="hd-field" style="margin-bottom:0;"><label class="hd-label">Hypervisor</label><div class="hd-select" data-anno="3" data-anno-pin="r" data-anno-arrow>pve-lab-1 (proxmox)</div></div>
-            </div>
-          </div></div>
+        <!-- shot:admin-setup/dynamic-template:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-setup/dynamic-template.png" width="896" height="441" alt="The top of the template editor for the dynamic template client-vm: Name, Type locked on Dynamic (Hypervisor), Icon, the Exclusive box, Recipe Driver, Hypervisor, and Description." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:35.45%;top:14.81%;width:29.09%;height:8.16%" data-anno="1" data-anno-pin="b" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:4.58%;top:41.11%;width:90.85%;height:8.16%" data-anno="2" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:4.58%;top:58.34%;width:90.85%;height:8.16%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="4" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-setup/dynamic-template.png">Open the full-size image</a>
+        <!-- shot:admin-setup/dynamic-template:end -->
       </div>
-      <p class="shotcap"><b>A dynamic template in the editor.</b> Type is locked after creation; driver and hypervisor stay editable.</p>
+      <p class="shotcap"><b>A dynamic template in the editor.</b> The sample template <code>client-vm</code> after <b>Edit</b>: Type is locked, and Recipe Driver and Hypervisor can be changed only while the template has no instances (below).</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Type: Dynamic (Hypervisor).</b> Chosen at creation and locked from then on. The Driver label switches to Recipe Driver and a Hypervisor field appears.</li>
-      <li><b>Recipe Driver.</b> Only <code>Hypervisor</code>-type drivers are listed here (device drivers are filtered out, and vice versa).</li>
-      <li><b>Hypervisor.</b> Which registered hypervisor the instances are created on. Both fields are required to save.</li>
+      <li><b>Type: Dynamic (Hypervisor).</b> Chosen at creation and locked from then on. It renames the Driver field to Recipe Driver and adds the Hypervisor field.</li>
+      <li><b>Recipe Driver.</b> Only <code>Hypervisor</code>-type drivers are listed here, each with its connection type; a device template's list leaves them out.</li>
+      <li><b>Hypervisor.</b> Which registered hypervisor the instances are created on, listed with its type. Both fields are required to save.</li>
     </ol>
     <p>While a dynamic template has instances, its Recipe Driver and its Hypervisor cannot be changed, and neither the template nor its hypervisor can be deleted. That holds from the moment HERD starts creating an instance until its teardown has finished, even when no instance device shows in Inventory. While instance devices of the template exist, none of its password fields can be removed, renamed, or retyped either. A save or delete that does one of these is refused, and the message says why: while instance devices exist it says to wait for those instances to be torn down, or end the reservations that hold them, then edit the template; while an instance is still being created or torn down it says execution still tracks an instance of the template (one being created, or one whose teardown has not finished). Adding a field, editing any other field, and changing a password field's label or default still work. A template import is refused the same way. If HERD cannot check, the change is refused with "The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers"; "Another change to this template or hypervisor is in progress; nothing was changed. Try again" means two such changes met; try again.</p>
 
@@ -313,46 +291,23 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/admin/about</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top"><span class="brand" style="white-space:nowrap;">HERD <span style="font-size:11px;font-weight:400;color:var(--chrome-fg-muted);white-space:nowrap;">v0.8.0</span></span><span class="nav"><a>Inventory</a><a>Topology</a><a>Reservations</a><a class="active">Administration</a></span><span class="grow"></span><span class="right"><span class="u">admin</span></span></div>
-            <div class="hd-body">
-              <div class="hd-h1" style="justify-content:space-between;">About <span class="hd-btn secondary sm" style="background:#fff;border-color:var(--gray-300);" data-anno="1" data-anno-pin="l" data-anno-arrow>Refresh</span></div>
-              <div class="hd-card" style="padding:14px 16px;margin-bottom:18px;">
-                <div style="font-size:14px;font-weight:600;color:var(--gray-900);margin-bottom:10px;">Frontend</div>
-                <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;font-size:13px;">
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Version</div><div style="font-weight:500;color:var(--gray-900);">0.8.0</div></div>
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build</div><div class="mono" style="font-size:12px;color:var(--gray-900);">v0.8.0</div></div>
-                  <div><div style="font-size:11px;text-transform:uppercase;color:var(--gray-500);margin-bottom:3px;">Build date</div><div style="font-weight:500;color:var(--gray-900);">2026-12-12 02:50 UTC</div></div>
-                </div>
-              </div>
-              <div style="font-size:14px;font-weight:600;color:var(--gray-900);margin-bottom:10px;">Services</div>
-              <div class="hd-card"><div style="overflow-x:auto;">
-                <table class="hd-table" style="min-width:560px;">
-                  <thead><tr><th>Service</th><th>Version</th><th>Build</th><th>Build date</th><th>Status</th></tr></thead>
-                  <tbody>
-                    <tr><td class="name">ACL</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr style="background:#fffbeb;" data-anno="2" data-anno-pin="l" data-anno-arrow><td class="name">AI Orchestrator</td><td>0.7.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td class="mono">v0.7.0 <span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:#fef3c7;color:#92400e;">differs</span></td><td>2026-11-08 18:20 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr><td class="name">Auth</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr data-anno="3" data-anno-pin="r" data-anno-arrow><td class="name">Cabling</td><td style="color:var(--gray-400)">-</td><td style="color:var(--gray-400)">-</td><td style="color:var(--gray-400)">-</td><td><span style="font-size:12px;font-weight:500;color:#dc2626;">unreachable</span></td></tr>
-                    <tr><td class="name">Config</td><td>0.8.0</td><td class="mono">v0.8.0</td><td>2026-12-12 02:50 UTC</td><td><span style="font-size:12px;font-weight:500;color:#15803d;">reachable</span></td></tr>
-                    <tr><td class="name" style="color:var(--gray-400);">7 more rows</td><td></td><td></td><td></td><td></td></tr>
-                  </tbody>
-                </table>
-              </div></div>
-            </div>
-          </div>
+        <!-- shot:admin-setup/about:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-setup/about.png" width="1000" height="922" alt="The About page: its heading and Refresh button, the Frontend card with version, build, and build date, and the Services table with one row per service, each reading reachable." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:87.1%;top:3.47%;width:10.5%;height:4.12%" data-anno="1" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/admin-setup/about.png">Open the full-size image</a>
+        <!-- shot:admin-setup/about:end -->
       </div>
-      <p class="shotcap"><b>The About page.</b> One row per service; an amber row with a "differs" badge was not rebuilt with the rest.</p>
+      <p class="shotcap"><b>The About page.</b> One row per service. Here every service answers and runs the frontend's build, so no row is amber; items 2 and 3 are not pictured.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Refresh</b> asks every service again. Each service is queried on its own, so one that is down cannot blank the rest of the table.</li>
-      <li><b>A "differs" row.</b> The row turns amber and the badge sits on the version or the build that does not match the frontend's. A build of <code>dev</code> is never flagged. The backend's <code>0.8.0.dev0</code> and the frontend's <code>0.8.0-dev</code> count as the same version; so do <code>0.8.0rc1</code> and <code>0.8.0-rc.1</code>, while <code>0.8.0rc1</code> and <code>0.8.0-rc.2</code> do not. A build date reads like "2026-09-19 22:18 UTC".</li>
-      <li><b>Status</b> is one of <b>reachable</b>, <b>unreachable</b> (the service did not answer), or <b>invalid response</b> (it answered 200 with a body that is not a version record, such as a proxy's error page; the row shows dashes and no skew badge).</li>
+      <li data-not-pictured="every service here runs the same build"><span class="badge not-pictured">not pictured</span> <b>A "differs" row.</b> The row turns amber, and a <b>differs</b> badge sits on the version or the build that does not match the frontend's.</li>
+      <li data-not-pictured="every service here answers"><span class="badge not-pictured">not pictured</span> <b>An unreachable row.</b> A service that did not answer reads <b>unreachable</b> in red under Status, with dashes in its other columns.</li>
     </ol>
+    <p>The Status column reads <b>reachable</b>, <b>unreachable</b>, or <b>invalid response</b>. Invalid response means the service answered 200 with a body that is not a version record, such as a proxy's error page; that row shows dashes and no skew badge. A build of <code>dev</code> is never flagged as differing. The backend's <code>0.8.0.dev0</code> and the frontend's <code>0.8.0-dev</code> count as the same version; so do <code>0.8.0rc1</code> and <code>0.8.0-rc.1</code>, while <code>0.8.0rc1</code> and <code>0.8.0-rc.2</code> do not. A build date reads like "2026-09-19 22:18 UTC".</p>
 
     <p>After an upgrade, check this page before filing a bug. A "differs" row usually means that service was not rebuilt: <code>ai-orchestrator</code>, <code>notifications</code>, <code>acl</code>, and <code>user-profile</code> have no dev mount and need <code>docker compose up -d --build &lt;service&gt;</code>. <code>make version</code> on the host prints the build string a fresh build would carry. One limit: the build string names the commit an image was built from, not its bytes, so on a dirty working tree a match is weak evidence; on a clean tagged build it is strong.</p>
 

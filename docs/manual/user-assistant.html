@@ -124,15 +124,16 @@
           </div></div>
         </div>
       </div>
-      <p class="shotcap"><b>The AI Assistant tab inside the reservation detail modal.</b> A grounded answer, the tools it called to get there, and the box to ask the next thing.</p>
+      <p class="shotcap"><b>The AI Assistant tab inside the reservation detail modal.</b> A grounded answer, the tools it called to get there, and the box to ask the next thing. Drawn, not captured: the tab shows a conversation's messages only while the dialog that asked them stays open, and a model writes the answers, so no stored sample can be brought onto the screen.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The tab.</b> Only here when AI is configured. It answers only on a reservation you own; on anyone else's, an admin's view included, a question gets <b>Reservation not found</b>. Everything below is scoped to this one reservation.</li>
+      <li><b>The tab.</b> Only here when AI is configured. It answers only on a reservation you own; on anyone else's, an admin's view included, a question gets <b>Reservation not found</b>.</li>
       <li><b>The answer.</b> Grounded in live data; device names, real config, actual paths; not a guess. If it can't find something, it says so rather than inventing it.</li>
-      <li><b>The tool-call panel.</b> Collapsible. Shows exactly which tools the assistant called, how many rounds it took (iterations), and each call's arguments and time in milliseconds, so you can see <em>how</em> it reached the answer.</li>
+      <li><b>The tool-call panel.</b> Collapsible. Shows exactly which tools the assistant called, how many rounds it took (iterations), and each call's arguments and time in milliseconds.</li>
       <li><b>The input.</b> Type, then <kbd>Enter</kbd> to send or click <b>Send</b>. Under the box: the conversation id (or "New conversation will start on send."), a character counter, and <b>Start new conversation</b>.</li>
     </ol>
+    <p>Everything in the tab is scoped to this one reservation, and the tool-call panel shows you <em>how</em> the assistant reached its answer.</p>
 
     <h2 class="sec" id="ask">Talking to it</h2>
     <p class="sectitle">Asking a question</p>
@@ -164,9 +165,9 @@
         <tbody>
           <tr><td class="name">Device detail</td><td>Fields and metadata for one device. Password fields are stripped before the model ever sees them.</td></tr>
           <tr><td class="name">Device ports</td><td>The device's ports and their template fields (password fields stripped). Not what each is cabled to; that is Find path.</td></tr>
-          <tr><td class="name">Current config</td><td>The newest config version on a device and its contents, with who wrote it and when. It may not have been applied yet.</td></tr>
+          <tr><td class="name">Current config</td><td>The config version the last successful apply pushed to the device, and its contents, with who wrote it and when. When no version has been applied yet, the assistant is told so and how many versions are saved, never shown a draft as the running config.</td></tr>
           <tr><td class="name">Config schema</td><td>Which config keys are valid for that device's type.</td></tr>
-          <tr><td class="name">Config history</td><td>Recent config versions (metadata only, newest first).</td></tr>
+          <tr><td class="name">Config history</td><td>Recent config versions (metadata only, newest first) and which of them the last successful apply pushed.</td></tr>
           <tr><td class="name">Find path</td><td>Whether two devices in this reservation can reach each other, and over how many hops.</td></tr>
           <tr><td class="name">Recent executions</td><td>The last driver runs for <em>this</em> reservation; the reservation is pinned server-side, so it can't be redirected at another one.</td></tr>
           <tr><td class="name">Search docs</td><td>Ranked hits from the HERD user manual (and any documentation your admin has added), by keyword.</td></tr>
@@ -225,15 +226,16 @@
           </div></div>
         </div>
       </div>
-      <p class="shotcap"><b>The dry-run review.</b> It opens by itself when an answer scheduled a dry run. The assistant proposes; you read the commands the driver simulated; only <b>Confirm and apply</b> makes it real, and only after the dry run succeeds.</p>
+      <p class="shotcap"><b>The dry-run review.</b> It opens by itself when an answer scheduled a dry run. The assistant proposes; you read the commands the driver simulated; only <b>Confirm and apply</b> makes it real, and only after the dry run succeeds. Drawn, not captured: the dialog opens only from an assistant answer that scheduled a dry run, which needs write tools turned on and a model's answer.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Plan.</b> The assistant's answer, as it wrote it.</li>
       <li><b>Dry-run status.</b> The dry-run job, when it is due, and how it went: waiting, succeeded, failed, skipped, or cancelled, with any error.</li>
       <li><b>Captured commands.</b> The commands the driver simulated, with its responses, each marked <i>simulated</i>. Drivers that don't declare dry-run support can't be driven this way at all.</li>
-      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds; then it schedules a real apply of the same config version, due in about ten seconds. <b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way.</li>
+      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds; then it schedules a real apply of the same config version, due in about ten seconds.</li>
     </ol>
+    <p><b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way.</p>
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
       <div><span class="ttl">No write tools? Then it's looking only</span><p>If your deployment hasn't enabled write tools, the assistant simply won't offer to change anything; it'll tell you what it would do and leave the doing to you. There is no way for it to apply a change without the confirm step.</p></div>

@@ -131,7 +131,8 @@ def test_margin_takes_one_number_or_four():
         (
             ('alt = "A dialog."', 'alt = "A dialog."\ncolour = "red"'),
             'user-reservations/detail-modal: unknown key "colour"; known keys: alt, clip, '
-            "css, locale, margin, pins, route, scale, steps, timezone, user, viewport",
+            "css, locale, margin, pins, route, scale, steps, timezone, tolerate_blocked, "
+            "user, viewport",
         ),
         (
             ('route = "/reservations"', 'route = "reservations"'),
@@ -1368,10 +1369,12 @@ class _FakeRoute:
 def _guarded(
     method: str, url: str, base: str = "https://h", route: _FakeRoute | None = None
 ) -> tuple[list, list[str]]:
-    blocked: list[str] = []
+    blocked: list = []
     route = route or _FakeRoute()
     ms.make_guard(blocked, base)(route, _FakeRequest(method, url))
-    return route.calls, blocked
+    # The guard keeps the whole URL; a figure's failure prints it without the query.
+    assert all(b.method == method and b.url == url for b in blocked)
+    return route.calls, [str(b) for b in blocked]
 
 
 SENT = [("fetch", {"max_redirects": 0}), ("fulfill", 200)]
@@ -1475,7 +1478,9 @@ def test_the_guard_aborts_a_committing_import_and_a_preference_save():
 def test_a_figure_with_a_blocked_request_fails_naming_it():
     ms.refuse_writes([])
     with pytest.raises(ms.ShotError) as info:
-        ms.refuse_writes(["PUT https://h/api/thing", "DELETE https://h/api/x"])
+        ms.refuse_writes(
+            [ms.Blocked("PUT", "https://h/api/thing?a=1"), ms.Blocked("DELETE", "https://h/api/x")]
+        )
     assert str(info.value) == (
         "the capture blocked a request the page sent (PUT https://h/api/thing, DELETE "
         "https://h/api/x); a capture is read-only, so a step must not save, and a redirect "
@@ -1683,7 +1688,10 @@ class _FakeContext:
 
     def moment(self, name: str) -> None:
         if name == self.browser.writes_at:
-            self.guard(_FakeRoute(), _FakeRequest("PATCH", PREFERENCES))
+            for method, url in self.browser.sends:
+                route = _FakeRoute()
+                self.guard(route, _FakeRequest(method, url))
+                self.browser.routes.append(route)
 
     def storage_state(self) -> dict:
         return {"state": "after the figure"}
@@ -1693,9 +1701,16 @@ class _FakeContext:
 
 
 class _FakeBrowser:
-    def __init__(self, writes_at: str | None = None, boxes: dict | None = None) -> None:
+    def __init__(
+        self,
+        writes_at: str | None = None,
+        boxes: dict | None = None,
+        sends: tuple[tuple[str, str], ...] = (("PATCH", PREFERENCES),),
+    ) -> None:
         self.writes_at = writes_at
         self.boxes = BOXES if boxes is None else boxes
+        self.sends = sends
+        self.routes: list[_FakeRoute] = []
         self.contexts: list[_FakeContext] = []
 
     def new_context(self, storage_state=None, **kwargs):
@@ -1704,8 +1719,13 @@ class _FakeBrowser:
         return context
 
 
-def _fake_run(check: bool, writes_at: str | None = None, boxes: dict | None = None):
-    browser = _FakeBrowser(writes_at, boxes)
+def _fake_run(
+    check: bool,
+    writes_at: str | None = None,
+    boxes: dict | None = None,
+    sends: tuple[tuple[str, str], ...] = (("PATCH", PREFERENCES),),
+):
+    browser = _FakeBrowser(writes_at, boxes, sends)
     runner = ms._Run(browser, "https://h", check=check)
     runner.QUIET_MS = 0
     runner.sessions["user2"] = {"state": "signed in"}
@@ -1721,8 +1741,9 @@ BLOCKED = (
 @pytest.mark.parametrize("check", [True, False])
 def test_a_figure_on_fake_pages_is_measured_and_keeps_its_session(check):
     runner, browser = _fake_run(check)
-    png, clip, placed = runner.figure(parse(FIGURE))
+    png, clip, placed, tolerated = runner.figure(parse(FIGURE))
     assert png == (None if check else b"png")
+    assert tolerated == []
     assert clip == ms.Box(76, 76, 648, 448)
     assert list(placed) == [1]
     assert browser.contexts[0].storage == {"state": "signed in"}
@@ -1765,6 +1786,215 @@ def test_a_signed_out_figure_keeps_no_session():
     runner.figure(parse(FIGURE.replace('"user2"', '"none"')))
     assert browser.contexts[0].storage is None
     assert runner.sessions == {"user2": {"state": "signed in"}}
+
+
+# --- tolerate_blocked: a request check mode does not fail a figure for -------------------
+
+PREVIEW = "/api/ai/classify-purpose/preview"
+# TOML puts a top-level key after a table into that table, so the key goes first.
+TOLERANT = f'tolerate_blocked = ["POST {PREVIEW}"]\n' + FIGURE
+TOLERATED_IN_CAPTURE = (
+    f"the capture blocked a request the page sent (POST {PREVIEW}) that the spec's "
+    "tolerate_blocked names; it is tolerated only under --check, so capture this figure "
+    "from a stack where its page does not send it"
+)
+
+
+def test_a_tolerate_blocked_entry_parses_to_its_method_and_path():
+    spec = parse(f'tolerate_blocked = ["POST {PREVIEW}", "PATCH /api/x"]\n' + GOOD)
+    assert spec.tolerate_blocked == (("POST", PREVIEW), ("PATCH", "/api/x"))
+    assert parse(GOOD).tolerate_blocked == ()
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_a_tolerated_request_is_still_aborted_and_passes_only_in_check_mode(check):
+    # Tests 1 and 3: the exact request a spec tolerates passes the figure in check
+    # mode, naming the entry, and fails it in capture mode; the guard aborts it in both.
+    runner, browser = _fake_run(check, "measure #a", sends=(("POST", f"https://h{PREVIEW}"),))
+    if check:
+        png, _, _, tolerated = runner.figure(parse(TOLERANT))
+        assert (png, tolerated) == (None, [f"POST {PREVIEW}"])
+    else:
+        with pytest.raises(ms.ShotError) as info:
+            runner.figure(parse(TOLERANT))
+        assert str(info.value) == TOLERATED_IN_CAPTURE
+    assert [r.calls for r in browser.routes] == [["abort"]]
+
+
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        ("PUT", f"https://h{PREVIEW}"),
+        ("post", f"https://h{PREVIEW}"),
+        ("POST", f"https://h{PREVIEW}/"),
+        ("POST", f"https://h{PREVIEW}?x=1"),
+        ("POST", f"https://evil.example{PREVIEW}"),
+        ("POST", f"http://h{PREVIEW}"),
+        ("POST", f"https://h:8443{PREVIEW}"),
+        ("POST", "https://h/api/ai/classify-purpose"),
+        ("POST", f"https://h{PREVIEW}/x"),
+        ("POST", f"https://h/x{PREVIEW}"),
+        ("POST", "https://h/api/ai/classify-purpose/%70review"),
+        ("POST", "https://h/api/ai/classify-purpose%2Fpreview"),
+        ("POST", "https://h/api/ai//classify-purpose/preview"),
+        ("POST", "https://h/api/ai/./classify-purpose/preview"),
+        ("POST", f"https://h{PREVIEW};x=1"),
+    ],
+)
+def test_a_near_miss_of_a_tolerated_request_still_fails_in_check_mode(method, url):
+    # Test 2: the match is exact on the method, the origin, the path, and an empty query.
+    entry = ("POST", PREVIEW)
+    assert not ms.is_tolerated(entry, ms.Blocked(method, url), "https://h")
+    with pytest.raises(ms.ShotError) as info:
+        ms.refuse_writes([ms.Blocked(method, url)], (entry,), True, "https://h")
+    assert str(info.value) == (
+        f"the capture blocked a request the page sent ({method} {url.split('?', 1)[0]}); a "
+        "capture is read-only, so a step must not save, and a redirect is not followed"
+    )
+
+
+def test_the_exact_tolerated_request_matches_under_the_base_url_s_path():
+    entry = ("POST", PREVIEW)
+    for url in (f"https://h{PREVIEW}", f"https://h{PREVIEW}?", f"HTTPS://H:443{PREVIEW}"):
+        assert ms.is_tolerated(entry, ms.Blocked("POST", url), "https://h")
+    assert ms.is_tolerated(entry, ms.Blocked("POST", f"https://h/herd{PREVIEW}"), "https://h/herd/")
+    assert not ms.is_tolerated(entry, ms.Blocked("POST", f"https://h{PREVIEW}"), "https://h/herd/")
+    # A redirect answer is never tolerated, even at the entry's exact path.
+    redirect = ms.Blocked("POST", f"https://h{PREVIEW}", "answered 307, a redirect to x")
+    assert not ms.is_tolerated(entry, redirect, "https://h")
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_a_tolerated_request_that_is_never_sent_passes_in_both_modes(check):
+    # Test 4.
+    runner, _ = _fake_run(check)
+    png, _, placed, tolerated = runner.figure(parse(TOLERANT))
+    assert (png, list(placed), tolerated) == (None if check else b"png", [1], [])
+
+
+def test_an_untolerated_write_beside_a_tolerated_one_fails_naming_only_itself():
+    # Test 5: the figure tolerates the preview, not the preference save sent with it.
+    sends = (
+        ("POST", f"https://h{PREVIEW}"),
+        ("PATCH", PREFERENCES),
+        ("POST", f"https://h{PREVIEW}"),
+    )
+    runner, browser = _fake_run(True, "measure #a", sends=sends)
+    with pytest.raises(ms.ShotError) as info:
+        runner.figure(parse(TOLERANT))
+    assert str(info.value) == BLOCKED
+    assert [r.calls for r in browser.routes] == [["abort"]] * 3
+
+
+def test_refuse_writes_names_each_tolerated_entry_once():
+    sent = [ms.Blocked("POST", f"https://h{PREVIEW}")] * 2
+    assert ms.refuse_writes(sent, (("POST", PREVIEW),), True, "https://h") == [f"POST {PREVIEW}"]
+    with pytest.raises(ms.ShotError) as info:
+        ms.refuse_writes(sent, (("POST", PREVIEW),), False, "https://h")
+    assert str(info.value) == TOLERATED_IN_CAPTURE
+
+
+def test_check_mode_prints_what_it_tolerated(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms._Run, "QUIET_MS", 0)
+    page = tmp_path / "user-reservations.html"
+    start, end = ms.markers("user-reservations/detail-modal")
+    page.write_text(f"<p>\n{start}\n{end}\n</p>\n")
+    spec = parse(TOLERANT.replace('"user2"', '"none"'))
+    lines: list[str] = []
+    browser = _FakeBrowser("measure #a", sends=(("POST", f"https://h{PREVIEW}"),))
+    assert ms.run([spec], "https://h", tmp_path, True, lines.append, browser) == []
+    assert lines == [
+        f"user-reservations/detail-modal: ok (1 pins found, signed out; tolerated POST {PREVIEW})"
+    ]
+    browser = _FakeBrowser()
+    assert ms.run([spec], "https://h", tmp_path, True, lines.append, browser) == []
+    assert lines[1] == "user-reservations/detail-modal: ok (1 pins found, signed out)"
+
+
+W = "user-reservations/detail-modal: tolerate_blocked entry 1"
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (
+            f'"POST {PREVIEW}"',
+            'user-reservations/detail-modal: "tolerate_blocked" must be an array of strings',
+        ),
+        ("[1]", 'user-reservations/detail-modal: "tolerate_blocked" must be an array of strings'),
+        (
+            f'["POST{PREVIEW}"]',
+            f"{W} ('POST{PREVIEW}') must be \"<METHOD> <path>\", one space between the two",
+        ),
+        (
+            f'["POST  {PREVIEW}"]',
+            f"{W} ('POST  {PREVIEW}') must be \"<METHOD> <path>\", one space between the two",
+        ),
+        (
+            f'["POST {PREVIEW} x"]',
+            f"{W} ('POST {PREVIEW} x') must be \"<METHOD> <path>\", one space between the two",
+        ),
+        (
+            f'[" POST {PREVIEW}"]',
+            f"{W} (' POST {PREVIEW}') must be \"<METHOD> <path>\", one space between the two",
+        ),
+        (
+            f'["POST {PREVIEW} "]',
+            f"{W} ('POST {PREVIEW} ') must be \"<METHOD> <path>\", one space between the two",
+        ),
+        ('[""]', f"{W} ('') must be \"<METHOD> <path>\", one space between the two"),
+        *(
+            (
+                f'["{m} {PREVIEW}"]',
+                f"{W} ('{m} {PREVIEW}'): the method must be one of POST, PUT, PATCH, DELETE; "
+                "the guard never blocks a read",
+            )
+            for m in ("GET", "HEAD", "OPTIONS", "post", "TRACE")
+        ),
+        *(
+            (
+                f'["POST {path}"]',
+                f"{W} ('POST {path}'): the path must start with / and hold no ?, #, "
+                "whitespace, or control character",
+            )
+            for path in (
+                "api/ai/x",
+                f"{PREVIEW}?",
+                f"{PREVIEW}?x=1",
+                f"{PREVIEW}#a",
+                "https://h/api/x",
+            )
+        ),
+        (
+            f'["POST {PREVIEW}\\t"]',
+            f"{W} ('POST {PREVIEW}\\t'): the path must start with / and hold no ?, #, "
+            "whitespace, or control character",
+        ),
+        *(
+            (
+                f'["{m} {path}"]',
+                f"{W} ('{m} {path}'): {path} is on the guard's allowlists (ALLOWED_WRITES, "
+                "READ_ONLY_POSTS, DRY_RUN_POSTS), so a spec may not tolerate it",
+            )
+            for m, path in (
+                ("POST", "/api/auth/login"),
+                ("PUT", "/api/auth/refresh"),
+                ("POST", "/api/inventory/devices/batch"),
+                ("POST", "/api/cabling/pathfind/batch"),
+                ("DELETE", "/api/reservations/availability"),
+                ("POST", "/api/inventory/devices/import"),
+            )
+        ),
+        (
+            f'["POST {PREVIEW}", "PUT /api/x", "POST {PREVIEW}"]',
+            f"user-reservations/detail-modal: tolerate_blocked entry 3 ('POST {PREVIEW}') "
+            "appears twice",
+        ),
+    ],
+)
+def test_a_bad_tolerate_blocked_entry_is_refused_with_its_message(value, message):
+    # Test 6.
+    assert refused(f"tolerate_blocked = {value}\n" + GOOD) == message
 
 
 def test_credentials_of_a_seeded_account_come_from_the_catalog():

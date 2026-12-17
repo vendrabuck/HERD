@@ -1,0 +1,47 @@
+# A dry-run device import (admin-equipment.html, "Bulk import and export"): the sample
+# file devices.csv beside this spec is chosen in Inventory, Import, and Dry run is
+# clicked. The capture tool lets the import through only as a dry run, which the
+# inventory service rolls back, so nothing is written.
+#
+# Needs only `make seed`: the file's three rows are one new device on the seeded
+# template "Aerendir FW-2200", one update of the seeded device santa-clara-01 (the
+# Santa Clara ACL fixtures) that changes nothing, and one row naming a template that
+# does not exist.
+alt = "The Import devices dialog after a dry run of devices.csv: the File and Format fields, the dry-run summary line counting three rows, one to create, one to update, none skipped, and one rejected, the rejected row with its reason, and the Close, Dry run, and Import now buttons."
+user = "admin1"
+route = "/inventory"
+clip = 'role=dialog[name="Import devices" s]'
+viewport = [1280, 1000]
+margin = [28, 64, 28, 64]
+# Chrome only: the page behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Import" s]'
+
+[[steps]]
+action = "upload"
+selector = '#bulk-file'
+file = "devices.csv"
+
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Import devices" s] >> role=button[name="Dry run" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Import devices" s] >> text=/^Dry-run preview: /'
+
+[[pins]]
+n = 1
+selector = 'text=/^Dry-run preview: /'
+side = "t"
+pad = 4
+
+[[pins]]
+n = 2
+selector = 'role=listitem'
+side = "b"
+pad = 4

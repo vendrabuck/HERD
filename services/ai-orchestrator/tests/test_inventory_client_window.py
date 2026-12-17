@@ -20,12 +20,14 @@ from app.services.availability_client import (
     AvailabilityWindowRefusedError,
 )
 from app.services.inventory_client import (
+    START_NOW_REVIEW_MARGIN_SECONDS,
     InventorySummary,
     InventoryUnavailableError,
     fetch_available_devices,
     fetch_free_devices,
     fetch_inventory_summary,
     fetch_inventory_summary_for_window,
+    plans_as_start_now,
 )
 
 from tests._window_upstream import WindowUpstream, device_id
@@ -108,21 +110,62 @@ async def test_the_status_now_decides_what_may_be_offered(monkeypatch, status, l
     assert asked == [device_id("sw", 0)] * (int(later) + int(start_now))
 
 
-async def test_the_start_now_line_is_reservations_grace(monkeypatch):
-    """A window starting exactly the grace after now starts now (create's
-    `is_future` is `> grace`), so a RESERVED device is not offered; one microsecond
-    later it is."""
+async def test_the_start_now_line_is_the_grace_plus_the_review_margin(monkeypatch):
+    """Issue #2018: the planner treats a window as starting now while its start is no
+    more than the grace plus the review margin after now, so a RESERVED device is not
+    offered on the line or inside it; one microsecond past it, it is."""
     monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 300)
+    assert START_NOW_REVIEW_MARGIN_SECONDS == 900
     _upstream(monkeypatch, {"sw": ["RESERVED", "AVAILABLE"]})
-    at_grace = NOW + timedelta(seconds=300)
-    on_line = GenerateWindow(start_time=at_grace, end_time=at_grace + timedelta(hours=1))
-    past_line = GenerateWindow(start_time=at_grace + US, end_time=at_grace + timedelta(hours=1))
-    assert (await _summary(on_line)).template_counts == {"sw": 1}
-    assert (await _summary(past_line)).template_counts == {"sw": 2}
-    drawn_on = await fetch_free_devices(TOKEN, "tpl-sw", 8, on_line, now=NOW)
-    drawn_past = await fetch_free_devices(TOKEN, "tpl-sw", 8, past_line, now=NOW)
-    assert [d["status"] for d in drawn_on] == ["AVAILABLE"]
-    assert [d["status"] for d in drawn_past] == ["RESERVED", "AVAILABLE"]
+    line = NOW + timedelta(seconds=300 + 900)
+    for start, start_now in (
+        (NOW + timedelta(seconds=300), True),
+        (NOW + timedelta(seconds=301), True),
+        (line, True),
+        (line + US, False),
+    ):
+        window = GenerateWindow(start_time=start, end_time=line + timedelta(hours=1))
+        assert plans_as_start_now(window, NOW) is start_now
+        counted = (await _summary(window)).template_counts
+        drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, window, now=NOW)
+        if start_now:
+            assert counted == {"sw": 1}
+            assert [d["status"] for d in drawn] == ["AVAILABLE"]
+        else:
+            assert counted == {"sw": 2}
+            assert [d["status"] for d in drawn] == ["RESERVED", "AVAILABLE"]
+
+
+@pytest.mark.parametrize("grace", [0, 300, 3600])
+def test_no_commit_within_the_margin_finds_an_offered_window_inside_the_grace(monkeypatch, grace):
+    """The invariant of issue #2018, against reservations' own line (create's
+    `is_future`: start minus the commit's now is more than the grace): every window
+    the planner offers RESERVED devices for is still a future booking at any commit
+    made within the margin after the plan, and the first window it offers them for is
+    inside the grace for a commit one microsecond past the margin, which is the race
+    the margin bounds and does not remove."""
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", grace)
+    first = NOW + timedelta(seconds=grace + START_NOW_REVIEW_MARGIN_SECONDS) + US
+    window = GenerateWindow(start_time=first, end_time=first + timedelta(hours=1))
+    assert plans_as_start_now(window, NOW) is False
+    for seconds in (0, 1, 240, START_NOW_REVIEW_MARGIN_SECONDS):
+        commit = NOW + timedelta(seconds=seconds)
+        assert (window.start_time - commit).total_seconds() > grace
+    late = NOW + timedelta(seconds=START_NOW_REVIEW_MARGIN_SECONDS) + US
+    assert not (window.start_time - late).total_seconds() > grace
+
+
+async def test_the_issues_sequence_no_longer_offers_the_reserved_device(monkeypatch):
+    """Issue #2018's sequence: a window starting 8 minutes ahead, a 5-minute grace, a
+    device RESERVED by a booking that ends in 6 minutes and free over the window. It
+    was offered, and a commit 4 minutes later was refused; now it is not offered."""
+    monkeypatch.setattr(config_module.settings, "reservation_start_grace_seconds", 300)
+    up = _upstream(monkeypatch, {"sw": ["RESERVED"]})
+    up.book(device_id("sw", 0), NOW - timedelta(hours=1), NOW + timedelta(minutes=6))
+    start = NOW + timedelta(minutes=8)
+    window = GenerateWindow(start_time=start, end_time=start + timedelta(hours=1))
+    assert (await _summary(window)).template_counts == {"sw": 0}
+    assert await fetch_free_devices(TOKEN, "tpl-sw", 1, window, now=NOW) == []
 
 
 # --- The requests made ----------------------------------------------------------

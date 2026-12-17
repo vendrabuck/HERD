@@ -1,0 +1,82 @@
+# The Register Hypervisor dialog (admin-setup.html, "Step 6, Hypervisors and dynamic
+# templates"), filled in with sample values. Nothing is registered: the figure never
+# clicks Register.
+#
+# Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
+# reservation-detail): its login secret `manual-sample-hypervisor-login` is the one
+# chosen in the Secret list. An option's label wraps the secret's name in the Unicode
+# isolates U+2068 and U+2069 (frontend/src/lib/operatorText.ts, `isolated`).
+alt = "The Register Hypervisor dialog with a name, an endpoint URL, the hypervisor type proxmox, and a secret filled in, the Bookable by device group list on Admins only, the Enabled box ticked, and the Cancel and Register buttons."
+user = "admin1"
+route = "/admin/hypervisors"
+clip = 'role=dialog[name="Register Hypervisor" s]'
+viewport = [1280, 1100]
+margin = [28, 64, 28, 64]
+# Chrome only: the list behind the dialog is hidden and the backdrop is the manual's
+# flat slate tint, as on the mock figures.
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Register Hypervisor" s]'
+
+[[steps]]
+action = "fill"
+selector = '#hv-name'
+text = "pve-lab-1"
+
+[[steps]]
+action = "fill"
+selector = '#hv-endpoint'
+text = "https://proxmox.example.local:8006"
+
+[[steps]]
+action = "fill"
+selector = '#hv-type'
+text = "proxmox"
+
+[[steps]]
+action = "select"
+selector = '#hv-secret'
+option = "\u2068manual-sample-hypervisor-login\u2069 (password)"
+
+# Move the focus off the last field filled, so no focus ring shows.
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Register Hypervisor" s] >> role=heading[name="Register Hypervisor" s]'
+
+[[pins]]
+n = 1
+selector = '#hv-endpoint'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 2
+selector = '#hv-type'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 3
+selector = '#hv-secret'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Register" s]'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 5
+selector = '#hv-device-group'
+side = "r"
+pad = 4
+
+[[pins]]
+n = 6
+selector = '#hv-enabled'
+side = "l"
+pad = 2

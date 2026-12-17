@@ -63,34 +63,27 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">https://herd.lab</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-login">
-              <div class="hd-logincard">
-                <div class="tile"><span>H</span></div>
-                <h1>HERD <span style="font-size:12px;font-weight:400;color:var(--gray-400);vertical-align:baseline;">v0.8.0</span></h1>
-                <p class="tag">Hardware Environment Replication and Deployment</p>
-                <div class="hd-field"><label class="hd-label">Email</label><div class="hd-input" data-anno="2" data-anno-pin="r" data-anno-arrow>you@yourcompany.com</div></div>
-                <div class="hd-field"><label class="hd-label">Password</label><div class="hd-input" style="letter-spacing:3px;">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div></div>
-                <div class="hd-btn primary block" data-anno="3" data-anno-pin="r" data-anno-arrow>Sign in</div>
-                <p class="reg">No account? <a style="color:var(--blue-600);font-weight:600;" data-anno="4" data-anno-pin="b" data-anno-arrow>Register</a></p>
-                <span class="wrench" data-anno="1" data-anno-pin="bl" data-anno-arrow><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></span>
-              </div>
-            </div>
-          </div>
+        <!-- shot:quickstart/sign-in:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/quickstart/sign-in.png" width="512" height="462" alt="The HERD sign-in card: the H tile, the HERD title with the version beside it, the Email field with its hint for directory accounts, the Password field, the Sign in button, the Register link, and the wrench icon in the card&#x27;s bottom right corner." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:77.15%;top:86.8%;width:7.03%;height:7.79%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:18.95%;top:42.64%;width:62.11%;height:8.23%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:18.95%;top:75.54%;width:62.11%;height:7.79%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:52.96%;top:87.23%;width:10.18%;height:3.46%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/quickstart/sign-in.png">Open the full-size image</a>
+        <!-- shot:quickstart/sign-in:end -->
       </div>
-      <p class="shotcap"><b>The sign-in screen.</b> One card, four things that matter.</p>
+      <p class="shotcap"><b>The sign-in screen.</b> On a deployment with local sign-in and registration open, the card holds the email and password form and a Register link.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The wrench (admins only).</b> If HERD has never been configured, an admin uses this to do first-run setup. As a regular user you will never touch it &mdash; ignore it.</li>
-      <li><b>Email.</b> Your work email, <em>or</em> your directory username if your company wired HERD to its login system. If unsure, try email first.</li>
-      <li><b>Sign in.</b> Already have an account? Type your details and click here. Done.</li>
-      <li><b>Register.</b> No account yet? Click here first. (If your company signs you in through its directory, the card shows no Register link and you don't need one; see below.)</li>
+      <li><b>The wrench (admins only).</b> If HERD has never been configured, an admin uses it for first-run setup; as a regular user you can ignore it.</li>
+      <li><b>Email.</b> Your work email, or your directory login name if your company connected HERD to its directory, as the hint under the field says. If unsure, try email first.</li>
+      <li><b>Sign in.</b> Already have an account? Type your details and click here.</li>
+      <li><b>Register.</b> No account yet? Click here first.</li>
     </ol>
-    <p>The small grey <code>v0.8.0</code> beside the title is the version of HERD this deployment runs. The same version shows beside the HERD wordmark in the header once you are in; the build and build date are on the admin <a href="admin-setup.html#about">About page</a>.</p>
+    <p>If your company signs you in through its directory, the card shows no Register link and you don't need one; see <a href="#register">Registering</a>. The small grey version number beside the title is the version of HERD this deployment runs. The same version shows beside the HERD wordmark in the header once you are in; the build and build date are on the admin <a href="admin-setup.html#about">About page</a>.</p>
 
     <h2 class="sec" id="signin">Getting in</h2>
     <p class="sectitle">Signing in</p>
@@ -135,28 +128,21 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/inventory</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top">
-              <span class="brand">HERD</span>
-              <span class="nav"><a class="active">Inventory</a><a>Topology</a><a>Reservations</a></span>
-              <span class="grow"></span>
-              <span class="right"><span class="bell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span><span class="u">you</span><a>Logout</a></span>
-            </div>
-            <div class="hd-body">
-              <div class="hd-h1">All Devices <span class="count">(0)</span></div>
-              <div class="hd-card"><div class="hd-empty" data-anno="1" data-anno-pin="t" data-anno-shape="ellipse" data-anno-pad="14">No devices to show. You can see devices in the device groups you belong to. Ask an administrator to add you to a device group. If you already belong to one, it has no devices you can reserve here.</div></div>
-            </div>
-          </div>
+        <!-- shot:quickstart/empty-inventory:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/quickstart/empty-inventory.png" width="1232" height="385" alt="The Inventory page for a new account: the All Devices heading with a count of zero, the filter panel, and an empty device table whose only row says No devices to show and explains that devices come from the device groups the account belongs to." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:24.67%;top:34.36%;width:71.45%;height:9.35%" data-anno="1" data-anno-pin="t" data-anno-shape="bracket" aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/quickstart/empty-inventory.png">Open the full-size image</a>
+        <!-- shot:quickstart/empty-inventory:end -->
       </div>
-      <p class="shotcap"><b>An empty inventory.</b> Not a bug &mdash; a permissions gap.</p>
+      <p class="shotcap"><b>An empty inventory.</b> Not a bug: a permissions gap. This new account can see no device yet.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>"No devices to show" with a count of (0)</b> means your user group hasn't been granted visibility to any device group yet. The page says so itself; this is a one-line fix on the admin side. (If you typed a search or picked a filter, the line reads "No devices match the current filters." instead, and Clear filters brings the list back.)</li>
+      <li><b>"No devices to show"</b>, with a count of (0) beside All Devices, means your user group hasn't been granted visibility to any device group yet. The page says so itself, and it is a one-line fix on the admin side.</li>
     </ol>
+    <p>If you typed a search or picked a filter, the line reads "No devices match the current filters." instead, and Clear filters brings the list back.</p>
 
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6M10 17v4M14 17v4"/></svg></span>
@@ -165,41 +151,39 @@
 
     <h2 class="sec" id="nav">Getting your bearings</h2>
     <p class="sectitle">What each tab does</p>
-    <p>The dark bar across the top is always there. Here's every tab, plain and short.</p>
+    <p>The dark bar across the top is always there. Here are the parts you will use most, plain and short.</p>
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top" style="height:52px;">
-              <span class="brand" style="white-space:nowrap;" data-anno="1" data-anno-pin="b" data-anno-arrow>HERD <span style="font-size:11px;font-weight:400;color:var(--chrome-fg-muted);white-space:nowrap;">v0.8.0</span></span>
-              <span class="nav">
-                <a class="active" data-anno="2" data-anno-pin="b" data-anno-arrow>Inventory</a>
-                <a>Templates</a>
-                <a data-anno="3" data-anno-pin="b" data-anno-arrow>Topology</a>
-                <a data-anno="4" data-anno-pin="t" data-anno-arrow>Reservations</a>
-                <a data-anno="5" data-anno-pin="t" data-anno-arrow>Reporting</a>
-                <a>Administration</a>
-              </span>
-              <span class="grow"></span>
-              <span class="right"><span class="bell" style="position:static;" data-anno="7" data-anno-pin="b" data-anno-arrow><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></span><span class="bell" data-anno="6" data-anno-pin="b" data-anno-arrow><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="dot">3</span></span><a>Settings</a><span class="u" data-anno="8" data-anno-pin="b" data-anno-arrow>Sara Kim</span><a>Logout</a></span>
-            </div>
-          </div>
+        <!-- shot:quickstart/top-nav:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/quickstart/top-nav.png" width="1280" height="99" alt="The HERD header for an admin: the HERD wordmark with the version, the Inventory, Templates, Topology, Reservations, and Reporting tabs and the Administration menu, then on the right the help icon, the notifications bell, Settings, the account&#x27;s name, and Logout." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:1.25%;top:8.73%;width:8.69%;height:28.28%" data-anno="1" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:11.19%;top:8.73%;width:6.37%;height:28.28%" data-anno="2" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:25.05%;top:8.73%;width:6.25%;height:28.28%" data-anno="3" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:31.62%;top:8.73%;width:8.26%;height:28.28%" data-anno="4" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:40.19%;top:8.73%;width:6.62%;height:28.28%" data-anno="5" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:79.74%;top:8.08%;width:2.81%;height:29.59%" data-anno="6" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:75.99%;top:8.73%;width:2.81%;height:28.28%" data-anno="7" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:89.63%;top:12.77%;width:3.59%;height:20.2%" data-anno="8" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/quickstart/top-nav.png">Open the full-size image</a>
+        <!-- shot:quickstart/top-nav:end -->
       </div>
-      <p class="shotcap"><b>The top navigation.</b> Reporting and Administration only appear if you're an admin.</p>
+      <p class="shotcap"><b>The top navigation, as an admin sees it.</b> The tabs beside the wordmark take you around HERD. Reporting and Administration only appear if you're an admin.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>HERD wordmark</b>, with the small grey <code>v0.8.0</code> beside it: the version this deployment runs. It is a label, not a link; the tabs beside it take you around.</li>
-      <li><b>Inventory</b> &mdash; the catalogue of equipment you're allowed to see. Browse and search here.</li>
-      <li><b>Topology</b> &mdash; the drag-and-drop canvas where you draw how devices are wired together.</li>
-      <li><b>Reservations</b> &mdash; your bookings, and the calendar of everyone's bookings. This is where you claim gear.</li>
-      <li><b>Reporting</b> <span class="badge admin-only">admin only</span>: utilization numbers for leadership. Only admins see the tab; a non-admin who types its address is sent to Topology.</li>
-      <li><b>The bell</b> &mdash; notifications about your reservations. The number is your unread count.</li>
-      <li><b>The help icon</b> (a question mark in a circle, accessible name "Help"), left of the bell. It opens this manual at <a href="https://vendrabuck.github.io/HERD/manual/">vendrabuck.github.io/HERD/manual/</a> in a new tab.</li>
-      <li><b>Your name.</b> The right-hand group ends with <b>Settings</b>, your display name, and <b>Logout</b>. Hover the name to see your username. You change the name in the <a href="user-notifications.html#settings">Profile card of Settings</a>.</li>
+      <li><b>HERD wordmark</b>, with the small grey version beside it: the version this deployment runs. It is a label, not a link.</li>
+      <li><b>Inventory</b>: the catalogue of equipment you're allowed to see. Browse and search here.</li>
+      <li><b>Topology</b>: the drag-and-drop canvas where you draw how devices are wired together.</li>
+      <li><b>Reservations</b>: your bookings, and the calendar of everyone's bookings. This is where you claim gear.</li>
+      <li><b>Reporting</b> <span class="badge admin-only">admin only</span>: utilization numbers for leadership. A non-admin who types its address is sent to Topology.</li>
+      <li><b>The bell</b>: notifications about your reservations. The number is your unread count.</li>
+      <li><b>The help icon</b> (a question mark in a circle, left of the bell, accessible name "Help"): opens this manual in a new tab.</li>
+      <li><b>Your name.</b> Hover it to see your username.</li>
     </ol>
+    <p>The help icon opens the manual at <a href="https://vendrabuck.github.io/HERD/manual/">vendrabuck.github.io/HERD/manual/</a>. The right-hand group ends with <b>Settings</b>, your display name, and <b>Logout</b>; you change the name in the <a href="user-notifications.html#settings">Profile card of Settings</a>.</p>
 
     <h2 class="sec" id="next">Keep going</h2>
     <p class="sectitle">Where to go next</p>

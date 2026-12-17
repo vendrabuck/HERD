@@ -431,7 +431,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "services/ai-orchestrator/app/services/committer.py",
         "_create_topology",
         'post POST f"{settings.cabling_service_url.rstrip("/")}/topologies"',
-    ): ("bounded", (1300, "a topology name of at most 200 characters")),
+    ): ("bounded", (700, "a topology name of at most 100 characters")),
     (
         "services/ai-orchestrator/app/services/committer.py",
         "_update_topology_canvas",

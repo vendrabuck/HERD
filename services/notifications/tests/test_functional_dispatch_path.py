@@ -229,3 +229,64 @@ async def test_stored_end_time_text_is_the_utc_instant_and_bad_values_ack(end_ti
             .all()
         )
     assert [row.body for row in rows] == [body]
+
+
+@pytest.mark.asyncio
+async def test_a_wiring_refusal_reaches_its_owner_once_in_app_and_honors_the_opt_out():
+    """RES-FORK-23 through the real consumer path: reservation.wiring_refused stores
+    one in-app row for the owner, a redelivery of the same message stores no second,
+    and an owner who switched the event off gets nothing."""
+    set_preferences_client(
+        _StubPrefs(NotificationPreferences(channels={"in_app": True}, events={}))
+    )
+    owner = uuid.uuid4()
+    payload = json.dumps(
+        {
+            "event": "reservation.wiring_refused",
+            "reservation_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            "user_id": str(owner),
+            "reason": "port_claimed",
+            "retrying": True,
+            "event_id": str(uuid.uuid4()),
+        }
+    ).encode()
+    for delivered in (1, 2):
+        msg = _FakeMsg(payload, num_delivered=delivered, stream_seq=31)
+        result = await nats_consumer.process_message(
+            msg, AsyncMock(), nats_consumer.handle_event, _session_factory
+        )
+        assert result == "ack"
+    async with _SessionLocal() as session:
+        rows = (
+            (await session.execute(select(Notification).where(Notification.user_id == owner)))
+            .scalars()
+            .all()
+        )
+    assert [(row.event_type, row.title, row.body) for row in rows] == [
+        (
+            "reservation.wiring_refused",
+            "Wiring not set up",
+            "Reservation 0f1e2d3c is active, but its wiring was not set up: a port it needs "
+            "is in use by another active booking. HERD keeps trying in the background.",
+        )
+    ]
+
+    set_preferences_client(
+        _StubPrefs(
+            NotificationPreferences(
+                channels={"in_app": True}, events={"reservation.wiring_refused": False}
+            )
+        )
+    )
+    opted_out = uuid.uuid4()
+    other = json.loads(payload)
+    other.update(user_id=str(opted_out), event_id=str(uuid.uuid4()))
+    msg = _FakeMsg(json.dumps(other).encode(), num_delivered=1, stream_seq=32)
+    assert (
+        await nats_consumer.process_message(
+            msg, AsyncMock(), nats_consumer.handle_event, _session_factory
+        )
+        == "ack"
+    )
+    notif_count, _ = await _counts(opted_out)
+    assert notif_count == 0

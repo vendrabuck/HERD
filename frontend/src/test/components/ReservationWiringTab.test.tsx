@@ -18,7 +18,12 @@ vi.mock("@/api/reservations", () => ({
   useRetryReservationWiring: () => ({ mutate: retryMutate, isPending: retryPending }),
 }));
 vi.mock("@/api/inventory", () => ({
-  useAllDeviceNames: () => ({ data: new Map([["sw-1", "leaf-a"]]) }),
+  useAllDeviceNames: () => ({
+    data: new Map([
+      ["sw-1", "leaf-a"],
+      ["dev-aaaaaaaa-1", "fw-01"],
+    ]),
+  }),
 }));
 
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
@@ -26,6 +31,8 @@ import { useAuthStore } from "@/stores/authStore";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 const RES_ID = "res-1";
+// The fork read's options when the reservation shows no wiring refusal.
+const NOT_REFUSED = { whileRefused: false };
 const OWNER_ID = "owner-1";
 // The reservation's latest write, which dates a PENDING_PROVISION's work.
 const UPDATED_AT = "2026-07-01T00:00:00Z";
@@ -305,7 +312,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     forkMock.mockReturnValue(fork([1, 3, 2]));
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
 
-    expect(forkMock).toHaveBeenCalledWith(RES_ID);
+    expect(forkMock).toHaveBeenCalledWith(RES_ID, NOT_REFUSED);
     // The newest version's save dates a pending apply (the slow rate).
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
       reservationInFlightSince: null,
@@ -322,7 +329,7 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={reservation} statusLive />);
 
-    expect(forkMock).toHaveBeenCalledWith(null);
+    expect(forkMock).toHaveBeenCalledWith(null, NOT_REFUSED);
     expect(wiringStatusMock).toHaveBeenLastCalledWith(RES_ID, {
       reservationInFlightSince: since,
       latestForkVersion: null,
@@ -347,15 +354,15 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
     setViewer("someone-else", "user");
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive={false} />);
-    expect(forkMock).toHaveBeenCalledWith(null);
-    expect(forkMock).not.toHaveBeenCalledWith(RES_ID);
+    expect(forkMock).toHaveBeenCalledWith(null, NOT_REFUSED);
+    expect(forkMock).not.toHaveBeenCalledWith(RES_ID, NOT_REFUSED);
   });
 
   it.each(["admin", "superadmin"])("reads the fork for a viewer with role %s who does not own the reservation", (role) => {
     setViewer("someone-else", role);
     setStatus({ data: status() });
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive={false} />);
-    expect(forkMock).toHaveBeenCalledWith(RES_ID);
+    expect(forkMock).toHaveBeenCalledWith(RES_ID, NOT_REFUSED);
   });
 
   it("an ACTIVE reservation past its end is in flight (the sweep owes it completion)", () => {
@@ -406,5 +413,156 @@ describe("ReservationWiringTab status pill for a status named like an inherited 
     const pill = (text: string) => screen.getByText(text, { exact: true }).className;
     expect(pill("UNLISTED_STATUS")).toContain("bg-gray-100 text-gray-600");
     expect(pill(name)).toBe(pill("UNLISTED_STATUS"));
+  });
+});
+
+// RES-FORK-21: an ACTIVE reservation whose wiring cabling refused says why in
+// place of the empty line, and reads no fork while it does.
+describe("ReservationWiringTab wiring refusal", () => {
+  function refusal(overrides: Record<string, unknown> = {}) {
+    return {
+      reason: "port_claimed",
+      retrying: true,
+      ports: [{ device_id: "dev-aaaaaaaa-1", port: "eth1" }],
+      other_ports: 0,
+      refused_at: "2026-07-01T00:00:00Z",
+      ...overrides,
+    } as never;
+  }
+
+  function renderRefused(wiring_refusal: unknown, status: Reservation["status"] = "ACTIVE") {
+    setStatus({ data: statusEmpty() });
+    return render(
+      <ReservationWiringTab
+        reservation={resv(status, { wiring_refusal: wiring_refusal as never })}
+        statusLive
+      />,
+    );
+  }
+
+  function statusEmpty() {
+    return status({ connections: [], last_applied_fork_version: null });
+  }
+
+  function detail() {
+    return screen.getByTestId("wiring-refusal-detail").textContent;
+  }
+
+  it("names the held port and says HERD tries again", () => {
+    renderRefused(refusal());
+    const notice = screen.getByRole("status");
+    expect(notice).toHaveTextContent("Wiring was not set up.");
+    expect(detail()).toBe(
+      "Port eth1 on fw-01 is in use by another active booking. HERD keeps trying in the background.",
+    );
+    expect(screen.queryByText(/No per-connection wiring/i)).not.toBeInTheDocument();
+  });
+
+  it("falls back to the device's short id when its name is not known", () => {
+    renderRefused(refusal({ ports: [{ device_id: "0123456789abcdef", port: "eth9" }] }));
+    expect(detail()).toContain("Port eth9 on 01234567 is in use by another active booking.");
+  });
+
+  it.each([
+    [1, "1 port this wiring needs is in use by another active booking."],
+    [4, "4 ports this wiring needs are in use by other active bookings."],
+  ])("counts %i held port(s) it does not name", (other_ports, sentence) => {
+    renderRefused(refusal({ ports: [], other_ports }));
+    expect(detail()).toBe(`${sentence} HERD keeps trying in the background.`);
+  });
+
+  it.each([
+    [1, "1 other port this wiring needs is in use by another active booking."],
+    [4, "4 other ports this wiring needs are in use by other active bookings."],
+  ])("counts %i held port(s) it does not name after the ports it names", (other_ports, sentence) => {
+    renderRefused(refusal({ other_ports }));
+    expect(detail()).toBe(
+      `Port eth1 on fw-01 is in use by another active booking. ${sentence} HERD keeps trying in the background.`,
+    );
+  });
+
+  it("says the topology uses a device outside the reservation, and the recovery", () => {
+    renderRefused(refusal({ reason: "device_not_in_reservation", retrying: false, ports: [] }));
+    expect(detail()).toBe(
+      "The topology uses a device that is not in this reservation. HERD does not keep trying by itself. " +
+        "To fix it, add the missing device with Edit Resources, then open this reservation's Wiring tab again. " +
+        "Or release this reservation and book again with every device the topology uses.",
+    );
+  });
+
+  it.each(["other", "a_reason_from_a_later_server"])("reads the reason %s as could not be wired as drawn", (reason) => {
+    renderRefused(refusal({ reason, retrying: false, ports: [] }));
+    expect(detail()).toBe(
+      "The topology could not be wired as drawn. HERD does not keep trying by itself. " +
+        "To fix it, correct the topology and save it, then open this reservation's Wiring tab again. " +
+        "Or release this reservation and book again.",
+    );
+  });
+
+  it("says HERD does not keep trying when a port claim is not retried", () => {
+    renderRefused(refusal({ retrying: false }));
+    expect(detail()).toBe(
+      "Port eth1 on fw-01 is in use by another active booking. HERD does not keep trying by itself. " +
+        "To try again, release this reservation and book again.",
+    );
+    expect(detail()).not.toContain("keeps trying");
+  });
+
+  it("still says wiring was refused, without details, for a refusal it cannot read", () => {
+    renderRefused(refusal({ ports: [{ device_id: "d", port: { html: "<b>x</b>" } }] }));
+    expect(screen.getByRole("status")).toHaveTextContent("Wiring was not set up.");
+    expect(screen.queryByTestId("wiring-refusal-detail")).not.toBeInTheDocument();
+    expect(screen.queryByText(/No per-connection wiring/i)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["null", null],
+    ["missing", undefined],
+  ])("shows the plain empty line when the refusal is %s", (_label, value) => {
+    renderRefused(value);
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+    expect(screen.getByText(/No per-connection wiring/i)).toBeInTheDocument();
+  });
+
+  it.each(["PENDING", "COMPLETED", "CANCELLED", "FAILED"] as const)(
+    "shows nothing of a refusal on a %s reservation",
+    (status) => {
+      renderRefused(refusal(), status);
+      expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+      expect(screen.getByText(/No per-connection wiring/i)).toBeInTheDocument();
+    },
+  );
+
+  it("renders markup in a port name as text", () => {
+    const port = '<img src=x onerror="alert(1)">';
+    const { container } = renderRefused(refusal({ ports: [{ device_id: "dev-aaaaaaaa-1", port }] }));
+    expect(detail()).toContain(`Port ${port} on fw-01`);
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("reads no fork while the server retries, and reads it once the refusal clears", () => {
+    const { rerender } = renderRefused(refusal());
+    expect(forkMock).toHaveBeenCalledWith(null, { whileRefused: true });
+    expect(forkMock).not.toHaveBeenCalledWith(RES_ID, expect.anything());
+
+    rerender(<ReservationWiringTab reservation={resv("ACTIVE", { wiring_refusal: null })} statusLive />);
+    expect(forkMock).toHaveBeenLastCalledWith(RES_ID, NOT_REFUSED);
+    expect(screen.queryByTestId("wiring-refusal-notice")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["a refusal the server does not retry", { reason: "device_not_in_reservation", retrying: false }],
+    ["a refusal it cannot read", { retrying: "no", ports: null }],
+  ])("reads the fork once, as a refused read, for %s", (_label, overrides) => {
+    renderRefused(refusal(overrides));
+    expect(forkMock).toHaveBeenCalledWith(RES_ID, { whileRefused: true });
+    expect(forkMock).not.toHaveBeenCalledWith(null, expect.anything());
+  });
+
+  it("shows the notice above rows an earlier wiring left", () => {
+    setStatus({ data: status({ connections: [conn()] }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE", { wiring_refusal: refusal() })} statusLive />);
+    expect(screen.getByTestId("wiring-refusal-notice")).toBeInTheDocument();
+    expect(screen.getByText("et1 to et2")).toBeInTheDocument();
   });
 });

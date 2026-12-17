@@ -1,7 +1,7 @@
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from herd_common.column_text import ColumnText, column_text
 from herd_common.json_depth import answer_stored_object
@@ -488,6 +488,27 @@ class ReservationActivitySummary(BaseModel):
     scope: str
 
 
+class WiringRefusalPort(BaseModel):
+    """One port cabling named as claimed by another booking, on a device of this
+    reservation (RES-FORK-21)."""
+
+    device_id: str
+    port: str
+
+
+class WiringRefusal(BaseModel):
+    """Why an ACTIVE reservation has no wiring: cabling's last refusal of its fork
+    create (RES-FORK-21). `ports` names only conflicts on the reservation's own
+    devices; every other conflict is only counted in `other_ports`. `retrying` is
+    true when the sweep asks cabling again each tick (a port claim)."""
+
+    reason: Literal["port_claimed", "device_not_in_reservation", "other"]
+    retrying: bool
+    ports: list[WiringRefusalPort]
+    other_ports: int
+    refused_at: datetime
+
+
 class ReservationResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
@@ -536,6 +557,11 @@ class ReservationResponse(BaseModel):
     # Reserved and active device-hours (issue #1946, RES-ACTIVITY-11): filled only by
     # GET /, for every item it lists; null on every other route, the calendar included.
     activity: ReservationActivitySummary | None = None
+    # Cabling's last refusal of the fork create, the reason the reservation has no
+    # wiring (RES-FORK-21): read from the row's `wiring_refusal` property, null unless
+    # ACTIVE. The owner's and an admin's alone: a route that answers another user's
+    # reservation sets it to null (the calendar, `_withhold_wiring_refusal`).
+    wiring_refusal: WiringRefusal | None = None
 
     model_config = {"from_attributes": True}
 

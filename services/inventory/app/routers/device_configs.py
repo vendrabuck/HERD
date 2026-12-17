@@ -143,7 +143,7 @@ async def list_config_versions(
     authorization: str | None = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
-    await _load_device(db, device_id)
+    device = await _load_device(db, device_id)
     await check_device_read_visibility(db, device_id, payload, authorization)
 
     count = (
@@ -173,6 +173,10 @@ async def list_config_versions(
         total=count,
         skip=skip,
         limit=limit,
+        # Issue #2070 (CFG-VER-17): what the device runs, from the device row read
+        # above; answered only past the visibility check, so a caller who may not see
+        # the device gets its 404 and no pointer.
+        current_config_version_id=device.current_config_version_id,
     )
 
 
