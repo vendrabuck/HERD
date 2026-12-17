@@ -1,13 +1,22 @@
 """Integration: two reservations share one recorded trunk, and no wiring call names it
 (ADR 0019 phase 1, BB-SHARE-1 and BB-PROT-2 to BB-PROT-4; WIRE-PROT-3 and WIRE-PROT-6).
 
-Two Layer 2 switches running the checked-in mock L2 driver are joined by one cable
-marked `shared`. Reservation one wires a device on the first switch to a device on the
-second; reservation two does the same with two other devices on two other ports. Both
-fork saves are accepted (a shared cable is not claimed), each reservation's two access
-ports join its VLAN, the two VLAN numbers differ, and no execution run of either
-reservation, at activation, save, or teardown, names a trunk port, because both trunk
-ends are protected ports that never join a VLAN.
+Two Layer 2 switches running the checked-in mock L2 driver are joined by a trunk marked
+`shared`, in two shapes: one direct cable, or a chain through a patch panel (a device
+whose template has no driver; the API refuses a device template without one, so the
+test clears the template's driver in the database, as `_psql` does elsewhere). The
+second cable of the chain is created `shared`, which shares the whole chain
+(TOPO-SHARE-2, TOPO-SHARE-8). Reservation one wires a device on the first switch to a
+device on the second; reservation two does the same with two other devices on two other
+ports. Both fork saves are accepted (a shared cable is not claimed), each reservation's
+two access ports join its VLAN, the two VLAN numbers differ, and no execution run of
+either reservation, at activation, save, or teardown, names a trunk port, because both
+trunk ends are protected ports that never join a VLAN.
+
+The direct shape passes with or without execution's half: a hop between two Layer 2
+switches was never a member (WIRE-L2-1). The patch-panel shape is the one that proves
+BB-PROT-2: there each switch's trunk port faces the panel, which is not a Layer 2
+switch, so without the protected-port check both trunk ports would join each VLAN.
 
 Needs a running stack with NATS reachable from the host, and the cabling half of ADR
 0019 phase 1 (the `sharing` field on a connection and `GET /internal/protected-ports`):
@@ -28,6 +37,7 @@ import pytest
 from ._device_teardown import delete_device_checked
 from ._nats_helpers import probe_nats
 from ._topology_teardown import delete_topology_checked
+from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,6 +89,41 @@ async def backbone_switch_template(base_url, admin_token):
         yield template
         await client.delete(f"/inventory/templates/{template['id']}")
         await client.delete(f"/inventory/drivers/{driver['id']}")
+
+
+@pytest.fixture(scope="session")
+async def patch_panel_template(base_url, admin_token, backbone_switch_template):
+    """A device template with no driver: a patch panel. Created with the switch
+    template's driver, which the API requires, then cleared in the database."""
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        verify=False,
+        timeout=30.0,
+        headers={"Authorization": f"Bearer {admin_token}"},
+    ) as client:
+        payload = {
+            "name": f"panel-backbone-tmpl-{uuid.uuid4().hex[:8]}",
+            "template_type": "device",
+            "driver_id": backbone_switch_template["driver_id"],
+            "vendor": "IntegrationVendor",
+            "model": "PatchPanelBackbone",
+            "sections": [
+                {
+                    "name": "General",
+                    "fields": [{"key": "model", "label": "Model", "type": "string"}],
+                }
+            ],
+        }
+        resp = await client.post("/inventory/templates", json=payload)
+        resp.raise_for_status()
+        template = resp.json()
+        cleared = _psql(
+            "UPDATE inventory.device_templates SET driver_id = NULL "
+            f"WHERE id = '{uuid.UUID(template['id'])}'"
+        )
+        assert cleared.returncode == 0 and "UPDATE 1" in cleared.stdout, cleared.stderr
+        yield template
+        await client.delete(f"/inventory/templates/{template['id']}")
 
 
 async def _create_switch(client, template_id: str) -> dict:
@@ -218,8 +263,15 @@ async def _l2_vlans(client, reservation_id) -> set:
     return {r.get("vlan") for r in rows if r.get("status") == "ACTIVE"}
 
 
+async def _sharing(client, connection_id: str) -> str | None:
+    resp = await client.get(f"/cabling/connections/{connection_id}")
+    assert resp.status_code == 200, resp.text
+    return resp.json().get("sharing")
+
+
+@pytest.mark.parametrize("shape", ["direct", "patch-panel"])
 async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
-    admin_client, fresh_devices, backbone_switch_template
+    request, admin_client, fresh_devices, backbone_switch_template, shape
 ):
     nats_err = await probe_nats()
     if nats_err:
@@ -227,16 +279,29 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
     dut_a, dut_b, dut_c, dut_d = await fresh_devices(4)
     s1 = await _create_switch(admin_client, backbone_switch_template["id"])
     s2 = await _create_switch(admin_client, backbone_switch_template["id"])
+    panel = None
+    if shape == "patch-panel":
+        panel_template = request.getfixturevalue("patch_panel_template")
+        panel = await _create_switch(admin_client, panel_template["id"])
     switches = {s1["id"], s2["id"]}
     connections: list[dict] = []
     reservations: list[str] = []
     topologies: list[str] = []
     reservations_ended = False
     try:
-        connections.append(
-            await _connect(admin_client, s1["id"], TRUNK, s2["id"], TRUNK, sharing="shared")
-        )
-        assert connections[0].get("sharing") == "shared", connections[0]
+        if panel is None:
+            connections.append(
+                await _connect(admin_client, s1["id"], TRUNK, s2["id"], TRUNK, sharing="shared")
+            )
+        else:
+            # The first cable alone ends at the panel, so it cannot be shared yet; the
+            # second, created shared, shares the chain it completes.
+            connections.append(await _connect(admin_client, panel["id"], "p2", s2["id"], TRUNK))
+            connections.append(
+                await _connect(admin_client, s1["id"], TRUNK, panel["id"], "p1", sharing="shared")
+            )
+        for conn in connections:
+            assert await _sharing(admin_client, conn["id"]) == "shared", conn
         connections.append(await _connect(admin_client, dut_a["id"], "eth0", s1["id"], "1"))
         connections.append(await _connect(admin_client, dut_b["id"], "eth0", s2["id"], "1"))
         connections.append(await _connect(admin_client, dut_c["id"], "eth0", s1["id"], "2"))
@@ -287,5 +352,5 @@ async def test_two_reservations_share_a_trunk_and_no_call_names_its_ports(
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
-        for switch in (s1, s2):
-            await delete_device_checked(admin_client, switch["id"])
+        for device in (s1, s2, *([panel] if panel is not None else [])):
+            await delete_device_checked(admin_client, device["id"])
