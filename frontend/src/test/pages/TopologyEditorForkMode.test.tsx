@@ -1201,7 +1201,9 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
     const conflictHeading = await screen.findByText("Ports already claimed by another reservation");
-    expect(screen.getByText(/port eth1/)).toBeInTheDocument();
+    expect(
+      screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === "port eth1"),
+    ).toBeInTheDocument();
     // The canvas is untouched: the fork node is still there for the user to rework.
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node");
 

@@ -4002,6 +4002,19 @@ async def get_reservation(
     return result.scalar_one_or_none()
 
 
+async def reservations_by_ids(
+    db: AsyncSession, reservation_ids: set[uuid.UUID]
+) -> dict[uuid.UUID, Reservation]:
+    """The reservations among `reservation_ids` that exist, by id, whoever owns
+    them; an id with no row is left out. The caller decides what of each one a
+    caller may see (issue #2068: the port-claim 409 names a holder only under the
+    calendar's visibility rule)."""
+    if not reservation_ids:
+        return {}
+    result = await db.execute(select(Reservation).where(Reservation.id.in_(reservation_ids)))
+    return {r.id: r for r in result.scalars().all()}
+
+
 class ReservationStatusChanged(LookupError):
     """A PATCH lost its status guard to a concurrent transition (issue #994).
 

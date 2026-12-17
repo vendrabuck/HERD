@@ -353,7 +353,7 @@ as confirmed under its lock (RES-PATCH-15).
 | GET | `/{id}/activity` | owner, or any admin | 200 | RES-ACTIVITY-7, RES-ACTIVITY-8, RES-ACTIVITY-9 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
 | PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
-| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-ACTIVITY-10 |
+| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-FORK-24, RES-ACTIVITY-10 |
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
@@ -1957,6 +1957,20 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   webhooks cannot subscribe to it (INTEG-HOOK-3), and the v1 facade does not carry it. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_record_wiring_refusal`, `_wiring_refused_event`, `WIRING_REFUSED_SUBJECT`); `services/reservations/app/models/reservation.py` (`wiring_refusal_retrying`) \
   Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_new_refusal_tells_the_owner_once_with_the_fixed_reason_only`, `test_the_sweep_asking_again_tells_the_owner_nothing_more`, `test_new_held_ports_under_the_same_reason_are_stored_without_telling_again`, `test_a_different_reason_or_a_refusal_after_a_clear_tells_the_owner_again`, `test_a_port_claim_on_a_reservation_with_no_topology_is_told_as_not_retried`, `test_a_row_not_active_or_a_failed_write_tells_nobody`, `test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_ends`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`, `test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
+- **RES-FORK-24.** A save that cabling refuses with a port conflict (a 409 whose detail is
+  an object with a non-empty `conflicts` list of objects) answers 409 with cabling's
+  detail, every field kept, and adds `owner_name`, `start_time`, and `end_time` (the
+  holding reservation's, as UTC instants) to each conflict whose `reservation_id` names a
+  reservation the caller may see under the calendar's rule (RES-CAL-1, RES-CAL-3),
+  widened to the caller's own reservations: every one for an admin, and for a non-admin
+  one they own or one all of whose devices are in their visible set, read through `_fetch_visible_device_ids_strict`, asked only when a
+  holder is another user's. When that lookup cannot be answered a non-admin gets no other
+  user's holder named; the save is refused all the same. A conflict whose
+  `reservation_id` is not a UUID or names no reservation, and every other 409, are relayed
+  as cabling sent them (issue #2068). What this adds to a non-admin is what the calendar
+  already shows them of the same booking. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`) \
+  Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
 
 **Out of scope.** Fork contents, save reconcile, port claims, version history, restore
 semantics, and the wiring ledgers are cabling's and execution's (`topology.md`,

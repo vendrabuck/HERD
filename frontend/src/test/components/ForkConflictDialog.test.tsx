@@ -1,9 +1,15 @@
-import { render, screen, fireEvent } from "@testing-library/react";
-import { describe, it, expect, vi } from "vitest";
+import { http, HttpResponse } from "msw";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 
-import { ForkConflictDialog } from "@/components/topology-editor/ForkConflictDialog";
+import { ForkConflictDialog, HIDDEN_HOLDER_TEXT } from "@/components/topology-editor/ForkConflictDialog";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { STRING_DETAIL_MAX_LENGTH } from "@/lib/errors";
+import { useAuthStore } from "@/stores/authStore";
 import type { ForkConflictDetail } from "@/types/reservation.types";
+import { server } from "../mocks/server";
 
 // The <dialog>-based Modal is opened by the setup.ts showModal stub, which sets
 // the `open` attribute so its contents are in the accessibility tree.
@@ -16,25 +22,69 @@ const DETAIL: ForkConflictDetail = {
   ],
 };
 
+let batchBodies: string[][];
+// The devices the batch read answers with, by id.
+let batchNames: Record<string, string>;
+
+function setRole(role: string) {
+  useAuthStore.setState({
+    user: { id: "me", role, username: "u", email: "u@example.com" },
+    accessToken: "t",
+    isAuthenticated: true,
+  } as never);
+}
+
+/** The port badge whose whole text is `text` (the port's name sits in a <bdi>). */
+function portBadge(text: string) {
+  return screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === text);
+}
+
+function renderDialog(ui: ReactElement) {
+  const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+}
+
+beforeEach(() => {
+  batchBodies = [];
+  batchNames = {};
+  setRole("admin");
+  server.use(
+    http.post("/api/inventory/devices/batch", async ({ request }) => {
+      const { device_ids } = (await request.json()) as { device_ids: string[] };
+      batchBodies.push(device_ids);
+      return HttpResponse.json({
+        items: device_ids
+          .filter((id) => id in batchNames)
+          .map((id) => ({ id, name: batchNames[id], template_name: "t" })),
+      });
+    }),
+  );
+});
+
 describe("ForkConflictDialog", () => {
-  it("renders the backend message and every blocking reservation, device, and port", () => {
-    render(<ForkConflictDialog open detail={DETAIL} onClose={vi.fn()} />);
+  it("renders the backend message and every blocking reservation, device, and port", async () => {
+    renderDialog(<ForkConflictDialog open detail={DETAIL} onClose={vi.fn()} />);
 
     expect(
       screen.getByText("One or more ports are already claimed by another active reservation"),
     ).toBeInTheDocument();
 
-    // Each conflict row surfaces its port, device, and holding reservation.
-    expect(screen.getByText("port Ethernet1")).toBeInTheDocument();
-    expect(screen.getByText("port Ethernet7")).toBeInTheDocument();
-    expect(screen.getByText("dev-bbbb")).toBeInTheDocument();
+    // Each conflict row surfaces its port, device, and holding reservation; for an
+    // admin, a device the batch read does not name and a holder the server did
+    // not name keep their short ids.
+    expect(portBadge("port Ethernet1")).toBeInTheDocument();
+    expect(portBadge("port Ethernet7")).toBeInTheDocument();
+    await waitFor(() => expect(batchBodies).toEqual([["dev-bbbb2222", "dev-dddd4444"]]));
+    expect(await screen.findByText("dev-bbbb")).toBeInTheDocument();
     expect(screen.getByText("dev-dddd")).toBeInTheDocument();
-    expect(screen.getByText("res-aaaa")).toBeInTheDocument();
-    expect(screen.getByText("res-cccc")).toBeInTheDocument();
+    expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
+      "held by reservation res-aaaa",
+      "held by reservation res-cccc",
+    ]);
   });
 
   it("keeps-the-drawing guidance is shown so the user knows to rework", () => {
-    render(<ForkConflictDialog open detail={DETAIL} onClose={vi.fn()} />);
+    renderDialog(<ForkConflictDialog open detail={DETAIL} onClose={vi.fn()} />);
     expect(screen.getByText(/Your drawing is kept on the canvas/)).toBeInTheDocument();
   });
 
@@ -45,23 +95,23 @@ describe("ForkConflictDialog", () => {
     ["no message", undefined],
     ["a blank message", "   "],
   ])("shows its own sentence for %s", (_name, message) => {
-    render(<ForkConflictDialog open detail={{ ...DETAIL, message }} onClose={vi.fn()} />);
+    renderDialog(<ForkConflictDialog open detail={{ ...DETAIL, message }} onClose={vi.fn()} />);
     expect(
       screen.getByText("One or more ports are already claimed by another active reservation."),
     ).toBeInTheDocument();
-    expect(screen.getByText("port Ethernet1")).toBeInTheDocument();
+    expect(portBadge("port Ethernet1")).toBeInTheDocument();
   });
 
   it("cuts a very long message to the shared detail bound", () => {
     const long = "x".repeat(STRING_DETAIL_MAX_LENGTH * 2);
-    render(<ForkConflictDialog open detail={{ ...DETAIL, message: long }} onClose={vi.fn()} />);
+    renderDialog(<ForkConflictDialog open detail={{ ...DETAIL, message: long }} onClose={vi.fn()} />);
     const shown = screen.getByText(/^x+\.\.\.$/).textContent ?? "";
     expect(shown).toHaveLength(STRING_DETAIL_MAX_LENGTH);
   });
 
   it("renders markup in the message as text, never as HTML", () => {
     const markup = '<img src="x" alt="injected"><b>bold</b>';
-    const { container } = render(
+    const { container } = renderDialog(
       <ForkConflictDialog open detail={{ ...DETAIL, message: markup }} onClose={vi.fn()} />,
     );
     expect(screen.getByText(markup)).toBeInTheDocument();
@@ -70,8 +120,108 @@ describe("ForkConflictDialog", () => {
 
   it("closes from the Back to editing button", () => {
     const onClose = vi.fn();
-    render(<ForkConflictDialog open detail={DETAIL} onClose={onClose} />);
+    renderDialog(<ForkConflictDialog open detail={DETAIL} onClose={onClose} />);
     fireEvent.click(screen.getByRole("button", { name: "Back to editing" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Issue #2068: each row names its device as the viewer can see it and its holder
+// by owner and window where the server named them, in a fixed neutral form where
+// it did not.
+describe("ForkConflictDialog names the device and the holder (issue #2068)", () => {
+  const START = "2026-12-14T09:00:00Z";
+  const END = "2026-12-15T17:00:00Z";
+  const window = `(${new Date(START).toLocaleString()} to ${new Date(END).toLocaleString()})`;
+  const NAMED: ForkConflictDetail = {
+    message: "x",
+    conflicts: [
+      {
+        reservation_id: "7b20d4aa-0000-0000-0000-000000000001",
+        device_id: "3f9a1c2e-0000-0000-0000-000000000001",
+        port: "eth3",
+        owner_name: "Pat Lee",
+        start_time: START,
+        end_time: END,
+      },
+      {
+        reservation_id: "99990000-0000-0000-0000-000000000002",
+        device_id: "5e5e5e5e-0000-0000-0000-000000000002",
+        port: "eth9",
+      },
+    ],
+  };
+
+  function rows() {
+    return screen.getAllByRole("listitem");
+  }
+
+  it("names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible", async () => {
+    setRole("user");
+    batchNames = { "3f9a1c2e-0000-0000-0000-000000000001": "core-sw-2" };
+    renderDialog(<ForkConflictDialog open detail={NAMED} onClose={vi.fn()} />);
+    await waitFor(() => expect(within(rows()[0]).getByText("core-sw-2")).toBeInTheDocument());
+    expect(within(rows()[1]).getByText("Hidden device")).toBeInTheDocument();
+    expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
+      `held by Pat Lee's reservation ${window}`,
+      "held by a reservation you cannot see",
+    ]);
+    expect(HIDDEN_HOLDER_TEXT).toBe("held by a reservation you cannot see");
+    // A regular user is never shown a reservation's short id: nothing of theirs maps it.
+    expect(document.body.textContent).not.toContain("7b20d4aa");
+    expect(document.body.textContent).not.toContain("99990000");
+    expect(document.body.textContent).not.toContain("5e5e5e5e");
+  });
+
+  it("names the owner and window with the short id for an admin, and keeps the short ids where nothing is named", async () => {
+    setRole("admin");
+    batchNames = { "3f9a1c2e-0000-0000-0000-000000000001": "core-sw-2" };
+    renderDialog(<ForkConflictDialog open detail={NAMED} onClose={vi.fn()} />);
+    await waitFor(() => expect(within(rows()[0]).getByText("core-sw-2")).toBeInTheDocument());
+    expect(within(rows()[1]).getByText("5e5e5e5e")).toBeInTheDocument();
+    expect(screen.queryByText("Hidden device")).toBeNull();
+    expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
+      `held by Pat Lee's reservation 7b20d4aa ${window}`,
+      "held by reservation 99990000",
+    ]);
+  });
+
+  it("keeps the short device id while the batch read is out or after it failed, for a regular user too", async () => {
+    setRole("user");
+    server.use(
+      http.post("/api/inventory/devices/batch", async ({ request }) => {
+        batchBodies.push(((await request.json()) as { device_ids: string[] }).device_ids);
+        return HttpResponse.json({ detail: "Auth service unavailable" }, { status: 503 });
+      }),
+    );
+    renderDialog(<ForkConflictDialog open detail={NAMED} onClose={vi.fn()} />);
+    expect(within(rows()[0]).getByText("3f9a1c2e")).toBeInTheDocument();
+    await waitFor(() => expect(batchBodies).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(within(rows()[0]).getByText("3f9a1c2e")).toBeInTheDocument();
+    expect(screen.queryByText("Hidden device")).toBeNull();
+  });
+
+  it("renders an owner name or a device name holding markup as text", async () => {
+    setRole("user");
+    batchNames = { "3f9a1c2e-0000-0000-0000-000000000001": "<b>sw</b>" };
+    const marked: ForkConflictDetail = {
+      conflicts: [{ ...NAMED.conflicts[0], owner_name: '<img src="x" alt="owner">' }],
+    };
+    const { container } = renderDialog(
+      <ForkConflictDialog open detail={marked} onClose={vi.fn()} />,
+    );
+    expect(await screen.findByText("<b>sw</b>")).toBeInTheDocument();
+    expect(screen.getByTestId("conflict-holder").textContent).toBe(
+      `held by <img src="x" alt="owner">'s reservation ${window}`,
+    );
+    expect(container.ownerDocument.querySelector("img[alt='owner']")).toBeNull();
+    expect(container.ownerDocument.querySelector("b")).toBeNull();
+  });
+
+  it("asks nothing while the dialog is closed", async () => {
+    renderDialog(<ForkConflictDialog open={false} detail={NAMED} onClose={vi.fn()} />);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(batchBodies).toEqual([]);
   });
 });

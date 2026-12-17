@@ -18,7 +18,7 @@ from herd_common.validation_errors import (
     LARGE_JSON_BODY_BYTES,
     extends_body_limit,
 )
-from pydantic import AwareDatetime, BaseModel
+from pydantic import AwareDatetime, BaseModel, field_validator
 from sqlalchemy import and_, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -81,6 +81,7 @@ from app.services.reservation_service import (
     WindowConflict,
     _cabling_fork_call,
     _execution_wiring_call,
+    _is_uuid_text,
     _lazy_create_reservation_fork,
     apply_provision_result,
     cancel_reservation,
@@ -94,6 +95,7 @@ from app.services.reservation_service import (
     list_calendar_reservations,
     list_user_reservations,
     release_reservation,
+    reservations_by_ids,
     set_purpose_category,
     stage_wiring_changed,
     update_reservation,
@@ -1444,6 +1446,96 @@ def _usable_save_answer(data: Any) -> bool:
     return True
 
 
+class PortClaimHolder(BaseModel):
+    """What the port-claim 409 adds to a conflict whose holder the caller may see
+    (issue #2068): the holder's owner name and booked window, as the calendar shows
+    them."""
+
+    owner_name: str
+    start_time: datetime
+    end_time: datetime
+
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def as_utc_instant(cls, value: datetime) -> datetime:
+        """The stored time as an aware UTC instant: SQLite reads one back naive, and a
+        naive stored time is UTC."""
+        return to_utc_instant(value)
+
+
+def _is_port_claim_detail(detail: object) -> bool:
+    """Whether a relayed 409 detail is cabling's port conflict: an object whose
+    `conflicts` is a non-empty list of objects (ADR 0006 Decision 4)."""
+    if not isinstance(detail, dict):
+        return False
+    conflicts = detail.get("conflicts")
+    return (
+        isinstance(conflicts, list)
+        and bool(conflicts)
+        and all(isinstance(c, dict) for c in conflicts)
+    )
+
+
+async def _name_port_claim_holders(
+    db: AsyncSession,
+    detail: dict,
+    user_id: uuid.UUID,
+    role: str,
+    token: str,
+) -> dict:
+    """Cabling's port-conflict detail with `owner_name`, `start_time`, and
+    `end_time` added to each conflict whose holder the caller may see (issue #2068).
+
+    The rule is the calendar's (RES-CAL-1, RES-CAL-3), widened to the caller's own
+    reservations: an admin sees every holder; a non-admin sees a holder they own, or
+    one all of whose devices are visible to them, read through
+    `_fetch_visible_device_ids_strict` and asked only when a holder is another
+    user's. When that lookup cannot be answered a non-admin sees no other user's
+    holder. A conflict whose
+    `reservation_id` is not a UUID, or names no reservation, is relayed as cabling
+    sent it; nothing cabling sent is removed or changed.
+    """
+    conflicts: list[dict] = detail["conflicts"]
+    ids = {
+        uuid.UUID(c["reservation_id"]) for c in conflicts if _is_uuid_text(c.get("reservation_id"))
+    }
+    holders = await reservations_by_ids(db, ids)
+    if role not in ("admin", "superadmin"):
+        visible: set[uuid.UUID] = set()
+        if any(h.user_id != user_id for h in holders.values()):
+            try:
+                visible = {
+                    uuid.UUID(v)
+                    for v in await _fetch_visible_device_ids_strict(user_id, token)
+                    if _is_uuid_text(v)
+                }
+            except VisibleDevicesUnavailable:
+                visible = set()
+        holders = {
+            rid: h
+            for rid, h in holders.items()
+            if h.user_id == user_id or all(d in visible for d in h.device_ids)
+        }
+    named: list[dict] = []
+    for conflict in conflicts:
+        rid = conflict.get("reservation_id")
+        holder = holders.get(uuid.UUID(rid)) if _is_uuid_text(rid) else None
+        if holder is None:
+            named.append(conflict)
+            continue
+        named.append(
+            {
+                **conflict,
+                **PortClaimHolder(
+                    owner_name=holder.owner_name,
+                    start_time=holder.start_time,
+                    end_time=holder.end_time,
+                ).model_dump(mode="json"),
+            }
+        )
+    return {**detail, "conflicts": named}
+
+
 @router.post("/{reservation_id}/fork/save")
 # A canvas: a large JSON body (issue #1484).
 @extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
@@ -1452,6 +1544,7 @@ async def save_reservation_fork(
     body: ForkSaveBody,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Reconcile the reservation's fork against the submitted canvas (ADR 0006).
 
@@ -1464,7 +1557,9 @@ async def save_reservation_fork(
     never a second HTTP call), so there is no unreachable-dependency case to guard
     beyond what loading `reservation` itself already required. Cabling's structured
     409 (cross-reservation port conflict, an ARCHIVED fork, or fork_device_not_member
-    naming the offending device ids) relays to the user verbatim.
+    naming the offending device ids) relays to the user, the port conflict with
+    each holder's owner name and window added where the caller may see that booking
+    (`_name_port_claim_holders`, issue #2068).
     """
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
@@ -1490,6 +1585,17 @@ async def save_reservation_fork(
     # One clock read when cabling's answer arrives: the save's time in the activity
     # ledger (issue #1945, RES-ACTIVITY-10).
     saved_at = datetime.now(timezone.utc)
+
+    # A port-conflict 409 names each holder where the caller may see it (issue #2068).
+    if resp.status_code == 409:
+        detail = _cabling_detail(resp, fallback=None)
+        if _is_port_claim_detail(detail):
+            raise HTTPException(
+                status_code=409,
+                detail=await _name_port_claim_holders(
+                    db, detail, user_id, role, credentials.credentials
+                ),
+            )
 
     # Relay first: this raises the mapped user-facing error on a cabling 4xx/5xx (the
     # ARCHIVED 409, a port-conflict 409, or a 503), so nothing is staged when the save
