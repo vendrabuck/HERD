@@ -88,7 +88,7 @@ Four small state machines live here. Only this section states their transitions.
 | `FAILED`, intended `ACTIVE` | `FAILED`, intended `RELEASED` | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` at terminal teardown | the row is still `FAILED`; L2: still intended `ACTIVE`, read under its row lock | nothing | WIRE-TEARDOWN-6 |
 | `ACTIVE` | `ACTIVE` (new route list) | `record_route_reconciled` | routes unchanged since the delta was computed; wiring not frozen | nothing | WIRE-LEDGER-14 |
 | `ACTIVE` or `FAILED` | `RELEASED` | `release_l1_connection`, `release_l2_membership`, `release_route_membership` after a successful removal or a settlement | row is this reservation's, not RELEASED, read `FOR UPDATE` (WIRE-LEDGER-19); L3: given the pin its caller drove, only that pin, otherwise the key's first pin in the WIRE-L3-21 order; L1 and L2: the key's first row in the WIRE-L1-8 and WIRE-L2-7 orders; after a removal, not a row `settle_undone_join` took; given the allocation the caller acted on, only a row on that allocation; with no driver call, only a `FAILED` row | nothing | WIRE-LEDGER-9, WIRE-LEDGER-19, WIRE-VLAN-4, WIRE-L3-23 |
-| `ACTIVE` | `RELEASED` | `record_l1_connect` of another reservation | same switch and canonical pair | nothing | WIRE-LEDGER-11 |
+| `ACTIVE` | `RELEASED` | `record_l1_connect` of another reservation | same switch and canonical pair; one UPDATE matching the row's id while it is still `ACTIVE` (#2026), so a row its own reservation moved after the read is left as written | nothing | WIRE-LEDGER-11 |
 | `ACTIVE` or `FAILED` (L3: the first live pin of a key holding more than one, in the WIRE-L3-21 order) | `FAILED`, intended `RELEASED` or `ACTIVE`, routes the union of the key's live pins | migration 0029's settle step | the key holds more than one live pin; a pending removal among them, else a pending build (on a frozen reservation: intended `RELEASED`, attempts 0) | nothing | WIRE-LEDGER-20 |
 | `ACTIVE` or `FAILED` (L3: every other live pin of that key) | `RELEASED` | migration 0029's settle step | the key holds more than one live pin | nothing | WIRE-LEDGER-20 |
 | `FAILED`, intended `RELEASED` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`, read from the locked row): instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
@@ -163,8 +163,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_record_connect_inserts_active_row`, `test_record_connect_reusable_failed_flip_sets_intended_active`); `services/execution/tests/test_l2_membership_service.py` (`test_record_active_reuses_prior_failed_row`); `services/execution/tests/test_wiring_claim.py` (`test_l1_success_flip_returns_the_winner_when_its_cas_loses`, `test_l2_success_flip_returns_the_winner_when_its_cas_loses`, `test_l1_success_flip_cas_loser_with_attached_row_returns_the_winner`, `test_l2_success_flip_cas_loser_with_attached_row_returns_the_winner`); `services/execution/tests/test_route_service.py` (`test_record_route_active_is_idempotent_for_redelivery`, `test_record_route_active_reusable_cas_loser_never_overwrites`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_connect_reuses_only_its_own_failed_row`, `test_a_connect_records_the_physical_connection_it_was_given`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_returns_and_reuses_only_its_own_pin`, `test_a_provision_over_its_own_failed_pin_settles_that_pin_active`); `services/execution/tests/test_l2_ledger_predicates.py` (`test_a_join_reuses_only_its_own_failed_row`, `test_the_membership_gates_answer_only_for_their_own_row`)
 - **WIRE-LEDGER-3.** A partial-unique index allows at most one ACTIVE row per L1
   (switch, port pair) and per L2 (switch, port, VLAN allocation); an insert that loses
-  that race rolls back and returns the winner's row. On L1 and L2 a FAILED row beside an
-  ACTIVE one, or two FAILED rows, of one key are not refused (#2029). On L3 the index
+  that race rolls back and returns the winner's row, except an L1 connect whose winner
+  is another reservation's row, which runs once more (WIRE-LEDGER-11). On L1 and L2 a
+  FAILED row beside an ACTIVE one, or two FAILED rows, of one key are not refused
+  (#2029). On L3 the index
   (`uq_route_live_per_res_device`, since #2007) allows at most one live pin, one that is
   not RELEASED, per (reservation, switch), whatever its status: a key never holds an
   ACTIVE and a FAILED pin, or two FAILED pins, and RELEASED pins are not counted. Every
@@ -225,7 +227,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   The SQLite unit suites enforce the same index; the tests of a key holding more than
   one pin (WIRE-L3-21) seed it below the index. \
   Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `_widen_pin`, `union_routes`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_returns_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_to_its_own_reservation_returns_the_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`)
 - **WIRE-LEDGER-4.** A successful build recorded after the reservation's wiring froze is
   not recorded ACTIVE: the row is inserted, or this reservation's FAILED row flipped, as
   `FAILED` intended `RELEASED` with a fixed reason (`FROZEN_BUILD_PENDING_RELEASE`,
@@ -289,9 +291,24 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_release_frees_the_pair_for_a_new_claim`); `services/execution/tests/test_wiring_claim.py` (`test_a_row_no_longer_failed_cannot_be_claimed`)
 - **WIRE-LEDGER-11.** A successful L1 connect flips another reservation's ACTIVE row on
   the same switch and canonical pair to `RELEASED` in the same commit, because a matrix
-  port carries one cross-connect. \
+  port carries one cross-connect. The flip is a compare-and-swap (#2026): one UPDATE
+  matching the row's id while it is still `ACTIVE`, the state the connect read it in
+  (an unlocked read). A row its own reservation moved after that read (a failed
+  disconnect wrote it `FAILED` intended `RELEASED`, a successful one wrote it `RELEASED`)
+  is left as that reservation wrote it, one INFO line with the action
+  `l1_supersede_skipped_row_moved` says so, and the connect goes on to the freeze check
+  and records its own row; a row left `FAILED` intended `RELEASED` beside the new
+  `ACTIVE` row is then settled with no driver call by WIRE-LEDGER-16. On Postgres the
+  UPDATE waits for a writer that holds the row and then compares the row as committed.
+  When the connect's insert loses to the active-pair index and the winner is another
+  reservation's row (its connect committed after this one's read), the record runs once
+  more from the read, so that row is superseded the same way and this reservation
+  records its own row; when the second insert loses as well, the connect records no
+  row, returns the pair's `ACTIVE` row as it is, and logs one WARNING line with the
+  action `l1_connect_insert_lost_twice` (section 13). A winner of the same reservation
+  (a redelivered event) is returned as it is. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_record_connect_supersedes_stale_cross_reservation_active_row`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_connect_supersedes_no_active_row_of_another_key`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_record_connect_supersedes_stale_cross_reservation_active_row`, `test_a_supersede_leaves_a_row_its_own_reservation_moved_after_the_read`, `test_record_connect_loses_race_to_its_own_reservation_returns_the_winner`, `test_a_connect_that_loses_its_insert_to_another_reservation_supersedes_it`, `test_a_connect_that_loses_its_insert_twice_records_nothing_and_logs_it`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_connect_supersedes_no_active_row_of_another_key`); `services/execution/tests/test_wiring_ledger_key_writes_live_pg.py` (`test_a_connect_waits_on_a_moving_row_and_leaves_it_as_its_reservation_wrote_it`)
 - **WIRE-LEDGER-12.** A successful L2 join parks every other reservation's ACTIVE row on
   the same (switch, port) as `FAILED` intended `RELEASED`, attempts 0, reason
   `STALE_JOIN_SUPERSEDED_PENDING_REMOVAL`, if and only if that reservation's wiring is
@@ -3003,21 +3020,16 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     during a rolling deploy its lost joins leave the port in the released number as
     before.
 
-- Issue #2026: `record_l1_connect` reads another reservation's ACTIVE row on the pair
-  with no lock (`_find_active`) and then writes it `RELEASED` through the ORM, an
-  `UPDATE` matching its id alone (WIRE-LEDGER-11). A row that its own reservation moved
-  between the read and the write (a failed disconnect to `FAILED` intended `RELEASED`, a
-  successful one to `RELEASED`) is therefore written `FAILED` to `RELEASED` or
-  `RELEASED` to `RELEASED` (a new `released_at`), transitions the state table does not
-  list, and the write logs "Superseding stale ACTIVE L1 row" for a row that is no longer
-  ACTIVE. The end state equals a serial run in every order: such a `FAILED` row beside
-  another reservation's ACTIVE row is what `supersede_release_if_reclaimed` releases
-  with no driver call (WIRE-LEDGER-16), and a row flipped ACTIVE again is released in
-  every serial order. It needs two reservations driving one matrix pair at once, which
-  cabling's port claims do not allow in ordinary operation.
-
 ### Limits by decision
 
+- Issue #2026 retries an L1 connect's lost insert once (WIRE-LEDGER-11). A connect whose
+  insert loses to another reservation's `ACTIVE` row twice in a row (a third connect of
+  the pair committed inside its one retry) records no row for its reservation, as every
+  insert lost to another reservation did before #2026: that reservation's teardown then
+  releases nothing for the pair, and the other reservation's teardown disconnects the
+  cross-connect both recorded. It needs three reservations driving one matrix pair at
+  once, which cabling's port claims do not allow in ordinary operation; an unbounded
+  retry could loop for as long as connects of the pair keep landing.
 - A row the retry tick selects but cannot drive because an upstream read fails during
   its layer's retry (intent, switch, template, or fabric; either direction) is left
   unchanged with no attempt counted, so during that outage a batch of such rows delays

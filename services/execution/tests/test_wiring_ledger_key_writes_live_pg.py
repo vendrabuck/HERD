@@ -32,6 +32,13 @@ on the real tables, where an unordered SELECT answers in whatever order the plan
 the release gates, the failure writes by key, the L2 release by key (ORDER BY, LIMIT 1,
 FOR UPDATE), and a build over two FAILED rows.
 
+Issue #2026. Invariant: a successful L1 connect supersedes another reservation's row on
+the pair (WIRE-LEDGER-11) only while that row is still ACTIVE, the state the connect read
+it in. Here the row's own reservation holds it under its key-based writer's lock (a
+failed disconnect by key, or a successful one), the connect reads the row ACTIVE and is
+seen waiting on the row lock with its compare-and-swap, and once the holder commits the
+connect leaves the row as that writer wrote it and records its own ACTIVE row.
+
 The overlap is staged by events and a bounded poll, never by timing
 (docs/specs/TESTING.md, issue #1473).
 
@@ -791,3 +798,64 @@ async def test_an_l1_failure_by_key_fills_only_an_unset_physical_connection(
         row = await s.get(L1ConnectionAssignment, led.ids["meant"])
     assert (row.physical_connection_id, row.attempts) == (first, HIDDEN_ATTEMPTS + 2)
     assert await led.foreign_snapshot() == before
+
+
+# --- issue #2026: the L1 supersede changes only a row still ACTIVE ---
+
+
+@pytest.mark.parametrize("move", ["failed_disconnect", "disconnect"])
+async def test_a_connect_waits_on_a_moving_row_and_leaves_it_as_its_reservation_wrote_it(
+    pg_engine, ledgers, tagged, move
+):
+    """The row's own reservation moves it (a failed disconnect by key writes it FAILED
+    intended RELEASED, a successful disconnect writes it RELEASED with its own
+    `released_at`) and is held right after its locked read. Another reservation's
+    connect of the same pair then reads the row ACTIVE (the move is uncommitted) and is
+    seen waiting on the row lock with its supersede; once the move commits, the
+    supersede matches nothing, so the row keeps every value the move wrote, and the
+    connect records its own ACTIVE row on the pair. Every foreign row is unchanged."""
+    led = ledgers("l1")
+    await led.seed([("meant", "ACTIVE", T0, "low")])
+    before = await led.foreign_snapshot()
+    connector = uuid.uuid4()
+
+    async def _move(led, s):
+        if move == "failed_disconnect":
+            return await _fail_by_key(led, s, "RELEASED")
+        return await _release(led, s)
+
+    async def _connect(led, s):
+        return await l1.record_l1_connect(s, connector, led.sw, CB, CA)
+
+    moved, waited = await _run_held_after_locked_read(pg_engine, led, _move, _connect, tagged)
+
+    assert waited, "the connect never waited on the row the move held"
+    async with led.sf() as s:
+        row = await s.get(L1ConnectionAssignment, led.ids["meant"])
+        if move == "failed_disconnect":
+            assert (row.status, row.intended, row.attempts, row.last_error) == (
+                "FAILED",
+                "RELEASED",
+                3,
+                "driver failed",
+            )
+            assert row.released_at is None
+        else:
+            assert (row.status, row.intended) == ("RELEASED", "RELEASED")
+            assert row.released_at == moved.released_at
+        mine = (
+            (
+                await s.execute(
+                    select(L1ConnectionAssignment).where(
+                        L1ConnectionAssignment.reservation_id == connector
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [(r.status, r.port_a, r.port_b, r.switch_device_id) for r in mine] == [
+        ("ACTIVE", CA, CB, led.sw)
+    ]
+    after = await led.foreign_snapshot()
+    assert {k: v for k, v in after.items() if k[1] != mine[0].id} == before

@@ -106,14 +106,20 @@ async def record_l1_connect(
     port_a: str,
     port_b: str,
     physical_connection_id: uuid.UUID | str | None = None,
+    *,
+    _retry_lost_insert: bool = True,
 ) -> L1ConnectionAssignment | None:
     """Insert an ACTIVE assignment after a successful connect_ports.
 
     Idempotent under redelivery: this reservation's existing ACTIVE row for the same
-    (switch, canonical pair) short-circuits, and a concurrent connect that claims
-    the pair first trips the active-unique index, whereupon we roll back and
-    return the winner's row. Mirrors find_or_assign_vlan's insert-then-catch
-    discipline.
+    (switch, canonical pair) short-circuits, and a concurrent connect of this
+    reservation that claims the pair first trips the active-unique index, whereupon we
+    roll back and return the winner's row. Mirrors find_or_assign_vlan's
+    insert-then-catch discipline. When the winner is ANOTHER reservation's row (issue
+    #2026: its connect committed between this call's read and its commit), the record
+    runs once more from the read, so that row is superseded as below and this
+    reservation records its own row; should that second insert lose too, the pair's
+    ACTIVE row is returned as it is, logged, and this reservation records no row.
 
     Two guards added by issue #461:
 
@@ -123,7 +129,12 @@ async def record_l1_connect(
       physics, in the build direction). The stale row (typically stranded by a terminal
       teardown that never completed) flips RELEASED and this reservation records its
       own ACTIVE row. Adopting the stale row instead (the pre-#461 behavior) left this
-      reservation with NO ledger row, so its own teardown released nothing.
+      reservation with NO ledger row, so its own teardown released nothing. The flip
+      is a compare-and-swap (issue #2026): one UPDATE matching the row's id while it is
+      still ACTIVE, the state it was read in. A row its own reservation moved after the
+      read (a failed disconnect to FAILED intended RELEASED, a successful one to
+      RELEASED) is left as that reservation wrote it, which is logged, and this record
+      goes on to the freeze check and its own row.
     - If the reservation's wiring is already frozen at record time (the terminal
       handler's freeze landed while our driver call was in flight), the build must NOT
       be recorded ACTIVE: the teardown pass has already snapshotted the ledger and will
@@ -142,26 +153,46 @@ async def record_l1_connect(
         return existing
     if existing is not None:
         # Cross-reservation stale ACTIVE row: superseded by this build (see docstring).
-        # Flipped in this session; the commit below (park or insert path) persists both
-        # writes together, and an IntegrityError rollback discards both consistently.
-        existing.status = "RELEASED"
-        existing.intended = "RELEASED"
-        existing.released_at = datetime.now(timezone.utc)
-        # A settled row holds no drive claim (issue #817).
-        existing.claimed_until = None
-        # Flush the release NOW: SQLAlchemy flushes inserts before updates, so without
-        # this the ACTIVE insert below would hit the active-unique index while the
-        # stale row is still ACTIVE in the database.
-        await db.flush()
-        logger.warning(
-            "Superseding stale ACTIVE L1 row of reservation %s for switch %s pair "
-            "(%s, %s): reservation %s proved the pair by a successful connect",
-            existing.reservation_id,
-            switch_uuid,
-            ca,
-            cb,
-            res_uuid,
+        # Issue #2026: a compare-and-swap on the status read, run in this transaction
+        # now (so the ACTIVE insert below does not meet the active-unique index); the
+        # commit below (park or insert path) persists both writes together, and an
+        # IntegrityError rollback discards both consistently.
+        superseded = await db.execute(
+            update(L1ConnectionAssignment)
+            .where(
+                L1ConnectionAssignment.id == existing.id,
+                L1ConnectionAssignment.status == "ACTIVE",
+            )
+            .values(
+                status="RELEASED",
+                intended="RELEASED",
+                released_at=datetime.now(timezone.utc),
+                # A settled row holds no drive claim (issue #817).
+                claimed_until=None,
+            )
+            .execution_options(synchronize_session=False)
         )
+        if superseded.rowcount == 1:
+            logger.warning(
+                "Superseding stale ACTIVE L1 row of reservation %s for switch %s pair "
+                "(%s, %s): reservation %s proved the pair by a successful connect",
+                existing.reservation_id,
+                switch_uuid,
+                ca,
+                cb,
+                res_uuid,
+            )
+        else:
+            logger.info(
+                "stale supersede skipped for switch %s pair (%s, %s): reservation %s's "
+                "row %s is no longer ACTIVE; left as its reservation wrote it",
+                switch_uuid,
+                ca,
+                cb,
+                existing.reservation_id,
+                existing.id,
+                extra={"action": "l1_supersede_skipped_row_moved"},
+            )
 
     # Record-time freeze re-check (issue #461, the #412 discipline): the selection-time
     # frozen checks (wiring_changed entry, retry-tick row skip) cannot cover a freeze
@@ -241,10 +272,36 @@ async def record_l1_connect(
     try:
         await db.commit()
     except IntegrityError:
-        # A concurrent connect claimed this pair first (redelivered event). Roll
-        # back and return the winner's already-committed row.
+        # A concurrent connect claimed this pair first. Roll back (this discards the
+        # supersede above too) and read the winner's already-committed row.
         await db.rollback()
-        return await _find_active(db, switch_uuid, ca, cb)
+        winner = await _find_active(db, switch_uuid, ca, cb)
+        if winner is None or winner.reservation_id == res_uuid:
+            # This reservation's own connect (a redelivered event), or nothing left.
+            return winner
+        if _retry_lost_insert:
+            # Issue #2026: another reservation's connect of the pair committed after
+            # this call's read. This connect proved the pair after it, so run the record
+            # once more from the read: that row is superseded as any other.
+            return await record_l1_connect(
+                db,
+                res_uuid,
+                switch_uuid,
+                ca,
+                cb,
+                physical_connection_id,
+                _retry_lost_insert=False,
+            )
+        logger.warning(
+            "L1 connect of reservation %s on switch %s pair (%s, %s) recorded no row: "
+            "another reservation's connect of the pair won the insert twice",
+            res_uuid,
+            switch_uuid,
+            ca,
+            cb,
+            extra={"action": "l1_connect_insert_lost_twice"},
+        )
+        return winner
     await db.refresh(assignment)
     logger.info(
         "Recorded ACTIVE L1 assignment for switch %s pair (%s, %s), reservation %s",
