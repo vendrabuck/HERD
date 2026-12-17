@@ -1,0 +1,40 @@
+# A valid and a refused line on one canvas (user-topology.html, "Red vs green edges"):
+# the seeded "BROKEN - Partial Mesh Gap" topology from `make seed`, one line with a
+# path and one between two devices no cabling joins. Opened as admin2, whose saved
+# topology search (piece accounts-and-prefs of `make seed-manual`) names it, so the
+# link is on the list's first page whatever else the stack holds.
+alt = "A topology canvas: one pair of device nodes joined by a green line labelled with its layer and its hop count, another pair joined by a red line labelled with its layer and no path."
+user = "admin2"
+route = "/topology"
+clip = '.react-flow'
+viewport = [1440, 640]
+margin = [0, 0, 0, 0]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="BROKEN - Partial Mesh Gap" s]'
+
+[[steps]]
+action = "expect"
+selector = 'span:text-is("no path")'
+
+# View only, nothing saved: the palette is folded to its title bar and the canvas is
+# zoomed out from the fit-view zoom, which draws a small topology at twice its size.
+[[steps]]
+action = "click"
+selector = 'div:has(> div > span:text-is("Equipment")) button[title="Collapse"]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[pins]]
+n = 1
+selector = 'span:text-matches("^\\d+ hops$")'
+side = "b"
+
+[[pins]]
+n = 2
+selector = 'span:text-is("no path")'
+side = "b"

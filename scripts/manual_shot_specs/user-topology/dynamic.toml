@@ -1,0 +1,78 @@
+# A dynamic placeholder on user2's "VPC peering" canvas (user-topology.html, "Dynamic
+# resources on the canvas"). Needs `make seed-manual`: piece reservation-detail (the
+# client-vm dynamic template on a hypervisor in user2's device group), piece
+# story-topologies (the one-server topology), and piece accounts-and-prefs (user2's
+# Mine filter). The steps add the template with its + button and set the instance
+# count; a placeholder lives only on the screen until a booking, and the standalone
+# editor saves nothing until Save is pressed, so nothing is written.
+alt = "The topology editor with the Equipment palette's Dynamic templates section open and listing client-vm with its DYN chip, a physical server node, and a dashed purple client-vm placeholder node tagged DYNAMIC with its Instances count set to 3 and the words Created at activation; the toolbar's Reserve Topology button counts one device."
+user = "user2"
+route = "/topology"
+clip = 'div:has(> div > div > button:text-is("Back"))'
+viewport = [1600, 900]
+margin = [0, 0, 0, 0]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="VPC peering" s]'
+
+[[steps]]
+action = "expect"
+selector = '.react-flow__node'
+
+# View only, nothing saved: the Network elements section of the palette is folded,
+# so its device list has room, and the canvas is zoomed out from the fit-view zoom,
+# which draws a small topology at twice its size.
+[[steps]]
+action = "click"
+selector = 'role=button[name="Network elements" s]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+# A drag onto the canvas, right of the server node, which the canvas centres.
+[[steps]]
+action = "drag"
+selector = 'div[title="Drag onto canvas"]:has(p:text-is("client-vm"))'
+to = '.react-flow'
+offset = [1060, 380]
+
+[[steps]]
+action = "fill"
+selector = 'role=spinbutton[name="Instance count for client-vm" s]'
+text = "3"
+
+# A click on the toolbar's "Edge layer:" label moves focus off the count field.
+[[steps]]
+action = "click"
+selector = 'span:text-is("Edge layer:")'
+
+[[pins]]
+n = 1
+selector = 'div:has(> button:text-matches("^Dynamic templates"))'
+side = "r"
+
+[[pins]]
+n = 2
+selector = '.react-flow__node-dynamicPlaceholderNode'
+side = "t"
+
+[[pins]]
+n = 3
+selector = 'role=spinbutton[name="Instance count for client-vm" s]'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'role=button[name=/^Reserve Topology \(\d+ devices?\)$/]'
+side = "b"

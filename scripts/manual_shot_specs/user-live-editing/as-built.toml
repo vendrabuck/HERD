@@ -1,0 +1,35 @@
+# The as-built banner of user2's finished "Spine-leaf" booking (user-live-editing.html,
+# "After the reservation ends"). Needs `make seed-manual`, piece reservation-variety:
+# user2's COMPLETED booking from "Spine-leaf", purpose "Spine-leaf bring-up", kept
+# for good. View as-built opens its fork read-only.
+alt = "The gray AS-BUILT RECORD (READ-ONLY) bar with the device count, the Back to reservations button, and the sentence saying the reservation has ended and its wiring cannot be edited."
+user = "user2"
+route = "/reservations"
+clip = 'div:has(> div > div > div > span:text-is("AS-BUILT RECORD (READ-ONLY)"))'
+viewport = [1440, 760]
+margin = [20, 24, 20, 24]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("COMPLETED")):has([title="Spine-leaf bring-up"]) >> nth=0 >> role=button[name=/open reservation: Spine-leaf bring-up$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="View as-built" s]'
+
+[[steps]]
+action = "expect"
+selector = 'text="AS-BUILT RECORD (READ-ONLY)"'
+
+[[pins]]
+n = 1
+selector = 'span:text-is("AS-BUILT RECORD (READ-ONLY)")'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'role=button[name="Back to reservations" s]'
+side = "t"
+pad = 2

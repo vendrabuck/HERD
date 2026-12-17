@@ -1,0 +1,45 @@
+# The Topologies list as user2 sees it (user-topology.html, "Opening the editor").
+# Needs `make seed-manual`: piece story-topologies gives user2 three topologies, and
+# piece accounts-and-prefs saves user2's Owner filter as Mine, so the list shows only
+# those three and none of the seeded topologies other accounts own. The step ticks one
+# row, local state that saves nothing; a bulk delete, which would show the "Not
+# deleted" note of legend item 5, is a write a capture cannot send. The Created and
+# Updated dates change whenever the stack is seeded again.
+alt = "The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user's three topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row."
+user = "user2"
+route = "/topology"
+clip = 'div:has(> div > div > button:text-is("New Topology"))'
+viewport = [1440, 900]
+margin = [44, 0, 0, 0]
+# Chrome only: the header strip above the page is hidden, so the top margin shows
+# the page background.
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Select topology HA failover pair" s]'
+
+[[steps]]
+action = "expect"
+selector = 'text="1 selected"'
+
+[[pins]]
+n = 1
+selector = 'role=button[name="New Topology" s]'
+side = "t"
+
+[[pins]]
+n = 2
+selector = 'role=region[name="Filters" s]'
+side = "l"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Updated" s]'
+side = "r"
+pad = 2
+
+[[pins]]
+n = 4
+selector = 'role=status[name="Selection" s] >> div >> nth=0'
+side = "r"

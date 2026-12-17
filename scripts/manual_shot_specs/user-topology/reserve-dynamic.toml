@@ -1,0 +1,57 @@
+# The new-reservation form opened from the canvas with a dynamic placeholder on it
+# (user-topology.html, "Dynamic resources on the canvas"). Needs `make seed-manual`
+# as user-topology/dynamic does; the same steps, then Reserve Topology, which opens
+# the form with the placeholder turned into a Dynamic instances row. The form sends
+# nothing that writes. AI purpose classification is off on the capture stack, so the
+# form sends no suggestion request. Where classification is on (the nightly's stack),
+# the form opened from the editor sends POST /api/ai/classify-purpose/preview by
+# itself; the guard blocks it, and tolerate_blocked lets the check pass there, while
+# a capture there still fails, so the image is never taken in that state.
+tolerate_blocked = ["POST /api/ai/classify-purpose/preview"]
+alt = "The Create Reservation dialog opened from the canvas: the count of devices selected, the Dynamic instances block with a client-vm row, its count of 3, and Remove, the Add dynamic instance link, the empty Start time and End time fields, the Purpose field and Purpose category drop-down, and the Cancel and Create buttons."
+user = "user2"
+route = "/topology"
+clip = 'role=dialog[name="Create Reservation" s]'
+viewport = [1280, 1100]
+margin = [28, 64, 28, 64]
+css = "#root, #root .react-flow * { visibility: hidden !important; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="VPC peering" s]'
+
+[[steps]]
+action = "expect"
+selector = '.react-flow__node'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Add to canvas: client-vm" s]'
+
+[[steps]]
+action = "fill"
+selector = 'role=spinbutton[name="Instance count for client-vm" s]'
+text = "3"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name=/^Reserve Topology \(\d+ devices?\)$/]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Create Reservation" s] >> role=combobox[name="Dynamic template 1" s]'
+
+[[pins]]
+n = 1
+selector = 'role=combobox[name="Dynamic template 1" s]'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'role=spinbutton[name="Instance count 1" s]'
+side = "t"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Add dynamic instance" s]'
+side = "r"

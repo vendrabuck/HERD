@@ -1,0 +1,94 @@
+# The topology editor on user2's "Spine-leaf" topology (user-topology.html, "Opening
+# the editor"). Needs `make seed-manual`: piece story-topologies (the topology, with
+# the Layer 3 switch, its routers, and lines at all three layers) and piece
+# accounts-and-prefs (user2's Mine filter, so the link names user2's topology alone).
+# The steps select the switch and one router, local state that saves nothing, so the
+# note beside Connect selected names a pair. Which routers the topology holds depends
+# on the stack, so the router is picked by place, not by name.
+alt = "The topology editor: the toolbar with Back, the topology's name, the Edge layer buttons L1, L2, and L3, Quick connect, Connect selected with its note, Use AI, Reserve Topology with its device count, the change description field, Save, History, Save as Template, and Clear canvas; the floating Equipment palette at the left; and the canvas with five device nodes, two of them selected, joined by lines with their layer and hop labels."
+user = "user2"
+route = "/topology"
+clip = 'div:has(> div > div > button:text-is("Back"))'
+viewport = [1600, 1000]
+margin = [0, 0, 0, 0]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Spine-leaf" s]'
+
+[[steps]]
+action = "expect"
+selector = '.react-flow__node:has(span:text-is("Manual sample L3 switch"))'
+
+# View only, nothing saved: the Network elements section of the palette is folded,
+# so its device list has room, and the canvas is zoomed out from the fit-view zoom,
+# which draws a small topology at twice its size.
+[[steps]]
+action = "click"
+selector = 'role=button[name="Network elements" s]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample L3 switch"))'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:not(:has(span:text-is("Manual sample L3 switch"))) >> nth=0'
+modifiers = ["Control"]
+
+[[steps]]
+action = "expect"
+selector = '#connect-selected-note:text-matches("^Connects ")'
+
+[[pins]]
+n = 1
+selector = 'div:has(> div > span:text-is("Equipment"))'
+side = "r"
+
+[[pins]]
+n = 2
+selector = '.react-flow__node:has(span:text-is("Manual sample L3 switch"))'
+side = "t"
+
+[[pins]]
+n = 3
+selector = 'div:has(> button[aria-label^="L1:"])'
+side = "b"
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Use AI" s]'
+side = "b"
+
+[[pins]]
+n = 5
+selector = 'role=button[name=/^Reserve Topology \(\d+ devices?\)$/]'
+side = "b"
+
+[[pins]]
+n = 6
+selector = 'role=button[name="Connect selected" s]'
+side = "b"
+
+[[pins]]
+n = 7
+selector = 'role=button[name="Save" s]'
+side = "b"
+
+[[pins]]
+n = 8
+selector = 'role=button[name="History" s]'
+side = "b"

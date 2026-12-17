@@ -1,0 +1,64 @@
+# The wiring dialog between the two sample DUTs on user2's "HA failover pair"
+# (user-topology.html, "Drawing connections"). Needs `make seed-manual`: piece
+# sample-gear (each DUT has ports eth1 to eth8, eth1 cabled to the patch switch) and
+# piece story-topologies (the topology holds both DUTs, unlinked). The steps select
+# the two nodes, press Connect selected, and draw one line, eth2 to eth2, by clicking
+# a port on each side: all local state. Nothing is added to the canvas, since Add is
+# never pressed.
+alt = "The wiring dialog titled Wire Manual sample DUT 1 to Manual sample DUT 2: a port column for each device with its filter box and port count, ports tagged CABLED, no cable, or WIRED; between them the New lines layer buttons, the hint, and one drawn line with its layer pill; and at the bottom the free-port counts, Review, Connect 1:1 in order, Cancel, and Add 1 connection."
+user = "user2"
+route = "/topology"
+clip = 'role=dialog[name=/^Wire /]'
+viewport = [1280, 1000]
+margin = [28, 64, 28, 64]
+css = "#root, #root .react-flow * { visibility: hidden !important; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="HA failover pair" s]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample DUT 1"))'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample DUT 2"))'
+modifiers = ["Control"]
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Connect selected" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=dialog >> [data-side="source"]:has(span:text-is("eth2"))'
+
+[[steps]]
+action = "click"
+selector = 'role=dialog >> [data-side="target"]:has(span:text-is("eth2"))'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Add 1 connection" s]'
+
+[[pins]]
+n = 1
+selector = '[data-testid="port-column-source"]'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'div:has(> span:text-is("New lines"))'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Connect 1:1 in order" s]'
+side = "t"
+
+[[pins]]
+n = 4
+selector = 'role=button[name="Add 1 connection" s]'
+side = "r"

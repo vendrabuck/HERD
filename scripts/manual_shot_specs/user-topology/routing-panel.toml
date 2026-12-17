@@ -1,0 +1,36 @@
+# The Routing panel for the Layer 3 switch on user2's "Spine-leaf" (user-topology.html,
+# "Routing intent"). Needs `make seed-manual`: piece sample-gear (the switch, with a
+# config version to import from) and piece story-topologies (the switch's node holds
+# one route out of each uplink). Selecting the node is local state. The red reason
+# line of legend item 3 appears only after a save or a booking finds a problem, which
+# a capture cannot send.
+alt = "The floating Routing panel: the switch's name and the Import from device config button, a table of two routes with Destination, Next hop, Interface, and Virtual router fields and a Remove link on each, and a row of four empty fields with the Add route button."
+user = "user2"
+route = "/topology"
+clip = 'div:has(> div > span:text-is("Routing"))'
+viewport = [1600, 900]
+margin = [24, 24, 24, 16]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Spine-leaf" s]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample L3 switch"))'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Import from device config" s]'
+
+[[pins]]
+n = 1
+selector = 'span:text-is("Manual sample L3 switch")'
+side = "r"
+pad = 2
+
+[[pins]]
+n = 2
+selector = 'role=button[name="Import from device config" s]'
+side = "r"

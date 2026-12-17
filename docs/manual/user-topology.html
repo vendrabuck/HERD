@@ -69,138 +69,73 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">Sara Kim</span><a>Logout</a></span></div>
-            <div class="hd-body">
-              <div class="hd-h1" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">Topologies <span style="font-size:13px;font-weight:400;color:var(--gray-400);margin-right:auto;">(3)</span><span style="display:inline-flex;gap:8px;"><span class="hd-btn secondary sm">Export JSON</span><span class="hd-btn secondary sm">Export CSV</span><span class="hd-btn primary sm">Import</span><span class="hd-btn secondary sm">Topology templates</span><span class="hd-btn primary sm" data-anno="1" data-anno-pin="t" data-anno-arrow>New Topology</span></span></div>
-              <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start;">
-                <div class="hd-card" style="flex:0 0 240px;max-width:100%;padding:12px 14px;" data-anno="2" data-anno-pin="b" data-anno-arrow>
-                  <div class="hd-field"><label class="hd-label">Search topologies</label><div class="hd-input" style="color:var(--gray-400);">Search by name...</div></div>
-                  <div class="hd-field"><label class="hd-label">Owner</label><div class="hd-select">Mine</div></div>
-                  <span class="hd-btn secondary sm" style="width:100%;justify-content:center;background:#fff;border-color:var(--gray-300);">Clear filters</span>
-                </div>
-                <div style="flex:1 1 320px;min-width:0;">
-                  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px;padding:8px 14px;border:1px solid #bfdbfe;background:#eff6ff;border-radius:var(--radius-lg);font-size:13px;" data-anno="4" data-anno-pin="l" data-anno-arrow>
-                    <span style="font-weight:500;color:var(--gray-900);">1 selected</span>
-                    <span style="font-size:12px;padding:5px 10px;border-radius:4px;border:1px solid #fca5a5;color:#b91c1c;">Delete selected</span>
-                    <span style="margin-left:auto;font-size:12px;color:var(--gray-600);">Clear selection</span>
-                  </div>
-                  <div class="hd-card"><div style="overflow-x:auto;">
-                    <table class="hd-table hd-compact">
-                      <thead><tr>
-                        <th style="width:32px;"><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;vertical-align:middle;"></span></th>
-                        <th>Name</th><th>Owner</th><th>Created</th>
-                        <th data-anno="3" data-anno-pin="b" data-anno-arrow><span style="display:inline-flex;align-items:center;gap:4px;color:var(--gray-900);">Updated <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="width:11px;height:11px;"><path d="m6 9 6 6 6-6"/></svg></span></th>
-                        <th></th>
-                      </tr></thead>
-                      <tbody>
-                        <tr><td><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;vertical-align:middle;"></span></td><td class="name">Spine-leaf</td><td>sara.k</td><td style="white-space:nowrap;">5/12/2026</td><td style="white-space:nowrap;">5/29/2026</td><td style="white-space:nowrap;"><span style="color:var(--blue-600);font-weight:500;margin-right:10px;">Clone</span><span style="color:#dc2626;font-weight:500;">Delete</span></td></tr>
-                        <tr style="background:#eff6ff;"><td><span style="width:14px;height:14px;border-radius:3px;background:var(--blue-600);display:inline-block;vertical-align:middle;"></span></td><td class="name">HA failover pair<div style="font-size:11px;color:#b91c1c;margin-top:2px;" data-anno="5" data-anno-pin="r" data-anno-arrow>Not deleted: In use by 1 reservation. Cancel it or wait for it to end, then delete again.</div></td><td>sara.k</td><td style="white-space:nowrap;">4/30/2026</td><td style="white-space:nowrap;">5/27/2026</td><td style="white-space:nowrap;"><span style="color:var(--blue-600);font-weight:500;margin-right:10px;">Clone</span><span style="color:#dc2626;font-weight:500;">Delete</span></td></tr>
-                        <tr><td><span style="width:14px;height:14px;border:1px solid var(--gray-300);border-radius:3px;background:#fff;display:inline-block;vertical-align:middle;"></span></td><td class="name">VPC peering</td><td>sara.k</td><td style="white-space:nowrap;">3/14/2026</td><td style="white-space:nowrap;">5/2/2026</td><td style="white-space:nowrap;"><span style="color:var(--blue-600);font-weight:500;margin-right:10px;">Clone</span><span style="color:#dc2626;font-weight:500;">Delete</span></td></tr>
-                      </tbody>
-                    </table>
-                  </div></div>
-                </div>
-              </div>
-            </div>
-          </div>
+        <!-- shot:user-topology/list:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/list.png" width="1440" height="395" alt="The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user&#x27;s three topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:88.36%;top:17.29%;width:8.31%;height:9.11%" data-anno="1" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.33%;top:30.45%;width:16.67%;height:52.66%" data-anno="2" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:66.12%;top:48.94%;width:5.18%;height:4.05%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:21.11%;top:30.45%;width:75.56%;height:12.15%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/list.png">Open the full-size image</a>
+        <!-- shot:user-topology/list:end -->
       </div>
-      <p class="shotcap"><b>The Topologies list.</b> The Owner filter is set to Mine, so sara.k sees only her own three topologies, most recently updated first. A bulk delete of two rows just ran: one was deleted and left the selection, and the row a reservation still uses stays ticked with the server's reason under its name.</p>
+      <p class="shotcap"><b>The Topologies list</b> as user2 sees it with the Owner filter on Mine: user2's three topologies, most recently updated first, with one row ticked.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>New Topology.</b> Opens a dialog titled <b>New Topology</b> with a <b>Name</b> field (placeholder "My Lab Topology") and <b>Create</b>; the editor opens on a blank canvas once you create it. The <b>Topology templates</b> link to its left opens the <a href="#reuse">templates page</a>; the three buttons left of that export every topology, not only the rows the search and Owner filter show, as JSON or CSV, and import a file; see <a href="admin-equipment.html#bulk">bulk import and export</a>.</li>
-      <li><b>The filter panel.</b> <b>Search topologies</b> (placeholder "Search by name...") matches anywhere in the name, ignoring case. <b>Owner</b> is <b>All</b> or <b>Mine</b>. <b>Clear filters</b> appears only while a filter or search text is active. The search, the Owner choice, and the sort are saved per user and restored on your next visit; a saved value that is no longer valid falls back to the default. An empty result reads "No topologies match these filters." when a filter is on, else "No topologies yet. Create one to get started."</li>
-      <li><b>Sortable headings.</b> <b>Name</b>, <b>Owner</b>, <b>Created</b>, and <b>Updated</b> sort. The first click sorts ascending, the second descending, and the third returns to the default order, most recently updated first. Changing the sort returns you to page one. The last column holds <b>Clone</b> and, on a topology you may delete, <b>Delete</b>; the row's own <b>Delete</b> asks first, in a dialog titled "Delete topology?" ("This will permanently delete this topology and its canvas data."). The header checkbox selects every row on the page (accessible name "Select all topologies on this page").</li>
-      <li><b>The selection bar.</b> Tick rows and a bar above the table shows "N selected", <b>Delete selected</b>, and <b>Clear selection</b>. You can delete a topology you created; an admin or superadmin can delete any. The confirmation is titled <b>Delete Topologies</b> and counts what will run and what is skipped: "Delete 2 of the 3 selected topologies? This permanently deletes them and their canvas data and cannot be undone. 1 will be skipped: not yours." The confirm button reads "Delete 2 topologies" and the dismiss button "Keep topologies". When no ticked row qualifies, <b>Delete selected</b> is disabled and a note says "None of the selected topologies can be deleted: 2 not yours." A success toast says "Deleted 3 topologies"; with failures an error toast says "Deleted 2, failed 1", followed by the reason when every failure shares one. The selection is dropped when the page, the search, the Owner filter, or the sort changes.</li>
-      <li><b>A row the server refused.</b> It stays ticked, with "Not deleted: <i>reason</i>" under its name. A topology that a PENDING, PENDING_PROVISION, or ACTIVE <a href="user-reservations.html#list">reservation</a> references cannot be deleted; the server answers 409 <code>topology_in_use</code>, and the toast or the row note reads "In use by 2 reservations. Cancel them or wait for them to end, then delete again." COMPLETED, CANCELLED, and FAILED reservations do not block a delete.</li>
+      <li><b>New Topology.</b> Opens a dialog titled <b>New Topology</b> with a <b>Name</b> field and <b>Create</b>; the editor opens on a blank canvas once you create it.</li>
+      <li><b>The filter panel.</b> <b>Search topologies</b> matches anywhere in the name, ignoring case, and <b>Owner</b> is <b>All</b> or <b>Mine</b>. The search, the Owner choice, and the sort are saved per user and restored on your next visit.</li>
+      <li><b>Sortable headings.</b> <b>Name</b>, <b>Owner</b>, <b>Created</b>, and <b>Updated</b> sort: the first click ascending, the second descending, and the third back to the default order, most recently updated first.</li>
+      <li><b>The selection bar.</b> Tick rows and a bar above the table shows "N selected", <b>Delete selected</b>, and <b>Clear selection</b>.</li>
+      <li data-not-pictured="shown only after a bulk delete the server refused"><span class="badge not-pictured">not pictured</span> <b>A row the server refused.</b> After a bulk delete it stays ticked, with "Not deleted: <i>reason</i>" under its name.</li>
     </ol>
+
+    <p><b>The buttons beside New Topology.</b> The <b>Topology templates</b> link opens the <a href="#reuse">templates page</a>. <b>Export JSON</b>, <b>Export CSV</b>, and <b>Import</b> export every topology, not only the rows the search and Owner filter show, and import a file; see <a href="admin-equipment.html#bulk">bulk import and export</a>. In the New Topology dialog the empty Name field shows the hint "My Lab Topology".</p>
+    <p><b>Filtering and sorting.</b> The search box shows the hint "Search by name...". <b>Clear filters</b> appears only while a filter or search text is active. A saved value that is no longer valid falls back to the default. An empty result reads "No topologies match these filters." when a filter is on, else "No topologies yet. Create one to get started." Changing the sort returns you to page one.</p>
+    <p><b>Row actions.</b> The last column holds <b>Clone</b> and, on a topology you may delete, <b>Delete</b>; the row's own <b>Delete</b> asks first, in a dialog titled "Delete topology?" ("This will permanently delete this topology and its canvas data."). The header checkbox selects every row on the page (accessible name "Select all topologies on this page").</p>
+    <p><b>Deleting a selection.</b> You can delete a topology you created; an admin or superadmin can delete any. The confirmation is titled <b>Delete Topologies</b> and counts what will run and what is skipped: "Delete 2 of the 3 selected topologies? This permanently deletes them and their canvas data and cannot be undone. 1 will be skipped: not yours." The confirm button reads "Delete 2 topologies" and the dismiss button "Keep topologies". When no ticked row qualifies, <b>Delete selected</b> is disabled and a note says "None of the selected topologies can be deleted: 2 not yours." A success toast says "Deleted 3 topologies"; with failures an error toast says "Deleted 2, failed 1", followed by the reason when every failure shares one. The selection is dropped when the page, the search, the Owner filter, or the sort changes.</p>
+    <p><b>A refused delete.</b> A topology that a PENDING, PENDING_PROVISION, or ACTIVE <a href="user-reservations.html#list">reservation</a> references cannot be deleted; the server answers 409 <code>topology_in_use</code>, and the toast or the row's "Not deleted" note reads "In use by 2 reservations. Cancel them or wait for them to end, then delete again." COMPLETED, CANCELLED, and FAILED reservations do not block a delete.</p>
 
     <p>Once you are in the editor, the layout is the same whether you opened a saved topology or started a new one:</p>
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-top"><span class="brand">HERD</span><span class="nav"><a>Inventory</a><a>Templates</a><a class="active">Topology</a><a>Reservations</a></span><span class="grow"></span><span class="right"><span class="u">sara.k</span></span></div>
-            <div class="hd-canvas-toolbar" style="flex-wrap:wrap;gap:34px 10px;padding-bottom:30px;">
-              <span style="color:var(--gray-500);">Back</span>
-              <span style="font-weight:500;color:var(--gray-900);white-space:nowrap;">HA failover pair</span>
-              <span style="width:1px;height:20px;background:var(--gray-300);"></span>
-              <span class="lab">Edge layer:</span>
-              <span class="hd-seg" data-anno="3" data-anno-pin="b" data-anno-arrow><span>L1</span><span class="active">L2</span><span>L3</span></span>
-              <span style="width:1px;height:20px;background:var(--gray-300);"></span>
-              <span style="display:inline-flex;align-items:center;gap:8px;" data-anno="6" data-anno-pin="b" data-anno-arrow><span class="hd-btn secondary sm" style="white-space:nowrap;">Quick connect</span><span class="hd-btn secondary sm" style="white-space:nowrap;">Connect selected</span><span style="font-size:12px;color:var(--gray-500);max-width:150px;line-height:1.2;">Connects fw-edge-01 to fw-edge-02</span></span>
-              <span style="flex-basis:100%;height:0;"></span>
-              <span style="flex:1"></span>
-              <span style="color:#9333ea;white-space:nowrap;" data-anno="4" data-anno-pin="b" data-anno-arrow>Use AI</span>
-              <span style="color:var(--blue-600);white-space:nowrap;" data-anno="5" data-anno-pin="b" data-anno-arrow>Reserve Topology (5 devices)</span>
-              <span style="display:inline-flex;align-items:center;gap:8px;" data-anno="7" data-anno-pin="b" data-anno-arrow><span class="hd-input" style="width:200px;padding:4px 8px;font-size:13px;color:var(--gray-400);white-space:nowrap;">Describe this change (optional)</span><span style="color:#16a34a;">Save</span></span>
-              <span style="color:var(--gray-700);" data-anno="8" data-anno-pin="b" data-anno-arrow>History</span>
-              <span style="color:var(--gray-700);white-space:nowrap;">Save as Template</span>
-              <span style="color:#dc2626;white-space:nowrap;">Clear canvas</span>
-            </div>
-            <div class="hd-canvas" style="height:640px;">
-              <script type="application/json" class="hd-edges">
-                [{"from":"#tn1","to":"#tn3","layer":"l2"},
-                 {"from":"#tn2","to":"#tn3","layer":"l2"},
-                 {"from":"#tn3","to":"#tn4","layer":"l1"},
-                 {"from":"#tn4","to":"#tn5","layer":"l3"}]
-              </script>
-              <div class="hd-palette" data-anno="1" data-anno-pin="r" data-anno-arrow data-anno-pad="4">
-                <div class="ph">Equipment <span class="min">&minus;</span></div>
-                <div class="pbody">
-                  <div class="psearch">Search&hellip;</div>
-                  <div class="hd-pdev"><span class="gl"></span><div><div class="pn">traffic-gen-03</div><div class="pt">Ixia XGS12</div></div></div>
-                  <div class="hd-pdev"><span class="gl"></span><div><div class="pn">lb-test-02</div><div class="pt">F5 BIG-IP i5800</div></div></div>
-                </div>
-              </div>
-              <div class="hd-node sel" id="tn1" style="left:245px;top:20px;" data-anno="2" data-anno-pin="t" data-anno-arrow>
-                <span class="handle r"></span><div class="gl"></div><div class="nm">fw-edge-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Palo PA-460</div>
-              </div>
-              <div class="hd-node sel" id="tn2" style="left:245px;top:380px;">
-                <span class="handle r"></span><div class="gl"></div><div class="nm">fw-edge-02</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Palo PA-460</div>
-              </div>
-              <div class="hd-node" id="tn3" style="left:490px;top:200px;">
-                <span class="handle l"></span><span class="handle r"></span><div class="gl"></div><div class="nm">core-rtr-01</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Juniper MX204</div>
-              </div>
-              <div class="hd-node" id="tn4" style="left:690px;top:20px;">
-                <span class="handle l"></span><span class="handle b"></span><div class="gl"></div><div class="nm">app-server-07</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
-              </div>
-              <div class="hd-node" id="tn5" style="left:690px;top:380px;">
-                <span class="handle t"></span><div class="gl"></div><div class="nm">dut-server-14</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
-              </div>
-              <span class="hd-elabel" style="left:442px;top:176px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-0</span></span>
-              <span class="hd-elabel" style="left:442px;top:356px;"><span class="layer l2">L2</span><span class="port">eth1/1 - ge-1</span></span>
-              <span class="hd-elabel" style="left:665px;top:176px;"><span class="layer l1">L1</span><span class="hops">2 hops</span></span>
-              <span class="hd-elabel" style="left:765px;top:266px;"><span class="layer l3">L3</span><span class="hops">3 hops</span></span>
-              <div class="hd-zoom"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg></span><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/></svg></span></div>
-              <div class="hd-minimap"></div>
-            </div>
-          </div>
+        <!-- shot:user-topology/editor:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/editor.png" width="1600" height="954" alt="The topology editor: the toolbar with Back, the topology&#x27;s name, the Edge layer buttons L1, L2, and L3, Quick connect, Connect selected with its note, Use AI, Reserve Topology with its device count, the change description field, Save, History, Save as Template, and Clear canvas; the floating Equipment palette at the left; and the canvas with five device nodes, two of them selected, joined by lines with their layer and hop labels." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:1%;top:8.52%;width:14.12%;height:76.62%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:23.71%;top:37.44%;width:13.55%;height:14.55%" data-anno="2" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:13.88%;top:1.92%;width:7.92%;height:2.94%" data-anno="3" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:54.72%;top:0.87%;width:2.79%;height:5.03%" data-anno="4" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:58.01%;top:0.87%;width:8.98%;height:5.03%" data-anno="5" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:30.16%;top:0.87%;width:7.06%;height:5.03%" data-anno="6" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:80.43%;top:1.92%;width:3%;height:2.94%" data-anno="7" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:83.92%;top:1.92%;width:3.72%;height:2.94%" data-anno="8" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/editor.png">Open the full-size image</a>
+        <!-- shot:user-topology/editor:end -->
       </div>
-      <p class="shotcap"><b>The topology editor.</b> A working canvas with five devices, L1/L2/L3 links, and live hop counts.</p>
+      <p class="shotcap"><b>The topology editor</b> on user2's "Spine-leaf": a Layer 3 switch and four routers, joined by lines with their layer and hop labels. The switch and one router are selected, so the note beside Connect selected names the pair. The switch is on this canvas although the palette never lists one; see <a href="#palette">the palette</a>.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The equipment palette.</b> Your draggable devices. Covered next.</li>
-      <li><b>A device node.</b> One piece of equipment on the canvas. A yellow ring means it's selected. A saved node that carries no device at all draws as a dashed grey box reading <b>Unknown device</b> and <b>No device on this node</b>. A new connection to it is refused with the toast "This node has no device: remove it or replace it with a device from the browser".</li>
-      <li><b>Edge-layer switch (L1 / L2 / L3).</b> Sets which layer new connections are drawn at, and which layer's edges are highlighted.</li>
-      <li><b>Use AI.</b> Describe a lab and let the AI propose the wiring. Only appears if your admin enabled it &mdash; see the <a href="user-ai.html">AI guide</a>.</li>
-      <li><b>Reserve Topology.</b> Turns this diagram into a reservation; the parentheses count the devices on the canvas. Disabled while any edge is red.</li>
-      <li><b>Quick connect and Connect selected.</b> Quick connect switches line drawing to a compact popover; Connect selected opens the wiring dialog for two selected nodes, and the note beside it says which pair it will connect or why it can't. See <a href="#connect">Drawing connections</a>.</li>
-      <li><b>Save, with its description field.</b> Saves the canvas as a new version; the field to its left takes an optional change description. See <a href="#save">Saving &amp; history</a>. <b>Save as Template</b>, two controls to the right, is covered under <a href="#reuse">Cloning &amp; templates</a>.</li>
+      <li><b>The equipment palette.</b> The devices you can add to the canvas, covered next.</li>
+      <li><b>A device node.</b> One piece of equipment on the canvas; a yellow ring means it is selected.</li>
+      <li><b>Edge layer (L1, L2, L3).</b> Sets the layer new connections are drawn at.</li>
+      <li><b>Use AI.</b> Describe a lab and let the AI propose the wiring. It shows only where your admin turned AI on; see the <a href="user-ai.html">AI guide</a>.</li>
+      <li><b>Reserve Topology.</b> Turns this diagram into a reservation; the parentheses count the devices on the canvas, and it is disabled while any edge is red.</li>
+      <li><b>Connect selected.</b> Opens the wiring dialog for two selected nodes; the note beside it says which pair it will connect or why it can't.</li>
+      <li><b>Save.</b> Saves the canvas as a new version, with the optional change description typed in the field to its left.</li>
       <li><b>History.</b> Opens the version history sidebar.</li>
     </ol>
 
+    <p><b>The rest of the toolbar.</b> <b>Quick connect</b>, left of Connect selected, switches line drawing to a compact popover; see <a href="#connect">Drawing connections</a>. Saving is covered under <a href="#save">Saving &amp; history</a>, and <b>Save as Template</b>, right of History, under <a href="#reuse">Cloning &amp; templates</a>. <b>Clear canvas</b> asks "Clear canvas?" before it removes every device and connection from the canvas.</p>
+    <p><b>A node with no device.</b> A saved node that carries no device at all draws as a dashed grey box reading <b>Unknown device</b> and <b>No device on this node</b>. A new connection to it is refused with the toast "This node has no device: remove it or replace it with a device from the browser".</p>
+
     <h2 class="sec" id="palette">Your parts bin</h2>
     <p class="sectitle">The equipment palette</p>
-    <p>The floating panel in the corner lists every DUT (Management-type device) you can see. Drag it by its title bar; collapse it with the <code>&minus;</code>.</p>
+    <p>The floating panel in the corner lists every DUT (Management-type device) you can see. Drag it by its title bar; collapse it with the <code>-</code> at its right end.</p>
     <ul class="list">
       <li><b>Only DUTs appear here.</b> Infrastructure switches (L1/L2/L3) are wired in automatically by the routing system: you never drag them by hand. A switch can still reach a canvas another way: an <a href="admin-equipment.html#bulk">imported</a> topology file that names it, or a topology template whose role you map to it with <b>Use</b> (that picker lists every device you can see, not only DUTs).</li>
       <li><b>Already-reserved exclusive devices are shown</b> by default. Flip <b>Show reserved resources</b> off to hide them.</li>
@@ -234,91 +169,49 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="chrome"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="addr">herd.lab/topology</span></div>
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-canvas-toolbar">
-              <span class="lab">Edge layer:</span>
-              <span class="hd-seg"><span>L1</span><span class="active">L2</span><span>L3</span></span>
-              <span style="flex:1"></span>
-              <span class="hd-btn ghost sm" data-anno="4" data-anno-pin="b" data-anno-arrow>Reserve Topology (1 device)</span>
-              <span class="hd-btn danger sm">Clear canvas</span>
-            </div>
-            <div class="hd-canvas" style="height:400px;">
-              <div class="hd-palette">
-                <div class="ph">Equipment <span class="min">&minus;</span></div>
-                <div class="pbody" style="padding-bottom:3px;">
-                  <div class="psearch">Search&hellip;</div>
-                  <div class="hd-pdev"><span class="gl"></span><div><div class="pn">traffic-gen-03</div><div class="pt">Ixia XGS12</div></div></div>
-                </div>
-                <div class="pdyn" data-anno="1" data-anno-pin="r" data-anno-arrow data-anno-pad="4">
-                  <div class="pdh">Dynamic templates (2) <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg></div>
-                  <div class="pdb">
-                    <div class="hd-pdev dyn"><span class="gl"></span><div style="flex:1;min-width:0;"><div class="pn">client-vm</div><div class="pt">Hypervisor-backed</div></div><span class="hd-chip dyn">DYN</span></div>
-                    <div class="hd-pdev dyn" style="margin-bottom:0;"><span class="gl"></span><div style="flex:1;min-width:0;"><div class="pn">router-vm</div><div class="pt">Hypervisor-backed</div></div><span class="hd-chip dyn">DYN</span></div>
-                  </div>
-                </div>
-              </div>
-              <div class="hd-node" id="dyn-n1" style="left:320px;top:90px;">
-                <span class="handle r"></span><div class="gl"></div><div class="nm">dut-server-14</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Dell R760</div>
-              </div>
-              <div class="hd-node dyn" id="dyn-n2" style="left:600px;top:200px;" data-anno="2" data-anno-pin="t" data-anno-arrow>
-                <span class="dyntag">DYNAMIC</span>
-                <span class="handle l"></span>
-                <div class="gl"></div><div class="nm">client-vm</div>
-                <div class="cnt">Instances <span class="box" data-anno="3" data-anno-pin="r" data-anno-arrow>3</span></div>
-                <div class="sub">Created at activation</div>
-              </div>
-            </div>
-          </div>
+        <!-- shot:user-topology/dynamic:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/dynamic.png" width="1600" height="854" alt="The topology editor with the Equipment palette&#x27;s Dynamic templates section open and listing client-vm with its DYN chip, a physical server node, and a dashed purple client-vm placeholder node tagged DYNAMIC with its Instances count set to 3 and the words Created at activation; the toolbar&#x27;s Reserve Topology button counts one device." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:1.06%;top:63.73%;width:14%;height:11.12%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:66.25%;top:52.11%;width:10.13%;height:17.28%" data-anno="2" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:71.29%;top:61.8%;width:4.05%;height:2.98%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:55.13%;top:0.97%;width:10.21%;height:5.62%" data-anno="4" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/dynamic.png">Open the full-size image</a>
+        <!-- shot:user-topology/dynamic:end -->
       </div>
-      <p class="shotcap"><b>A dynamic placeholder on the canvas.</b> Dashed purple, a DYNAMIC tag, and an editable instance count.</p>
+      <p class="shotcap"><b>A dynamic placeholder on the canvas.</b> user2's one-server topology with a client-vm placeholder dragged on beside the server and its instance count set to 3.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Dynamic templates.</b> A collapsible section below the device list, above <a href="#elements">Network elements</a>. It only appears when at least one dynamic template exists; each card wears a <b>DYN</b> chip and drags like any device.</li>
-      <li><b>The placeholder node.</b> Dashed purple with a <b>DYNAMIC</b> tag. It has no inventory device behind it, takes no cabling, and is never saved with the topology.</li>
-      <li><b>Instances.</b> Edit the count right on the node &mdash; one placeholder can stand for up to 50 instances.</li>
-      <li><b>Reserve Topology.</b> The count in parentheses is real devices only ("1 device" here); placeholders travel separately as dynamic requests, prefilled in the next dialog.</li>
+      <li><b>Dynamic templates.</b> A collapsible section between the device list and <a href="#elements">Network elements</a>; each card wears a <b>DYN</b> chip and drags like a device.</li>
+      <li><b>The placeholder node.</b> Dashed purple with a <b>DYNAMIC</b> tag. It has no inventory device behind it, takes no line, and is never saved with the topology.</li>
+      <li><b>Instances.</b> Edit the count right on the node; one placeholder can stand for up to 50 instances.</li>
+      <li><b>Reserve Topology.</b> The count in parentheses is real devices only; placeholders go to the next dialog as dynamic requests.</li>
     </ol>
+    <p>The Dynamic templates section appears only when at least one dynamic template exists. A line drawn to or from a placeholder is refused.</p>
 
     <p>Hit <b>Reserve Topology</b> and the reservation dialog opens with the placeholders already converted into a <b>Dynamic instances</b> block:</p>
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal">
-              <div class="mhead"><h2>Create Reservation</h2><span class="x">&times;</span></div>
-              <div class="mbody">
-                <p style="font-size:13px;color:var(--gray-600);margin:0 0 14px;">1 device selected</p>
-                <div class="hd-field"><label class="hd-label">Dynamic instances</label>
-                  <div class="hd-dynrow" data-anno="1" data-anno-pin="l" data-anno-arrow>
-                    <div class="hd-select">client-vm</div>
-                    <div class="num" data-anno="2" data-anno-pin="b" data-anno-arrow>3</div>
-                    <span class="rm">Remove</span>
-                  </div>
-                  <span class="hd-addlink" data-anno="3" data-anno-pin="r" data-anno-arrow>Add dynamic instance</span>
-                </div>
-                <div class="hd-row2">
-                  <div class="hd-field"><label class="hd-label">Start time</label><div class="hd-input">2026-06-08 09:00</div></div>
-                  <div class="hd-field"><label class="hd-label">End time</label><div class="hd-input">2026-06-10 18:00</div></div>
-                </div>
-                <div class="hd-field" style="margin-bottom:0;"><label class="hd-label">Purpose (optional)</label><div class="hd-input" style="color:var(--gray-400);">Testing, deployment, etc.</div></div>
-              </div>
-              <div class="mfoot"><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary">Create</span></div>
-            </div>
-          </div></div>
+        <!-- shot:user-topology/reserve-dynamic:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/reserve-dynamic.png" width="640" height="666" alt="The Create Reservation dialog opened from the canvas: the count of devices selected, the Dynamic instances block with a client-vm row, its count of 3, and Remove, the Add dynamic instance link, the empty Start time and End time fields, the Purpose field and Purpose category drop-down, and the Cancel and Create buttons." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:13.91%;top:26.28%;width:47.71%;height:5.41%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:62.86%;top:26.13%;width:12.5%;height:5.71%" data-anno="2" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:13.91%;top:33.03%;width:21.4%;height:3%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/reserve-dynamic.png">Open the full-size image</a>
+        <!-- shot:user-topology/reserve-dynamic:end -->
       </div>
-      <p class="shotcap"><b>Reserve from the canvas.</b> Placeholders arrive as a prefilled dynamic block; adjust it before you create.</p>
+      <p class="shotcap"><b>Reserve from the canvas.</b> The form opened by Reserve Topology on the canvas above: the placeholder arrived as a Dynamic instances row with its count. AI purpose classification is off on the deployment pictured, so no suggestion line shows under Purpose category (see <a href="user-reservations.html#create">Create a reservation</a>).</p>
     </figure>
 
     <ol class="legend">
-      <li><b>A prefilled entry.</b> One row per template from the canvas, count carried over. Rows are editable &mdash; swap the template or remove the row.</li>
-      <li><b>Count.</b> The number of instances to create from this template.</li>
-      <li><b>Add dynamic instance.</b> Add more rows here even if you never touched a placeholder on the canvas.</li>
+      <li><b>A prefilled entry.</b> One row per placeholder on the canvas, with its template. Change the template here, or remove the row with <b>Remove</b>.</li>
+      <li><b>Count.</b> The number of instances to create, carried over from the placeholder.</li>
+      <li><b>Add dynamic instance.</b> Adds another row, whether or not the canvas held a placeholder.</li>
     </ol>
 
     <div class="callout calm">
@@ -350,40 +243,28 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal" style="max-width:640px;">
-              <div class="mhead"><h2>Wire fw-edge-01 to core-rtr-01</h2><span class="x">&times;</span></div>
-              <div class="mbody" style="display:flex; gap:12px;">
-                <div style="flex:1; min-width:0;">
-                  <div class="hd-label">fw-edge-01</div>
-                  <div class="hd-select" data-anno="1" data-anno-pin="t" data-anno-arrow>eth1/1</div>
-                  <div class="hd-select" style="opacity:.5;">eth1/2 <span class="badge active" style="font-size:10px;">WIRED</span></div>
-                </div>
-                <div style="flex:1.1; min-width:0; text-align:center;">
-                  <div class="hd-seg" data-anno="2" data-anno-pin="t" data-anno-arrow style="display:inline-flex;"><span>L1</span><span class="active">L2</span><span>L3</span></div>
-                  <p class="hd-help">Drag from a source port to a target port, or click one then the other.</p>
-                </div>
-                <div style="flex:1; min-width:0;">
-                  <div class="hd-label">core-rtr-01</div>
-                  <div class="hd-select">ge-0 <span style="color:var(--warn-fg)">no cable</span></div>
-                  <div class="hd-select">ge-1</div>
-                </div>
-              </div>
-              <div class="mfoot"><span class="hd-btn ghost">Review (2)</span><span class="hd-btn secondary" data-anno="3" data-anno-pin="t" data-anno-arrow>Connect 1:1 in order</span><span class="hd-btn secondary">Cancel</span><span class="hd-btn primary" data-anno="4" data-anno-pin="t" data-anno-arrow>Add 2 connections</span></div>
-            </div>
-          </div></div>
+        <!-- shot:user-topology/wiring-dialog:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/wiring-dialog.png" width="952" height="550" alt="The wiring dialog titled Wire Manual sample DUT 1 to Manual sample DUT 2: a port column for each device with its filter box and port count, ports tagged CABLED, no cable, or WIRED; between them the New lines layer buttons, the hint, and one drawn line with its layer pill; and at the bottom the free-port counts, Review, Connect 1:1 in order, Cancel, and Add 1 connection." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:6.83%;top:16.45%;width:25.21%;height:64.36%" data-anno="1" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:33.4%;top:17.91%;width:33.19%;height:3.64%" data-anno="2" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:51.93%;top:84.73%;width:16.06%;height:6.18%" data-anno="3" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:77.6%;top:84.91%;width:13.89%;height:5.82%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/wiring-dialog.png">Open the full-size image</a>
+        <!-- shot:user-topology/wiring-dialog:end -->
       </div>
-      <p class="shotcap"><b>The wiring dialog.</b> Draw lines, tag each L1/L2/L3, then add them all at once.</p>
+      <p class="shotcap"><b>The wiring dialog</b> between the two sample DUTs, opened with Connect selected, with one line drawn from eth2 to eth2 at the default layer, L2.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Port columns.</b> A free port is fully selectable; one already used, either earlier in this session or by an existing canvas edge, is grayed and tagged <code>WIRED</code>. A port with a registered physical cable is tagged <code>CABLED</code> (informational, still selectable); an uncabled one is tagged <code>no cable</code> the same way.</li>
-      <li><b>Layer.</b> Sets the default for lines you draw next; each drawn line gets its own small L1/L2/L3 pill you can change or delete independently. L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from this pill.</li>
-      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides top to bottom in one click: the fast path for wiring two devices with the same port layout straight across.</li>
-      <li><b>Add N connections.</b> Adds every drawn line to the canvas at once. HERD immediately checks each one against the cabling graph and colours it; two or more connections between the same device pair collapse into one bundled edge with a count badge on the canvas.</li>
+      <li><b>Port columns.</b> One per device. A port already used, by a line in this dialog or an edge on the canvas, is grayed and tagged <code>WIRED</code>; <code>CABLED</code> and <code>no cable</code> only say whether a physical cable is recorded, and both stay selectable.</li>
+      <li><b>New lines.</b> Sets the layer of the lines you draw next; each drawn line gets its own L1, L2, or L3 pill you can change or delete.</li>
+      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides, top to bottom, in one click.</li>
+      <li><b>Add N connections.</b> Adds every drawn line to the canvas at once, where HERD checks each one against the cabling graph and colours it.</li>
     </ol>
+    <p><b>Layers.</b> L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from the pill.</p>
+    <p><b>Wiring straight across.</b> Connect 1:1 in order is the fast path for two devices with the same port layout. On the canvas, two or more connections between the same device pair collapse into one bundled edge with a count badge.</p>
 
     <p class="sectitle">Quick connect</p>
     <p>For a single connection, toggle <b>Quick connect</b> in the toolbar before drawing a line. It opens a compact popover instead: pick one port on each side and a layer, then <b>Connect</b>. Its <b>Open wiring dialog</b> link escalates to the full dialog for the same device pair without losing your place.</p>
@@ -393,41 +274,25 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-canvas" style="height:300px;">
-              <div class="hd-node sel" id="rn1" style="left:30px;top:120px;">
-                <span class="handle r"></span><div class="gl"></div><div class="nm">leaf-sw-09</div><div class="tb"><span class="hd-badge physical">PHYSICAL</span></div><div class="sub">Arista 7050X</div>
-              </div>
-              <div class="hd-palette" style="left:200px;top:12px;width:540px;" data-anno="1" data-anno-pin="l" data-anno-arrow>
-                <div class="ph">Routing <span style="font-weight:400;color:var(--gray-500);">&mdash; leaf-sw-09</span></div>
-                <div class="pbody" style="max-height:none;">
-                  <div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
-                    <span class="hd-btn secondary sm" data-anno="2" data-anno-pin="l" data-anno-arrow>Import from device config</span>
-                  </div>
-                  <table class="hd-table" style="font-size:12px;">
-                    <thead><tr><th style="padding:8px 10px;">Destination</th><th style="padding:8px 10px;">Next hop</th><th style="padding:8px 10px;">Interface</th><th style="padding:8px 10px;">Virtual router</th><th style="padding:8px 10px;"></th></tr></thead>
-                    <tbody>
-                      <tr><td style="padding:8px 10px;">10.20.0.0/24</td><td style="padding:8px 10px;">10.0.0.2</td><td style="padding:8px 10px;">eth1</td><td style="padding:8px 10px;">&ndash;</td><td style="padding:8px 10px;color:var(--res-cancelled-fg);font-size:12px;">Remove</td></tr>
-                      <tr><td style="padding:8px 10px;">10.30.0.0/24</td><td style="padding:8px 10px;">10.0.0.99</td><td style="padding:8px 10px;">eth1</td><td style="padding:8px 10px;">&ndash;</td><td style="padding:8px 10px;color:var(--res-cancelled-fg);font-size:12px;">Remove</td></tr>
-                    </tbody>
-                  </table>
-                  <div data-anno="3" data-anno-pin="r" data-anno-arrow style="background:var(--error-bg);border:1px solid var(--error-border);color:var(--error-fg);font-size:11px;padding:5px 8px;border-radius:6px;margin:4px 0 10px;">l3_next_hop_outside_interface: 10.0.0.99 is not inside eth1's subnet</div>
-                  <span class="hd-btn secondary sm" style="opacity:.6;">Add route</span>
-                </div>
-              </div>
-            </div>
-          </div>
+        <!-- shot:user-topology/routing-panel:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/routing-panel.png" width="462" height="311" alt="The floating Routing panel: the switch&#x27;s name and the Import from device config button, a table of two routes with Destination, Next hop, Interface, and Virtual router fields and a Remove link on each, and a row of four empty fields with the Add route button." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:6.28%;top:23.57%;width:36.38%;height:6.43%" data-anno="1" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:52.34%;top:21.32%;width:39.65%;height:10.93%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/routing-panel.png">Open the full-size image</a>
+        <!-- shot:user-topology/routing-panel:end -->
       </div>
-      <p class="shotcap"><b>The Routing panel.</b> Opens for one selected Layer 3 Switch node; a red reason line marks the row a save or reservation refused.</p>
+      <p class="shotcap"><b>The Routing panel</b> for the Layer 3 switch on user2's "Spine-leaf", open because the switch's node is the one node selected. Its two routes came with the topology.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>Panel header.</b> Names the selected switch. The panel opens only while exactly one Layer 3 Switch device node is selected.</li>
-      <li><b>Import from device config.</b> Copies the switch's newest config version's routes into the table, leaving virtual router blank on every imported row (the device config schema has no such grouping); asks to confirm first if the table already has rows, since it replaces them outright rather than merging.</li>
-      <li><b>A per-row reason.</b> After a save or a reservation attempt finds a problem, the offending row (or the panel header, for a switch-level problem such as an unconfigured or unattached switch) shows the reason code and its detail, as in the figure; a duplicate route instead shows amber "Duplicate of another route on this switch" and blocks nothing. A blocking reason also turns the route-count badge on the switch's canvas node red.</li>
+      <li><b>The switch's name.</b> The panel opens only while exactly one Layer 3 Switch device node is selected, and names that switch.</li>
+      <li><b>Import from device config.</b> Copies the routes of the switch's newest config version into the table. If the table already has rows, it asks first, since it replaces them rather than merging.</li>
+      <li data-not-pictured="shown only after a save or a booking found a problem"><span class="badge not-pictured">not pictured</span> <b>A per-row reason.</b> After a save or a reservation attempt finds a problem, the row it is about shows the reason code and its detail.</li>
     </ol>
+    <p><b>Importing.</b> Imported rows leave Virtual router blank, since a route in the device config names no virtual router. The button is disabled for a switch with no config version, and a newest version with no routes gives the error "Latest config version has no routes".</p>
+    <p><b>Reasons.</b> A switch-level problem, such as an unconfigured or unattached switch, shows under the switch's name instead of under a row. A duplicate route shows amber "Duplicate of another route on this switch" and blocks nothing. A blocking reason also turns the route-count badge on the switch's canvas node red.</p>
 
     <p>Routing intent is checked, never assumed, at three points: saving a standalone topology that carries any routing intent runs a validation pass right after the save; saving a reservation's live-edit fork gates the save itself, refusing it outright on a problem; creating a reservation from a topology with routing intent gates the booking the same way. One reason, a duplicate route on the same switch, is informational only and never blocks anything; every other reason does.</p>
 
@@ -441,25 +306,22 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd">
-            <div class="hd-canvas" style="height:300px;">
-              <script type="application/json" class="hd-edges">
-                [{"from":"#en1","to":"#en2","layer":"l1","status":"ok"},
-                 {"from":"#en3","to":"#en4","layer":"l1","status":"nopath"}]
-              </script>
-              <div class="hd-node" id="en1" style="left:60px;top:120px;width:120px;"><span class="handle r"></span><div class="gl"></div><div class="nm">dut-a</div></div>
-              <div class="hd-node" id="en2" style="left:300px;top:120px;width:120px;"><span class="handle l"></span><div class="gl"></div><div class="nm">dut-b</div></div>
-              <div class="hd-node" id="en3" style="left:480px;top:60px;width:120px;"><span class="handle r"></span><div class="gl"></div><div class="nm">site-1-dut</div></div>
-              <div class="hd-node" id="en4" style="left:720px;top:180px;width:120px;"><span class="handle l"></span><div class="gl"></div><div class="nm">site-2-dut</div></div>
-              <span class="hd-elabel" style="left:240px;top:120px;"><span class="hops">3 hops</span></span>
-              <span class="hd-elabel" style="left:625px;top:120px;"><span class="nopath">no path</span></span>
-            </div>
-          </div>
+        <!-- shot:user-topology/edges:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/edges.png" width="1440" height="509" alt="A topology canvas: one pair of device nodes joined by a green line labelled with its layer and its hop count, another pair joined by a red line labelled with its layer and no path." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:35.47%;top:50.3%;width:5.33%;height:7.2%" data-anno="1" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:58.39%;top:50.3%;width:5.79%;height:7.2%" data-anno="2" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-topology/edges.png">Open the full-size image</a>
+        <!-- shot:user-topology/edges:end -->
       </div>
-      <p class="shotcap"><b>Left:</b> a valid link &mdash; a real route exists. <b>Right:</b> no physical path between two isolated DUTs.</p>
+      <p class="shotcap"><b>A valid line and a refused one</b> on a topology the standard seed holds, opened as an admin with the palette folded: a path joins the left pair and none joins the right pair.</p>
     </figure>
+
+    <ol class="legend">
+      <li><b>Green, "N hops".</b> A path exists through the switch infrastructure; N is its hop count.</li>
+      <li><b>Red, "no path".</b> No path joins the two devices, so the line blocks <b>Reserve Topology</b>.</li>
+    </ol>
 
     <div class="hd-card" style="margin:22px 0;">
       <table class="hd-table">

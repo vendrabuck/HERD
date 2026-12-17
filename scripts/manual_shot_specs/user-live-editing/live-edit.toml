@@ -1,0 +1,57 @@
+# Live-edit mode on user2's booking of "HA failover pair" (user-live-editing.html,
+# "Opening live-edit mode"). Needs `make seed-manual`, piece fork-story (see
+# fork-history.toml). Edit topology opens the fork in the editor; since PR #2099
+# opening it sends no write, so the bar reads "Draft up to date".
+alt = "The topology editor in live-edit mode: the blue EDITING LIVE RESERVATION bar with the device count, the autosave status, Cancel, Commit to reservation, and its explanation, above the canvas with the booking's devices; the toolbar names the topology and shows the Editing reservation chip."
+user = "user2"
+route = "/reservations"
+clip = 'div:has(> div > div > button:text-is("Back"))'
+viewport = [1440, 760]
+margin = [0, 0, 0, 0]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Failover drill on the HA pair$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Edit topology" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Commit to reservation" s]'
+
+# View only, nothing saved: the Network elements section of the palette is folded,
+# so its device list has room, and the canvas is zoomed out from the fit-view zoom,
+# which draws a small topology at twice its size.
+[[steps]]
+action = "click"
+selector = 'role=button[name="Network elements" s]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__controls-zoomout'
+
+[[pins]]
+n = 1
+selector = 'div:has(> div > div > div > span:text-is("EDITING LIVE RESERVATION"))'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'span:text-is("Draft up to date")'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=button[name="Commit to reservation" s]'
+side = "b"
