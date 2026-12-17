@@ -302,7 +302,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check _gate-purpose-report gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
-	_assert-gateway-ports-free _assert-gate-ports-free \
+	_assert-gateway-ports-free _assert-gate-ports-free _ci-stack-up \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
@@ -1055,8 +1055,8 @@ COMPOSE_OWN_PROJECT_CMD = docker compose config 2>/dev/null | sed -n 's/^name: /
 # `prod`, and the gate's `_master-stack-up` depend on it, so a fresh clone is
 # served this certificate rather than Traefik's built-in default by
 # construction, and on a checkout that has its files the dependency changes
-# nothing. ci.yml's integration job and nightly.yml start their stacks with a
-# bare `docker compose up`, so each runs `make certs` as a step first. Deliberately $(MAKE)-free, so `make -n certs` stays a dry run.
+# nothing. ci.yml's integration job and nightly.yml start their stacks with
+# `make _ci-stack-up`, not `make up`, so each runs `make certs` as a step first. Deliberately $(MAKE)-free, so `make -n certs` stays a dry run.
 certs:  ## Generate the gateway's self-signed TLS certificate if it has no key (CERT_SANS, CERT_FORCE=1)
 	@HERD_CERT_BIND="$(GATEWAY_BIND)" CERT_SANS="$(CERT_SANS)" CERT_FORCE="$(CERT_FORCE)" sh scripts/make_certs.sh infra/traefik/certs
 
@@ -1324,7 +1324,7 @@ test-contract:  ## Run OpenAPI contract snapshot tests (needs a running stack)
 
 # Locust's --host is the gateway root (the locustfile's paths start with /api),
 # so a trailing `/api` (or `/api/`) on HERD_BASE_URL is dropped: the exported
-# default carries one, while nightly.yml passes the bare `https://localhost`.
+# default carries one, while a caller may pass the bare root.
 LOAD_HOST = $(patsubst %/api,%,$(patsubst %/,%,$(HERD_BASE_URL)))
 
 # Where the load runs leave their stats, kept whether the run passes or fails
@@ -1413,6 +1413,18 @@ test-smoke:  ## Run the Playwright smoke pass over every routed page (needs a ru
 	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
 	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short -p no:randomly
+
+# CI stack start (issue #2039), the "Start stack" step of ci.yml's integration job
+# and nightly.yml's full-stack job, one path for both. scripts/ci_stack_up.sh
+# prints the host's listeners on the gateway's two host ports, runs
+# `docker compose up -d`, and when Docker cannot bind one of those ports names
+# what listens on it and tries again a bounded number of times; any other compose
+# failure exits at once with compose's status. The ports passed are the ones this
+# Makefile derives (GATEWAY_HTTP_PORT, GATEWAY_HTTPS_PORT), which both workflows
+# set to 10080 and 10443 in their job env. Not for a developer's host: `make up`
+# keeps its own guard (_assert-gateway-ports-free).
+_ci-stack-up:
+	@HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/ci_stack_up.sh
 
 # Failure diagnostics collector (issue #648), shared by ci.yml's integration
 # job and nightly.yml's full-stack job so the collection logic lives once and
