@@ -302,7 +302,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check _gate-purpose-report gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
-	_assert-gateway-ports-free _assert-gate-ports-free \
+	_assert-gateway-ports-free _assert-gate-ports-free _ci-stack-up \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
@@ -1413,6 +1413,18 @@ test-smoke:  ## Run the Playwright smoke pass over every routed page (needs a ru
 	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
 	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short -p no:randomly
+
+# CI stack start (issue #2039), the "Start stack" step of ci.yml's integration job
+# and nightly.yml's full-stack job, one path for both. scripts/ci_stack_up.sh
+# prints the host's listeners on the gateway's two host ports, runs
+# `docker compose up -d`, and when Docker cannot bind one of those ports names
+# what listens on it and tries again a bounded number of times; any other compose
+# failure exits at once with compose's status. The ports passed are the ones this
+# Makefile derives (GATEWAY_HTTP_PORT, GATEWAY_HTTPS_PORT), which both workflows
+# set to 10080 and 10443 in their job env. Not for a developer's host: `make up`
+# keeps its own guard (_assert-gateway-ports-free).
+_ci-stack-up:
+	@HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/ci_stack_up.sh
 
 # Failure diagnostics collector (issue #648), shared by ci.yml's integration
 # job and nightly.yml's full-stack job so the collection logic lives once and

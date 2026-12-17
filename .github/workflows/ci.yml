@@ -256,6 +256,16 @@ jobs:
       # written under this directory by tests/e2e/conftest.py; pointing it into
       # the workspace lets the failure upload below carry them, as in nightly.yml.
       HERD_E2E_ARTIFACT_DIR: ${{ github.workspace }}/e2e-artifacts
+      # The gateway's host ports (issue #2039). Some hosted-runner VMs run the
+      # runner's own `outbound-proxy`, listening on 127.0.0.2:443 for the whole
+      # job, and Docker cannot bind 0.0.0.0:443 beside it, so the stack publishes
+      # its gateway on 10080 and 10443 here, the ports STACK_PORT_BASE=10000 gives
+      # an extra stack (the OIDC lab registers https://localhost:10443's callback).
+      # Compose reads both; the Makefile derives GATEWAY_URL, so every harness URL,
+      # from them. The values are pinned equal in both workflows by
+      # tests/unit/test_ci_stack_up.py.
+      HERD_GATEWAY_HTTP_PORT: "10080"
+      HERD_GATEWAY_HTTPS_PORT: "10443"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -318,9 +328,13 @@ jobs:
         if: steps.scope.outputs.mode != 'docs-only'
         run: make certs
 
+      # scripts/ci_stack_up.sh, through the Makefile, shared with nightly.yml: it
+      # lists what listens on the gateway's host ports, runs docker compose up -d,
+      # and when Docker cannot bind one of them names the holder and tries again
+      # (issue #2039); any other failure is not retried.
       - name: Start stack
         if: steps.scope.outputs.mode != 'docs-only'
-        run: docker compose up -d
+        run: make _ci-stack-up
 
       - name: Wait for stack healthy
         if: steps.scope.outputs.mode != 'docs-only'

@@ -35,9 +35,10 @@
 # `make _gate-oidc-stack-tests` switches auth to OIDC mode, runs
 # tests/integration/test_oidc_auth.py, the locust class OidcLoginUser, and the
 # Playwright test tests/e2e/test_oidc_login_playwright.py, then restores local
-# mode. The stack is browsed at https://localhost here (no HERD_GATEWAY_BIND), so
-# the redirect URI is https://localhost/api/auth/oidc/callback, which the lab
-# always registers.
+# mode. The stack is browsed at https://localhost:10443 here (no HERD_GATEWAY_BIND;
+# the job env publishes the gateway on host ports 10080 and 10443, issue #2039),
+# so the redirect URI is https://localhost:10443/api/auth/oidc/callback, which the
+# lab always registers.
 #
 # The job's last test step runs the config page's Save and Restart through the
 # real restart path, which no other job or gate runs (issue #1326). The job sets
@@ -80,6 +81,16 @@ jobs:
       # their --csv stats and test-load its p95 budget verdict (issue #1305); the
       # "Upload load test stats" step keeps the directory on every run, green or red.
       HERD_LOAD_RESULTS_DIR: ${{ github.workspace }}/load-results
+      # The gateway's host ports (issue #2039). Some hosted-runner VMs run the
+      # runner's own `outbound-proxy`, listening on 127.0.0.2:443 for the whole
+      # job, and Docker cannot bind 0.0.0.0:443 beside it, so the stack publishes
+      # its gateway on 10080 and 10443 here, the ports STACK_PORT_BASE=10000 gives
+      # an extra stack (the OIDC lab registers https://localhost:10443's callback).
+      # Compose reads both; the Makefile derives GATEWAY_URL, so every harness URL,
+      # from them. The values are pinned equal in both workflows by
+      # tests/unit/test_ci_stack_up.py.
+      HERD_GATEWAY_HTTP_PORT: "10080"
+      HERD_GATEWAY_HTTPS_PORT: "10443"
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,8 +140,9 @@ jobs:
       - name: Generate the gateway TLS certificate
         run: make certs
 
+      # The same start as ci.yml's integration job (issue #2039).
       - name: Start stack
-        run: docker compose up -d
+        run: make _ci-stack-up
 
       - name: Wait for stack healthy
         run: make _master-wait-healthy
@@ -142,8 +154,11 @@ jobs:
       # every failure in one run, not stop at the first. The real-model tests
       # (marker ai_model) are left out as make test-integration leaves them out:
       # they are the opt-in make test-integration-ai (issue #1408).
+      # pytest runs here without make, so the stack's address is taken from
+      # `make gateway-url` (the job's HERD_GATEWAY_HTTPS_PORT), not the suite's
+      # https://localhost default.
       - name: Integration tests (full failure set)
-        run: uv run pytest tests/integration/ -v --timeout=60 -m "not ai_model" -p no:randomly
+        run: HERD_BASE_URL="$(make -s gateway-url)/api" uv run pytest tests/integration/ -v --timeout=60 -m "not ai_model" -p no:randomly
 
       - name: Install Playwright browser deps
         run: uv run playwright install --with-deps chromium
@@ -208,7 +223,7 @@ jobs:
       # tests/load/p95_budgets.json whose p95 is over its budget or that recorded no
       # requests.
       - name: Load test (locust, headless)
-        run: HERD_BASE_URL=https://localhost make test-load
+        run: make test-load
 
       # The locust stats of both load runs (issue #1305), kept on EVERY run, green or
       # red, so a slow run has history to be compared with and the budgets can be
@@ -266,7 +281,7 @@ jobs:
       - name: Config Save and Restart (real restart path, runs last)
         env:
           HERD_E2E_RESTART: "1"
-        run: uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short -p no:randomly
+        run: E2E_HOST_BASE_URL="$(make -s gateway-url)" uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short -p no:randomly
 
       # The manual screenshots check above continues on error so that Config Save and
       # Restart still runs; this step turns its failure back into a red run, before
