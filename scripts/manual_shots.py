@@ -78,6 +78,16 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   stays clear of the element; or the box a plain pin is placed out from, default 7).
   Every pin is drawn in the one annotation colour; there is no colour option. The whole
   mark, pin included, must fit inside the clip (`choose_mark`, `mark_layout`).
+- `tolerate_blocked`: a list of `"<METHOD> <path>"` strings (`parse_tolerated`), each a
+  request the guard below blocks that check mode does not fail the figure for: a method
+  from POST, PUT, PATCH, and DELETE, one space, and a path that starts with `/`, holds
+  no `?`, `#`, whitespace, or control character, and is on none of the guard's
+  allowlists; no entry twice. It is for a
+  request the product sends by itself when a deployment option is on, such as the
+  new-reservation form's purpose suggestion (`POST /api/ai/classify-purpose/preview`)
+  where purpose classification is on: the figure is captured where the option is off,
+  and the check still passes on a stack where it is on. The guard aborts the request
+  either way.
 
 What a run does with a figure: it opens the route as the spec's user, runs the steps,
 adds the css, waits for the network and the fonts to settle, and measures the clip and
@@ -116,7 +126,12 @@ figure whose page sent one fails, naming it (`PATCH /api/user-profile/preference
 for one, which a list's search box sends half a second after it is typed into). The
 check (`refuse_writes`) runs twice: after the page has settled before the capture, and
 again after the pins are measured and, in write mode, the screenshot taken; a request
-the page sends after that is still blocked but does not fail the figure. In write mode
+the page sends after that is still blocked but does not fail the figure. A blocked
+request that a `tolerate_blocked` entry names (`is_tolerated`: the same method, the
+stack's own origin, a path equal character for character to the stack's path plus the
+entry's, and no query; never a redirect) does not fail the figure in check mode, whose
+`ok` line then names the entry; in write mode it fails the figure as any other, since
+the image would show the page with that request failed. In write mode
 the run then writes
 `docs/manual/assets/shots/<page>/<figure>.png` (only when the bytes differ), and
 rewrites the figure's block (the `.shot-stage` and, after it, a link to the image that
@@ -239,6 +254,7 @@ TOP_KEYS = {
     "css",
     "steps",
     "pins",
+    "tolerate_blocked",
 }
 REQUIRED = ("alt", "user", "route", "clip")
 SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -269,6 +285,9 @@ DRY_RUN_POSTS = {
     "/api/inventory/devices/import": ("format=csv&dry_run=true", "format=json&dry_run=true"),
 }
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
+# The methods a `tolerate_blocked` entry may name: the guard lets every read through, so
+# naming one is a mistake.
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 
 class SpecError(ValueError):
@@ -343,6 +362,8 @@ class FigureSpec:
     css: str = ""
     steps: tuple[Step, ...] = ()
     pins: tuple[Pin, ...] = field(default_factory=tuple)
+    # `tolerate_blocked`: (method, path) pairs, see `parse_tolerated`.
+    tolerate_blocked: tuple[tuple[str, str], ...] = ()
 
     @property
     def image(self) -> str:
@@ -521,6 +542,42 @@ def _parse_pin(where: str, i: int, data: object) -> Pin:
     return Pin(n=n, selector=data["selector"], side=side, mark=mark, pad=pad)
 
 
+def parse_tolerated(where: str, value: object) -> tuple[tuple[str, str], ...]:
+    """The `tolerate_blocked` key: a list of `"<METHOD> <path>"` strings, each a request
+    the guard blocks that check mode does not fail the figure for (`refuse_writes`)."""
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise SpecError(f'{where}: "tolerate_blocked" must be an array of strings')
+    allowed = {*ALLOWED_WRITES, *READ_ONLY_POSTS, *DRY_RUN_POSTS}
+    entries: list[tuple[str, str]] = []
+    for i, entry in enumerate(value, 1):
+        label = f"{where}: tolerate_blocked entry {i} ({entry!r})"
+        parts = entry.split(" ")
+        if len(parts) != 2 or not all(parts):
+            raise SpecError(f'{label} must be "<METHOD> <path>", one space between the two')
+        method, path = parts
+        if method not in WRITE_METHODS:
+            raise SpecError(
+                f"{label}: the method must be one of {', '.join(WRITE_METHODS)}; the "
+                "guard never blocks a read"
+            )
+        if not path.startswith("/") or any(
+            c in "?#" or c.isspace() or not c.isprintable() for c in path
+        ):
+            raise SpecError(
+                f"{label}: the path must start with / and hold no ?, #, whitespace, or "
+                "control character"
+            )
+        if path in allowed:
+            raise SpecError(
+                f"{label}: {path} is on the guard's allowlists (ALLOWED_WRITES, "
+                "READ_ONLY_POSTS, DRY_RUN_POSTS), so a spec may not tolerate it"
+            )
+        if (method, path) in entries:
+            raise SpecError(f"{label} appears twice")
+        entries.append((method, path))
+    return tuple(entries)
+
+
 def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpec:
     """Parse one spec's TOML text; `figure_id` is `<page>/<figure>`."""
     where = str(path) if path else figure_id
@@ -597,6 +654,7 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
         css=data.get("css", ""),
         steps=steps,
         pins=tuple(sorted(pins, key=lambda p: p.n)),
+        tolerate_blocked=parse_tolerated(where, data.get("tolerate_blocked", [])),
     )
 
 
@@ -982,16 +1040,31 @@ def is_allowed_request(method: str, url: str, base_url: str) -> bool:
     )
 
 
-def make_guard(blocked: list[str], base_url: str):
+@dataclass(frozen=True)
+class Blocked:
+    """A request the guard aborted: its method and its whole URL as the browser sent
+    it, and, for an allowed POST answered with a redirect, `answered`, the text that
+    says so. Printed as `<METHOD> <url without its query>` and that text."""
+
+    method: str
+    url: str
+    answered: str = ""
+
+    def __str__(self) -> str:
+        text = f"{self.method} {self.url.split('?', 1)[0]}"
+        return f"{text} {self.answered}" if self.answered else text
+
+
+def make_guard(blocked: list[Blocked], base_url: str):
     """The browser context's route handler.
 
     A read continues. Any other request `is_allowed_request` refuses is aborted and
-    recorded in `blocked` as `<METHOD> <url without its query>`. An allowed POST is
+    recorded in `blocked` (a `Blocked`, its whole URL kept). An allowed POST is
     sent by the guard itself (`route.fetch` with no redirect followed) and its answer
     handed to the page, so a redirect can never carry the browser on to an unchecked
     request: an answer from 300 to 399 is not handed on, the request is aborted, and
-    `blocked` records `<METHOD> <url> answered <status>, a redirect to <target>`
-    (queries left out). An allowed POST that gets no answer is aborted as a failed
+    `blocked` records it, printed `<METHOD> <url> answered <status>, a redirect to
+    <target>` (queries left out). An allowed POST that gets no answer is aborted as a failed
     request and not recorded."""
 
     def guard(route, request) -> None:
@@ -1002,7 +1075,7 @@ def make_guard(blocked: list[str], base_url: str):
             route.continue_()
             return
         if not is_allowed_request(method, request.url, base_url):
-            blocked.append(f"{method} {request.url.split('?', 1)[0]}")
+            blocked.append(Blocked(method, request.url))
             route.abort()
             return
         try:
@@ -1013,8 +1086,11 @@ def make_guard(blocked: list[str], base_url: str):
         if 300 <= response.status <= 399:
             target = urljoin(request.url, response.headers.get("location", ""))
             blocked.append(
-                f"{method} {request.url.split('?', 1)[0]} answered {response.status}, a "
-                f"redirect to {target.split('?', 1)[0]}"
+                Blocked(
+                    method,
+                    request.url,
+                    f"answered {response.status}, a redirect to {target.split('?', 1)[0]}",
+                )
             )
             route.abort()
             return
@@ -1042,14 +1118,55 @@ def not_visible(what: str, selector: str) -> str:
     return f"{what} ({selector}): the element is not visible"
 
 
-def refuse_writes(blocked: list[str]) -> None:
+def is_tolerated(entry: tuple[str, str], request: Blocked, base_url: str) -> bool:
+    """True when a blocked request is the one a `tolerate_blocked` entry names: the
+    same method, the stack's own origin, a path equal character for character to
+    `base_url`'s own path plus the entry's path, and no query. A redirect is never
+    tolerated."""
+    method, path = entry
+    if request.answered or request.method != method:
+        return False
+    if _origin(request.url) != _origin(base_url):
+        return False
+    parts = urlsplit(request.url)
+    prefix = urlsplit(base_url).path.rstrip("/")
+    return parts.path == prefix + path and not parts.query and not parts.fragment
+
+
+def refuse_writes(
+    blocked: list[Blocked],
+    tolerated: tuple[tuple[str, str], ...] = (),
+    check: bool = False,
+    base_url: str = "",
+) -> list[str]:
     """Fail the figure when the guard blocked a request its page sent: a write it
-    refused, or an allowed POST answered with a redirect it did not follow."""
-    if blocked:
+    refused, or an allowed POST answered with a redirect it did not follow.
+
+    A blocked request that a `tolerate_blocked` entry names (`is_tolerated`) does not
+    fail the figure in check mode, and the entries it matched are returned, each once,
+    as `<METHOD> <path>`; in capture mode it still fails the figure. The guard aborted
+    it either way: tolerating a request never lets it reach the stack."""
+    refused: list[Blocked] = []
+    hits: list[str] = []
+    for request in blocked:
+        entry = next((e for e in tolerated if is_tolerated(e, request, base_url)), None)
+        if entry is None:
+            refused.append(request)
+        elif f"{entry[0]} {entry[1]}" not in hits:
+            hits.append(f"{entry[0]} {entry[1]}")
+    if refused:
         raise ShotError(
-            f"the capture blocked a request the page sent ({', '.join(blocked)}); a "
-            "capture is read-only, so a step must not save, and a redirect is not followed"
+            f"the capture blocked a request the page sent "
+            f"({', '.join(str(r) for r in refused)}); a capture is read-only, so a step "
+            "must not save, and a redirect is not followed"
         )
+    if hits and not check:
+        raise ShotError(
+            f"the capture blocked a request the page sent ({', '.join(hits)}) that the "
+            "spec's tolerate_blocked names; it is tolerated only under --check, so capture "
+            "this figure from a stack where its page does not send it"
+        )
+    return hits
 
 
 def _dotenv(name: str) -> str | None:
@@ -1112,7 +1229,7 @@ class _Run:
             storage_state=state,
             reduced_motion="reduce",
         )
-        blocked: list[str] = []
+        blocked: list[Blocked] = []
         context.route("**/*", make_guard(blocked, self.base_url))
         return context, blocked
 
@@ -1315,8 +1432,9 @@ class _Run:
                     f"on {step.selector}"
                 )
 
-    def figure(self, spec: FigureSpec) -> tuple[bytes | None, Box, dict[int, Placed]]:
-        """Reach the spec's state; return (png or None in check mode, clip, placed pins)."""
+    def figure(self, spec: FigureSpec) -> tuple[bytes | None, Box, dict[int, Placed], list[str]]:
+        """Reach the spec's state; return (png or None in check mode, clip, placed pins,
+        the `tolerate_blocked` entries a blocked request matched, check mode only)."""
         context, blocked = self._context(spec, self.session(spec))
         try:
             page = self._page(context)
@@ -1330,7 +1448,7 @@ class _Run:
             page.mouse.move(0, 0)
             page.evaluate("document.fonts.ready.then(() => true)")
             self._settle(page, "before the capture")
-            refuse_writes(blocked)
+            refuse_writes(blocked, spec.tolerate_blocked, self.check, self.base_url)
             clip_el = self._one(page, spec.clip, "clip", visible=True)
             clip = clip_box(self._box(clip_el, "clip", spec.clip), spec.margin, spec.viewport)
             boxes: dict[int, Placed] = {}
@@ -1352,10 +1470,10 @@ class _Run:
             # Again, for a request the page sent while the pins were measured and the
             # image taken (a debounced save that fired late): the image may show a state
             # the product would have saved.
-            refuse_writes(blocked)
+            tolerated = refuse_writes(blocked, spec.tolerate_blocked, self.check, self.base_url)
             if spec.user != SIGNED_OUT:
                 self.sessions[spec.user] = context.storage_state()
-            return png, clip, boxes
+            return png, clip, boxes, tolerated
         finally:
             context.close()
 
@@ -1397,7 +1515,7 @@ def run(
             # missing one too.
             replace_block(page_text, spec.id, "", label)
             try:
-                png, clip, boxes = runner.figure(spec)
+                png, clip, boxes, tolerated = runner.figure(spec)
             except ShotError as exc:
                 raise ShotError(f"{spec.id}: {exc}") from None
             except PlaywrightError as exc:
@@ -1406,7 +1524,8 @@ def run(
                 raise ShotError(f"{spec.id}: {first}") from None
             if check:
                 who = "signed out" if spec.user == SIGNED_OUT else f"as {spec.user}"
-                out(f"{spec.id}: ok ({len(boxes)} pins found, {who})")
+                note = f"; tolerated {', '.join(tolerated)}" if tolerated else ""
+                out(f"{spec.id}: ok ({len(boxes)} pins found, {who}{note})")
                 continue
             image = manual_dir / spec.image
             image.parent.mkdir(parents=True, exist_ok=True)

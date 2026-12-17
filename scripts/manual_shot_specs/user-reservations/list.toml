@@ -1,0 +1,80 @@
+# The reservations list as user2 sees it (user-reservations.html, "Your reservations
+# list"): only user2's own bookings, so the All reservations checkbox, admin only, is
+# not on this screen. Needs `make seed-manual`: pieces reservation-detail, fork-story,
+# and reservation-variety give user2 ACTIVE, PENDING, and COMPLETED rows. Ticking a
+# row's checkbox is local state and saves nothing; the spec ticks the PENDING booking
+# and the newest COMPLETED one, so the selection bar shows Cancel selected and a
+# disabled Release selected with its note. Legend item 7, All reservations, has no pin.
+alt = "The Reservations page for a user: the My Reservations and Calendar tabs and the New Reservation button, the filter panel at the left, the selection bar for two ticked rows, and the table of the user's reservations with their checkboxes, ids, owner, status badges, topology, devices, period, activity, purpose, and Cancel and Release buttons."
+user = "user2"
+route = "/reservations"
+clip = 'div:has(> div > a[href="/reservations/calendar"])'
+viewport = [1440, 1400]
+margin = [16, 0, 0, 0]
+# Chrome only: the header strip above the page is hidden, so the top margin shows
+# the page background.
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("PENDING")):has([title="Firmware upgrade rehearsal"]) >> role=checkbox'
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("COMPLETED")):has([title="Spine-leaf bring-up"]) >> nth=0 >> role=checkbox'
+
+[[steps]]
+action = "expect"
+selector = 'text="2 selected"'
+
+# Where each pin sits: the selection bar lies just above the table's headings, so no
+# pin goes on a heading's top side. The checkbox column is pinned below the third row's
+# box, the sortable headings on Purpose's right, Activity below its heading, over the
+# PENDING row's dash, and the filter panel's bracket on its left edge.
+[[pins]]
+n = 1
+selector = 'role=button[name="New Reservation" s]'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'span:text-is("My Reservations")'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 3
+selector = 'role=link[name="Calendar" s]'
+side = "t"
+pad = 2
+
+[[pins]]
+n = 4
+selector = 'tr:has([title="Firmware upgrade rehearsal"]) >> span:text-is("PENDING")'
+side = "b"
+pad = 2
+
+[[pins]]
+n = 5
+selector = 'role=checkbox[name=/^Select reservation [0-9a-f]{8}$/] >> nth=2'
+side = "b"
+
+[[pins]]
+n = 6
+selector = 'role=status[name="Selection" s] >> div >> nth=0'
+side = "r"
+
+[[pins]]
+n = 8
+selector = 'role=button[name="Purpose" s]'
+side = "r"
+
+[[pins]]
+n = 9
+selector = 'role=region[name="Filters" s]'
+side = "l"
+
+[[pins]]
+n = 10
+selector = 'role=columnheader[name="Activity" s]'
+side = "b"

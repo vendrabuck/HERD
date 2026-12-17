@@ -246,6 +246,20 @@ compares neither the image nor the pins' positions with what is committed, so a 
 that changed under unchanged selectors passes with a stale image. Recapture a figure when
 its screen is meant to change.
 
+A screen that sends a blocked request by itself only where a deployment option is on
+(the new-reservation form opened from the editor asks for a purpose suggestion,
+`POST /api/ai/classify-purpose/preview`, where purpose classification is on) would fail
+the nightly's check, whose stack has that option on, while the capture stack has it off.
+Name such a request in the spec, `tolerate_blocked = ["POST /api/ai/classify-purpose/preview"]`
+(one `"<METHOD> <path>"` string per request, the path under the stack's address with no
+query): the guard still aborts it, check mode passes the figure and names the request
+in its `ok` line, and a capture still fails, so the image is always taken where the
+request is not sent. The match is exact on the method, the stack's origin, the path, and
+an empty query; a read, a path on the guard's allowlists, or a malformed entry is
+refused when the spec is read. Use it only for a request the screen sends on its own,
+never for one a step causes, and say in the spec's comment and the caption which
+deployment the image shows.
+
 Recapture on purpose, never on a schedule, and use `MANUAL_SHOTS_ARGS="--only ..."` so a
 PR commits only the images it meant to change; why captures hours apart differ is in
 DEVELOPMENT.md, "Real screenshots".
@@ -261,9 +275,9 @@ status the caption names.
 A mock that is added from now on, and a mock that a PR looks at while it converts figures
 on the same page and deliberately keeps, ends its caption with the sentence "Drawn, not
 captured: <reason>.", naming in the reader's terms why the screen could not be captured.
-No test checks this sentence; the reviewer does. Pages on main do not follow it yet:
-`docs/manual/user-reservations.html` has one captured figure and three mocks without the
-sentence, and the next PR that converts a figure there adds it to the mocks it keeps.
+No test checks this sentence; the reviewer does. Mocks on a page where no PR has
+converted a figure yet lack it; the PR that converts a figure on such a page adds the
+sentence to the mocks it keeps.
 
 ### Pins and legends
 
