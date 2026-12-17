@@ -38,6 +38,7 @@ const INVALID_EDGE_REASON_TEXT: Record<string, string> = {
   missing_device: "device not found",
   element_to_element: "cannot connect two elements directly",
   element_edge_no_port: "element has no available port",
+  layer1_path_taken: "its Layer 1 cable is taken by another line",
 };
 
 export function invalidEdgeReasonText(reason: string): string {

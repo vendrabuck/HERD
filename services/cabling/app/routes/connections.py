@@ -18,7 +18,9 @@ from app.schemas.connection import (
     ConnectionCreate,
     ConnectionResponse,
     ConnectionsByPortResponse,
+    ConnectionUpdate,
     PaginatedConnectionResponse,
+    SharingChainResponse,
 )
 from app.services.connection_service import (
     connections_naming_port,
@@ -27,6 +29,13 @@ from app.services.connection_service import (
     delete_connection,
     get_connection,
     list_connections,
+)
+from app.services.link_sharing import (
+    INVENTORY_UNAVAILABLE_DETAIL,
+    DeviceTypesUnavailable,
+    apply_sharing,
+    shareability_refusal,
+    walk_chain,
 )
 from app.services.visible_devices import resolve_caller_visibility
 
@@ -196,7 +205,7 @@ async def create_connection_endpoint(
 
 
 @router.post("/bulk", response_model=ConnectionBulkReport)
-# Up to 200 items of up to 2,723 bytes each of ASCII by the schema's bounds, 544811
+# Up to 200 items of up to 2,745 bytes each of ASCII by the schema's bounds, 549211
 # bytes in all
 # (issue #1484): a large JSON body.
 @extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
@@ -251,4 +260,64 @@ async def delete_connection_endpoint(
             "connection_id": str(connection_id),
             "deleted_by": payload.get("username", "unknown"),
         },
+    )
+
+
+@router.patch("/{connection_id}", response_model=ConnectionResponse)
+async def update_connection_endpoint(
+    connection_id: uuid.UUID,
+    body: ConnectionUpdate,
+    payload: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Change a connection's sharing, admin only (BB-SHARE-2, BB-SHARE-4).
+
+    The whole chain of the connection changes together (``link_sharing``), and only
+    when it is the chain the body names; the answer is the connection asked for, as
+    it now is. An unknown id is 404.
+    """
+    conn = await get_connection(db, connection_id)
+    if conn is None:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    actor = payload.get("username", "unknown")
+    changed = await apply_sharing(db, conn, body.sharing, actor, expected=body.connection_ids)
+    if changed:
+        logger.info(
+            "Connection sharing changed",
+            extra={
+                "connection_id": str(connection_id),
+                "sharing": body.sharing,
+                "changed_connection_ids": [str(c) for c in changed],
+                "modified_by": actor,
+            },
+        )
+    await db.refresh(conn)
+    return conn
+
+
+@router.get("/{connection_id}/sharing-chain", response_model=SharingChainResponse)
+async def get_sharing_chain_endpoint(
+    connection_id: uuid.UUID,
+    payload: dict = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """The chain a change to this connection's sharing would act on, admin only.
+
+    Read only: the same walk and the same 422 checks as the change, with no call to
+    execution, so `shareable` true does not promise the change passes its 409 checks.
+    An unknown id is 404; inventory unable to answer is 503.
+    """
+    conn = await get_connection(db, connection_id)
+    if conn is None:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    try:
+        chain = await walk_chain(db, conn)
+    except DeviceTypesUnavailable:
+        raise HTTPException(status_code=503, detail=INVENTORY_UNAVAILABLE_DETAIL) from None
+    refusal = shareability_refusal(chain)
+    return SharingChainResponse(
+        connection_ids=chain.cable_ids,
+        end_device_ids=sorted(chain.ends, key=str),
+        shareable=refusal is None,
+        refusal=refusal,
     )

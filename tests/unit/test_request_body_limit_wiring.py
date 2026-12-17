@@ -493,6 +493,19 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "call_service POST /internal/devices/batch",
     ): ("bounded", (20000, "_INVENTORY_BATCH_CHUNK_SIZE (500) device ids")),
     (
+        "services/cabling/app/services/device_types.py",
+        "fetch_device_types",
+        "call_service POST /internal/devices/batch",
+    ): ("bounded", (20000, "INVENTORY_BATCH_MAX_IDS (500) device ids")),
+    (
+        "services/cabling/app/services/link_sharing.py",
+        "_unreleased_ports_chunk",
+        "call_service POST /internal/wiring/unreleased-ports",
+    ): (
+        "bounded",
+        (64000, "UNRELEASED_PORTS_CHUNK (40) ports, each a uuid and a name of 255 characters"),
+    ),
+    (
         "services/common/herd_common/acl.py",
         "_explicit_acl_manage_internal",
         "call_service POST /internal/check",

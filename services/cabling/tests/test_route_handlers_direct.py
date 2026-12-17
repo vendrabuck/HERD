@@ -2160,14 +2160,8 @@ async def test_fork_snapshot_skips_hop_with_null_port():
     rid = uuid.uuid4()
     async with TestSession() as db:
         topo_id, _ = await _make_parent_topology(db, canvas)
-        # This edge carries no port constraints, so resolve_canvas_wiring (S11
-        # review fix, round 2) resolves it through the BATCHED pathfind call,
-        # not the per-edge one; patch that seam instead.
-        with patch.object(
-            fork_save_service,
-            "find_all_shortest_paths_batch_async",
-            new=AsyncMock(return_value=[[doctored_path]]),
-        ):
+        # Path choice (BB-PATH-4) goes through choose_path; patch that seam.
+        with patch.object(fork_save_service, "choose_path", return_value=doctored_path):
             fork = await fork_service.create_fork(
                 db,
                 reservation_id=rid,

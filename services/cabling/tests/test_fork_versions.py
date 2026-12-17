@@ -549,8 +549,8 @@ async def test_save_archived_during_gate_window_is_refused_with_no_version(clien
 
     real_resolve = resolve_canvas_wiring
 
-    async def _archive_during_gap(db, canvas):
-        result = await real_resolve(db, canvas)
+    async def _archive_during_gap(db, canvas, **kwargs):
+        result = await real_resolve(db, canvas, **kwargs)
         async with TestSessionLocal() as other:
             fork = (
                 await other.execute(select(ReservationFork).where(ReservationFork.id == fork_id))
@@ -588,8 +588,8 @@ async def test_save_consumes_restore_marker_committed_during_gate_window(client)
 
     real_resolve = resolve_canvas_wiring
 
-    async def _restore_during_gap(db, canvas):
-        result = await real_resolve(db, canvas)
+    async def _restore_during_gap(db, canvas, **kwargs):
+        result = await real_resolve(db, canvas, **kwargs)
         async with TestSessionLocal() as other:
             fork = (
                 await other.execute(select(ReservationFork).where(ReservationFork.id == fork_id))

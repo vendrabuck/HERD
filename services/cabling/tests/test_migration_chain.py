@@ -59,13 +59,16 @@ def test_chain_is_linear_and_walks_to_base():
     )
 
 
-def test_head_is_0015_topology_revision():
-    """The current head is 0015 (issue #1813's topologies.revision, the save
-    precondition), which follows 0014 (issue #1348's convergence of an upgraded
-    schema on the one the models build), 0013 (the device-node-allowlist scrub), and
-    0012 (issue #758's route_key String(400) to Text widen)."""
+def test_head_is_0017_fork_version_link_paths():
+    """The current head is 0017 (ADR 0019 phase 1's fork_versions.link_paths), which
+    follows 0016 (connections.sharing), 0015 (issue #1813's topologies.revision, the
+    save precondition), 0014 (issue #1348's convergence of an upgraded schema on the
+    one the models build), 0013 (the device-node-allowlist scrub), and 0012 (issue
+    #758's route_key String(400) to Text widen)."""
     script = _script_directory()
-    assert script.get_heads() == ["0015"]
+    assert script.get_heads() == ["0017"]
+    assert script.get_revision("0017").down_revision == "0016"
+    assert script.get_revision("0016").down_revision == "0015"
     head = script.get_revision("0015")
     assert head.down_revision == "0014"
     converge = script.get_revision("0014")

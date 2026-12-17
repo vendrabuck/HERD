@@ -29,6 +29,14 @@
       "/connections/{connection_id}"
     ],
     [
+      "PATCH",
+      "/connections/{connection_id}"
+    ],
+    [
+      "GET",
+      "/connections/{connection_id}/sharing-chain"
+    ],
+    [
       "GET",
       "/fabric/internal"
     ],
@@ -79,6 +87,10 @@
     [
       "POST",
       "/internal/forks/{reservation_id}/versions/{version_id}/restore"
+    ],
+    [
+      "GET",
+      "/internal/protected-ports"
     ],
     [
       "POST",
@@ -280,7 +292,8 @@
         "device_b_id": "string",
         "notes": "anyOf",
         "port_a": "string",
-        "port_b": "string"
+        "port_b": "string",
+        "sharing": "string"
       },
       "required": [
         "device_a_id",
@@ -302,6 +315,7 @@
         "notes": "anyOf",
         "port_a": "string",
         "port_b": "string",
+        "sharing": "string",
         "updated_at": "anyOf"
       },
       "required": [
@@ -314,6 +328,17 @@
         "notes",
         "port_a",
         "port_b"
+      ],
+      "type": "object"
+    },
+    "ConnectionUpdate": {
+      "properties": {
+        "connection_ids": "array",
+        "sharing": "string"
+      },
+      "required": [
+        "connection_ids",
+        "sharing"
       ],
       "type": "object"
     },
@@ -781,6 +806,26 @@
       ],
       "type": "object"
     },
+    "ProtectedPortsEntry": {
+      "properties": {
+        "device_id": "string",
+        "ports": "array"
+      },
+      "required": [
+        "device_id",
+        "ports"
+      ],
+      "type": "object"
+    },
+    "ProtectedPortsResponse": {
+      "properties": {
+        "devices": "array"
+      },
+      "required": [
+        "devices"
+      ],
+      "type": "object"
+    },
     "RowResult": {
       "properties": {
         "action": "string",
@@ -791,6 +836,20 @@
       "required": [
         "action",
         "row"
+      ],
+      "type": "object"
+    },
+    "SharingChainResponse": {
+      "properties": {
+        "connection_ids": "array",
+        "end_device_ids": "array",
+        "refusal": "anyOf",
+        "shareable": "boolean"
+      },
+      "required": [
+        "connection_ids",
+        "end_device_ids",
+        "shareable"
       ],
       "type": "object"
     },

@@ -11,6 +11,9 @@ class Settings(HerdBaseSettings):
     internal_api_token: str = ""
     reservations_service_url: str = "http://reservations:8000"
     inventory_service_url: str = "http://inventory:8000"
+    # ADR 0019 phase 1: cabling's one client to execution, the unreleased-ports read
+    # a change to `shared` makes (BB-SHARE-2).
+    execution_service_url: str = "http://execution:8000"
     # When true, a connection is rejected if its two devices belong to device
     # groups that share none (cross-lab cabling). Enforced at create time only;
     # existing connections are never re-validated. See docs/GAPS.md.
