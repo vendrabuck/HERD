@@ -1404,28 +1404,21 @@ async def settle_teardown_removal_if_number_held(
     the number its removal would name, that of the allocation the teardown read the row
     on (None when the allocation does not resolve).
 
-    True when the row, read under the lock, is still FAILED and an ACTIVE membership on
-    its (switch, port), of any reservation, sits on an ACTIVE allocation holding
-    `vlan_id` (port_holds_number_live, the check the lost join's undo and the retry's
-    supersession of a landed add's removal make). The row is then settled RELEASED with
-    no driver call if it is still FAILED on the allocation the teardown read
-    (release_l2_membership with that allocation and no driver call, which also clears
-    its claim); a row moved onto another allocation since is left as it stands, unparked
-    and not removed. False, with nothing written, when `vlan_id` is None (a row with no
-    resolvable number is never settled here), when the row is no longer FAILED (the
-    park then answers it as it is, and the teardown drives nothing for it), and when no
-    such membership exists. A membership on the port in another number does not count:
-    the ordinary rule of WIRE-LEDGER-16 is not applied to the teardown's rows. The
-    check and the removal the teardown drives after it are two steps, as in the undo.
+    True when an ACTIVE membership on the row's (switch, port), of any reservation,
+    sits on an ACTIVE allocation holding `vlan_id` (port_holds_number_live, the check
+    the lost join's undo and the retry's supersession of a landed add's removal make).
+    The row is then released with no driver call if, read under its lock, it is still
+    FAILED on the allocation the teardown read (release_l2_membership with that
+    allocation and no driver call, which also clears its claim); otherwise (moved onto
+    another allocation, or no longer FAILED) nothing is written and the row is left as
+    it stands. Either way the caller neither parks nor removes it. False, with nothing
+    written, when `vlan_id` is None (a row with no resolvable number is never settled
+    here) and when no such membership exists. A membership on the port in another
+    number does not count: the ordinary rule of WIRE-LEDGER-16 is not applied to the
+    teardown's rows. The check and the removal the teardown drives after a False are
+    two steps, as in the undo.
     """
     if vlan_id is None:
-        return False
-    status = (
-        await db.execute(
-            select(L2PortAssignment.status).where(L2PortAssignment.id == row.id).with_for_update()
-        )
-    ).scalar_one_or_none()
-    if status != "FAILED":
         return False
     if not await port_holds_number_live(db, row.switch_device_id, row.port, vlan_id):
         return False
