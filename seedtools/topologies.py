@@ -2,6 +2,8 @@
 and the 50-valid / 10-invalid demo topology seed.
 """
 
+import math
+
 import httpx
 
 from .catalog import INVALID_TOPOLOGY_TARGET, VALID_TOPOLOGY_TARGET
@@ -113,7 +115,7 @@ def build_canvas(
     DeviceNode instead of its blank default node. A node whose device id is None
     (or missing from the lookup) emits an empty- or thin-data node, still typed
     "deviceNode"; a None slot intentionally forces missing_device on any edge
-    touching it.
+    touching it. Each edge is built by `layer_edge`.
     """
     device_lookup = device_lookup or {}
     nodes: list[dict] = []
@@ -140,17 +142,58 @@ def build_canvas(
                 }
         nodes.append(node)
 
-    edge_list: list[dict] = []
-    for j, (source, target, layer) in enumerate(edges):
-        edge_list.append(
-            {
-                "id": f"e{j}",
-                "source": f"n{source}",
-                "target": f"n{target}",
-                "data": {"layer": layer, "isProposal": False},
-            }
-        )
+    edge_list = [
+        layer_edge(f"e{j}", nodes[source], nodes[target], layer)
+        for j, (source, target, layer) in enumerate(edges)
+    ]
     return {"nodes": nodes, "edges": edge_list}
+
+
+def facing_handles(source: dict, target: dict) -> tuple[str, str]:
+    """The handles of a line between two device nodes, each on the side facing the
+    other: the editor's `facingHandles` (frontend/src/lib/canvasConnect.ts), which
+    Connect selected uses. It compares the nodes' centres; a node the editor has not
+    measured has the nominal size, so between two such nodes the centres differ by
+    their positions. A position that is not an object with numeric `x` and `y` reads
+    as the origin, as the editor draws it (`canvasPosition`). A larger horizontal than
+    vertical distance picks the right and left sides, otherwise (a tie included) the
+    bottom and top."""
+    (sx, sy), (tx, ty) = _drawn_position(source), _drawn_position(target)
+    dx, dy = tx - sx, ty - sy
+    if abs(dx) > abs(dy):
+        return ("right", "left") if dx > 0 else ("left", "right")
+    return ("bottom", "top") if dy >= 0 else ("top", "bottom")
+
+
+def _drawn_position(node: dict) -> tuple[float, float]:
+    at = node.get("position")
+    if isinstance(at, dict):
+        x, y = at.get("x"), at.get("y")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y)):
+            if math.isfinite(x) and math.isfinite(y):
+                return float(x), float(y)
+    return 0.0, 0.0
+
+
+def layer_edge(edge_id: str, source: dict, target: dict, layer: str) -> dict:
+    """A line between two device nodes in the shape the editor gives a line a user
+    draws: type `layerEdge` (without it React Flow draws a plain grey line with no
+    layer badge and no hop label), a source and a target handle (here the facing
+    ones Connect selected picks, `facing_handles`; with none, React Flow starts both
+    ends at the top handle), and `data` holding the layer and `pathValid: None`,
+    which the editor replaces with the pathfind answer once the canvas is open. It
+    names no port, as the seed's lines never did, so the line is judged by its device
+    pair."""
+    source_handle, target_handle = facing_handles(source, target)
+    return {
+        "id": edge_id,
+        "source": source["id"],
+        "target": target["id"],
+        "sourceHandle": source_handle,
+        "targetHandle": target_handle,
+        "type": "layerEdge",
+        "data": {"layer": layer, "pathValid": None},
+    }
 
 
 def _chain_edges(n: int, layer: str) -> list[tuple[int, int, str]]:

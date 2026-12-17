@@ -2435,9 +2435,13 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
   for the canvas as loaded, and flushed when the page closes; a read-only fork never
-  autosaves. \
-  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`) \
-  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`)
+  autosaves. Opening live edit writes nothing: the path answer the editor stores on each
+  line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
+  edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
+  other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
+  the path answers included. \
+  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
+  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed, renders
   read-only. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \

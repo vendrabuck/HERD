@@ -228,6 +228,14 @@ The Traefik command attaches the `security-headers@file` middleware to the HTTPS
 
 Remedy: fix the file, check it with `uv run --frozen pytest tests/unit/test_gateway_security_headers.py`, which reads it as YAML and pins every value in it, then recreate Traefik (`docker compose up -d --no-deps --force-recreate traefik`): the file is a single-file bind mount, so a fix that replaces it (a git checkout, or an editor that saves by renaming) does not reach the running container. `curl -s http://127.0.0.1:8080/api/http/routers` (the loopback-only dashboard port) lists each router with its status.
 
+### A large or slow upload fails after 60 seconds
+
+Symptom: a request that sends a large body (an upload over a slow link, a script that streams its body) ends after about 60 seconds, while the client is still sending, in a `504 Gateway Timeout` or a `499` from the gateway, and the service behind it receives a body that stops short. Traefik v3 reads a whole request, body included, under a `readTimeout` of 60 seconds by default, and the gateway before issue #2040 did not set it. A slow ANSWER is not cut: a request that arrives in full and then waits minutes for its response is not affected (answers of 130 and 320 seconds were measured, over HTTP/1.1 and HTTP/2).
+
+Since issue #2040 the Traefik command in `docker-compose.yml` sets `--entryPoints.websecure.transport.respondingTimeouts.readTimeout=300s` (OPS-GUARD-20), so a body has 300 seconds to arrive: the largest body a route takes at its defaults, 26,476,544 bytes, needs a link of 706 kbit/s or faster. A body still arriving after 300 seconds is cut the same way; the value is finite on purpose, so a slow client cannot hold a request read open for ever.
+
+Remedy: a Traefik container created before the flag keeps the old value, because Traefik reads its command line only at start and a restart reuses the container's old command. Recreate it, never restart it: `docker compose up -d --no-deps --force-recreate traefik`. To check, `docker inspect <traefik container> --format '{{json .Config.Cmd}}'` lists the flag when the container has it.
+
 ### Login succeeds but every API call returns 401
 
 Either:
