@@ -52,6 +52,10 @@ CLASSIFICATION = {
     "ValidatePackageRequest.package_b64": (NOT_STORED, "decoded and validated in a sandbox"),
     "ValidatePackageRequest.filename": (NOT_STORED, "its suffix picks the archive format"),
     "ValidatePackageRequest.connection_type": (FIXED_SET, "SUPPORTED_CONNECTION_TYPES"),
+    "WiringPortRef.port": (
+        COMPARED_WITH_TEXT,
+        "l1_connection_assignments.port_a and port_b, l2_port_assignments.port",
+    ),
     "GET /runs query status": (COMPARED_WITH_TEXT, "execution_runs.status"),
     "GET /device-health query last_status": (
         COMPARED_WITH_TEXT,

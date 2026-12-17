@@ -427,7 +427,7 @@ def test_the_largest_bulk_connection_create_is_over_the_default():
     )
     body = ConnectionBulkCreate(items=[item] * 200)
     size = len(json.dumps(body.model_dump(mode="json"), separators=(",", ":")))
-    assert size == 544_811
+    assert size == 549_211
     assert size > LIMIT
 
 

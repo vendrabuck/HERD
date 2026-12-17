@@ -313,8 +313,8 @@ async def test_save_route_consumes_restore_committed_in_the_gap_live_pg(session_
     reservation_id, fork_id, v1_id = await _make_fork_with_v1(session_factory)
     real_resolve = resolve_canvas_wiring
 
-    async def _restore_during_gap(db, canvas):
-        result = await real_resolve(db, canvas)
+    async def _restore_during_gap(db, canvas, **kwargs):
+        result = await real_resolve(db, canvas, **kwargs)
         async with session_factory() as other:
             fork = (
                 await other.execute(select(ReservationFork).where(ReservationFork.id == fork_id))
@@ -361,8 +361,8 @@ async def test_save_route_refuses_archived_in_the_gap_live_pg(session_factory, p
     reservation_id, fork_id, _v1_id = await _make_fork_with_v1(session_factory)
     real_resolve = resolve_canvas_wiring
 
-    async def _archive_during_gap(db, canvas):
-        result = await real_resolve(db, canvas)
+    async def _archive_during_gap(db, canvas, **kwargs):
+        result = await real_resolve(db, canvas, **kwargs)
         async with session_factory() as other:
             fork = (
                 await other.execute(select(ReservationFork).where(ReservationFork.id == fork_id))

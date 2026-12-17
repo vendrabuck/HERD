@@ -10,7 +10,8 @@ pass by default. A test passes the stub to the function it calls (an entry point
 `reader=` keyword, or a layer's reader argument), so no test names the module a read
 is written in, and moving a layer to another module changes no test.
 
-One keyword per kind of read, each a table:
+One keyword per kind of read, each a table (`protected_ports` is keyed by one device
+id although a read names many, see `read_protected_ports`):
 
 - a mapping from the key the code passes (a device, template, hypervisor, or secret
   id, or a reservation id for `fork_intents`) to the answer; a key the mapping does
@@ -68,6 +69,7 @@ class StubUpstreamReader(UpstreamReader):
         secrets=None,
         fork_intents=None,
         recipe_holds=None,
+        protected_ports=None,
         client=None,
     ):
         super().__init__(client)
@@ -79,6 +81,7 @@ class StubUpstreamReader(UpstreamReader):
             "secret_value": secrets,
             "fork_intent": fork_intents,
             "recipe_hold": recipe_holds,
+            "protected_ports": protected_ports,
         }
         self.reads: list[tuple[str, str]] = []
         # The last answer given per (kind, key), shared with every fresh() copy.
@@ -95,6 +98,7 @@ class StubUpstreamReader(UpstreamReader):
             "secrets": self._tables["secret_value"],
             "fork_intents": self._tables["fork_intent"],
             "recipe_holds": self._tables["recipe_hold"],
+            "protected_ports": self._tables["protected_ports"],
         }
         unknown = set(tables) - set(current)
         if unknown:
@@ -174,3 +178,20 @@ class StubUpstreamReader(UpstreamReader):
 
     async def read_fork_intent(self, reservation_id: str):
         return await self._answer("fork_intent", reservation_id, super().read_fork_intent)
+
+    async def read_protected_ports(self, device_ids: list[str]) -> dict[str, frozenset[str]]:
+        """One protected-port read of `device_ids`, recorded as one read whose key is
+        the tuple of ids. The `protected_ports` table answers PER DEVICE: a mapping or
+        callable from one device id to its protected port names (or an exception, which
+        fails the whole read), so a key the mapping does not hold raises
+        `UnstubbedRead`. With no table the real read runs, which the suite's autouse
+        `_cabling_protects_no_port` answers with nothing protected."""
+        key = tuple(device_ids)
+        self.reads.append(("protected_ports", key))
+        if self._tables["protected_ports"] is None:
+            return await super().read_protected_ports(device_ids)
+        answer = {}
+        for device_id in device_ids:
+            answer[device_id] = frozenset(await self._lookup("protected_ports", device_id))
+        self.last_answers[("protected_ports", key)] = answer
+        return answer

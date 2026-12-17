@@ -72,6 +72,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._port_clearance import cleared
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -408,6 +409,7 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
                     None,
                     retry_row_id=row_id,
                     claims=claims,
+                    clearance=cleared(action, SWITCH_ID, PORT_A, PORT_B),
                 )
         elif layer == "l2":
             async with TestSessionLocal() as s:
@@ -427,6 +429,7 @@ async def _apply_one(layer: str, direction: str, row_id, claims, *, flip_to=None
                     va,
                     retry_row_id=row_id,
                     claims=claims,
+                    clearance=cleared(action, SWITCH_ID, L2_PORT),
                 )
         else:
             stack.enter_context(

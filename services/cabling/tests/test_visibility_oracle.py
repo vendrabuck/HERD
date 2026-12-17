@@ -37,7 +37,7 @@ from app.routes.connections import list_connections_endpoint
 from app.routes.pathfind import pathfind_batch_endpoint, pathfind_endpoint
 from app.routes.topologies import validate_topology
 from app.schemas.pathfind import PathfindBatchRequest, PathfindRequest
-from app.services import l3_validation, visible_devices
+from app.services import fork_save_service, l3_validation, visible_devices
 from app.services.bulk_service import import_topologies, parse_csv_topologies
 from app.services.visible_devices import VisibleDevicesUnavailableError
 from fastapi import HTTPException
@@ -67,6 +67,18 @@ async def setup_db():
     yield
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.fixture(autouse=True)
+def _device_types(monkeypatch):
+    """Validation places the canvas's links as an activation would (BB-PATH-3); the
+    a-b edge rides both a-sw and sw-b, so it asks inventory which devices are Layer 1
+    switches. None of these is one."""
+
+    async def _types(device_ids):
+        return {d: "Layer 3 Switch" if d == HIDDEN_SWITCH else "Server" for d in device_ids}
+
+    monkeypatch.setattr(fork_save_service, "fetch_device_types", _types)
 
 
 async def _seed_chain(db):

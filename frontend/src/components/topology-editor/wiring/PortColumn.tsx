@@ -17,8 +17,14 @@ export type Side = "source" | "target";
 // a small tag. "session-wired" (used earlier in THIS dialog session) and
 // "canvas-wired" (already connected to the counterpart by an existing
 // canvas edge, review item 8) both block interaction and render the same
-// WIRED tag; only the tooltip/error text distinguishes them.
-export type PortStatus = "free" | "session-wired" | "canvas-wired";
+// WIRED tag; only the tooltip/error text distinguishes them. "backbone" (ADR
+// 0019 BB-PROT-6) is a port at an end of a shared connection between switches:
+// tagged backbone, for every role, and never chosen in this column as the end
+// of a drawn link.
+export type PortStatus = "free" | "session-wired" | "canvas-wired" | "backbone";
+
+export const BACKBONE_PORT_TITLE =
+  "A backbone port: a shared link between switches uses it, so no drawn link can end on it";
 
 export interface PortRowVisual {
   status: PortStatus;
@@ -121,7 +127,9 @@ function PortRowImpl({
           ? "Already has a line in this session"
           : visual.status === "canvas-wired"
             ? "already connected on the canvas"
-            : undefined
+            : visual.status === "backbone"
+              ? BACKBONE_PORT_TITLE
+              : undefined
       }
     >
       <span
@@ -140,6 +148,9 @@ function PortRowImpl({
       )}
       {(visual.status === "session-wired" || visual.status === "canvas-wired") && (
         <span className="text-[10px] uppercase text-gray-400 shrink-0">WIRED</span>
+      )}
+      {visual.status === "backbone" && (
+        <span className="text-[10px] uppercase text-gray-500 shrink-0">backbone</span>
       )}
     </div>
   );

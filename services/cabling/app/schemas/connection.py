@@ -1,9 +1,13 @@
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from herd_common.column_text import ColumnText
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+# BB-SHARE-1 to BB-SHARE-4 (ADR 0019 phase 1). Omitted, a create is `exclusive`.
+Sharing = Literal["exclusive", "shared"]
 
 
 class ConnectionCreate(BaseModel):
@@ -15,6 +19,19 @@ class ConnectionCreate(BaseModel):
     # to an enum is a separate behavior change (see #130).
     connection_type: ColumnText = Field(default="ethernet", max_length=50)
     notes: ColumnText | None = Field(default=None, max_length=2000)
+    sharing: Sharing = "exclusive"
+
+
+class ConnectionUpdate(BaseModel):
+    """PATCH /connections/{id}. `sharing` changes the whole chain of the connection
+    together (BB-SHARE-2, BB-SHARE-4). `connection_ids` names that chain as the caller
+    confirmed it (the ids `GET /connections/{id}/sharing-chain` answers, in any order);
+    a chain with other cables is refused with 409."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sharing: Sharing
+    connection_ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
 
 
 class ConnectionResponse(BaseModel):
@@ -25,6 +42,7 @@ class ConnectionResponse(BaseModel):
     port_b: str
     connection_type: str
     notes: str | None
+    sharing: Sharing = "exclusive"
     created_by: str
     created_at: datetime
     modified_by: str | None = None
@@ -70,3 +88,25 @@ class ConnectionBulkReport(BaseModel):
     created: int
     rejected: int
     rows: list[ConnectionBulkRowResult]
+
+
+class SharingChainResponse(BaseModel):
+    """GET /connections/{id}/sharing-chain: the cables a change to the connection's
+    sharing would act on, and whether the chain may be made `shared`."""
+
+    connection_ids: UUIDStrList
+    end_device_ids: UUIDStrList
+    shareable: bool
+    refusal: dict | None = None
+
+
+class ProtectedPortsEntry(BaseModel):
+    device_id: UUIDStr
+    ports: list[str]
+
+
+class ProtectedPortsResponse(BaseModel):
+    """GET /internal/protected-ports (BB-PROT-1, phase 1): per device asked for, in
+    the order first asked, the ports that are an end of a `shared` connection."""
+
+    devices: list[ProtectedPortsEntry]

@@ -171,7 +171,16 @@ def _driver(fail_actions, on_first_fail=None):
     """
     state = {"fired": False}
 
-    async def _run(driver_path, action, context, password_keys, method_kwargs=None, *, device_id):
+    async def _run(
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=None,
+        *,
+        device_id,
+        clearance=None,
+    ):
         if action not in fail_actions:
             return True, 1, None, {"success": True, "output": {"result": True}}
         if on_first_fail is not None and not state["fired"]:

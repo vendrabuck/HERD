@@ -96,6 +96,7 @@ export function connectionFixture(
     port_b: otherPortName,
     connection_type: "L1",
     notes: null,
+    sharing: "exclusive",
     created_by: "u",
     created_at: "2026-01-01T00:00:00Z",
     modified_by: null,

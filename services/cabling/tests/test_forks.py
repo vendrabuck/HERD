@@ -1,5 +1,6 @@
 """Unit tests for the fork-on-activation models and POST /internal/forks (issue #25)."""
 
+import asyncio
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -1534,8 +1535,17 @@ async def test_save_fork_resolves_multi_hop_path(client):
 
 
 @pytest.mark.asyncio
-async def test_save_fork_dedups_shared_hop(client):
-    """Two canvas edges sharing the A-P hop build that cable once, not twice."""
+async def test_save_fork_dedups_shared_hop(client, monkeypatch):
+    """Two canvas edges sharing the A-P hop build that cable once, not twice.
+
+    A and P have no Layer 1 switch, so BB-PATH-3 lets the two pairs share the cable;
+    it reads their types from inventory, stood in for here."""
+    from app.services import fork_save_service
+
+    async def _no_layer1(device_ids):
+        return {device_id: None for device_id in device_ids}
+
+    monkeypatch.setattr(fork_save_service, "fetch_device_types", _no_layer1)
     a, p, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await _make_physical(a, "a0", p, "p1")  # shared first hop
     await _make_physical(p, "p2", b, "b0")
@@ -3029,11 +3039,11 @@ async def test_resolve_canvas_wiring_valid_attachment_still_counted():
 
 
 @pytest.mark.asyncio
-async def test_resolve_canvas_wiring_batches_unconstrained_edges_into_one_call():
-    """S11 review fix, round 2: a 3-edge canvas with no port constraints on any
-    edge makes exactly ONE find_all_shortest_paths_batch_async call (not three
-    find_all_shortest_paths_async calls), and still resolves all three hops."""
-    from unittest.mock import AsyncMock, patch
+async def test_resolve_canvas_wiring_without_a_fork_chooses_in_one_thread_hop():
+    """S11 review fix, round 2, kept by BB-PATH-4: with no fork context (validation)
+    a 3-edge canvas leaves the event loop exactly once for all its path choices,
+    not once per edge, and still resolves all three hops."""
+    from unittest.mock import patch
 
     from app.services import fork_save_service
 
@@ -3043,26 +3053,17 @@ async def test_resolve_canvas_wiring_batches_unconstrained_edges_into_one_call()
     await _make_physical(c, "c1", d, "d0")
     canvas = _canvas([a, b, c, d], [(0, 1), (1, 2), (2, 3)])
 
-    real_batch = fork_save_service.find_all_shortest_paths_batch_async
-    batch_calls: list[list[tuple[uuid.UUID, uuid.UUID]]] = []
+    real_to_thread = asyncio.to_thread
+    hops: list[object] = []
 
-    async def _counting_batch(graph, pairs):
-        batch_calls.append(list(pairs))
-        return await real_batch(graph, pairs)
+    async def _counting_to_thread(func, /, *args, **kwargs):
+        hops.append(func)
+        return await real_to_thread(func, *args, **kwargs)
 
     async with TestSessionLocal() as db:
-        with (
-            patch.object(
-                fork_save_service, "find_all_shortest_paths_batch_async", new=_counting_batch
-            ),
-            patch.object(
-                fork_save_service, "find_all_shortest_paths_async", new=AsyncMock()
-            ) as per_edge_mock,
-        ):
+        with patch.object(fork_save_service.asyncio, "to_thread", new=_counting_to_thread):
             resolution = await resolve_canvas_wiring(db, canvas)
-    assert len(batch_calls) == 1
-    assert len(batch_calls[0]) == 3
-    per_edge_mock.assert_not_awaited()
+    assert len(hops) == 1
     assert len(resolution.specs) == 3
 
 

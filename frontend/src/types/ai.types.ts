@@ -200,9 +200,10 @@ export interface AICommitResponse {
 // created) rejected, named by the proposal's ROLES rather than node or
 // device ids, which mean nothing to the user. `reason` mirrors cabling's
 // InvalidEdge.reason vocabulary (services/cabling/app/schemas/topology.py):
-// currently `missing_device`, `no_path`, `element_to_element`, or
-// `element_edge_no_port`, though only `no_path` and `missing_device` can
-// occur for an AI-committed canvas in practice.
+// currently `missing_device`, `no_path`, `element_to_element`,
+// `element_edge_no_port`, or `layer1_path_taken`, though only `no_path`,
+// `missing_device`, and `layer1_path_taken` can occur for an AI-committed
+// canvas in practice.
 export interface AICommitInvalidEdge {
   edge_id: string;
   source_role: string;

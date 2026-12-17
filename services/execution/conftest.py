@@ -7,6 +7,7 @@ os.environ["INTERNAL_API_TOKEN"] = "test-token"
 
 import gc  # noqa: E402
 import tempfile  # noqa: E402
+import uuid  # noqa: E402
 
 import jsonschema  # noqa: E402
 import pytest  # noqa: E402
@@ -15,6 +16,36 @@ from herd_common import device_config  # noqa: E402
 # The prefix of the driver package directories the tests make themselves; they are
 # the one thing a test may leave in its private temp root.
 DRIVER_DIR_PREFIX = "herd_test_driver_"
+
+
+@pytest.fixture(autouse=True)
+def _cabling_protects_no_port(monkeypatch):
+    """Every test's protected-port read (ADR 0019, BB-PROT-5) answers that no port of
+    any device asked is protected, without a request to cabling.
+
+    The read is `app.services.wiring.upstream.fetch_protected_ports`, which every
+    wiring apply and every manual port action now makes before it drives a port; a test
+    written before it, or one whose subject is not protection, would otherwise send a
+    request to a cabling that is not there and see the read fail closed. Replaced here,
+    at the one name both readers look up, so the answer is the same through an
+    UpstreamReader (`read_protected_ports`) and through `run_driver_action`. A test of
+    protection replaces the name again (its own `monkeypatch.setattr` runs after this
+    fixture), or stubs the reader's `protected_ports` table; a test of the fetcher
+    itself calls the function object it imported, which this fixture does not touch.
+    Returns the answer function, so a test can count or inspect the reads.
+    """
+    from app.services.wiring import upstream
+
+    asked: list[list[str]] = []
+
+    async def nothing_protected(device_ids, client=None):
+        ids = [str(uuid.UUID(str(d))) for d in device_ids]
+        asked.append(ids)
+        return {device_id: frozenset() for device_id in ids}
+
+    nothing_protected.asked = asked
+    monkeypatch.setattr(upstream, "fetch_protected_ports", nothing_protected)
+    return nothing_protected
 
 
 @pytest.fixture(autouse=True)

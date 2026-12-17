@@ -101,7 +101,8 @@ _ROUTE_FIELD = (
 )
 COLUMN_EXEMPTIONS = {
     "connections.created_by": _FROM_TOKEN,
-    "connections.modified_by": "written by no route today",
+    "connections.modified_by": _FROM_TOKEN,
+    "connections.sharing": "one of the two fixed values a Literal admits, exclusive or shared",
     "topologies.owner_name": _FROM_TOKEN,
     "topology_templates.owner_name": _FROM_TOKEN,
     "topology_versions.author_name": _FROM_TOKEN,

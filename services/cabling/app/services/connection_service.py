@@ -7,9 +7,15 @@ from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.connection import Connection
+from app.models.connection import SHARING_SHARED, Connection
 from app.schemas.connection import ConnectionBulkReport, ConnectionBulkRowResult, ConnectionCreate
 from app.services.device_group_guard import DeviceNotFoundError, fetch_device_group_ids
+from app.services.link_sharing import (
+    CHAIN_CHANGED_MESSAGE,
+    apply_sharing,
+    check_delete,
+    check_new_exclusive_cables,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +41,8 @@ _DEVICE_NOT_FOUND = _NotFoundMarker()
 # batch of many rows sharing a small set of devices pay for each device's
 # inventory lookup once instead of once per row. See create_connections_bulk.
 GroupCache = dict[uuid.UUID, set[str] | None | _NotFoundMarker]
+
+BULK_SHARED_REFUSAL = "A shared connection cannot be created in bulk; create it on its own"
 
 
 async def _cached_fetch_group_ids(
@@ -184,13 +192,17 @@ async def _validate_connection_row(
 
 
 def _build_connection(body: ConnectionCreate, created_by: str) -> Connection:
+    # The id is set here, not at insert, so the sharing checks can name the cable
+    # before it is in the session.
     return Connection(
+        id=uuid.uuid4(),
         device_a_id=body.device_a_id,
         port_a=body.port_a,
         device_b_id=body.device_b_id,
         port_b=body.port_b,
         connection_type=body.connection_type,
         notes=body.notes,
+        sharing=body.sharing,
         created_by=created_by,
     )
 
@@ -201,10 +213,34 @@ async def create_connection(
     created_by: str,
     bearer_token: str | None = None,
 ) -> Connection:
+    """Create one connection. A `shared` create (BB-SHARE-2) has its chain checked and
+    made shared by ``link_sharing.apply_sharing``, which adds the new cable only once
+    every check passed and commits; a refusal writes nothing. An `exclusive` create
+    that would join a shared chain is refused with 409 (``check_new_exclusive_cables``),
+    and writes nothing."""
     await _validate_connection_row(body, bearer_token)
     conn = _build_connection(body, created_by)
-    db.add(conn)
-    await db.commit()
+    if body.sharing == SHARING_SHARED:
+        try:
+            await apply_sharing(db, conn, SHARING_SHARED, created_by, creating=True)
+        except BaseException:
+            await db.rollback()
+            raise
+    else:
+        (verdict,) = await check_new_exclusive_cables(db, [conn])
+        if verdict is not None:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "sharing_chain_changed"
+                    if verdict == CHAIN_CHANGED_MESSAGE
+                    else "sharing_chain_joined",
+                    "message": verdict,
+                },
+            )
+        db.add(conn)
+        await db.commit()
     await db.refresh(conn)
     return conn
 
@@ -252,15 +288,38 @@ async def create_connections_bulk(
     outcomes: list[tuple[int, str, Connection | None, str | None]] = []
     pending: list[Connection] = []
     for index, item in enumerate(items):
+        if item.sharing == SHARING_SHARED:
+            # BB-SHARE-2 acts on a whole chain and calls execution; it is one
+            # connection at a time, through POST /connections.
+            outcomes.append((index, "rejected", None, BULK_SHARED_REFUSAL))
+            continue
         try:
             await _validate_connection_row(item, bearer_token, group_cache)
         except HTTPException as exc:
             outcomes.append((index, "rejected", None, str(exc.detail)))
             continue
         conn = _build_connection(item, created_by)
-        db.add(conn)
         pending.append(conn)
         outcomes.append((index, "created", conn, None))
+
+    # BB-SHARE-2: no row may join a shared chain; checked for the valid rows together,
+    # one inventory read, and the writes key held to the commit.
+    if pending:
+        verdicts = dict(
+            zip(
+                (conn.id for conn in pending),
+                await check_new_exclusive_cables(db, pending),
+                strict=True,
+            )
+        )
+        outcomes = [
+            (index, "rejected", None, verdicts[conn.id])
+            if conn is not None and verdicts[conn.id] is not None
+            else (index, row_status, conn, error)
+            for index, row_status, conn, error in outcomes
+        ]
+        pending = [conn for conn in pending if verdicts[conn.id] is None]
+        db.add_all(pending)
 
     if pending:
         await db.commit()
@@ -348,9 +407,17 @@ async def get_connection(db: AsyncSession, connection_id: uuid.UUID) -> Connecti
 
 
 async def delete_connection(db: AsyncSession, connection_id: uuid.UUID) -> bool:
+    """Delete one connection; False when there is none. A `shared` cable whose chain
+    holds more than one cable is refused with 409, and so is a cable whose sharing
+    changed while the delete was checked (``link_sharing.check_delete``)."""
     conn = await db.get(Connection, connection_id)
     if conn is None:
         return False
+    try:
+        await check_delete(db, conn)
+    except BaseException:
+        await db.rollback()
+        raise
     await db.delete(conn)
     await db.commit()
     return True

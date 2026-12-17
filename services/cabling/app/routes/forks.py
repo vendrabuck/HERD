@@ -20,6 +20,7 @@ from herd_common.validation_errors import (
 )
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.database import get_db
@@ -64,14 +65,19 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_save_service import (
+    LINKS_UNWIREABLE_MESSAGE,
+    PATH_CHOICE_ATTEMPTS,
+    RestartPathChoice,
     WireSpec,
     assert_endpoints_are_members,
     gate_l3_intent,
     l3_intent_changed,
+    load_fork_path_inputs,
     prune_fork_devices,
     resolve_canvas_wiring,
     save_fork,
     touched_devices_from_specs,
+    unwireable_as_invalid_edges,
     wired_ports_from_specs,
 )
 from app.services.fork_service import create_fork
@@ -91,6 +97,12 @@ EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL = (
     "The stored draft cannot be read and this fork holds wiring; restore a saved "
     "version, or rebuild the canvas, before saving a canvas with no nodes"
 )
+
+
+# Only path choice and prune read `fork_versions.link_paths`, which every version
+# stores and which grows with the fork's links; the fork reads here answer canvases
+# and summaries, so they leave it unloaded.
+_WITHOUT_LINK_PATHS = defer(ForkVersion.link_paths)
 
 
 async def _saved_canvas_in_its_place(latest: ForkVersion | None) -> dict | None:
@@ -113,11 +125,12 @@ async def _answered_draft(fork: ReservationFork, latest: ForkVersion | None) -> 
 
 async def _latest_fork_version(db: AsyncSession, fork: ReservationFork) -> ForkVersion | None:
     """The fork's version with the highest number, the one the fork read answers in
-    place of a draft without the shape."""
+    place of a draft without the shape. Its stored link paths are not loaded."""
     return (
         (
             await db.execute(
                 select(ForkVersion)
+                .options(_WITHOUT_LINK_PATHS)
                 .where(ForkVersion.fork_id == fork.id)
                 .order_by(ForkVersion.version_number.desc())
                 .limit(1)
@@ -204,7 +217,7 @@ async def _load_fork(
 async def _load_fork_version(
     db: AsyncSession, fork_id: uuid.UUID, version_id: uuid.UUID
 ) -> ForkVersion:
-    version = await db.get(ForkVersion, version_id)
+    version = await db.get(ForkVersion, version_id, options=[_WITHOUT_LINK_PATHS])
     if version is None or version.fork_id != fork_id:
         raise HTTPException(status_code=404, detail="Version not found")
     return version
@@ -530,6 +543,7 @@ async def get_fork_internal(
         (
             await db.execute(
                 select(ForkVersion)
+                .options(_WITHOUT_LINK_PATHS)
                 .where(ForkVersion.fork_id == fork.id)
                 .order_by(ForkVersion.version_number.desc())
             )
@@ -803,9 +817,16 @@ async def save_fork_internal(
     the parsed intent against the fork's EXISTING ``ForkL3Route`` rows (route-key
     sets per device) before any lock is taken; when they match, no
     ``resolve_canvas_wiring``-derived touched-device set is even needed for L3
-    purposes and no inventory call is made, so a wiring-only save on a fork
-    whose routes were already validated when written cannot 503. See ADR 0014's
-    phase 1 review-fixes amendment for the accepted consequence.
+    purposes and the routing pass makes no inventory call. See ADR 0014's
+    phase 1 review-fixes amendment for the accepted consequence. Path choice
+    itself still reads device types from inventory when links of two device pairs
+    meet on one cable, and answers 503 when inventory cannot (TOPO-PCHOICE-4).
+
+    A canvas with an edge BB-PATH-3 leaves with no path (every cable path it has
+    needs a Layer 1 cable a link between another device pair already uses) is
+    refused with 409 ``{"error": "fork_links_unwireable", "message",
+    "invalid_edges"}`` before any lock is taken, each entry in validation's form with
+    reason ``layer1_path_taken`` (TOPO-PCHOICE-4).
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id)
@@ -836,37 +857,70 @@ async def save_fork_internal(
         )
     intended_routes = merge_candidates_by_device(candidates)
 
-    wiring_resolution = await resolve_canvas_wiring(db, stripped_canvas)
-
-    validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
-    if intended_routes:
-        existing_l3_rows = (
-            (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork.id)))
-            .scalars()
-            .all()
+    # BB-PATH-5: path choice, the routing check, and the locked reconcile run again,
+    # from path choice, when the reconcile finds that what path choice read changed
+    # before the claim check (``RestartPathChoice``), at most PATH_CHOICE_ATTEMPTS
+    # times; the routing check always runs before the fork row lock.
+    for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
+        graph, path_context = await load_fork_path_inputs(db, fork.id, stripped_canvas)
+        wiring_resolution = await resolve_canvas_wiring(
+            db, stripped_canvas, graph=graph, context=path_context
         )
-        if l3_intent_changed(existing_l3_rows, intended_routes):
-            touched_devices = touched_devices_from_specs(wiring_resolution.specs)
-            validated_config_version_ids = await gate_l3_intent(
-                candidates,
-                touched_devices,
-                wired_ports_from_specs(wiring_resolution.specs),
+        if wiring_resolution.unwireable_edges:
+            # BB-PATH-3: refused before anything is built, in validation's form.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "fork_links_unwireable",
+                    "message": LINKS_UNWIREABLE_MESSAGE,
+                    "invalid_edges": [
+                        edge.model_dump(mode="json")
+                        for edge in unwireable_as_invalid_edges(wiring_resolution.unwireable_edges)
+                    ],
+                },
             )
 
-    fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+        validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
+        if intended_routes:
+            existing_l3_rows = (
+                (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork.id)))
+                .scalars()
+                .all()
+            )
+            if l3_intent_changed(existing_l3_rows, intended_routes):
+                touched_devices = touched_devices_from_specs(wiring_resolution.specs)
+                validated_config_version_ids = await gate_l3_intent(
+                    candidates,
+                    touched_devices,
+                    wired_ports_from_specs(wiring_resolution.specs),
+                )
 
-    result = await save_fork(
-        db,
-        fork,
-        canvas_data=stripped_canvas,
-        member_device_ids=member_device_ids,
-        wiring_resolution=wiring_resolution,
-        intended_routes=intended_routes,
-        validated_config_version_ids=validated_config_version_ids,
-        created_by=body.created_by or "system",
-    )
+        fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
+        if fork.status == ForkStatus_ARCHIVED:
+            raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+
+        try:
+            result = await save_fork(
+                db,
+                fork,
+                canvas_data=stripped_canvas,
+                member_device_ids=member_device_ids,
+                wiring_resolution=wiring_resolution,
+                intended_routes=intended_routes,
+                validated_config_version_ids=validated_config_version_ids,
+                created_by=body.created_by or "system",
+                context=path_context,
+            )
+            break
+        except RestartPathChoice as restart:
+            await db.rollback()
+            if attempt == PATH_CHOICE_ATTEMPTS:
+                raise restart.refusal from None
+            fork = await _load_fork(db, reservation_id, refresh=True)
+            if fork.status == ForkStatus_ARCHIVED:
+                raise HTTPException(
+                    status_code=409, detail="Fork is archived and cannot be edited"
+                ) from None
 
     return ForkSaveResponse(
         fork_id=result.fork_id,

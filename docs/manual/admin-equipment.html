@@ -32,6 +32,7 @@
       <li><a href="#ports">Give it ports</a></li>
       <li><a href="#inspect">See ports in the table</a></li>
       <li><a href="#cabling">Cabling things up</a></li>
+      <li><a href="#sharing">Share a link between switches</a></li>
       <li><a href="#verify">Verify it went green</a></li>
       <li><a href="#bulk">Bulk import &amp; export</a></li>
     </ul>
@@ -165,6 +166,12 @@
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span>
       <div><span class="ttl">Cable to the switches, not DUT-to-DUT</span><p>DUTs rarely plug straight into each other &mdash; they plug into L1/L2 switches that route between them. Record the real cabling (DUT &rarr; switch port), and the pathfinder figures out the multi-hop route on its own. That's why a valid topology edge says "3 hops," not "1 cable."</p></div>
     </div>
+
+    <p class="sectitle" id="sharing">Share a link between switches</p>
+    <p>A connection between two Layer 2 switches can be shared, so any number of reservations wire across it at once. The Connections table's <b>Sharing</b> column shows each cable as <b>Shared</b> or <b>Exclusive</b>. Click <b>Shareable chains</b>, beside the device filter, to list the chains of the connections on the current page that can be shared. A chain is a cable between two Layer 2 switches, or several cables joined through devices with no driver, such as patch panels; the list names each chain by its cables and marks it <b>Can be shared</b> or <b>Shared</b>. A cable's <b>Share</b> or <b>Make exclusive</b> action, in its row or in that list, opens one confirmation that lists every cable of the chain by device and port and says what the change means. Confirming changes every cable of the chain together.</p>
+    <p>A patch panel only joins two cables, and the switches on either side neither know nor care that it is there. So for a switch-to-switch link that runs through a panel you can record one connection, from switch port to switch port, and write the panel and its port numbers in <b>Notes</b> (up to 2,000 characters). That connection can be shared like any other.</p>
+    <p>HERD refuses to share a chain that does not end at two different Layer 2 switches (a server cabled to the same patch panel is enough), a Layer 1 channel, a chain with a port whose wiring a reservation has not released, and a chain an active reservation wires; it refuses to make a chain exclusive while more than one active reservation uses it. The confirmation says which, naming the devices, ports, and reservations. A shared cable that is one of several in its chain cannot be deleted until the chain is made exclusive.</p>
+    <p>In the topology editor, a port at an end of a shared connection is tagged <b>BACKBONE</b> in the wiring dialog and reads "(backbone)" in the quick connect list. It cannot be chosen as the end of a line in the wiring dialog, in quick connect, or in the attach dialog.</p>
 
     <h2 class="sec" id="verify">Closing the loop</h2>
     <p class="sectitle">Verify it went green</p>

@@ -522,6 +522,9 @@ async def _reattempt_rows(
         try:
             wires = await ctx.read_fork_intent(res_str)
             intended_pairs, _unresolvable = await _wires_to_switch_pairs(wires, ctx)
+            # BB-PROT-5: the protected ports the apply judges these builds by, read
+            # here so an outage blocks only the builds (the apply finds them cached).
+            await ctx.get_protected_ports({str(row.switch_device_id) for row in res_rows})
         except TransientUpstreamError as exc:
             logger.warning(
                 "wiring retry: cannot verify build intent for reservation %s (%s); "

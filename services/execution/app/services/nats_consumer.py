@@ -41,6 +41,14 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
+from app.services.protected_ports import (
+    PORT_ACTIONS,
+    REFUSED_PROTECTED,
+    PortClearance,
+    ProtectedPorts,
+    clear_port_operation,
+    named_ports,
+)
 from app.services.recipe_result import (
     RecipeResultRefused,
     created_instance_ref,
@@ -72,6 +80,7 @@ from app.services.wiring.upstream import (
 )
 from app.services.wiring.upstream import (
     PermanentEventError,
+    ProtectedPortsUnavailable,
     ReleasePassReads,
     StoredConfigRefused,
     TransientUpstreamError,
@@ -267,6 +276,106 @@ def wiring_field_data_withheld_reason(layer: str, switch_id) -> str:
         f"{WIRING_UNRESOLVABLE_REASON}: field_data of {WIRING_SWITCH_LABELS[layer]} "
         f"{switch_id} withheld by inventory"
     )
+
+
+def wiring_protected_port_reason(layer: str, switch_id, ports) -> str:
+    """The pinned reason a build row records when its port is protected (BB-PROT-3): it
+    is an end of a shared connection, so HERD never connects it or adds it to a VLAN.
+    Starts with WIRING_UNRESOLVABLE_REASON, so no retry channel drives the row
+    (WIRE-RETRY-4); a fork save or heal that still wants the port is refused again."""
+    return (
+        f"{WIRING_UNRESOLVABLE_REASON}: port {', '.join(ports)} of "
+        f"{WIRING_SWITCH_LABELS[layer]} {switch_id} is protected"
+    )
+
+
+def wiring_uncleared_port_action_reason(action: str) -> str:
+    """The pinned reason `_run_driver_with_retry` answers for a port action that holds
+    no clearance for the ports it names (BB-PROT-3): no driver child is started."""
+    return f"{WIRING_UNRESOLVABLE_REASON}: {action} not cleared by the protected-port check"
+
+
+def _wiring_port_decision(
+    layer: str,
+    action: str,
+    switch_id,
+    ports: tuple,
+    protected: "ProtectedPorts | None",
+) -> "PortClearance | str":
+    """The protected-port decision (`clear_port_operation`) for one build a wiring apply
+    plans: the clearance, or the pinned reason its row records when the build names a
+    protected port. Any other refusal means the protected set was not read for the
+    switch, so the pass is deferred (ProtectedPortsUnavailable), never guessed."""
+    decision = clear_port_operation(
+        action, switch_id, ports, protected=protected, ledger_undo=False, fold_names=False
+    )
+    if isinstance(decision, PortClearance):
+        return decision
+    if decision.cause == REFUSED_PROTECTED:
+        return wiring_protected_port_reason(layer, switch_id, decision.ports)
+    raise ProtectedPortsUnavailable(
+        f"protected ports of {WIRING_SWITCH_LABELS[layer]} {switch_id}: {decision.cause}"
+    )
+
+
+async def _refusal_leaves_row(db, model, res_uuid: uuid.UUID, switch_id, **key) -> bool:
+    """True when a protected-port refusal must write nothing on its key (BB-PROT-4).
+
+    The key is this reservation's live (non-RELEASED) rows of `model` on `switch_id` with
+    the given port column values. The refusal leaves them as they are unless every one is
+    a FAILED intended-ACTIVE row with a pinned non-retryable reason, a build that never
+    reached a driver. Any other live row still has to be undone or settled by its own
+    channel: an ACTIVE row and a FAILED intended-ACTIVE row with a retryable reason (a
+    driver call that may have landed) by the teardown, and a row intended RELEASED by the
+    release-direction retry channels or the admin re-drive. Overwriting one with the
+    non-retryable protected reason would take it out of every one of those."""
+    rows = (
+        (
+            await db.execute(
+                select(model).where(
+                    model.reservation_id == res_uuid,
+                    model.switch_device_id == uuid.UUID(str(switch_id)),
+                    model.status != "RELEASED",
+                    *(getattr(model, column) == value for column, value in key.items()),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return any(
+        row.status != "FAILED"
+        or row.intended != "ACTIVE"
+        or not (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES)
+        for row in rows
+    )
+
+
+def _log_refusal_left_row(layer: str, switch_id, res_uuid) -> None:
+    """One INFO line when a protected-port refusal left a live row as it was."""
+    logger.info(
+        "Protected-port refusal on %s %s for reservation %s left its live row as it was; "
+        "that row is still undone by its own channel",
+        WIRING_SWITCH_LABELS[layer],
+        switch_id,
+        res_uuid,
+        extra={
+            "action": "wiring_protected_refusal_left_row",
+            "switch_device_id": str(switch_id),
+            "reservation_id": str(res_uuid),
+        },
+    )
+
+
+def _wiring_undo_clearance(action: str, switch_id, ports: tuple) -> PortClearance | None:
+    """The clearance of a removal the caller has just found a wiring-ledger row for
+    (BB-PROT-4): `disconnect_ports` or `remove_from_vlan` undoing HERD's own change.
+    None only for a switch id that is not a UUID, which `_run_driver_with_retry` then
+    refuses."""
+    decision = clear_port_operation(
+        action, switch_id, ports, protected=None, ledger_undo=True, fold_names=False
+    )
+    return decision if isinstance(decision, PortClearance) else None
 
 
 def wiring_switch_read_failure(
@@ -2033,6 +2142,19 @@ def _chain_walk_group(
     return pairs_by_switch, unresolvable
 
 
+def _wire_device_ids(wires: Iterable[dict]) -> list[str]:
+    """Every device id the wires name at either end, once each, in first-named order;
+    an id that is not a UUID is left out (its hop is unresolvable and is parked)."""
+    ids: dict[str, None] = {}
+    for wire in wires:
+        for key in ("device_a_id", "device_b_id"):
+            try:
+                ids[str(uuid.UUID(str(wire.get(key))))] = None
+            except ValueError:
+                continue
+    return list(ids)
+
+
 async def _wires_to_switch_pairs(
     wires: list[dict],
     ctx: UpstreamReader,
@@ -2128,6 +2250,7 @@ async def _run_driver_with_retry(
     method_kwargs: dict | None = None,
     *,
     device_id: uuid.UUID,
+    clearance: PortClearance | None = None,
 ) -> tuple[bool, int, str | None, dict | None]:
     """Run one driver action in the sandbox with bounded in-line retry/backoff.
 
@@ -2161,10 +2284,33 @@ async def _run_driver_with_retry(
     as a UUID; both WARNINGs carry it as `str(device_id)` in their `device_id` field.
     It is a required keyword, so a call site cannot leave it out, and nothing in
     `context` is read for it.
+
+    A port action (`connect_ports`, `disconnect_ports`, `add_to_vlan`,
+    `remove_from_vlan`) runs only with a `clearance` from
+    `protected_ports.clear_port_operation` that admits this action, this device, and
+    exactly the ports `method_kwargs` names (BB-PROT-3, BB-PROT-4). Without one, nothing
+    is installed or started: the answer is (False, 0,
+    `wiring_uncleared_port_action_reason(action)`, None) and an ERROR
+    `wiring_port_action_uncleared` is logged.
     """
     from app.services.driver_sandbox import driver_raised_text
 
     device = str(device_id)
+    if action in PORT_ACTIONS and (
+        clearance is None
+        or not clearance.admits(action, device_id, named_ports(None, None, method_kwargs))
+    ):
+        logger.error(
+            "Wiring driver call %s on device %s refused: no protected-port clearance",
+            action,
+            device,
+            extra={
+                "action": "wiring_port_action_uncleared",
+                "driver_action": action,
+                "device_id": device,
+            },
+        )
+        return False, 0, wiring_uncleared_port_action_reason(action), None
     await _prepare_driver_dependencies(driver_path)
     delay = WIRING_DRIVER_INITIAL_DELAY
     last_error: str | None = None
@@ -2292,6 +2438,18 @@ async def _apply_wiring_pairs(
     and logout), and a pair whose row the renewal found no longer held by this pass
     (`ParkHolds.is_lost`) is driven and written nothing for, at the same step as a
     declined park.
+
+    Protected ports (ADR 0019, BB-PROT-3 to BB-PROT-5): before anything else, the
+    protected ports of every switch with a build pair are read through `ctx` in one
+    `get_protected_ports` call; a failed read raises ProtectedPortsUnavailable with
+    nothing written or driven. A build pair that names a protected port is recorded
+    FAILED intended ACTIVE, attempts 0, with `wiring_protected_port_reason`, unless its
+    key has a live row that still owes an undo (`_refusal_leaves_row`), which is left as
+    it was; either way the pair is dropped before any switch is read, so a switch left
+    with no pair loads no driver.
+    Each connect is driven with the clearance that decision gave, and each disconnect
+    with a ledger-undo clearance taken after its `pair_needs_release` gate, so a
+    release never needs the read.
     """
     from datetime import datetime, timezone
 
@@ -2325,6 +2483,50 @@ async def _apply_wiring_pairs(
             holds=holds,
             model=L1ConnectionAssignment,
         )
+
+    # Protected ports (BB-PROT-3): one read for every switch with a build, before any
+    # write or driver call; a build naming a protected port is parked and dropped.
+    build_switch_ids = [switch_id for switch_id, pairs in build_by_switch.items() if pairs]
+    protected = await ctx.get_protected_ports(build_switch_ids) if build_switch_ids else None
+    build_clearances: dict[tuple[str, str, str], PortClearance] = {}
+    refused_builds: list[tuple[str, str, str, str | None, str]] = []
+    cleared_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
+    for switch_id, pairs in build_by_switch.items():
+        kept = []
+        for port_a, port_b, phys in pairs:
+            decision = _wiring_port_decision(
+                "l1", "connect_ports", switch_id, (port_a, port_b), protected
+            )
+            if isinstance(decision, str):
+                refused_builds.append((switch_id, port_a, port_b, phys, decision))
+                continue
+            build_clearances[(switch_id, port_a, port_b)] = decision
+            kept.append((port_a, port_b, phys))
+        if kept or not pairs:
+            cleared_by_switch[switch_id] = kept
+    build_by_switch = cleared_by_switch
+    if refused_builds:
+        async with get_db_session() as db:
+            for switch_id, port_a, port_b, phys, reason in refused_builds:
+                ca, cb = canonical_port_pair(port_a, port_b)
+                if await _refusal_leaves_row(
+                    db, L1ConnectionAssignment, res_uuid, switch_id, port_a=ca, port_b=cb
+                ):
+                    _log_refusal_left_row("l1", switch_id, res_uuid)
+                    continue
+                await record_l1_failed(
+                    db,
+                    res_uuid,
+                    uuid.UUID(switch_id),
+                    port_a,
+                    port_b,
+                    0,
+                    reason,
+                    phys,
+                    intended="ACTIVE",
+                    row_id=_retry_id(switch_id, port_a, port_b),
+                    claims=claims,
+                )
 
     # Unresolvable hops (Decision 5): a recorded endpoint is gone, or the hop set is
     # not a simple chain so its pairing is unrecoverable. A verbatim apply cannot
@@ -2519,6 +2721,10 @@ async def _apply_wiring_pairs(
                     phys,
                     retry_row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
+                    # The gate above found the ledger row this disconnect undoes.
+                    clearance=_wiring_undo_clearance(
+                        "disconnect_ports", switch_id, (port_a, port_b)
+                    ),
                 )
 
             # Build the built pairs.
@@ -2542,6 +2748,7 @@ async def _apply_wiring_pairs(
                     phys,
                     retry_row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
+                    clearance=build_clearances.get((switch_id, port_a, port_b)),
                 )
 
             # Logout once per switch.
@@ -2590,6 +2797,7 @@ async def _apply_one_port_action(
     phys: str | None,
     retry_row_id: uuid.UUID | None = None,
     claims: "WiringRowClaims | None" = None,
+    clearance: PortClearance | None = None,
 ) -> None:
     """Apply one connect/disconnect cross-connect, flipping its assignment row.
 
@@ -2611,6 +2819,10 @@ async def _apply_one_port_action(
     same way. The claim is per row and taken HERE, not at selection, because a selected
     batch is driven sequentially behind a per-switch login and the last row of a
     batch can reach its driver call minutes after selection.
+
+    `clearance` (BB-PROT-3, BB-PROT-4) is the protected-port clearance the caller got
+    for this action, switch, and pair; it is handed to `_run_driver_with_retry`, which
+    starts no driver child without one that admits the call.
     """
     from datetime import datetime, timezone
 
@@ -2657,6 +2869,7 @@ async def _apply_one_port_action(
         password_keys,
         method_kwargs=port_kwargs,
         device_id=switch_uuid,
+        clearance=clearance,
     )
     if ok:
         await update_execution_run(
@@ -2733,6 +2946,13 @@ async def _derive_l2_memberships(
     #1203 a 401 or 403) raises TransientUpstreamError and NAKs the whole message
     (Decision 7): an upstream outage must never be mistaken for "this port is not an
     L2 member".
+
+    A protected port is never a member, whatever device is at the far end of its hop
+    (BB-PROT-2): the protected ports of every switch with a candidate member are read
+    through `ctx` in one `get_protected_ports` call, and a candidate the decision
+    (`clear_port_operation` for `add_to_vlan`) refuses as protected is left out. A
+    failed read raises ProtectedPortsUnavailable, a TransientUpstreamError, so an
+    outage is never mistaken for "protected" either, which would remove a live member.
     """
     memberships: set[tuple[str, str]] = set()
     for wire in wires:
@@ -2755,7 +2975,16 @@ async def _derive_l2_memberships(
             memberships.add((da, str(pa)))
         if b_is_l2 and pb is not None:
             memberships.add((db_dev, str(pb)))
-    return memberships
+    if not memberships:
+        return memberships
+    protected = await ctx.get_protected_ports({switch_id for switch_id, _port in memberships})
+    return {
+        (switch_id, port)
+        for switch_id, port in memberships
+        if not isinstance(
+            _wiring_port_decision("l2", "add_to_vlan", switch_id, (port,), protected), str
+        )
+    }
 
 
 async def _derive_l2_definition_scope(
@@ -3643,6 +3872,43 @@ async def _apply_l2_memberships(
             )
             adds = [a for a in adds if a not in owed]
 
+    # Protected ports (BB-PROT-3): one read for every switch with an add, before the
+    # define pre-pass and any driver call; an add naming a protected port is parked.
+    add_clearances: dict[tuple[str, str], PortClearance] = {}
+    if adds:
+        protected = await ctx.get_protected_ports({str(a["switch_device_id"]) for a in adds})
+        refused_adds: list[tuple[dict, str]] = []
+        for a in adds:
+            decision = _wiring_port_decision(
+                "l2", "add_to_vlan", str(a["switch_device_id"]), (a["port"],), protected
+            )
+            if isinstance(decision, str):
+                refused_adds.append((a, decision))
+            else:
+                add_clearances[(str(a["switch_device_id"]), a["port"])] = decision
+        if refused_adds:
+            async with get_db_session() as db:
+                for a, reason in refused_adds:
+                    if await _refusal_leaves_row(
+                        db, L2PortAssignment, res_uuid, a["switch_device_id"], port=a["port"]
+                    ):
+                        _log_refusal_left_row("l2", a["switch_device_id"], res_uuid)
+                        continue
+                    await record_l2_failed(
+                        db,
+                        res_uuid,
+                        a["vlan_assignment_id"],
+                        uuid.UUID(str(a["switch_device_id"])),
+                        a["port"],
+                        0,
+                        reason,
+                        intended="ACTIVE",
+                        row_id=_retry_id(a["switch_device_id"], a["port"]),
+                        claims=claims,
+                    )
+            refused_ids = {id(a) for a, _reason in refused_adds}
+            adds = [a for a in adds if id(a) not in refused_ids]
+
     define_ids = {uuid.UUID(str(a["vlan_assignment_id"])) for a in adds}
     define_ids.update(uuid.UUID(str(v)) for v in (define_allocation_ids or ()) if v is not None)
     define_failures = (
@@ -3838,6 +4104,8 @@ async def _apply_l2_memberships(
                     r["vlan_assignment_id"],
                     retry_row_id=_retry_id(switch_id, r["port"]),
                     claims=claims,
+                    # The gate above found the ledger row this removal undoes.
+                    clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
                 )
             for a in switch_adds:
                 if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
@@ -3857,6 +4125,7 @@ async def _apply_l2_memberships(
                     a["vlan_assignment_id"],
                     retry_row_id=_retry_id(switch_id, a["port"]),
                     claims=claims,
+                    clearance=add_clearances.get((switch_id, a["port"])),
                 )
 
             logout_run = await create_execution_run(
@@ -3972,6 +4241,8 @@ async def _undo_lost_join(
         password_keys,
         method_kwargs=method_kwargs,
         device_id=switch_uuid,
+        # The join this removes was just recorded on the row it undoes (BB-PROT-4).
+        clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
     )
     await update_execution_run(
         db,
@@ -4010,6 +4281,7 @@ async def _apply_one_vlan_action(
     vlan_assignment_id,
     retry_row_id: uuid.UUID | None = None,
     claims: "WiringRowClaims | None" = None,
+    clearance: PortClearance | None = None,
 ) -> None:
     """Apply one add_to_vlan/remove_from_vlan membership op, flipping its ledger row.
 
@@ -4034,6 +4306,10 @@ async def _apply_one_vlan_action(
     this same session by _undo_lost_join (record_l2_membership_active then records the
     outcome), and a successful remove of a row that owed such an undo turns it back
     into a pending join (settle_undone_join) instead of releasing it.
+
+    `clearance` (BB-PROT-3, BB-PROT-4) is the protected-port clearance the caller got
+    for this action, switch, and port; `_run_driver_with_retry` starts no driver child
+    without one that admits the call.
     """
     from datetime import datetime, timezone
 
@@ -4089,6 +4365,7 @@ async def _apply_one_vlan_action(
         password_keys,
         method_kwargs=method_kwargs,
         device_id=switch_uuid,
+        clearance=clearance,
     )
     if ok:
         await update_execution_run(
@@ -4188,7 +4465,7 @@ async def _reconcile_l2_memberships(
     from app.services.l2_membership_service import (
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
-        park_stale_l2_build,
+        park_stale_l2_build_unless_number_held,
         release_l2_membership,
     )
     from app.services.vlan_service import FabricResolver
@@ -4323,8 +4600,21 @@ async def _reconcile_l2_memberships(
     # failure re-parks it FAILED intended RELEASED for the retry channels, clearing
     # the hold). A nil-placeholder or dangling allocation has NO VLAN number to drive
     # remove_from_vlan against, and a nil allocation proves the build never reached
-    # the driver, so such rows flip RELEASED directly with no driver call.
-    l2_parks = RemovalParks(park_stale_l2_build, WIRING_STALE_BUILD_REASON, holds)
+    # the driver, so such rows flip RELEASED directly with no driver call. Issue #2092:
+    # at that step, under the row's lock and before the park, a row whose number a live
+    # membership holds on its port is never removed: under no live claim it is released
+    # with no driver call, and under a retry's live build claim it is parked with that
+    # claim cleared (park_stale_l2_build_unless_number_held, the teardown's own-number
+    # check).
+    stale_by_id: dict[uuid.UUID, tuple] = {}
+
+    async def _park_unless_number_held(db, row_id, reason, *, hold=None):
+        read_row, vlan_id = stale_by_id[row_id]
+        return await park_stale_l2_build_unless_number_held(
+            db, row_id, reason, read_row=read_row, vlan_id=vlan_id, hold=hold
+        )
+
+    l2_parks = RemovalParks(_park_unless_number_held, WIRING_STALE_BUILD_REASON, holds)
     for row in stale_rows:
         va_id = row.vlan_assignment_id
         if va_id is None or va_id == _nil or va_id not in vlan_by_alloc:
@@ -4348,6 +4638,7 @@ async def _reconcile_l2_memberships(
                 va_id,
             )
             continue
+        stale_by_id[row.id] = (row, vlan_by_alloc[va_id])
         l2_parks.plan((str(row.switch_device_id), row.port, str(va_id)), row.id)
         removes.append(
             {
@@ -5633,6 +5924,11 @@ async def handle_wiring_changed(
     was processed). An UPSTREAM cabling/inventory failure raises TransientUpstreamError
     and NAKs; a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
 
+    Right after the fork read, the protected ports of every device a wire of the pass
+    names (the intended set, and the carried delta's built wires) are read in one
+    `get_protected_ports` call (BB-PROT-5), so the layers below find them in the
+    reader's cache, and a cabling outage NAKs the event before any driver call.
+
     Every read goes through one UpstreamReader for the event, opened by open_reader
     from `reader` (None opens a new one; a supplied one gives a fresh() copy).
     """
@@ -5697,6 +5993,9 @@ async def handle_wiring_changed(
 
         if full_reconcile:
             desired_wires = await ctx.read_fork_intent(str(reservation_id))
+            # BB-PROT-5: the protected ports of every device the pass can touch, in one
+            # read before any driver call; an outage defers the whole pass (NAK).
+            await ctx.get_protected_ports(_wire_device_ids(desired_wires))
             l2_intended_wires = desired_wires
             l3_intent_by_switch = getattr(desired_wires, "l3_routes", {}) or {}
             desired_by_switch, unresolvable = await _wires_to_switch_pairs(desired_wires, ctx)
@@ -5782,6 +6081,7 @@ async def handle_wiring_changed(
             )
         else:
             l2_intended_wires = await ctx.read_fork_intent(str(reservation_id))
+            await ctx.get_protected_ports(_wire_device_ids([*l2_intended_wires, *built]))
             l3_intent_by_switch = getattr(l2_intended_wires, "l3_routes", {}) or {}
             release_by_switch, unresolvable_r = await _wires_to_switch_pairs(released, ctx)
             build_by_switch, unresolvable_b = await _wires_to_switch_pairs(built, ctx)
@@ -5864,7 +6164,7 @@ async def _teardown_from_ledgers(
     driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
     owes a lost join's removal, is neither parked nor removed when an ACTIVE membership
     of any reservation on an ACTIVE allocation holds the number of the row's allocation
-    on its port (`settle_teardown_removal_if_number_held`); it is released with no
+    on its port (`settle_removal_if_number_held`); it is released with no
     driver call while it is still FAILED on the allocation the teardown read.
 
     This pass drives those removals with no claim, and a parked row is FAILED intended
@@ -5937,7 +6237,7 @@ async def _teardown_ledger_rows(
         failed_memberships_for_reservation,
         park_stale_l2_build,
         release_l2_membership,
-        settle_teardown_removal_if_number_held,
+        settle_removal_if_number_held,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6089,14 +6389,14 @@ async def _teardown_ledger_rows(
         # first, under the same lock, a row whose number a live membership holds on its
         # port is neither parked nor removed, and is released with no driver call while
         # it is still FAILED on the allocation read here
-        # (settle_teardown_removal_if_number_held, the own-number check of the undo).
+        # (settle_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
             parked = None
             async with (
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                if unclaimed_now and not await settle_removal_if_number_held(
                     db, row, vlan_by_alloc.get(row.vlan_assignment_id)
                 ):
                     parked = await park_stale_l2_build(
@@ -6165,7 +6465,7 @@ async def _teardown_ledger_rows(
                 get_db_session() as db,
                 write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
             ):
-                if unclaimed_now and not await settle_teardown_removal_if_number_held(
+                if unclaimed_now and not await settle_removal_if_number_held(
                     db, row, vlan_by_alloc[va_id]
                 ):
                     parked = await park_stale_l2_build(
