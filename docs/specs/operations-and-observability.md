@@ -2795,6 +2795,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   section writes the header alone. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`, `test_a_report_without_the_section_writes_the_header_alone`, `test_the_csv_route_serves_the_activity_section`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
+- **OPS-REPORT-23.** A server CSV download that fails saves no file and shows an error
+  toast (issue #2065): the server's `detail` through `errorDetail` when the error answer is a
+  JSON object that carries one, else `Could not download the CSV.`, the same sentence for
+  an answer that is not JSON and for a request that got no answer. The download reads a
+  success as text whatever it holds and parses an error status's body as JSON only when it
+  is a JSON object. \
+  Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `CSV_DOWNLOAD_FAILED_TEXT`); `frontend/src/api/reporting.ts` (`downloadUtilizationCsv`, `csvResponseBody`) \
+  Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`toasts the server's string detail of a 503`, `toasts a 422 list as field and message`, `toasts the fixed sentence when the error answer is not JSON`, `toasts the fixed sentence when no answer arrives`, `keeps a successful CSV answer as text, even one that reads as JSON, and parses only an error answer (issue #2065)`)
+- **OPS-REPORT-24.** The daily trend chart draws three gridlines, at 0, a step, and two
+  steps, and labels each with its exact value: the step is the smallest of 1, 2, 2.5, or
+  5 times a power of ten that is at least half the largest day's hours, so the top line is
+  at or above every bar and no two labels read alike (a largest day of 1 hour reads 0, 0.5,
+  1); a window whose largest day is 0 hours draws the axis for 1 hour. \
+  Enforced in: `frontend/src/lib/trendAxis.ts` (`trendAxis`, `trendAxisLabel`); `frontend/src/pages/ReportingPage.tsx` (`DailyTrendChart`) \
+  Pinned by: `frontend/src/test/lib/trendAxis.test.ts` (`labels a largest bar of %s as %j`, `puts each line at its own exact value, the midline at half the top, every bar under the top, and no two labels alike`, `writes a label with no trailing zeros or floating point noise`); `frontend/src/test/pages/ReportingPage.test.tsx` (`labels the daily trend's gridlines with distinct exact values when the largest day is 1 hour`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 
@@ -3259,6 +3274,32 @@ job, the gates' "Building frontend" step, and the frontend image build).
   fails as before). \
   Enforced in: `scripts/ci_stack_up.sh` (`list_listeners`, `HERD_CI_STACK_UP_ATTEMPTS`, `HERD_CI_STACK_UP_DELAY`); `Makefile` (`_ci-stack-up`); `.github/workflows/ci.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`); `.github/workflows/nightly.yml` (`HERD_GATEWAY_HTTPS_PORT`, `_ci-stack-up`, `gateway-url`) \
   Pinned by: `tests/unit/test_ci_stack_up.py` (`test_free_ports_start_the_stack_once_and_list_the_listeners_first`, `test_a_port_held_then_released_is_named_and_the_start_runs_again`, `test_a_port_held_forever_fails_after_the_last_attempt_with_composes_status`, `test_the_attempt_count_is_a_setting`, `test_any_other_failure_is_not_retried_and_keeps_composes_status`, `test_the_default_ports_are_80_and_443`, `test_on_ci_the_listeners_are_listed_through_sudo`, `test_off_ci_sudo_is_never_called`, `test_a_listing_that_fails_is_reported_and_the_start_goes_on`, `test_a_setting_out_of_range_stops_before_compose`, `test_the_make_target_passes_the_derived_ports`, `test_the_make_target_fails_with_the_scripts_failure`, `test_both_stack_jobs_publish_the_gateway_on_the_ci_ports_and_start_it_one_way`, `test_no_other_job_sets_the_gateway_ports`, `test_the_oidc_lab_registers_the_ci_callback`, `test_the_workflow_scan_refuses_a_broken_workflow`, `test_the_workflow_scan_ignores_a_lab_compose_up`)
+- **OPS-GUARD-20.** The gateway reads a whole request, body included, for at most 300
+  seconds (issue #2040). The Traefik command in `docker-compose.yml` sets
+  `--entryPoints.websecure.transport.respondingTimeouts.readTimeout=300s` on the HTTPS
+  entry point. Without the flag Traefik v3 reads under its default of 60 seconds, and a
+  request whose body takes longer than that to arrive is cut at 60 seconds while the
+  client is still sending (a 75 second upload, measured on 2026-12-17 over HTTP/1.1 and
+  over HTTP/2: cut without the flag with a 504 or a 499, answered 200 with it). The
+  value bounds how long a request takes to arrive, not how long the service takes to
+  answer: answers of 50, 75, 130, and 320 seconds were measured through the gateway
+  under the default, and a 130 second answer under the shipped 300 seconds, over
+  HTTP/1.1 and HTTP/2, and none was cut. The value is sized from body size: the largest
+  body a route takes at its defaults is AI generate's, 5 files of 5 MiB plus 256 KiB,
+  26,476,544 bytes, which in 300 seconds needs a link of 706 kbit/s or faster (a driver
+  package, 10 MiB plus 256 KiB, needs 287 kbit/s). It is finite because `0s` disables the
+  bound and a slow client could then hold a request read open for ever. The guard fails
+  on a missing flag, a second readTimeout flag, a value without a whole number and a
+  unit, zero, and a value under 120 seconds (the largest body would need 1.77 Mbit/s) or
+  over 600 seconds (a slow client could hold the read for longer than the largest body
+  needs at 353 kbit/s). Not covered: the `web` entry point (it only redirects),
+  `writeTimeout` and `idleTimeout` (left at Traefik's defaults: 0, no bound, and 180
+  seconds), a static `traefik.yml` or `--configFile` added by a later compose file (it
+  would silence every flag), a Traefik container created before the flag (it keeps the old
+  value until it is recreated, not restarted), and a request body that stays slow past 300
+  seconds, which is cut. \
+  Enforced in: `docker-compose.yml` (`traefik`, `readTimeout`) \
+  Pinned by: `tests/unit/test_gateway_read_timeout.py` (`test_the_base_compose_file_carries_a_value_in_range`, `test_a_missing_zero_out_of_range_or_malformed_value_fails`, `test_an_honest_value_passes`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/unit/test_gateway_security_headers.py` (`test_the_baseline_is_attached_to_the_websecure_entry_point`, `test_the_base_file_alone_carries_every_header_line`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -3536,7 +3577,7 @@ fixed set (OPS-VALID-7).
   `extra_bytes` is read at each request. The extra bytes add to the setting, so an
   operator who raises `MAX_REQUEST_BODY_BYTES` raises every marked route by as much (a
   large-JSON route takes the setting plus 4 MiB, never less than either). It is used
-  for three reasons only. An upload route adds the files it bounds itself, read from
+  for four reasons only. An upload route adds the files it bounds itself, read from
   the route's own setting so the two cannot drift, and the default covers the form's
   other fields. A route that legitimately takes a large JSON body adds
   `LARGE_JSON_BODY_BYTES` (4194304, issue #1484): a canvas, a device configuration, an
@@ -3545,7 +3586,11 @@ fixed set (OPS-VALID-7).
   and can pass it in honest use). A route another HERD service forwards a body to adds
   `FORWARD_ENVELOPE_BYTES` (262144), what the sender adds to the body it admitted
   (OPS-VALID-12), on top of `LARGE_JSON_BODY_BYTES` when the sender admitted that body
-  through a large-JSON route. Every route that takes a form (a `File` or `Form`
+  through a large-JSON route. A bounded internal route whose largest body is over the
+  default but far under 4 MiB adds exactly that body, the `schema_body_estimate` of its
+  own schema, so the body passes at any setting and nothing more is added; the guard's
+  `SIZED_JSON_ROUTES` names each one with its bytes and fails when they are not the
+  estimate. Every route that takes a form (a `File` or `Form`
   parameter) carries the mark unless it is named, with a reason, in the guard's
   `FORM_EXEMPT` (none is: no HERD route takes a small form). A guard builds every
   service's app and fails on an unmarked form route, on a marked route outside this
@@ -3574,6 +3619,7 @@ fixed set (OPS-VALID-7).
   | `POST /devices/{device_id}/config-versions` | inventory | `LARGE_JSON_BODY_BYTES`: a device configuration (no bound in its schema), which may be a whole running configuration | 4456448 |
   | `PUT /internal/forks/{reservation_id}/canvas`, `POST /internal/forks/{reservation_id}/save` | cabling | `LARGE_JSON_BODY_BYTES` plus `FORWARD_ENVELOPE_BYTES`: the fork canvas reservations admitted | 4718592 |
   | `POST /execute`, `POST /execute/internal` | execution | `LARGE_JSON_BODY_BYTES` plus `FORWARD_ENVELOPE_BYTES`: a configuration inventory's config-versions route or ai-orchestrator's commit admitted | 4718592 |
+  | `POST /internal/wiring/unreleased-ports` | execution | `UNRELEASED_PORTS_BODY_BYTES` (318611), its largest body: 200 entries of a UUID and a port of up to 255 characters at the guard's 6 bytes a character, 1592 bytes each, plus 199 commas and the 12 bytes around them | 580755 |
   | `POST /` | reservations | `FORWARD_ENVELOPE_BYTES` | 524288 |
   | `PATCH /preferences` | user-profile | `FORWARD_ENVELOPE_BYTES` | 524288 |
 
@@ -3600,8 +3646,8 @@ fixed set (OPS-VALID-7).
   KiB. A large-JSON route parses up to its limit before authentication runs, like any
   route; so the default bounds what an unauthenticated caller can make every other
   route parse. An operator who set `MAX_REQUEST_BODY_BYTES=4194304` explicitly keeps 4 MiB on every route, gaining nothing, and the large-JSON routes then take 8 MiB and the routes they forward to 8.25 MiB; remove an explicit 4194304 to take the new default. \
-  Enforced in: `services/common/herd_common/validation_errors.py` (`extends_body_limit`, `route_body_limit`, `EXTRA_BODY_BYTES_ATTRIBUTE`, `FORWARD_ENVELOPE_BYTES`, `LARGE_JSON_BODY_BYTES`); `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/routes/templates.py` (`create_template`, `update_template`); `services/cabling/app/routes/connections.py` (`create_connections_bulk_endpoint`); `services/ai-orchestrator/app/routes/commit.py` (`commit`); `services/inventory/app/routers/device_configs.py` (`create_config_version`); `services/inventory/app/routers/drivers.py` (`create_new_driver`, `replace_driver_file_endpoint`); `services/inventory/app/routers/bulk.py` (`IMPORT_UPLOAD_BYTES`, `import_devices_endpoint`, `import_templates_endpoint`); `services/cabling/app/routes/bulk.py` (`IMPORT_UPLOAD_BYTES`, `import_topologies_endpoint`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/execution/app/routers/validation.py` (`base64_length`, `validate_package_endpoint`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `save_fork_internal`); `services/execution/app/routers/executions.py` (`manual_execute`, `internal_execute`); `services/reservations/app/routers/reservations.py` (`create_new_reservation`, `update_reservation_fork_canvas`, `save_reservation_fork`); `services/user-profile/app/routers/preferences.py` (`patch_preferences_endpoint`); `tests/unit/test_request_body_limit_wiring.py` (`UPLOAD_ROUTES`, `JSON_UPLOAD_ROUTES`, `LARGE_JSON_ROUTES`, `FORWARD_ROUTES`, `FORM_EXEMPT`, `MEASURED_UNDER_THE_DEFAULT`, `UNBOUNDED_AT_THE_DEFAULT`, `marked_route_problems`, `schema_body_estimate`, `unbounded_problems`) \
-  Pinned by: `services/common/tests/test_request_body_limit.py` (`test_route_body_limit`, `test_route_body_limit_of_a_large_json_route_adds_the_allowance_to_any_setting`, `test_extends_body_limit_returns_the_endpoint_unchanged`, `test_a_marked_route_takes_its_own_limit`, `test_an_upload_route_takes_its_own_limit_and_another_form_does_not`); `services/inventory/tests/test_request_body_limit.py` (`test_an_upload_route_takes_its_own_limit`, `test_the_upload_routes_follow_the_driver_setting_and_the_import_bound`, `test_a_large_json_route_takes_the_allowance`, `test_the_larger_routes_are_exactly_the_uploads_and_the_config_version_create`); `services/reservations/tests/test_request_body_limit.py` (`test_a_large_json_route_takes_the_allowance`); `services/user-profile/tests/test_request_body_limit.py` (`test_the_largest_preferences_body_fits_the_default_and_is_valid`); `services/common/tests/test_request_body_limit_socket.py` (`test_a_large_json_route_refuses_one_byte_over_its_own_limit_and_keeps_the_connection`, `test_a_body_at_a_large_json_routes_limit_reaches_it`); `services/cabling/tests/test_request_body_limit.py` (`test_the_import_route_takes_its_own_limit`, `test_the_larger_routes_are_exactly_the_import_the_large_json_routes_and_the_fork_forwards`, `test_a_large_json_route_takes_the_allowance`, `test_a_generated_large_canvas_is_over_the_default_and_under_the_allowance`, `test_the_largest_pathfind_batch_fits_the_default_and_is_not_marked`, `test_the_largest_bulk_connection_create_is_over_the_default`); `services/ai-orchestrator/tests/test_request_body_limit.py` (`test_the_generate_route_takes_its_own_limit`, `test_the_larger_routes_are_exactly_generate_and_commit`, `test_a_large_json_route_takes_the_allowance`); `services/execution/tests/test_request_body_limit.py` (`test_base64_length_is_the_padded_length`, `test_the_package_validator_takes_its_own_limit`); `services/cabling/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/execution/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/reservations/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/user-profile/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `tests/unit/test_request_body_limit_wiring.py` (`test_every_marked_route_is_in_the_tables_and_every_form_is_marked`, `test_the_mark_check_fails_both_ways`, `test_the_route_tables_name_only_existing_services_and_routes`, `test_each_measured_route_fits_the_default_and_is_not_a_large_json_route`, `test_every_bounded_json_route_over_the_default_is_marked`, `test_the_estimate_matches_each_bounded_measure`, `test_schema_body_estimate`, `test_the_estimate_is_the_compact_json_of_the_largest_body`, `test_every_unbounded_unmarked_json_route_is_listed_with_a_reason`, `test_the_unbounded_table_names_existing_services_with_reasons`, `test_the_unbounded_check_fails_both_ways`, `test_the_specification_names_every_marked_route`); `tests/integration/test_request_body_limit.py` (`test_a_canvas_save_at_the_large_json_limit_succeeds_and_one_byte_more_is_413`, `test_a_large_json_route_reads_a_body_over_the_default_to_authentication`, `test_a_fork_canvas_over_the_default_is_saved_through_reservations_to_cabling`)
+  Enforced in: `services/common/herd_common/validation_errors.py` (`extends_body_limit`, `route_body_limit`, `EXTRA_BODY_BYTES_ATTRIBUTE`, `FORWARD_ENVELOPE_BYTES`, `LARGE_JSON_BODY_BYTES`); `services/cabling/app/routes/topologies.py` (`update_topology`); `services/cabling/app/routes/templates.py` (`create_template`, `update_template`); `services/cabling/app/routes/connections.py` (`create_connections_bulk_endpoint`); `services/ai-orchestrator/app/routes/commit.py` (`commit`); `services/inventory/app/routers/device_configs.py` (`create_config_version`); `services/inventory/app/routers/drivers.py` (`create_new_driver`, `replace_driver_file_endpoint`); `services/inventory/app/routers/bulk.py` (`IMPORT_UPLOAD_BYTES`, `import_devices_endpoint`, `import_templates_endpoint`); `services/cabling/app/routes/bulk.py` (`IMPORT_UPLOAD_BYTES`, `import_topologies_endpoint`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/execution/app/routers/validation.py` (`base64_length`, `validate_package_endpoint`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `save_fork_internal`); `services/execution/app/routers/executions.py` (`manual_execute`, `internal_execute`, `UNRELEASED_PORTS_BODY_BYTES`, `internal_unreleased_ports`); `services/reservations/app/routers/reservations.py` (`create_new_reservation`, `update_reservation_fork_canvas`, `save_reservation_fork`); `services/user-profile/app/routers/preferences.py` (`patch_preferences_endpoint`); `tests/unit/test_request_body_limit_wiring.py` (`UPLOAD_ROUTES`, `JSON_UPLOAD_ROUTES`, `LARGE_JSON_ROUTES`, `SIZED_JSON_ROUTES`, `sized_route_problems`, `FORWARD_ROUTES`, `FORM_EXEMPT`, `MEASURED_UNDER_THE_DEFAULT`, `UNBOUNDED_AT_THE_DEFAULT`, `marked_route_problems`, `schema_body_estimate`, `unbounded_problems`) \
+  Pinned by: `services/common/tests/test_request_body_limit.py` (`test_route_body_limit`, `test_route_body_limit_of_a_large_json_route_adds_the_allowance_to_any_setting`, `test_extends_body_limit_returns_the_endpoint_unchanged`, `test_a_marked_route_takes_its_own_limit`, `test_an_upload_route_takes_its_own_limit_and_another_form_does_not`); `services/inventory/tests/test_request_body_limit.py` (`test_an_upload_route_takes_its_own_limit`, `test_the_upload_routes_follow_the_driver_setting_and_the_import_bound`, `test_a_large_json_route_takes_the_allowance`, `test_the_larger_routes_are_exactly_the_uploads_and_the_config_version_create`); `services/reservations/tests/test_request_body_limit.py` (`test_a_large_json_route_takes_the_allowance`); `services/user-profile/tests/test_request_body_limit.py` (`test_the_largest_preferences_body_fits_the_default_and_is_valid`); `services/common/tests/test_request_body_limit_socket.py` (`test_a_large_json_route_refuses_one_byte_over_its_own_limit_and_keeps_the_connection`, `test_a_body_at_a_large_json_routes_limit_reaches_it`); `services/cabling/tests/test_request_body_limit.py` (`test_the_import_route_takes_its_own_limit`, `test_the_larger_routes_are_exactly_the_import_the_large_json_routes_and_the_fork_forwards`, `test_a_large_json_route_takes_the_allowance`, `test_a_generated_large_canvas_is_over_the_default_and_under_the_allowance`, `test_the_largest_pathfind_batch_fits_the_default_and_is_not_marked`, `test_the_largest_bulk_connection_create_is_over_the_default`); `services/ai-orchestrator/tests/test_request_body_limit.py` (`test_the_generate_route_takes_its_own_limit`, `test_the_larger_routes_are_exactly_generate_and_commit`, `test_a_large_json_route_takes_the_allowance`); `services/execution/tests/test_request_body_limit.py` (`test_base64_length_is_the_padded_length`, `test_the_package_validator_takes_its_own_limit`, `test_the_unreleased_ports_route_takes_its_largest_body_and_no_more`); `services/cabling/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/execution/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/reservations/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `services/user-profile/tests/test_request_body_limit.py` (`test_a_forwarded_body_up_to_the_envelope_is_parsed_and_one_byte_more_is_413`); `tests/unit/test_request_body_limit_wiring.py` (`test_every_marked_route_is_in_the_tables_and_every_form_is_marked`, `test_the_mark_check_fails_both_ways`, `test_each_sized_route_adds_exactly_its_largest_body`, `test_the_sized_route_check_fails_both_ways`, `test_the_route_tables_name_only_existing_services_and_routes`, `test_each_measured_route_fits_the_default_and_is_not_a_large_json_route`, `test_every_bounded_json_route_over_the_default_is_marked`, `test_the_estimate_matches_each_bounded_measure`, `test_schema_body_estimate`, `test_the_estimate_is_the_compact_json_of_the_largest_body`, `test_every_unbounded_unmarked_json_route_is_listed_with_a_reason`, `test_the_unbounded_table_names_existing_services_with_reasons`, `test_the_unbounded_check_fails_both_ways`, `test_the_specification_names_every_marked_route`); `tests/integration/test_request_body_limit.py` (`test_a_canvas_save_at_the_large_json_limit_succeeds_and_one_byte_more_is_413`, `test_a_large_json_route_reads_a_body_over_the_default_to_authentication`, `test_a_fork_canvas_over_the_default_is_saved_through_reservations_to_cabling`)
 - **OPS-VALID-11.** The limit's cost is constant per message, on the event loop like
   everything else in the request: per request two small closures; at the first read
   one pass over the headers and the route lookup; per `http.request` message one
@@ -3754,7 +3800,7 @@ config service's own CORS rule (OPS-CONFIG-21).
 | 405 | `Method not allowed`, with `Allow` | a restarter request to `/restart` with a method other than POST, or to `/health` with one other than GET | OPS-CONFIG-25 |
 | 400 | `Transfer-Encoding is not accepted`, `Content-Length must be one whole number` | a restarter request with a chunked body or a Content-Length that is not one whole number | OPS-CONFIG-25 |
 | 413 | `Request body too large` | a restarter request body over 4096 bytes | OPS-CONFIG-25 |
-| 413 | `{"detail": [{"type": "body_too_large", "loc": ["body"], "msg": "Request body is larger than <limit> bytes"}]}`; the connection stays open | any request whose body is read and is over its route's limit (`MAX_REQUEST_BODY_BYTES`, plus the files an upload route accepts, the large-JSON allowance of a large-JSON route, or the envelope of a forward route), in every service, before authentication | OPS-VALID-9, OPS-VALID-10 |
+| 413 | `{"detail": [{"type": "body_too_large", "loc": ["body"], "msg": "Request body is larger than <limit> bytes"}]}`; the connection stays open | any request whose body is read and is over its route's limit (`MAX_REQUEST_BODY_BYTES`, plus the files an upload route accepts, the large-JSON allowance of a large-JSON route, the largest body of a sized route, or the envelope of a forward route), in every service, before authentication | OPS-VALID-9, OPS-VALID-10 |
 | 413 | the receiving service's own 413 detail, relayed (reservations' fork routes, the `/api/v1` facade), or `The merged notification preferences are too large to store` (notifications), or `The topology this commit builds is <n> bytes, over the <limit>-byte request body limit; ...` (ai-orchestrator commit) | a body forwarded to another service that refuses it for its size, or a commit whose canvas would be | OPS-VALID-12 |
 | 403 | `Admin or superadmin role required` | a non-admin lists health snapshots, reads a report, or writes a secret | OPS-HEALTH-3, OPS-REPORT-1, OPS-SECRET-1 |
 | 422 | `Unknown last_status; allowed: UNKNOWN, HEALTHY, DEGRADED, UNREACHABLE` | an unknown health filter that matches nothing | OPS-HEALTH-4 |
@@ -3828,7 +3874,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Setting | Default | Effect |
 |---|---|---|
 | `LOG_LEVEL` (every service but config) | `INFO` | Root log level (OPS-LOG-8) |
-| `MAX_REQUEST_BODY_BYTES` (every service, config included) | `262144` | Request body limit, decimal digits, at least 65536; a large-JSON route adds 4 MiB, an upload route its files, a forward route the envelope (OPS-VALID-9, OPS-VALID-10) |
+| `MAX_REQUEST_BODY_BYTES` (every service, config included) | `262144` | Request body limit, decimal digits, at least 65536; a large-JSON route adds 4 MiB, an upload route its files, a sized route its largest body, a forward route the envelope (OPS-VALID-9, OPS-VALID-10) |
 | `HERD_BUILD`, `HERD_BUILD_DATE` | `dev`, empty | Build identity reported by `/version` (OPS-VER-3) |
 | `HERD_CONFIG_FILE` | `/etc/herd/config.json` | Where services read the config file (OPS-SET-7) |
 | `HERD_CONFIG_DATA_DIR` (config) | `/data/herd-config` | Where the config service keeps `config.json`, the marker, and the auth file |
@@ -3918,6 +3964,15 @@ at "Start stack": `outbound-proxy` listening on 127.0.0.2:443 (`sudo ss -tanup` 
 `lsof` on the runner). The new ports are exercised by the CI `integration` job and
 the nightly themselves, whose suites (integration, contract, smoke, e2e, OIDC, load)
 all run against them; no separate load or browser test applies.
+OPS-GUARD-20 was added for issue #2040 with its unit tests run. The mechanism was
+measured on throwaway gateways (`traefik:v3.8.0`, containers named `herd-2040-*`, bound to
+127.0.0.1). Without the flag a 75 second upload was cut at 60 seconds over HTTP/1.1 (a 504
+in two runs, a 499 in a third) and over HTTP/2 (a 504), the service behind seeing 12 of 15
+bytes; with the flag set to 900 seconds, and again to 300, both were answered 200 with all
+15 bytes. A slow answer was not cut: 50, 75, 130, and 320 seconds under the default, GET
+and POST, over both protocols, and 130 seconds under 300. No stack test exercises it,
+since no HERD route can be made to read a body for over a minute without a fault seam;
+load and browser tests do not apply to one timeout value.
 
 OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
 and a production `vite build` read for the policy's sources. The stack-free browser tests

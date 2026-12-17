@@ -850,7 +850,8 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12).
   with none is `layer1_path_taken`, merged into `invalid_edges` in canvas edge order in
   the same form as the edge pass's reasons. Claims of other reservations are not read,
   so validation stays blind to them (BB-PATH-1). Device types are read from inventory
-  only when edges of two device pairs meet on one cable; inventory unable to answer is
+  only when edges of two device pairs meet on one cable, then in one round for every
+  device of the cabling graph (TOPO-PCHOICE-4); inventory unable to answer is
   503 `Could not read device types from inventory to check the wiring paths. Retry the
   request.` The edge pass alone (fork canvas PUT and restore) does not place edges. \
   Enforced in: `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`, `VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL`); `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `resolve_canvas_wiring`, `unwireable_as_invalid_edges`) \
@@ -2425,19 +2426,25 @@ reservation's fork opens read-only.
   message, or the inventory outage; any other string detail is shown as sent. Each of
   those structured bodies is used only when every field the dialog or toast reads has
   its type: a string or absent port-claim `message`, string `reservation_id`,
-  `device_id`, and `port` in every conflict, string membership ids, well-formed
+  `device_id`, and `port` in every conflict, and in each conflict either none of
+  `owner_name`, `start_time`, and `end_time` or a string `owner_name` with two times that
+  name instants (issue #2068), string membership ids, well-formed
   `invalid_routes` entries, a string parser `message`. Any other body, an HTML page
   included, never opens the dialog: it toasts its `message` when that is a non-blank string,
   else the plain detail or `Failed to save the reservation fork`, and the editor and
   the drawing stay as they were (issue #1406). A blank parser message toasts
   `Routing intent malformed: no reason given`. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/api/reservations.ts` (`forkConflictDetail`, `forkDeviceNotMemberDetail`, `forkL3IntentInvalidDetail`, `forkL3IntentMalformedDetail`); `frontend/src/lib/errors.ts` (`hasFields`, `isListOf`, `isInvalidRoute`); `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `forkConflictDetail checks the holder fields (issue #2068)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
   for the canvas as loaded, and flushed when the page closes; a read-only fork never
-  autosaves. \
-  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`) \
-  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`)
+  autosaves. Opening live edit writes nothing: the path answer the editor stores on each
+  line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
+  edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
+  other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
+  the path answers included. \
+  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
+  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed, renders
   read-only. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
@@ -2529,6 +2536,34 @@ reservation's fork opens read-only.
   (RES-FORK-6). \
   Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
+- **TOPO-UIFORK-12.** A failed fork read in live edit, with no fork already read, renders
+  no canvas, no live edit bar, and no `Editing reservation` chip, only the reason and a
+  `Back to reservations` button that opens the Reservations page (issue #2067). A 404 on
+  a reservation the editor has read as ended, `COMPLETED`, `CANCELLED`, or `FAILED`
+  (RES-FORK-5: only an `ACTIVE` reservation creates its fork on a read), reads
+  `This reservation has no as-built record: it ended before its topology was set up.`;
+  a 404 on one it has read as not started, `PENDING` or `PENDING_PROVISION`, whose fork
+  arrives when it activates, is the load error below with Retry and, above it,
+  `This reservation has not started, so its topology is not set up yet. Retry once it is active.`;
+  a 404 while the reservation read is still out waits for that read; any other failure,
+  a 404 on an `ACTIVE` reservation or on one the editor could not read included, is the
+  `LoadError` strip `Could not load this reservation's topology.` with the server's
+  reason and Retry, and a Retry that succeeds loads the fork. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/lib/forkLoad.ts` (`forkLoadFailure`, `NO_AS_BUILT_RECORD_TEXT`, `NOT_STARTED_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `says a %s reservation has not started, never that it ended, and offers Retry`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is not-started for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
+- **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
+  then `on <device>`, the device named through the batch device read the dialog sends
+  while it is open (`reservationDeviceLabel`: its name; `Hidden device` for a non-admin
+  once the read answered without it; else its first 8 characters), then the holder: for
+  a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to
+  <end>)` with the times in the viewer's locale, and for an admin the reservation's first
+  8 characters after `reservation`; for one it did not, `held by reservation <first 8>`
+  for an admin and `held by a reservation you cannot see` for anyone else; a conflict
+  whose `owner_name` is empty or only blank counts as one the server did not name. The port,
+  the device, and the owner are each in a `<bdi>` holding `containedText` with
+  `BREAK_ANYWHERE_CLASS` (issue #2068). \
+  Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`) \
+  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and keeps the short ids where nothing is named`, `keeps the short device id while the batch read is out or after it failed, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is
@@ -2857,11 +2892,12 @@ any other (TOPO-SHARE-3).
   chain cable, distinct and sorted, the keys a fork save takes for the wires it builds,
   then the one sharing-writes key every connection create and delete takes
   (`SHARING_WRITES_KEY`), after its inventory and execution calls and before it reads the
-  chain again, counts forks, and looks for claims (BB-PATH-6). A chain that reads
-  differently under the keys is refused with 409 `{"error": "sharing_chain_changed",
-  "message"}`. \
+  chain again, counts forks, and looks for claims (BB-PATH-6). The read under the keys
+  starts with the start cable itself, by its id. A chain that reads differently under the
+  keys (the start cable gone or holding another value, or other cables) is refused with
+  409 `{"error": "sharing_chain_changed", "message"}`. \
   Enforced in: `services/cabling/app/services/link_sharing.py` (`apply_sharing`, `walk_chain_cached`, `lock_sharing_writes`, `SHARING_WRITES_KEY`); `services/cabling/app/services/fork_save_service.py` (`lock_port_keys`) \
-  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_chain_that_changes_under_the_lock_refuses_409`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_save_and_a_change_to_exclusive_cannot_both_pass`, `test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`, `test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass`)
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_chain_that_changes_under_the_lock_refuses_409`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_save_and_a_change_to_exclusive_cannot_both_pass`, `test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`, `test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass`, `test_a_sharing_change_after_the_delete_of_a_lone_trunk_is_409`)
 - **TOPO-SHARE-7.** `PATCH /connections/{id}` takes exactly `{"sharing",
   "connection_ids"}` (anything else, or 0 or more than 100 ids, is 422), is admin only,
   answers 200 with the connection as it now is, and an unknown id is 404 `Connection not
@@ -2923,12 +2959,12 @@ any other (TOPO-SHARE-3).
   cable) is refused with 409 `{"error": "shared_chain_delete", "message"}`; the chain is
   made `exclusive` first. An `exclusive` cable deletes with no inventory call; a shared
   cable deletes once inventory reports neither end with no driver (a lone trunk between
-  two switches), and inventory unable to answer is 503 with the wording of
+  two switches, or a cable at a device inventory no longer answers), and inventory unable to answer is 503 with the wording of
   TOPO-SHARE-12. The delete then takes the sharing-writes key and reads the cable again:
   gone is 404 `Connection not found`, and a sharing that changed meanwhile is 409
   `sharing_chain_changed`. \
   Enforced in: `services/cabling/app/services/link_sharing.py` (`check_delete`, `SHARED_CHAIN_DELETE_MESSAGE`); `services/cabling/app/services/connection_service.py` (`delete_connection`) \
-  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_delete_of_a_shared_cable_in_a_longer_chain_is_refused_409`, `test_delete_of_a_lone_shared_trunk_and_of_an_exclusive_cable`, `test_delete_of_a_shared_cable_with_inventory_down_is_503`, `test_a_delete_whose_cable_changes_under_the_key_is_refused`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`)
+  Pinned by: `services/cabling/tests/test_link_sharing.py` (`test_delete_of_a_shared_cable_in_a_longer_chain_is_refused_409`, `test_delete_of_a_lone_shared_trunk_and_of_an_exclusive_cable`, `test_delete_of_a_shared_cable_with_inventory_down_is_503`, `test_a_delete_whose_cable_changes_under_the_key_is_refused`, `test_a_device_inventory_does_not_know_ends_the_chain_and_its_cable_deletes`); `services/cabling/tests/test_backbone_races_live_pg.py` (`test_a_change_to_shared_and_a_delete_in_its_chain_cannot_both_pass`)
 - **TOPO-SHARE-14.** The Connections page shows each connection's sharing in a Sharing
   column (`Shared` or `Exclusive`) and a row action, `Share` for an exclusive cable and
   `Make exclusive` for a shared one, that opens one confirmation for the cable's whole
@@ -2997,18 +3033,23 @@ any other (TOPO-SHARE-3).
   version stores no paths (written before 0017) has its links kept on its first save by
   its wires: the cheapest path over the fork's wires whose cable still exists, where a
   wire recorded under one of the link's edges of the last saved canvas, or under none,
-  costs 1 and any other 1,000,000; that save stores the paths. Kept links are placed
+  costs 1, one recorded under an edge id the last saved canvas does not name costs
+  1,000, and one recorded under another link's edge id 1,000,000; that save stores the
+  paths. Only path choice and prune read the stored paths: the fork read, the version
+  read, a version restore, and the canvas PUT leave them unloaded. Kept links are placed
   before any new link is chosen. A stored path is read in time linear in its cables; the
   fallback builds one adjacency and stops each search at the link's source, in a worker
   thread. \
-  Enforced in: `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `recorded_path`, `legacy_kept_paths`, `link_identity`, `link_paths_to_json`, `link_paths_from_json`, `_link_paths_after_prune`, `resolve_canvas_wiring`, `save_fork`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/migrations/versions/0017_fork_version_link_paths.py` (`upgrade`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_resave_keeps_the_present_trunk_when_a_better_named_one_appears`, `test_a_link_whose_cable_is_gone_is_chosen_again`, `test_a_link_with_other_ports_is_a_new_link`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_a_redrawn_edge_keeps_its_trunk_on_every_later_save`, `test_an_edge_with_no_id_keeps_its_trunk`, `test_a_link_riding_another_links_hops_keeps_them`, `test_first_save_after_the_upgrade_keeps_every_link`, `test_a_link_on_a_detour_keeps_it_when_another_link_takes_the_free_trunk`, `test_prune_keeps_the_paths_of_the_links_left`, `test_resaving_an_unchanged_canvas_never_changes_a_hop`, `test_resaving_a_fork_wired_before_the_upgrade_never_changes_a_hop`, `test_a_1000_link_fork_keeps_its_links_in_linear_time`)
+  Enforced in: `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `recorded_path`, `legacy_kept_paths`, `link_identity`, `link_paths_to_json`, `link_paths_from_json`, `_link_paths_after_prune`, `resolve_canvas_wiring`, `save_fork`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/migrations/versions/0017_fork_version_link_paths.py` (`upgrade`); `services/cabling/app/routes/forks.py` (`_WITHOUT_LINK_PATHS`) \
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_fork_reads_leave_the_stored_link_paths_unloaded`, `test_resave_keeps_the_present_trunk_when_a_better_named_one_appears`, `test_a_link_whose_cable_is_gone_is_chosen_again`, `test_a_link_with_other_ports_is_a_new_link`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_a_redrawn_edge_keeps_its_trunk_on_every_later_save`, `test_an_edge_with_no_id_keeps_its_trunk`, `test_a_link_riding_another_links_hops_keeps_them`, `test_first_save_after_the_upgrade_keeps_every_link`, `test_first_save_after_the_upgrade_keeps_a_line_beside_a_redrawn_one`, `test_first_save_after_the_upgrade_keeps_a_link_on_its_chosen_port`, `test_activation_goes_around_a_held_trunk`, `test_a_link_on_a_detour_keeps_it_when_another_link_takes_the_free_trunk`, `test_prune_keeps_the_paths_of_the_links_left`, `test_resaving_an_unchanged_canvas_never_changes_a_hop`, `test_resaving_a_fork_wired_before_the_upgrade_never_changes_a_hop`, `test_a_1000_link_fork_keeps_its_links_in_linear_time`)
 - **TOPO-PCHOICE-4.** Within one fork a new link does not take a cable that a link
   between another device pair already uses when either end of that cable is a `Layer 1
   Switch` (BB-PATH-3); links are placed in canvas order, kept links first, so the first
-  link over a channel keeps it. Device types are read from inventory only for the ends
-  of a cable the chosen path shares with another pair, so a canvas where no two pairs
-  meet makes no inventory call; inventory unable to answer is 503 `Could not read device
+  link over a channel keeps it. Inventory is asked only once a chosen path shares a
+  cable with another pair, and then for every device of the cabling graph whose type is
+  not yet known, in one round (batches of 500 ids), so a canvas where no two pairs meet
+  makes no inventory call and one where they meet makes one round of calls each time
+  path choice runs, however many links it has; inventory unable to answer is 503 `Could not read device
   types from inventory to choose the wiring paths; nothing was changed. Retry the
   request.` Two links between Layer 2 switches still share a trunk, and two edges of one
   pair with no ports chosen are still one wire. A link left with no path that has one
@@ -3021,7 +3062,7 @@ any other (TOPO-SHARE-3).
   edge ids. Links already wired before this rule existed that share such a cable keep
   their paths (TOPO-PCHOICE-3), so such a reservation keeps working and saves. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`choose`, `resolve_canvas_wiring`, `UnwireableEdge`, `LINKS_UNWIREABLE_MESSAGE`); `services/cabling/app/routes/forks.py` (`save_fork_internal`); `services/cabling/app/services/fork_service.py` (`create_fork`) \
-  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_two_pairs_never_share_a_layer1_cable`, `test_two_pairs_may_share_a_trunk_between_layer2_switches`, `test_same_pair_without_ports_is_still_one_wire_and_asks_nothing`, `test_inventory_unavailable_when_pairs_meet_is_503`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_an_unwireable_edge_with_chosen_ports_is_not_called_unconstrained_skip`, `test_activation_builds_the_other_links_and_logs_one_warning`, `test_a_live_fork_whose_links_already_share_a_channel_keeps_working`); `services/cabling/tests/test_forks.py` (`test_save_fork_dedups_shared_hop`)
+  Pinned by: `services/cabling/tests/test_path_choice.py` (`test_two_pairs_never_share_a_layer1_cable`, `test_two_pairs_may_share_a_trunk_between_layer2_switches`, `test_same_pair_without_ports_is_still_one_wire_and_asks_nothing`, `test_inventory_unavailable_when_pairs_meet_is_503`, `test_a_thousand_links_over_two_switches_ask_inventory_once`, `test_a_new_link_goes_around_a_kept_layer1_cable`, `test_an_unwireable_edge_with_chosen_ports_is_not_called_unconstrained_skip`, `test_activation_builds_the_other_links_and_logs_one_warning`, `test_a_live_fork_whose_links_already_share_a_channel_keeps_working`); `services/cabling/tests/test_forks.py` (`test_save_fork_dedups_shared_hop`)
 - **TOPO-PCHOICE-5.** The claim lock and check run after path choice. When the claim
   check refuses a port path choice did not see held, or the fork's own wires differ from
   those path choice read, the transaction is rolled back and the save or activation
@@ -3236,11 +3277,14 @@ None at present.
   path when another order would have given every link one (TOPO-PCHOICE-4,
   TOPO-VAL-15). Recorded in ADR 0019 (risks).
 - The first save of a fork whose versions store no link paths keeps each link by its
-  wires (TOPO-PCHOICE-3). When a link's wires were recorded under no edge id (rows from
-  before migration 0008) or under an edge id the last saved canvas no longer names, and
-  the fork's wires hold two paths of equal cost for it, that save takes the one with
-  the smaller port names, which can move it; from then on its path is stored. Recorded in
-  the docstring of `legacy_kept_paths`.
+  wires (TOPO-PCHOICE-3), and can move a link when another path over the fork's wires
+  costs no more than its own (a tie goes to the smaller port names). That needs a second
+  route between the link's ends whose wires carry no edge id (rows from before migration
+  0008, or a line drawn with no id), or, for a link whose own wires carry an edge id the
+  last saved canvas no longer names, a route whose wires carry such an id too (both
+  lines deleted and drawn again before the upgrade). A redrawn line beside a line under
+  its present id keeps its path, either way round. From then on its path is stored.
+  Recorded in the docstring of `legacy_kept_paths`.
 - Topology version restore is blocked for every caller, owner and admin included, while
   any live reservation references the topology, unlike the PUT lock (TOPO-VER-5).
   Recorded in [USER_GUIDE.md](../USER_GUIDE.md) and [TOPOLOGY_EDITOR.md](../TOPOLOGY_EDITOR.md).

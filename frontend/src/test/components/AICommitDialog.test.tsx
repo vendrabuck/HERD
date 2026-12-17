@@ -173,6 +173,41 @@ describe("AICommitDialog", () => {
     );
   });
 
+  // Issue #2066: the toast names each device whose config did not apply, by
+  // its proposal role, with the commit answer's reason, and stays until
+  // dismissed since the dialog closes and the editor moves on.
+  it("names each failed device config's role and reason in a toast that stays until dismissed", async () => {
+    server.use(
+      http.post("/api/ai/commit", () =>
+        HttpResponse.json({
+          topology_id: "t-new",
+          reservation_id: "r-new",
+          config_results: [
+            { role: "fw1", device_id: "d1", status: "failed", error: "Driver cannot configure this device" },
+            { role: "sw<b>1</b>", device_id: "d2", status: "failed", error: null },
+            { role: "rtr1", device_id: "d3", status: "success" },
+          ],
+        }),
+      ),
+    );
+    const { onClose } = renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+    const [body, options] = toastError.mock.calls[0];
+    expect(options).toEqual({ className: "[overflow-wrap:anywhere]", duration: Infinity });
+    const { container } = render(<>{(body as (t: { id: string }) => ReactNode)({ id: "toast-1" })}</>);
+    expect(container.querySelector("b")).toBeNull();
+    expect(container.textContent?.replace("\u00d7", "")).toBe(
+      [
+        "Topology created, but 2 device configs failed to apply:",
+        "\u2068fw1\u2069: \u2068Driver cannot configure this device\u2069",
+        "\u2068sw<b>1</b>\u2069: \u2068no reason given\u2069",
+      ].join("\n"),
+    );
+  });
+
   it("forwards elements and their attachment edges in the commit body", async () => {
     let capturedBody: unknown;
     server.use(

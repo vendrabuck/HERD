@@ -43,11 +43,15 @@ change because another piece took a device):
   cabled to the patch switch and nothing else; and `Manual sample router` on the
   seeded `Aerendir RTR-9000` template, polled every 60 s, with a config history written
   as admin1: v1 "Baseline", v2 "Move to the test VLAN" (another description and VLAN),
-  v3 restored from v1. All five devices join Lab Bravo. Each object is looked up by
+  v3 restored from v1; and `Manual sample firewall` on `Helix HF-3300`, which admin1
+  creates, with its ports (eth1 to eth8) and its one cable, eth1 to the patch switch's
+  0/0/3, so the device admin3's inventory search names shows a seeded admin under
+  Created by. All six devices join Lab Bravo. Each object is looked up by
   name (a config version by its description, v3 by `restored_from_id`) and created
   only when absent; one of the sample's name that differs (a driver of another kind,
   a template on another driver, a device on another template, address, sample field,
-  or poll interval, a cable port another connection holds) is refused, never changed.
+  or poll interval, a firewall not created by admin1, a cable port another connection
+  holds) is refused, never changed.
   On a device that matches, what a stopped run left out is completed: its ports, its
   Lab Bravo membership, its cables, its config versions. The two templates are made
   with the Layer 3 and Layer 1 switch icons (seedtools/icons.py), and one found with
@@ -56,7 +60,7 @@ change because another piece took a device):
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
   "HA failover pair" (the first two AVAILABLE load balancers by name, with an L1 and
-  an L2 edge, and the two sample firewalls, unlinked), and "VPC peering" (the first
+  an L2 edge, and the two sample DUTs, unlinked), and "VPC peering" (the first
   AVAILABLE server). Every pick is among the devices user2 can see (Lab Bravo's on the
   standard seed); the switches, which a non-admin's device listing leaves out
   (INV-VIS-4), are read as the superadmin. The marker: user2 owns it (checked on each
@@ -71,10 +75,13 @@ change because another piece took a device):
   run stopped between the two leaves a provisional name the next run finishes; a
   marked one is never saved again. Before any booking, "HA failover pair" must still
   hold both sample DUTs, "Spine-leaf" the L3 switch, and "VPC peering" must be one
-  node naming a server user2 can see (`story_canvas_refusal`).
+  node naming a server user2 can see (`story_canvas_refusal`). Every line is in the
+  shape the editor gives a drawn line (`seedtools.topologies.layer_edge`), so it draws
+  with its layer badge and hop label; a story topology saved before the seed wrote
+  that shape keeps its plain grey lines, since a marked one is never saved again.
 - `fork-story` (user2, the week rule below): user2 books "HA failover pair", purpose
   FORK_PURPOSE, and live-edits the booking's fork: v1 is the activation snapshot; v2
-  adds an L1 link between the two sample firewalls, whose only path runs through the
+  adds an L1 link between the two sample DUTs, whose only path runs through the
   refusing patch switch, so a real reconcile records that hop FAILED; v3 restores v1
   and adds the link again (v3 carries the restore mark and the FAILED row stays); then
   v2 is restored onto the draft and left unsaved. `fork_steps` reads how far a fork
@@ -110,7 +117,7 @@ change because another piece took a device):
   its sign-in is refused with 401 (any other refusal stops the run), and must see no
   device; the saved list settings: user2's
   topologies filtered to Mine, admin2's topology search "Partial Mesh Gap", admin3's
-  inventory search naming a cabled seeded firewall, admin4's naming the sample
+  inventory search naming the sample firewall, admin4's naming the sample
   router, each written only when it differs.
 
 Every piece follows the rules of the first: a marker, a time rule, a lookup before any
@@ -166,7 +173,7 @@ from .drivers import _make_driver_zip_from_dir, get_or_create_driver
 from .icons import LAYER_1_SWITCH, LAYER_3_SWITCH, VIRTUAL_MACHINE, icon_for
 from .inventory import ensure_ports, fill_template_icon
 from .pool import SeedRequestError, expect
-from .topologies import build_canvas
+from .topologies import build_canvas, layer_edge
 
 # -- the story's fixed names ----------------------------------------------------------
 
@@ -675,6 +682,11 @@ L3_SWITCH_NAME = "Manual sample L3 switch"
 PATCH_SWITCH_NAME = "Manual sample patch switch"
 DUT_NAMES = ("Manual sample DUT 1", "Manual sample DUT 2")
 CONFIG_DEVICE_NAME = "Manual sample router"
+# The device admin3's inventory search names (admin-equipment): made by admin1, so the
+# expanded row's "Created by" names a seeded admin and never the superadmin; its eth1
+# cabled to the patch switch and its other ports free.
+FIREWALL_NAME = "Manual sample firewall"
+FIREWALL_AUTHOR = "admin1"
 # Seeded templates (seedtools/catalog.py) the sample devices are made on.
 DUT_TEMPLATE_NAME = "Helix HF-3300"
 CONFIG_TEMPLATE_NAME = "Aerendir RTR-9000"
@@ -695,8 +707,12 @@ PATCH_PORTS = ("0/0/", 8)
 ROUTER_PATTERN = re.compile(r"^[A-Z]+-RTR - ")
 UPLINK_ROUTER_PORT = "eth32"
 L3_UPLINKS = ("eth1", "eth2")
-# The patch switch: each DUT's eth1 lands on one of its ports, and nothing else does.
+# The patch switch: each DUT's eth1 lands on one of its ports, and the sample
+# firewall's eth1 on 0/0/3 (FIREWALL_CABLE); nothing else does.
 PATCH_CABLES = ((DUT_NAMES[0], "eth1", "0/0/1"), (DUT_NAMES[1], "eth1", "0/0/2"))
+# The firewall's one cable, also to the patch switch: a leaf, so it opens no new path
+# between any two other devices, the DUTs included.
+FIREWALL_CABLE = ("eth1", "0/0/3")
 
 L3_CONFIG_DESCRIPTION = "Lab addressing"
 L3_CONFIG = {
@@ -788,11 +804,17 @@ def _ensure_template(client: httpx.Client, templates: list[dict], body: dict) ->
 
 
 def _ensure_gear_device(
-    client: httpx.Client, devices: list[dict], name: str, template_id: str, extra: dict
+    client: httpx.Client,
+    devices: list[dict],
+    name: str,
+    template_id: str,
+    extra: dict,
+    creator: str | None = None,
 ) -> dict:
-    """A sample device looked up by name; created when absent. One that exists on
-    another template, or whose address, other sample fields, or poll interval differ
-    from the sample's, is refused, never changed."""
+    """A sample device looked up by name; created through `client` when absent. One
+    that exists on another template, whose address, other sample fields, or poll
+    interval differ from the sample's, or, when `creator` is given, whose
+    `created_by_name` is not `creator`, is refused, never changed."""
     field_data = {"ip": extra.get("ip", "192.0.2.200"), "login": "admin", "password": "admin123"}
     field_data.update(extra.get("fields", {}))
     poll = extra.get("poll_interval_seconds")
@@ -809,6 +831,11 @@ def _ensure_gear_device(
                 f"the device {name!r} exists and is not the sample's (another template, "
                 "field, or poll interval); seed-manual changes no device, so remove it and "
                 "run again"
+            )
+        if creator is not None and found.get("created_by_name") != creator:
+            raise ManualSeedRefused(
+                f"the device {name!r} exists and was not created by {creator}, as the "
+                "sample is; seed-manual changes no device, so remove it and run again"
             )
         print(f"  Exists device: {name}")
         return found
@@ -926,16 +953,21 @@ def seed_sample_gear(story: Story) -> str:
         config_template,
         {"ip": "192.0.2.210", "poll_interval_seconds": GEAR_POLL_SECONDS},
     )
-    gear = [l3, patch, *duts, router]
+    author = story.account(FIREWALL_AUTHOR)
+    firewall = _ensure_gear_device(
+        author, devices, FIREWALL_NAME, dut_template, {"ip": "192.0.2.205"}, FIREWALL_AUTHOR
+    )
+    gear = [l3, patch, *duts, router, firewall]
 
     ports = 0
-    for device, (prefix, count) in [
-        (l3, L3_SWITCH_PORTS),
-        (patch, PATCH_PORTS),
-        (duts[0], DUT_PORTS),
-        (duts[1], DUT_PORTS),
+    for writer, device, (prefix, count) in [
+        (client, l3, L3_SWITCH_PORTS),
+        (client, patch, PATCH_PORTS),
+        (client, duts[0], DUT_PORTS),
+        (client, duts[1], DUT_PORTS),
+        (author, firewall, DUT_PORTS),
     ]:
-        ports += ensure_ports(client, device["id"], port_template, [(prefix, count)])
+        ports += ensure_ports(writer, device["id"], port_template, [(prefix, count)])
     if ports:
         print(f"  Created {ports} port(s)")
 
@@ -954,16 +986,17 @@ def seed_sample_gear(story: Story) -> str:
 
     by_name = {d["name"]: d for d in gear}
     cables = [
-        (by_name[dut]["id"], port, patch["id"], patch_port)
+        (client, by_name[dut]["id"], port, patch["id"], patch_port)
         for dut, port, patch_port in PATCH_CABLES
     ]
     cables += [
-        (l3["id"], uplink, r["id"], UPLINK_ROUTER_PORT)
+        (client, l3["id"], uplink, r["id"], UPLINK_ROUTER_PORT)
         for uplink, r in zip(L3_UPLINKS, uplink_routers(story, l3["id"]))
     ]
+    cables.append((author, firewall["id"], FIREWALL_CABLE[0], patch["id"], FIREWALL_CABLE[1]))
     made = 0
-    for a, port_a, b, port_b in cables:
-        outcome = ensure_connection(client, a, port_a, b, port_b)
+    for writer, a, port_a, b, port_b in cables:
+        outcome = ensure_connection(writer, a, port_a, b, port_b)
         if outcome == CABLE_CREATED:
             made += 1
         elif outcome != CABLE_EXISTED:
@@ -977,7 +1010,8 @@ def seed_sample_gear(story: Story) -> str:
     versions = _ensure_l3_config(client, l3["id"]) + _ensure_config_history(story, router["id"])
     return (
         f"{len(gear)} devices ({L3_SWITCH_NAME}, {PATCH_SWITCH_NAME} refusing "
-        f"{FAIL_ACTIONS}, {len(duts)} DUTs, {CONFIG_DEVICE_NAME}), {len(cables)} cables, "
+        f"{FAIL_ACTIONS}, {len(duts)} DUTs, {CONFIG_DEVICE_NAME}, {FIREWALL_NAME} by "
+        f"{FIREWALL_AUTHOR}), {len(cables)} cables, "
         f"{versions} config version(s) written now"
     )
 
@@ -1380,10 +1414,11 @@ def is_fork_marked(row: dict, owner_id: str, topology_id: str) -> bool:
 
 
 def with_failover_edge(canvas: dict, dut_ids: list[str]) -> dict:
-    """`canvas` plus the drill's L1 link between the two sample firewalls' nodes;
-    refused when either node is missing. An existing edge of that id is replaced."""
+    """`canvas` plus the drill's L1 link between the two sample DUTs' nodes, in
+    the editor's shape (`layer_edge`); refused when either node is missing. An
+    existing edge of that id is replaced."""
     nodes = {
-        str(((n.get("data") or {}).get("device") or {}).get("id")): n["id"]
+        str(((n.get("data") or {}).get("device") or {}).get("id")): n
         for n in canvas.get("nodes") or []
     }
     if not all(d in nodes for d in dut_ids):
@@ -1392,14 +1427,7 @@ def with_failover_edge(canvas: dict, dut_ids: list[str]) -> dict:
             f"{TOPO_HA!r} topology is not the story's"
         )
     edges = [e for e in canvas.get("edges") or [] if e.get("id") != FAILOVER_EDGE_ID]
-    edges.append(
-        {
-            "id": FAILOVER_EDGE_ID,
-            "source": nodes[dut_ids[0]],
-            "target": nodes[dut_ids[1]],
-            "data": {"layer": "L1", "isProposal": False},
-        }
-    )
+    edges.append(layer_edge(FAILOVER_EDGE_ID, nodes[dut_ids[0]], nodes[dut_ids[1]], "L1"))
     return {**canvas, "edges": edges}
 
 
@@ -2023,12 +2051,11 @@ MANUAL_ACCOUNTS = (
         "role": None,
     },
 )
-# A cabled seeded DUT for admin3's inventory search: the first Aerendir firewall the
-# catalog generates (every seeded DUT has eth1 to eth7 cabled).
+# admin3's inventory search names the sample firewall admin1 made (sample-gear).
 PREFERENCES = (
     (STORY_OWNER, "topologies", {"search": "", "owner": "mine"}),
     ("admin2", "topologies", {"search": "Partial Mesh Gap"}),
-    ("admin3", "inventory", {"search": None}),
+    ("admin3", "inventory", {"search": FIREWALL_NAME}),
     ("admin4", "inventory", {"search": CONFIG_DEVICE_NAME}),
 )
 
@@ -2058,12 +2085,6 @@ def _ensure_account(story: Story, account: dict) -> bool:
     return True
 
 
-def cabled_dut_name() -> str:
-    from .catalog import DEVICES
-
-    return next(d["name"] for d in DEVICES if d["template"] == "Aerendir FW-2200")
-
-
 def seed_accounts_and_prefs(story: Story) -> str:
     """The `accounts-and-prefs` piece; returns its summary line."""
     done = []
@@ -2079,8 +2100,6 @@ def seed_accounts_and_prefs(story: Story) -> str:
                 "needs an account no device group is granted to"
             )
     for username, key, value in PREFERENCES:
-        if key == "inventory" and value["search"] is None:
-            value = {"search": cabled_dut_name()}
         client = story.account(username)
         stored = expect(client.get(f"{BASE}/user-profile/preferences"), {200}).json()
         if (stored.get("saved_filters") or {}).get(key) != value:
@@ -2100,6 +2119,7 @@ STORY: tuple[Piece, ...] = (
             "user-topology/routing-panel",
             "user-live-editing/wiring-tab",
             "admin-health-config/*",
+            "admin-equipment/device-row",
         ),
         seed_sample_gear,
     ),

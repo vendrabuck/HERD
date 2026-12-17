@@ -147,7 +147,7 @@ Click **Commit**. The orchestrator:
 5. Creates a reservation.
 6. If **Apply device configs** is checked, calls the execution service's `POST /execute` per configured device.
 
-On success, you're navigated to the new topology's page. The toast summarizes anything that went wrong (e.g., "Topology created, but 2 device configs failed to apply"). A config push that got no answer from execution in time is counted as "got no answer in time and may still be applying", not as failed, and a device the commit's configuration time limit (`AI_COMMIT_CONFIG_DEADLINE_S`, 300 seconds) left unattempted as "not attempted before the time limit".
+On success, you're navigated to the new topology's page. The toast summarizes anything that went wrong (e.g., "Topology created, but 2 device configs failed to apply") and then lists the devices by their proposal role with the reason, five at most. A config push that got no answer from execution in time is counted as "got no answer in time and may have been configured, so check it", not as failed, and a device the commit's configuration time limit (`AI_COMMIT_CONFIG_DEADLINE_S`, 300 seconds) left unattempted as "not attempted before the time limit".
 
 ### Commit-time wireability check
 

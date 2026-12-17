@@ -20,6 +20,7 @@ from herd_common.validation_errors import (
 )
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.config import settings
 from app.database import get_db
@@ -98,6 +99,12 @@ EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL = (
 )
 
 
+# Only path choice and prune read `fork_versions.link_paths`, which every version
+# stores and which grows with the fork's links; the fork reads here answer canvases
+# and summaries, so they leave it unloaded.
+_WITHOUT_LINK_PATHS = defer(ForkVersion.link_paths)
+
+
 async def _saved_canvas_in_its_place(latest: ForkVersion | None) -> dict | None:
     """What the fork read answers in place of a draft without the shape: the canvas
     of the latest saved version, which the fork's wiring rows were reconciled to,
@@ -118,11 +125,12 @@ async def _answered_draft(fork: ReservationFork, latest: ForkVersion | None) -> 
 
 async def _latest_fork_version(db: AsyncSession, fork: ReservationFork) -> ForkVersion | None:
     """The fork's version with the highest number, the one the fork read answers in
-    place of a draft without the shape."""
+    place of a draft without the shape. Its stored link paths are not loaded."""
     return (
         (
             await db.execute(
                 select(ForkVersion)
+                .options(_WITHOUT_LINK_PATHS)
                 .where(ForkVersion.fork_id == fork.id)
                 .order_by(ForkVersion.version_number.desc())
                 .limit(1)
@@ -209,7 +217,7 @@ async def _load_fork(
 async def _load_fork_version(
     db: AsyncSession, fork_id: uuid.UUID, version_id: uuid.UUID
 ) -> ForkVersion:
-    version = await db.get(ForkVersion, version_id)
+    version = await db.get(ForkVersion, version_id, options=[_WITHOUT_LINK_PATHS])
     if version is None or version.fork_id != fork_id:
         raise HTTPException(status_code=404, detail="Version not found")
     return version
@@ -535,6 +543,7 @@ async def get_fork_internal(
         (
             await db.execute(
                 select(ForkVersion)
+                .options(_WITHOUT_LINK_PATHS)
                 .where(ForkVersion.fork_id == fork.id)
                 .order_by(ForkVersion.version_number.desc())
             )

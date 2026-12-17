@@ -17,7 +17,8 @@ the rules below left open were made there:
 - BB-PATH-2 is built by storing each link's path on the fork version a save, an
   activation, or a device prune writes; a save keeps a link on it while its cables exist,
   whatever the link's edge id, and a fork saved before that keeps its links by its wires on
-  its first save (TOPO-PCHOICE-3);
+  its first save, where rarely one can move (see the limits of `docs/specs/topology.md`)
+  (TOPO-PCHOICE-3);
 - a link BB-PATH-3 leaves with no path is reported by validation as `layer1_path_taken`,
   refuses a fork save with 409 before anything is built, and at activation the other links
   are built and one warning is logged; validation places links in canvas order as such an
@@ -424,6 +425,14 @@ cannot discover stays in that state and loses nothing.
   manual run answers 503.
 - **BB-PROT-6.** A protected port cannot be chosen as the end of a drawn link, and is shown as
   "backbone" in the port list.
+
+Built in execution (phase 1): BB-PROT-2 to BB-PROT-5 hold for a port cabling reports as an
+end of a `shared` connection. They now live as WIRE-PROT-1 to WIRE-PROT-7 and WIRE-L2-1 in
+`docs/specs/provisioning-and-wiring.md` and as CFG-EXEC-19 to CFG-EXEC-21 in
+`docs/specs/device-configuration.md`. Execution's service-to-service route "Rows not yet
+released on a port" (2.13) is built as `POST /internal/wiring/unreleased-ports`
+(WIRE-PROT-8, WIRE-PROT-9). Not built here: BB-PROT-1 (cabling decides what is protected),
+the attachment half of BB-PROT-1 (phase 2), and BB-PROT-6.
 
 ## 2.8 Rules: discovery (phase 4)
 

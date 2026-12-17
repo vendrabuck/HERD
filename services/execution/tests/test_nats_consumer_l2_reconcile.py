@@ -584,6 +584,84 @@ async def test_reconcile_settles_stale_failed_join_through_remove():
     assert await _l2_rows("FAILED") == []
 
 
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_wiring_change_keeps_a_number_another_reservation_holds_on_the_port(held):
+    """Functional, issue #2092, through handle_wiring_changed: two stale joins of this
+    reservation on a RELEASED allocation holding 300, on ports 0/0/7 and 0/0/8 (a lost
+    join and an ordinary failed build). With another reservation's ACTIVE membership on
+    0/0/7 sitting on its ACTIVE allocation holding 300, only 0/0/8 is removed from 300;
+    both stale rows end RELEASED, and the other reservation's rows are unchanged."""
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+
+    async with TestSessionLocal() as s:
+        released = VlanAssignment(
+            reservation_id=uuid.UUID(RES_ID),
+            fabric_id=FABRIC,
+            vlan_id=300,
+            switch_device_ids=[SW_L2],
+            defined_switch_ids=[],
+            status="RELEASED",
+        )
+        s.add(released)
+        await s.commit()
+        released_id = released.id
+    lost = await _seed_l2_failed("0/0/7", released_id, err=JOIN_LOST_ALLOCATION_RELEASED)
+    ordinary = await _seed_l2_failed("0/0/8", released_id)
+    other = uuid.uuid4()
+    if held:
+        async with TestSessionLocal() as s:
+            holder_alloc = VlanAssignment(
+                reservation_id=other,
+                fabric_id=FABRIC,
+                vlan_id=300,
+                switch_device_ids=[SW_L2],
+                defined_switch_ids=[SW_L2],
+                status="ACTIVE",
+            )
+            s.add(holder_alloc)
+            await s.flush()
+            s.add(
+                L2PortAssignment(
+                    reservation_id=other,
+                    vlan_assignment_id=holder_alloc.id,
+                    switch_device_id=uuid.UUID(SW_L2),
+                    port="0/0/7",
+                    status="ACTIVE",
+                    intended="ACTIVE",
+                )
+            )
+            await s.commit()
+
+    async def _others():
+        async with TestSessionLocal() as s:
+            allocations = (
+                await s.execute(
+                    select(VlanAssignment.id, VlanAssignment.status, VlanAssignment.vlan_id).where(
+                        VlanAssignment.reservation_id == other
+                    )
+                )
+            ).all()
+            memberships = (
+                await s.execute(
+                    select(
+                        L2PortAssignment.id, L2PortAssignment.status, L2PortAssignment.port
+                    ).where(L2PortAssignment.reservation_id == other)
+                )
+            ).all()
+        return sorted(allocations), sorted(memberships)
+
+    before = await _others()
+    calls = await _reconcile([])
+
+    removes = sorted((p, v) for a, p, v in calls if a == "remove_from_vlan")
+    expected = [("0/0/8", 300)] if held else [("0/0/7", 300), ("0/0/8", 300)]
+    assert removes == expected
+    assert not any(a == "add_to_vlan" for a, _p, _v in calls)
+    by_id = {r.id: r for r in await _l2_rows()}
+    assert (by_id[lost].status, by_id[ordinary].status) == ("RELEASED", "RELEASED")
+    assert await _others() == before
+
+
 async def test_reconcile_still_rebuilds_failed_join_that_is_still_intended():
     """The asymmetry pin (issue #491): the remove diff is widened with FAILED
     intended-ACTIVE rows, but the ADD diff keeps comparing intended against ACTIVE rows
