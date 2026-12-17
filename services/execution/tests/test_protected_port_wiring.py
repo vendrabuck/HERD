@@ -23,6 +23,7 @@ from app.services.nats_consumer import (
     _apply_l2_memberships,
     _apply_wiring_pairs,
     _derive_l2_memberships,
+    _teardown_from_ledgers,
     handle_wiring_changed,
 )
 from app.services.wiring.upstream import ProtectedPortsUnavailable, TransientUpstreamError
@@ -426,15 +427,127 @@ async def _retry(channel, reader, sandbox):
 
 
 @pytest.mark.parametrize("channel", ["manual", "tick"])
-async def test_a_retry_refuses_a_cross_connect_on_a_protected_port(channel):
+async def test_a_retry_refuses_a_cross_connect_on_a_protected_port_and_the_teardown_undoes_it(
+    channel,
+):
+    """The refused build's row failed with a retryable reason (the connect may have
+    landed), so the refusal leaves it as it was, and the terminal teardown still parks it
+    and drives its disconnect, with no protected-port read (BB-PROT-4)."""
     row_id = await _seed_failed_l1()
     sandbox = _Sandbox()
     await _retry(channel, _reader(L1_WIRES, _protected({SW_L1: ("1/1",)})), sandbox)
     assert sandbox.calls == []
     async with TestSessionLocal() as s:
         row = await s.get(L1ConnectionAssignment, row_id)
-    assert (row.status, row.intended) == ("FAILED", "ACTIVE")
-    assert row.last_error == _protected_reason("switch", SW_L1, "1/1")
+    assert (row.status, row.intended, row.attempts) == ("FAILED", "ACTIVE", 1)
+    assert row.last_error == "driver timed out"
+
+    teardown = _Sandbox()
+    reader = _reader([], always(ProtectedPortsUnavailable("cabling is down")))
+    with _stack(teardown):
+        await _teardown_from_ledgers(RES_ID, reader, _sessions())
+    assert teardown.port_calls() == [
+        (SW_L1, "disconnect_ports", {"port_a": "1/1", "port_b": "1/2"})
+    ]
+    assert reader.reads_of("protected_ports") == []
+    async with TestSessionLocal() as s:
+        assert (await s.get(L1ConnectionAssignment, row_id)).status == "RELEASED"
+
+
+PINNED = "recorded hop unresolvable: endpoint gone"
+
+
+@pytest.mark.parametrize(
+    "status, intended, reason, left",
+    [
+        ("FAILED", "ACTIVE", "driver timed out", True),
+        ("FAILED", "RELEASED", "driver timed out", True),
+        ("FAILED", "RELEASED", PINNED, True),
+        ("ACTIVE", "ACTIVE", None, True),
+        ("FAILED", "ACTIVE", PINNED, False),
+    ],
+    ids=["build-may-have-landed", "release-pending", "release-pinned", "active", "never-driven"],
+)
+async def test_an_l1_refusal_leaves_a_row_that_still_owes_an_undo(status, intended, reason, left):
+    async with TestSessionLocal() as s:
+        row = L1ConnectionAssignment(
+            reservation_id=uuid.UUID(RES_ID),
+            switch_device_id=uuid.UUID(SW_L1),
+            port_a="1/1",
+            port_b="1/2",
+            status=status,
+            intended=intended,
+            attempts=2,
+            last_error=reason,
+        )
+        s.add(row)
+        await s.commit()
+        row_id = row.id
+    sandbox = _Sandbox()
+    with _stack(sandbox):
+        await _apply_wiring_pairs(
+            RES_ID,
+            {},
+            {SW_L1: [("1/2", "1/1", None)]},
+            [],
+            _reader([], _protected({SW_L1: ("1/1",)})),
+            _sessions(),
+        )
+    assert sandbox.calls == []
+    rows = await _rows(L1ConnectionAssignment)
+    assert [r.id for r in rows] == [row_id], "the refusal adds no second row"
+    (row,) = rows
+    if left:
+        assert (row.status, row.intended, row.attempts, row.last_error) == (
+            status,
+            intended,
+            2,
+            reason,
+        )
+    else:
+        assert (row.status, row.intended, row.attempts) == ("FAILED", "ACTIVE", 2)
+        assert row.last_error == _protected_reason("switch", SW_L1, "1/1")
+
+
+@pytest.mark.parametrize(
+    "status, intended, reason, left",
+    [
+        ("FAILED", "ACTIVE", "driver timed out", True),
+        ("FAILED", "RELEASED", "driver timed out", True),
+        ("ACTIVE", "ACTIVE", None, True),
+        ("FAILED", "ACTIVE", PINNED, False),
+    ],
+    ids=["build-may-have-landed", "release-pending", "active", "never-driven"],
+)
+async def test_an_l2_refusal_leaves_a_row_that_still_owes_an_undo(status, intended, reason, left):
+    va = await _seed_allocation()
+    async with TestSessionLocal() as s:
+        s.add(
+            L2PortAssignment(
+                reservation_id=uuid.UUID(RES_ID),
+                vlan_assignment_id=va,
+                switch_device_id=uuid.UUID(SW_L2),
+                port=TRUNK,
+                status=status,
+                intended=intended,
+                attempts=2,
+                last_error=reason,
+            )
+        )
+        await s.commit()
+    sandbox = _Sandbox()
+    adds = [{"switch_device_id": SW_L2, "port": TRUNK, "vlan_assignment_id": va, "vlan_id": 100}]
+    with _stack(sandbox):
+        await _apply_l2_memberships(
+            RES_ID, [], adds, _reader([], _protected({SW_L2: (TRUNK,)})), _sessions()
+        )
+    assert sandbox.calls == []
+    (row,) = await _rows(L2PortAssignment)
+    if left:
+        assert (row.status, row.intended, row.last_error) == (status, intended, reason)
+    else:
+        assert (row.status, row.intended) == ("FAILED", "ACTIVE")
+        assert row.last_error == _protected_reason("L2 switch", SW_L2, TRUNK)
 
 
 @pytest.mark.parametrize("channel", ["manual", "tick"])

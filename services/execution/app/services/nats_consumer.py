@@ -318,6 +318,55 @@ def _wiring_port_decision(
     )
 
 
+async def _refusal_leaves_row(db, model, res_uuid: uuid.UUID, switch_id, **key) -> bool:
+    """True when a protected-port refusal must write nothing on its key (BB-PROT-4).
+
+    The key is this reservation's live (non-RELEASED) rows of `model` on `switch_id` with
+    the given port column values. The refusal leaves them as they are unless every one is
+    a FAILED intended-ACTIVE row with a pinned non-retryable reason, a build that never
+    reached a driver. Any other live row still has to be undone or settled by its own
+    channel: an ACTIVE row and a FAILED intended-ACTIVE row with a retryable reason (a
+    driver call that may have landed) by the teardown, and a row intended RELEASED by the
+    release-direction retry channels or the admin re-drive. Overwriting one with the
+    non-retryable protected reason would take it out of every one of those."""
+    rows = (
+        (
+            await db.execute(
+                select(model).where(
+                    model.reservation_id == res_uuid,
+                    model.switch_device_id == uuid.UUID(str(switch_id)),
+                    model.status != "RELEASED",
+                    *(getattr(model, column) == value for column, value in key.items()),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return any(
+        row.status != "FAILED"
+        or row.intended != "ACTIVE"
+        or not (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES)
+        for row in rows
+    )
+
+
+def _log_refusal_left_row(layer: str, switch_id, res_uuid) -> None:
+    """One INFO line when a protected-port refusal left a live row as it was."""
+    logger.info(
+        "Protected-port refusal on %s %s for reservation %s left its live row as it was; "
+        "that row is still undone by its own channel",
+        WIRING_SWITCH_LABELS[layer],
+        switch_id,
+        res_uuid,
+        extra={
+            "action": "wiring_protected_refusal_left_row",
+            "switch_device_id": str(switch_id),
+            "reservation_id": str(res_uuid),
+        },
+    )
+
+
 def _wiring_undo_clearance(action: str, switch_id, ports: tuple) -> PortClearance | None:
     """The clearance of a removal the caller has just found a wiring-ledger row for
     (BB-PROT-4): `disconnect_ports` or `remove_from_vlan` undoing HERD's own change.
@@ -2392,8 +2441,10 @@ async def _apply_wiring_pairs(
     protected ports of every switch with a build pair are read through `ctx` in one
     `get_protected_ports` call; a failed read raises ProtectedPortsUnavailable with
     nothing written or driven. A build pair that names a protected port is recorded
-    FAILED intended ACTIVE, attempts 0, with `wiring_protected_port_reason`, and is
-    dropped before any switch is read, so a switch left with no pair loads no driver.
+    FAILED intended ACTIVE, attempts 0, with `wiring_protected_port_reason`, unless its
+    key has a live row that still owes an undo (`_refusal_leaves_row`), which is left as
+    it was; either way the pair is dropped before any switch is read, so a switch left
+    with no pair loads no driver.
     Each connect is driven with the clearance that decision gave, and each disconnect
     with a ledger-undo clearance taken after its `pair_needs_release` gate, so a
     release never needs the read.
@@ -2455,6 +2506,12 @@ async def _apply_wiring_pairs(
     if refused_builds:
         async with get_db_session() as db:
             for switch_id, port_a, port_b, phys, reason in refused_builds:
+                ca, cb = canonical_port_pair(port_a, port_b)
+                if await _refusal_leaves_row(
+                    db, L1ConnectionAssignment, res_uuid, switch_id, port_a=ca, port_b=cb
+                ):
+                    _log_refusal_left_row("l1", switch_id, res_uuid)
+                    continue
                 await record_l1_failed(
                     db,
                     res_uuid,
@@ -3830,6 +3887,11 @@ async def _apply_l2_memberships(
         if refused_adds:
             async with get_db_session() as db:
                 for a, reason in refused_adds:
+                    if await _refusal_leaves_row(
+                        db, L2PortAssignment, res_uuid, a["switch_device_id"], port=a["port"]
+                    ):
+                        _log_refusal_left_row("l2", a["switch_device_id"], res_uuid)
+                        continue
                     await record_l2_failed(
                         db,
                         res_uuid,
