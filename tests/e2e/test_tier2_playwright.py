@@ -11,8 +11,9 @@ The four flows:
 1. test_two_session_port_conflict: two authenticated browser contexts each hold
    an ACTIVE reservation. Context B claims a shared switch port through a fork
    save; context A then commits a fork that would claim the same port and gets
-   the "Ports already claimed" dialog naming B's reservation. The effect
-   read-back proves A's fork version never advanced and B's wiring is untouched.
+   the "Ports already claimed" dialog naming B's reservation, its owner, and the
+   claimed port's device. The effect read-back proves A's fork version never
+   advanced and B's wiring is untouched.
    Both contexts authenticate as the seeded admin: the port-claim guard
    (services/cabling/app/services/fork_save_service.py::_assert_no_port_claims)
    keys strictly on the OTHER active fork's id, never on owner identity, so two
@@ -358,8 +359,14 @@ def test_two_session_port_conflict(pw_contexts):
 
         dialog = page_a.locator("dialog[open]")
         expect(dialog.get_by_text("Ports already claimed")).to_be_visible(timeout=15000)
-        # The dialog names B's blocking reservation by its 8-char short id.
+        # The dialog names B's blocking reservation by its 8-char short id (A is an
+        # admin), its owner, and each claimed port's device by name (issue #2068).
         expect(dialog.get_by_text(res_b[:8], exact=False).first).to_be_visible()
+        owner_b = _api(page_b, "GET", f"/reservations/{res_b}").json()["owner_name"]
+        expect(
+            dialog.get_by_text(f"held by {owner_b}'s reservation {res_b[:8]}", exact=False).first
+        ).to_be_visible()
+        expect(dialog.get_by_text(shared["name"], exact=True).first).to_be_visible()
 
         # --- Effect read-back: A's fork never advanced; B's wiring untouched. ---
         fork_a_after = _api(page_a, "GET", f"/reservations/{res_a}/fork").json()

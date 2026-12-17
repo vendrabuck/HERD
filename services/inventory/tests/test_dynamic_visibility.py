@@ -304,6 +304,26 @@ async def test_owner_sees_the_instance_device_their_live_reservation_holds(user_
     assert kwargs["auth"].token == INTERNAL_TOKEN
 
 
+async def test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names(
+    user_client,
+):
+    """Issue #2075: the reservation dialog names an instance device through the
+    batch read because the listing, which forces `dut_only` for a non-admin,
+    leaves it out. Both halves are pinned: a change to either rule shows here."""
+    instance = await _device(await _template(), instance=True)
+    with (
+        patch(GROUPS, new=AsyncMock(return_value=[USER_GROUP])),
+        patch(CALL, new=_reservations(_held(instance))),
+    ):
+        listing = await user_client.get("/devices", params={"limit": 500})
+        batch = await user_client.post("/devices/batch", json={"device_ids": [str(instance)]})
+    assert listing.status_code == 200
+    assert str(instance) not in [d["id"] for d in listing.json()["items"]]
+    assert [(d["id"], d["name"]) for d in batch.json()["items"]] == [
+        (str(instance), f"d-{instance.hex[:8]}")
+    ]
+
+
 async def test_instance_device_not_held_by_the_caller_stays_hidden(user_client):
     instance = await _device(await _template(), instance=True)
     with (

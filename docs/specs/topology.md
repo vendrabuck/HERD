@@ -2400,14 +2400,16 @@ reservation's fork opens read-only.
   message, or the inventory outage; any other string detail is shown as sent. Each of
   those structured bodies is used only when every field the dialog or toast reads has
   its type: a string or absent port-claim `message`, string `reservation_id`,
-  `device_id`, and `port` in every conflict, string membership ids, well-formed
+  `device_id`, and `port` in every conflict, and in each conflict either none of
+  `owner_name`, `start_time`, and `end_time` or a string `owner_name` with two times that
+  name instants (issue #2068), string membership ids, well-formed
   `invalid_routes` entries, a string parser `message`. Any other body, an HTML page
   included, never opens the dialog: it toasts its `message` when that is a non-blank string,
   else the plain detail or `Failed to save the reservation fork`, and the editor and
   the drawing stay as they were (issue #1406). A blank parser message toasts
   `Routing intent malformed: no reason given`. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/api/reservations.ts` (`forkConflictDetail`, `forkDeviceNotMemberDetail`, `forkL3IntentInvalidDetail`, `forkL3IntentMalformedDetail`); `frontend/src/lib/errors.ts` (`hasFields`, `isListOf`, `isInvalidRoute`); `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `forkConflictDetail checks the holder fields (issue #2068)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
   for the canvas as loaded, and flushed when the page closes; a read-only fork never
   autosaves. Opening live edit writes nothing: the path answer the editor stores on each
@@ -2508,6 +2510,34 @@ reservation's fork opens read-only.
   (RES-FORK-6). \
   Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
+- **TOPO-UIFORK-12.** A failed fork read in live edit, with no fork already read, renders
+  no canvas, no live edit bar, and no `Editing reservation` chip, only the reason and a
+  `Back to reservations` button that opens the Reservations page (issue #2067). A 404 on
+  a reservation the editor has read as ended, `COMPLETED`, `CANCELLED`, or `FAILED`
+  (RES-FORK-5: only an `ACTIVE` reservation creates its fork on a read), reads
+  `This reservation has no as-built record: it ended before its topology was set up.`;
+  a 404 on one it has read as not started, `PENDING` or `PENDING_PROVISION`, whose fork
+  arrives when it activates, is the load error below with Retry and, above it,
+  `This reservation has not started, so its topology is not set up yet. Retry once it is active.`;
+  a 404 while the reservation read is still out waits for that read; any other failure,
+  a 404 on an `ACTIVE` reservation or on one the editor could not read included, is the
+  `LoadError` strip `Could not load this reservation's topology.` with the server's
+  reason and Retry, and a Retry that succeeds loads the fork. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/lib/forkLoad.ts` (`forkLoadFailure`, `NO_AS_BUILT_RECORD_TEXT`, `NOT_STARTED_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `says a %s reservation has not started, never that it ended, and offers Retry`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is not-started for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
+- **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
+  then `on <device>`, the device named through the batch device read the dialog sends
+  while it is open (`reservationDeviceLabel`: its name; `Hidden device` for a non-admin
+  once the read answered without it; else its first 8 characters), then the holder: for
+  a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to
+  <end>)` with the times in the viewer's locale, and for an admin the reservation's first
+  8 characters after `reservation`; for one it did not, `held by reservation <first 8>`
+  for an admin and `held by a reservation you cannot see` for anyone else; a conflict
+  whose `owner_name` is empty or only blank counts as one the server did not name. The port,
+  the device, and the owner are each in a `<bdi>` holding `containedText` with
+  `BREAK_ANYWHERE_CLASS` (issue #2068). \
+  Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`) \
+  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and keeps the short ids where nothing is named`, `keeps the short device id while the batch read is out or after it failed, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is

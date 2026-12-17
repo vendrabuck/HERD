@@ -103,6 +103,15 @@ beforeEach(() => {
   toastSuccess.mockClear();
 });
 
+// The error toast is a render function (it stays until dismissed, AI-UI-22):
+// render its body and read the text, without the Dismiss button's glyph.
+function toastText(): string {
+  const [body] = toastError.mock.calls[0];
+  const { container } = render(<>{(body as (t: { id: string }) => ReactNode)({ id: "toast-1" })}</>);
+  return (container.textContent ?? "").replace("\u00d7", "");
+}
+
+const I = (text: string) => `\u2068${text}\u2069`;
 
 // Issue #2042: the commit's answer can now say a push got no answer (`unknown`) or
 // was not attempted before the commit's time limit (`skipped` with an error).
@@ -121,9 +130,12 @@ describe("AICommitDialog config results", () => {
     const { onCommitted } = renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "Commit" }));
     await waitFor(() => expect(onCommitted).toHaveBeenCalled());
-    expect(toastError).toHaveBeenCalledWith(
-      "Topology created, but 1 device config got no answer in time and may still be applying",
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastText()).toBe(
+      "Topology created, but 1 device config got no answer in time and may have been configured, so check it:\n" +
+        `${I("fw1")}: ${I("no answer from execution")}`,
     );
+    expect(toastText()).not.toContain("failed");
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
@@ -141,8 +153,10 @@ describe("AICommitDialog config results", () => {
     const { onCommitted } = renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "Commit" }));
     await waitFor(() => expect(onCommitted).toHaveBeenCalled());
-    expect(toastError).toHaveBeenCalledWith(
-      "Topology created, but 1 device config was not attempted before the time limit",
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastText()).toBe(
+      "Topology created, but 1 device config was not attempted before the time limit:\n" +
+        `${I("fw2")}: ${I("not attempted: the commit's 300s configuration limit passed first")}`,
     );
   });
 
@@ -165,8 +179,9 @@ describe("AICommitDialog config results", () => {
     const { onCommitted } = renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "Commit" }));
     await waitFor(() => expect(onCommitted).toHaveBeenCalled());
-    expect(toastError).toHaveBeenCalledWith(
-      "Topology created, but 1 device config failed to apply",
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastText()).toBe(
+      `Topology created, but 1 device config failed to apply:\n${I("fw1")}: ${I("Admin access required")}`,
     );
   });
 });

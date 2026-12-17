@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import { Modal } from "@/components/ui/Modal";
@@ -12,6 +12,8 @@ import {
   useSetPurposeCategory,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
+import { useDevicesByIds } from "@/api/inventory";
+import { reservationDeviceLabel } from "@/lib/deviceLabels";
 import { useAIStatus } from "@/api/ai";
 import { useAuthStore } from "@/stores/authStore";
 import { errorDetail, purposeClassifyRefusal } from "@/lib/errors";
@@ -159,8 +161,35 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const classify = useClassifyPurpose();
   const [classifyDoneIds, setClassifyDoneIds] = useState<ReadonlySet<string>>(() => new Set());
   const editTopologyReasonId = useId();
+  // Issue #2075: the names map comes from the device listing, which for a
+  // non-admin holds only DUTs, so it leaves out the instance devices a
+  // dynamic request booked although their owner may read them. The ids it
+  // lacks are asked through the batch read, which applies the caller's
+  // visibility with no DUT filter; nothing is asked when the map names every
+  // device.
+  const bookedIds = reservation?.device_ids;
+  const unnamedIds = useMemo(
+    () => (bookedIds ?? []).filter((id) => !deviceNames.has(id)),
+    [bookedIds, deviceNames],
+  );
+  const unnamedQuery = useDevicesByIds(unnamedIds);
+  const batchDevices = unnamedQuery.isSuccess ? unnamedQuery.data : undefined;
+  const shownNames = useMemo(() => {
+    if (!batchDevices || batchDevices.length === 0) return deviceNames;
+    const merged = new Map(deviceNames);
+    for (const d of batchDevices) merged.set(d.id, d.name);
+    return merged;
+  }, [deviceNames, batchDevices]);
+  const answeredWithout = useMemo(() => {
+    if (!batchDevices) return new Set<string>();
+    const returned = new Set(batchDevices.map((d) => d.id));
+    return new Set(unnamedIds.filter((id) => !returned.has(id)));
+  }, [batchDevices, unnamedIds]);
 
   if (!reservation) return null;
+
+  const deviceLabel = (id: string) =>
+    reservationDeviceLabel(id, shownNames, answeredWithout, isAdminRole(user?.role));
 
   const templateNames = new Map((dynamicTemplates ?? []).map((t) => [t.id, t.name]));
 
@@ -253,6 +282,16 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     navigate(`/topology/${reservation.topology_id}?reservationId=${reservation.id}`);
   };
 
+  // The assistant answers only the reservation's owner: its first turn reads
+  // the reservation with the caller's token, and that read is owner-only for
+  // every role (AI-CONV-1, RES-VIEW-2), so anyone else, an admin included,
+  // would get "Reservation not found" on every question. The tab is offered
+  // only where it can answer (AI-UI-8). The dialog stays mounted across
+  // reservations, so a tab left on the assistant shows Details on one the
+  // caller does not own.
+  const assistantAvailable = !!aiStatus?.enabled && isOwner;
+  const shownTab: Tab = activeTab === "assistant" && !assistantAvailable ? "details" : activeTab;
+
   const start = new Date(reservation.start_time).toLocaleString();
   const end = new Date(reservation.end_time).toLocaleString();
 
@@ -262,7 +301,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
     { key: "routes", label: "Routes" },
     { key: "wiring", label: "Wiring" },
     { key: "status", label: "Schedule" },
-    ...(aiStatus?.enabled ? [{ key: "assistant" as Tab, label: "AI Assistant" }] : []),
+    ...(assistantAvailable ? [{ key: "assistant" as Tab, label: "AI Assistant" }] : []),
   ];
 
   return (
@@ -275,7 +314,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               key={t.key}
               onClick={() => setActiveTab(t.key)}
               className={`text-sm px-3 py-1.5 rounded ${
-                activeTab === t.key
+                shownTab === t.key
                   ? "bg-gray-900 text-white"
                   : "text-gray-500 hover:text-gray-900 hover:bg-gray-100"
               }`}
@@ -283,7 +322,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               {t.label}
             </button>
           ))}
-          {(canEdit || canViewAsBuilt) && activeTab !== "assistant" && (
+          {(canEdit || canViewAsBuilt) && shownTab !== "assistant" && (
             <div className="ml-auto flex items-center gap-2">
               {canEditFork && (
                 <button
@@ -323,7 +362,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* A wiring refusal, on every tab: the Wiring tab says it in full, so
             the others carry one line and a button that opens it. */}
-        {wiringRefusal && activeTab !== "wiring" && (
+        {wiringRefusal && shownTab !== "wiring" && (
           <div className="mb-3">
             <WiringRefusalNotice
               refusal={wiringRefusal}
@@ -333,7 +372,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         )}
 
         {/* Details tab */}
-        {activeTab === "details" && (
+        {shownTab === "details" && (
           <div className="space-y-3 text-sm">
             <div className="flex justify-between">
               <span className="text-gray-500">Owner</span>
@@ -407,7 +446,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             <ActivitySection
               reservation={reservation}
               canView={canViewActivity}
-              deviceNames={deviceNames}
+              deviceLabel={deviceLabel}
             />
             <LongRunningSection
               reservation={reservation}
@@ -424,7 +463,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               <ul className="mt-1 space-y-0.5">
                 {reservation.device_ids.map((id) => (
                   <li key={id} className="text-gray-700 font-mono text-xs">
-                    {deviceNames.get(id) || id.slice(0, 8)}
+                    {deviceLabel(id)}
                   </li>
                 ))}
               </ul>
@@ -481,23 +520,23 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         )}
 
         {/* Inventory tab */}
-        {activeTab === "inventory" && (
+        {shownTab === "inventory" && (
           <ReservationInventoryTab deviceIds={reservation.device_ids} />
         )}
 
         {/* Routes tab */}
-        {activeTab === "routes" && (
+        {shownTab === "routes" && (
           <ReservationRoutesTab deviceIds={reservation.device_ids} />
         )}
 
         {/* Wiring tab: layered per-connection wiring status + manual retry
             (ADR 0007; layered L1/L2/L3 by ADR 0009 phase 8) */}
-        {activeTab === "wiring" && (
+        {shownTab === "wiring" && (
           <ReservationWiringTab reservation={reservation} statusLive={statusLive} />
         )}
 
         {/* Schedule tab */}
-        {activeTab === "status" && (
+        {shownTab === "status" && (
           <ReservationStatusTab reservation={reservation} onUpdated={onClose} />
         )}
 
@@ -510,12 +549,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
             unmounts it: a reopened dialog shows an empty thread on the kept
             conversation id. Keyed on the reservation, so another reservation
             never shows this one's thread. */}
-        {aiStatus?.enabled && (
-          <div hidden={activeTab !== "assistant"} data-testid="assistant-panel">
+        {assistantAvailable && (
+          <div hidden={shownTab !== "assistant"} data-testid="assistant-panel">
             <AIAssistantTab
               key={reservation.id}
               reservationId={reservation.id}
-              active={activeTab === "assistant"}
+              active={shownTab === "assistant"}
               setAnswer={(text) =>
                 setAssistantAnswer({ reservationId: reservation.id, value: text })
               }

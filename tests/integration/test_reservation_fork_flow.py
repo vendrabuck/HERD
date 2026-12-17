@@ -657,3 +657,60 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
             await delete_topology_checked(admin_client, topology_id)
         for connection_id in connections:
             await admin_client.delete(f"/cabling/connections/{connection_id}")
+
+
+def _instant(text: str) -> datetime:
+    """An ISO time from an answer as an aware instant, a trailing Z included."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+async def test_a_fork_save_refused_by_a_port_claim_names_the_holder(admin_client, fresh_devices):
+    """Issue #2068 over the stack. Two pairs of devices are cabled through two transit
+    devices joined by one trunk cable, as in the activation test above. The first
+    reservation's fork holds the trunk; the second starts with an empty canvas, so it
+    is wired, and its save of a line that needs the trunk is refused 409 with a port
+    claim. Reservations adds the holder's owner name and booked window to each
+    conflict: the caller is an admin, who may see every holder (RES-FORK-24).
+    """
+    a_id, b_id, c_id, d_id, s1_id, s2_id = [d["id"] for d in await fresh_devices(6)]
+    connections = [
+        await _cable(admin_client, a_id, "eth1", s1_id, "p1"),
+        await _cable(admin_client, s1_id, "p9", s2_id, "p9"),
+        await _cable(admin_client, s2_id, "p2", b_id, "eth1"),
+        await _cable(admin_client, c_id, "eth1", s1_id, "p3"),
+        await _cable(admin_client, s2_id, "p4", d_id, "eth1"),
+    ]
+    topologies = [
+        await _create_topology_with_canvas(admin_client, _canvas_with_edge(a_id, b_id)),
+        await _create_topology_with_canvas(admin_client, _empty_canvas()),
+    ]
+    reservations: list[str] = []
+    try:
+        holder = await _create_reservation(admin_client, [a_id, b_id], topologies[0])
+        reservations.append(holder)
+        saver = await _create_reservation(admin_client, [c_id, d_id], topologies[1])
+        reservations.append(saver)
+        held = (await admin_client.get(f"/reservations/{holder}")).json()
+        assert held["wiring_refusal"] is None, held
+        assert (await admin_client.get(f"/reservations/{saver}/fork")).status_code == 200
+
+        refused = await admin_client.post(
+            f"/reservations/{saver}/fork/save",
+            json={"canvas_data": _canvas_with_edge(c_id, d_id)},
+        )
+        assert refused.status_code == 409, refused.text
+        conflicts = refused.json()["detail"]["conflicts"]
+        assert conflicts, refused.text
+        for conflict in conflicts:
+            assert conflict["reservation_id"] == holder
+            assert conflict["owner_name"] == held["owner_name"]
+            assert _instant(conflict["start_time"]) == _instant(held["start_time"])
+            assert _instant(conflict["end_time"]) == _instant(held["end_time"])
+        assert {c["device_id"] for c in conflicts} <= {s1_id, s2_id}
+    finally:
+        for reservation_id in reservations:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        for topology_id in topologies:
+            await delete_topology_checked(admin_client, topology_id)
+        for connection_id in connections:
+            await admin_client.delete(f"/cabling/connections/{connection_id}")
