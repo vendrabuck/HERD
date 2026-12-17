@@ -77,9 +77,11 @@ def _one_database():
     ):
         reservation_service._fork_membership_refused.clear()
         expiration._fork_backstop_attempts.clear()
+        expiration._fork_backstop_last_asked.clear()
         yield
         reservation_service._fork_membership_refused.clear()
         expiration._fork_backstop_attempts.clear()
+        expiration._fork_backstop_last_asked.clear()
 
 
 # --- Helpers ------------------------------------------------------------------------
@@ -1014,6 +1016,9 @@ async def test_a_fork_made_for_a_booking_that_ended_meanwhile_is_archived_on_the
             await _set_status(ending, ReservationStatus.CANCELLED)
 
     fake_cabling.on_create = end_it_first
+    # Asked more recently than `ending` as far as the rotation knows, so the backstop
+    # asks `ending` first (RES-FORK-14 orders by last asked, then by id).
+    expiration._fork_backstop_last_asked[waiting] = expiration._fork_backstop_tick + 1
     await _backstop_missing_forks(known_fork_ids=set())
     assert ending in fake_cabling.forks
     assert (await _answer(waiting))["reason"] == "port_claimed"
