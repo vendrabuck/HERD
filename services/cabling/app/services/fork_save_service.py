@@ -288,9 +288,17 @@ def unwireable_as_invalid_edges(edges: tuple[UnwireableEdge, ...]) -> list[Inval
 
 
 # A fork saved before link paths were stored: a row on a link's present path that was
-# recorded under an edge the link never had costs this much more than one of its own,
-# so the fallback follows the link's own rows wherever they reach (BB-PATH-2).
+# recorded under an edge another link of the last saved canvas names costs this much
+# more than one of its own, so the fallback follows the link's own rows wherever they
+# reach (BB-PATH-2).
 _FOREIGN_ROW_COST = 1_000_000
+# A row recorded under an edge id no link of the last saved canvas names (its line was
+# deleted and drawn again before the upgrade) belongs to no link the fallback can name:
+# it costs more than a row of the link's own, so a link never leaves its own rows for
+# it, and less than a row of another named link, so a redrawn link keeps its stale rows
+# rather than take that link's (review U1). So a path of fewer than 1,000 rows of the
+# link's own (or with no id) costs less than any path with a stale row on it.
+_STALE_ROW_COST = 1_000
 
 
 class RestartPathChoice(Exception):
@@ -446,23 +454,29 @@ class ForkPathContext:
         whose link was in the last saved canvas keeps the cheapest path over the
         fork's own wires whose cable still exists, from its source on its chosen port
         to its target on its chosen port. A wire costs 1 when it was recorded under one
-        of the link's own edges or under none, and ``_FOREIGN_ROW_COST`` when recorded
-        under another edge, so the link's own wires are followed wherever they reach,
-        and a link that rides wires recorded under another edge still keeps them. Ties
-        are broken as ``choose_path`` breaks them. The adjacency is built once, and each
-        search stops when it reaches the source. Runs in a worker thread.
+        of the link's own edges or under none, ``_STALE_ROW_COST`` when recorded under
+        an edge id no link of the last saved canvas names, and ``_FOREIGN_ROW_COST``
+        when recorded under an edge another link names, so the link's own wires are
+        followed wherever they reach, a link whose wires carry a stale id keeps them
+        beside another named link's wires, and a link that rides wires recorded under
+        another edge still keeps them. Ties are broken as ``choose_path`` breaks them.
+        The adjacency is built once, and each search stops when it reaches the source.
+        Runs in a worker thread.
 
-        A limit: when a link's wires carry no edge id (written before migration 0008)
-        or an id its last saved canvas no longer names, and the fork's wires hold two
-        paths of equal cost for it, this takes the one with the smaller port names,
-        which can move it. The version the save writes stores the paths, so this
-        runs at most once per fork."""
+        A limit: this can move a link when another path over the fork's wires costs
+        no more than its own. That needs a second route between the link's ends whose
+        wires carry no edge id (rows written before migration 0008, or a line drawn
+        with no id), or, for a link whose own wires carry a stale id, a route whose
+        wires carry a stale id too (both lines deleted and drawn again under the old
+        code); a tie goes to the smaller port names. The version the save writes
+        stores the paths, so this runs at most once per fork."""
         adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]] = {}
         for da, pa, db_dev, pb, edge_key in self.old_rows:
             if (da, pa, db_dev, pb) not in phys_index:
                 continue
             adjacency.setdefault(da, []).append((db_dev, pa, pb, edge_key))
             adjacency.setdefault(db_dev, []).append((da, pb, pa, edge_key))
+        named = frozenset().union(*self.previous_links.values())
         by_link: dict[tuple, tuple[Hop, ...] | None] = {}
         out: list[list[PathHop] | None] = []
         for info in edge_infos:
@@ -484,6 +498,7 @@ class ForkPathContext:
                     uuid.UUID(second_device),
                     second_port or None,
                     own,
+                    named,
                 )
                 by_link[key] = _hops_of(path) if path else None
             hops = by_link[key]
@@ -503,10 +518,12 @@ class ForkPathContext:
 
         Skips a cable with an end in ``held`` when ``avoid_held``, and a cable with a
         Layer 1 switch end that a link between another device pair of this fork
-        already uses. Device types are read from inventory only for the ends of a
-        cable the chosen path shares with another pair, and the choice runs again
-        each time such a cable turns out to have a Layer 1 switch end. Raises
-        ``DeviceTypesUnavailable`` when inventory cannot answer.
+        already uses. Inventory is asked only once a chosen path shares a cable with
+        another pair, and then for every device of ``graph`` whose type is not yet
+        known, in one round (batches of ``INVENTORY_BATCH_MAX_IDS``), so later choices
+        on the same context ask nothing. The choice runs again each time such a cable
+        turns out to have a Layer 1 switch end. Raises ``DeviceTypesUnavailable`` when
+        inventory cannot answer.
         """
         source, target, source_port, target_port, _edge_key = info
         held = self.held
@@ -540,11 +557,12 @@ class ForkPathContext:
             ]
             if not crossing:
                 return path
-            unknown = sorted(
-                {d for da, _, db_dev, _ in crossing for d in (da, db_dev)} - set(self.device_types),
-                key=str,
-            )
-            if unknown:
+            ends = {d for da, _, db_dev, _ in crossing for d in (da, db_dev)}
+            if ends - set(self.device_types):
+                # The first crossing asks for every device of the graph at once (in
+                # batches of INVENTORY_BATCH_MAX_IDS), so a canvas whose pairs meet costs
+                # one round of inventory calls, not one call per link (review F1).
+                unknown = sorted((ends | set(graph)) - set(self.device_types), key=str)
                 answer = await fetch_device_types(unknown)
                 for device_id in unknown:
                     self.device_types[device_id] = answer.get(device_id, "")
@@ -569,13 +587,17 @@ def _cheapest_own_path(
     target: uuid.UUID,
     target_port: str | None,
     own: frozenset[str],
+    named: frozenset[str],
 ) -> list[PathHop] | None:
-    """The cheapest path over ``adjacency`` (see ``legacy_kept_paths``), or None."""
+    """The cheapest path over ``adjacency`` (see ``legacy_kept_paths``), or None.
+    ``named`` is every edge id of the last saved canvas."""
     if source not in adjacency or target not in adjacency:
         return None
 
     def weight(edge_key: str | None) -> int:
-        return 1 if edge_key is None or edge_key in own else _FOREIGN_ROW_COST
+        if edge_key is None or edge_key in own:
+            return 1
+        return _FOREIGN_ROW_COST if edge_key in named else _STALE_ROW_COST
 
     def usable(u, lp, v, rp) -> bool:
         if u == target or v == source:

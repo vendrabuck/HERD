@@ -10,7 +10,8 @@ interface Props {
   reservation: Reservation;
   /** The caller owns the reservation or is an admin: the only callers the route answers. */
   canView: boolean;
-  deviceNames: Map<string, string>;
+  /** The name the dialog shows for a device id (`reservationDeviceLabel`, issue #2075). */
+  deviceLabel: (id: string) => string;
 }
 
 /**
@@ -21,7 +22,7 @@ interface Props {
  * (CANCELLED_HELD_TEXT), and the per-device table from GET /reservations/{id}/activity. Shown
  * to the holder and admins only; nothing is asked for anyone else.
  */
-export function ActivitySection({ reservation, canView, deviceNames }: Props) {
+export function ActivitySection({ reservation, canView, deviceLabel }: Props) {
   const { data, isLoading, isError } = useReservationActivity(canView ? reservation.id : null);
   if (!canView) return null;
   // An answer for another reservation (the modal switched) is never shown.
@@ -83,7 +84,7 @@ export function ActivitySection({ reservation, canView, deviceNames }: Props) {
             {activity.devices.map((d) => (
               <tr key={d.device_id}>
                 <td className="px-2 py-1.5 font-mono text-gray-700">
-                  {deviceNames.get(d.device_id) || d.device_id.slice(0, 8)}
+                  {deviceLabel(d.device_id)}
                 </td>
                 <td className="px-2 py-1.5 text-right tabular-nums">{d.active_hours}</td>
                 <td className="px-2 py-1.5 text-right tabular-nums">{d.reserved_hours}</td>

@@ -15,6 +15,11 @@ advisory keys serialize the writers these rules name:
 - BB-SHARE-2, a sharing change against a delete or a create in its chain: both take the
   one sharing-writes key before they read again what they decided on, so they cannot
   both pass, and no chain ends half shared.
+- TOPO-SHARE-6, a sharing change against the delete of a lone trunk: the change reads
+  its start cable again under the keys, so a delete that committed between its first
+  walk and its keys is a 409, in both directions. This test orders the two writers with
+  events (the change waits before its keys until the delete has committed), not with
+  the barrier below.
 
 An ``asyncio.Barrier`` holds each writer right after its check (the claim check, the
 count of forks, the chain read again, or a create's or delete's check) until the other
@@ -400,5 +405,53 @@ async def test_a_change_to_shared_and_a_new_cable_at_its_panel_cannot_both_pass(
                 .all()
             )
         assert sorted(at_panel) in (["shared", "shared"], ["exclusive"] * 3), at_panel
+    finally:
+        await rows.drop()
+
+
+@pytest.mark.parametrize("target", ["shared", "exclusive"])
+async def test_a_sharing_change_after_the_delete_of_a_lone_trunk_is_409(
+    session_factory, monkeypatch, target
+):
+    """Review F2 (TOPO-SHARE-6): a lone s1-s2 trunk, which has no driverless device, so
+    the walk under the keys reads no cable from the database. The change's first walk
+    and execution read run; the delete of the trunk commits; then the change takes the
+    keys. It reads the start cable again, finds it gone, and is refused with 409
+    `sharing_chain_changed` instead of failing on the vanished row. In both directions."""
+    rows = Cleanup(session_factory)
+    s1, s2 = uuid.uuid4(), uuid.uuid4()
+    _panel_lab(rows, {s1: "Layer 2 Switch", s2: "Layer 2 Switch"}, monkeypatch)
+    walked, deleted = asyncio.Event(), asyncio.Event()
+    real_lock = link_sharing.lock_port_keys
+
+    async def lock_after_the_delete(db, ports):
+        walked.set()
+        await deleted.wait()
+        return await real_lock(db, ports)
+
+    monkeypatch.setattr(link_sharing, "lock_port_keys", lock_after_the_delete)
+    start = "exclusive" if target == "shared" else "shared"
+    try:
+        trunk = await rows.cable(s1, "t1", s2, "t1", sharing=start)
+
+        async def _change():
+            async with session_factory() as db:
+                conn = await db.get(Connection, trunk)
+                return await link_sharing.apply_sharing(db, conn, target, "admin", expected=[trunk])
+
+        async def _delete():
+            await walked.wait()
+            try:
+                async with session_factory() as db:
+                    return await connection_service.delete_connection(db, trunk)
+            finally:
+                deleted.set()
+
+        changed, removed = await asyncio.gather(_change(), _delete(), return_exceptions=True)
+        assert removed is True, removed
+        assert isinstance(changed, HTTPException), changed
+        assert changed.status_code == 409, changed
+        assert changed.detail["error"] == "sharing_chain_changed", changed.detail
+        assert await _sharing_of(session_factory, [trunk]) == {}
     finally:
         await rows.drop()

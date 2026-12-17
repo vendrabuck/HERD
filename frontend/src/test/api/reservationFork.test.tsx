@@ -220,6 +220,40 @@ describe("forkConflictDetail checks every field the dialog renders (issue #1406)
   });
 });
 
+// Issue #2068: a conflict may carry its holder's owner name and window, all
+// three or none; the dialog renders each, so each is checked.
+describe("forkConflictDetail checks the holder fields (issue #2068)", () => {
+  const GOOD = { reservation_id: "r-2", device_id: "d-9", port: "eth1" };
+  const HOLDER = {
+    owner_name: "Pat Lee",
+    start_time: "2026-12-14T09:00:00Z",
+    end_time: "2026-12-15T17:00:00Z",
+  };
+  const err409 = (conflict: unknown) => ({
+    response: { status: 409, data: { detail: { message: "m", conflicts: [conflict] } } },
+  });
+
+  it.each([
+    ["a named holder", { ...GOOD, ...HOLDER }],
+    ["a named holder with an empty owner name", { ...GOOD, ...HOLDER, owner_name: "" }],
+    ["no holder fields", GOOD],
+  ])("accepts %s", (_name, conflict) => {
+    expect(forkConflictDetail(err409(conflict))?.conflicts).toEqual([conflict]);
+  });
+
+  it.each([
+    ["an owner name with no window", { ...GOOD, owner_name: "Pat Lee" }],
+    ["a window with no owner name", { ...GOOD, start_time: HOLDER.start_time, end_time: HOLDER.end_time }],
+    ["a missing end", { ...GOOD, owner_name: "Pat Lee", start_time: HOLDER.start_time }],
+    ["a numeric owner name", { ...GOOD, ...HOLDER, owner_name: 7 }],
+    ["a null owner name", { ...GOOD, ...HOLDER, owner_name: null }],
+    ["a start that names no instant", { ...GOOD, ...HOLDER, start_time: "soon" }],
+    ["a numeric end", { ...GOOD, ...HOLDER, end_time: 1734000000 }],
+  ])("refuses %s", (_name, conflict) => {
+    expect(forkConflictDetail(err409(conflict))).toBeNull();
+  });
+});
+
 // Issue #1406, one hop upstream: every other fork narrower the editor reads
 // from checks the fields it hands to a toast or to the Routing panel.
 describe("the other fork narrowers check what they hand on (issue #1406)", () => {

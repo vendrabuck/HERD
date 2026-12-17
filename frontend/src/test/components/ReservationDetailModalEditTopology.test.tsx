@@ -70,6 +70,11 @@ vi.mock("@/api/ai", () => ({
 vi.mock("@/api/templates", () => ({
   useTemplates: () => ({ data: [] }),
 }));
+// The dialog names devices the listing lacks through the batch read (issue
+// #2075); these tests name every device, so the read never answers.
+vi.mock("@/api/inventory", () => ({
+  useDevicesByIds: () => ({ isSuccess: false, data: undefined }),
+}));
 
 // The tab bodies and side modals are exercised in their own tests. Stub them so
 // this test isolates the header's "Edit topology" button gating.

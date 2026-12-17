@@ -34,7 +34,7 @@ from app.services.pathfind_service import (
     find_all_shortest_paths,
 )
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 TOKEN = "test-internal-token"
@@ -317,16 +317,20 @@ async def test_save_with_every_path_held_is_todays_409(client, types):
 
 
 async def test_activation_goes_around_a_held_trunk(types):
+    """Activation places the link around the trunk another fork holds, and the version
+    it writes stores the link's path (review m4), so the first save after it keeps the
+    link by its stored path rather than by the fallback."""
     d1, s1, s2, d2 = await _two_trunks()
     await _other_fork_holding((s1, "t1", s2, "t1"))
     canvas = _canvas([d1, d2], [(0, 1)])
+    rid = uuid.uuid4()
     async with TestSessionLocal() as db:
         topology = Topology(name="t", canvas_data=canvas, created_by=uuid.uuid4())
         db.add(topology)
         await db.commit()
         fork = await create_fork(
             db,
-            reservation_id=uuid.uuid4(),
+            reservation_id=rid,
             parent_topology_id=topology.id,
             parent_version_id=None,
             member_device_ids={d1, d2},
@@ -340,6 +344,10 @@ async def test_activation_goes_around_a_held_trunk(types):
         frozenset({(str(r.device_a_id), r.port_a), (str(r.device_b_id), r.port_b)}) for r in rows
     }
     assert _hop(s1, "t2", s2, "t2") in ends
+    stored = await _latest_link_paths(rid)
+    assert stored is not None, "the activation version stores no link paths"
+    assert [entry["link"] for entry in stored] == [sorted([[str(d1), ""], [str(d2), ""]])]
+    assert {_hop(*hop) for hop in stored[0]["hops"]} == ends
 
 
 async def test_validation_stays_blind_to_claims():
@@ -569,6 +577,113 @@ async def test_first_save_after_the_upgrade_keeps_every_link(client, types, null
     assert await _wiring(rid) == wired
 
 
+async def _fork_as_the_old_code_left_it(canvas: dict, rows: list[tuple]) -> uuid.UUID:
+    """A fork as cabling left it before link paths were stored: wires with the given
+    edge ids (``(da, pa, db, pb, edge_key)``) and one version with ``canvas`` and no
+    link paths. Returns the reservation id."""
+    rid = uuid.uuid4()
+    async with TestSessionLocal() as db:
+        fork = ReservationFork(reservation_id=rid, canvas_data=canvas)
+        db.add(fork)
+        await db.flush()
+        db.add(ForkVersion(fork_id=fork.id, version_number=1, canvas_data=canvas))
+        for da, pa, db_dev, pb, edge_key in rows:
+            db.add(
+                ForkConnection(
+                    fork_id=fork.id,
+                    device_a_id=da,
+                    port_a=pa,
+                    device_b_id=db_dev,
+                    port_b=pb,
+                    layer="L1",
+                    edge_key=edge_key,
+                    created_by="t",
+                )
+            )
+        await db.commit()
+    return rid
+
+
+async def _upgrade_lab(known):
+    """d1 - s1 = s2 - d2 over trunks t5 and t1 (t1 sorts first), with d3 on s1 and d4
+    on s2. Returns (d1, s1, s2, d2, d3, d4)."""
+    d1, s1, s2, d2, d3, d4 = (uuid.uuid4() for _ in range(6))
+    await _cable(d1, "e0", s1, "p1")
+    await _cable(s1, "t5", s2, "t5")
+    await _cable(s1, "t1", s2, "t1")
+    await _cable(s2, "p1", d2, "e0")
+    await _cable(d3, "e0", s1, "p3")
+    await _cable(s2, "p4", d4, "e0")
+    known.update({s1: "Layer 2 Switch", s2: "Layer 2 Switch"})
+    return d1, s1, s2, d2, d3, d4
+
+
+@pytest.mark.parametrize("redrawn", ["X", "Y"])
+@pytest.mark.parametrize("y_shape", ["switch-line", "device-line"])
+async def test_first_save_after_the_upgrade_keeps_a_line_beside_a_redrawn_one(
+    client, types, redrawn, y_shape
+):
+    """Review U1, probes B and C, and their mirror. Line X (d1 to d2) rides t5, line Y
+    rides t1 (as a line s1:t1 to s2:t1, or as d3 to d4), and the fork was saved before
+    link paths were stored. One of the two lines was deleted and drawn again under the
+    old code, so its wires carry an id the last saved canvas no longer names. The first
+    save after the upgrade keeps X on t5 and Y on t1 either way: a wire under a stale id
+    costs more than one under the link's own id, and less than one under another named
+    line's id."""
+    known, _calls = types
+    d1, s1, s2, d2, d3, d4 = await _upgrade_lab(known)
+    x_id, y_id = ("X-redrawn", "Y") if redrawn == "X" else ("X", "Y-redrawn")
+    x_rows = "X-old" if redrawn == "X" else "X"
+    y_rows = "Y-old" if redrawn == "Y" else "Y"
+    rows = [
+        (d1, "e0", s1, "p1", x_rows),
+        (s1, "t5", s2, "t5", x_rows),
+        (s2, "p1", d2, "e0", x_rows),
+        (s1, "t1", s2, "t1", y_rows),
+    ]
+    if y_shape == "switch-line":
+        canvas = _canvas(
+            [d1, d2, s1, s2],
+            [(0, 1), (2, 3, {"source_port_name": "t1", "target_port_name": "t1"})],
+            [x_id, y_id],
+        )
+    else:
+        canvas = _canvas([d1, d2, d3, d4], [(0, 1), (2, 3)], [x_id, y_id])
+        rows += [(d3, "e0", s1, "p3", y_rows), (s2, "p4", d4, "e0", y_rows)]
+    rid = await _fork_as_the_old_code_left_it(canvas, rows)
+    wired = await _wiring(rid)
+    _no_change(await _save(client, rid, canvas))
+    assert await _wiring(rid) == wired
+    _no_change(await _save(client, rid, canvas))
+
+
+@pytest.mark.parametrize("chosen_end", ["first", "second"])
+async def test_first_save_after_the_upgrade_keeps_a_link_on_its_chosen_port(
+    client, types, chosen_end
+):
+    """Review m11: two lines between d1 and d2 through s1, which reaches d2 on two
+    cables (s1:p2 to d2:e0 and s1:p3 to d2:e1). Line A chose d2's port e1, line B chose
+    none, and the fork was saved before link paths were stored with wires under ids the
+    canvas no longer names, so both of A's routes cost the same and p2 sorts first. The
+    first save after the upgrade keeps A entering d2 on its chosen e1, with d2 as either
+    end of the link (the fallback's source or its target)."""
+    low, high = uuid.UUID(int=1), uuid.UUID(int=2)
+    d1, d2 = (high, low) if chosen_end == "first" else (low, high)
+    s1 = uuid.uuid4()
+    await _cable(d1, "e0", s1, "p1")
+    await _cable(s1, "p2", d2, "e0")
+    await _cable(s1, "p3", d2, "e1")
+    canvas = _canvas([d1, d2], [(0, 1, {"target_port_name": "e1"}), (0, 1)], ["A", "B"])
+    rows = [
+        (d1, "e0", s1, "p1", "A-old"),
+        (s1, "p3", d2, "e1", "A-old"),
+        (s1, "p2", d2, "e0", "B-old"),
+    ]
+    rid = await _fork_as_the_old_code_left_it(canvas, rows)
+    _no_change(await _save(client, rid, canvas))
+    assert _hop(s1, "p3", d2, "e1") in await _wiring(rid)
+
+
 async def test_a_link_on_a_detour_keeps_it_when_another_link_takes_the_free_trunk(client, types):
     """A is placed on t5 while another fork holds t1; once t1 is free, a new link B
     between another pair takes t1. The fork's wires now hold both trunks, and the next
@@ -632,6 +747,61 @@ async def test_prune_keeps_the_paths_of_the_links_left(client, types):
     )
     await _cable(s1, "t1", s2, "t1")
     _no_change(await _save(client, rid, canvas))
+
+
+class _Statements:
+    """Every SQL statement the test engine runs while the block is open."""
+
+    def __enter__(self):
+        self.seen: list[str] = []
+        event.listen(test_engine.sync_engine, "before_cursor_execute", self._record)
+        return self.seen
+
+    def _record(self, _conn, _cursor, statement, *_args):
+        self.seen.append(statement)
+
+    def __exit__(self, *_exc):
+        event.remove(test_engine.sync_engine, "before_cursor_execute", self._record)
+
+
+async def test_fork_reads_leave_the_stored_link_paths_unloaded(client, types):
+    """Review question 2: the fork read, the version read, a version restore, and a
+    canvas PUT that looks at the latest version answer canvases and summaries, so none
+    of their statements selects
+    `fork_versions.link_paths`; a save, which keeps links by them, does (the control
+    that shows the statements are seen)."""
+    d1, s1, s2, d2, canvas = await _rider_canvas_on_t5()
+    rid = await _new_fork(client)
+    with _Statements() as saving:
+        _ = (await _save(client, rid, canvas)).json()
+    assert any("link_paths" in sql for sql in saving)
+    assert await _latest_link_paths(rid)
+    with _Statements() as reading:
+        fork = await client.get(f"/internal/forks/{rid}", headers=HDR)
+        assert fork.status_code == 200, fork.text
+        version_id = fork.json()["versions"][0]["id"]
+        one = await client.get(f"/internal/forks/{rid}/versions/{version_id}", headers=HDR)
+        assert one.status_code == 200, one.text
+        restored = await client.post(
+            f"/internal/forks/{rid}/versions/{version_id}/restore", headers=HDR
+        )
+        assert restored.status_code == 200, restored.text
+        async with TestSessionLocal() as db:
+            await db.execute(
+                update(ReservationFork)
+                .where(ReservationFork.reservation_id == rid)
+                .values(canvas_data={"nodes": "unreadable"})
+            )
+            await db.commit()
+        # An empty canvas over an unreadable draft reads the latest version first.
+        cleared = await client.put(
+            f"/internal/forks/{rid}/canvas",
+            json={"canvas_data": {"nodes": [], "edges": []}},
+            headers=HDR,
+        )
+        assert cleared.status_code == 200, cleared.text
+    assert any("fork_versions" in sql for sql in reading)
+    assert not [sql for sql in reading if "link_paths" in sql]
 
 
 # --- BB-PATH-2, property: re-saving an unchanged canvas never changes a hop ---
@@ -965,6 +1135,43 @@ async def test_same_pair_without_ports_is_still_one_wire_and_asks_nothing(client
     assert calls == []
 
 
+async def test_a_thousand_links_over_two_switches_ask_inventory_once(types):
+    """Review F1: two Layer 2 switches joined by four trunks, 250 devices each cabled to
+    one of them, and 1,000 links between random pairs, so pairs meet on nearly every
+    cable. Placing them asks inventory once, for every device of the graph (252 ids,
+    under the batch bound of 500), not once per link; a second placement on the same
+    context asks nothing. Counts calls, reads no clock."""
+    known, calls = types
+    rng = random.Random(7)
+    s1, s2 = uuid.uuid4(), uuid.uuid4()
+    duts = [uuid.uuid4() for _ in range(250)]
+    known.update({s1: "Layer 2 Switch", s2: "Layer 2 Switch"})
+    known.update({d: "Server" for d in duts})
+    cables = [(s1, f"t{k}", s2, f"t{k}") for k in range(4)]
+    cables += [(d, "e0", s1 if k % 2 else s2, f"p{k}") for k, d in enumerate(duts)]
+    async with TestSessionLocal() as db:
+        db.add_all(
+            Connection(device_a_id=a, port_a=pa, device_b_id=b, port_b=pb, created_by="t")
+            for a, pa, b, pb in cables
+        )
+        await db.commit()
+    canvas = _canvas(duts, [tuple(rng.sample(range(250), 2)) for _ in range(1000)])
+    context = fork_save_service.ForkPathContext(
+        fork_id=uuid.uuid4(), held=frozenset(), old_identities=frozenset()
+    )
+    async with TestSessionLocal() as db:
+        graph = await build_adjacency_graph(db, device_ids=set(duts))
+        placed = await fork_save_service.resolve_canvas_wiring(
+            db, canvas, graph=graph, context=context
+        )
+        assert len(placed.link_paths) == len({link for link in _identities(canvas)})
+        assert not placed.unwireable_edges
+        assert len(calls) == 1, f"{len(calls)} inventory calls"
+        assert sorted(calls[0], key=str) == sorted([s1, s2, *duts], key=str)
+        await fork_save_service.resolve_canvas_wiring(db, canvas, graph=graph, context=context)
+    assert len(calls) == 1
+
+
 async def test_inventory_unavailable_when_pairs_meet_is_503(client, monkeypatch):
     async def _down(device_ids):
         raise DeviceTypesUnavailable("ConnectError")
@@ -1005,15 +1212,16 @@ async def _topology(canvas) -> uuid.UUID:
 
 
 async def test_validation_reports_a_link_layer1_leaves_without_a_path(client, types):
-    """In canvas edge order beside the other reasons, in the same form; the first link
+    """In canvas edge order beside the other reasons, in the same form (an edge-pass
+    failure on each side of it, so the merge is a sort, review m10); the first link
     over the channel is valid, the second is `layer1_path_taken`."""
     known, _calls = types
     d1, d2, d3, d4, _x = await _one_channel_to_d2(known)
     lone = uuid.uuid4()
     canvas = _canvas(
         [d1, d2, d3, d4, lone],
-        [(0, 1, {"layer": "L1"}), (4, 1), (2, 1, {"layer": "L1"}), (0, 3)],
-        ["first", "nowhere", "second", "other"],
+        [(0, 1, {"layer": "L1"}), (4, 1), (2, 1, {"layer": "L1"}), (0, 3), (4, 3)],
+        ["first", "nowhere", "second", "other", "after"],
     )
     resp = await client.post(
         f"/topologies/{await _topology(canvas)}/validate/internal", headers=HDR
@@ -1035,6 +1243,13 @@ async def test_validation_reports_a_link_layer1_leaves_without_a_path(client, ty
             "target_device_id": str(d2),
             "layer": "L1",
             "reason": "layer1_path_taken",
+        },
+        {
+            "edge_id": "after",
+            "source_device_id": str(lone),
+            "target_device_id": str(d4),
+            "layer": None,
+            "reason": "no_path",
         },
     ]
 
