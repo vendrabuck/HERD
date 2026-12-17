@@ -567,6 +567,127 @@ async def test_a_connect_that_loses_its_insert_twice_records_nothing_and_logs_it
     assert [r.levelname for r in lost] == ["WARNING"]
 
 
+def _moves_before_reads(monkeypatch, maker, misses: set[int], moves: dict):
+    """Like `_miss_reads`, and before the call numbered n reads, `moves[n]` (row id,
+    status, intended) is committed on its own session: the row moved by its own
+    reservation between this connect's commit and its re-read."""
+    real_find = svc._find_active
+    calls = {"n": 0}
+
+    async def find(db, s, pa, pb):
+        calls["n"] += 1
+        move = moves.get(calls["n"])
+        if move is not None:
+            row_id, status, intended = move
+            async with maker() as other:
+                row = await other.get(L1ConnectionAssignment, row_id)
+                row.status, row.intended = status, intended
+                if status == "FAILED":
+                    row.attempts, row.last_error = 1, "boom"
+                await other.commit()
+        if calls["n"] in misses:
+            return None
+        return await real_find(db, s, pa, pb)
+
+    monkeypatch.setattr(svc, "_find_active", find)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "intended"),
+    [("FAILED", "RELEASED"), ("RELEASED", "RELEASED")],
+    ids=["failed_disconnect", "disconnected"],
+)
+async def test_a_connect_whose_lost_insert_finds_no_active_row_records_its_own(
+    shared_engine, monkeypatch, caplog, status, intended
+):
+    """Review of #2102, must-fix 2. Our insert loses to another reservation's ACTIVE row
+    committed after our read, and before our re-read that row leaves ACTIVE (its own
+    failed disconnect wrote it FAILED intended RELEASED, or a successful one RELEASED).
+    The re-read finds no ACTIVE row for the pair, and the record still runs once more
+    from the read: our reservation records its own ACTIVE row, the other row keeps
+    what its reservation wrote, and no `l1_connect_insert_lost_twice` line is logged.
+    A row left FAILED intended RELEASED beside ours is then WIRE-LEDGER-16's to settle."""
+    import logging
+
+    maker = async_sessionmaker(shared_engine, expire_on_commit=False)
+    switch = uuid.uuid4()
+    winner_res = uuid.uuid4()
+    loser_res = uuid.uuid4()
+    winner_id = await _seed_active(maker, winner_res, switch)
+    calls = _moves_before_reads(monkeypatch, maker, {1}, {2: (winner_id, status, intended)})
+
+    with caplog.at_level(logging.INFO, logger="app.services.l1_assignment_service"):
+        async with maker() as session:
+            row = await record_l1_connect(session, loser_res, switch, "A", "B")
+
+    assert row is not None
+    assert (row.reservation_id, row.status, row.intended) == (loser_res, "ACTIVE", "ACTIVE")
+    assert calls["n"] == 3, "the lost insert's re-read, then one more record from the read"
+    async with maker() as s:
+        winner = await s.get(L1ConnectionAssignment, winner_id)
+    assert (winner.status, winner.intended) == (status, intended)
+    assert await _active_pairs(shared_engine, switch) == [("A", "B")]
+    assert not [
+        r for r in caplog.records if getattr(r, "action", None) == "l1_connect_insert_lost_twice"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_connect_whose_second_lost_insert_finds_no_active_row_logs_it(
+    shared_engine, monkeypatch, caplog
+):
+    """The bound holds when the winner is gone: the first insert loses and its re-read
+    finds the winner moved, the record runs once more, that second insert loses to a
+    third reservation's ACTIVE row its read missed, and that row too has left ACTIVE by
+    the second re-read. The record ends there: None is returned, our
+    reservation writes no row, and one WARNING line with the action
+    `l1_connect_insert_lost_twice` says the pair's ACTIVE row is gone."""
+    import logging
+
+    maker = async_sessionmaker(shared_engine, expire_on_commit=False)
+    switch = uuid.uuid4()
+    first_res, third_res, loser_res = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    first_id = await _seed_active(maker, first_res, switch)
+    third = {}
+    real_moves = {2: (first_id, "FAILED", "RELEASED")}
+
+    async def _third_joins():
+        third["id"] = await _seed_active(maker, third_res, switch)
+        real_moves[4] = (third["id"], "RELEASED", "RELEASED")
+
+    calls = _moves_before_reads(monkeypatch, maker, {1, 3}, real_moves)
+    patched = svc._find_active
+
+    async def find(db, s, pa, pb):
+        if calls["n"] == 2:
+            # The third reservation's connect commits before the read the record runs
+            # once more from, which misses it (call 3), as a read before that commit.
+            await _third_joins()
+        return await patched(db, s, pa, pb)
+
+    monkeypatch.setattr(svc, "_find_active", find)
+
+    with caplog.at_level(logging.INFO, logger="app.services.l1_assignment_service"):
+        async with maker() as session:
+            row = await record_l1_connect(session, loser_res, switch, "A", "B")
+
+    assert row is None
+    assert calls["n"] == 4
+    async with maker() as s:
+        rows = (await s.execute(select(L1ConnectionAssignment))).scalars().all()
+    assert sorted((r.reservation_id == loser_res, r.status) for r in rows) == [
+        (False, "FAILED"),
+        (False, "RELEASED"),
+    ]
+    lost = [
+        r for r in caplog.records if getattr(r, "action", None) == "l1_connect_insert_lost_twice"
+    ]
+    assert [r.levelname for r in lost] == ["WARNING"]
+    assert "the pair's ACTIVE row is gone" in lost[0].getMessage()
+
+
 # --- all_assignments_for_reservation ---
 
 

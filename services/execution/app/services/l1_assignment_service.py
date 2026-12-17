@@ -115,11 +115,14 @@ async def record_l1_connect(
     (switch, canonical pair) short-circuits, and a concurrent connect of this
     reservation that claims the pair first trips the active-unique index, whereupon we
     roll back and return the winner's row. Mirrors find_or_assign_vlan's
-    insert-then-catch discipline. When the winner is ANOTHER reservation's row (issue
-    #2026: its connect committed between this call's read and its commit), the record
-    runs once more from the read, so that row is superseded as below and this
-    reservation records its own row; should that second insert lose too, the pair's
-    ACTIVE row is returned as it is, logged, and this reservation records no row.
+    insert-then-catch discipline. When the re-read finds ANOTHER reservation's row
+    (issue #2026: its connect committed between this call's read and its commit), or
+    finds no ACTIVE row for the pair at all (the winning row left ACTIVE before the
+    re-read), the record runs once more from the read, so a row of another reservation
+    is superseded as below and this reservation records its own row. Should that second
+    insert lose too, whatever the re-read then finds is returned (another reservation's
+    ACTIVE row, or None), one WARNING line is logged, and this reservation records no
+    row.
 
     Two guards added by issue #461:
 
@@ -276,13 +279,17 @@ async def record_l1_connect(
         # supersede above too) and read the winner's already-committed row.
         await db.rollback()
         winner = await _find_active(db, switch_uuid, ca, cb)
-        if winner is None or winner.reservation_id == res_uuid:
-            # This reservation's own connect (a redelivered event), or nothing left.
+        if winner is not None and winner.reservation_id == res_uuid:
+            # This reservation's own connect (a redelivered event).
             return winner
         if _retry_lost_insert:
-            # Issue #2026: another reservation's connect of the pair committed after
-            # this call's read. This connect proved the pair after it, so run the record
-            # once more from the read: that row is superseded as any other.
+            # Issue #2026: a connect of the pair committed its ACTIVE row after this
+            # call's read. The re-read finds it still ACTIVE under another reservation,
+            # or finds no ACTIVE row (that row was released or failed since, and whose
+            # it was is no longer known). Both connects land the same cross-connect on
+            # the pair, so run the record once more from the read: an ACTIVE row of
+            # another reservation is superseded as any other, and with none left this
+            # reservation's own row is inserted.
             return await record_l1_connect(
                 db,
                 res_uuid,
@@ -294,11 +301,12 @@ async def record_l1_connect(
             )
         logger.warning(
             "L1 connect of reservation %s on switch %s pair (%s, %s) recorded no row: "
-            "another reservation's connect of the pair won the insert twice",
+            "its insert lost to the active-pair index twice; the pair's ACTIVE row is %s",
             res_uuid,
             switch_uuid,
             ca,
             cb,
+            "gone" if winner is None else f"reservation {winner.reservation_id}'s",
             extra={"action": "l1_connect_insert_lost_twice"},
         )
         return winner
