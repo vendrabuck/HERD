@@ -64,6 +64,7 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_save_service import (
+    LINKS_UNWIREABLE_MESSAGE,
     PATH_CHOICE_ATTEMPTS,
     RestartPathChoice,
     WireSpec,
@@ -75,6 +76,7 @@ from app.services.fork_save_service import (
     resolve_canvas_wiring,
     save_fork,
     touched_devices_from_specs,
+    unwireable_as_invalid_edges,
     wired_ports_from_specs,
 )
 from app.services.fork_service import create_fork
@@ -806,9 +808,16 @@ async def save_fork_internal(
     the parsed intent against the fork's EXISTING ``ForkL3Route`` rows (route-key
     sets per device) before any lock is taken; when they match, no
     ``resolve_canvas_wiring``-derived touched-device set is even needed for L3
-    purposes and no inventory call is made, so a wiring-only save on a fork
-    whose routes were already validated when written cannot 503. See ADR 0014's
-    phase 1 review-fixes amendment for the accepted consequence.
+    purposes and the routing pass makes no inventory call. See ADR 0014's
+    phase 1 review-fixes amendment for the accepted consequence. Path choice
+    itself still reads device types from inventory when links of two device pairs
+    meet on one cable, and answers 503 when inventory cannot (TOPO-PCHOICE-4).
+
+    A canvas with an edge BB-PATH-3 leaves with no path (every cable path it has
+    needs a Layer 1 cable a link between another device pair already uses) is
+    refused with 409 ``{"error": "fork_links_unwireable", "message",
+    "invalid_edges"}`` before any lock is taken, each entry in validation's form with
+    reason ``layer1_path_taken`` (TOPO-PCHOICE-4).
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id)
@@ -848,6 +857,19 @@ async def save_fork_internal(
         wiring_resolution = await resolve_canvas_wiring(
             db, stripped_canvas, graph=graph, context=path_context
         )
+        if wiring_resolution.unwireable_edges:
+            # BB-PATH-3: refused before anything is built, in validation's form.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "fork_links_unwireable",
+                    "message": LINKS_UNWIREABLE_MESSAGE,
+                    "invalid_edges": [
+                        edge.model_dump(mode="json")
+                        for edge in unwireable_as_invalid_edges(wiring_resolution.unwireable_edges)
+                    ],
+                },
+            )
 
         validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
         if intended_routes:

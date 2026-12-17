@@ -8,10 +8,13 @@ The connection-snapshot scope follows the design's recommended rule (open risk #
 seed fork_connections from the parent canvas EDGES resolved to physical paths, NOT
 the whole global connection graph. For each committed (non-proposal) canvas edge
 between two resolvable devices, path choice (``resolve_canvas_wiring`` with the new
-fork's ``ForkPathContext``, ADR 0019 phase 1) picks one shortest path and records each physical hop as an L1 fork_connection carrying its
-backing physical connection id. Edges with no path are skipped (the booking is
-already gated on connectivity by validate/internal at create time); they leave no
-wire, exactly as an unreachable physical route would.
+fork's ``ForkPathContext``, ADR 0019 phase 1) picks one shortest path and records each
+physical hop as an L1 fork_connection carrying its backing physical connection id.
+Edges with no path are skipped (the booking is already gated on connectivity by
+validate/internal at create time); they leave no wire, exactly as an unreachable
+physical route would. A link left with no path only because every path needs a Layer 1
+cable another device pair of the canvas already takes (BB-PATH-3) is skipped the same
+way, and the activation logs one warning naming the fork and those edge ids.
 
 Issue #721 (ADR 0006 amendment, 2026-09-04 review sweep): the snapshot above used to
 write fork_connections with no cross-reservation port-claim check at all, so two
@@ -59,6 +62,7 @@ from app.services.fork_save_service import (
     assert_endpoints_are_members,
     check_claims_after_choice,
     l3_row_from_spec,
+    link_paths_to_json,
     load_fork_path_inputs,
     lock_port_claims,
     resolve_canvas_wiring,
@@ -223,9 +227,10 @@ async def create_fork(
     # the locks, and path choice runs again, at most PATH_CHOICE_ATTEMPTS times.
     for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
         graph, path_context = await load_fork_path_inputs(db, fork_id, forked_canvas)
-        specs = (
-            await resolve_canvas_wiring(db, forked_canvas, graph=graph, context=path_context)
-        ).specs
+        resolution = await resolve_canvas_wiring(
+            db, forked_canvas, graph=graph, context=path_context
+        )
+        specs = resolution.specs
         await lock_port_claims(db, specs)
         try:
             await check_claims_after_choice(db, fork_id, specs, path_context)
@@ -234,6 +239,19 @@ async def create_fork(
             await db.rollback()
             if attempt == PATH_CHOICE_ATTEMPTS:
                 raise restart.refusal from None
+
+    if resolution.unwireable_edges:
+        # BB-PATH-3 at activation: the booking was already judged, and RES-FORK-2 makes
+        # an activation refusal final, so the other links are built and the gap is
+        # named once in the log (validation reports such an edge before a booking).
+        logger.warning(
+            "fork_links_unwireable",
+            extra={
+                "fork_id": str(fork_id),
+                "reservation_id": str(reservation_id),
+                "edge_ids": [edge.edge_id for edge in resolution.unwireable_edges],
+            },
+        )
 
     fork = ReservationFork(
         id=fork_id,
@@ -269,6 +287,7 @@ async def create_fork(
                 fork_id=fork.id,
                 version_number=1,
                 canvas_data=forked_canvas,
+                link_paths=link_paths_to_json(resolution.link_paths),
             )
         )
         await db.commit()

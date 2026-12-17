@@ -84,6 +84,7 @@ from app.models.fork import (
     ReservationFork,
 )
 from app.schemas.pathfind import PathHop
+from app.schemas.topology import InvalidEdge
 from app.services.canvas_nodes import (
     classify_element_edge,
     edge_port_constraints,
@@ -102,6 +103,9 @@ from app.services.pathfind_service import build_adjacency_graph, choose_path
 from app.services.version_service import commit_fork_with_new_version
 
 logger = logging.getLogger(__name__)
+
+# One cable of a path: (device, port it leaves on, next device, port it enters on).
+Hop = tuple[uuid.UUID, str, uuid.UUID, str]
 
 
 @dataclass(frozen=True)
@@ -207,6 +211,21 @@ def assert_endpoints_are_members(canvas: dict | None, member_device_ids: set[uui
 
 
 @dataclass(frozen=True)
+class UnwireableEdge:
+    """A canvas edge between two devices that has a cable path, but whose every path
+    needs a Layer 1 cable that a link between another device pair of the canvas
+    already uses (BB-PATH-3), so it gets no path. ``index`` is the edge's position in
+    the canvas, ``edge_id`` its id as text (empty when it has none), ``layer`` its
+    drawn layer."""
+
+    index: int
+    edge_id: str
+    source_device_id: uuid.UUID
+    target_device_id: uuid.UUID
+    layer: str | None
+
+
+@dataclass(frozen=True)
 class CanvasWiringResolution:
     """The result of resolving a canvas's committed edges (ADR 0012 phase 1).
 
@@ -216,12 +235,19 @@ class CanvasWiringResolution:
     hop (decision 2), so it contributes no WireSpec, but the skip is now counted rather
     than falling through the generic unresolvable-endpoint branch indistinguishably
     from a genuinely broken edge.
+
+    ``link_paths`` (BB-PATH-2) maps each link of the canvas that got a path to that
+    path's cables, from the link's first end to its second (see ``link_identity``);
+    a save or an activation stores it on the version it writes. ``unwireable_edges``
+    are the edges BB-PATH-3 left with no path, in canvas order (only with a context).
     """
 
     specs: list[WireSpec]
     element_attachments_skipped: int = 0
     # Issue #1007: port-constrained edges no path satisfies, in canvas edge order.
     constrained_edges_skipped: tuple[SkippedConstrainedEdge, ...] = ()
+    link_paths: dict[tuple, tuple[Hop, ...]] = field(default_factory=dict)
+    unwireable_edges: tuple[UnwireableEdge, ...] = ()
 
 
 # BB-PATH-5: how many times a save or an activation runs path choice before it is
@@ -237,9 +263,33 @@ DEVICE_TYPES_UNAVAILABLE_DETAIL = (
     "changed. Retry the request."
 )
 
-# A row on the fork's present path that came from another link's canvas edge costs
-# this much more than one of the link's own rows, so a kept path follows the link's
-# own rows wherever they reach (BB-PATH-2).
+# BB-PATH-3: the validation reason, and the save's refusal, for an edge that has a
+# cable path but whose every path needs a Layer 1 cable another device pair of the
+# canvas already uses.
+LAYER1_PATH_TAKEN_REASON = "layer1_path_taken"
+LINKS_UNWIREABLE_MESSAGE = (
+    "Every cable path of one or more lines needs a Layer 1 cable that a line between "
+    "other devices already uses; nothing was changed"
+)
+
+
+def unwireable_as_invalid_edges(edges: tuple[UnwireableEdge, ...]) -> list[InvalidEdge]:
+    """``edges`` in validation's form, reason ``LAYER1_PATH_TAKEN_REASON``."""
+    return [
+        InvalidEdge(
+            edge_id=edge.edge_id,
+            source_device_id=edge.source_device_id,
+            target_device_id=edge.target_device_id,
+            layer=edge.layer,
+            reason=LAYER1_PATH_TAKEN_REASON,
+        )
+        for edge in edges
+    ]
+
+
+# A fork saved before link paths were stored: a row on a link's present path that was
+# recorded under an edge the link never had costs this much more than one of its own,
+# so the fallback follows the link's own rows wherever they reach (BB-PATH-2).
 _FOREIGN_ROW_COST = 1_000_000
 
 
@@ -262,8 +312,78 @@ def link_identity(
     source: uuid.UUID, target: uuid.UUID, source_port: str | None, target_port: str | None
 ) -> tuple:
     """A link is its two devices and its chosen ports, either way round, not its canvas
-    edge id (BB-PATH-2). An unchosen port reads as the empty name."""
+    edge id (BB-PATH-2). An unchosen port reads as the empty name. The two ends are in
+    a fixed order, the first being the smaller ``(device id text, port)``."""
     return _cable_key(source, source_port, target, target_port)
+
+
+def _hops_of(path: list[PathHop]) -> tuple[Hop, ...]:
+    return tuple(
+        (first.device_id, first.port_out, second.device_id, second.port_in)
+        for first, second in zip(path, path[1:])
+    )
+
+
+def _reversed_hops(hops: tuple[Hop, ...]) -> tuple[Hop, ...]:
+    return tuple((db_dev, pb, da, pa) for da, pa, db_dev, pb in reversed(hops))
+
+
+def _path_of(hops: tuple[Hop, ...]) -> list[PathHop]:
+    path = [PathHop(device_id=hops[0][0], port_in=None, port_out=hops[0][1])]
+    for position, (_da, _pa, db_dev, pb) in enumerate(hops):
+        nxt = hops[position + 1][1] if position + 1 < len(hops) else None
+        path.append(PathHop(device_id=db_dev, port_in=pb, port_out=nxt))
+    return path
+
+
+def _starts_at_first_end(info: tuple, key: tuple) -> bool:
+    source, _target, source_port, _target_port, _edge_key = info
+    return (str(source), source_port or "") == key[0]
+
+
+def _link_hops(path: list[PathHop], info: tuple, key: tuple) -> tuple[Hop, ...]:
+    """The cables of ``path`` (from the edge's source to its target), from the link's
+    first end to its second."""
+    hops = _hops_of(path)
+    return hops if _starts_at_first_end(info, key) else _reversed_hops(hops)
+
+
+def _edge_path(hops: tuple[Hop, ...], info: tuple, key: tuple) -> list[PathHop]:
+    """The inverse of ``_link_hops``: the path from the edge's source to its target."""
+    return _path_of(hops if _starts_at_first_end(info, key) else _reversed_hops(hops))
+
+
+def link_paths_to_json(link_paths: dict[tuple, tuple[Hop, ...]]) -> list[dict]:
+    """The stored form of ``link_paths`` (``fork_versions.link_paths``), sorted by link."""
+    return [
+        {
+            "link": [list(end) for end in key],
+            "hops": [[str(da), pa, str(db_dev), pb] for da, pa, db_dev, pb in hops],
+        }
+        for key, hops in sorted(link_paths.items())
+    ]
+
+
+def link_paths_from_json(stored) -> dict[tuple, tuple[Hop, ...]] | None:
+    """Read ``fork_versions.link_paths``; None when it is NULL or not the stored form
+    (a version written before link paths were stored)."""
+    if not isinstance(stored, list):
+        return None
+    out: dict[tuple, tuple[Hop, ...]] = {}
+    try:
+        for entry in stored:
+            ends = entry["link"]
+            key = tuple((str(uuid.UUID(device)), str(port)) for device, port in ends)
+            hops = tuple(
+                (uuid.UUID(da), str(pa), uuid.UUID(db_dev), str(pb))
+                for da, pa, db_dev, pb in entry["hops"]
+            )
+            if len(key) != 2 or not hops:
+                return None
+            out[key] = hops
+    except (KeyError, TypeError, ValueError):
+        return None
+    return out
 
 
 @dataclass
@@ -273,88 +393,96 @@ class ForkPathContext:
     ``held`` is every port an ACTIVE fork other than this one has a wire on, less the
     ends of shared connections: the exclusive ports BB-PATH-1 goes around.
     ``old_identities`` is the fork's own wiring as path choice read it (BB-PATH-5).
-    ``previous_links`` maps each link of the last saved canvas to its edge ids, and
-    ``old_rows`` is the fork's wiring, for BB-PATH-2. ``device_types`` and
-    ``layer1_cables`` cache what BB-PATH-3 learned from inventory.
+    ``link_paths`` is what the fork's latest version stored for each of its links
+    (BB-PATH-2), or None for a fork whose latest version was written before link paths
+    were stored; only then are ``old_rows`` (the fork's wiring with each row's edge id)
+    and ``previous_links`` (each link of the last saved canvas to its edge ids) read.
+    ``device_types`` and ``layer1_cables`` cache what BB-PATH-3 learned from inventory.
+    A context with no fork (``blind``) is validation's: nothing held, nothing kept.
     """
 
-    fork_id: uuid.UUID
+    fork_id: uuid.UUID | None
     held: frozenset[tuple[uuid.UUID, str]]
     old_identities: frozenset[tuple]
+    link_paths: dict[tuple, tuple[Hop, ...]] | None = field(default_factory=dict)
     old_rows: tuple[tuple[uuid.UUID, str, uuid.UUID, str, str | None], ...] = ()
     previous_links: dict[tuple, frozenset[str]] = field(default_factory=dict)
     device_types: dict[uuid.UUID, str | None] = field(default_factory=dict)
     layer1_cables: set[tuple] = field(default_factory=set)
 
-    def kept_path(self, info: tuple, phys_index: dict) -> list[PathHop] | None:
-        """The path the fork wires for this edge's link today, when the link was in the
-        last saved canvas and that path is still valid (BB-PATH-2); else None.
+    @classmethod
+    def blind(cls) -> "ForkPathContext":
+        """Validation's context: places links as an activation with nothing held would
+        (BB-PATH-3, BB-PATH-4), so it stays blind to claims."""
+        return cls(fork_id=None, held=frozenset(), old_identities=frozenset())
 
-        The path is a cheapest path over the fork's own rows whose cable still exists,
-        from the edge's source on its chosen port to its target on its chosen port,
-        where a row from one of the link's own edges costs 1 and any other row
-        ``_FOREIGN_ROW_COST`` (a hop two links share is recorded once, under the first
-        edge). A path with none of the link's own rows is not the link's. Ties are
-        broken as ``choose_path`` breaks them.
-        """
+    def recorded_path(self, info: tuple, phys_index: dict) -> list[PathHop] | None:
+        """The path the latest version stored for this edge's link, when every cable on
+        it still exists and is still one of the fork's wires (BB-PATH-2); else None.
+        O(cables on the path)."""
         source, target, source_port, target_port, _edge_key = info
-        own = self.previous_links.get(link_identity(source, target, source_port, target_port))
-        if not own or source == target:
+        key = link_identity(source, target, source_port, target_port)
+        hops = (self.link_paths or {}).get(key)
+        if not hops or source == target:
             return None
-        adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, int]]] = {}
+        for da, pa, db_dev, pb in hops:
+            if (da, pa, db_dev, pb) not in phys_index:
+                return None
+            if connection_identity(da, pa, db_dev, pb, "L1") not in self.old_identities:
+                return None
+        path = _edge_path(hops, info, key)
+        if path[0].device_id != source or path[-1].device_id != target:
+            return None
+        if source_port is not None and path[0].port_out != source_port:
+            return None
+        if target_port is not None and path[-1].port_in != target_port:
+            return None
+        return path
+
+    def legacy_kept_paths(
+        self, edge_infos: list[tuple | None], phys_index: dict
+    ) -> list[list[PathHop] | None]:
+        """BB-PATH-2 for a fork whose latest version stored no link paths: each edge
+        whose link was in the last saved canvas keeps the cheapest path over the
+        fork's own wires whose cable still exists, from its source on its chosen port
+        to its target on its chosen port. A wire costs 1 when it was recorded under one
+        of the link's own edges or under none, and ``_FOREIGN_ROW_COST`` when recorded
+        under another edge, so the link's own wires are followed wherever they reach,
+        and a link that rides wires recorded under another edge still keeps them. Ties
+        are broken as ``choose_path`` breaks them. The adjacency is built once, and each
+        search stops when it reaches the source. Runs in a worker thread."""
+        adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]] = {}
         for da, pa, db_dev, pb, edge_key in self.old_rows:
             if (da, pa, db_dev, pb) not in phys_index:
                 continue
-            cost = 1 if edge_key in own else _FOREIGN_ROW_COST
-            adjacency.setdefault(da, []).append((db_dev, pa, pb, cost))
-            adjacency.setdefault(db_dev, []).append((da, pb, pa, cost))
-        if source not in adjacency:
-            return None
-
-        def usable(u, lp, v, rp) -> bool:
-            if u == target or v == source:
-                return False
-            if u == source and source_port is not None and lp != source_port:
-                return False
-            return not (v == target and target_port is not None and rp != target_port)
-
-        to_target: dict[uuid.UUID, int] = {target: 0}
-        heap: list[tuple[int, str, uuid.UUID]] = [(0, str(target), target)]
-        while heap:
-            cost, _, current = heapq.heappop(heap)
-            if cost > to_target.get(current, cost):
+            adjacency.setdefault(da, []).append((db_dev, pa, pb, edge_key))
+            adjacency.setdefault(db_dev, []).append((da, pb, pa, edge_key))
+        by_link: dict[tuple, tuple[Hop, ...] | None] = {}
+        out: list[list[PathHop] | None] = []
+        for info in edge_infos:
+            if info is None:
+                out.append(None)
                 continue
-            if current == source:
+            source, target, source_port, target_port, _edge_key = info
+            key = link_identity(source, target, source_port, target_port)
+            own = self.previous_links.get(key)
+            if own is None or source == target:
+                out.append(None)
                 continue
-            for neighbor, local_port, remote_port, weight in adjacency.get(current, []):
-                if not usable(neighbor, remote_port, current, local_port):
-                    continue
-                if cost + weight < to_target.get(neighbor, cost + weight + 1):
-                    to_target[neighbor] = cost + weight
-                    heapq.heappush(heap, (cost + weight, str(neighbor), neighbor))
-        if source not in to_target:
-            return None
-        hops: list[PathHop] = []
-        current, port_in, uses_own = source, None, False
-        while current != target:
-            best = None
-            for neighbor, local_port, remote_port, weight in adjacency.get(current, []):
-                if not usable(current, local_port, neighbor, remote_port):
-                    continue
-                if to_target.get(neighbor) is None:
-                    continue
-                if to_target[neighbor] + weight != to_target[current]:
-                    continue
-                candidate = (local_port, remote_port, str(neighbor), neighbor, weight)
-                if best is None or candidate[:3] < best[:3]:
-                    best = candidate
-            if best is None:
-                return None
-            uses_own = uses_own or best[4] == 1
-            hops.append(PathHop(device_id=current, port_in=port_in, port_out=best[0]))
-            current, port_in = best[3], best[1]
-        hops.append(PathHop(device_id=target, port_in=port_in, port_out=None))
-        return hops if uses_own else None
+            if key not in by_link:
+                (first_device, first_port), (second_device, second_port) = key
+                path = _cheapest_own_path(
+                    adjacency,
+                    uuid.UUID(first_device),
+                    first_port or None,
+                    uuid.UUID(second_device),
+                    second_port or None,
+                    own,
+                )
+                by_link[key] = _hops_of(path) if path else None
+            hops = by_link[key]
+            out.append(_edge_path(hops, info, key) if hops else None)
+        return out
 
     async def choose(
         self,
@@ -428,6 +556,70 @@ class ForkPathContext:
                 return path
 
 
+def _cheapest_own_path(
+    adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]],
+    source: uuid.UUID,
+    source_port: str | None,
+    target: uuid.UUID,
+    target_port: str | None,
+    own: frozenset[str],
+) -> list[PathHop] | None:
+    """The cheapest path over ``adjacency`` (see ``legacy_kept_paths``), or None."""
+    if source not in adjacency or target not in adjacency:
+        return None
+
+    def weight(edge_key: str | None) -> int:
+        return 1 if edge_key is None or edge_key in own else _FOREIGN_ROW_COST
+
+    def usable(u, lp, v, rp) -> bool:
+        if u == target or v == source:
+            return False
+        if u == source and source_port is not None and lp != source_port:
+            return False
+        return not (v == target and target_port is not None and rp != target_port)
+
+    to_target: dict[uuid.UUID, int] = {target: 0}
+    settled: set[uuid.UUID] = set()
+    heap: list[tuple[int, str, uuid.UUID]] = [(0, str(target), target)]
+    while heap:
+        cost, _, current = heapq.heappop(heap)
+        if current in settled:
+            continue
+        settled.add(current)
+        if current == source:
+            break
+        for neighbor, local_port, remote_port, edge_key in adjacency.get(current, []):
+            # The wire leaves `neighbor` on remote_port and enters `current` on local_port.
+            if neighbor in settled or not usable(neighbor, remote_port, current, local_port):
+                continue
+            candidate = cost + weight(edge_key)
+            if candidate < to_target.get(neighbor, candidate + 1):
+                to_target[neighbor] = candidate
+                heapq.heappush(heap, (candidate, str(neighbor), neighbor))
+    if source not in settled:
+        return None
+    # Every device on a cheapest path is closer to the target than the source is, so
+    # it was settled before the search stopped: its cost is final.
+    hops: list[PathHop] = []
+    current, port_in = source, None
+    while current != target:
+        best = None
+        for neighbor, local_port, remote_port, edge_key in adjacency.get(current, []):
+            if neighbor not in settled or not usable(current, local_port, neighbor, remote_port):
+                continue
+            if to_target[neighbor] + weight(edge_key) != to_target[current]:
+                continue
+            candidate = (local_port, remote_port, str(neighbor), neighbor)
+            if best is None or candidate[:3] < best[:3]:
+                best = candidate
+        if best is None:
+            return None
+        hops.append(PathHop(device_id=current, port_in=port_in, port_out=best[0]))
+        current, port_in = best[3], best[1]
+    hops.append(PathHop(device_id=target, port_in=port_in, port_out=None))
+    return hops
+
+
 async def load_fork_path_context(
     db: AsyncSession,
     fork_id: uuid.UUID,
@@ -469,19 +661,33 @@ async def load_fork_path_context(
     )
     latest = (
         await db.execute(
-            select(ForkVersion.canvas_data)
+            select(ForkVersion.canvas_data, ForkVersion.link_paths)
             .where(ForkVersion.fork_id == fork_id)
             .order_by(ForkVersion.version_number.desc())
             .limit(1)
         )
-    ).scalar_one_or_none()
+    ).one_or_none()
+    old_identities = frozenset(_row_identity(row) for row in own_rows)
+    if latest is None:
+        return ForkPathContext(fork_id=fork_id, held=frozenset(held), old_identities=old_identities)
+    link_paths = link_paths_from_json(latest.link_paths)
+    if link_paths is not None:
+        return ForkPathContext(
+            fork_id=fork_id,
+            held=frozenset(held),
+            old_identities=old_identities,
+            link_paths=link_paths,
+        )
+
     previous_links: dict[tuple, set[str]] = {}
-    previous = await readable_canvas_or_none(latest, kind="fork_version", row_id=fork_id)
+    previous = await readable_canvas_or_none(
+        latest.canvas_data, kind="fork_version", row_id=fork_id
+    )
     if previous:
         node_to_device = node_to_device_map(previous)
         node_to_element = node_to_element_map(previous)
         for edge in previous.get("edges") or []:
-            if (edge.get("data") or {}).get("isProposal") or edge.get("id") is None:
+            if (edge.get("data") or {}).get("isProposal"):
                 continue
             if classify_element_edge(edge, node_to_device, node_to_element) is not None:
                 continue
@@ -490,13 +696,16 @@ async def load_fork_path_context(
             if source is None or target is None:
                 continue
             source_port, target_port = edge_port_constraints(edge)
-            previous_links.setdefault(
+            edge_ids = previous_links.setdefault(
                 link_identity(source, target, source_port, target_port), set()
-            ).add(str(edge["id"]))
+            )
+            if edge.get("id") is not None:
+                edge_ids.add(str(edge["id"]))
     return ForkPathContext(
         fork_id=fork_id,
         held=frozenset(held),
-        old_identities=frozenset(_row_identity(row) for row in own_rows),
+        old_identities=old_identities,
+        link_paths=None,
         old_rows=tuple(
             (r.device_a_id, r.port_a, r.device_b_id, r.port_b, r.edge_key) for r in own_rows
         ),
@@ -510,6 +719,7 @@ async def resolve_canvas_wiring(
     *,
     graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] | None = None,
     context: "ForkPathContext | None" = None,
+    unavailable_detail: str = DEVICE_TYPES_UNAVAILABLE_DETAIL,
 ) -> CanvasWiringResolution:
     """Resolve a canvas's committed edges to intended physical wiring (WireSpecs).
 
@@ -548,10 +758,14 @@ async def resolve_canvas_wiring(
     ``context`` (ADR 0019 phase 1) is the fork's ``ForkPathContext`` when a fork is
     saved or activated: links the fork already wires keep their path (BB-PATH-2), new
     links go around the exclusive ports other active forks hold (BB-PATH-1) and, within
-    the fork, around a Layer 1 cable another device pair uses (BB-PATH-3). Without it
-    (validation) only the fixed order applies, so validation stays blind to claims;
-    all its choices are made in one worker-thread hop. A BB-PATH-3 type read that
-    inventory cannot answer is 503 ``DEVICE_TYPES_UNAVAILABLE_DETAIL``.
+    the fork, around a Layer 1 cable another device pair uses (BB-PATH-3). Validation
+    passes ``ForkPathContext.blind()``, which holds nothing and keeps nothing, so it
+    places links as such an activation would and stays blind to claims. Without a
+    context only the fixed order applies, and all choices are made in one
+    worker-thread hop. A BB-PATH-3 type read that inventory cannot answer is 503 with
+    ``unavailable_detail``. The answer carries each placed link's path
+    (``link_paths``) and, with a context, the edges BB-PATH-3 left with no path
+    (``unwireable_edges``); such an edge is not listed in ``constrained_edges_skipped``.
 
     Network element edges (ADR 0012 phase 1, issue #22): every edge is classified via
     the shared ``classify_element_edge`` helper BEFORE the generic unresolvable-endpoint
@@ -611,6 +825,9 @@ async def resolve_canvas_wiring(
     edge_infos: list[tuple[uuid.UUID, uuid.UUID, str | None, str | None, str | None] | None] = [
         None
     ] * len(edges)
+    # The edge's id as text (empty when it has none) and its drawn layer, for an
+    # unwireable edge's report (the same fields validation reports).
+    edge_meta: list[tuple[str, str | None]] = [("", None)] * len(edges)
 
     for idx, edge in enumerate(edges):
         edge_data = edge.get("data") or {}
@@ -644,6 +861,7 @@ async def resolve_canvas_wiring(
         source_port, target_port = edge_port_constraints(edge)
 
         edge_infos[idx] = (source_device, target_device, source_port, target_port, edge_key)
+        edge_meta[idx] = (str(raw_edge_id or ""), edge_data.get("layer"))
 
     # Second pass. A link (BB-PATH-2) is its two devices and its chosen ports. With
     # a fork's context, the links the fork already wires keep their present path
@@ -651,27 +869,38 @@ async def resolve_canvas_wiring(
     # other edge then gets ``choose_path`` in canvas order, skipping the exclusive
     # ports other active forks hold (BB-PATH-1) and, within the fork, a cable with a
     # Layer 1 switch end that a link between another device pair already uses
-    # (BB-PATH-3).
+    # (BB-PATH-3). An edge whose link an earlier edge already placed takes the same
+    # path. An edge left with no path that has one when BB-PATH-3 is set aside is
+    # unwireable.
     chosen: list[list[PathHop] | None] = [None] * len(edges)
     pair_of_cable: dict[tuple, set[frozenset]] = {}
+    link_paths: dict[tuple, tuple[Hop, ...]] = {}
+    unwireable: list[UnwireableEdge] = []
 
-    def _record(path: list[PathHop], pair: frozenset) -> None:
+    def _record(path: list[PathHop], info: tuple) -> None:
+        pair = frozenset((info[0], info[1]))
         for first, second in zip(path, path[1:]):
             pair_of_cable.setdefault(
                 _cable_key(first.device_id, first.port_out, second.device_id, second.port_in),
                 set(),
             ).add(pair)
+        key = link_identity(info[0], info[1], info[2], info[3])
+        if len(path) > 1:
+            link_paths.setdefault(key, _link_hops(path, info, key))
 
     if context is not None:
+        if context.link_paths is not None:
+            kept = [
+                None if info is None else context.recorded_path(info, phys_index)
+                for info in edge_infos
+            ]
+        else:
+            kept = await asyncio.to_thread(context.legacy_kept_paths, edge_infos, phys_index)
         for idx, info in enumerate(edge_infos):
-            if info is None:
-                continue
-            kept = context.kept_path(info, phys_index)
-            if kept is not None:
-                chosen[idx] = kept
-                _record(kept, frozenset((info[0], info[1])))
-
-    if context is None:
+            if info is not None and kept[idx] is not None:
+                chosen[idx] = kept[idx]
+                _record(kept[idx], info)
+    else:
         # No fork: every edge's choice is independent of the others, so the whole
         # canvas is chosen in one worker-thread hop, off the event loop.
         def _choose_all() -> list[list[PathHop] | None]:
@@ -683,11 +912,18 @@ async def resolve_canvas_wiring(
             ]
 
         chosen = await asyncio.to_thread(_choose_all)
+        for idx, info in enumerate(edge_infos):
+            if info is not None and chosen[idx] is not None:
+                _record(chosen[idx], info)
 
     for idx, info in enumerate(edge_infos):
         if context is None or info is None or chosen[idx] is not None:
             continue
         source_device, target_device, source_port, target_port, _edge_key = info
+        key = link_identity(source_device, target_device, source_port, target_port)
+        if key in link_paths:
+            chosen[idx] = _edge_path(link_paths[key], info, key)
+            continue
         pair = frozenset((source_device, target_device))
         try:
             chosen[idx] = await context.choose(
@@ -695,9 +931,32 @@ async def resolve_canvas_wiring(
             ) or await context.choose(graph, info, pair, pair_of_cable, avoid_held=False)
         except DeviceTypesUnavailable as exc:
             logger.warning("path_choice_device_types_unavailable", extra={"reason": str(exc)})
-            raise HTTPException(status_code=503, detail=DEVICE_TYPES_UNAVAILABLE_DETAIL) from None
+            raise HTTPException(status_code=503, detail=unavailable_detail) from None
         if chosen[idx] is not None:
-            _record(chosen[idx], pair)
+            _record(chosen[idx], info)
+            continue
+        if (
+            await asyncio.to_thread(
+                choose_path,
+                graph,
+                source_device,
+                target_device,
+                source_port=source_port,
+                target_port=target_port,
+            )
+            is not None
+        ):
+            edge_id_text, layer = edge_meta[idx]
+            unwireable.append(
+                UnwireableEdge(
+                    index=idx,
+                    edge_id=edge_id_text,
+                    source_device_id=source_device,
+                    target_device_id=target_device,
+                    layer=layer,
+                )
+            )
+    unwireable_indices = {edge.index for edge in unwireable}
 
     for idx, edge in enumerate(edges):
         info = edge_infos[idx]
@@ -706,6 +965,8 @@ async def resolve_canvas_wiring(
         source_device, target_device, source_port, target_port, edge_key = info
         path = chosen[idx]
         if path is None:
+            if idx in unwireable_indices:
+                continue
             if source_port is not None or target_port is not None:
                 logger.info(
                     "resolve_canvas_wiring: unresolvable port-constrained edge "
@@ -761,6 +1022,8 @@ async def resolve_canvas_wiring(
         specs=specs,
         element_attachments_skipped=element_attachments_skipped,
         constrained_edges_skipped=tuple(constrained_edges_skipped),
+        link_paths=link_paths,
+        unwireable_edges=tuple(unwireable),
     )
 
 
@@ -1339,7 +1602,10 @@ async def save_fork(
     restored_from_id = fork.draft_restored_from_id
     fork.draft_restored_from_id = None
     snapshot = ForkVersion(
-        fork_id=fork_id, canvas_data=canvas_data, restored_from_id=restored_from_id
+        fork_id=fork_id,
+        canvas_data=canvas_data,
+        restored_from_id=restored_from_id,
+        link_paths=link_paths_to_json(wiring_resolution.link_paths),
     )
     await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile)
 
@@ -1424,6 +1690,26 @@ def _rows_released_by_prune(
         if edge_key is None or edge_key not in remaining_edge_ids:
             released.append(row)
     return released
+
+
+def _link_paths_after_prune(
+    stored, removed: set[str], released: list[ForkConnection]
+) -> list[dict] | None:
+    """The link paths a prune's version carries (BB-PATH-2): the latest version's,
+    less every link with an end on a removed device or a cable among the released
+    wires. A version that stored none (NULL, or not the stored form) gives NULL."""
+    link_paths = link_paths_from_json(stored)
+    if link_paths is None:
+        return None
+    gone = {_row_identity(row) for row in released}
+    return link_paths_to_json(
+        {
+            key: hops
+            for key, hops in link_paths.items()
+            if not any(device in removed for device, _port in key)
+            and not any(connection_identity(*hop, "L1") in gone for hop in hops)
+        }
+    )
 
 
 async def prune_fork_devices(
@@ -1559,6 +1845,9 @@ async def prune_fork_devices(
 
         release_rows = _rows_released_by_prune(
             await _current_rows(), removed, remaining_now, pruned_now
+        )
+        snapshot.link_paths = _link_paths_after_prune(
+            latest_now.link_paths if latest_now is not None else None, removed, release_rows
         )
         for row in release_rows:
             await db.delete(row)

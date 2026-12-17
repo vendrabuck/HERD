@@ -382,12 +382,26 @@ async def test_a_new_link_goes_around_a_kept_layer1_cable(client, types):
     first = await _save(client, rid, _canvas([d1, d2], [(0, 1)]))
     assert first.status_code == 200
     again = await _save(client, rid, _canvas([d1, d2, d3], [(2, 1), (0, 1)]))
-    assert again.status_code == 200, again.text
-    body = again.json()
-    # The kept link d1-d2 stays; the new link between another pair may not share x's
-    # channel, and has no other way to d2, so it builds nothing.
-    assert body["released"] == []
-    assert _ports(body["built"]) == set()
+    # The kept link d1-d2 stays on the channel; the new link between another pair may
+    # not share it and has no other way to d2, so the save is refused before anything
+    # is built, the edge named in validation's form (BB-PATH-3).
+    assert again.status_code == 409, again.text
+    assert again.json()["detail"] == {
+        "error": "fork_links_unwireable",
+        "message": fork_save_service.LINKS_UNWIREABLE_MESSAGE,
+        "invalid_edges": [
+            {
+                "edge_id": "e0",
+                "source_device_id": str(d3),
+                "target_device_id": str(d2),
+                "layer": None,
+                "reason": "layer1_path_taken",
+            }
+        ],
+    }
+    async with TestSessionLocal() as db:
+        versions = (await db.execute(select(ForkVersion))).scalars().all()
+    assert len(versions) == 2  # creation and the first save; the refusal wrote none
 
 
 # --- BB-PATH-3: no Layer 1 cable shared by two device pairs ---

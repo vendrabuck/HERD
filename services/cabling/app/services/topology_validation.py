@@ -38,8 +38,10 @@ from app.services.canvas_nodes import (
     node_to_element_map,
 )
 from app.services.fork_save_service import (
+    ForkPathContext,
     resolve_canvas_wiring,
     touched_devices_from_specs,
+    unwireable_as_invalid_edges,
     wired_ports_from_specs,
 )
 from app.services.l3_intent import canvas_has_l3, walk_l3_nodes
@@ -48,6 +50,12 @@ from app.services.pathfind_service import (
     build_adjacency_graph,
     find_all_shortest_paths_async,
     find_all_shortest_paths_batch_async,
+)
+
+# The 503 of a validation whose links of two device pairs meet on one cable while
+# inventory cannot say which devices are Layer 1 switches (BB-PATH-3).
+VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL = (
+    "Could not read device types from inventory to check the wiring paths. Retry the request."
 )
 
 
@@ -67,6 +75,9 @@ class EdgeValidation:
     invalid_edges: list[InvalidEdge]
     device_ids: list[uuid.UUID]
     graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] = field(default_factory=dict)
+    # Each invalid edge's position in the canvas's edge list, parallel to
+    # ``invalid_edges``, so a later pass can merge its own entries in edge order.
+    invalid_indices: list[int] = field(default_factory=list)
 
 
 async def validate_canvas_edges(canvas: dict | None, db: AsyncSession) -> EdgeValidation:
@@ -214,8 +225,11 @@ async def validate_canvas_edges(canvas: dict | None, db: AsyncSession) -> EdgeVa
                 reason="no_path",
             )
 
-    invalid = [result for result in edge_results if result is not None]
-    return EdgeValidation(invalid_edges=invalid, device_ids=device_ids, graph=graph)
+    indices = [idx for idx, result in enumerate(edge_results) if result is not None]
+    invalid = [edge_results[idx] for idx in indices]
+    return EdgeValidation(
+        invalid_edges=invalid, device_ids=device_ids, graph=graph, invalid_indices=indices
+    )
 
 
 async def run_full_topology_validation(
@@ -243,10 +257,33 @@ async def run_full_topology_validation(
     """
     canvas = canvas or {}
     edge_validation = await validate_canvas_edges(canvas, db)
+    invalid_edges = edge_validation.invalid_edges
 
     invalid_routes: list[InvalidRoute] = []
+    if check_routes:
+        # ADR 0019 BB-PATH-3: place the links as an activation with nothing held
+        # would, and report each edge left with no path only because every path it
+        # has needs a Layer 1 cable another device pair already uses.
+        wiring_resolution = await resolve_canvas_wiring(
+            db,
+            canvas,
+            graph=edge_validation.graph,
+            context=ForkPathContext.blind(),
+            unavailable_detail=VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL,
+        )
+        if wiring_resolution.unwireable_edges:
+            merged = sorted(
+                [
+                    *zip(edge_validation.invalid_indices, edge_validation.invalid_edges),
+                    *zip(
+                        (edge.index for edge in wiring_resolution.unwireable_edges),
+                        unwireable_as_invalid_edges(wiring_resolution.unwireable_edges),
+                    ),
+                ],
+                key=lambda item: item[0],
+            )
+            invalid_edges = [entry for _index, entry in merged]
     if check_routes and canvas_has_l3(canvas):
-        wiring_resolution = await resolve_canvas_wiring(db, canvas, graph=edge_validation.graph)
         touched_devices = touched_devices_from_specs(wiring_resolution.specs)
         # ADR 0014 addendum X-K (issue #756): the same resolved specs, grouped as
         # per-device port sets, so a route naming a physical interface can be
@@ -258,12 +295,10 @@ async def run_full_topology_validation(
 
     # S12 review fix, round 2: an informational l3_duplicate_route entry never
     # makes the topology invalid.
-    valid = not edge_validation.invalid_edges and not any(
-        route_causes_invalid(r) for r in invalid_routes
-    )
+    valid = not invalid_edges and not any(route_causes_invalid(r) for r in invalid_routes)
     return TopologyValidationResponse(
         valid=valid,
-        invalid_edges=edge_validation.invalid_edges,
+        invalid_edges=invalid_edges,
         device_ids=edge_validation.device_ids,
         invalid_routes=invalid_routes,
     )
