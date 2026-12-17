@@ -1112,6 +1112,14 @@ DUT port connected to an L2 switch yields one add_to_vlan or remove_from_vlan ca
 Membership calls to the same switch share one login/logout session; each definition call
 runs in its own session.
 
+A driver is never asked to add a protected port to a reservation's VLAN. A protected port is an
+end of a connection an admin shared between two switches (ADR 0019); wiring plans no
+`add_to_vlan` for it, whatever is cabled at its far end, and a cross-connect that names one is
+not driven. A manual `POST /api/execution/execute` or a run retry that names one in a
+`connect_ports`, `disconnect_ports`, `add_to_vlan`, or `remove_from_vlan` is refused 409
+`port_protected` before the driver is loaded; wiring still removes a membership it recorded
+itself. See `docs/ROLES.md` (Manually execute a driver action).
+
 ### VLAN ID derivation
 
 The execution service allocates a conflict-free VLAN ID per L2 fabric: the ID derived

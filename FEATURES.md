@@ -185,9 +185,12 @@ one per area; all ten areas are written.
   activation. While the reservation is ACTIVE the owner (or an admin) edits the fork
   in the topology editor's live-edit mode: edits autosave as loose drafts, and
   committing runs a set-arithmetic reconcile (release-before-build) that appends a
-  fork version and leaves the parent topology's history untouched. A commit whose
-  wiring would claim a port already held by another active reservation is refused
-  with a conflict that names the blocking reservation. When the reservation ends the
+  fork version and leaves the parent topology's history untouched. A commit chooses
+  each link's path around the ports other active reservations hold, and is refused
+  with a conflict that names the blocking reservation only when every path is held. A
+  reservation whose activation cabling refused because a port was held stays ACTIVE with no
+  wiring: its owner sees why and is told once, and for a held port the sweep keeps asking until the port
+  is free (**Edit topology** is disabled until the wiring is set up). When the reservation ends the
   fork is frozen to an immutable as-built record, viewable read-only. Two behavior
   changes from the previous design: live edits no longer mutate the shared parent
   topology or append parent versions, and PENDING reservations no longer offer
@@ -238,6 +241,23 @@ one per area; all ten areas are written.
 - **Shortest-path cable routing** (Shipped): on-demand BFS (minimum-hop) pathfinding through
   Layer 1 switch infrastructure, with visual feedback on the canvas (green stroke
   and hop-count badge when a path exists, red stroke when not).
+- **Shared links and backbone ports** (Shipped, ADR 0019 phase 1): an admin can mark a
+  recorded trunk between two Layer 2 switches as shared, so any number of active
+  reservations may use it; the Connections page shows each cable's sharing, lists the
+  chains that can be shared, and shares a chain, or makes it exclusive again, on one
+  confirmation that names every cable of it. A chain is every cable reached through
+  devices with no driver, such as patch panels, and is changed together. A chain
+  that ends at a server, a Layer 3 switch, or a Layer 1 switch is refused, and so is
+  sharing while execution holds wiring on one of its ports or an active reservation
+  wires one, and making it exclusive while more than one active reservation uses it. The ends of a shared connection are
+  backbone ports: the editor's wiring dialog, quick connect, and element attach dialog
+  show them as backbone and do not take them as the end of a drawn link, and
+  execution never puts one in a reservation's VLAN or drives a cross-connect or a
+  manual port action on one. Fork save and activation also choose among equal paths
+  by port name, keep links of different device pairs off one cable with a Layer 1
+  switch end, and keep a wired link on the path it was wired on. Not yet built: the
+  rest of [ADR 0019](docs/design/0019-lab-backbone-awareness.md) (phases 2 to 6, in
+  [PLANNED_FEATURES.md](PLANNED_FEATURES.md)).
 - **Port cable validation** (Shipped): the editor warns about uncabled ports before
   connections are created.
 - **Layer 3 routing intent** (Shipped, ADR 0014, issue #34): a Layer 3 Switch device
@@ -307,7 +327,9 @@ one per area; all ten areas are written.
   including the routes a partly failed route change may have left installed (issue
   #1001): the reservation's fork routing intent when the topology expresses it
   (ADR 0014, issue #34) takes precedence, falling back to the switch's latest config
-  version only when it does not. Deprovisioning on cancel or completion releases from
+  version only when it does not. A port at an end of a shared connection is never
+  joined to a reservation's VLAN, and a cross-connect that names one is recorded
+  failed and not driven. Deprovisioning on cancel or completion releases from
   the per-layer wiring ledgers (ADR 0009).
 - **Live editing** (Shipped): modify device lists, extend end times, and update
   purpose on an active reservation. An edit commits only if the reservation's status
@@ -411,7 +433,12 @@ one per area; all ten areas are written.
   takes the window you will book, and the model and the resolver see only devices free
   for that whole window (issue #1948). Committing an
   accepted proposal creates the topology and then books the reservation, with
-  optional per-device config push. The commit is not transactional across
+  optional per-device config push. The structured model calls end within time
+  limits HERD sets (`AI_STRUCTURED_CALL_TIMEOUT_S` and `AI_STRUCTURED_DEADLINE_S`;
+  a generation that runs out answers 504, issue #2034), and the commit's pushes end
+  within `AI_COMMIT_CONFIG_DEADLINE_S`: a push that got no answer is reported
+  `unknown` (the device may have been configured), and a device the limit left
+  unattempted is `skipped` (issue #2042). The commit is not transactional across
   services: when a step after the topology create fails, the committer deletes
   the topology it created (see the rollback section of
   [docs/AI_GENERATE.md](docs/AI_GENERATE.md)); committing also re-validates the saved
