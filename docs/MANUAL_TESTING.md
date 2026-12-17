@@ -200,7 +200,8 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
 The following were considered for this list and rejected because the
 automated suites cover them: bulk import/export round-trips (integration),
 driver upload/delete (integration + e2e), port-conflict 409s
-(integration; two-user UI flow tracked as a proposed e2e case), DLQ and
+(integration; the two-user dialog flow is `test_two_session_port_conflict` in
+`tests/e2e/test_tier2_playwright.py`), DLQ and
 redelivery behavior (integration with mock drivers), config precedence
 ladder (unit + integration).
 Since v0.6.0 the Reservations bulk Cancel and Release
