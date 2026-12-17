@@ -9,8 +9,10 @@ user = "user2"
 route = "/reservations"
 clip = 'role=complementary[name="Fork version history panel" s]'
 viewport = [1280, 480]
-margin = [0, 0, 0, 56]
-css = "header { visibility: hidden; }"
+margin = [0, 0, 0, 40]
+# Chrome only: the editor behind the panel is hidden, so the strip the left pins need
+# shows the page background and no cut-off piece of the canvas.
+css = "header { visibility: hidden; } #root * { visibility: hidden; } #root aside[aria-label='Fork version history panel'], #root aside[aria-label='Fork version history panel'] * { visibility: visible; }"
 
 [[steps]]
 action = "click"
@@ -50,4 +52,4 @@ side = "r"
 [[pins]]
 n = 4
 selector = 'div:text-matches("^Draft restored from version")'
-side = "b"
+side = "l"

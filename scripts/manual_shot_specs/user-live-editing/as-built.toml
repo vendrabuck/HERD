@@ -8,7 +8,8 @@ route = "/reservations"
 clip = 'div:has(> div > div > div > span:text-is("AS-BUILT RECORD (READ-ONLY)"))'
 viewport = [1440, 760]
 margin = [20, 24, 20, 24]
-css = "header { visibility: hidden; }"
+# Chrome only: the canvas under the banner is hidden, so the margin shows no cut-off node.
+css = "header { visibility: hidden; } .react-flow__renderer, .react-flow__renderer * { visibility: hidden !important; }"
 
 [[steps]]
 action = "click"

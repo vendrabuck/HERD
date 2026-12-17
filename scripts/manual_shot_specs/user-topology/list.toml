@@ -1,11 +1,11 @@
 # The Topologies list as user2 sees it (user-topology.html, "Opening the editor").
-# Needs `make seed-manual`: piece story-topologies gives user2 three topologies, and
+# Needs `make seed-manual`: piece story-topologies gives user2 four topologies, and
 # piece accounts-and-prefs saves user2's Owner filter as Mine, so the list shows only
-# those three and none of the seeded topologies other accounts own. The step ticks one
+# those four and none of the seeded topologies other accounts own. The step ticks one
 # row, local state that saves nothing; a bulk delete, which would show the "Not
 # deleted" note of legend item 5, is a write a capture cannot send. The Created and
 # Updated dates change whenever the stack is seeded again.
-alt = "The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user's three topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row."
+alt = "The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user's four topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row."
 user = "user2"
 route = "/topology"
 clip = 'div:has(> div > div > button:text-is("New Topology"))'

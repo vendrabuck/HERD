@@ -2,8 +2,8 @@
 # resources on the canvas"). Needs `make seed-manual`: piece reservation-detail (the
 # client-vm dynamic template on a hypervisor in user2's device group), piece
 # story-topologies (the one-server topology), and piece accounts-and-prefs (user2's
-# Mine filter). The steps add the template with its + button and set the instance
-# count; a placeholder lives only on the screen until a booking, and the standalone
+# Mine filter). The steps drag the template's card onto the canvas and set the
+# instance count; a placeholder lives only on the screen until a booking, and the standalone
 # editor saves nothing until Save is pressed, so nothing is written.
 alt = "The topology editor with the Equipment palette's Dynamic templates section open and listing client-vm with its DYN chip, a physical server node, and a dashed purple client-vm placeholder node tagged DYNAMIC with its Instances count set to 3 and the words Created at activation; the toolbar's Reserve Topology button counts one device."
 user = "user2"

@@ -23,15 +23,11 @@ action = "expect"
 selector = 'role=button[name="Commit to reservation" s]'
 
 # View only, nothing saved: the Network elements section of the palette is folded,
-# so its device list has room, and the canvas is zoomed out from the fit-view zoom,
-# which draws a small topology at twice its size.
+# so its device list has room, and the canvas is zoomed out twice from the fit-view
+# zoom, so the live-edit bar covers no node.
 [[steps]]
 action = "click"
 selector = 'role=button[name="Network elements" s]'
-
-[[steps]]
-action = "click"
-selector = '.react-flow__controls-zoomout'
 
 [[steps]]
 action = "click"

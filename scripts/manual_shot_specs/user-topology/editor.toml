@@ -9,7 +9,7 @@ alt = "The topology editor: the toolbar with Back, the topology's name, the Edge
 user = "user2"
 route = "/topology"
 clip = 'div:has(> div > div > button:text-is("Back"))'
-viewport = [1600, 1000]
+viewport = [1440, 900]
 margin = [0, 0, 0, 0]
 css = "header { visibility: hidden; }"
 
@@ -22,23 +22,10 @@ action = "expect"
 selector = '.react-flow__node:has(span:text-is("Manual sample L3 switch"))'
 
 # View only, nothing saved: the Network elements section of the palette is folded,
-# so its device list has room, and the canvas is zoomed out from the fit-view zoom,
-# which draws a small topology at twice its size.
+# so its device list has room.
 [[steps]]
 action = "click"
 selector = 'role=button[name="Network elements" s]'
-
-[[steps]]
-action = "click"
-selector = '.react-flow__controls-zoomout'
-
-[[steps]]
-action = "click"
-selector = '.react-flow__controls-zoomout'
-
-[[steps]]
-action = "click"
-selector = '.react-flow__controls-zoomout'
 
 [[steps]]
 action = "click"

@@ -10,7 +10,9 @@ route = "/topology"
 clip = 'div:has(> div > span:text-is("Routing"))'
 viewport = [1600, 900]
 margin = [24, 24, 24, 16]
-css = "header { visibility: hidden; }"
+# Chrome only: the palette and canvas behind the floating panel are hidden, so its
+# margin shows the page background and no cut-off piece of them.
+css = "header { visibility: hidden; } #root * { visibility: hidden; } #root div.absolute.rounded-lg:has(input[aria-label='New destination']), #root div.absolute.rounded-lg:has(input[aria-label='New destination']) * { visibility: visible; }"
 
 [[steps]]
 action = "click"

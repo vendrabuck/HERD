@@ -49,9 +49,8 @@ side = "l"
 
 [[pins]]
 n = 2
-selector = 'div:has(> span:text-is("New lines"))'
-side = "t"
-pad = 2
+selector = 'div:has(> span:text-is("New lines")) > div'
+side = "r"
 
 [[pins]]
 n = 3
