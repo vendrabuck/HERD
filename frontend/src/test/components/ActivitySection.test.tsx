@@ -142,6 +142,14 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
       [DEV_B.slice(0, 8), "1", "3", "-"],
     ]);
     expect(activityReads).toEqual([BASE.id]);
+    // How the reserved hours are counted, so "N of R" on a running booking does
+    // not read as an arithmetic error (the newcomer walk, obstacle 24).
+    expect(
+      group().getByText(
+        "Reserved hours count each device once for every UTC clock hour the measured booking has reached so far. An hour that has begun counts in full.",
+        { exact: true },
+      ),
+    ).toBeInTheDocument();
     expect(group().queryByText("Long-running test declared")).toBeNull();
     expect(group().queryByText(CANCELLED_HELD_TEXT)).toBeNull();
   });
@@ -201,6 +209,7 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
     await waitFor(() => expect(group().getByText("Not measured", { exact: true })).toBeInTheDocument());
     expect(group().queryByRole("table")).toBeNull();
     expect(group().queryByText(/device-hours had activity/)).toBeNull();
+    expect(group().queryByText(/Reserved hours count/)).toBeNull();
   });
 
   it("says only what HERD cannot see when the ledger start is unknown", async () => {

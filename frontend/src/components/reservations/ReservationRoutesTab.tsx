@@ -100,6 +100,17 @@ function RouteCard({
   );
 }
 
+// What the tab shows (the newcomer walk, 2026-12-17): the cabling pathfind
+// for every pair of booked devices, asked with no port (TOPO-PATH-1), so not
+// the links drawn on the topology or the ports HERD wired for them, which the
+// Wiring tab lists. Chains through the same sequence of devices collapse to one
+// route carrying the ports of the first chain found, at most 256 per pair
+// (TOPO-PATH-4), so a drawn eth1 to eth1 link can sit beside a route here
+// through other ports, and parallel cables show as one route.
+export const ROUTES_TAB_HEADING = "Possible routes between these devices";
+export const ROUTES_TAB_NOTE =
+  "The shortest chains of lab cables between each pair of booked devices: one route for each sequence of devices passed through, shown on the ports of the first such chain found, at most 256 routes per pair. What HERD wired for this reservation, and on which ports, is on the Wiring tab.";
+
 export function ReservationRoutesTab({ deviceIds }: Props) {
   const { data: deviceNameMap } = useAllDeviceNames();
 
@@ -143,6 +154,10 @@ export function ReservationRoutesTab({ deviceIds }: Props) {
 
   return (
     <div className="space-y-3">
+      <div>
+        <h3 className="text-sm font-medium text-gray-800">{ROUTES_TAB_HEADING}</h3>
+        <p className="text-xs text-gray-500">{ROUTES_TAB_NOTE}</p>
+      </div>
       {reachableRoutes.map((p) => {
         const result = routeMap!.get(`${p.sourceDeviceId}::${p.targetDeviceId}`)!;
         return (

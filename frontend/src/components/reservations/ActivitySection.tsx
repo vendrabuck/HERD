@@ -1,6 +1,7 @@
 import { useReservationActivity } from "@/api/reservations";
 import {
   CANCELLED_HELD_TEXT,
+  RESERVED_HOURS_SENTENCE,
   activitySentence,
   measuredSinceText,
 } from "@/lib/activity";
@@ -66,6 +67,9 @@ export function ActivitySection({ reservation, canView, deviceLabel }: Props) {
       )}
       {activity && (
         <p className="text-xs text-gray-500">{measuredSinceText(activity.since)}</p>
+      )}
+      {activity && activity.measured && (
+        <p className="text-xs text-gray-500">{RESERVED_HOURS_SENTENCE}</p>
       )}
       {activity && activity.measured && reservation.status === "CANCELLED" && (
         <p className="text-xs text-gray-500">{CANCELLED_HELD_TEXT}</p>

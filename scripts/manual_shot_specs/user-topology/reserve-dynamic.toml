@@ -8,7 +8,7 @@
 # itself; the guard blocks it, and tolerate_blocked lets the check pass there, while
 # a capture there still fails, so the image is never taken in that state.
 tolerate_blocked = ["POST /api/ai/classify-purpose/preview"]
-alt = "The Create Reservation dialog opened from the canvas: the count of devices selected, the Dynamic instances block with a client-vm row, its count of 3, and Remove, the Add dynamic instance link, the empty Start time and End time fields, the Purpose field and Purpose category drop-down, and the Cancel and Create buttons."
+alt = "The Create Reservation dialog opened from the canvas: the count of devices selected, the Dynamic instances block with a client-vm row, its count of 3, and Remove, the Add dynamic instance link, the Start time and End time fields filled with a window from one to five hours ahead, the Purpose field and Purpose category drop-down, and the Cancel and Create buttons."
 user = "user2"
 route = "/topology"
 clip = 'role=dialog[name="Create Reservation" s]'
