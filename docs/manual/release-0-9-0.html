@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HERD Manual: Release 0.9.0</title>
+<link rel="icon" type="image/svg+xml" href="assets/herd-logo.svg" />
+<link rel="stylesheet" href="assets/manual.css" />
+<link rel="stylesheet" href="assets/app.css" />
+<style>
+  /* release-page only: the version identity strip */
+  .relmeta{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--gray-200);border:1px solid var(--gray-200);border-radius:var(--radius-lg);overflow:hidden;margin:26px 0 8px;}
+  .relmeta div{background:#fff;padding:14px 16px;}
+  .relmeta .k{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--gray-500);margin:0 0 4px;}
+  .relmeta .v{font-family:var(--font-mono);font-size:15px;color:var(--gray-900);margin:0;font-variant-numeric:tabular-nums;}
+  @media(max-width:680px){.relmeta{grid-template-columns:1fr;}}
+</style>
+</head>
+<body>
+
+<header class="manualbar">
+  <a class="wm" href="index.html"><img src="assets/herd-logo.svg" alt="" /><span>HERD<br><small>User manual</small></span></a>
+  <button class="navtoggle" aria-label="Menu"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg></button>
+  <nav>
+    <a href="quickstart.html">Quick start</a>
+    <a href="user-reservations.html">Reservations</a>
+    <a href="user-topology.html">Topology</a>
+    <a href="admin-setup.html">Admin setup</a>
+    <a href="troubleshooting.html">Troubleshooting</a>
+    <a href="glossary.html">Glossary</a>
+    <a href="release-0-9-0.html" class="active">Release 0.9.0</a>
+  </nav>
+</header>
+
+<div class="shell">
+  <aside class="side">
+    <p class="eyebrow">On this page</p>
+    <ul>
+      <li><a href="#what">What 0.9.0 is</a></li>
+      <li><a href="#highlights">What shipped</a></li>
+      <li><a href="#upgrade">Upgrading from 0.8.0</a></li>
+      <li><a href="#quality">Quality bar</a></li>
+      <li><a href="#boundaries">Known boundaries</a></li>
+      <li><a href="#manual">Reading the manual against this release</a></li>
+    </ul>
+    <p class="eyebrow">Shared reference</p>
+    <ul>
+      <li><a href="troubleshooting.html">Troubleshooting</a></li>
+      <li><a href="glossary.html">Glossary</a></li>
+      <li><a href="release-0-9-0.html" class="active">Release 0.9.0</a></li>
+      <li><a href="release-0-8-0.html">Release 0.8.0</a></li>
+      <li><a href="release-0-7-0.html">Release 0.7.0</a></li>
+      <li><a href="release-0-6-0.html">Release 0.6.0</a></li>
+      <li><a href="release-0-5-0.html">Release 0.5.0</a></li>
+      <li><a href="release-0-4-0.html">Release 0.4.0</a></li>
+      <li><a href="release-0-3-0.html">Release 0.3.0</a></li>
+      <li><a href="release-0-2-0.html">Release 0.2.0</a></li>
+      <li><a href="release-0-1-0.html">Release 0.1.0</a></li>
+    </ul>
+  </aside>
+
+  <main class="main">
+    <span class="kicker shared">Shared reference</span>
+    <h1 class="title">Release 0.9.0</h1>
+    <p class="dek">0.9.0 lets an admin share a trunk between two Layer 2 switches, so many reservations wire across it at once, and wiring now takes paths around the ports other active reservations hold. When HERD cannot set up a reservation's wiring, the reservation says why and its owner is notified. A new lab tells its admin where the first data comes from, the AI calls end within time limits HERD sets, and the manual's figures are screenshots of the product.</p>
+
+    <div class="relmeta">
+      <div><p class="k">Version</p><p class="v">v0.9.0</p></div>
+      <div><p class="k">Released</p><p class="v">2026-12-18</p></div>
+      <div><p class="k">Tagged commit</p><p class="v">4b72dac1</p></div>
+    </div>
+    <p class="shotcap">Source of record: the <a href="https://github.com/vendrabuck/HERD/releases/tag/v0.9.0">v0.9.0 release notes</a> and <a href="https://github.com/vendrabuck/HERD/blob/v0.9.0/CHANGELOG.md">CHANGELOG.md</a>.</p>
+
+    <div class="lost">
+      <div class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg> Read this before you file a bug</div>
+      <p>Some of the things you might expect to find are not missing by accident. The <a href="#boundaries">Known boundaries</a> section below lists what 0.9.0 does not do yet and the open defects worth knowing about. Check it first.</p>
+    </div>
+
+    <h2 class="sec" id="what">The short version</h2>
+    <p class="sectitle">What 0.9.0 is</p>
+    <p>0.9.0 adds features as well as fixes. The largest is phase 1 of the lab backbone design: an admin can mark a recorded trunk between two Layer 2 switches shared, so any number of reservations wire across it at once. Every existing connection stays exclusive until an admin changes it. Wiring never connects a port at an end of a shared connection or adds it to a VLAN. A fork save and an activation choose wiring paths around the ports other active reservations hold, and each link keeps the path it was wired on.</p>
+    <p>When HERD refuses a reservation's wiring as it activates, the reservation stores the reason, shows it in its dialog, and notifies its owner once; when the cause is a port another booking holds, HERD keeps asking. Around that: a new lab tells its admin where demo data and real gear come from, the reservation screens name devices and owners where they showed ids, the four structured AI calls end within time limits, the gateway gives a request 300 seconds to be read in full, and the figures of this manual are screenshots of the real product.</p>
+
+    <h2 class="sec" id="highlights">The contents</h2>
+    <p class="sectitle">What shipped</p>
+    <div class="cardgrid c2" style="margin-top:18px;">
+      <div class="gcard" style="cursor:default;"><span class="num">01</span><h3>Shared trunks between switches</h3><p>The admin Connections page has a <b>Sharing</b> column that reads <b>Shared</b> or <b>Exclusive</b> for every cable. A sharing change acts on the whole chain of cables together, after one confirmation that names each cable by device and port. In the topology editor a port at an end of a shared connection is tagged backbone in the wiring dialog, the quick connect list, and the attach dialog, and no drawn line can end on it. See <a href="admin-equipment.html#sharing">Share a link between switches</a> and <a href="user-live-editing.html#conflicts">Port conflicts</a>.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="num">02</span><h3>Wiring that was not set up</h3><p>A reservation whose wiring HERD refused stays <span class="badge active">ACTIVE</span> with no wiring. Its dialog says "Wiring was not set up for this reservation.", its Wiring tab says why, and <b>Edit topology</b> stays disabled until the wiring is set up. The owner gets one <b>Wiring not set up</b> notification per refusal, which a checkbox on the Settings page turns off. When the cause is a port another booking holds, HERD keeps asking and wires the reservation once the port is free. See <a href="user-live-editing.html#wiring">The Wiring tab</a> and <a href="user-notifications.html#settings">Notification settings</a>.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="num">03</span><h3>A first run that says what to do</h3><p>On a lab with no device and no template, the Topologies page tells an admin that demo data comes from <code>make seed</code> and real gear goes in as a driver, then a template, then a device. The Add Device form says to create a template first, and <b>Use AI</b> is shown disabled with its reason when AI is not set up. <code>make up</code> and <code>make seed</code> end by printing the address to open and the account to sign in with. See <a href="admin-setup.html">Setting up an empty lab</a> and <a href="user-ai.html#have">Before you use AI</a>.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="num">04</span><h3>Reservation screens</h3><p>Every row of the Reservations list has a <b>Details</b> button. A booking made from the topology editor starts with a window from one to five hours ahead and ends in a toast with <b>Open reservation</b>. The <b>Ports already claimed</b> dialog names each port's device and, where you may see the holding reservation, its owner and booked window. The <b>AI Assistant</b> tab shows only on a reservation you own. See <a href="user-reservations.html#list">The Reservations list</a> and <a href="user-reservations.html#create">Create a reservation</a>.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="num">05</span><h3>AI calls end on time</h3><p>Topology generation, template identity suggestion, recipe drafting, and purpose classification give up after 300 seconds per model request and 600 seconds for all the model requests of one request to HERD, by default. A generation that runs out answers "The AI model did not answer in time; no topology was generated. Retry the request." After an AI commit, the toast names each device whose configuration failed with its reason, a device whose push got no answer, and a device the commit's time limit left unattempted. See <a href="user-ai.html#commit">Making it real</a> and <a href="troubleshooting.html#ai">AI weirdness</a>.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="num">06</span><h3>The manual shows the real product</h3><p>39 of this manual's 45 figures are screenshots of the product, taken from a stack that <code>make seed-manual</code> fills with a sample story: sample gear, two access switches joined by a shared trunk, and three week-long bookings, one of them refused the wiring it needs. The six figures that stay drawn each say why in their caption. 0.8.0's manual had no screenshots. See <a href="quickstart.html">Quick start</a> and <a href="user-live-editing.html">Live editing</a>.</p></div>
+    </div>
+
+    <p class="sectitle" style="margin-top:34px;">Also in this release</p>
+    <ul class="list">
+      <li>Gateway: the HTTPS entry point allows 300 seconds to read a whole request, body included, where the 60-second default cut slow uploads.</li>
+      <li>Topology editor: it shows the node it just added and names the <kbd>Ctrl</kbd>-click (<kbd>Cmd</kbd>-click on a Mac) that selects a second device to connect. Opening live edit on a reservation's topology writes nothing until the canvas changes. See <a href="user-topology.html#connect">Wiring it up</a>.</li>
+      <li>Reservations: the dialog names dynamic instance devices for their non-admin owner; <b>View as-built</b> says why when a reservation has no as-built record; a failed CSV download on the Utilization Report shows an error toast. See <a href="user-live-editing.html#asbuilt">The as-built record</a>.</li>
+      <li>AI planner and assistant: the planner treats a window that starts within the start grace plus a 15-minute review margin as starting now, and then offers only devices available now. The assistant answers with the configuration version last applied to a device, the one the device page marks Current. An AI commit's configuration push waits <code>EXECUTION_TIMEOUT_SECONDS</code> plus 30 seconds for an answer.</li>
+      <li>Wiring repair: a fork change whose wiring pass was dead-lettered is applied by a lag sweep after each wiring retry tick, once it has waited longer than the consumer's redelivery window. While a pass's lock connection stays open, no two wiring passes of one reservation run at once on any execution replica.</li>
+      <li>First start: a checkout made under a umask that takes read access away from other users is refused at start with the command that repairs it, and Postgres reports healthy only when the eleven schemas every release has created exist. The stack test targets stop with one line when <code>make install</code> has not run.</li>
+      <li>Scripts that call the API: a manual port action on a port at an end of a shared connection answers 409 <code>port_protected</code>, and any manual port action answers 503 while cabling cannot say which ports are protected; a fork save with a link that needs a Layer 1 cable another device pair of the canvas already uses answers 409 <code>fork_links_unwireable</code>; <code>POST /api/ai/commit</code> refuses a <code>topology_name</code> over 100 characters with a 422 validation error before it reads or writes anything.</li>
+      <li>Seed data: the seed targets give every device and dynamic template they make an icon and lay canvases out from their lines. A stack seeded before keeps its canvas positions.</li>
+    </ul>
+
+    <p class="sectitle" id="upgrade">Upgrading from 0.8.0</p>
+    <p>Upgrade with <code>git pull</code>, then <code>make prod</code> (<code>make up</code> on a development stack). Each service applies its own migrations when it starts, so there is no <code>make migrate</code> step unless <code>DB_MIGRATE_ON_START</code> is false (step 6). A step that names a kind of host or deployment applies only to that kind. This is a shortened form; the <a href="https://github.com/vendrabuck/HERD/blob/v0.9.0/CHANGELOG.md">CHANGELOG.md</a> section for 0.9.0 has every step in full.</p>
+
+    <p><b>Before you upgrade</b></p>
+    <ol class="list">
+      <li>Hosts whose umask takes read access away from other users (077 or 027, for example) only. The service images copy the checkout's files with their modes, so files <code>git pull</code> writes under such a umask leave a rebuilt service unable to read its own code. Run <code>umask 022</code> in the shell you will run step 5 from. If you already pulled under the stricter umask, run this in the checkout's top directory, then <code>make prod</code>; it changes tracked files and the commit's directories only, so <code>.env</code> and the TLS key keep their modes:
+        <div class="cmd"><code>git ls-files -z | xargs -0 chmod a+rX; git ls-tree -r -d -z --name-only HEAD | xargs -0 chmod a+rx</code></div></li>
+      <li>Check execution's database pool. Execution now needs <code>DB_POOL_SIZE</code> plus <code>DB_MAX_OVERFLOW</code> of at least 3; the defaults, 5 and 10, are enough. Nothing refuses a lower sum at startup: below 3, wiring passes time out waiting for a connection and their messages end in the DLQ. Do not set Postgres's <code>idle_session_timeout</code> for the role execution connects with; a timeout releases a pass's lock without the pass knowing.</li>
+      <li><code>EXECUTION_TIMEOUT_SECONDS</code> is now read by ai-orchestrator as well as execution. Compose passes both services the same <code>.env</code> line, so set it on both only if you set it outside compose.</li>
+      <li>AI on a slow model server only. The structured AI calls now give up after <code>AI_STRUCTURED_CALL_TIMEOUT_S</code> (300 seconds) per model request and <code>AI_STRUCTURED_DEADLINE_S</code> (600 seconds) for one API request. At the default <code>AI_MAX_TOKENS</code> of 4096, 300 seconds hold a server that writes about 14 output tokens a second or more. If yours is slower, or you raised <code>AI_MAX_TOKENS</code>, raise both settings together; <a href="https://github.com/vendrabuck/HERD/blob/v0.9.0/docs/ENV_VARS.md">docs/ENV_VARS.md</a> gives the arithmetic.</li>
+    </ol>
+
+    <p><b>The upgrade</b></p>
+    <ol class="list" start="5">
+      <li>Run <code>git pull</code> (after <code>umask 022</code> on a host of step 1), then <code>make prod</code>. It rebuilds the images and recreates the containers whose image or definition changed, Traefik and Postgres included; the Postgres volume, and so its data, is kept. Cabling migrates to 0017 and reservations to 0025; these migrations only add columns and rewrite no row. Do not use <code>make restart</code>: it swaps no image, and a restarted Traefik keeps the 60-second read timeout. If compose reports the <code>postgres</code> container unhealthy, its health log names the cause, and <a href="https://github.com/vendrabuck/HERD/blob/v0.9.0/docs/TROUBLESHOOTING.md">docs/TROUBLESHOOTING.md</a>, "Postgres is unhealthy: a schema init.sql creates is missing", repairs a volume in place, keeping its data. A compose file changed to require a password for local connections to Postgres must have that change undone.</li>
+      <li>With <code>DB_MIGRATE_ON_START=false</code> only: run <code>make migrate</code> right after the recreate. Until it runs, cabling's connection reads and reservations' reservation reads fail on the new columns. Migrate cabling before or with execution.</li>
+      <li>Rolling or split upgrades only (services recreated one at a time; <code>make prod</code> needs none of this). Upgrade cabling before or with execution: until cabling answers the protected-ports route, every wiring pass whose fork names a device is deferred and dead-lettered at its fifth delivery, and manual port actions answer 503. Until execution is upgraded, making a connection shared answers 503 and changes nothing; a cabling run outside compose, with execution at another address, needs <code>EXECUTION_SERVICE_URL</code> set. Upgrade notifications before or with reservations, or a refusal stored meanwhile notifies no one.</li>
+      <li>More than one execution replica only. The wiring lag sweep runs only where <code>WIRING_RETRY_ENABLED</code> is true; keep it true on at least one replica. Read <a href="#boundaries">the known boundaries</a> (#2115, #2029) before you run more than one replica.</li>
+    </ol>
+
+    <p><b>After the upgrade</b></p>
+    <ol class="list" start="9">
+      <li>A fork version written before 0.9.0 stores no link paths, so each fork's first save after the upgrade keeps its links by their wiring, and rarely a link can move to another path over the fork's own cables. From then on each link's path is stored.</li>
+      <li>Scripts that call the API: read the 409 <code>port_protected</code>, 409 <code>fork_links_unwireable</code>, and 422 <code>topology_name</code> changes under <a href="#highlights">Also in this release</a>. On a device with a port at an end of a shared connection, a manual port action whose port arguments are not given as a string under <code>port</code>, <code>port_a</code>, or <code>port_b</code>, or that has a key other than <code>vlan_id</code> and <code>tag</code> beside them, answers 422.</li>
+      <li>Reservations 0.8.0 left unwired. The reservations sweep asks cabling again, a few reservations on each tick, for every ACTIVE reservation that has a topology and no fork. Where cabling refuses, the refusal is stored and the owner gets the <b>Wiring not set up</b> notification once, so owners can get it soon after the upgrade. Users whose notification preferences were saved before the upgrade get it too until they turn it off.</li>
+      <li>Developers: run <code>make install</code> and <code>make frontend-install</code> once after the pull.</li>
+    </ol>
+
+    <p><b>Downgrading to 0.8.0</b></p>
+    <p>A full downgrade to 0.8.0 has not been tested end to end. Downgrade each schema with the 0.9.0 image before the services are recreated on 0.8.0: cabling to 0015 and reservations to 0024 (<code style="white-space:normal;overflow-wrap:anywhere;">docker compose -f docker-compose.yml run --rm &lt;svc&gt; alembic downgrade &lt;revision&gt;</code>). Cabling 0016's downgrade turns every shared connection into an ordinary one whose ports 0.8.0's wiring does not protect, so make every shared chain exclusive first, which HERD allows only while at most one active reservation uses it. Cabling 0017's downgrade drops the stored link paths, and reservations 0025's drops every stored wiring refusal.</p>
+
+    <p>The architecture is unchanged from 0.1.0: twelve FastAPI services behind Traefik, one PostgreSQL schema and migration chain per service, NATS JetStream with transactional outboxes for events. The <a href="release-0-1-0.html#architecture">0.1.0 architecture section</a> still describes it.</p>
+
+    <h2 class="sec" id="quality">What it was tested against</h2>
+    <p class="sectitle">Quality bar</p>
+    <p>Measured at the tagged commit by the full <code>make everything</code> run on 2026-12-18. In all, 66,680 test executions passed, with 0 failed, 0 errors, and 1,142 skipped, across 83 pytest sessions and 2 vitest runs:</p>
+    <ul class="list">
+      <li>45,269 backend unit tests passed: 36,725 across the 13 service suites, 8,269 in the repo-root suite, and 275 in the AI mock's and the restarter's own suites, with 1,114 skipped; line coverage of the 13 service suites is 96.9% (38,305 statements, 1,189 missed) with every service at 91.6% or higher.</li>
+      <li>9,653 frontend tests via vitest in 293 test files, run a second time under <code>TZ=America/Los_Angeles</code> with the same result; coverage is 97.64% lines, 96.32% statements, 93.51% branches, and 95.41% functions.</li>
+      <li>12 OpenAPI contract snapshot tests.</li>
+      <li>A Playwright smoke pass over 32 routed pages, run on every pull request and inside the gate's seeded end-to-end pass.</li>
+      <li>483 cross-service integration tests: 459 run in the main pass, the 7 LDAP-mode and the 11 OIDC-mode tests run in their own phases against the gate stack, 3 are gated on an AI provider or other stack configuration, and 3 model-dependent tests run only under <code>make test-integration-ai</code>, which no gate calls.</li>
+      <li>468 end-to-end browser tests: 11 tests marked for the empty stack passed on the unseeded stack, and 461 passed on the seeded stack with no unexpected skip allowed (7 exempt).</li>
+      <li>69 live-LDAP tests against the checked-in <code>infra/ldap-test</code> directory, hard-required in the gate.</li>
+      <li>11 live OpenID Connect tests against the checked-in <code>infra/oidc-test</code> provider, and 3 browser sign-in tests on the gate stack switched to OIDC mode.</li>
+      <li>29 driver tests against real FRRouting and Nokia SR Linux nodes in the checked-in lab.</li>
+      <li>57 Postgres-live suites against the gate database, hard-required, 1,032 tests in all.</li>
+      <li>Load: 20 simulated users for one minute, 787 requests, 0 failures, median 13 ms, p95 220 ms, and each of the 8 endpoints with a p95 budget inside it. OIDC sign-in load: 5 users for 30 seconds, 1,320 requests, 0 failures, median 6 ms, p95 69 ms.</li>
+    </ul>
+    <p>The gate answers every AI request from a scripted mock, not a model, so no figure above measures a real model's answers; the model-dependent tests run only under <code>make test-integration-ai</code>. New in the gate this release: before it takes the stack off the mock, it drains purpose classification on the mock and checks that no ended reservation still waits for classification. The release gate is otherwise unchanged: a clean full validation run at the tagged commit, plus the branch-protection ruleset on <code>main</code> and <code>release/*</code> described on the <a href="release-0-1-0.html#quality">0.1.0 page</a>.</p>
+
+    <h2 class="sec" id="boundaries">The honest part</h2>
+    <p class="sectitle">Known boundaries</p>
+    <p>The first three are limits of 0.9.0 by design: the answer is "not yet". The last three are open issues you should weigh if they match your deployment. The <a href="release-0-8-0.html#boundaries">0.8.0 page</a> lists the boundaries of that release.</p>
+    <ul class="list">
+      <li><b>Only phase 1 of the lab backbone design ships.</b> Phases 2 to 6 (VLAN blocks, the lab map, reading the layout from the switches, AI suggestions, and Layer 3 sharing) are not built.</li>
+      <li><b>Sharing is set by an admin.</b> HERD discovers nothing from the switches; a connection is shared only when an admin marks it so on the Connections page.</li>
+      <li><b>A patch panel is not modelled.</b> A link through one is recorded as one switch-to-switch connection, with the panel and its ports in the connection's Notes. See <a href="admin-equipment.html#sharing">Share a link between switches</a>.</li>
+      <li><b>The wiring pass lock holds only while its database connection stays open</b> (<a href="https://github.com/vendrabuck/HERD/issues/2115">#2115</a>). If that connection is lost mid-pass, by a Postgres restart or failover for example, a second pass of the same reservation can run beside the first, and the older one can undo a newer build. Nothing refuses an execution pool below 3 connections at startup, and a consumer waiting for the lock holds up the other reservation events on its replica.</li>
+      <li><b>A checkout made under a restrictive umask does not start as cloned</b> (<a href="https://github.com/vendrabuck/HERD/issues/2122">#2122</a>). It needs the one command the refusal prints, which makes the tracked files and directories readable and changes nothing untracked.</li>
+      <li><b>Two execution replicas can leave two live rows on one wiring key</b> (<a href="https://github.com/vendrabuck/HERD/issues/2029">#2029</a>). With more than one execution replica, a race can leave two live rows on one Layer 1 or Layer 2 wiring key. The extra row is wrong ledger state; a teardown over such a key still removes every layer's wiring from the switches. The fix is in an open pull request, <a href="https://github.com/vendrabuck/HERD/pull/2123">#2123</a>, and is not in 0.9.0.</li>
+    </ul>
+
+    <div class="callout warn">
+      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg></span>
+      <div><p>Some manual pages describe screens that only appear when a feature is configured, for example the <b>AI Assistant</b> tab, the <b>Use AI</b> button, the <b>Sign in with</b> button, the <b>LDAP Sync</b> page's actions, the <b>Purpose Review</b> queue, and the <b>Classify now</b> button. On an install where the feature is off, those surfaces are hidden or inactive. That is the feature gate, not a broken deployment.</p></div>
+    </div>
+
+    <h2 class="sec" id="manual">Version and docs</h2>
+    <p class="sectitle">Reading the manual against this release</p>
+    <p>This manual is published from the repository and describes the current release, named in the header of every page. The <a href="release-0-8-0.html">0.8.0 page</a> remains as the record of the release before 0.9.0, and links the 0.7.0 and earlier records in turn. If a screen in front of you does not match a page here, check your deployed version before assuming the page is wrong: it shows beside the HERD wordmark in the header and on the sign-in card.</p>
+    <div class="callout calm">
+      <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
+      <div><p>Full release notes, the tag, and the changelog live in the repository: <a href="https://github.com/vendrabuck/HERD/releases/tag/v0.9.0">github.com/vendrabuck/HERD releases/tag/v0.9.0</a>.</p></div>
+    </div>
+
+    <div class="foot">
+      <p>HERD User Manual &middot; Release 0.9.0</p>
+      <div class="pagenav">
+        <a href="release-0-8-0.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg> Release 0.8.0</a>
+        <a href="index.html">Home <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg></a>
+      </div>
+    </div>
+  </main>
+</div>
+
+<button id="totop" aria-label="Back to top"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 15-6-6-6 6"/></svg></button>
+<script src="assets/manual.js"></script>
+</body>
+</html>

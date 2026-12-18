@@ -1,0 +1,2 @@
+- Manual: the 0.9.0 release page, `docs/manual/release-0-9-0.html`, says what shipped, how to upgrade from 0.8.0, what the release gate ran on the tagged commit, and the known boundaries; the header of every manual page now names 0.9.0, every release page's sidebar lists it, the home page's card and the glossary's version entry point at it, and the 0.8.0 page is kept as the record of 0.8.0 and points forward to 0.9.0.
+- Docs: `process/MANUAL_UPDATE_BRIEF_0.9.0.md`, the brief for the 0.9.0 manual page, written from the brief template.
