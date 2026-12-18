@@ -728,7 +728,7 @@ def test_every_table_title_opens_its_row_and_out_of_order_or_unknown_headers_ope
     opened = []
     for entry in gs.GATE_HEADERS:
         title = entry.title.replace("$(words $(SERVICES))", "13").replace(
-            "$(GATEWAY_URL)", "https://localhost"
+            "$(GATEWAY_URL_TO_OPEN)", "https://localhost (this address works on this machine only)"
         )
         before = parser.current
         parser.feed(header(title) + "\n")
@@ -1048,7 +1048,7 @@ def test_a_pytest_session_in_a_failing_test_s_captured_output_is_not_read(
 
 def _expanded(title: str) -> str:
     return title.replace("$(words $(SERVICES))", "13").replace(
-        "$(GATEWAY_URL)", "https://localhost"
+        "$(GATEWAY_URL_TO_OPEN)", "https://localhost (this address works on this machine only)"
     )
 
 
@@ -3821,6 +3821,7 @@ GATE_PROJECT := herd-gate-stub
 TEST_STACK_COMPOSE_FILE := docker-compose.yml
 EVERYTHING_LOAD ?= 1
 GATEWAY_URL := https://gate.invalid
+GATEWAY_URL_TO_OPEN := https://gate.invalid
 GATEWAY_BIND := 192.0.2.1
 DEV_PROJECT := herd-dev-stub
 LDAP_COMPOSE := docker compose -p herd-ldap-stub

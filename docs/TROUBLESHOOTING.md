@@ -4,6 +4,10 @@ Common failure modes and how to diagnose them. Organized by what the user sees.
 
 ## Login and setup
 
+### `make up` or `make seed` names `https://localhost`, and another machine cannot open it
+
+`https://localhost` always means the machine the browser runs on. When HERD runs on a lab server you reached over SSH, `make up` and `make seed` say so on their last line (issue #2116): with `HERD_GATEWAY_BIND` unset or `0.0.0.0` the stack answers on every IPv4 address of that server, so open `https://<that machine's address>` from your own machine; with `HERD_GATEWAY_BIND` set to a loopback address such as `127.0.0.1` it answers on that server only, so set `HERD_GATEWAY_BIND` in `.env` to one of its addresses and run `make up` again ([FRESH_SETUP.md](../FRESH_SETUP.md) step 2). After a change of `HERD_GATEWAY_BIND`, `make certs CERT_FORCE=1` names the new address in the certificate (FRESH_SETUP.md step 3). `make gateway-url` prints the bare URL by design, for scripts.
+
 ### Login form inputs are disabled with "System requires initial configuration. Click the wrench icon to set up HERD."
 
 `config.json` has not been written to the `herd-config` volume, so the login page is gating behind the setup flow. Two fixes:
@@ -195,7 +199,7 @@ Refusing to start compose project herd-public: another stack already publishes h
   Held by compose project herd-public-gate (started from /home/you/HERD-public).
   That is this checkout's seeded gate stack: a successful 'make everything'
   left it serving https://localhost, built from this checkout. Either
-    - use it as is at https://localhost, or
+    - use it as is at https://localhost (this address works on this machine only; from another machine open https://<this machine's address>, and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, as .env.example explains), or
     - run 'make gate-down' (this PURGES the gate stack's database), then run 'make up'.
   Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT (see .env.example).
 ```
@@ -1442,6 +1446,21 @@ for a stack whose data you need, apply the missing migration by hand instead
 `create_all`, so this does not apply to a `make prod` stack.
 
 ## E2E / testing
+
+### A stack test target stops with `Test dependencies are not installed (pytest-asyncio is missing): run make install first.`
+
+`make test-contract`, `test-integration`, `test-e2e`, `test-smoke`, and the other stack suites need the test extras that only `make install` (`uv sync --all-extras`) installs; `make seed`'s `uv run` installs the default groups only. Run `make install`, then the target again. Before issue #2116 the same cause showed up as a pytest `INTERNALERROR` ending in `PytestConfigWarning: Unknown config option: asyncio_mode`.
+
+### Playwright exits 127 with `libatomic.so.1: cannot open shared object file`
+
+Playwright's CLI runs on the Node.js it bundles, and that binary needs `libatomic.so.1`. On a host without it (reported on the Ubuntu 24.04 server cloud image, issue #2116) every Playwright command stops before it starts, `uv run playwright install --with-deps chromium` included (its own Ubuntu 24.04 package list names `libatomic1`, but it cannot run to install it). Install it by hand, then let Playwright install the rest:
+
+```bash
+sudo apt-get install -y libatomic1
+uv run playwright install --with-deps chromium
+```
+
+`make test-e2e` and `make test-smoke` print this hint themselves when the install exits 127 (issue #2116). GitHub's Ubuntu runners already have the library, so CI never sees it.
 
 ### An e2e test failed in a gate run and the output is gone
 
