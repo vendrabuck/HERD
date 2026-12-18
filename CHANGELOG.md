@@ -96,14 +96,17 @@
   - Only phase 1 of ADR 0019 ships; phases 2 to 6 (VLAN blocks, the lab map, reading the
     layout from the switches, AI suggestions, and Layer 3 sharing) are not built.
   - Sharing is set by an admin; HERD discovers nothing from the switches.
-  - A patch panel is not modelled: a link through one is recorded as one switch-to-switch
-    connection, with the panel and its ports in the connection's Notes.
-  - #2115: the wiring pass lock holds only while its database connection stays open. If
-    that connection is lost mid-pass (a Postgres restart or failover, for example), a
-    second pass of the same reservation can run beside the first, and the older one can
-    undo a newer build. Nothing refuses an execution pool below 3 connections at startup,
-    and a consumer waiting for the lock holds up the other reservation events on its
-    replica.
+  - A patch panel's port pairs are not recorded: HERD treats a panel as a device with no
+    driver that joins every cable at it, so the trunks through one panel are one chain,
+    shared and made exclusive together, and a server cabled anywhere on that panel makes
+    none of them shareable. A trunk through a panel can instead be recorded as one
+    switch-to-switch connection, with the panel and its ports in the connection's Notes.
+  - #2115: the wiring pass lock holds only while its database connection stays open. With
+    more than one execution replica, if that connection is lost mid-pass (a Postgres
+    restart or failover, for example), a second pass of the same reservation can run on
+    another replica beside the first, and the older one can undo a newer build. Nothing
+    refuses an execution pool below 3 connections at startup, and a consumer waiting for
+    the lock holds up the other reservation events on its replica.
   - #2122: a checkout made under such a umask does not start as cloned; it needs the one
     command the refusal prints, which makes the tracked files and directories readable
     and changes nothing untracked.
