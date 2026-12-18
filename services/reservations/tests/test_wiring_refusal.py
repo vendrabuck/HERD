@@ -1,5 +1,5 @@
 """Cabling's refusal of a reservation's fork create, stored and shown (RES-FORK-2,
-RES-FORK-21).
+RES-FORK-21), and the owner told of it and of its clear (RES-FORK-23, RES-FORK-25).
 
 When cabling refuses the fork create at activation, the reservation stays ACTIVE with
 no wiring. The refusal is stored on the row (`wiring_refusal`, `wiring_refused_at`),
@@ -914,8 +914,17 @@ async def test_a_lazy_create_cabling_accepts_clears_the_refusal(cabling, make_cl
     cabling.post(FORKS_URL).mock(return_value=httpx.Response(201, json={"version_number": 1}))
     async with make_client(_payload(OWNER)) as client:
         assert (await client.get(f"/{rid}/fork")).status_code == 200
+        # The next read finds the fork; nothing is cleared, nobody is told again.
+        cabling.get(f"{FORKS_URL}/{rid}").mock(
+            return_value=httpx.Response(200, json={"reservation_id": str(rid)})
+        )
+        assert (await client.get(f"/{rid}/fork")).status_code == 200
     cleared = await _stored(rid)
     assert cleared.record_is_null and cleared.time_is_null
+    # The owner is told once that the wiring is no longer blocked (RES-FORK-25).
+    assert [(s, e["user_id"]) for s, e in await _unblocked(rid)] == [
+        ("herd.reservations.wiring_unblocked", str(OWNER))
+    ]
 
 
 async def test_a_lazy_create_whose_record_fails_still_answers_503(cabling, make_client):
@@ -999,6 +1008,10 @@ async def test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_e
     # The owner of the second booking was told once, though the sweep asked again.
     refused_events = [p for p in (e.payload for e in staged) if p["event"] == WIRING_REFUSED]
     assert [p["reservation_id"] for p in refused_events] == [str(second)]
+    # And told once that it is no longer blocked; the first booking, never refused, not.
+    assert [e["reservation_id"] for _, e in await _unblocked()] == [str(second)]
+    await _run_fork_archive_reconcile()
+    assert [e["reservation_id"] for _, e in await _unblocked()] == [str(second)]
 
 
 async def test_a_fork_made_for_a_booking_that_ended_meanwhile_is_archived_on_the_next_tick(
@@ -1030,3 +1043,237 @@ async def test_a_fork_made_for_a_booking_that_ended_meanwhile_is_archived_on_the
     assert ending not in fake_cabling.forks
     assert fake_cabling.port_holder == waiting
     assert await _answer(waiting) is None
+
+
+# --- The owner is told once when a refusal clears (RES-FORK-25) ----------------------
+#
+# The invariant, enumerated: every writer that clears a stored refusal because
+# cabling's fork now exists stages exactly one reservation.wiring_unblocked for it,
+# whatever the stored reason, and nothing else ever does.
+
+WIRING_UNBLOCKED = "reservation.wiring_unblocked"
+UNBLOCKED_SUBJECT = "herd.reservations.wiring_unblocked"
+
+# Every value a refusal record can hold: the three fixed reasons, and an object whose
+# reason this build does not know, which the answer still shows (as `other`).
+_STORED_REFUSALS = {
+    "port-claimed": _claimed_record((DEV_A, "eth1")),
+    "device-not-in-reservation": {
+        "reason": "device_not_in_reservation",
+        "ports": [],
+        "ports_omitted": 0,
+    },
+    "other": {"reason": "other", "ports": [], "ports_omitted": 0},
+    "unknown-reason": {"reason": "from-a-later-build", "ports": [], "ports_omitted": 0},
+}
+
+
+async def _unblocked(rid: uuid.UUID | None = None) -> list[tuple[str, dict]]:
+    """The (subject, payload) of every reservation.wiring_unblocked staged, for `rid`
+    alone when given, oldest first."""
+    async with TestSessionLocal() as db:
+        rows = (await db.execute(select(OutboxEvent).order_by(OutboxEvent.created_at))).scalars()
+        return [
+            (row.subject, dict(row.payload))
+            for row in rows
+            if row.payload["event"] == WIRING_UNBLOCKED
+            and (rid is None or row.payload["reservation_id"] == str(rid))
+        ]
+
+
+async def _at_activation(rid: uuid.UUID, cabling) -> None:
+    with patch.object(reservation_service, "_create_reservation_fork", AsyncMock(return_value=1)):
+        assert await _create_reservation_fork_best_effort(rid, uuid.uuid4()) is True
+
+
+async def _by_the_sweeps_create(rid: uuid.UUID, cabling) -> None:
+    create = AsyncMock(return_value=1)
+    with patch.object(reservation_service, "_create_reservation_fork", create):
+        await _backstop_missing_forks(known_fork_ids=set())
+    assert rid in [c.args[0] for c in create.await_args_list]
+
+
+async def _by_the_sweeps_listing(rid: uuid.UUID, cabling) -> None:
+    create = AsyncMock(return_value=1)
+    with patch.object(reservation_service, "_create_reservation_fork", create):
+        await _backstop_missing_forks(known_fork_ids={rid})
+    assert rid not in [c.args[0] for c in create.await_args_list]
+
+
+async def _by_a_lazy_create_on_read(rid: uuid.UUID, cabling) -> None:
+    cabling.post(FORKS_URL).mock(return_value=httpx.Response(201, json={"version_number": 1}))
+    await reservation_service._lazy_create_reservation_fork(rid, uuid.uuid4(), str(OWNER), [DEV_A])
+
+
+# Every writer that clears a stored refusal on the ground that the fork now exists.
+_CLEARING_WRITERS = {
+    "activation": _at_activation,
+    "sweep-create": _by_the_sweeps_create,
+    "sweep-listing": _by_the_sweeps_listing,
+    "lazy-create": _by_a_lazy_create_on_read,
+}
+
+
+@pytest.mark.parametrize("stored", list(_STORED_REFUSALS), ids=list(_STORED_REFUSALS))
+@pytest.mark.parametrize("writer", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
+async def test_every_writer_that_clears_a_refusal_tells_the_owner_exactly_once(
+    cabling, writer, stored
+):
+    rid = await _insert(record=_STORED_REFUSALS[stored])
+    # Another user's refused reservation with no topology, which the sweep never reads:
+    # only the writer's own row may be cleared or told about.
+    bystander = await _insert(
+        user=OTHER_USER, topology=False, record=_claimed_record((DEV_B, "eth2"))
+    )
+    clear = _CLEARING_WRITERS[writer]
+
+    await clear(rid, cabling)
+    await clear(rid, cabling)
+
+    assert (await _stored(rid)).record_is_null
+    [(subject, event)] = await _unblocked()
+    assert subject == UNBLOCKED_SUBJECT
+    assert uuid.UUID(event.pop("event_id"))
+    assert event == {"event": WIRING_UNBLOCKED, "reservation_id": str(rid), "user_id": str(OWNER)}
+    assert (await _stored(bystander)).wiring_refusal_record == _claimed_record((DEV_B, "eth2"))
+
+
+@pytest.mark.parametrize("second", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
+@pytest.mark.parametrize("first", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
+async def test_two_writers_clearing_one_refusal_tell_the_owner_once(cabling, first, second):
+    rid = await _insert(record=_claimed_record((DEV_A, "eth1")))
+    await _CLEARING_WRITERS[first](rid, cabling)
+    await _CLEARING_WRITERS[second](rid, cabling)
+    assert len(await _unblocked(rid)) == 1
+
+
+@pytest.mark.parametrize("writer", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
+async def test_a_clearing_writer_with_nothing_stored_tells_nobody(cabling, writer):
+    rid = await _insert()
+    await _age(rid)
+    await _CLEARING_WRITERS[writer](rid, cabling)
+    assert await _unblocked() == []
+    assert _naive((await _stored(rid)).updated_at) == _naive(OLD)
+
+
+# The sweep's create is not in this list: a stored value that is not an object never
+# reaches it (see the report of issue #2135; the select before it reads `.get`).
+@pytest.mark.parametrize("value", [["port_claimed"], "port_claimed", 7], ids=["list", "str", "int"])
+@pytest.mark.parametrize("writer", ["activation", "sweep-listing", "lazy-create"])
+async def test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling(
+    cabling, writer, value
+):
+    rid = await _insert(record=value)
+    assert await _answer(rid) is None
+    await _CLEARING_WRITERS[writer](rid, cabling)
+    assert (await _stored(rid)).record_is_null
+    assert await _unblocked() == []
+
+
+@pytest.mark.parametrize(
+    "status",
+    [ReservationStatus.COMPLETED, ReservationStatus.CANCELLED, ReservationStatus.FAILED],
+)
+async def test_a_refusal_on_a_row_that_ended_is_never_cleared_or_told(cabling, status):
+    record = _claimed_record((DEV_A, "eth1"))
+    rid = await _insert(record=record)
+    async with TestSessionLocal() as db:
+        assert await reservation_service._claim_status_transition(
+            db, rid, {ReservationStatus.ACTIVE}, status, ended_at=datetime.now(timezone.utc)
+        )
+        await db.commit()
+
+    assert await _record_wiring_refusal(rid, None) == "unchanged"
+    await _at_activation(rid, cabling)
+    with patch.object(reservation_service, "_create_reservation_fork", AsyncMock(return_value=1)):
+        await _backstop_missing_forks(known_fork_ids=set())
+        await _backstop_missing_forks(known_fork_ids={rid})
+    assert (await _stored(rid)).wiring_refusal_record == record
+    assert await _answer(rid) is None
+    assert await _unblocked() == []
+
+
+@pytest.mark.parametrize("end", ["cancel", "release"])
+async def test_cancel_or_release_ends_the_notice_without_telling(end):
+    rid = await _insert(record=_claimed_record((DEV_A, "eth1")))
+    with (
+        patch.object(reservation_service, "_fetch_devices_best_effort", AsyncMock(return_value=[])),
+        patch.object(reservation_service, "_archive_reservation_fork_best_effort", AsyncMock()),
+    ):
+        async with TestSessionLocal() as db:
+            if end == "cancel":
+                await reservation_service.cancel_reservation(db, rid, OWNER)
+            else:
+                await reservation_service.release_reservation(db, rid, OWNER)
+    assert await _answer(rid) is None
+    assert await _unblocked() == []
+
+
+async def test_a_refusal_replaced_by_another_refusal_tells_nothing_of_a_clear():
+    rid = await _insert(record=_claimed_record((DEV_A, "eth1")))
+    other = {"reason": "other", "ports": [], "ports_omitted": 0}
+    assert await _record_wiring_refusal(rid, other) == "written"
+    assert await _record_wiring_refusal(rid, _claimed_record((DEV_B, "eth2"))) == "written"
+    assert await _unblocked() == []
+
+
+@pytest.mark.parametrize("writer", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
+async def test_a_clear_whose_event_fails_keeps_the_refusal_and_is_told_by_the_next(
+    cabling, caplog, writer
+):
+    record = _claimed_record((DEV_A, "eth1"))
+    rid = await _insert(record=record)
+    with (
+        patch.object(reservation_service, "enqueue_event", AsyncMock(side_effect=RuntimeError)),
+        caplog.at_level(logging.ERROR, logger=SVC_LOGGER),
+    ):
+        await _CLEARING_WRITERS[writer](rid, cabling)
+    # The clear and its event are one transaction: neither is kept.
+    assert (await _stored(rid)).wiring_refusal_record == record
+    assert await _unblocked() == []
+    assert [r.levelno for r in caplog.records if getattr(r, "action", None) == RECORD_FAILED] == [
+        logging.ERROR
+    ]
+
+    await _CLEARING_WRITERS[writer](rid, cabling)
+    assert (await _stored(rid)).record_is_null
+    assert len(await _unblocked(rid)) == 1
+
+
+async def test_the_clear_update_keeps_its_conditions_when_its_read_is_stale():
+    """A clear whose row was cleared by another writer after its read writes nothing
+    and stages nothing: the UPDATE's own conditions decide (rowcount 0), not the read.
+    The read is made stale by answering it with the row as it was."""
+    record = _claimed_record((DEV_A, "eth1"))
+    rid = await _insert(record=record)
+    assert await _record_wiring_refusal(rid, None) == "written"
+    [(_, first)] = await _unblocked(rid)
+
+    stale = typing.NamedTuple("Stale", [("user_id", uuid.UUID), ("wiring_refusal_record", dict)])(
+        OWNER, record
+    )
+
+    class _StaleRead:
+        def __init__(self) -> None:
+            self._session = TestSessionLocal()
+
+        async def __aenter__(self):
+            session = await self._session.__aenter__()
+            execute = session.execute
+
+            async def stale_select(statement, *args, **kwargs):
+                if getattr(statement, "is_select", False):
+                    result = AsyncMock()
+                    result.one_or_none = lambda: stale
+                    return result
+                return await execute(statement, *args, **kwargs)
+
+            session.execute = stale_select
+            return session
+
+        async def __aexit__(self, *exc):
+            return await self._session.__aexit__(*exc)
+
+    with patch.object(reservation_service, "AsyncSessionLocal", _StaleRead):
+        assert await _record_wiring_refusal(rid, None) == "unchanged"
+    assert [e["event_id"] for _, e in await _unblocked(rid)] == [first["event_id"]]

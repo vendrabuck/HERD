@@ -792,6 +792,25 @@ WIRING_REFUSED_EVENT = "reservation.wiring_refused"
 WIRING_REFUSED_SUBJECT = "herd.reservations.wiring_refused"
 
 
+# The event that tells a reservation's owner a stored refusal was cleared because
+# cabling's fork now exists (RES-FORK-25). Consumed by notifications only, under the
+# owner's `reservation.wiring_refused` preference; integration's webhooks cannot
+# subscribe to it.
+WIRING_UNBLOCKED_EVENT = "reservation.wiring_unblocked"
+WIRING_UNBLOCKED_SUBJECT = "herd.reservations.wiring_unblocked"
+
+
+def _wiring_unblocked_event(reservation_id: uuid.UUID, user_id: uuid.UUID) -> dict:
+    """The reservation.wiring_unblocked payload (RES-FORK-25): the reservation and its
+    owner. Nothing else: no reason, no port, no device, no other booking, never
+    cabling's text. enqueue_event stamps event_id."""
+    return {
+        "event": WIRING_UNBLOCKED_EVENT,
+        "reservation_id": str(reservation_id),
+        "user_id": str(user_id),
+    }
+
+
 def _wiring_refused_event(
     reservation_id: uuid.UUID, user_id: uuid.UUID, reason: str, retrying: bool
 ) -> dict:
@@ -817,18 +836,25 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
     sweep asking again every tick and hearing the same answer writes nothing and
     leaves `updated_at` alone; a real change moves `updated_at` (the model's
     `onupdate`), since the reservation's answer changed. A record is stamped with
-    `wiring_refused_at`; a clear stores SQL NULL in both. A clear is one conditional
-    UPDATE (a row with nothing stored matches nothing). A record reads the stored
-    value under a row lock (`SELECT ... FOR UPDATE` on PostgreSQL), so two writers
-    (the sweep and a lazy create on read) and a status compare-and-swap take turns:
-    the second reads what the first committed. Its UPDATE also applies only to a row
-    still ACTIVE.
+    `wiring_refused_at`; a clear stores SQL NULL in both. Both a record and a clear
+    read the stored value under a row lock (`SELECT ... FOR UPDATE` on PostgreSQL), so
+    two writers (the sweep and a lazy create on read) and a status compare-and-swap
+    take turns: the second reads what the first committed. The clear's read asks only
+    for an ACTIVE row with something stored, so a row with nothing stored, or one that
+    ended meanwhile, is not written. Every UPDATE also applies only to a row still
+    ACTIVE, and a clear's only to one with something stored.
 
     A record whose reason differs from the stored one (nothing stored, a clear since,
     or another reason) stages one `reservation.wiring_refused` event in the same
     transaction as the write (RES-FORK-23), so the owner is told once per refusal: a
     repeat of the stored refusal writes nothing and stages nothing, and a new list of
     held ports under the same reason is written without an event.
+
+    Every caller clears because cabling's fork now exists (RES-FORK-21), so a clear
+    that writes a row whose stored value is an object, the shape the answer shows as
+    a refusal, stages one `reservation.wiring_unblocked` event in the same transaction
+    (RES-FORK-25). A clear that writes nothing stages nothing, and a stored value of
+    another shape, never shown as a refusal, is cleared without one.
 
     Best-effort: any failure is logged at ERROR with `action`
     `reservation_wiring_refusal_record_failed` and returns `_REFUSAL_RECORD_FAILED`,
@@ -842,9 +868,19 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
                 Reservation.status == ReservationStatus.ACTIVE,
             )
             if record is None:
+                held = and_(live, Reservation.wiring_refusal_record.is_not(None))
+                cleared = (
+                    await db.execute(
+                        select(Reservation.user_id, Reservation.wiring_refusal_record)
+                        .where(held)
+                        .with_for_update()
+                    )
+                ).one_or_none()
+                if cleared is None:
+                    return _REFUSAL_UNCHANGED
                 result = await db.execute(
                     update(Reservation)
-                    .where(live, Reservation.wiring_refusal_record.is_not(None))
+                    .where(held)
                     .values(
                         {
                             Reservation.wiring_refusal_record: null(),
@@ -853,8 +889,18 @@ async def _record_wiring_refusal(reservation_id: uuid.UUID, record: dict | None)
                     )
                     .execution_options(synchronize_session=False)
                 )
+                if result.rowcount != 1:
+                    await db.rollback()
+                    return _REFUSAL_UNCHANGED
+                if isinstance(cleared.wiring_refusal_record, dict):
+                    await enqueue_event(
+                        db,
+                        OutboxEvent,
+                        WIRING_UNBLOCKED_SUBJECT,
+                        _wiring_unblocked_event(reservation_id, cleared.user_id),
+                    )
                 await db.commit()
-                return _REFUSAL_WRITTEN if result.rowcount == 1 else _REFUSAL_UNCHANGED
+                return _REFUSAL_WRITTEN
             stored = (
                 await db.execute(
                     select(
@@ -1133,7 +1179,8 @@ async def _create_reservation_fork_best_effort(
     give-up counter; the marker is what stops the backstop, not this return value.
 
     A successful create clears the stored record (an ACTIVE reservation with a fork
-    has no refusal to show).
+    has no refusal to show), and a refusal it clears tells the owner once
+    (``reservation.wiring_unblocked``, RES-FORK-25).
 
     ADR 0009 phase 7 unifies initial provisioning through the fork: instead of the
     execution service driving legacy device-set resolvers off reservation.created,
@@ -1781,8 +1828,9 @@ async def _lazy_create_reservation_fork(
 
     A 409 or 422 is also stored on the reservation and logged exactly as at
     activation (RES-FORK-21), before the error is raised; the in-process final set
-    is left alone, as before. A create cabling accepts clears the stored record.
-    Both writes are best-effort and never change what the caller is answered.
+    is left alone, as before. A create cabling accepts clears the stored record, and
+    a refusal it clears tells the owner once (RES-FORK-25). Both writes are
+    best-effort and never change what the caller is answered.
     """
     resp = await _cabling_fork_call(
         "POST",
