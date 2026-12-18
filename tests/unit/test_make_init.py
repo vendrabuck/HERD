@@ -2255,11 +2255,17 @@ def test_nothing_runs_init_implicitly():
 @pytest.mark.parametrize(
     ("old", "new"),
     [
-        ("dev: _assert-gateway-ports-free certs", "dev: _assert-gateway-ports-free init certs"),
-        ("prod: _assert-gateway-ports-free certs", "prod: init _assert-gateway-ports-free certs"),
         (
-            "_master-stack-up: _assert-gate-ports-free certs",
-            "_master-stack-up: _assert-gate-ports-free certs | init",
+            "dev: _assert-gateway-ports-free _assert-init-files-readable certs",
+            "dev: _assert-gateway-ports-free _assert-init-files-readable init certs",
+        ),
+        (
+            "prod: _assert-gateway-ports-free _assert-init-files-readable certs",
+            "prod: init _assert-gateway-ports-free _assert-init-files-readable certs",
+        ),
+        (
+            "_master-stack-up: _assert-gate-ports-free _assert-init-files-readable certs",
+            "_master-stack-up: _assert-gate-ports-free _assert-init-files-readable certs | init",
         ),
         ("\tdocker compose up --build -d", "\t$(MAKE) init\n\tdocker compose up --build -d"),
         ("\tdocker compose up --build -d", "\t@make -s init && docker compose up --build -d"),

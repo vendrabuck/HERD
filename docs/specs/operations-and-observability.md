@@ -1192,8 +1192,9 @@ upgrade in
   Enforced in: `services/common/herd_common/consumer_schema_gate.py` (`stop_consumer_schema_gate`); `services/common/herd_common/background_tasks.py` (`await_stopped_task`) \
   Pinned by: `services/common/tests/test_consumer_schema_gate.py` (`test_stop_cancels_pending_gate`, `test_stop_is_noop_when_never_gated`, `test_cancel_mid_query_does_not_leak_the_connection`, `test_stop_after_a_deferred_start_that_raised_returns_and_logs_the_class_only`); `services/execution/tests/test_main.py` (`test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consumer`); `services/notifications/tests/test_nats_consumer.py` (`test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consumer`); `services/integration/tests/test_nats_consumer_lifecycle.py` (`test_shutdown_after_a_deferred_start_that_raised_still_stops_the_consumer`)
 - **OPS-SCHEMA-9.** Service schemas are created by `infra/postgres/init.sql`, which runs
-  only on an empty data volume; a new service's schema on an existing volume needs that
-  volume recreated or the schema created by hand. The file names no role and no
+  only on an empty data volume. Its list is the eleven schemas of v0.1.0 to v0.9.0: a
+  service added later creates its own schema at start and adds no line here, so an
+  existing volume needs neither a recreate nor a hand-made schema (OPS-SCHEMA-17). The file names no role and no
   database: it runs as `POSTGRES_USER` connected to `POSTGRES_DB`, that role owns the
   schemas it creates, and the database search path is set through
   `current_database()`, so any `POSTGRES_USER` and `POSTGRES_DB` initialize (issue
@@ -1314,6 +1315,65 @@ upgrade in
   set value, the empty string included, is never replaced. Issue #1830. \
   Enforced in: `services/common/herd_common/schema_init.py` (`export_db_schema`, `DB_SCHEMA_VARIABLE`, `create_all_and_stamp`); `services/acl/migrations/env.py` (`export_db_schema`); `services/ai-orchestrator/migrations/env.py` (`export_db_schema`); `services/auth/migrations/env.py` (`export_db_schema`); `services/cabling/migrations/env.py` (`export_db_schema`); `services/execution/migrations/env.py` (`export_db_schema`); `services/integration/migrations/env.py` (`export_db_schema`); `services/inventory/migrations/env.py` (`export_db_schema`); `services/notifications/migrations/env.py` (`export_db_schema`); `services/reservations/migrations/env.py` (`export_db_schema`); `services/secrets/migrations/env.py` (`export_db_schema`); `services/user-profile/migrations/env.py` (`export_db_schema`) \
   Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_export_db_schema_sets_only_an_unset_variable_and_only_to_a_schema`, `test_the_upgrade_at_start_runs_the_revisions_in_db_schema_or_else_the_callers_schema`); `tests/unit/test_migration_env_exports_db_schema.py` (`test_every_migration_chain_has_an_env_py_and_there_are_eleven`, `test_every_env_py_exports_db_schema_from_settings_before_the_revisions_load`, `test_the_detector_accepts_the_real_shape_and_honest_reshapings`, `test_the_detector_reports_each_broken_env_py`, `test_the_detector_names_what_it_found`, `test_the_derivation_sees_a_chain_without_an_env_py`, `test_the_detector_names_each_shape_it_reports`, `test_the_detector_reports_a_second_binding_of_the_helper_or_settings`, `test_every_revision_reads_db_schema_in_the_common_shape`, `test_every_read_exception_is_a_revision_that_still_needs_it`, `test_the_revision_check_accepts_the_common_shape_and_its_layouts`, `test_the_revision_check_names_each_other_read`, `test_a_read_exception_goes_stale_when_its_file_goes_or_conforms`); `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`)
+- **OPS-SCHEMA-17.** A database that did not get the schemas `infra/postgres/init.sql`
+  creates is never reported healthy, no later release can turn the database of a
+  deployment upgraded in place unhealthy by adding a service, and a start that would
+  leave such a database is refused before it starts (issue #2117). The `postgres`
+  health check asks for a FROZEN set of eleven schemas: `auth`, `inventory`,
+  `reservations`, `acl`, `user_profile`, `cabling`, `execution`, `notifications`,
+  `ai_orchestrator`, `integration`, `secrets`, the ones every release from v0.1.0 to
+  v0.9.0 creates on a fresh volume. It proves that init.sql ran on the volume, not that
+  today's list of schemas is present, so a volume any release initialized passes under
+  every later release; the set never grows. As the container's `POSTGRES_USER` on its
+  `POSTGRES_DB` (with the image's defaults: `postgres`, and the user's name), the check
+  runs `pg_isready`, then `psql` over the local socket with a query that every frozen
+  schema exists. Each failure prints its own line into the container's health log: no
+  answer from `pg_isready`, `postgres is not accepting connections yet (see
+  docs/TROUBLESHOOTING.md)`; a `psql` that fails, `postgres accepts connections, but psql
+  could not log in as POSTGRES_USER over the local socket, or the query failed (see
+  docs/TROUBLESHOOTING.md)` after psql's own error; any answer but `t`, `a schema
+  infra/postgres/init.sql has created since v0.1.0 is missing from this database (see
+  docs/TROUBLESHOOTING.md)`. The services that wait on `service_healthy` do not start
+  until it passes, and no overlay compose file (`docker-compose*.yml`) gives postgres a
+  check of its own. The check needs a password-less login over the local socket, the
+  image's default `trust` rule: with a custom `pg_hba.conf` or
+  `POSTGRES_INITDB_ARGS=--auth-local=...`, Postgres stays unhealthy with the second
+  line. A service added after 0.9.0 creates its own schema when it starts: its
+  lifespan runs `CREATE SCHEMA IF NOT EXISTS <its DB_SCHEMA>` before
+  `create_all_and_stamp`, as `services/ai-orchestrator/app/main.py` does. The
+  `CREATE SCHEMA` in its first Alembic revision is not enough, since `create_all` fails
+  on a missing schema and Alembic creates its version table inside the schema before
+  the first revision runs. It adds no name to the health check (that would leave every
+  upgraded deployment's Postgres unhealthy and the whole stack stopped) and no line to
+  init.sql: a fresh volume and an upgraded one then take the same path, so CI's
+  `integration` job, which starts every service on a fresh volume, proves the path an
+  upgraded deployment takes. A database service whose schema is outside the eleven
+  fails the schema placement guard when init.sql creates that schema, or when its
+  `app/main.py` holds no `CREATE SCHEMA IF NOT EXISTS` string before its first
+  `create_all_and_stamp` call; that is read as text, so whether the statement runs
+  first is left to the `integration` job; init.sql's list is pinned at the eleven. An existing volume is left as it is: init.sql does not
+  run on it again, the health check still passes, and the new service creates its
+  schema at its first start. Before anything is built or started, `make up` (`dev`),
+  `prod`, `stack-up`, and the gate's `_master-stack-up` run
+  `_assert-init-files-readable`, which refuses when a file in `POSTGRES_INIT_FILES`
+  (the init files docker-compose.yml mounts under `/docker-entrypoint-initdb.d/`) lacks
+  the other-read permission bit; the container's user is not the checkout's owner, so
+  the owner's own read permission proves nothing. The refusal names the file and its
+  mode, says the service images built from such a checkout cannot read their own code
+  either, and gives the remedy for the whole checkout: clone again under umask 022, or
+  `git ls-files -z | xargs -0 chmod a+rX; git ls-tree -r -d -z --name-only HEAD | xargs
+  -0 chmod a+rx` in its top directory (every tracked file, and every directory of the
+  checked-out commit below the top one; nothing untracked changes, so `.env` and the
+  TLS key keep mode 600; the halves are joined by `;`, so a tracked file missing from
+  the working tree does not stop the directories being opened), then `make up`, which
+  rebuilds the images. A
+  checkout made under such a umask is not expected to work beyond that. A missing file is
+  refused as a usage error (exit 2). Not checked: the other files the images are built
+  from or the compose files bind-mount, so a checkout whose init.sql alone was made
+  readable passes the preflight and its services fail at start; and a stack started
+  with `docker compose up` directly, which the health check alone covers. \
+  Enforced in: `docker-compose.yml` (`healthcheck`, `pg_isready`, `to_regnamespace`); `services/ai-orchestrator/app/main.py` (`CREATE SCHEMA IF NOT EXISTS`); `Makefile` (`_assert-init-files-readable`, `POSTGRES_INIT_FILES`); `scripts/check_init_files_readable.sh` (`-perm -004`, `git ls-files`, `git ls-tree`) \
+  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_asks_for_exactly_the_frozen_schemas`, `test_no_compose_file_disables_or_replaces_the_check`, `test_every_frozen_schema_is_created_by_init_sql`, `test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout`, `test_the_query_check_reports_each_way_a_query_differs`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_the_printed_remedy_opens_the_tracked_files_and_directories_only`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`); `tests/unit/test_schema_placement_and_logging_wiring.py` (`test_the_deployed_schema_exists_before_its_tables`, `test_a_schema_that_exists_before_its_tables_has_no_problem`, `test_each_way_a_schema_can_be_missing_is_named`); `tests/unit/test_postgres_init.py` (`test_init_sql_still_creates_every_service_schema_and_sets_the_search_path`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).
