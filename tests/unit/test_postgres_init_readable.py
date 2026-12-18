@@ -27,18 +27,21 @@ service schemas. Two pins, each tested here without Docker:
   must equal QUERY_TEMPLATE (whitespace runs count as one space), the ARRAY must hold
   only single-quoted names, and those names, compared as a set (their order is not
   the invariant), must be FROZEN_SCHEMAS. Each frozen name must also be a
-  `CREATE SCHEMA IF NOT EXISTS` line of init.sql; init.sql may create more. The check
+  `CREATE SCHEMA IF NOT EXISTS` line of init.sql (that it creates nothing more is
+  pinned by tests/unit/test_postgres_init.py). The check
   may not be disabled, and no overlay compose file in the repository root
   (`docker-compose*.yml`, untracked local ones included) may give postgres a
   healthcheck of its own.
 - `make up` (`dev`), `prod`, `stack-up`, and the gate's `_master-stack-up` list
   `_assert-init-files-readable` among their prerequisites (a rule line continued with
-  a backslash is read whole; the order among the prerequisites is not checked, since
-  make runs them all before the recipe), which runs
+  a backslash is read whole, and text from the first `#` not escaped by a backslash
+  is a comment, as make reads it; the order among the prerequisites is not checked,
+  since make runs them all before the recipe), which runs
   `scripts/check_init_files_readable.sh` on POSTGRES_INIT_FILES; the script is run
   here on scratch files at several modes, the remedy command it prints is run on a
-  scratch git checkout made under umask 077 and 027, the Makefile's list is compared with the
-  init files docker-compose.yml mounts, and one test runs real `make dev` in a
+  committed scratch git checkout made under umask 077 and 027 (one tracked file
+  missing, untracked files and a folder beside them), the Makefile's list is compared
+  with the init files docker-compose.yml mounts, and one test runs real `make dev` in a
   scratch copy of the checkout to prove a refusal stops before `docker compose up` (a
   stub `docker` records every call).
 
@@ -48,13 +51,15 @@ the pull request's reproduction ran them on the compose file's image. The check
 needs a password-less login over the container's local socket (the image's default
 `trust` rule); with a custom pg_hba.conf or `POSTGRES_INITDB_ARGS=--auth-local=...` it
 stays unhealthy with its own line, which no test here can produce for real. The
-rule that a new service creates its own schema is not scanned: CI's `integration`
-job starts every service on a fresh volume, where a new service without that
-statement fails at start. The script checks the other-read bit only; it does not
-know the container's uid, so a file at 640 whose group happened to match is still
-refused. Only the files named in POSTGRES_INIT_FILES are checked, not every file the
-images are built from: a checkout whose init.sql alone was made readable passes
-here and its service images still cannot read their code.
+rule that a new service creates its own schema is scanned as text by
+tests/unit/test_schema_placement_and_logging_wiring.py, which cannot see that the
+statement runs; CI's `integration` job starts every service on a fresh volume, where
+a new service whose statement does not run first fails at start. The script checks
+the other-read bit only; it does not know the container's uid, so a file at 640 whose
+group happened to match is still refused. Only the files named in POSTGRES_INIT_FILES
+are checked, not every file the images are built from: a checkout whose init.sql
+alone was made readable passes here and its service images still cannot read their
+code.
 """
 
 from __future__ import annotations
@@ -334,8 +339,8 @@ def _script(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
 
 
 REMEDY_COMMAND = (
-    "git ls-files -z | xargs -0 chmod a+rX && "
-    "find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
+    "git ls-files -z | xargs -0 chmod a+rX; "
+    "git ls-tree -r -d -z --name-only HEAD | xargs -0 chmod a+rx"
 )
 REMEDY = (
     "  The checkout was made under a umask that takes read access away from other users "
@@ -344,8 +349,10 @@ REMEDY = (
     "  Clone again under umask 022, or run this in the checkout's top directory, then run "
     "make up again, which rebuilds the images:\n"
     f"    {REMEDY_COMMAND}\n"
-    "  It makes the tracked files and the directories readable, and leaves .env and the TLS "
-    "key as they are. A checkout made under such a umask is not expected to work beyond that.\n"
+    "  It makes every tracked file readable and every directory of the checked-out commit "
+    "below the top one readable and searchable; it changes nothing untracked, so .env and the "
+    "TLS key keep their modes. A checkout made under such a umask is not expected to work "
+    "beyond that.\n"
     "  A database volume an earlier start created while the file was unreadable has no "
     "service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql "
     "creates is missing' in docs/TROUBLESHOOTING.md.\n"
@@ -403,7 +410,9 @@ def test_script_missing_file_and_no_argument_are_usage_errors(tmp_path):
 
 def _rule(target: str, text: str | None = None) -> tuple[list[str], list[str]]:
     """The prerequisites and recipe lines of `target`'s rule; a rule line continued
-    with a trailing backslash is read whole."""
+    with a trailing backslash is read whole, and, as make reads it, a comment starts
+    at the first `#` not escaped by a backslash and runs to the end of the joined
+    line (a comment line that ends in a backslash takes the next line with it)."""
     lines = (MAKEFILE.read_text() if text is None else text).splitlines()
     for i, line in enumerate(lines):
         if line.startswith(f"{target}:") and not line.startswith(f"{target}::"):
@@ -411,7 +420,7 @@ def _rule(target: str, text: str | None = None) -> tuple[list[str], list[str]]:
             while head.endswith("\\") and end + 1 < len(lines):
                 end += 1
                 head = head[:-1] + " " + lines[end]
-            prereqs = head[len(target) + 1 :].split("##")[0].split()
+            prereqs = re.split(r"(?<!\\)#", head[len(target) + 1 :], maxsplit=1)[0].split()
             recipe = []
             for body in lines[end + 1 :]:
                 if not body.startswith("\t"):
@@ -437,6 +446,10 @@ def test_start_targets_check_the_init_files_first(target):
         ("dev: a \\\n\t_assert-init-files-readable certs  ## x\n\tup\n", True),
         ("dev: a \\\n  certs \\\n  _assert-init-files-readable\n\tup\n", True),
         ("dev: a certs  ## _assert-init-files-readable\n\tup\n", False),
+        ("dev: a certs  # _assert-init-files-readable\n\tup\n", False),
+        ("dev: a certs# _assert-init-files-readable\n\tup\n", False),
+        ("dev: a # c \\\n  _assert-init-files-readable\n\tup\n", False),
+        ("dev: a\\#b _assert-init-files-readable\n\tup\n", True),
         ("dev: a certs\n\t_assert-init-files-readable\n", False),
         ("dev:: a _assert-init-files-readable\n\tup\n", None),
     ],
@@ -466,33 +479,50 @@ def test_the_guard_checks_the_init_files_compose_mounts():
 @pytest.mark.skipif(not HAS_GIT, reason="git is not installed")
 @pytest.mark.parametrize("umask", [0o077, 0o027])
 def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_path, umask):
-    """The command the refusal prints, run on a checkout made under a umask that takes
-    read access away from other users: the preflight refuses it first; afterwards every
-    tracked file is readable by others (an executable one executable too), every
-    directory searchable, and the untracked .env and TLS key, which HERD writes at mode
-    600, keep that mode."""
+    """The command the refusal prints, run on a committed checkout made under a umask
+    that takes read access away from other users, with one tracked file missing from
+    the working tree: the preflight refuses it first; afterwards every tracked file
+    present is readable by others (an executable one executable too) and every
+    directory of the commit, a name with a space included, readable and searchable,
+    although chmod failed on the missing file. Nothing untracked changes: the .env
+    and TLS key, which HERD writes at mode 600, a folder of the operator's own and
+    the file in it, and the top directory and .git keep their modes."""
     shown = [line.strip() for line in REMEDY.splitlines() if line.startswith("    ")]
     assert shown == [REMEDY_COMMAND]
     repo = tmp_path / "checkout"
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    git += ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    tracked = (
+        "infra/postgres/init.sql",
+        "services/svc/app/main.py",
+        "scripts/run.sh",
+        "odd dir/with space.txt",
+        "docs/gone.md",
+    )
     old = os.umask(umask)
     try:
         repo.mkdir()
         subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
-        for rel in ("infra/postgres/init.sql", "services/svc/app/main.py", "scripts/run.sh"):
+        for rel in tracked:
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (repo / rel).write_text("x\n")
         (repo / "scripts" / "run.sh").chmod(0o700)
+        subprocess.run([*git, "add", *tracked], cwd=repo, check=True, env=env)
+        subprocess.run([*git, "commit", "-q", "-m", "scratch"], cwd=repo, check=True, env=env)
+        (repo / "docs" / "gone.md").unlink()
         (repo / ".env").write_text("x\n")
         (repo / "infra" / "certs").mkdir()
         (repo / "infra" / "certs" / "server.key").write_text("x\n")
         (repo / ".env").chmod(0o600)
         (repo / "infra" / "certs" / "server.key").chmod(0o600)
-        subprocess.run(
-            ["git", "add", "infra/postgres", "services", "scripts"], cwd=repo, check=True, env=env
-        )
+        (repo / "private").mkdir()
+        (repo / "private" / "notes.txt").write_text("x\n")
+        (repo / "private" / "notes.txt").chmod(0o644)
         refused = _script("infra/postgres/init.sql", cwd=repo)
-        subprocess.run(["sh", "-c", REMEDY_COMMAND], cwd=repo, check=True, env=env)
+        ran = subprocess.run(
+            ["sh", "-c", REMEDY_COMMAND], cwd=repo, env=env, capture_output=True, text=True
+        )
     finally:
         os.umask(old)
 
@@ -502,15 +532,24 @@ def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_pat
     shown_mode = {0o077: "-rw-------", 0o027: "-rw-r-----"}[umask]
     assert refused.returncode == 1
     assert refused.stdout == _refusal("infra/postgres/init.sql", shown_mode) + REMEDY
+    assert "docs/gone.md" in ran.stderr, ran.stderr  # chmod said what it could not do
 
     assert mode("infra/postgres/init.sql") == 0o644
     assert mode("services/svc/app/main.py") == 0o644
+    assert mode("odd dir/with space.txt") == 0o644
     assert mode("scripts/run.sh") == 0o755
-    for directory in ("infra", "infra/postgres", "infra/certs", "services/svc/app", "scripts"):
+    for directory in ("infra", "infra/postgres", "services", "services/svc/app", "scripts"):
         assert mode(directory) == 0o755, directory
+    assert mode("odd dir") == 0o755
+    assert mode("docs") == 0o755  # opened although chmod failed on the file it held
+    untouched = 0o777 & ~umask
     assert mode(".env") == 0o600
     assert mode("infra/certs/server.key") == 0o600
-    assert mode(".git") == 0o777 & ~umask  # the remedy leaves the repository alone
+    assert mode("infra/certs") == untouched  # untracked, though inside a tracked one
+    assert mode("private") == untouched
+    assert mode("private/notes.txt") == 0o644
+    assert mode(".") == untouched
+    assert mode(".git") == untouched  # the remedy leaves the repository alone
     assert _script("infra/postgres/init.sql", cwd=repo).returncode == 0
 
 

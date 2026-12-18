@@ -1347,7 +1347,11 @@ upgrade in
   upgraded deployment's Postgres unhealthy and the whole stack stopped) and no line to
   init.sql: a fresh volume and an upgraded one then take the same path, so CI's
   `integration` job, which starts every service on a fresh volume, proves the path an
-  upgraded deployment takes. An existing volume is left as it is: init.sql does not
+  upgraded deployment takes. A database service whose schema is outside the eleven
+  fails the schema placement guard when init.sql creates that schema, or when its
+  `app/main.py` holds no `CREATE SCHEMA IF NOT EXISTS` string before its first
+  `create_all_and_stamp` call; that is read as text, so whether the statement runs
+  first is left to the `integration` job; init.sql's list is pinned at the eleven. An existing volume is left as it is: init.sql does not
   run on it again, the health check still passes, and the new service creates its
   schema at its first start. Before anything is built or started, `make up` (`dev`),
   `prod`, `stack-up`, and the gate's `_master-stack-up` run
@@ -1357,16 +1361,19 @@ upgrade in
   the owner's own read permission proves nothing. The refusal names the file and its
   mode, says the service images built from such a checkout cannot read their own code
   either, and gives the remedy for the whole checkout: clone again under umask 022, or
-  `git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec
-  chmod a+rx {} +` in its top directory (tracked files and directories only, so `.env`
-  and the TLS key keep mode 600), then `make up`, which rebuilds the images. A
+  `git ls-files -z | xargs -0 chmod a+rX; git ls-tree -r -d -z --name-only HEAD | xargs
+  -0 chmod a+rx` in its top directory (every tracked file, and every directory of the
+  checked-out commit below the top one; nothing untracked changes, so `.env` and the
+  TLS key keep mode 600; the halves are joined by `;`, so a tracked file missing from
+  the working tree does not stop the directories being opened), then `make up`, which
+  rebuilds the images. A
   checkout made under such a umask is not expected to work beyond that. A missing file is
   refused as a usage error (exit 2). Not checked: the other files the images are built
   from or the compose files bind-mount, so a checkout whose init.sql alone was made
   readable passes the preflight and its services fail at start; and a stack started
   with `docker compose up` directly, which the health check alone covers. \
-  Enforced in: `docker-compose.yml` (`healthcheck`, `pg_isready`, `to_regnamespace`); `services/ai-orchestrator/app/main.py` (`CREATE SCHEMA IF NOT EXISTS`); `Makefile` (`_assert-init-files-readable`, `POSTGRES_INIT_FILES`); `scripts/check_init_files_readable.sh` (`-perm -004`, `git ls-files`) \
-  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_asks_for_exactly_the_frozen_schemas`, `test_no_compose_file_disables_or_replaces_the_check`, `test_every_frozen_schema_is_created_by_init_sql`, `test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout`, `test_the_query_check_reports_each_way_a_query_differs`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_the_printed_remedy_opens_the_tracked_files_and_directories_only`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`)
+  Enforced in: `docker-compose.yml` (`healthcheck`, `pg_isready`, `to_regnamespace`); `services/ai-orchestrator/app/main.py` (`CREATE SCHEMA IF NOT EXISTS`); `Makefile` (`_assert-init-files-readable`, `POSTGRES_INIT_FILES`); `scripts/check_init_files_readable.sh` (`-perm -004`, `git ls-files`, `git ls-tree`) \
+  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_asks_for_exactly_the_frozen_schemas`, `test_no_compose_file_disables_or_replaces_the_check`, `test_every_frozen_schema_is_created_by_init_sql`, `test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout`, `test_the_query_check_reports_each_way_a_query_differs`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_the_printed_remedy_opens_the_tracked_files_and_directories_only`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`); `tests/unit/test_schema_placement_and_logging_wiring.py` (`test_the_deployed_schema_exists_before_its_tables`, `test_a_schema_that_exists_before_its_tables_has_no_problem`, `test_each_way_a_schema_can_be_missing_is_named`); `tests/unit/test_postgres_init.py` (`test_init_sql_still_creates_every_service_schema_and_sets_the_search_path`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).

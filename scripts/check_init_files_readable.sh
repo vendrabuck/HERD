@@ -28,10 +28,14 @@
 # tracked file or directory is readable by other users, the service Dockerfiles COPY the
 # source and switch to a non-root user without setting modes, so each image's
 # own code is unreadable too (PermissionError at start). Making the tracked
-# files and the directories readable, then rebuilding, fixes both; it leaves
-# untracked files such as .env and the TLS key at their own modes. Only this
-# one file is checked here: a checkout whose init.sql someone made readable by
-# hand passes and its images still fail (issue #2117's follow-up).
+# files readable and the directories of the checked-out commit readable and
+# searchable, then rebuilding, fixes both. The printed command changes nothing
+# untracked (.env, the TLS key, a folder of the operator's own), nor the top
+# directory or .git; its two halves are joined by `;`, not `&&`, so a tracked
+# file missing from the working tree (chmod reports it) does not stop the
+# directories being opened. Only this one file is checked here: a checkout
+# whose init.sql someone made readable by hand passes and its images still
+# fail (issue #2117's follow-up).
 set -u
 
 if [ "$#" -lt 1 ]; then
@@ -56,8 +60,8 @@ done
 if [ "$refused" -eq 1 ]; then
     echo "  The checkout was made under a umask that takes read access away from other users (077 or 027, for example), so the service images built from it cannot read their own code either: fix the whole checkout, not this file."
     echo "  Clone again under umask 022, or run this in the checkout's top directory, then run make up again, which rebuilds the images:"
-    echo "    git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
-    echo "  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under such a umask is not expected to work beyond that."
+    echo "    git ls-files -z | xargs -0 chmod a+rX; git ls-tree -r -d -z --name-only HEAD | xargs -0 chmod a+rx"
+    echo "  It makes every tracked file readable and every directory of the checked-out commit below the top one readable and searchable; it changes nothing untracked, so .env and the TLS key keep their modes. A checkout made under such a umask is not expected to work beyond that."
     echo "  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md."
 fi
 exit "$refused"
