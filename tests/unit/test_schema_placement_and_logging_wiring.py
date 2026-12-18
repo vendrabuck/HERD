@@ -80,7 +80,9 @@ The others follow from what the guard reads.
   before `create_all_and_stamp`, when it sits in a function the lifespan calls), and
   a statement in another module are not seen. CI's `integration` job starts every
   service on a fresh volume, where init.sql has not created a new service's schema,
-  so a statement that does not run first fails that start.
+  so a statement that does not run first fails that start. The other way round, a
+  statement in a helper defined below the lifespan is refused although it would run
+  first: keep the helper above the lifespan, or the statement in it.
 - `DB_SCHEMA` is read from the base `docker-compose.yml` only, the one file that sets
   it today; `docker-compose.override.yml` and `.env` are not read. A value that is not
   a plain literal fails with a message saying to extend the guard.
