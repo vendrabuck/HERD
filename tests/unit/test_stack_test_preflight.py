@@ -28,7 +28,14 @@
    nothing; on success the run goes on to pytest.
 
 What it cannot see: whether a real host lacks libatomic1 (the stub stands in for
-Playwright), and a stack suite whose help text does not name a stack.
+Playwright); a stack suite whose help text does not name a stack; a recipe that
+starts pytest any other way than the literal `uv run pytest` (`uv run --frozen
+pytest`, `uv run python -m pytest`); and a target reached through `$(SUBMAKE)`
+or any sub-make other than `$(MAKE) <target>`. A new stack suite of one of those
+shapes passes the set test without the preflight. In the other direction, the
+only help text excluded is one that says "no stack"; another wording that names
+a stack to say none is needed ("no running stack") is asked for the
+preflight when its recipe runs pytest.
 """
 
 import re

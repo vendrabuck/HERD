@@ -1453,7 +1453,7 @@ for a stack whose data you need, apply the missing migration by hand instead
 
 ### Playwright exits 127 with `libatomic.so.1: cannot open shared object file`
 
-Playwright's CLI runs on the Node.js it bundles, and that binary needs `libatomic.so.1`. Minimal images such as the Ubuntu 24.04 server cloud image do not ship it, so every Playwright command stops before it starts, `uv run playwright install --with-deps chromium` included (its own Ubuntu 24.04 package list names `libatomic1`, but it cannot run to install it). Install it by hand, then let Playwright install the rest:
+Playwright's CLI runs on the Node.js it bundles, and that binary needs `libatomic.so.1`. On a host without it (reported on the Ubuntu 24.04 server cloud image, issue #2116) every Playwright command stops before it starts, `uv run playwright install --with-deps chromium` included (its own Ubuntu 24.04 package list names `libatomic1`, but it cannot run to install it). Install it by hand, then let Playwright install the rest:
 
 ```bash
 sudo apt-get install -y libatomic1
