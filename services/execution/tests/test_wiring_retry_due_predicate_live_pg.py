@@ -57,6 +57,7 @@ checks are over an empty set and every own-row assertion is unchanged.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -654,17 +655,48 @@ async def test_frozen_unsettled_read_runs_on_postgres_and_counts_its_own_rows(se
             await db.rollback()
 
 
-async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory):
-    """Migration 0022's partial indexes serve the read: with sequential scans priced
-    out, the plan of the rows the read counts reaches each ledger through its
-    `ix_<table>_unreleased_reservation` index, so Postgres proves the read's status
-    test implies each index's predicate. With sequential scans allowed the planner may
-    still prefer them on a small table; that is its cost choice, not a missing index.
+# The predicate of an index over a ledger's live rows, as `pg_get_expr` renders the
+# `status <> 'RELEASED'` that migrations 0022, 0029, and 0030 build their indexes with.
+LIVE_ROWS_PREDICATE = "((status)::text <> 'RELEASED'::text)"
 
-    `route_assignments` has a second index of that predicate leading with
-    `reservation_id` since issue #2007, the one-live-pin unique index
-    `uq_route_live_per_res_device` (migration 0029), and the planner may take either;
-    both prove the read's status test implies the predicate."""
+# Every index of the connection's schema: its table, its name, its predicate (NULL for
+# an index over every row), and its leading column.
+_SCHEMA_INDEXES = text(
+    "SELECT t.relname, i.relname, pg_get_expr(x.indpred, x.indrelid), a.attname "
+    "FROM pg_index x "
+    "JOIN pg_class i ON i.oid = x.indexrelid "
+    "JOIN pg_class t ON t.oid = x.indrelid "
+    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+    "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.indkey[0] "
+    "WHERE n.nspname = current_schema()"
+)
+
+
+def _plan_nodes(node: dict):
+    yield node
+    for child in node.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory):
+    """A partial index over live rows serves the read: with sequential scans priced
+    out, the plan of the rows the read counts reaches each ledger of
+    `frozen_wiring.LAYERS` through an index, and every index it uses on that ledger
+    has the predicate `status <> 'RELEASED'` and leads with `reservation_id`, so
+    Postgres proves the read's status test implies the index's predicate. A sequential
+    scan of a ledger fails it, and so does an index over every row (each ledger has
+    one on `reservation_id`). With sequential scans allowed the planner may still
+    prefer them on a small table; that is its cost choice, not a missing index.
+
+    Which qualifying index serves the read is the planner's choice and is not pinned.
+    Each ledger has migration 0022's `ix_<table>_unreleased_reservation`, and three
+    have a unique index of the same predicate and leading column besides: the
+    one-live-pin index `uq_route_live_per_res_device` (issue #2007, migration 0029)
+    and the one-live-row indexes `uq_l1_live_per_res_switch_pair` and
+    `uq_l2_live_per_res_switch_port_vlan` (issue #2029, migration 0030). On a fresh
+    schema migrated to head Postgres 16 has taken the unique ones; on another database
+    it took 0022's. So the qualifying indexes are read from the catalog of the
+    connection's schema, not listed by name."""
     now = datetime.now(timezone.utc)
     cutoff = now - frozen_wiring.FROZEN_UNSETTLED_AFTER
     sql = str(
@@ -675,11 +707,25 @@ async def test_frozen_unsettled_read_can_use_the_partial_indexes(session_factory
     async with session_factory() as db:
         try:
             await db.execute(text("SET LOCAL enable_seqscan = off"))
-            plan = "\n".join(row[0] for row in (await db.execute(text(f"EXPLAIN {sql}"))).all())
+            [[document]] = (await db.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"))).all()
+            indexes = (await db.execute(_SCHEMA_INDEXES)).all()
         finally:
             await db.rollback()
-    either = {"route_assignments": "uq_route_live_per_res_device"}
+    plan = json.loads(document) if isinstance(document, str) else document
+    nodes = list(_plan_nodes(plan[0]["Plan"]))
+    table_of = {index: table for table, index, _, _ in indexes}
+    qualifying: dict[str, set[str]] = {}
+    for table, index, predicate, leading in indexes:
+        if predicate == LIVE_ROWS_PREDICATE and leading == "reservation_id":
+            qualifying.setdefault(table, set()).add(index)
+    used: dict[str, set[str]] = {}
+    for node in nodes:
+        if "Index Name" in node:
+            used.setdefault(table_of[node["Index Name"]], set()).add(node["Index Name"])
+    scanned = {node["Relation Name"] for node in nodes if node["Node Type"] == "Seq Scan"}
+    shown = json.dumps(plan, indent=1)
     for _, model in frozen_wiring.LAYERS:
         table = model.__tablename__
-        served = {f"ix_{table}_unreleased_reservation", either.get(table)} - {None}
-        assert any(name in plan for name in served), plan
+        assert table not in scanned, shown
+        assert used.get(table), shown
+        assert used[table] <= qualifying.get(table, set()), (table, used[table], qualifying)

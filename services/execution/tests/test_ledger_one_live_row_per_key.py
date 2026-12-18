@@ -16,11 +16,12 @@ partial unique indexes as PostgreSQL does:
    winner through its update branch: the key ends with one live row in the state the
    serial order (the winner first) leaves, written out per pair; the same pairs run
    serially end the same; rows of other reservations and other keys are unchanged;
-3. a call whose every write is refused raises `LiveRowWriteRefused` having written
-   nothing (an L1 connect logs `l1_connect_insert_lost_twice` instead, its bound since
-   #2026), and a refusal that is not a unique violation is raised, not retried. Both are
-   simulated (the index cannot be made to refuse three times in a row, nor to refuse
-   with another SQLSTATE);
+3. a call whose every write is refused raises `LiveRowWriteRefused` after exactly
+   three rounds having written nothing (an L1 connect logs
+   `l1_connect_insert_lost_twice` instead, its bound since #2026), a call refused on
+   its first two rounds writes its row on the third, and a refusal that is not a
+   unique violation is raised, not retried. All are simulated (the index cannot be
+   made to refuse three times in a row, nor to refuse with another SQLSTATE);
 4. an L2 writer that names an allocation writes the port's row on that allocation when
    the port has one, and never moves another row of the port onto it; a retry's failure
    write whose move would give a key a second live row is written without the move;
@@ -105,13 +106,23 @@ def _cols(layer, res, sw, va=None) -> dict:
     }
 
 
-async def _insert(layer, res, sw, status, *, intended=None, va=None, last_error=None):
+# A creation time older than any server default this run writes. SQLite stores the
+# server default `CURRENT_TIMESTAMP` to the second, so two rows inserted in one test
+# tie on `created_at` and `KEY_ROW_ORDER` then falls to their random ids: a test whose
+# meaning needs one row first in that order gives it this time.
+OLDER = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+async def _insert(
+    layer, res, sw, status, *, intended=None, va=None, last_error=None, created_at=None
+):
     async with TestSessionLocal() as s:
         row = MODELS[layer](
             status=status,
             intended=intended or ("RELEASED" if status == "RELEASED" else "ACTIVE"),
             attempts=1 if status == "FAILED" else 0,
             last_error=last_error,
+            **({"created_at": created_at} if created_at is not None else {}),
             **_cols(layer, res, sw, va),
         )
         s.add(row)
@@ -292,8 +303,52 @@ async def test_a_write_refused_on_every_round_raises_and_writes_nothing(layer, w
         async with TestSessionLocal() as s:
             with pytest.raises(LiveRowWriteRefused):
                 await races.WRITERS[writer](key, s)
-    assert len(calls) == LIVE_ROW_ROUNDS
+    assert LIVE_ROW_ROUNDS == 3
+    assert len(calls) == 3
     assert await _rows(layer) == []
+
+
+# What each writer of the exhaustion table leaves once its insert is admitted.
+_LANDED = {
+    "build": ("ACTIVE", "ACTIVE", 0, None),
+    "build-failure": ("FAILED", "ACTIVE", 3, "loser build"),
+    "release-failure": ("FAILED", "RELEASED", 3, "loser removal"),
+}
+
+
+@pytest.mark.parametrize(
+    ("layer", "writer"),
+    [
+        ("l1", "build-failure"),
+        ("l1", "release-failure"),
+        ("l2", "build"),
+        ("l2", "build-failure"),
+        ("l2", "release-failure"),
+    ],
+)
+async def test_a_write_refused_on_two_rounds_lands_on_the_third(layer, writer):
+    """The round count is the bound, from both sides: a writer whose insert is refused
+    on its first two rounds (simulated) and admitted on its third writes its one row,
+    raises nothing, and calls the insert three times. With two rounds it would raise
+    `LiveRowWriteRefused` here; with four, the exhaustion test above counts four."""
+    key = races.Key(layer)
+    await key.allocation(TestSessionLocal)
+    calls = []
+    service = races.SERVICES[layer]
+    real = service.insert_live_row
+
+    async def refused_twice(db, row, what):
+        calls.append(row)
+        if len(calls) < 3:
+            await db.rollback()
+            return False
+        return await real(db, row, what)
+
+    with patch.object(service, "insert_live_row", new=refused_twice):
+        async with TestSessionLocal() as s:
+            await races.WRITERS[writer](key, s)
+    assert len(calls) == 3
+    assert [_values(r) for r in await _rows(layer)] == [_LANDED[writer]]
 
 
 async def test_an_l1_connect_refused_twice_logs_and_records_nothing(caplog):
@@ -386,9 +441,12 @@ async def test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round
     the port on X is committed between the read and the move: the move is refused by
     the one-live-row index, the session rolls back, and the next round takes the row on
     X (`_allocation_first`), flipping it ACTIVE or parking it; Y's row is unchanged.
-    Before #2029 the move was not refused and left two live rows on X."""
+    Before #2029 the move was not refused and left two live rows on X. Y's row is the
+    older, so `KEY_ROW_ORDER` alone would take it again on every round."""
     res, sw, va_x, va_y = await _two_allocations()
-    y = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y")
+    y = await _insert(
+        "l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y", created_at=OLDER
+    )
     if frozen:
         async with TestSessionLocal() as s:
             await l1.freeze_reservation_wiring(s, res)
@@ -414,9 +472,12 @@ async def test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_
     """A release failure on X finds only the port's row on Y and would move it onto X;
     another writer's live row on X lands between its read and its write. The move is
     refused, the round goes again, and the failure is written on the row on X; Y's row
-    is unchanged."""
+    is unchanged. Y's row is the older, so `KEY_ROW_ORDER` alone would take it again on
+    every round."""
     res, sw, va_x, va_y = await _two_allocations()
-    y = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y")
+    y = await _insert(
+        "l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y", created_at=OLDER
+    )
     real_execute_calls = []
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -455,9 +516,12 @@ async def test_a_join_flips_the_ports_row_on_its_own_allocation_and_leaves_the_o
     """The port holds a FAILED row on allocation Y (older, first in the key order) and
     one on X. A join on X flips X's row ACTIVE; Y's row keeps owing its own removal.
     Before #2029 the join took Y's row and moved it onto X, which the index now
-    refuses on every round."""
+    refuses on every round. Y's creation time is set, not the server default, so it is
+    first in `KEY_ROW_ORDER` on every run."""
     res, sw, va_x, va_y = await _two_allocations()
-    y = await _insert("l2", res, sw, "FAILED", intended="RELEASED", va=va_y, last_error="old")
+    y = await _insert(
+        "l2", res, sw, "FAILED", intended="RELEASED", va=va_y, last_error="old", created_at=OLDER
+    )
     x = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_x, last_error="add")
     async with TestSessionLocal() as s:
         row = await l2.record_l2_membership_active(s, res, va_x, sw, races.PORT)
@@ -469,8 +533,13 @@ async def test_a_join_flips_the_ports_row_on_its_own_allocation_and_leaves_the_o
 
 
 async def test_a_frozen_join_parks_the_ports_row_on_its_own_allocation():
+    """The port holds a FAILED row on allocation Y (older, first in the key order) and
+    one on X, and the reservation is frozen. A join on X parks X's row for removal;
+    Y's row is unchanged."""
     res, sw, va_x, va_y = await _two_allocations()
-    y = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y")
+    y = await _insert(
+        "l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y", created_at=OLDER
+    )
     x = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_x, last_error="add x")
     async with TestSessionLocal() as s:
         await l1.freeze_reservation_wiring(s, res)
