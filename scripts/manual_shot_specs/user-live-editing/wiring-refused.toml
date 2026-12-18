@@ -5,7 +5,7 @@
 # HERD keeps it ACTIVE with no wiring and keeps trying. Opening the dialog and the tab
 # reads only: while the refusal is retried the tab does not read the fork
 # (RES-FORK-22). The window's dates change between captures.
-alt = "The Reservation dialog on its Wiring tab for an ACTIVE reservation whose wiring was refused: the tab bar with Edit topology dimmed, then an amber notice that reads \"Wiring was not set up.\" then \"2 ports this wiring needs are in use by other active bookings. HERD keeps trying in the background.\""
+alt = "The Reservation dialog on its Wiring tab for an ACTIVE reservation whose wiring was refused: the tab bar with Edit topology dimmed, then an amber notice that reads \"Wiring was not set up.\" then \"2 ports this wiring needs are in use by other active bookings. HERD keeps trying in the background. When the ports this wiring needs are free, HERD starts setting it up by itself and this notice goes away. You have nothing to do.\""
 user = "user5"
 route = "/reservations"
 clip = 'role=dialog[name="Reservation" s]'
@@ -23,9 +23,11 @@ selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Fa
 action = "click"
 selector = 'role=dialog[name="Reservation" s] >> role=button[name="Wiring" s]'
 
+# The notice says what happens once the ports are free (issue #2135), so a stack
+# built from older code fails this step instead of capturing the old notice.
 [[steps]]
 action = "expect"
-selector = '[data-testid="wiring-refusal-detail"]'
+selector = '[data-testid="wiring-refusal-detail"]:has-text("You have nothing to do.")'
 
 [[pins]]
 n = 1

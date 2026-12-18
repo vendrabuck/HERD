@@ -164,16 +164,16 @@ event (section 8.3). Dead-letter copies go to the four subjects below, retained 
 |---|---|---|---|---|
 | `herd.reservations.*` (every reservation event) | reservations | integration (`integration-webhooks-consumer`) | POSTs the message to every active subscription listing its `event` name | INTEG-CONSUME-1, INTEG-HOOK-11 to INTEG-HOOK-23, INTEG-HOOK-27 |
 | `herd.health.status_changed` (`device.health_transition`) | execution | integration (`integration-webhooks-health-consumer`) | the same | INTEG-CONSUME-1, INTEG-HOOK-11 |
-| `herd.reservations.created`, `updated`, `cancelled`, `completed`, `failed`, `expiring_soon`, `wiring_refused` | reservations | notifications (`notifications-consumer`) | one notification to the reservation's owner, on each channel they enabled | INTEG-ROUTE-1, INTEG-ROUTE-3 to INTEG-ROUTE-6, INTEG-ROUTE-8, INTEG-PREFS-9 |
+| `herd.reservations.created`, `updated`, `cancelled`, `completed`, `failed`, `expiring_soon`, `wiring_refused`, `wiring_unblocked` | reservations | notifications (`notifications-consumer`) | one notification to the reservation's owner, on each channel they enabled | INTEG-ROUTE-1, INTEG-ROUTE-3 to INTEG-ROUTE-6, INTEG-ROUTE-8, INTEG-ROUTE-9, INTEG-PREFS-9, INTEG-PREFS-11 |
 | `herd.reservations.provision_requested`, `wiring_changed` | reservations | notifications | nothing; acked | INTEG-ROUTE-2 |
 | `herd.health.status_changed` (`device.health_transition`) | execution | notifications (`notifications-health-consumer`) | one notification to every admin and every active holder of the device | INTEG-HEALTH-1 to INTEG-HEALTH-7 |
 
 Only the seven event names in `KNOWN_EVENT_TYPES` can be subscribed (INTEG-HOOK-3), so a
-`provision_requested`, `wiring_refused`, or `wiring_changed` message reaches the webhook
-consumer and is delivered to no one. `reservation.wiring_refused` is not a public event
-by decision: it tells one owner about their own reservation, the way the in-app bell
-does, and a user who wants it outside HERD turns on their own outbound channels
-(INTEG-PREFS-9).
+`provision_requested`, `wiring_refused`, `wiring_unblocked`, or `wiring_changed` message
+reaches the webhook consumer and is delivered to no one. `reservation.wiring_refused` and
+`reservation.wiring_unblocked` are not public events by decision: each tells one owner
+about their own reservation, the way the in-app bell does, and a user who wants them
+outside HERD turns on their own outbound channels (INTEG-PREFS-9).
 
 ## 7. Internal API
 
@@ -1029,15 +1029,30 @@ not set up.
   <next>`. The cause is `a port it needs is in use by another active booking.` for the
   reason `port_claimed`, `its topology uses a device that is not in the reservation.`
   for `device_not_in_reservation`, and `its topology could not be wired as drawn.` for
-  `other` and for any other value, a non-string included. The next sentence is `HERD
-  keeps trying in the background.` only for `port_claimed` with `retrying` the JSON
+  `other` and for any other value, a non-string included. The next sentences are `HERD
+  keeps trying in the background. When the ports it needs are free, HERD starts setting
+  up its wiring by itself and tells you. You have nothing to do.` (`WIRING_RETRYING_TEXT`;
+  the telling is INTEG-ROUTE-9) only for `port_claimed` with `retrying` the JSON
   boolean true, and `Open its Wiring tab to see what to do.` otherwise. The text is
   built from the id, the reason, and that flag only, so no port, device, other booking,
   or upstream text reaches any channel (`reservations.md` RES-FORK-23). The event key is
   in `DEFAULT_EVENT_TYPES`, on unless the user stored it off, including for stored
   preferences that predate it (INTEG-PREFS-1). \
-  Enforced in: `services/notifications/app/services/event_router.py` (`_render_wiring_refused`, `_WIRING_REFUSAL_CAUSES`, `_RENDERERS`); `services/notifications/app/schemas/preferences.py` (`DEFAULT_EVENT_TYPES`, `with_defaults`) \
+  Enforced in: `services/notifications/app/services/event_router.py` (`_render_wiring_refused`, `_WIRING_REFUSAL_CAUSES`, `WIRING_RETRYING_TEXT`, `_RENDERERS`); `services/notifications/app/schemas/preferences.py` (`DEFAULT_EVENT_TYPES`, `with_defaults`) \
   Pinned by: `services/notifications/tests/test_event_router.py` (`test_wiring_refused_event_tells_the_owner_the_fixed_cause`, `test_wiring_refused_event_reads_any_other_value_as_the_plainest_text`, `test_wiring_refused_text_carries_nothing_but_the_fixed_words`, `test_wiring_refused_without_a_user_id_is_skipped`); `services/notifications/tests/test_preferences.py` (`test_wiring_refused_is_a_default_event_type`, `test_stored_preferences_predating_the_wiring_key_receive_it_on`, `test_explicit_opt_out_of_wiring_refused_is_kept`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_a_wiring_refusal_reaches_its_owner_once_in_app_and_honors_the_opt_out`); `frontend/src/test/pages/SettingsPage.test.tsx` (`shows the wiring refusal event on by default and sends an opt-out explicitly`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
+- **INTEG-ROUTE-9.** `reservation.wiring_unblocked` produces one message for the
+  payload's `user_id`, titled `Wiring no longer blocked`, with the body `Reservation
+  <first eight characters of the id> is no longer blocked: HERD is now setting up its
+  wiring. Its Wiring tab shows the progress.` (`Reservation is no longer blocked: ...`
+  when the id is missing). It says the wiring is being set up, never that it is set up:
+  the event marks cabling accepting the fork, and execution builds the wiring after it
+  (`reservations.md` RES-FORK-25). The text is built from the id alone, so no reason,
+  port, device, other booking, or upstream text reaches any channel, whatever else the
+  payload holds; a missing or malformed `user_id` produces nothing (INTEG-ROUTE-1). It
+  has no preference of its own: the owner's `reservation.wiring_refused` choice decides
+  it (INTEG-PREFS-11). \
+  Enforced in: `services/notifications/app/services/event_router.py` (`_render_wiring_unblocked`, `WIRING_UNBLOCKED_TITLE`, `_RENDERERS`, `build_messages`) \
+  Pinned by: `services/notifications/tests/test_event_router.py` (`test_wiring_unblocked_tells_the_owner_their_wiring_is_being_set_up`, `test_wiring_unblocked_text_carries_nothing_but_the_fixed_words`, `test_wiring_unblocked_without_a_usable_owner_is_skipped`, `test_wiring_unblocked_without_a_reservation_id_still_reads`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_a_cleared_refusal_reaches_its_owner_once_under_the_refusal_choice`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
 
 **Out of scope.** When reservations stages each event (`reservations.md`, section 6).
 
@@ -1233,6 +1248,13 @@ they hear about; everything is on in the app by default and off everywhere else.
   `user-profile error: 500`. \
   Enforced in: `services/notifications/app/schemas/preferences.py` (`NotificationPreferencesUpdate`); `services/common/herd_common/column_text.py` (`ColumnText`) \
   Pinned by: `services/notifications/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_an_event_name_holding_a_nul_is_a_422_before_any_call`)
+- **INTEG-PREFS-11.** An event type with no preference of its own follows another's:
+  `reservation.wiring_unblocked` is sent exactly when `reservation.wiring_refused` is on
+  (the Settings toggle `Wiring not set up`), so a user who muted the refusal never hears
+  the all-clear either. Its own name is never read, even when stored, is not in
+  `DEFAULT_EVENT_TYPES`, and gets no Settings toggle (issue #2135). \
+  Enforced in: `services/notifications/app/schemas/preferences.py` (`PREFERENCE_KEY_OF`, `preference_key`, `NotificationPreferences`) \
+  Pinned by: `services/notifications/tests/test_preferences.py` (`test_the_refusal_choice_decides_the_all_clear`, `test_a_stored_key_of_its_own_is_never_read`, `test_it_is_on_by_default_and_has_no_settings_key`, `test_every_other_event_keeps_its_own_key`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_a_cleared_refusal_reaches_its_owner_once_under_the_refusal_choice`)
 
 **Out of scope.** User-profile's own storage and merge of `extras`.
 
@@ -1370,9 +1392,10 @@ kinds on the Settings page.
   Enforced in: `frontend/src/components/NotificationBell.tsx` (`handleItemClick`, `listShowsUnread`, `somethingUnread`, `rowsAreObjects`) \
   Pinned by: `frontend/src/test/components/NotificationBell.test.tsx` (`clicking an unread notification marks it read through the API`, `clicking a read notification sends nothing`, `Mark all read is disabled while nothing is unread`, `Mark all read is enabled while something is unread`, `a count read that fails before any succeeded (%s), while the list read %s, shows the unavailable marker, never what zero shows`, `a count read that answers %i, while the list read %s, shows no marker, and Mark all read follows either read`, `a list answer holding a row that is %s, while the count read %s, is a failed list read: the bell renders with the panel closed, the panel shows the load error, and a later good answer recovers`); `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`)
 - **INTEG-UI-5.** The Settings page shows the in-app toggle, the three outbound toggles
-  (off unless stored on), and one toggle per event kind for the eight kinds notifications
-  renders (`Reservation failed` since #1077, `Wiring not set up` for
-  `reservation.wiring_refused`), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
+  (off unless stored on), and one toggle per event kind for the eight kinds that have a
+  preference of their own (`Reservation failed` since #1077, `Wiring not set up` for
+  `reservation.wiring_refused`, which also governs `reservation.wiring_unblocked`,
+  INTEG-PREFS-11), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
   `Failed to save preferences`. When the preferences read fails, the Notifications
   section shows `Could not load your notification preferences.` with the server's reason
   and Retry, and no toggles and no Save, so a save never replaces the stored choices with
