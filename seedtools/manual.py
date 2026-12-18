@@ -46,15 +46,22 @@ change because another piece took a device):
   v3 restored from v1; and `Manual sample firewall` on `Helix HF-3300`, which admin1
   creates, with its ports (eth1 to eth8) and its one cable, eth1 to the patch switch's
   0/0/3, so the device admin3's inventory search names shows a seeded admin under
-  Created by. All six devices join Lab Bravo. Each object is looked up by
+  Created by; and `Manual sample access switch 1` and `2`, on the template `Manual sample
+  access switch` over the checked-in `drivers/mock_l2` (uploaded as `Manual Sample Layer
+  2 Switch Driver`), ports eth1 to eth8, joined by two trunks, eth7 to eth7 and eth8 to
+  eth8. The eth8 trunk is shared through the product's chain read and sharing change
+  (TOPO-SHARE-9, TOPO-SHARE-7), so the Connections page shows a Shared and an Exclusive
+  cable and the wiring dialog tags both eth8 ports backbone; the eth7 trunk stays
+  exclusive, and one found shared is refused, never changed. All eight devices join Lab
+  Bravo. Each object is looked up by
   name (a config version by its description, v3 by `restored_from_id`) and created
   only when absent; one of the sample's name that differs (a driver of another kind,
   a template on another driver, a device on another template, address, sample field,
   or poll interval, a firewall not created by admin1, a cable port another connection
   holds) is refused, never changed.
   On a device that matches, what a stopped run left out is completed: its ports, its
-  Lab Bravo membership, its cables, its config versions. The two templates are made
-  with the Layer 3 and Layer 1 switch icons (seedtools/icons.py), and one found with
+  Lab Bravo membership, its cables, its config versions. The three templates are made
+  with the Layer 3 switch, Layer 1 switch, and switch icons (seedtools/icons.py), and one found with
   a null icon is given its icon; an icon already set is kept.
 - `story-topologies` (user2, permanent): "Spine-leaf" (the L3 switch, its two cabled
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
@@ -63,7 +70,8 @@ change because another piece took a device):
   an L2 edge, and the two sample DUTs, unlinked), "VPC peering" (the first
   AVAILABLE server), and "Path check" (sample DUT 1, the sample firewall, and the
   sample router, the firewall linked at L1 to the DUT, which the patch switch joins,
-  and at L2 to the router, which no cable reaches). Every pick is among the devices
+  and at L2 to the router, which no cable reaches), and "Backbone check" (the sample
+  firewall and access switch 1, unlinked). Every pick is among the devices
   user2 can see (Lab Bravo's on the standard seed); the sample gear, switches
   included, which a non-admin's device listing leaves out (INV-VIS-4), is read as the
   superadmin. The marker: user2 owns it (checked on each
@@ -170,10 +178,10 @@ import httpx
 
 from .cabling import CREATED as CABLE_CREATED
 from .cabling import EXISTED as CABLE_EXISTED
-from .cabling import ensure_connection, listed_connections
+from .cabling import connection_key, ensure_connection, listed_connections
 from .client import BASE, LISTING_MAX_PAGES, REPO_ROOT, fetch_all_items, listing_unended
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
-from .icons import LAYER_1_SWITCH, LAYER_3_SWITCH, VIRTUAL_MACHINE, icon_for
+from .icons import LAYER_1_SWITCH, LAYER_3_SWITCH, SWITCH, VIRTUAL_MACHINE, icon_for
 from .inventory import ensure_ports, fill_template_icon
 from .pool import SeedRequestError, expect
 from .topologies import build_canvas, layer_edge
@@ -679,8 +687,19 @@ L3_DRIVER_NAME = "Manual Sample Layer 3 Switch Driver"
 L3_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "mock_l3")
 L1_DRIVER_NAME = "Manual Sample Layer 1 Switch Driver"
 L1_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "mock_l1")
+L2_DRIVER_NAME = "Manual Sample Layer 2 Switch Driver"
+L2_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "mock_l2")
 L3_TEMPLATE_NAME = "Manual sample L3 switch"
 PATCH_TEMPLATE_NAME = "Manual sample patch switch"
+ACCESS_TEMPLATE_NAME = "Manual sample access switch"
+# Two Layer 2 switches joined by two trunks (admin-equipment, "Share a link between
+# switches"; user-topology, "Backbone ports"): the eth8 trunk is shared, so both of its
+# ends are backbone ports in the wiring dialog, and the eth7 trunk stays exclusive, so
+# the Connections page shows each kind and lists a chain that can still be shared.
+ACCESS_SWITCH_NAMES = ("Manual sample access switch 1", "Manual sample access switch 2")
+ACCESS_PORTS = ("eth", 8)
+SHARED_TRUNK_PORT = "eth8"
+EXCLUSIVE_TRUNK_PORT = "eth7"
 L3_SWITCH_NAME = "Manual sample L3 switch"
 PATCH_SWITCH_NAME = "Manual sample patch switch"
 DUT_NAMES = ("Manual sample DUT 1", "Manual sample DUT 2")
@@ -935,6 +954,21 @@ def seed_sample_gear(story: Story) -> str:
             "icon": icon_for(LAYER_1_SWITCH),
         },
     )
+    l2_driver = _ensure_package_driver(client, L2_DRIVER_NAME, "Layer 2 Switch", L2_DRIVER_DIR)
+    access_template = _ensure_template(
+        client,
+        templates,
+        {
+            "name": ACCESS_TEMPLATE_NAME,
+            "template_type": "device",
+            "description": "A simulated Layer 2 access switch (the manual's sample gear)",
+            "sections": GEAR_SECTIONS,
+            "driver_id": l2_driver,
+            "vendor": "Generic",
+            "model": "L2-Switch-8",
+            "icon": icon_for(SWITCH),
+        },
+    )
 
     devices = fetch_all_items(client, f"{BASE}/inventory/devices")
     l3 = _ensure_gear_device(client, devices, L3_SWITCH_NAME, l3_template, {"ip": "192.0.2.201"})
@@ -960,7 +994,11 @@ def seed_sample_gear(story: Story) -> str:
     firewall = _ensure_gear_device(
         author, devices, FIREWALL_NAME, dut_template, {"ip": "192.0.2.205"}, FIREWALL_AUTHOR
     )
-    gear = [l3, patch, *duts, router, firewall]
+    access = [
+        _ensure_gear_device(client, devices, name, access_template, {"ip": f"192.0.2.{211 + i}"})
+        for i, name in enumerate(ACCESS_SWITCH_NAMES)
+    ]
+    gear = [l3, patch, *duts, router, firewall, *access]
 
     ports = 0
     for writer, device, (prefix, count) in [
@@ -969,6 +1007,8 @@ def seed_sample_gear(story: Story) -> str:
         (client, duts[0], DUT_PORTS),
         (client, duts[1], DUT_PORTS),
         (author, firewall, DUT_PORTS),
+        (client, access[0], ACCESS_PORTS),
+        (client, access[1], ACCESS_PORTS),
     ]:
         ports += ensure_ports(writer, device["id"], port_template, [(prefix, count)])
     if ports:
@@ -997,6 +1037,10 @@ def seed_sample_gear(story: Story) -> str:
         for uplink, r in zip(L3_UPLINKS, uplink_routers(story, l3["id"]))
     ]
     cables.append((author, firewall["id"], FIREWALL_CABLE[0], patch["id"], FIREWALL_CABLE[1]))
+    cables += [
+        (client, access[0]["id"], port, access[1]["id"], port)
+        for port in (EXCLUSIVE_TRUNK_PORT, SHARED_TRUNK_PORT)
+    ]
     made = 0
     for writer, a, port_a, b, port_b in cables:
         outcome = ensure_connection(writer, a, port_a, b, port_b)
@@ -1009,14 +1053,67 @@ def seed_sample_gear(story: Story) -> str:
             )
     if made:
         print(f"  Created {made} cable(s)")
+    shared = _ensure_trunk_sharing(client, access)
 
     versions = _ensure_l3_config(client, l3["id"]) + _ensure_config_history(story, router["id"])
     return (
         f"{len(gear)} devices ({L3_SWITCH_NAME}, {PATCH_SWITCH_NAME} refusing "
         f"{FAIL_ACTIONS}, {len(duts)} DUTs, {CONFIG_DEVICE_NAME}, {FIREWALL_NAME} by "
-        f"{FIREWALL_AUTHOR}), {len(cables)} cables, "
-        f"{versions} config version(s) written now"
+        f"{FIREWALL_AUTHOR}, {len(access)} access switches), {len(cables)} cables, the "
+        f"{SHARED_TRUNK_PORT} trunk {shared}, {versions} config version(s) written now"
     )
+
+
+def _trunk(client: httpx.Client, access: list[dict], port: str) -> dict:
+    """The listed cable from `port` of access switch 1 to `port` of access switch 2."""
+    key = frozenset({(str(access[0]["id"]), port), (str(access[1]["id"]), port)})
+    for listed in listed_connections(client, access[0]["id"]):
+        if connection_key(listed) == key:
+            return listed
+    raise ManualSeedRefused(
+        f"the sample trunk {port} between {ACCESS_SWITCH_NAMES[0]!r} and "
+        f"{ACCESS_SWITCH_NAMES[1]!r} is not listed after it was made; run again"
+    )
+
+
+def _ensure_trunk_sharing(client: httpx.Client, access: list[dict]) -> str:
+    """The sharing of the two trunks between the access switches: the SHARED_TRUNK_PORT
+    trunk `shared`, the EXCLUSIVE_TRUNK_PORT trunk `exclusive`; returns "already shared"
+    or "shared now".
+
+    The exclusive trunk found shared is refused, never changed. The shared one, found
+    exclusive, is shared through the product's own two steps, the chain read
+    (`GET /cabling/connections/{id}/sharing-chain`, TOPO-SHARE-9) and the change
+    (`PATCH /cabling/connections/{id}` naming that chain, TOPO-SHARE-7), only when the
+    read names exactly that one cable and calls it shareable: both of its ends are
+    Layer 2 switches with a driver, so no other cable can join its chain (TOPO-SHARE-2).
+    A refusal of the change (a wiring row on one of its ports, TOPO-SHARE-4) stops the
+    run with the route and the status."""
+    pair = f"{ACCESS_SWITCH_NAMES[0]!r} and {ACCESS_SWITCH_NAMES[1]!r}"
+    kept = _trunk(client, access, EXCLUSIVE_TRUNK_PORT)
+    if kept.get("sharing", "exclusive") != "exclusive":
+        raise ManualSeedRefused(
+            f"the sample trunk {EXCLUSIVE_TRUNK_PORT} between {pair} is shared, and the "
+            "story keeps it exclusive; seed-manual changes no sharing but its other "
+            "trunk's, so make it exclusive on the Connections page and run again"
+        )
+    trunk = _trunk(client, access, SHARED_TRUNK_PORT)
+    if trunk.get("sharing") == "shared":
+        print(f"  Exists shared trunk: {SHARED_TRUNK_PORT} between {pair}")
+        return "already shared"
+    url = f"{BASE}/cabling/connections/{trunk['id']}"
+    chain = expect(client.get(f"{url}/sharing-chain"), {200}).json()
+    if [str(c) for c in chain.get("connection_ids") or []] != [str(trunk["id"])] or (
+        chain.get("shareable") is not True
+    ):
+        raise ManualSeedRefused(
+            f"the sample trunk {SHARED_TRUNK_PORT} between {pair} cannot be shared on its "
+            "own (cabling reads another cable into its chain, or calls it not shareable); "
+            "seed-manual shares only that one cable, so check the two switches and run again"
+        )
+    expect(client.patch(url, json={"sharing": "shared", "connection_ids": [trunk["id"]]}), {200})
+    print(f"  Shared the {SHARED_TRUNK_PORT} trunk between {pair}")
+    return "shared now"
 
 
 def uplink_routers(story: Story, l3_id: str) -> list[dict]:
@@ -1079,13 +1176,14 @@ def _ensure_config_history(story: Story, device_id: str) -> int:
     return written
 
 
-# -- story-topologies: user2's four topologies (permanent) -----------------------------
+# -- story-topologies: user2's five topologies (permanent) -----------------------------
 
 TOPO_SPINE = "Spine-leaf"
 TOPO_HA = "HA failover pair"
 TOPO_VPC = "VPC peering"
 TOPO_PATHS = "Path check"
-STORY_TOPOLOGIES = (TOPO_SPINE, TOPO_HA, TOPO_VPC, TOPO_PATHS)
+TOPO_BACKBONE = "Backbone check"
+STORY_TOPOLOGIES = (TOPO_SPINE, TOPO_HA, TOPO_VPC, TOPO_PATHS, TOPO_BACKBONE)
 LB_PATTERN = re.compile(r"^[A-Z]+-LB - ")
 SRV_PATTERN = re.compile(r"^[A-Z]+-SRV - ")
 # The L3 switch's routing intent on the Spine-leaf canvas (the Routing panel): one
@@ -1115,11 +1213,14 @@ HA_LINKS = [(0, 1, "L1"), (0, 1, "L2")]
 # joins, and to the sample router (2), which no cable reaches: a line with a path and
 # a line with none (the red and green line figure).
 PATH_LINKS = [(0, 1, "L1"), (1, 2, "L2")]
+# On Backbone check the sample firewall (0) beside access switch 1 (1), unlinked: the
+# wiring dialog between them shows the switch's shared trunk port as backbone.
 TOPOLOGY_DESCRIPTIONS = {
     TOPO_SPINE: "A spine switch with two routed leaves (the manual's sample)",
     TOPO_HA: "Two load balancers in an HA pair, two firewalls on the patch switch",
     TOPO_VPC: "One server for a VPC peering test",
     TOPO_PATHS: "A firewall with one line that has a path and one that has none",
+    TOPO_BACKBONE: "A firewall beside an access switch whose eth8 trunk is shared",
 }
 
 
@@ -1211,7 +1312,14 @@ def _gear(story: Story) -> dict[str, dict]:
     """The sample gear by name, read once per run as the superadmin (a non-admin's
     device listing holds Management devices only, INV-VIS-4, so user2's would miss
     the switches); refused when a piece of it is missing."""
-    names = (L3_SWITCH_NAME, PATCH_SWITCH_NAME, *DUT_NAMES, FIREWALL_NAME, CONFIG_DEVICE_NAME)
+    names = (
+        L3_SWITCH_NAME,
+        PATCH_SWITCH_NAME,
+        *DUT_NAMES,
+        FIREWALL_NAME,
+        CONFIG_DEVICE_NAME,
+        *ACCESS_SWITCH_NAMES,
+    )
 
     def read() -> dict[str, dict]:
         listing = fetch_all_items(story.admin, f"{BASE}/inventory/devices")
@@ -1251,7 +1359,16 @@ def story_canvases(story: Story) -> dict[str, dict]:
         PATH_LINKS,
         lookup,
     )
-    made = ((TOPO_SPINE, spine), (TOPO_HA, ha), (TOPO_VPC, vpc), (TOPO_PATHS, paths))
+    backbone = build_canvas(
+        [devices[FIREWALL_NAME]["id"], devices[ACCESS_SWITCH_NAMES[0]]["id"]], [], lookup
+    )
+    made = (
+        (TOPO_SPINE, spine),
+        (TOPO_HA, ha),
+        (TOPO_VPC, vpc),
+        (TOPO_PATHS, paths),
+        (TOPO_BACKBONE, backbone),
+    )
     return {name: marked_canvas(c) for name, c in made}
 
 
@@ -1268,7 +1385,7 @@ def canvas_device_ids(canvas: dict | None) -> list[str]:
 def seed_story_topologies(story: Story) -> str:
     """The `story-topologies` piece; returns its summary line.
 
-    Each of the four is found among user2's own topologies by its name and the
+    Each of the five is found among user2's own topologies by its name and the
     story's mark (`own_topologies`, which refuses an unmarked one of a story name).
     One that is missing is created as user2 under its provisional name and then given
     its marked canvas and its real name in one save; a topology of the provisional

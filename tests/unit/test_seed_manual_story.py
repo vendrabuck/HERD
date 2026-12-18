@@ -1,16 +1,16 @@
 """`make seed-manual`'s later pieces (seedtools/manual.py): the manual's story.
 
 The invariant: after any run that exits 0 the stack holds every piece's state (the
-sample gear with its refusing patch switch, user2's four topologies, the live-edited
-HA booking with its fork history and a FAILED wiring row, a finished, a future, and
-another owner's booking, three rows waiting in Purpose Review, user2's bell and
-settings, the empty account and the saved list settings); a run on a stack that holds
-them sends no write and signs each account in once; a run touches no row its pieces'
-markers do not name (a story topology's marker is on its canvas, and one of a story
-name without it stops the run before any write to it or booking from it); a run
-stopped anywhere in `purpose-queue` is finished by the next with the same three rows
-waiting; and a stack a piece cannot use stops the run with exit 1 and one plain
-sentence on stderr.
+sample gear with its refusing patch switch and its shared trunk, user2's five
+topologies, the live-edited HA booking with its fork history and a FAILED wiring row, a
+finished, a future, and another owner's booking, three rows waiting in Purpose Review,
+user2's bell and settings, the empty account and the saved list settings); a run on a
+stack that holds them sends no write and signs each account in once; a run touches no
+row its pieces' markers do not name (a story topology's marker is on its canvas, and one
+of a story name without it stops the run before any write to it or booking from it); a
+run stopped anywhere in `purpose-queue` is finished by the next with the same three rows
+waiting; and a stack a piece cannot use stops the run with exit 1 and one plain sentence
+on stderr.
 
 Two layers, as in test_seed_manual.py: the pure rules (`plan_week`, `plan_future`,
 `plan_finished`, `fork_steps`, `wiring_story_state`, the markers) over hand-made
@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -360,7 +361,7 @@ def test_a_fresh_run_makes_the_sample_gear(storied):
     assert (l3_config["description"], l3_config["config"]) == ("Lab addressing", manual.L3_CONFIG)
 
 
-def test_a_fresh_run_gives_user2_three_topologies(storied):
+def test_a_fresh_run_gives_user2_its_topologies(storied):
     stack = storied
     by_id = {d["id"]: d["name"] for d in stack.devices.values()}
 
@@ -385,6 +386,8 @@ def test_a_fresh_run_gives_user2_three_topologies(storied):
         "Manual sample DUT 2",
     ]
     assert nodes("VPC peering") == ["AAA-SRV - 10.9.2.1"]
+    assert nodes("Backbone check") == ["Manual sample firewall", "Manual sample access switch 1"]
+    assert _topology(stack, "Backbone check")["canvas_data"]["edges"] == []
 
 
 def test_a_fresh_run_live_edits_the_ha_booking_and_its_link_fails(storied):
@@ -515,6 +518,123 @@ def test_a_firewall_of_the_sample_name_not_made_by_admin1_is_refused(
     assert not [r for r in _writes(stack) if f"/inventory/devices/{device['id']}" in r[1]]
 
 
+def _trunks(stack: FakeStack) -> dict[str, dict]:
+    """The cables between the two sample access switches, by their (shared) port name."""
+    ids = {_device(stack, n)["id"] for n in manual.ACCESS_SWITCH_NAMES}
+    return {
+        c["port_a"]: c
+        for c in stack.connections
+        if {c["device_a_id"], c["device_b_id"]} == ids and c["port_a"] == c["port_b"]
+    }
+
+
+def _sharing(cable: dict) -> str:
+    return cable.get("sharing", "exclusive")
+
+
+def test_a_fresh_run_shares_one_trunk_between_two_access_switches(storied):
+    """admin-equipment's Connections figure and user-topology's backbone figure: two
+    Layer 2 switches in Lab Bravo, joined eth7 to eth7 and eth8 to eth8 and by nothing
+    else, the eth8 trunk shared by the superadmin through the chain the read named,
+    the eth7 trunk left exclusive."""
+    stack = storied
+    driver = stack.drivers[manual.L2_DRIVER_NAME]
+    assert driver["connection_type"] == "Layer 2 Switch"
+    template = stack.templates[manual.ACCESS_TEMPLATE_NAME]
+    assert template["driver_id"] == driver["id"]
+    assert template["icon"] == manual.icon_for(manual.SWITCH)
+    switches = [_device(stack, n) for n in manual.ACCESS_SWITCH_NAMES]
+    bravo = stack.device_groups["Lab Bravo"]["devices"]
+    for switch in switches:
+        assert switch["template_id"] == template["id"]
+        assert switch["id"] in bravo
+        assert stack.ports[switch["id"]] == [f"eth{i}" for i in range(1, 9)]
+    ids = {s["id"] for s in switches}
+    touching = [c for c in stack.connections if ids & {c["device_a_id"], c["device_b_id"]}]
+    trunks = _trunks(stack)
+    assert sorted(trunks) == ["eth7", "eth8"] and len(touching) == 2
+    assert (_sharing(trunks["eth7"]), _sharing(trunks["eth8"])) == ("exclusive", "shared")
+    assert trunks["eth8"]["modified_by"] == "admin"
+    shared = f"/cabling/connections/{trunks['eth8']['id']}"
+    assert [r for r in stack.requests if r[1].startswith(shared)] == [
+        ("GET", f"{shared}/sharing-chain"),
+        ("PATCH", shared),
+    ]
+
+
+def test_a_rerun_shares_the_trunk_again_and_writes_nothing_else(storied, monkeypatch):
+    """A trunk an admin made exclusive since is shared again, by the one change of
+    its own chain, and nothing else is written."""
+    stack = storied.clone()
+    trunk = _trunks(stack)["eth8"]
+    trunk["sharing"] = "exclusive"
+    stack.requests.clear()
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1))
+    assert (code, err) == (0, "")
+    assert _writes(stack) == [("PATCH", f"/cabling/connections/{trunk['id']}")]
+    assert _sharing(_trunks(stack)["eth8"]) == "shared"
+    assert "the eth8 trunk shared now" in out
+
+
+def test_an_exclusive_trunk_found_shared_is_refused_and_left_shared(storied, monkeypatch):
+    stack = storied.clone()
+    kept = _trunks(stack)["eth7"]
+    kept["sharing"] = "shared"
+    before = copy.deepcopy(stack.connections)
+    stack.requests.clear()
+    assert _refusal(stack, monkeypatch, only=("sample-gear",)) == (
+        "the sample trunk eth7 between 'Manual sample access switch 1' and 'Manual sample "
+        "access switch 2' is shared, and the story keeps it exclusive; seed-manual changes no "
+        "sharing but its other trunk's, so make it exclusive on the Connections page and run "
+        "again"
+    )
+    assert stack.connections == before
+    assert not [r for r in _writes(stack) if r[1].startswith("/cabling/connections")]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"connection_ids": "and another"}, {"shareable": False}],
+    ids=["another cable in the chain", "not shareable"],
+)
+def test_a_trunk_the_chain_read_does_not_clear_is_never_changed(populated, monkeypatch, answer):
+    """The change is sent only for a chain read naming exactly the trunk and calling
+    it shareable; otherwise the run stops before any PATCH."""
+    stack = populated.clone()
+    real = stack._chain
+
+    def chain(cid):
+        row, read = real(cid)
+        if row is not None and "connection_ids" in answer:
+            read = {**read, "connection_ids": sorted([cid, str(uuid.uuid4())])}
+        if row is not None and "shareable" in answer:
+            read = {**read, "shareable": answer["shareable"]}
+        return row, read
+
+    stack._chain = chain
+    assert _refusal(stack, monkeypatch, only=("sample-gear",)) == (
+        "the sample trunk eth8 between 'Manual sample access switch 1' and 'Manual sample "
+        "access switch 2' cannot be shared on its own (cabling reads another cable into its "
+        "chain, or calls it not shareable); seed-manual shares only that one cable, so check "
+        "the two switches and run again"
+    )
+    assert not [r for r in stack.requests if r[0] == "PATCH"]
+    assert _sharing(_trunks(stack)["eth8"]) == "exclusive"
+
+
+def test_a_sharing_change_the_stack_refuses_stops_the_run(populated, monkeypatch):
+    stack = populated.clone()
+    stack.refuse_sharing = 409
+    code, _out, err = _run(stack, monkeypatch, only=("sample-gear",))
+    trunk = _trunks(stack)["eth8"]
+    assert code == 1
+    assert err == (
+        "Seed failed in phase 'Manual sample data': 1 request not completed; "
+        f"PATCH /api/cabling/connections/{trunk['id']} answered 409\n"
+    )
+    assert _sharing(trunk) == "exclusive"
+
+
 def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, monkeypatch):
     stack = storied.clone()
     stack.requests.clear()
@@ -541,10 +661,11 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
     }
     drill, spine, future, peer = short.values()
     assert _summary_lines(out)[1:] == [
-        "sample-gear: 6 devices (Manual sample L3 switch, Manual sample patch switch refusing "
-        "connect_ports, 2 DUTs, Manual sample router, Manual sample firewall by admin1), "
-        "5 cables, 0 config version(s) written now",
-        "story-topologies: 4 topologies for user2, 0 created, 0 canvases saved",
+        "sample-gear: 8 devices (Manual sample L3 switch, Manual sample patch switch refusing "
+        "connect_ports, 2 DUTs, Manual sample router, Manual sample firewall by admin1, "
+        "2 access switches), 7 cables, the eth8 trunk already shared, 0 config version(s) "
+        "written now",
+        "story-topologies: 5 topologies for user2, 0 created, 0 canvases saved",
         f"fork-story: reused reservation {drill['id'][:8]} for user2 on 'HA failover pair': "
         "0 fork step(s) now, wiring 3 rows, the failover link FAILED",
         f"reservation-variety: finished booking {spine['id'][:8]} on 'Spine-leaf' kept "
@@ -830,8 +951,8 @@ def test_an_uplink_port_someone_cabled_is_refused_and_left(populated, monkeypatc
 def test_the_topologies_need_the_gear(populated, monkeypatch):
     assert _refusal(populated.clone(), monkeypatch, only=("story-topologies",)) == (
         "the stack has no Manual sample L3 switch, Manual sample patch switch, Manual sample "
-        "DUT 1, Manual sample DUT 2, Manual sample firewall, Manual sample router; run the "
-        "sample-gear piece first"
+        "DUT 1, Manual sample DUT 2, Manual sample firewall, Manual sample router, Manual "
+        "sample access switch 1, Manual sample access switch 2; run the sample-gear piece first"
     )
 
 
@@ -1148,7 +1269,7 @@ def test_a_run_stopped_between_creating_a_topology_and_saving_it_is_finished_nex
     code, out, err = _run(stack, monkeypatch, only=("story-topologies",))
     assert (code, err) == (0, "")
     assert "Finishing topology: Spine-leaf (a stopped run's)" in out
-    assert "story-topologies: 4 topologies for user2, 3 created, 4 canvases saved" in out
+    assert "story-topologies: 5 topologies for user2, 4 created, 5 canvases saved" in out
     assert names() == sorted(manual.STORY_TOPOLOGIES)
     assert all(
         manual.is_story_canvas(_topology(stack, n)["canvas_data"]) for n in manual.STORY_TOPOLOGIES

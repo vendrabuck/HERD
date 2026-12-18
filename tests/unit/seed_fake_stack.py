@@ -115,6 +115,9 @@ class FakeStack:
         self.peak_in_flight = 0
         self.fail_on: tuple[str, str, int, int] | None = None
         self.refuse_row: Callable[[dict], str | None] | None = None
+        # A sharing change (`PATCH /cabling/connections/{id}`) answered with this status
+        # and an error body instead of being made, as cabling refuses one (TOPO-SHARE-4).
+        self.refuse_sharing: int | None = None
         self._fail_seen = 0
         self._users_by_id: dict[str, dict] = {}
         self._routes = [(re.compile(pattern), handler) for pattern, handler in self._route_table()]
@@ -304,6 +307,8 @@ class FakeStack:
             (r"GET /cabling/connections", self._list_connections),
             (r"POST /cabling/connections", self._create_connection),
             (r"POST /cabling/connections/bulk", self._create_connections_bulk),
+            (r"GET /cabling/connections/(?P<cid>[^/]+)/sharing-chain", self._sharing_chain),
+            (r"PATCH /cabling/connections/(?P<cid>[^/]+)", self._change_sharing),
             (r"GET /cabling/topologies", self._list_topologies),
             (r"POST /cabling/topologies", self._create_topology),
             (r"GET /cabling/topologies/(?P<tid>[^/]+)", self._get_topology),
@@ -625,6 +630,80 @@ class FakeStack:
         return httpx.Response(
             200, json={"created": created, "rejected": len(rows) - created, "rows": rows}
         )
+
+    def _device_kind(self, device_id: str) -> str | None:
+        """The `connection_type` of the device's template's driver, as inventory
+        reports it to cabling; None for a device or driver the fake does not hold."""
+        device = self.devices.get(device_id)
+        template = next(
+            (t for t in self.templates.values() if device and t["id"] == device["template_id"]),
+            None,
+        )
+        driver = next(
+            (d for d in self.drivers.values() if template and d["id"] == template.get("driver_id")),
+            None,
+        )
+        return driver["connection_type"] if driver else None
+
+    def _chain(self, cid: str) -> tuple[dict | None, dict]:
+        """The connection and its chain read (TOPO-SHARE-9). The fake walks no
+        driverless device: a chain is the cable itself, and it is shareable when both
+        its ends are distinct Layer 2 switches (TOPO-SHARE-3)."""
+        row = next((c for c in self.connections if c["id"] == cid), None)
+        if row is None:
+            return None, {}
+        ends = sorted({row["device_a_id"], row["device_b_id"]})
+        shareable = len(ends) == 2 and all(self._device_kind(d) == "Layer 2 Switch" for d in ends)
+        refusal = None
+        if not shareable:
+            refusal = {
+                "error": "sharing_not_switch_to_switch",
+                "message": "refused",
+                "device_ids": ends,
+            }
+        chain = {
+            "connection_ids": [cid],
+            "end_device_ids": ends,
+            "shareable": shareable,
+            "refusal": refusal,
+        }
+        return row, chain
+
+    def _sharing_chain(self, cid, **_):
+        row, chain = self._chain(cid)
+        if row is None:
+            return httpx.Response(404, json={"detail": "Connection not found"})
+        return httpx.Response(200, json=chain)
+
+    def _change_sharing(self, body, cid, caller, **_):
+        row, chain = self._chain(cid)
+        if row is None:
+            return httpx.Response(404, json={"detail": "Connection not found"})
+        if set(body) != {"sharing", "connection_ids"} or body["sharing"] not in (
+            "shared",
+            "exclusive",
+        ):
+            return httpx.Response(422, json={"detail": "invalid body"})
+        if sorted(body["connection_ids"]) != chain["connection_ids"]:
+            return httpx.Response(
+                409,
+                json={
+                    "detail": {
+                        "error": "sharing_chain_differs",
+                        "message": "refused",
+                        "connection_ids": chain["connection_ids"],
+                    }
+                },
+            )
+        if body["sharing"] == "shared" and not chain["shareable"]:
+            return httpx.Response(422, json={"detail": chain["refusal"]})
+        if self.refuse_sharing is not None:
+            detail = {"error": "sharing_ports_wired", "message": "refused", "held": []}
+            return httpx.Response(self.refuse_sharing, json={"detail": detail})
+        if row.get("sharing", "exclusive") != body["sharing"]:
+            row["sharing"] = body["sharing"]
+            row["modified_by"] = caller["username"]
+        return httpx.Response(200, json={"sharing": "exclusive", **row})
 
     def _list_topologies(self, query, caller, **_):
         items = [
