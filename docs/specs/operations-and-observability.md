@@ -1359,8 +1359,8 @@ upgrade in
   either, and gives the remedy for the whole checkout: clone again under umask 022, or
   `git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec
   chmod a+rx {} +` in its top directory (tracked files and directories only, so `.env`
-  and the TLS key keep their modes), then `make up`, which rebuilds the images. A
-  checkout made under umask 077 is not expected to work beyond that. A missing file is
+  and the TLS key keep mode 600), then `make up`, which rebuilds the images. A
+  checkout made under such a umask is not expected to work beyond that. A missing file is
   refused as a usage error (exit 2). Not checked: the other files the images are built
   from or the compose files bind-mount, so a checkout whose init.sql alone was made
   readable passes the preflight and its services fail at start; and a stack started

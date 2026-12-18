@@ -13,9 +13,10 @@
 # lists equal.
 #
 # Why: compose bind-mounts infra/postgres/init.sql from the checkout, and a bind
-# mount keeps the host file's owner and mode. In a checkout made under a
-# restrictive umask (077) the file is mode 600, owned by the host user, and the
-# container's postgres user (another uid) cannot read it: the image's first
+# mount keeps the host file's owner and mode. In a checkout made under a umask
+# that takes read access away from other users (077 gives mode 600, 027 gives
+# 640), the file is owned by the host user, and the container's postgres user
+# (another uid, so "other" to the file) cannot read it: the image's first
 # start fails on it, the restart skips initialization because the data
 # directory exists, and the database is left with none of the service schemas.
 # Testing -r would not do: the owner can always read the file. Only the
@@ -23,8 +24,8 @@
 # the file's owner or group, so a file at 640 is refused even where that would
 # work.
 #
-# The remedy covers the whole checkout, not the one file: under umask 077 every
-# tracked file is 600 and every directory 700, the service Dockerfiles COPY the
+# The remedy covers the whole checkout, not the one file: under such a umask no
+# tracked file or directory is readable by other users, the service Dockerfiles COPY the
 # source and switch to a non-root user without setting modes, so each image's
 # own code is unreadable too (PermissionError at start). Making the tracked
 # files and the directories readable, then rebuilding, fixes both; it leaves
@@ -53,10 +54,10 @@ for file in "$@"; do
     fi
 done
 if [ "$refused" -eq 1 ]; then
-    echo "  The checkout was made under a restrictive umask (077), so the service images built from it cannot read their own code either: fix the whole checkout, not this file."
+    echo "  The checkout was made under a umask that takes read access away from other users (077 or 027, for example), so the service images built from it cannot read their own code either: fix the whole checkout, not this file."
     echo "  Clone again under umask 022, or run this in the checkout's top directory, then run make up again, which rebuilds the images:"
     echo "    git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
-    echo "  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under umask 077 is not expected to work beyond that."
+    echo "  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under such a umask is not expected to work beyond that."
     echo "  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md."
 fi
 exit "$refused"

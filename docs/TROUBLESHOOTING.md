@@ -148,19 +148,19 @@ Check with `make logs` or `docker compose logs <service>`; the startup error mes
 
 ```
 Refusing to start: infra/postgres/init.sql is not readable by the postgres container (mode -rw-------).
-  The checkout was made under a restrictive umask (077), so the service images built from it cannot read their own code either: fix the whole checkout, not this file.
+  The checkout was made under a umask that takes read access away from other users (077 or 027, for example), so the service images built from it cannot read their own code either: fix the whole checkout, not this file.
   Clone again under umask 022, or run this in the checkout's top directory, then run make up again, which rebuilds the images:
     git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec chmod a+rx {} +
-  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under umask 077 is not expected to work beyond that.
+  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under such a umask is not expected to work beyond that.
   A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md.
 ```
 
-The checkout was made under a restrictive umask (`077`): every tracked file is readable by its owner only, and every directory is searchable by its owner only. The Postgres container reads init.sql as a user of its own, and every service image copies its code from the checkout with those modes and then runs as a non-root user. So `chmod a+r infra/postgres/init.sql` alone gets past this check, and then every service stops at start with `PermissionError: [Errno 13] Permission denied` on its own code. Fix the whole checkout instead, either way:
+The checkout was made under a umask that takes read access away from other users (`077` or `027`, for example): git wrote every tracked file at `600` or `640` and every directory at `700` or `750`, so no user but the owner (and, at `027`, the owner's group) can read them. The Postgres container reads init.sql as a user of its own, and every service image copies its code from the checkout with those modes and then runs as a non-root user. So `chmod a+r infra/postgres/init.sql` alone gets past this check, and then every service stops at start with `PermissionError: [Errno 13] Permission denied` on its own code. Fix the whole checkout instead, either way:
 
 - clone again under umask 022: `(umask 022; git clone <repo-url> HERD)`, then copy `.env` across;
-- or run the command the message prints, in the checkout's top directory. It makes every tracked file readable (and an executable one executable) by other users and every directory searchable; untracked files such as `.env` and `infra/traefik/certs/server.key` keep their modes. Do not use `chmod -R a+rX .` in their place: it also makes `.env`, which holds the stack's passwords, and the TLS key readable by every user of the host.
+- or run the command the message prints, in the checkout's top directory. It makes every tracked file readable (and an executable one executable) by other users and every directory searchable. It changes no untracked file, so `.env` and `infra/traefik/certs/server.key`, which HERD writes at mode `600`, keep that mode.
 
-Then run `make up`, which rebuilds the images; a changed file mode invalidates the build cache, so the new images carry the readable files. A checkout made under umask 077 is not expected to work beyond that; issue #2122 tracks making it work without this step. The check itself wants init.sql readable by other users (mode `644`, or any mode with the other-read bit); a file at `640` is refused too. If this checkout's stack was started before the check existed, or with a plain `docker compose up`, its database volume may already be missing its schemas: see the next entry.
+Then run `make up`, which rebuilds the images; a changed file mode invalidates the build cache, so the new images carry the readable files. A checkout made under such a umask is not expected to work beyond that; issue #2122 tracks making it work without this step. The check itself wants init.sql readable by other users (mode `644`, or any mode with the other-read bit); a file at `640` is refused too. If this checkout's stack was started before the check existed, or with a plain `docker compose up`, its database volume may already be missing its schemas: see the next entry.
 
 ### Postgres is unhealthy: a schema init.sql creates is missing
 

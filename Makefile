@@ -1149,12 +1149,13 @@ _assert-gateway-ports-free:
 
 # Refuses `make up`/`dev`/`prod`/`stack-up` and the gate's `_master-stack-up` when
 # an init file compose mounts into the postgres container (POSTGRES_INIT_FILES) is
-# not readable by other users (issue #2117). Under a restrictive umask (077) a
-# fresh clone's infra/postgres/init.sql is mode 600; the container's postgres user
+# not readable by other users (issue #2117). Under a umask that takes read access
+# away from other users (077 or 027, for example) a fresh clone's
+# infra/postgres/init.sql is mode 600 or 640; the container's postgres user
 # cannot read it, the first start fails on it, and the restart skips
 # initialization, leaving a database with none of the service schemas.
 # scripts/check_init_files_readable.sh names the file and its mode, and the remedy
-# for the whole checkout: under umask 077 the service images cannot read their own
+# for the whole checkout: under such a umask the service images cannot read their own
 # code either, so making this one file readable is not enough.
 # tests/unit/test_postgres_init_readable.py keeps POSTGRES_INIT_FILES equal to the init
 # files docker-compose.yml mounts.

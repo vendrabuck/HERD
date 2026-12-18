@@ -1,6 +1,7 @@
 """A database that did not get its schemas never looks healthy (issue #2117).
 
-On a host with umask 077 a fresh clone's `infra/postgres/init.sql` is mode 600. The
+On a host whose umask takes read access away from other users (077 gives mode 600, 027
+gives 640), a fresh clone's `infra/postgres/init.sql` is not readable by others. The
 postgres container's user cannot read the bind-mounted file, the image's first start
 fails on it, the restart skips initialization because the data directory exists, and
 a bare `pg_isready` health check then reported healthy a database with none of the
@@ -36,7 +37,7 @@ service schemas. Two pins, each tested here without Docker:
   make runs them all before the recipe), which runs
   `scripts/check_init_files_readable.sh` on POSTGRES_INIT_FILES; the script is run
   here on scratch files at several modes, the remedy command it prints is run on a
-  scratch git checkout made under umask 077, the Makefile's list is compared with the
+  scratch git checkout made under umask 077 and 027, the Makefile's list is compared with the
   init files docker-compose.yml mounts, and one test runs real `make dev` in a
   scratch copy of the checkout to prove a refusal stops before `docker compose up` (a
   stub `docker` records every call).
@@ -337,13 +338,14 @@ REMEDY_COMMAND = (
     "find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
 )
 REMEDY = (
-    "  The checkout was made under a restrictive umask (077), so the service images built "
+    "  The checkout was made under a umask that takes read access away from other users "
+    "(077 or 027, for example), so the service images built "
     "from it cannot read their own code either: fix the whole checkout, not this file.\n"
     "  Clone again under umask 022, or run this in the checkout's top directory, then run "
     "make up again, which rebuilds the images:\n"
     f"    {REMEDY_COMMAND}\n"
     "  It makes the tracked files and the directories readable, and leaves .env and the TLS "
-    "key as they are. A checkout made under umask 077 is not expected to work beyond that.\n"
+    "key as they are. A checkout made under such a umask is not expected to work beyond that.\n"
     "  A database volume an earlier start created while the file was unreadable has no "
     "service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql "
     "creates is missing' in docs/TROUBLESHOOTING.md.\n"
@@ -462,15 +464,18 @@ def test_the_guard_checks_the_init_files_compose_mounts():
 
 
 @pytest.mark.skipif(not HAS_GIT, reason="git is not installed")
-def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_path):
-    """The command the refusal prints, run on a checkout made under umask 077: every
-    tracked file becomes readable by others (an executable one executable too), every
-    directory searchable, and untracked files (.env, the TLS key) keep their mode."""
+@pytest.mark.parametrize("umask", [0o077, 0o027])
+def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_path, umask):
+    """The command the refusal prints, run on a checkout made under a umask that takes
+    read access away from other users: the preflight refuses it first; afterwards every
+    tracked file is readable by others (an executable one executable too), every
+    directory searchable, and the untracked .env and TLS key, which HERD writes at mode
+    600, keep that mode."""
     shown = [line.strip() for line in REMEDY.splitlines() if line.startswith("    ")]
     assert shown == [REMEDY_COMMAND]
     repo = tmp_path / "checkout"
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    old = os.umask(0o077)
+    old = os.umask(umask)
     try:
         repo.mkdir()
         subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
@@ -481,15 +486,22 @@ def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_pat
         (repo / ".env").write_text("x\n")
         (repo / "infra" / "certs").mkdir()
         (repo / "infra" / "certs" / "server.key").write_text("x\n")
+        (repo / ".env").chmod(0o600)
+        (repo / "infra" / "certs" / "server.key").chmod(0o600)
         subprocess.run(
             ["git", "add", "infra/postgres", "services", "scripts"], cwd=repo, check=True, env=env
         )
+        refused = _script("infra/postgres/init.sql", cwd=repo)
         subprocess.run(["sh", "-c", REMEDY_COMMAND], cwd=repo, check=True, env=env)
     finally:
         os.umask(old)
 
     def mode(rel: str) -> int:
         return (repo / rel).stat().st_mode & 0o777
+
+    shown_mode = {0o077: "-rw-------", 0o027: "-rw-r-----"}[umask]
+    assert refused.returncode == 1
+    assert refused.stdout == _refusal("infra/postgres/init.sql", shown_mode) + REMEDY
 
     assert mode("infra/postgres/init.sql") == 0o644
     assert mode("services/svc/app/main.py") == 0o644
@@ -498,7 +510,7 @@ def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_pat
         assert mode(directory) == 0o755, directory
     assert mode(".env") == 0o600
     assert mode("infra/certs/server.key") == 0o600
-    assert mode(".git") == 0o700
+    assert mode(".git") == 0o777 & ~umask  # the remedy leaves the repository alone
     assert _script("infra/postgres/init.sql", cwd=repo).returncode == 0
 
 
