@@ -46,6 +46,8 @@ import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportTopologies, importTopologies } from "@/api/bulk";
 import type { TopologyListItem } from "@/types/topology.types";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { EmptyLabNote } from "@/components/devices/EmptyLabNote";
+import { isAdminRole } from "@/lib/roles";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -429,6 +431,10 @@ export function TopologyPage() {
             </button>
           </div>
         </div>
+
+        {/* The page a sign-in lands on: an admin on a stack with nothing in it
+            learns where demo data comes from (lib/firstRun.ts). */}
+        {isAdminRole(user?.role) && <EmptyLabNote />}
 
         <ListFilterLayout
           panel={
