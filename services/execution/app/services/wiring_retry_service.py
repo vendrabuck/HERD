@@ -156,6 +156,7 @@ from app.services.wiring.upstream import (
 )
 from app.services.wiring_claim import WiringRowClaims, claimable_row_ids, write_guard
 from app.services.wiring_due import count_tick_excluded
+from app.services.wiring_lag_sweep import run_wiring_lag_sweep
 
 logger = logging.getLogger(__name__)
 
@@ -1808,7 +1809,12 @@ async def run_wiring_retry_loop(get_db_session) -> None:
     A tick that raises (unexpected: the tick swallows reattempt failures) backs off
     exponentially up to a cap, exactly like the health scheduler loop; a healthy tick
     resets to the base interval.
+
+    After each tick, healthy or not, the wiring lag sweep runs once
+    (`run_wiring_lag_sweep`, issue #2107). It catches its own failures; anything else
+    it raises is logged and changes neither the tick's back-off nor the next loop.
     """
+
     base_interval = max(1, settings.wiring_retry_interval_seconds)
     max_backoff = max(base_interval * 10, 300)
     current_backoff = base_interval
@@ -1828,6 +1834,16 @@ async def run_wiring_retry_loop(get_db_session) -> None:
         except Exception:
             logger.exception("wiring retry tick failed")
             tick_failed = True
+        try:
+            await run_wiring_lag_sweep(get_db_session)
+        except asyncio.CancelledError:
+            logger.info("wiring retry channel cancelled; exiting loop")
+            raise
+        except Exception as exc:
+            logger.warning(
+                "wiring lag sweep failed",
+                extra={"action": "wiring_lag_sweep_failed", "error_class": type(exc).__name__},
+            )
 
         current_backoff = min(current_backoff * 2, max_backoff) if tick_failed else base_interval
         await asyncio.sleep(current_backoff)

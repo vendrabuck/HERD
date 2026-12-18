@@ -289,10 +289,15 @@ class ActiveForkEntry(BaseModel):
     ACTIVE fork's latest fork_version against its wiring ledger to find a save whose
     reservation.wiring_changed staging was missed. Purely additive alongside the
     existing reservation_ids list, which the archive reconciler still reads.
+
+    `latest_saved_at` (issue #2107) is the latest `created_at` among the fork's
+    versions, None for a fork with no version row. Execution's wiring lag sweep
+    measures from it how long a version it has not applied has been stored.
     """
 
     reservation_id: UUIDStr
     latest_fork_version: int
+    latest_saved_at: datetime | None = None
 
 
 class ActiveForkListResponse(BaseModel):

@@ -9,6 +9,7 @@ See docs/design/0001-editable-reservation-topologies.md (Decision 2).
 """
 
 import uuid
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
@@ -311,20 +312,25 @@ async def list_active_forks_internal(
     # Decision 2). A fork always has at least a v1 from create_fork, so a missing
     # row would be anomalous; default to 0 so the heal treats it as "behind" rather
     # than crashing.
+    # The same grouped query carries the latest created_at among each fork's versions
+    # (issue #2107), the time execution's wiring lag sweep measures a lag from.
     fork_ids = [fork_id for fork_id, _ in rows]
     latest_by_fork: dict[uuid.UUID, int] = {}
+    saved_at_by_fork: dict[uuid.UUID, datetime] = {}
     if fork_ids:
         version_rows = (
             await db.execute(
                 select(
                     ForkVersion.fork_id,
                     func.max(ForkVersion.version_number),
+                    func.max(ForkVersion.created_at),
                 )
                 .where(ForkVersion.fork_id.in_(fork_ids))
                 .group_by(ForkVersion.fork_id)
             )
         ).all()
-        latest_by_fork = {fork_id: version for fork_id, version in version_rows}
+        latest_by_fork = {fork_id: version for fork_id, version, _ in version_rows}
+        saved_at_by_fork = {fork_id: saved_at for fork_id, _, saved_at in version_rows}
 
     return ActiveForkListResponse(
         reservation_ids=[reservation_id for _, reservation_id in rows],
@@ -332,6 +338,7 @@ async def list_active_forks_internal(
             ActiveForkEntry(
                 reservation_id=reservation_id,
                 latest_fork_version=latest_by_fork.get(fork_id, 0),
+                latest_saved_at=saved_at_by_fork.get(fork_id),
             )
             for fork_id, reservation_id in rows
         ],

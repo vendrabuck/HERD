@@ -129,7 +129,12 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | the writing retry pass's own stamp, null, or in the past | null | a retry pass's failure write by row id, stale park, or supersession, nil-allocation, or unapplied-pin release | the row's `claimed_until` equals the stamp in the pass's `WiringRowClaims.held`, or (for a row the pass does not hold) is null or in the past, and the failure write's direction is admitted (WIRE-CLAIM-10); for the L3 holder's write after a partly failed switch, the stamp or null or in the past | nothing | WIRE-CLAIM-2, WIRE-CLAIM-8, WIRE-CLAIM-9, WIRE-CLAIM-10 |
 
 **Concurrency.** Inside one replica the consumer handles one message at a time; the
-background retry tick runs in the same process and can interleave with it. Successful
+background retry tick runs in the same process and can interleave with it. While the
+lock's connection stays open, no two wiring_changed passes of one reservation (the
+consumer's or the wiring lag sweep's) run at once on any replica: each holds the
+reservation's pass slot, an in-process lock and a cross-replica advisory lock, from its
+frozen and version read to its stamp (WIRE-LAG-4, which also says what happens when that
+connection is lost mid-pass). Successful
 build flips and retry failure writes are SQL compare-and-swaps on status (a retry
 failure write also on the claim stamp, and a retry pass's settles run under a row lock
 taken on the same condition, WIRE-CLAIM-8); every key-based write that decides its
@@ -733,10 +738,12 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`, `_undo_lost_join`, `_apply_one_vlan_action`, `_apply_l2_memberships`, `_release_reservation_orphaned_allocations`, `_reconcile_l2_memberships`, `_teardown_from_ledgers`); `services/execution/app/services/vlan_service.py` (`release_allocation_if_orphaned`, `hold_active_allocation`, `reservation_orphaned_allocations`, `held_by_a_failed_membership`); `services/execution/app/services/l2_membership_service.py` (`count_active_memberships_for_vlan`, `record_l2_membership_active`, `record_l2_failed`, `settle_undone_join`, `release_l2_membership`, `membership_owes_undo`, `port_holds_number_live`, `JOIN_LOST_ALLOCATION_RELEASED`, `JOIN_UNDO_PENDING_REMOVAL`); `services/execution/app/services/wiring_due.py` (`reservation_frozen`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l2_rows`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_last_release_frees_allocation`, `test_reconcile_move_within_fabric_keeps_allocation`); `services/execution/tests/test_l2_membership_service.py` (`test_count_active_memberships_tracks_allocation_lifecycle`, `test_a_join_on_an_active_allocation_is_recorded_active`, `test_a_join_on_an_allocation_that_is_not_active_fails_the_row`, `test_the_lost_join_reason_is_retryable_and_names_no_pinned_prefix`, `test_a_lost_join_is_selected_by_the_build_retry`, `test_a_lost_join_logs_one_line_with_its_action`, `test_a_lost_join_parks_no_other_reservations_row`, `test_a_frozen_join_on_a_released_allocation_is_still_parked_for_removal`, `test_a_lost_retry_join_writes_by_row_id_and_never_inserts`, `test_a_lost_retry_join_writes_the_row_it_holds`); `services/execution/tests/test_vlan_service.py` (`test_release_cas_releases_an_active_orphan_and_nothing_else`, `test_release_cas_loses_on_a_row_that_is_not_active`, `test_release_cas_loses_when_a_membership_joined_since_the_check`, `test_release_cas_ignores_memberships_that_are_not_active`, `test_release_cas_second_release_of_one_row_loses`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_release_lost_to_a_concurrent_release_drives_no_delete`, `test_release_lost_to_a_concurrent_join_keeps_the_allocation_active`, `test_release_loser_never_touches_a_reallocation_of_the_same_number`, `test_release_deletes_from_the_row_as_released_not_the_copy_read_before`, `test_two_interleaved_release_passes_release_and_undefine_once`, `test_a_held_allocation_logs_no_lost_race_line`, `test_an_allocation_already_released_is_skipped_with_no_line`, `test_joins_of_a_switch_whose_define_lost_are_parked_not_driven`); `services/execution/tests/test_vlan_release_cas_live_pg.py` (`test_two_concurrent_releases_of_one_allocation_have_exactly_one_winner`, `test_a_join_committed_after_the_orphan_check_keeps_the_allocation_active`, `test_the_loser_never_touches_a_new_allocation_of_the_same_number`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_join_holding_its_lock_makes_the_release_wait_and_lose`, `test_a_release_holding_its_lock_makes_the_join_wait_and_lose`, `test_two_joins_of_one_allocation_do_not_wait_for_each_other`, `test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates`, `test_a_removal_planned_on_one_number_leaves_a_row_owing_another_on_a_used_ledger`, `test_a_release_holding_its_row_lock_makes_a_keyed_owed_write_record_a_fresh_row`, `test_a_stale_build_park_waiting_on_a_release_never_rewrites_the_released_row`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loaded`, `test_a_lost_first_join_is_undone_and_left_for_re_allocation`, `test_a_lost_first_join_whose_undo_fails_owes_the_removal_on_the_old_number`, `test_a_lost_first_join_whose_undo_raises_owes_the_removal_and_raises`, `test_the_undo_is_skipped_only_when_a_live_membership_holds_the_number_on_the_port`, `test_a_lost_join_on_a_reservation_frozen_meanwhile_is_left_for_removal`, `test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed`, `test_an_owed_removal_converges_remove_then_re_allocate_then_add`, `test_a_reconcile_add_for_a_port_that_owes_a_removal_is_not_driven`, `test_the_flip_and_the_failure_writes_keep_a_row_on_the_number_it_owes_a_removal_from`, `test_the_teardown_removes_a_port_that_owes_a_removal`, `test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_cancelled_undo_records_the_removal_as_owed_and_stays_cancelled`, `test_a_failed_owed_write_after_a_cancelled_undo_is_logged_and_the_cancel_wins`, `test_a_lost_join_rolls_back_its_park_of_a_frozen_holder_before_the_undo`, `test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_converges`, `test_a_frozen_join_never_moves_a_row_parked_for_a_landed_add_off_its_number`, `test_a_frozen_join_left_off_an_owed_row_still_parks_a_frozen_holder`, `test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_another`, `test_the_release_skips_a_row_moved_onto_another_allocation`, `test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_number`, `test_a_frozen_join_left_off_an_owed_row_is_undone_at_once`, `test_the_stale_build_park_leaves_a_row_already_in_the_release_direction`, `test_an_undo_interrupted_inside_a_flush_still_records_the_owed_removal`, `test_an_undo_ended_by_a_closing_or_exiting_exception_writes_nothing`, `test_a_key_based_build_failure_leaves_a_landed_add_or_active_row_as_it_is`, `test_a_removal_planned_on_one_number_leaves_a_row_recorded_active_on_another`); `services/execution/tests/test_reservation_wide_allocation_check.py` (`test_a_reconcile_that_raised_between_switches_leaks_no_allocation_on_redelivery`, `test_a_teardown_that_raised_between_switches_leaks_no_allocation_on_redelivery`, `test_a_teardown_with_no_l2_rows_left_still_releases_the_leaked_allocation`, `test_the_check_releases_exactly_when_the_condition_holds`, `test_a_failed_join_committed_after_the_candidate_read_keeps_the_allocation`, `test_the_per_pass_release_ignores_failed_joins_as_before`, `test_a_live_claim_on_a_failed_join_keeps_allocations_of_a_frozen_reservation`, `test_an_expired_claim_holds_nothing_on_a_frozen_reservation`, `test_a_failed_release_row_holds_its_own_allocation_and_no_other`, `test_a_released_row_naming_the_allocation_holds_nothing`, `test_the_no_delta_check_runs_before_the_define_step`, `test_a_retry_pass_that_raised_between_switches_on_a_frozen_reservation_leaks_nothing`, `test_a_retry_pass_on_a_live_reservation_does_not_run_the_check`, `test_a_claimed_release_row_holds_nothing_on_a_frozen_reservation`, `test_a_held_build_ending_after_the_teardown_releases_the_other_allocations`, `test_the_candidates_are_the_reservations_own_orphans_oldest_first`, `test_a_failed_candidate_read_releases_nothing`, `test_a_failed_join_in_the_same_pass_keeps_the_leaked_allocation_until_it_is_built`, `test_a_redelivered_wiring_changed_leaves_no_memberless_allocation`); `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` (`test_a_join_committed_between_the_candidate_read_and_the_update_keeps_the_allocation`, `test_the_check_reads_its_own_reservation_on_a_used_ledger`, `test_a_failed_join_of_a_frozen_reservation_does_not_hold_and_of_a_live_one_does`, `test_a_failed_join_committed_while_the_release_waits_on_the_row_lock_is_seen`, `test_a_first_join_in_flight_loses_to_the_check_and_is_undone`, `test_a_first_join_holding_its_lock_makes_the_check_wait_and_lose`, `test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check`, `test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight`, `test_a_live_reservation_keeps_another_allocation_while_its_row_owes_a_removal`); `services/execution/tests/test_l2_ledger_predicates.py` (`test_settling_refuses_two_owing_rows_and_leaves_nothing_for_the_next_commit`)
 - **WIRE-ORDER-1.** `stamp_last_applied` inserts the wiring state row or raises its
-  version; it never lowers the version and never clears `frozen`, including when it loses
-  an insert race. \
+  version in one statement, a compare-and-swap (`INSERT ... ON CONFLICT DO UPDATE ...
+  WHERE` the stored version is null or lower, issue #2107) decided by the database
+  against the committed row, so two writers in either order leave the higher version;
+  it never lowers the version and never touches `frozen` or `frozen_at`. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`stamp_last_applied`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_stamp_last_applied_inserts_row_when_absent`, `test_stamp_last_applied_advances_existing_row`, `test_stamp_last_applied_never_regresses`, `test_stamp_last_applied_loses_race_does_not_regress_a_higher_winner_value`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_stamp_last_applied_inserts_row_when_absent`, `test_stamp_last_applied_advances_existing_row`, `test_stamp_last_applied_never_regresses`, `test_stamp_last_applied_advances_a_row_another_session_inserted`, `test_stamp_last_applied_sets_a_row_whose_marker_is_null`, `test_stamp_last_applied_keeps_frozen_and_frozen_at`, `test_stamp_last_applied_does_not_lower_a_higher_value_another_session_wrote`); `services/execution/tests/test_wiring_lag_sweep_live_pg.py` (`test_two_stamp_writers_leave_the_higher_version`)
 - **WIRE-FREEZE-1.** `freeze_reservation_wiring` sets `frozen` true, inserting the row if
   absent (an insert race flips the winner's row); no code sets it back to false. Since
   #1501 it also sets `frozen_at` to the current time, only on the transition to frozen
@@ -1023,7 +1030,13 @@ for an operator.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`process_reservation_message`, `NATS_NAK_BACKOFF_SECONDS`); `services/common/herd_common/jetstream.py` (`nak_delay`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_process_message_transient_error_naks_below_max_deliver`, `test_process_message_transient_error_first_delivery_uses_first_schedule_entry`, `test_process_message_transient_error_third_delivery_uses_third_schedule_entry`); `services/common/tests/test_jetstream.py` (`test_nak_delay_clamps_num_delivered_past_schedule_length`); `services/execution/tests/test_nats_consumer_delivery_policy.py` (`test_a_transient_failure_without_a_delivery_count_waits_the_first_delay`)
 - **WIRE-CONSUME-11.** At the fifth delivery a failing message is dead-lettered and acked,
-  logged `nats_dlq_exhausted`. \
+  logged `nats_dlq_exhausted`. Where at least one execution replica runs the wiring
+  retry channel (`WIRING_RETRY_ENABLED` true, the default), a dead-lettered
+  `reservation.wiring_changed` needs no replay: the wiring lag sweep, which runs only
+  there, applies the reservation's newest fork version once it has been stored longer
+  than the redelivery window and the upstream answers (WIRE-LAG-1 to WIRE-LAG-4, issue
+  #2107). With the channel off on every replica no sweep runs, and the version waits
+  for a replay or the reservation's next save. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`process_reservation_message`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_process_message_at_max_deliver_routes_to_dlq_and_acks`); `services/execution/tests/test_nats_consumer_delivery_policy.py` (`test_a_failing_message_is_naked_to_the_fourth_delivery_and_dead_lettered_at_the_fifth`)
 - **WIRE-CONSUME-12.** A failed dead-letter publish is logged and the message is still
@@ -2800,19 +2813,22 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
   answers too, not from the ledger alone, so a pass whose fork read cabling answers but
   whose protected-port read it does not (a cabling older than the route, or the route
   failing) removes nothing either. The event is delivered again after 1, 5, 15, and 60
-  seconds and dead-lettered at the fifth delivery (WIRE-CONSUME-10, WIRE-CONSUME-11);
-  after that the next pass of the reservation (a save, or a version gap that forces a
-  full reconcile) or a replay of the dead letter applies it. Until one of those or the
-  terminal teardown runs, nothing performs the pass's deferred removals: the retry
-  channels select only FAILED rows, and the rows those removals would release are still
-  `ACTIVE`, so the reservation keeps the removed link wired and its Wiring tab shows it
-  live, while cabling, which counts a port as claimed only while an active fork's
-  connection names it, already lets another reservation claim the freed ports. The same
-  holds when the fork read itself fails (issue #2107). The terminal teardown never
-  reads, so an ending reservation's removals never wait (WIRE-PROT-6). A failed read is
-  not remembered. \
+  seconds and dead-lettered at the fifth delivery (WIRE-CONSUME-10, WIRE-CONSUME-11).
+  The retry channels do not perform the deferred removals (they select only FAILED
+  rows, and the rows those removals would release are still `ACTIVE`); since issue
+  #2107 the wiring lag sweep does, where at least one replica runs the retry channel
+  (WIRE-LAG-1): once the version has been stored longer than the redelivery window
+  (231 seconds at the defaults) and the reads answer again, its next tick runs the full
+  reconcile, with no save or replay (WIRE-LAG-1 to WIRE-LAG-4). The same holds when the
+  fork read itself fails. With the channel off on every replica the removals wait for a
+  replay or the next save. Until then the reservation keeps the
+  removed link wired and its Wiring tab shows it live, while cabling, which counts a
+  port as claimed only while an active fork's connection names it, already lets another
+  reservation claim the freed ports (section 8.17, out of scope). The terminal teardown
+  never reads, so an ending reservation's removals never wait (WIRE-PROT-6). A failed
+  read is not remembered. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `_protected_ports_body`, `ProtectedPortsUnavailable`, `get_protected_ports`) \
-  Pinned by: `services/execution/tests/test_protected_ports.py` (`test_any_status_but_200_fails_closed`, `test_a_transport_error_fails_closed`, `test_a_body_that_does_not_match_the_contract_fails_closed`, `test_one_failed_batch_fails_the_whole_read`, `test_the_reader_fails_closed_on_an_answer_missing_a_device`, `test_the_reader_remembers_nothing_from_a_failed_read`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_cabling_outage_defers_the_pass_before_any_driver_call`, `test_a_cabling_outage_releases_nothing_that_is_live`, `test_the_membership_walk_fails_closed_when_cabling_gives_no_answer`)
+  Pinned by: `services/execution/tests/test_protected_ports.py` (`test_any_status_but_200_fails_closed`, `test_a_transport_error_fails_closed`, `test_a_body_that_does_not_match_the_contract_fails_closed`, `test_one_failed_batch_fails_the_whole_read`, `test_the_reader_fails_closed_on_an_answer_missing_a_device`, `test_the_reader_remembers_nothing_from_a_failed_read`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_cabling_outage_defers_the_pass_before_any_driver_call`, `test_a_cabling_outage_releases_nothing_that_is_live`, `test_the_membership_walk_fails_closed_when_cabling_gives_no_answer`); `services/execution/tests/test_wiring_lag_sweep.py` (`test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answers`)
 - **WIRE-PROT-3.** A protected port is never a VLAN member of a reservation, whatever
   device is at the far end of its hop (BB-PROT-2): the membership walk leaves it out, so
   no join is planned for it, while an ordinary port beside it joins as before. \
@@ -2917,6 +2933,129 @@ port that stops being shared mid-pass joins nothing until the next pass. Closing
 window is cabling's: refuse to make a chain shared while an active fork's wire names
 one of its ports, under the same keys a fork save takes (BB-PATH-6).
 
+### 8.17 Applying a fork change whose pass was lost
+
+**What it does.** When a fork save's wiring pass could not run (an upstream did not
+answer and the event was dead-lettered, or the event never arrived), execution notices
+on its own that the switches are behind the fork and brings them in line once the
+upstream answers again, with no save, replay, or operator step (issue #2107).
+
+**Surfaces.** `run_wiring_lag_sweep`, `lag_due`, `redelivery_window_seconds`, and
+`fetch_live_forks` in `services/execution/app/services/wiring_lag_sweep.py`, run from
+`run_wiring_retry_loop` in `services/execution/app/services/wiring_retry_service.py`;
+`reconcile_lagging_wiring`, `handle_wiring_changed`, `wiring_pass_slot`, and
+`wiring_pass_running` in `services/execution/app/services/nats_consumer.py`; cabling's
+`GET /internal/forks` (`topology.md`, TOPO-LISTF-1); `session_lock`,
+`session_try_lock`, and `session_unlock` in
+`services/common/herd_common/advisory_lock.py`.
+
+**Rules.**
+
+- **WIRE-LAG-1.** After every retry tick, healthy or not, the retry loop runs one sweep
+  (so only where `WIRING_RETRY_ENABLED` is true, WIRE-RETRY-18). The sweep walks
+  cabling's active-fork listing to its end, 1,000 forks a request and at most
+  `LIST_WALK_MAX_PAGES` pages, and reads `reservation_wiring_state` for the listed
+  reservations, 1,000 a statement. A reservation's lag is due exactly when its wiring is
+  not frozen, its `last_applied_fork_version` is missing (no row, or a row with no
+  version) or below the listed `latest_fork_version`, and the listed `latest_saved_at`
+  is more than the redelivery window before the sweep's clock. The window is the nak
+  delays of deliveries 1 to `NATS_MAX_DELIVER` - 1 plus `NATS_MAX_DELIVER` times
+  `NATS_ACK_WAIT_SECONDS`: 231 seconds at the defaults. An entry with no
+  `latest_saved_at` (null, or a cabling older than #2107 that sends no such key) is
+  never due. So a lab with no lag costs one listing request per 1,000 live forks and one
+  state read per 1,000 of them each tick, and nothing more. \
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_loop`); `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`, `fetch_live_forks`, `read_applied_states`, `lag_due`, `redelivery_window_seconds`, `ACTIVE_FORKS_PAGE`, `STATE_READ_CHUNK`) \
+  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_the_window_is_the_consumers_redelivery_delays_plus_five_ack_waits`, `test_the_lag_decision`, `test_a_fork_whose_stored_time_is_unknown_is_never_due`, `test_a_lag_inside_the_window_is_left_to_the_consumer_and_reconciled_after_it`, `test_applied_frozen_and_untimed_reservations_are_never_reconciled`, `test_many_live_reservations_with_no_lag_cost_one_listing_and_one_state_read_per_1000`); `services/execution/tests/test_wiring_retry_service.py` (`test_loop_runs_the_lag_sweep_after_every_tick_and_its_failure_changes_no_backoff`, `test_loop_ends_on_a_cancellation_raised_inside_the_lag_sweep`)
+- **WIRE-LAG-2.** A due reservation is reconciled by the consumer's own path, never a
+  second version of it (`reconcile_lagging_wiring`): holding the reservation's pass slot
+  (WIRE-LAG-4), the corroboration gate of WIRE-GATE-1 for a
+  `reservation.wiring_changed` (reservations must answer `ACTIVE`), then the handler's
+  pass for a delta-less event at the listed version, so the frozen and version checks
+  (WIRE-ORDER-3), the full reconcile of every layer (WIRE-ORDER-4 to WIRE-ORDER-10,
+  with the protected-port read of WIRE-PROT-1), and the stamp are the consumer's. Each reservation whose pass applied (the handler
+  stamped the version) gets one INFO line with the action `wiring_lag_reconciled` and
+  only `reservation_id`, `fork_version`, and `last_applied` (the version read before
+  the pass, null when none). A pass that found the version already stamped or the
+  wiring frozen logs nothing and is counted `already_applied`. The sweep never
+  publishes to, reads, or acknowledges the dead-letter stream. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`reconcile_lagging_wiring`, `_apply_wiring_changed`, `WIRING_PASS_APPLIED`, `WIRING_PASS_UNVERIFIED`); `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`) \
+  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slot`, `test_a_reservation_reservations_does_not_call_active_is_not_reconciled`, `test_one_info_line_per_recovered_reservation_with_ids_only`, `test_an_outcome_that_applied_nothing_logs_no_recovery`, `test_a_dead_lettered_removal_is_applied_by_the_sweep_once_cabling_answers`)
+- **WIRE-LAG-3.** At most `LAG_RECONCILES_PER_TICK` (5) due reservations are tried per
+  tick, one after another: those never tried at their current version first, oldest
+  `latest_saved_at` first, then the least recently tried. Each is tried on its own, so
+  an exception one raises never stops the others (a cancellation ends the sweep). A listing that gives no usable answer (a
+  transport error, any status but 200, a body or entry it cannot use, a walk the page
+  bound cut) ends the tick before any state read, logged at DEBUG only; a
+  `latest_saved_at` with no offset is read as UTC, and the walk stops at the listing's
+  `total`. A reconcile
+  that raises `TransientUpstreamError` (an upstream still down) is logged at DEBUG,
+  changes nothing (WIRE-ORDER-6, WIRE-ORDER-10), and is tried again at the next tick.
+  Any other exception (a `PermanentEventError` such as an exhausted VLAN pool, or a
+  bug) is logged at WARNING with the action `wiring_lag_reconcile_failed`, the
+  reservation, the version, the exception's class name, the failure count, and the
+  wait; the reservation then waits the retry interval times 2 to the power of its
+  failures less one, capped at one hour, and is counted `waiting` meanwhile. A
+  reservation reservations does not corroborate waits the same way, with no log above
+  DEBUG. A reservation whose pass slot another pass holds (WIRE-LAG-4) is counted
+  `busy`, not tried, and keeps its count and wait. A new fork version starts its count
+  afresh, and a reservation no longer lagging is forgotten. This memory is per process: each replica keeps its own, and a restart
+  starts it empty, which changes when a lag is due not at all (that comes from cabling)
+  and gives a failing reservation one early try. \
+  Enforced in: `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`, `_sweep_one`, `LagSweepMemory`, `LAG_RECONCILES_PER_TICK`, `LAG_BACKOFF_CAP_SECONDS`) \
+  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_at_most_five_a_tick_oldest_first_then_the_least_recently_tried`, `test_a_reservation_that_raises_never_stops_the_others_and_backs_off`, `test_a_permanent_failure_backs_off_up_to_one_hour_and_never_loops_hot`, `test_a_transient_failure_is_retried_at_the_next_tick_quietly`, `test_a_listing_with_no_answer_does_nothing_quietly`, `test_the_sweep_does_nothing_while_cabling_still_fails_and_applies_at_the_first_answer`, `test_many_lagging_reservations_cost_at_most_five_reconciles_a_tick`, `test_an_unverified_reservation_backs_off_like_a_failure`, `test_a_reservation_no_longer_lagging_is_forgotten`, `test_a_reservation_whose_pass_slot_is_taken_elsewhere_is_left_and_not_counted_tried`, `test_a_stored_time_without_a_zone_is_read_as_utc`, `test_a_malformed_listing_entry_makes_the_listing_unusable`, `test_the_walk_stops_at_the_total_when_it_is_a_multiple_of_the_page`)
+- **WIRE-LAG-4.** While each pass's lock connection stays open, no two wiring_changed
+  passes of one reservation run at once, on one replica or across replicas, whether each
+  is the consumer's or the sweep's. Every pass
+  holds the reservation's pass slot (`wiring_pass_slot`) from its frozen and version
+  read to its stamp: first a per-reservation in-process lock, then a session-level
+  Postgres advisory lock keyed on `herd-execution-wiring-pass:` and the reservation id,
+  taken on a pooled connection of its own in AUTOCOMMIT mode, so no database transaction
+  stays open across the pass's driver and HTTP calls; the pass holds that one idle
+  connection for as long as it runs and opens others for its reads, so execution needs
+  `DB_POOL_SIZE` + `DB_MAX_OVERFLOW` of at least 3 (the consumer's pass and the sweep's
+  can each hold one lock connection at a time, and each needs one more to read); below
+  that a pass waits for a connection until the pool times out, the consumer naks until
+  the message is dead-lettered, and the sweep backs off. The consumer waits for the slot
+  (`handle_wiring_changed`). The sweep never waits: a reservation whose in-process lock
+  is taken is skipped before anything is read, and `reconcile_lagging_wiring` tries the
+  slot before its corroboration read and answers `WIRING_PASS_BUSY` when either lock is
+  taken (counted `busy`, nothing read or driven). So a later pass reads cabling's intent
+  and the ledger only after an earlier one stamped: a consumer pass of a newer save that
+  arrives during the sweep's pass applies its version on top of it, and a sweep that
+  arrives during a consumer pass leaves the reservation to it; a pass that ran since the
+  listing read makes the sweep's a version no-op. If taking or releasing the advisory
+  lock raises (a cancellation included), the connection is invalidated rather than
+  returned to the pool; closing it releases the lock. If the lock's connection is lost
+  while a pass runs (a Postgres restart or failover, a network drop, a terminated
+  backend, or `idle_session_timeout`), Postgres releases the session lock and the pass
+  does not notice: another pass of the reservation can enter while the first one still
+  runs, and the first fails at its unlock (the consumer naks; the sweep counts it
+  `failed` and backs off). For that overlap the two passes can interleave as before
+  this rule, so a pass working from older intent can undo a newer build; the stamp
+  still only rises (WIRE-ORDER-1). A frozen reservation is never due;
+  a freeze that lands while the sweep's pass runs meets the handler's frozen check and
+  the record-time freeze checks (WIRE-LEDGER-4) exactly as it meets the consumer's. The
+  retry channels and the terminal teardown take no pass slot and meet the sweep's pass
+  exactly as they meet the consumer's (the claims and parks of sections 8.11 and 8.14).
+  On a database that is not Postgres the advisory lock is a no-op. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`wiring_pass_slot`, `_replica_pass_lock`, `_wiring_pass_lock`, `wiring_pass_running`, `handle_wiring_changed`, `reconcile_lagging_wiring`, `WIRING_PASS_LOCK_PREFIX`, `WIRING_PASS_BUSY`); `services/execution/app/services/wiring_lag_sweep.py` (`_sweep_one`) \
+  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_a_reservation_whose_pass_is_running_here_is_left_to_that_pass`, `test_a_taken_pass_slot_answers_busy_with_nothing_read`, `test_the_consumers_pass_waits_for_the_slot_and_runs_in_it`, `test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slot`); `services/execution/tests/test_wiring_lag_sweep_live_pg.py` (`test_a_consumer_pass_inside_the_sweeps_pass_waits_and_then_applies_on_top`, `test_a_sweep_that_finds_the_consumers_pass_running_leaves_the_reservation_to_it`, `test_two_replicas_sweeps_never_reconcile_one_reservation_at_once`, `test_another_replicas_consumer_pass_waits_for_the_sweeps_pass_and_keeps_its_build`, `test_a_sweep_leaves_a_reservation_whose_pass_runs_on_another_replica`)
+
+**Out of scope.** Keeping a removed connection's port claim in cabling until execution
+has applied the pass (option 3 of issue #2107, not built): during the redelivery window
+and until the sweep runs, cabling still lets another reservation claim the freed ports.
+
+**Known window.** The lag is measured on execution's clock against cabling's stored
+time, so a clock difference between the two moves the window by that difference.
+`latest_saved_at` is the time cabling's save transaction started, not its commit, so
+the window starts early by as long as the save itself ran. The consumer takes one
+`herd.reservations.*` message at a time, so a consumer that waits for the pass slot
+holds up every reservation event on its replica (provisioning on activation and the
+terminal teardown included), not only wiring messages, for as long as the pass it waits
+on runs; the heartbeat keeps the waiting message in progress, so the wait causes no
+redelivery and sends nothing to the DLQ. The serialization of WIRE-LAG-4 holds only
+while each pass's lock connection stays open (see that rule for a lost connection).
+
 ## 9. Errors
 
 Only the internal routes and the admin re-drive return HTTP errors. The consumer returns nothing to a
@@ -2989,10 +3128,10 @@ of one hour for an unchanged line (WIRE-RETRY-25).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
-| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, and `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
+| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path), `test_wiring_lag_sweep.py` (the lag sweep's decision, order, back-off, cost, and a dead-lettered pass recovered through the real consumer); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
+| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py`, and `services/execution/tests/test_wiring_lag_sweep_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
-| Stress and load | None | No load test drives fork saves, wiring retries, or teardown; `tests/load/locustfile.py` covers reservations and topology validation only |
+| Stress and load | `services/execution/tests/test_wiring_lag_sweep.py` (the two cost tests: 2,500 live reservations with no lag, 1,500 with 150 lagging, counting requests and state reads) | No load test drives fork saves, wiring retries, or teardown on a stack; `tests/load/locustfile.py` covers reservations and topology validation only |
 | Browser end-to-end | `tests/e2e/test_reservation_wiring.py`, `test_wiring_failed_row_playwright.py`, `test_wiring_layered_playwright.py`, `test_l3_routing_playwright.py` | Run nightly and in the gates, not per pull request |
 
 Not run for this document: nothing was checked against a running stack. The
