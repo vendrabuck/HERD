@@ -18,6 +18,7 @@ against a real stack is the functional and integration level (the PR shows it).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -628,6 +629,26 @@ def test_an_unknown_piece_is_refused_before_anything_is_sent():
         "held-port, notifications, purpose-queue, reservation-detail, reservation-variety, "
         "sample-gear, story-topologies"
     )
+
+
+SPEC_DIR = Path(__file__).resolve().parents[2] / "scripts" / "manual_shot_specs"
+
+
+@pytest.mark.parametrize("piece", manual.STORY, ids=[p.name for p in manual.STORY])
+def test_every_figure_a_piece_names_has_a_spec(piece):
+    # The run prints these ids; one with no spec misleads whoever reads the log.
+    for figure in piece.figures:
+        page, _, name = figure.partition("/")
+        found = (
+            list((SPEC_DIR / page).glob("*.toml"))
+            if name == "*"
+            else [SPEC_DIR / page / f"{name}.toml"]
+        )
+        assert found and all(f.is_file() for f in found), figure
+
+
+def test_held_port_runs_last_so_its_stop_skips_no_piece():
+    assert manual.STORY[-1].name == "held-port"
 
 
 def test_the_cli_offers_each_piece_by_name():

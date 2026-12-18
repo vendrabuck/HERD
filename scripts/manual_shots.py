@@ -44,16 +44,19 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
 - `css`: a style sheet added after the steps, before anything is measured; for chrome
   only (a flat backdrop behind a dialog), never to change what the product shows.
 - `[[steps]]`: steps that reach the state, in order; none may save (the request guard
-  below fails a figure whose page tried). `action` is one of
+  below fails a figure whose page tried), save the one refused request of
+  `expect_refused`. `action` is one of
   `click` (`selector`; with `until`, click again, at most `max` times, default 10,
   until the `until` selector matches, the way to page through a list; with
   `modifiers`, a list of distinct keys from Alt, Control, Meta, and Shift, held down
   during each click: the topology canvas adds a node to the selection on a Control
   click in headless Chromium on Linux, Meta on macOS), `hover` (`selector`), `expect`
   (`selector`: wait until it is visible; the way a spec states the seeded state it
-  needs), `goto` (`route`), `press` (`key`), `fill` (`selector`, `text`: replace the
-  field's value with the text), `select` (`selector`, `option`: choose the option of a
-  `<select>` whose value or label is `option`), `drag` (`selector`, the element the
+  needs; `proves_refusal = true` marks the read that shows the cause of the refusal
+  `expect_refused` names, see there), `goto` (`route`), `press` (`key`), `fill`
+  (`selector`, `text`: replace the field's value with the text), `select`
+  (`selector`, `option`: choose the option of a `<select>` whose value or label is
+  `option`), `drag` (`selector`, the element the
   drag starts on, at its centre; `to`, a selector whose element's centre is the drop
   point, or with `offset`, `[x, y]` CSS px, the point that far from that element's top
   left; `offset` alone drops that far from the start; at least one of the two; both
@@ -93,7 +96,15 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   a path of REFUSED_POSTS exactly as written there (`{id}` included), each once: a
   request that writes when the stack accepts it, which the figure's page must send
   and the stack must refuse. It is the one way a capture sends a write that is not
-  on the allowlists below, and it changes nothing for any other spec or request.
+  on the allowlists below, and it changes nothing for any other spec or request. The
+  rule that goes with it: such a spec first proves by a read that the refusal's cause
+  is present, so a stack where the cause is gone fails the figure before anything is
+  sent. The tool enforces the order: the spec must mark one `expect` step
+  `proves_refusal = true` (a spec without `expect_refused` may not), and the guard
+  aborts the request unsent until that step has passed in the figure. Whether the
+  marked read really shows the cause, the tool cannot know; the spec's reviewer checks
+  it. What the read cannot catch is a cause that goes in the seconds between it and
+  the request.
 
 What a run does with a figure: it opens the route as the spec's user, runs the steps,
 adds the css, waits for the network and the fonts to settle, and measures the clip and
@@ -105,10 +116,12 @@ selector, and the run goes on to the next figure: that is the drift alarm the mo
 never had. It is an alarm for a missing state or element only: check mode compares
 neither the image nor the pins' positions with what is committed.
 
-A capture never changes the stack's data: the only writes it may send are the sign-in
-and the token refresh, which open and renew its session. The browser's requests pass a
-guard (`is_allowed_request`, `make_guard`): GET, HEAD, and OPTIONS go through, and of
-the rest only these POSTs to the stack's own origin (its scheme, host, and port) do:
+A capture never changes the stack's data, save its session: the sign-in and the token
+refresh are the only writes a capture sends that the stack accepts, and they only open
+and renew its session; the one other write it may send must be refused
+(`expect_refused`, below). The browser's requests pass a guard (`is_allowed_request`,
+`make_guard`): GET, HEAD, and OPTIONS go through, and of the rest only these POSTs to
+the stack's own origin (its scheme, host, and port) do:
 
 - the sign-in (`/api/auth/login`) and the token refresh (`/api/auth/refresh`), at
   exactly that path and with no query string, as the frontend sends them;
@@ -127,10 +140,12 @@ in `expect_refused` (`refused_post_path`: the stack's own origin, no query, the 
 with `{id}` one canonical lowercase UUID) is sent by the guard once a figure, and its
 answer reaches the page only when it is the refusal status REFUSED_POSTS names; the
 service code behind each entry was read and writes nothing on that refusal, and a
-`make seed-manual` piece holds the state that makes the refusal certain. Any other
-answer is aborted and fails the figure saying the stack may have changed (the tool
-cannot unsend it, so the stack is rebuilt and reseeded), and so does a second send,
-and a figure whose page never sent it fails too (`refuse_unsent`).
+`make seed-manual` piece holds the state that makes the refusal certain. The guard
+sends it only after the spec's `proves_refusal` read passed in the figure (before
+that it is aborted unsent and fails the figure). Any other answer is aborted and fails
+the figure saying the stack may have changed (the tool cannot unsend it, so the stack
+is reseeded with `make seed-manual` before the next capture), and so does a second
+send, and a figure whose page never sent it fails too (`refuse_unsent`).
 
 Paths and queries are compared character for character as the browser sends them,
 never decoded, so a request that differs from an allowed one by a prefix, a suffix, a
@@ -186,7 +201,7 @@ import re
 import sys
 import time
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -235,7 +250,11 @@ ACTIONS = {
     "drag": ("selector",),
     "upload": ("selector", "file"),
 }
-OPTIONAL_KEYS = {"click": ("until", "max", "modifiers"), "drag": ("to", "offset")}
+OPTIONAL_KEYS = {
+    "click": ("until", "max", "modifiers"),
+    "drag": ("to", "offset"),
+    "expect": ("proves_refusal",),
+}
 STEP_KEYS = {
     "action",
     "selector",
@@ -249,6 +268,7 @@ STEP_KEYS = {
     "to",
     "offset",
     "file",
+    "proves_refusal",
 }
 # The keys a click may hold down (Playwright's names).
 MODIFIERS = ("Alt", "Control", "Meta", "Shift")
@@ -306,8 +326,9 @@ DRY_RUN_POSTS = {
 # the allowlists above). Each maps a path, in which `{id}` stands for one canonical
 # lowercase UUID, to the one status its refusal answers. The guard sends such a POST
 # only for a figure whose spec names it, to the stack's own origin, with no query, at
-# most once a figure; it hands the answer to the page only when the status is this
-# one, and otherwise aborts it and fails the figure, saying the stack may have changed.
+# most once a figure, and only after the spec's `proves_refusal` read passed; it hands
+# the answer to the page only when the status is this one, and otherwise aborts it and
+# fails the figure, saying the stack may have changed.
 # Every other spec, and every other request, finds it blocked as before. A route goes
 # here only when its refusal path was read and writes nothing, and a `make seed-manual`
 # piece holds the state that makes the refusal certain:
@@ -319,7 +340,9 @@ DRY_RUN_POSTS = {
 #   reconcile, before `commit_fork_with_new_version` commits, and its session is never
 #   committed on that path, so the draft canvas it set and the port locks are rolled
 #   back. The held-port piece's "Trunk add-on" booking draws a line whose only path
-#   runs over a trunk another booking's fork holds.
+#   runs over a trunk another booking's fork holds. The spec's proving read is the
+#   "Failover rehearsal" booking's Wiring tab saying its ports are in use by other
+#   active bookings: that booking needs the same trunk, so some ACTIVE fork holds it.
 REFUSED_POSTS = {
     "/api/reservations/{id}/fork/save": 409,
 }
@@ -382,6 +405,9 @@ class Step:
     to: str | None = None
     offset: tuple[int, int] | None = None
     file: Path | None = None
+    # An `expect` step's `proves_refusal`: the read that shows the cause of the refusal
+    # the spec's `expect_refused` names (see `parse_spec`).
+    proves_refusal: bool = False
 
 
 @dataclass(frozen=True)
@@ -531,6 +557,8 @@ def _parse_step(where: str, i: int, data: object, folder: Path) -> Step:
         raise SpecError(f'{label}: "max" must be a whole number from 1 to 100')
     if action == "drag" and "to" not in data and "offset" not in data:
         raise SpecError(f'{label}: needs "to", "offset", or both')
+    if "proves_refusal" in data and data["proves_refusal"] is not True:
+        raise SpecError(f'{label}: "proves_refusal" must be true (or left out)')
     for key in ("selector", "until", "key", "text", "option", "to", "file"):
         if key in data:
             _text(label, data, key)
@@ -547,6 +575,7 @@ def _parse_step(where: str, i: int, data: object, folder: Path) -> Step:
         to=data.get("to"),
         offset=_offset(label, data["offset"]) if "offset" in data else None,
         file=_upload_file(label, data["file"], folder) if "file" in data else None,
+        proves_refusal="proves_refusal" in data,
     )
 
 
@@ -716,6 +745,16 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
         if pin.n in seen:
             raise SpecError(f"{where}: pin number {pin.n} appears twice")
         seen.add(pin.n)
+    expect_refused = parse_expect_refused(where, data.get("expect_refused", []))
+    proving = any(s.proves_refusal for s in steps)
+    if expect_refused and not proving:
+        raise SpecError(
+            f'{where}: a spec with "expect_refused" needs an expect step with '
+            "proves_refusal = true, the read that shows the refusal's cause is present "
+            "before the step that sends the request"
+        )
+    if proving and not expect_refused:
+        raise SpecError(f'{where}: "proves_refusal" applies only to a spec with "expect_refused"')
     return FigureSpec(
         id=figure_id,
         page=page,
@@ -734,7 +773,7 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
         steps=steps,
         pins=tuple(sorted(pins, key=lambda p: p.n)),
         tolerate_blocked=parse_tolerated(where, data.get("tolerate_blocked", [])),
-        expect_refused=parse_expect_refused(where, data.get("expect_refused", [])),
+        expect_refused=expect_refused,
     )
 
 
@@ -1140,6 +1179,7 @@ def make_guard(
     base_url: str,
     expect_refused: tuple[str, ...] = (),
     refused: list[tuple[str, int]] | None = None,
+    proven: Callable[[], bool] = lambda: False,
 ):
     """The browser context's route handler.
 
@@ -1153,10 +1193,11 @@ def make_guard(
     request and not recorded.
 
     A POST that is one of `expect_refused` (`refused_post_path`, the spec's
-    REFUSED_POSTS paths) is sent by the guard the same way, once a figure: its path and
-    status are appended to `refused`, and its answer reaches the page only when the
-    status is the refusal REFUSED_POSTS names; any other answer is aborted and recorded,
-    and so is a second send."""
+    REFUSED_POSTS paths) is sent by the guard the same way, once a figure, and only after
+    `proven()` holds (the spec's `proves_refusal` read passed; before it, the request
+    is aborted unsent and recorded): its path and status are appended to `refused`, and
+    its answer reaches the page only when the status is the refusal REFUSED_POSTS names;
+    any other answer is aborted and recorded, and so is a second send."""
     sent = refused if refused is not None else []
 
     def guard(route, request) -> None:
@@ -1168,6 +1209,17 @@ def make_guard(
             return
         path = refused_post_path(method, request.url, base_url, expect_refused)
         if path is not None:
+            if not proven():
+                blocked.append(
+                    Blocked(
+                        method,
+                        request.url,
+                        "not sent: the page sent it before the spec's proves_refusal read "
+                        "passed, and that read must first show the refusal's cause",
+                    )
+                )
+                route.abort()
+                return
             if any(p == path for p, _ in sent):
                 blocked.append(
                     Blocked(
@@ -1192,8 +1244,8 @@ def make_guard(
                         method,
                         request.url,
                         f"answered {response.status} where the stack must refuse it with "
-                        f"{REFUSED_POSTS[path]}; the stack may have changed, so rebuild and "
-                        "reseed it before the next capture",
+                        f"{REFUSED_POSTS[path]}; the stack may have changed, so reseed it "
+                        "(make seed-manual) before the next capture",
                     )
                 )
                 route.abort()
@@ -1371,7 +1423,10 @@ class _Run:
         )
         blocked: list[Blocked] = []
         self.refused: list[tuple[str, int]] = []
-        guard = make_guard(blocked, self.base_url, spec.expect_refused, self.refused)
+        self.proven = False
+        guard = make_guard(
+            blocked, self.base_url, spec.expect_refused, self.refused, lambda: self.proven
+        )
         context.route("**/*", guard)
         return context, blocked
 
@@ -1529,6 +1584,8 @@ class _Run:
                     f"{what}: the state is not reached: nothing visible matches "
                     f"{step.selector} within {self.STEP_TIMEOUT_MS // 1000} s"
                 ) from None
+            if step.proves_refusal:
+                self.proven = True
         elif step.action == "hover":
             self._one(page, step.selector, what).hover()
         elif step.action == "fill":

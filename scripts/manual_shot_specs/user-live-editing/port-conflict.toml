@@ -7,6 +7,14 @@
 # REFUSED_POSTS): the stack refuses it with 409 and writes nothing; any other answer
 # fails the figure. Opening the editor sends no write (PR #2099). The window's dates
 # change between captures.
+# First a read proves the refusal's cause is there (`proves_refusal`; the tool sends
+# the commit only after it passed): user5's "Failover rehearsal over the transit trunk"
+# needs the same trunk, and its Wiring tab says its ports are in use by other active
+# bookings, so an ACTIVE fork holds the trunk now. When the trunk is free, the figure
+# fails at that read and sends nothing. What the read cannot catch: the trunk freed in
+# the seconds between the read and the commit, and a holder that is this same booking
+# (its line committed once, which was itself a failed figure); `make seed-manual`
+# books the booking again in that case.
 expect_refused = ["POST /api/reservations/{id}/fork/save"]
 alt = "The Ports already claimed dialog: the server's sentence, the note that the drawing is kept on the canvas, two rows each naming a port on a transit switch and the booking that holds it by its owner's name and window, and the Back to editing button."
 user = "user5"
@@ -15,6 +23,23 @@ clip = 'role=dialog[name="Ports already claimed" s]'
 viewport = [1280, 900]
 margin = [28, 64, 28, 64]
 css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Failover rehearsal over the transit trunk$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=dialog[name="Reservation" s] >> role=button[name="Wiring" s]'
+
+[[steps]]
+action = "expect"
+selector = '[data-testid="wiring-refusal-detail"]:has-text("ports this wiring needs are in use by other active bookings")'
+proves_refusal = true
+
+[[steps]]
+action = "press"
+key = "Escape"
 
 [[steps]]
 action = "click"

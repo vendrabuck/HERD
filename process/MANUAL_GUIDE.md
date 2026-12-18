@@ -219,18 +219,28 @@ Adding or converting a figure, end to end:
    for a spec that names it in `expect_refused`, once a figure. Today that is only the
    fork save, `POST /api/reservations/{id}/fork/save`, refused 409, for the
    port-conflict dialog: the `held-port` seed piece draws a line on a booking's draft
-   whose only path runs over a trunk another booking holds. The answer reaches the page
-   only when it is that refusal; any other answer fails the figure, and since the tool
-   cannot unsend a write the stack accepted, the stack is then rebuilt and reseeded
-   before the next capture. A route joins the list only with, in its comment, where the
+   whose only path runs over a trunk another booking holds. A spec that uses
+   `expect_refused` must first prove by a read that the refusal's cause is present, so
+   a stack where the cause is gone fails the figure before anything is sent: for the
+   port-conflict dialog, the "Failover rehearsal" booking's Wiring tab saying its ports
+   are in use by other active bookings, which means an ACTIVE fork holds the trunk. The
+   tool enforces the order: the spec marks that read `proves_refusal = true` on an
+   `expect` step (a spec with `expect_refused` and no such step is refused when read),
+   and the guard aborts the request unsent until that step has passed. Whether the read
+   really shows the cause, the tool cannot know; the reviewer of the spec checks it.
+   What the read cannot catch is the cause going in the seconds between it and the
+   request. The answer reaches the page only when it is that refusal; any other answer
+   fails the figure, and since the tool cannot unsend a write the stack accepted, the
+   stack is then reseeded (`make seed-manual`, which books such a booking again) before
+   the next capture. A route joins the list only with, in its comment, where the
    service code shows that the refusal path writes nothing (no row, outbox event, usage
    or quota count, audit entry, or notification), and with a seed piece that makes the
    refusal certain. A request that writes on the path a figure takes never joins it:
    `POST /api/ai/generate` records AI usage and the assistant stores its conversation,
    so the AI proposal, the Commit AI proposal dialog, and the assistant figures stay
    drawn. Tests in `tests/unit/test_manual_shots.py` pin both directions: the save is
-   blocked for every other spec and every near miss of its path, and the expected
-   refusal reaches the page.
+   blocked for every other spec, every near miss of its path, and before the proving
+   read, and the expected refusal reaches the page.
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
    `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (a
    seeded one, one the story creates such as `newcomer`, or `none` for a figure taken

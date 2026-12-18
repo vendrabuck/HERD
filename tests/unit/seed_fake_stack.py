@@ -118,6 +118,9 @@ class FakeStack:
         # A sharing change (`PATCH /cabling/connections/{id}`) answered with this status
         # and an error body instead of being made, as cabling refuses one (TOPO-SHARE-4).
         self.refuse_sharing: int | None = None
+        # The reason a fork create refused for a held port stores (RES-FORK-21): cabling
+        # answers `port_claimed`; another value stands in for a refusal of another kind.
+        self.refusal_reason = "port_claimed"
         self._fail_seen = 0
         self._users_by_id: dict[str, dict] = {}
         self._routes = [(re.compile(pattern), handler) for pattern, handler in self._route_table()]
@@ -924,7 +927,8 @@ class FakeStack:
         canvas whose two devices are cabled to two different devices made on the sample
         patch switch's template, the ends of every cable between those two (a trunk
         between two transit switches, the held-port piece's shape; the standard seed
-        and the other pieces build none, so no other booking claims a port here)."""
+        and the other pieces build none, so no other booking claims a port here). A
+        `shared` cable is never claimed (BB-SHARE-1)."""
         canvas = canvas or {}
         patch = {
             t["id"]
@@ -951,6 +955,8 @@ class FakeStack:
             for x in neighbours(node_device.get(edge.get("source"))):
                 for y in neighbours(node_device.get(edge.get("target"))) - {x}:
                     for c in self.connections:
+                        if c.get("sharing") == "shared":
+                            continue
                         if {c["device_a_id"], c["device_b_id"]} == {x, y}:
                             ends |= {
                                 (c["device_a_id"], c["port_a"]),
@@ -980,7 +986,7 @@ class FakeStack:
         if held:
             if reservation.get("wiring_refusal") is None:
                 reservation["wiring_refusal"] = {
-                    "reason": "port_claimed",
+                    "reason": self.refusal_reason,
                     "retrying": True,
                     "ports": [],
                     "other_ports": len(held),

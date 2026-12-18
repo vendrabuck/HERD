@@ -126,32 +126,40 @@ change because another piece took a device):
   notification; marks read the oldest notification about one of user2's marked
   bookings when none of those is read (every page of the bell is read); turns off
   device health notifications when on.
-- `held-port` (admin, user8, and user5; the week rule): `Manual sample transit switch
-  1` and `2` on the sample patch switch's template, with no failure knob, joined by
-  one trunk, 0/0/8 to 0/0/8, and `Manual sample host 1` to `6` on `Helix HF-3300`, each
-  eth1 cabled to 0/0/1, 0/0/2, or 0/0/3 of a transit switch, one host of each pair on
-  each switch, so every pair's only path runs over the trunk; all eight join Lab Bravo,
-  looked up and refused the way the sample gear is. Three topologies, each owned by
-  its booker and carrying the story's mark: user8's "Trunk soak" (hosts 1 and 2, an
-  L1 line), user5's "Trunk add-on" (hosts 5 and 6, unlinked) and "Trunk failover"
-  (hosts 3 and 4, an L1 line). Then three week-long bookings, in this order: user8
-  books Trunk soak, whose fork then holds both trunk ends; user5 books Trunk add-on,
-  which is wired (it has no line), and its fork's draft gets an L1 line between its
-  hosts, which the conflict figure commits and the save refuses (RES-FORK-24); user5
-  books Trunk failover, which turns ACTIVE with its wiring refused for a port another
-  booking holds (RES-FORK-21), and the run waits for that refusal and for user5's
-  "Wiring not set up" notification (RES-FORK-23). Marker of each: the owner, the
-  exact purpose, the topology. The time rule (`plan_trunk`): a row the week rule
-  keeps is kept only while it is still the story's (the holder and Trunk add-on
-  unrefused, Trunk add-on's fork never saved since activation, Trunk failover refused
-  for a held port with its notification there); when the holder keeps none, all three
-  are ended, Trunk failover and Trunk add-on first, and booked again in order.
 - `accounts-and-prefs`: `newcomer` (MANUAL_ACCOUNTS) signs in, or is registered when
   its sign-in is refused with 401 (any other refusal stops the run), and must see no
   device; the saved list settings: user2's
   topologies filtered to Mine, admin2's topology search "Partial Mesh Gap", admin3's
   inventory search naming the sample firewall, admin4's naming the sample
   router, each written only when it differs.
+- `held-port` (admin, user8, and user5; the week rule; last, since it has the most
+  ways to stop and a stop in it then skips no piece): `Manual sample transit switch
+  1` and `2` on the sample patch switch's template, with no failure knob, joined by
+  one trunk, 0/0/8 to 0/0/8, and `Manual sample host 1` to `6` on `Helix HF-3300`, each
+  eth1 cabled to 0/0/1, 0/0/2, or 0/0/3 of a transit switch, one host of each pair on
+  each switch, so every pair's only path runs over the trunk; all eight join Lab Bravo,
+  looked up and refused the way the sample gear is. A trunk found shared is refused,
+  never changed: a shared cable holds no claim (no product path shares a Layer 1
+  channel, TOPO-SHARE-3). Three topologies, each owned by its booker and carrying the
+  story's mark: user8's "Trunk soak" (hosts 1 and 2, an L1 line), user5's "Trunk
+  add-on" (hosts 5 and 6, unlinked) and "Trunk failover" (hosts 3 and 4, an L1 line).
+  Then three week-long bookings, in this order: user8 books Trunk soak, whose fork
+  then holds both trunk ends; user5 books Trunk add-on, which is wired (it has no
+  line), and its fork's draft is set to its activation snapshot plus an L1 line
+  between its hosts, which the conflict figure commits and the save refuses
+  (RES-FORK-24); user5 books Trunk failover, which turns ACTIVE with its wiring
+  refused for a port another booking holds (RES-FORK-21), and the run waits, at most
+  WIRING_WAIT_SECONDS each, for that refusal and for user5's "Wiring not set up"
+  notification (RES-FORK-23). Marker of each: the owner, the exact purpose, the
+  topology. The time rule (`plan_trunk`): a row the week rule keeps is kept only while
+  it is still the story's (the holder and Trunk add-on unrefused and their forks
+  never committed since activation, Trunk failover refused for a held port with its
+  notification there, and the holder kept only while Trunk failover is not found
+  wired); when the holder keeps none, all three are ended, Trunk failover and Trunk
+  add-on first, and booked again in order. So whatever a person or the sweep changes
+  between runs (a fork live-edited, a draft edited, a booking released, cancelled,
+  expired, refused, or wired), the next run puts the story back and the run after it
+  sends no write; `tests/unit/test_seed_manual_held_port.py` enumerates the changes.
 
 Every piece follows the rules of the first: a marker, a time rule, a lookup before any
 create, no write to a row its marker does not name, every account signed in once per
@@ -2220,7 +2228,6 @@ WIRING_REFUSED_EVENT = "reservation.wiring_refused"
 # signs in as besides these, so the refusal, its notification, and the bookings stay out
 # of user2's bell, list, and topology figures (the calendar shows everyone's bookings).
 HOLD_OWNER = "user8"
-REFUSAL_WAIT_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -2348,6 +2355,18 @@ def _ensure_trunk_gear(story: Story) -> dict[str, dict]:
             )
     if made:
         print(f"  Created {made} cable(s)")
+    trunk_key = frozenset((str(t["id"]), TRUNK_PORT) for t in transit)
+    trunk = next(
+        (c for c in listed_connections(client, transit[0]["id"]) if connection_key(c) == trunk_key),
+        None,
+    )
+    if trunk is not None and trunk.get("sharing", "exclusive") != "exclusive":
+        raise ManualSeedRefused(
+            f"the sample trunk {TRUNK_PORT} between {TRANSIT_NAMES[0]!r} and "
+            f"{TRANSIT_NAMES[1]!r} is shared, so no booking can hold its ports and the "
+            "failover booking would be wired; seed-manual changes no sharing, so make that "
+            "cable exclusive on the Connections page and run again"
+        )
     return {d["name"]: d for d in [*transit, *hosts]}
 
 
@@ -2479,17 +2498,18 @@ def _told_of_refusal(client: httpx.Client, reservation: dict) -> bool:
     )
 
 
-def _save_fork_is_fresh(client: httpx.Client, reservation: dict) -> bool:
-    """True when the save booking's fork holds only its activation snapshot: a save
-    since (a commit that was not refused) makes the booking unfit, so it is booked
-    again."""
+def _fork_is_fresh(client: httpx.Client, reservation: dict) -> bool:
+    """True when the booking's fork holds only its activation snapshot. A commit the
+    stack accepted since (the holder's owner live-editing it, perhaps freeing the trunk;
+    a commit of the add-on's draft line) makes the holder or the add-on unfit, so it is
+    booked again."""
     return len(_fork(client, reservation).get("versions") or []) == 1
 
 
 def _poll_reservation(
     story: Story, client: httpx.Client, reservation: dict, done: Callable[[dict], bool]
 ) -> dict | None:
-    """Read the reservation until `done` holds, at most REFUSAL_WAIT_SECONDS; None
+    """Read the reservation until `done` holds, at most WIRING_WAIT_SECONDS; None
     when it never does."""
     url = f"{BASE}/reservations/{reservation['id']}"
     waited = 0.0
@@ -2497,15 +2517,16 @@ def _poll_reservation(
         reservation = expect(client.get(url), {200}).json()
         if done(reservation):
             return reservation
-        if waited >= REFUSAL_WAIT_SECONDS:
+        if waited >= WIRING_WAIT_SECONDS:
             return None
         story.pause(POLL_SECONDS)
         waited += POLL_SECONDS
 
 
 def _with_trunk_link(canvas: dict, host_ids: list[str]) -> dict:
-    """`canvas` plus the L1 line TRUNK_LINK_ID between the two hosts' nodes (an
-    existing line of that id is replaced); refused when a node is missing."""
+    """`canvas` (the add-on's activation snapshot) plus the L1 line TRUNK_LINK_ID
+    between the two hosts' nodes (an existing line of that id is replaced); refused
+    when a node is missing."""
     nodes = {
         str(((n.get("data") or {}).get("device") or {}).get("id")): n
         for n in canvas.get("nodes") or []
@@ -2532,15 +2553,23 @@ def seed_held_port(story: Story) -> str:
         ]
         for b in TRUNK_BOOKINGS
     }
-    saver, refused_owner = story.account(TRUNK_SAVE.owner), story.account(TRUNK_REFUSED.owner)
+    holder, saver = story.account(TRUNK_HOLD.owner), story.account(TRUNK_SAVE.owner)
+    refused_owner = story.account(TRUNK_REFUSED.owner)
+    now = story.clock()
+    # A failover found wired means nothing holds the trunk, whatever the cause: the
+    # holder is then not the story's either, so all three are booked again.
+    failover = plan_week(marked[TRUNK_REFUSED.key], now).reuse
+    failover_wired = failover is not None and _refusal_reason(failover) is None
     fits = {
-        TRUNK_HOLD.key: lambda r: _refusal_reason(r) is None,
-        TRUNK_SAVE.key: lambda r: _refusal_reason(r) is None and _save_fork_is_fresh(saver, r),
+        TRUNK_HOLD.key: lambda r: (
+            not failover_wired and _refusal_reason(r) is None and _fork_is_fresh(holder, r)
+        ),
+        TRUNK_SAVE.key: lambda r: _refusal_reason(r) is None and _fork_is_fresh(saver, r),
         TRUNK_REFUSED.key: lambda r: (
             _refusal_reason(r) == "port_claimed" and _told_of_refusal(refused_owner, r)
         ),
     }
-    plans = plan_trunk(marked, story.clock(), fits)
+    plans = plan_trunk(marked, now, fits)
     # Ended in the reverse of the booking order, so the holder ends last.
     for booking in reversed(TRUNK_BOOKINGS):
         apply_week(story, booking.owner, plans[booking.key], release_why="not the story's state")
@@ -2567,17 +2596,35 @@ def seed_held_port(story: Story) -> str:
             _expect_refused(story, client, reservation)
             continue
         current = expect(client.get(f"{BASE}/reservations/{reservation['id']}"), {200}).json()
-        if _refusal_reason(current) is not None:
+        reason = _refusal_reason(current)
+        if reason == "port_claimed":
             raise ManualSeedRefused(
                 f"reservation {_short(reservation)} ({booking.purpose!r}) was refused its "
                 "wiring; another booking holds a port of the sample trunk, so end it and run "
                 "again"
             )
+        if reason is not None:
+            raise ManualSeedRefused(
+                f"reservation {_short(reservation)} ({booking.purpose!r}) was refused its "
+                f"wiring for {reason!r}, not for a held port (see the reservations service's "
+                "log); the next run books it again"
+            )
         fork = _fork(client, reservation)
         if booking is TRUNK_SAVE:
+            # The draft the figure commits: the activation snapshot plus the line, so a
+            # person's edit of the draft (a node moved or removed) is put back too.
             host_ids = [gear[HOST_NAMES[i]]["id"] for i in booking.hosts]
+            versions = fork.get("versions") or []
+            if len(versions) != 1:
+                raise ManualSeedRefused(
+                    f"reservation {_short(reservation)}'s fork holds {len(versions)} "
+                    "version(s), not its one activation snapshot (it was committed during "
+                    "this run); run again"
+                )
+            url = f"{BASE}/reservations/{reservation['id']}/fork/versions/{versions[0]['id']}"
+            base = expect(client.get(url), {200}).json().get("canvas_data") or {}
             draft = fork.get("canvas_data") or {}
-            wanted = _with_trunk_link(draft, host_ids)
+            wanted = _with_trunk_link(base, host_ids)
             if draft != wanted:
                 url = f"{BASE}/reservations/{reservation['id']}/fork/canvas"
                 expect(client.put(url, json={"canvas_data": wanted}), {200})
@@ -2587,25 +2634,29 @@ def seed_held_port(story: Story) -> str:
 
 def _expect_refused(story: Story, client: httpx.Client, reservation: dict) -> None:
     """Wait until the refused booking shows its port-claim refusal and its owner holds
-    the notification of it; refused when either does not come."""
+    the notification of it; refused when either does not come. A failover left wired
+    makes the next run book all three again (`seed_held_port`)."""
     if _poll_reservation(story, client, reservation, lambda r: _refusal_reason(r)) is None:
         raise ManualSeedRefused(
             f"reservation {_short(reservation)} ({TRUNK_REFUSED.purpose!r}) shows no wiring "
-            f"refusal after {REFUSAL_WAIT_SECONDS} s; the holder's fork should hold the trunk "
-            "(see the reservations service's log)"
+            f"refusal after {WIRING_WAIT_SECONDS} s, so nothing holds the sample trunk's "
+            f"ports though {TRUNK_HOLD.owner}'s {TRUNK_HOLD.purpose!r} booking is wired; "
+            "the next run books all three held-port bookings again, and if it stops here "
+            "too, see the cabling service's log"
         )
     refused = expect(client.get(f"{BASE}/reservations/{reservation['id']}"), {200}).json()
     if _refusal_reason(refused) != "port_claimed":
         raise ManualSeedRefused(
             f"reservation {_short(reservation)}'s wiring was refused for "
-            f"{_refusal_reason(refused)!r}, not for a port another booking holds"
+            f"{_refusal_reason(refused)!r}, not for a port another booking holds; see the "
+            "reservations service's log (the next run books it again)"
         )
     waited = 0.0
     while not _told_of_refusal(client, reservation):
-        if waited >= REFUSAL_WAIT_SECONDS:
+        if waited >= WIRING_WAIT_SECONDS:
             raise ManualSeedRefused(
                 f"{TRUNK_REFUSED.owner} has no Wiring not set up notification of reservation "
-                f"{_short(reservation)} after {REFUSAL_WAIT_SECONDS} s (see the notifications "
+                f"{_short(reservation)} after {WIRING_WAIT_SECONDS} s (see the notifications "
                 "service's log, and the owner's notification settings)"
             )
         story.pause(POLL_SECONDS)
@@ -2694,13 +2745,13 @@ STORY: tuple[Piece, ...] = (
             "user-topology/routing-panel",
             "user-live-editing/wiring-tab",
             "admin-health-config/*",
-            "admin-equipment/device-row",
+            "admin-equipment/expanded-row",
         ),
         seed_sample_gear,
     ),
     Piece(
         "story-topologies",
-        ("user-topology/*", "user-reservations/new-reservation", "user-ai/prompt"),
+        ("user-topology/*", "user-reservations/create-form", "user-ai/prompt"),
         seed_story_topologies,
     ),
     Piece("fork-story", ("user-live-editing/*", "user-topology/list"), seed_fork_story),
@@ -2712,17 +2763,19 @@ STORY: tuple[Piece, ...] = (
     Piece("purpose-queue", ("admin-purpose-review/queue",), seed_purpose_queue),
     Piece("notifications", ("user-notifications/*",), seed_notifications),
     Piece(
+        "accounts-and-prefs",
+        ("quickstart/empty-inventory", "user-topology/list", "admin-equipment/expanded-row"),
+        seed_accounts_and_prefs,
+    ),
+    # Last: the piece with the most ways to stop (a topology, a refusal, and a
+    # notification it waits for), so a stop in it skips no other piece.
+    Piece(
         "held-port",
         (
-            "user-reservations/wiring-refused",
+            "user-live-editing/wiring-refused",
             "user-live-editing/port-conflict",
             "user-reservations/calendar",
         ),
         seed_held_port,
-    ),
-    Piece(
-        "accounts-and-prefs",
-        ("quickstart/empty-inventory", "user-topology/list", "admin-equipment/device-row"),
-        seed_accounts_and_prefs,
     ),
 )

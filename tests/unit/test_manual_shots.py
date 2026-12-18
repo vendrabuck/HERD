@@ -1647,11 +1647,20 @@ class _FakeElement:
         return self.page.boxes[self.selector]
 
 
+class _FakeKeyboard:
+    def __init__(self, context) -> None:
+        self.context = context
+
+    def press(self, key: str) -> None:
+        self.context.moment(f"press {key}")
+
+
 class _FakePage:
     def __init__(self, context, boxes: dict) -> None:
         self.context = context
         self.boxes = boxes
         self.mouse = _FakeMouse()
+        self.keyboard = _FakeKeyboard(context)
 
     def on(self, event: str, handler) -> None:
         pass
@@ -2088,12 +2097,65 @@ def test_the_make_targets_run_the_script_in_both_modes():
 SAVE = "/api/reservations/{id}/fork/save"
 RID = "0b6f4c1e-3d7a-4f9e-9a1b-2c3d4e5f6a7b"
 SAVE_URL = f"https://h/api/reservations/{RID}/fork/save"
-REFUSING = f'expect_refused = ["POST {SAVE}"]\n' + FIGURE
+# The read that proves the refusal's cause, then the step that sends the save.
+PROVING = """
+[[steps]]
+action = "expect"
+selector = "#a"
+proves_refusal = true
+"""
+SENDING = """
+[[steps]]
+action = "press"
+key = "Enter"
+"""
+REFUSING = f'expect_refused = ["POST {SAVE}"]\n' + FIGURE + PROVING + SENDING
+# The same spec with the sending step before the proving read.
+SENT_FIRST = f'expect_refused = ["POST {SAVE}"]\n' + FIGURE + SENDING + PROVING
+REFUSING_GOOD = f'expect_refused = ["POST {SAVE}"]\n' + GOOD + PROVING
 
 
 def test_an_expect_refused_entry_parses_to_its_path():
-    assert parse(f'expect_refused = ["POST {SAVE}"]\n' + GOOD).expect_refused == (SAVE,)
+    spec = parse(REFUSING_GOOD)
+    assert spec.expect_refused == (SAVE,)
+    assert spec.steps[-1] == ms.Step(action="expect", selector="#a", proves_refusal=True)
     assert parse(GOOD).expect_refused == ()
+
+
+def test_a_spec_that_expects_a_refusal_must_mark_the_read_that_proves_its_cause():
+    # A plain expect step is not enough: the spec names which read proves the cause.
+    plain = REFUSING_GOOD.replace("proves_refusal = true\n", "")
+    assert refused(plain) == (
+        'user-reservations/detail-modal: a spec with "expect_refused" needs an expect step '
+        "with proves_refusal = true, the read that shows the refusal's cause is present "
+        "before the step that sends the request"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (
+            GOOD + PROVING,
+            '"proves_refusal" applies only to a spec with "expect_refused"',
+        ),
+        (
+            REFUSING_GOOD.replace("proves_refusal = true", "proves_refusal = false"),
+            'step 2 (expect): "proves_refusal" must be true (or left out)',
+        ),
+        (
+            REFUSING_GOOD.replace("proves_refusal = true", 'proves_refusal = "yes"'),
+            'step 2 (expect): "proves_refusal" must be true (or left out)',
+        ),
+        (
+            REFUSING_GOOD.replace('action = "expect"', 'action = "hover"'),
+            'step 2 (hover): "proves_refusal" does not apply to hover',
+        ),
+    ],
+    ids=["no expect_refused", "false", "not a boolean", "on another action"],
+)
+def test_proves_refusal_is_true_on_an_expect_step_of_a_refusing_spec_only(text, message):
+    assert refused(text) == f"user-reservations/detail-modal: {message}"
 
 
 @pytest.mark.parametrize(
@@ -2124,7 +2186,7 @@ def test_an_expect_refused_entry_parses_to_its_path():
 )
 def test_an_expect_refused_entry_off_the_tool_s_list_is_refused(value, message):
     with pytest.raises(ms.SpecError) as info:
-        parse(f"expect_refused = {value}\n" + GOOD)
+        parse(f"expect_refused = {value}\n" + GOOD + PROVING)
     assert str(info.value) == f"user-reservations/detail-modal: {message}"
 
 
@@ -2186,10 +2248,10 @@ def test_a_save_no_spec_names_is_blocked_as_before():
     assert _guarded("POST", SAVE_URL) == (["abort"], [f"POST {SAVE_URL}"])
 
 
-def _refusing_guard(status: int | Exception, sends: int = 1):
+def _refusing_guard(status: int | Exception, sends: int = 1, proven: bool = True):
     blocked: list = []
     refused: list = []
-    guard = ms.make_guard(blocked, "https://h", (SAVE,), refused)
+    guard = ms.make_guard(blocked, "https://h", (SAVE,), refused, lambda: proven)
     routes = []
     for _ in range(sends):
         answer = status if isinstance(status, Exception) else _FakeResponse(status)
@@ -2213,11 +2275,29 @@ def test_any_other_answer_is_kept_from_the_page_and_fails_the_figure(status):
     assert calls == [[("fetch", {"max_redirects": 0}), "abort"]]
     assert blocked == [
         f"POST {SAVE_URL} answered {status} where the stack must refuse it with 409; the "
-        "stack may have changed, so rebuild and reseed it before the next capture"
+        "stack may have changed, so reseed it (make seed-manual) before the next capture"
     ]
     assert refused == [(SAVE, status)]
     with pytest.raises(ms.ShotError):
         ms.refuse_writes([ms.Blocked("POST", SAVE_URL, "x")], (), True, "https://h")
+
+
+def test_a_save_before_the_proving_read_passed_is_never_sent():
+    calls, blocked, refused = _refusing_guard(409, proven=False)
+    assert calls == [["abort"]]
+    assert blocked == [
+        f"POST {SAVE_URL} not sent: the page sent it before the spec's proves_refusal read "
+        "passed, and that read must first show the refusal's cause"
+    ]
+    assert refused == []
+
+
+def test_the_guard_counts_the_save_unproven_unless_told_otherwise():
+    # The default is closed: a guard built without the proof callback never sends it.
+    blocked: list = []
+    route = _FakeRoute(_FakeResponse(409))
+    ms.make_guard(blocked, "https://h", (SAVE,), [])(route, _FakeRequest("POST", SAVE_URL))
+    assert route.calls == ["abort"]
 
 
 def test_a_second_send_in_one_figure_is_never_sent():
@@ -2239,7 +2319,7 @@ def test_a_save_that_gets_no_answer_fails_the_figure():
 
 @pytest.mark.parametrize("check", [True, False])
 def test_a_figure_whose_save_is_refused_is_taken(check):
-    runner, browser = _fake_run(check, "goto", sends=(("POST", SAVE_URL),))
+    runner, browser = _fake_run(check, "press Enter", sends=(("POST", SAVE_URL),))
     browser.status = 409
     png, _, placed, _ = runner.figure(parse(REFUSING))
     assert (png, list(placed)) == (None if check else b"png", [1])
@@ -2247,11 +2327,34 @@ def test_a_figure_whose_save_is_refused_is_taken(check):
 
 
 def test_a_figure_whose_save_is_accepted_fails():
-    runner, browser = _fake_run(True, "goto", sends=(("POST", SAVE_URL),))
+    runner, browser = _fake_run(True, "press Enter", sends=(("POST", SAVE_URL),))
     browser.status = 200
     with pytest.raises(ms.ShotError) as info:
         runner.figure(parse(REFUSING))
     assert "answered 200 where the stack must refuse it with 409" in str(info.value)
+
+
+@pytest.mark.parametrize("moment", ["goto", "press Enter"])
+def test_a_figure_whose_page_sends_the_save_before_the_proving_read_fails_unsent(moment):
+    # On the route, or at a step before the read: the save never reaches the stack.
+    runner, browser = _fake_run(True, moment, sends=(("POST", SAVE_URL),))
+    browser.status = 409
+    with pytest.raises(ms.ShotError) as info:
+        runner.figure(parse(SENT_FIRST))
+    assert "not sent: the page sent it before the spec's proves_refusal read" in str(info.value)
+    assert browser.routes[0].calls == ["abort"]
+
+
+def test_the_proof_of_one_figure_does_not_carry_to_the_next():
+    runner, browser = _fake_run(True, "press Enter", sends=(("POST", SAVE_URL),))
+    browser.status = 409
+    runner.figure(parse(REFUSING))
+    with pytest.raises(ms.ShotError):
+        runner.figure(parse(SENT_FIRST))
+    assert [r.calls for r in browser.routes] == [
+        [("fetch", {"max_redirects": 0}), ("fulfill", 409)],
+        ["abort"],
+    ]
 
 
 def test_a_figure_whose_page_never_sends_the_save_fails():
