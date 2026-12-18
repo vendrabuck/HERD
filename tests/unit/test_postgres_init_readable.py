@@ -20,7 +20,8 @@ service schemas. Two pins, each tested here without Docker:
   line to init.sql. What is read: the check's shell text, with compose's `$$`
   escapes undone (as compose hands it to the container), is run by `sh` with STUB
   `pg_isready` and `psql` first on PATH, so its exit status and health-log line for
-  each answer, and the user and database it connects as, are proven, not read. The
+  each answer, and each program's whole argument list (one query, the user and
+  database it connects as), are proven, not read. The
   query psql receives is pinned whole: its text with the ARRAY's contents taken out
   must equal QUERY_TEMPLATE (whitespace runs count as one space), the ARRAY must hold
   only single-quoted names, and those names, compared as a set (their order is not
@@ -258,8 +259,12 @@ def test_the_query_check_reports_each_way_a_query_differs(query, reported):
 def test_healthcheck_is_healthy_only_when_every_schema_exists(tmp_path):
     result, ran = _run_healthcheck(tmp_path, "t", POSTGRES_USER="herd", POSTGRES_DB="herd")
     assert (result.returncode, result.stdout) == (0, ""), result
-    assert [call[0] for call in ran] == ["pg_isready", "psql"]
-    assert ran[1][1] == "-XwtA", ran  # no psqlrc, never a password prompt, tuples only
+    # Each program's whole argument list: no psqlrc, never a password prompt, tuples
+    # only, and exactly one query (a second `-c` would print a second answer).
+    assert ran == [
+        ["pg_isready", "-q", "-U", "herd", "-d", "herd"],
+        ["psql", "-XwtA", "-U", "herd", "-d", "herd", "-c", ran[1][-1]],
+    ], ran
 
 
 @pytest.mark.parametrize(
