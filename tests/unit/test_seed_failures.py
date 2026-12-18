@@ -567,12 +567,21 @@ def _damage_manual(stack: FakeStack) -> list[str]:
     fork = stack.forks[drill["id"]]
     fork["versions"].append(dict(fork["versions"][-1], id=stack.new_id(), version_number=4))
     stack.templates[manual.DYNAMIC_TEMPLATE_NAME]["icon"] = None
+    # held-port: a stopped run's provisional topology, and a holder that ended, so the
+    # rerun finishes the topology and books all three trunk bookings again.
+    (add_on,) = (t for t in stack.topologies.values() if t["name"] == manual.TRUNK_SAVE.topology)
+    add_on["name"] = manual.provisional_name(manual.TRUNK_SAVE.topology)
+    add_on["canvas_data"] = {"nodes": [], "edges": []}
+    (holder,) = stack.reservations_with_purpose(manual.TRUNK_HOLD.purpose)
+    holder["status"] = "COMPLETED"
     return [
         "the sample's purpose category",
         "a sample ending now",
         "a stale sample booking",
         "a fourth version on the drill's fork",
         "the sample template's icon",
+        "a trunk topology left provisional",
+        "the trunk holder ended",
     ]
 
 

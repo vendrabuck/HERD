@@ -327,6 +327,7 @@ class FakeStack:
             (r"GET /reservations/(?P<rid>[^/]+)/fork", self._get_fork),
             (r"GET /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)", self._get_version),
             (r"POST /reservations/(?P<rid>[^/]+)/fork/save", self._save_fork),
+            (r"PUT /reservations/(?P<rid>[^/]+)/fork/canvas", self._put_fork_canvas),
             (
                 r"POST /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)/restore",
                 self._restore_fork,
@@ -780,9 +781,12 @@ class FakeStack:
             "long_running_note": None,
             "purpose_suggestion": None,
             "purpose_suggestion_dismissed_at": None,
+            "wiring_refusal": None,
         }
         self.reservations[reservation["id"]] = reservation
         self._notify(caller["id"], "Reservation confirmed", reservation["id"])
+        if reservation["status"] == "ACTIVE" and self._trunk_needs(reservation):
+            self._activate_fork(reservation)
         return httpx.Response(201, json=reservation)
 
     def _owned(self, rid: str, caller: dict) -> dict | None:
@@ -800,6 +804,10 @@ class FakeStack:
             if self.provision_outcome == "ACTIVE":
                 instances = [self._id() for _ in reservation["dynamic_requests"]]
                 reservation["device_ids"] = reservation["device_ids"] + instances
+        if reservation.get("wiring_refusal") is not None:
+            if reservation["status"] != "ACTIVE":
+                return httpx.Response(200, json={**reservation, "wiring_refusal": None})
+            self._activate_fork(reservation)
         return httpx.Response(200, json=reservation)
 
     def _cancel_reservation(self, rid, caller, **_):
@@ -865,14 +873,19 @@ class FakeStack:
         """A creation time that grows with the id counter, so order by time is order made."""
         return (datetime(2026, 12, 12) + timedelta(seconds=self._last_id)).isoformat() + "Z"
 
-    def _notify(self, user_id: str, title: str, reservation_id: str) -> None:
+    def _notify(
+        self, user_id: str, title: str, reservation_id: str, event: str | None = None
+    ) -> None:
+        data = {"reservation_id": reservation_id}
+        if event is not None:
+            data["event"] = event
         self.notifications.append(
             {
                 "id": self._id(),
                 "user_id": user_id,
                 "event_type": title.lower().replace(" ", "."),
                 "title": title,
-                "data": {"reservation_id": reservation_id},
+                "data": data,
                 "read_at": None,
                 "created_at": self._stamp(),
             }
@@ -892,6 +905,10 @@ class FakeStack:
         if reservation is None:
             return None, httpx.Response(404, json={"detail": "Reservation not found"})
         fork = self.forks.get(rid)
+        if fork is None and create and reservation.get("wiring_refusal") is not None:
+            if not self._activate_fork(reservation):
+                return None, httpx.Response(503, json={"detail": "Cabling refused the fork"})
+            fork = self.forks.get(rid)
         if fork is None:
             if not create or reservation["status"] != "ACTIVE":
                 return None, httpx.Response(404, json={"detail": "Fork not found"})
@@ -901,6 +918,96 @@ class FakeStack:
             fork["versions"].append(self._version(fork, canvas))
             self.forks[rid] = fork
         return fork, None
+
+    def _trunk_ends(self, canvas: dict | None) -> set[tuple[str, str]]:
+        """The port claims the fake models, and only these: for each L1 line of the
+        canvas whose two devices are cabled to two different devices made on the sample
+        patch switch's template, the ends of every cable between those two (a trunk
+        between two transit switches, the held-port piece's shape; the standard seed
+        and the other pieces build none, so no other booking claims a port here)."""
+        canvas = canvas or {}
+        patch = {
+            t["id"]
+            for t in self.templates.values()
+            if t.get("name") == "Manual sample patch switch"
+        }
+        transit = {d["id"] for d in self.devices.values() if d.get("template_id") in patch}
+        node_device = {
+            n["id"]: ((n.get("data") or {}).get("device") or {}).get("id")
+            for n in canvas.get("nodes") or []
+        }
+
+        def neighbours(device: str | None) -> set[str]:
+            return {
+                c["device_b_id"] if c["device_a_id"] == device else c["device_a_id"]
+                for c in self.connections
+                if device in (c["device_a_id"], c["device_b_id"])
+            } & transit
+
+        ends: set[tuple[str, str]] = set()
+        for edge in canvas.get("edges") or []:
+            if (edge.get("data") or {}).get("layer") != "L1":
+                continue
+            for x in neighbours(node_device.get(edge.get("source"))):
+                for y in neighbours(node_device.get(edge.get("target"))) - {x}:
+                    for c in self.connections:
+                        if {c["device_a_id"], c["device_b_id"]} == {x, y}:
+                            ends |= {
+                                (c["device_a_id"], c["port_a"]),
+                                (c["device_b_id"], c["port_b"]),
+                            }
+        return ends
+
+    def _trunk_needs(self, reservation: dict) -> set[tuple[str, str]]:
+        parent = self.topologies.get(reservation.get("topology_id") or "", {})
+        return self._trunk_ends(parent.get("canvas_data"))
+
+    def _held_by_others(self, rid: str) -> set[tuple[str, str]]:
+        held: set[tuple[str, str]] = set()
+        for other, fork in self.forks.items():
+            if other != rid and self.reservations[other]["status"] == "ACTIVE":
+                held |= self._trunk_ends(fork["versions"][-1]["canvas_data"])
+        return held
+
+    def _activate_fork(self, reservation: dict) -> bool:
+        """Cabling's fork create for an ACTIVE reservation, at activation, by the sweep,
+        or on read: refused while another ACTIVE booking's fork holds a port its lines
+        need, which stores `wiring_refusal` (a port claim, retried) and, the first time,
+        tells the owner (RES-FORK-21, RES-FORK-23); otherwise the fork is made from the
+        topology and the refusal cleared. True when the fork exists after it."""
+        rid = reservation["id"]
+        held = self._trunk_needs(reservation) & self._held_by_others(rid)
+        if held:
+            if reservation.get("wiring_refusal") is None:
+                reservation["wiring_refusal"] = {
+                    "reason": "port_claimed",
+                    "retrying": True,
+                    "ports": [],
+                    "other_ports": len(held),
+                    "refused_at": self._stamp(),
+                }
+                self._notify(
+                    reservation["user_id"],
+                    "Wiring not set up",
+                    rid,
+                    event="reservation.wiring_refused",
+                )
+            return False
+        reservation["wiring_refusal"] = None
+        if rid not in self.forks:
+            parent = self.topologies.get(reservation.get("topology_id") or "", {})
+            canvas = copy.deepcopy(parent.get("canvas_data") or {"nodes": [], "edges": []})
+            fork = {"id": self._id(), "versions": [], "draft": canvas, "marker": None}
+            fork["versions"].append(self._version(fork, canvas))
+            self.forks[rid] = fork
+        return True
+
+    def _put_fork_canvas(self, body, rid, caller, **_):
+        fork, refusal = self._live_fork(rid, caller)
+        if refusal is not None:
+            return refusal
+        fork["draft"] = copy.deepcopy(body["canvas_data"])
+        return httpx.Response(200, json={"id": fork["id"], "valid": True, "invalid_edges": []})
 
     def _version(self, fork: dict, canvas: dict) -> dict:
         return {

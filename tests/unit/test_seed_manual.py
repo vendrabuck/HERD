@@ -625,7 +625,7 @@ def test_an_unknown_piece_is_refused_before_anything_is_sent():
         run_story(story, only=["reservation-detail", "calendar"])
     assert str(info.value) == (
         "no piece named calendar; the pieces are accounts-and-prefs, fork-story, "
-        "notifications, purpose-queue, reservation-detail, reservation-variety, "
+        "held-port, notifications, purpose-queue, reservation-detail, reservation-variety, "
         "sample-gear, story-topologies"
     )
 

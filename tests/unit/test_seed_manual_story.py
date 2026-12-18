@@ -675,6 +675,7 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
         "purpose-queue: 3 finished bookings in the queue (0 made now), 0 other suggestion(s) of "
         "the story dismissed",
         "notifications: nothing to do",
+        "held-port: hold 00000000 kept; save 00000000 kept; refused 00000000 kept",
         "accounts-and-prefs: nothing to do",
     ]
 
