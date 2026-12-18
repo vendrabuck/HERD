@@ -576,20 +576,62 @@ def test_a_rerun_shares_the_trunk_again_and_writes_nothing_else(storied, monkeyp
     assert "the eth8 trunk shared now" in out
 
 
-def test_an_exclusive_trunk_found_shared_is_refused_and_left_shared(storied, monkeypatch):
+EXCLUSIVE_TRUNK_WARNING = (
+    "  WARNING: the sample trunk eth7 between 'Manual sample access switch 1' and 'Manual "
+    "sample access switch 2' was found shared and is left as it is; the Connections figure "
+    "(admin-equipment/connections-sharing) expects it exclusive"
+)
+
+
+def test_an_exclusive_trunk_found_shared_is_warned_about_left_shared_and_the_run_goes_on(
+    storied, monkeypatch
+):
+    """An admin's Share on the eth7 trunk is an honest change: the run prints one
+    WARNING, changes nothing about that cable, and still does the rest of its piece
+    (the eth8 trunk, made exclusive since, is shared again) and every later piece (the
+    last piece writes admin3's saved search, removed here, again)."""
     stack = storied.clone()
-    kept = _trunks(stack)["eth7"]
-    kept["sharing"] = "shared"
-    before = copy.deepcopy(stack.connections)
+    trunks = _trunks(stack)
+    trunks["eth7"]["sharing"] = "shared"
+    trunks["eth8"]["sharing"] = "exclusive"
+    kept = copy.deepcopy(trunks["eth7"])
+    admin3 = stack.users["admin3"]["id"]
+    saved = stack.profile_filters.pop(admin3)
+    stack.requests.clear()
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1))
+    assert (code, err) == (0, "")
+    assert [line for line in out.splitlines() if "WARNING" in line] == [EXCLUSIVE_TRUNK_WARNING]
+    assert _trunks(stack)["eth7"] == kept
+    assert _sharing(_trunks(stack)["eth8"]) == "shared"
+    assert stack.profile_filters[admin3] == saved
+    assert [w for w in _writes(stack) if w[1].startswith("/cabling/")] == [
+        ("PATCH", f"/cabling/connections/{trunks['eth8']['id']}")
+    ]
+    assert _summary_lines(out)[-1] == "accounts-and-prefs: admin3 inventory"
+
+
+@pytest.mark.parametrize("hidden", ["eth7", "eth8"])
+def test_a_trunk_not_listed_after_it_was_made_stops_the_run_before_any_sharing_change(
+    storied, monkeypatch, hidden
+):
+    """The trunk's own listing must name it; one it leaves out stops the run before
+    the eth8 trunk, made exclusive since, is shared again or anything else is written."""
+    stack = storied.clone()
+    _trunks(stack)["eth8"]["sharing"] = "exclusive"
+    target = _trunks(stack)[hidden]["id"]
+    real = manual.listed_connections
+
+    def without_the_trunk(client, device_id=None):
+        return [c for c in real(client, device_id) if c["id"] != target]
+
+    monkeypatch.setattr(manual, "listed_connections", without_the_trunk)
     stack.requests.clear()
     assert _refusal(stack, monkeypatch, only=("sample-gear",)) == (
-        "the sample trunk eth7 between 'Manual sample access switch 1' and 'Manual sample "
-        "access switch 2' is shared, and the story keeps it exclusive; seed-manual changes no "
-        "sharing but its other trunk's, so make it exclusive on the Connections page and run "
-        "again"
+        f"the sample trunk {hidden} between 'Manual sample access switch 1' and 'Manual sample "
+        "access switch 2' is not listed after it was made; run again"
     )
-    assert stack.connections == before
-    assert not [r for r in _writes(stack) if r[1].startswith("/cabling/connections")]
+    assert _writes(stack) == []
+    assert _sharing(_trunks(stack)["eth8"]) == "exclusive"
 
 
 @pytest.mark.parametrize(
