@@ -59,7 +59,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
 MARKER = REPO_ROOT / "docker-compose.stack.yml"
 OWNER_SCRIPT = REPO_ROOT / "scripts" / "extra_stack.sh"
-SCRIPTS = ("check_gateway_ports_free.sh", "make_certs.sh", "extra_stack.sh")
+SCRIPTS = (
+    "check_gateway_ports_free.sh",
+    "make_certs.sh",
+    "extra_stack.sh",
+    "check_init_files_readable.sh",
+)
 LABEL = "herd.extra-stack"
 DEAD_DOCKER_HOST = "unix:///nonexistent/herd-test-no-daemon.sock"
 REAL_DOCKER = shutil.which("docker")
@@ -607,6 +612,11 @@ def _checkout(tmp_path: Path, dotenv: str | None = None) -> Path:
     shutil.copy2(MAKEFILE, root / "Makefile")
     for name in SCRIPTS:
         shutil.copy2(REPO_ROOT / "scripts" / name, root / "scripts" / name)
+    # The start targets also check the Postgres init file (issue #2117).
+    init_sql = root / "infra" / "postgres" / "init.sql"
+    init_sql.parent.mkdir(parents=True)
+    init_sql.write_text("SELECT 1;\n")
+    init_sql.chmod(0o644)
     if dotenv is not None:
         (root / ".env").write_text(dotenv)
     return root

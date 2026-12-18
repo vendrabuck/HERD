@@ -217,7 +217,14 @@ def test_init_sql_still_creates_every_service_schema_and_sets_the_search_path():
         "integration",
         "secrets",
     ]
-    assert schemas == expected
+    assert schemas == expected, (
+        "infra/postgres/init.sql stays at the eleven schemas of v0.1.0 to v0.9.0, in this "
+        "order: it runs only on an empty volume, so a line added here never runs on a "
+        "deployment upgraded in place, and a service that relied on it would pass CI's "
+        "fresh volume and fail there. A new service creates its own schema at start "
+        "instead (CREATE SCHEMA IF NOT EXISTS in its lifespan before create_all_and_stamp, "
+        f"as services/ai-orchestrator/app/main.py does; OPS-SCHEMA-17). Found: {schemas}"
+    )
     # The format() template, its string pieces joined as the || operators join them,
     # must give the same search path the file set before #1325.
     start = sql.index("format(")
