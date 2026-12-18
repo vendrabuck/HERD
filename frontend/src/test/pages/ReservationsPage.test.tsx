@@ -2,7 +2,9 @@ import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { openReservationState } from "@/lib/openReservation";
+import type { Reservation } from "@/types/reservation.types";
 import userEvent from "@testing-library/user-event";
 import { renderInCountingRouter, tabTo } from "../rowNavigationHarness";
 import type { ReactNode } from "react";
@@ -552,7 +554,79 @@ describe("ReservationsPage", () => {
       name: `Cancel reservation ${RESERVATION.id.slice(0, 8)}`,
     });
     const actions = [...cancel.parentElement!.querySelectorAll("button")].map((b) => b.textContent);
-    expect(actions).toEqual(["Cancel", "Release"]);
+    expect(actions).toEqual(["Details", "Cancel", "Release"]);
+  });
+
+  it("labels the way into a row's details: a Details button on every row opens the detail dialog", async () => {
+    const cancelled = { ...reservationWithStatus("CANCELLED"), id: "99999999-2222-3333-4444-555555555555" };
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION, cancelled], total: 2, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+
+    // A terminal row has no Cancel or Release, and still has Details.
+    const details = await screen.findByRole("button", { name: "Details of reservation 99999999" });
+    expect(details).toHaveTextContent(/^Details$/);
+    expect(screen.getByRole("button", { name: "Details of reservation 11111111" })).toHaveTextContent(
+      /^Details$/,
+    );
+    expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+    fireEvent.click(details);
+    expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(cancelled.id);
+  });
+
+  it("opens the reservation another page asked for in its navigation state, once, and drops the request from history", async () => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 }),
+      ),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    let location: { state: unknown } | null = null;
+    function LocationProbe() {
+      location = useLocation();
+      return null;
+    }
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter
+          initialEntries={[{ pathname: "/reservations", state: openReservationState(RESERVATION as Reservation) }]}
+        >
+          <ReservationsPage />
+          <LocationProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
+    await waitFor(() => expect(location!.state).toBeNull());
+    // Still open after the history entry lost the request.
+    expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
+  });
+
+  it.each([
+    ["no state", null],
+    ["another page's state", { from: "/login" }],
+    ["a reservation without an id", { openReservation: { device_ids: [] } }],
+    ["a reservation with an empty id", { openReservation: { id: "", device_ids: [] } }],
+    ["a reservation without a device list", { openReservation: { id: "abc" } }],
+  ])("opens nothing for %s", async (_label, state) => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 }),
+      ),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[{ pathname: "/reservations", state }]}>
+          <ReservationsPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByText("No reservations yet")).toBeInTheDocument());
+    expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
   });
 
   it("shows neither Release nor Cancel for a terminal (CANCELLED) reservation", async () => {

@@ -157,6 +157,13 @@ import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
+import {
+  OPEN_RESERVATION_LABEL,
+  RESERVATION_CREATED_TEXT,
+  RESERVATIONS_PATH,
+  openReservationState,
+} from "@/lib/openReservation";
 import type { Device, TopologyType } from "@/types/device.types";
 import type { AIGenerateResponse } from "@/types/ai.types";
 import type {
@@ -2598,6 +2605,14 @@ function TopologyEditorInner() {
               // (which may carry unsaved edits, see review fix F5), so this
               // resolves against `topology.canvas_data`, not `nodes`.
               setRouteProblems(resolveRouteProblems(invalidRoutes, topology?.canvas_data?.nodes ?? []))
+            }
+            prefillWindow
+            onCreated={(reservation) =>
+              toastSuccessWithAction(RESERVATION_CREATED_TEXT, {
+                label: OPEN_RESERVATION_LABEL,
+                onAction: () =>
+                  navigate(RESERVATIONS_PATH, { state: openReservationState(reservation) }),
+              })
             }
             onClose={() => setShowReserveModal(false)}
           />

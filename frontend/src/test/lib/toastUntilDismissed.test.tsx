@@ -2,7 +2,11 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import toast, { Toaster } from "react-hot-toast";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
+import {
+  toastErrorUntilDismissed,
+  toastSuccessUntilDismissed,
+  toastSuccessWithAction,
+} from "@/lib/toastUntilDismissed";
 
 // The REAL react-hot-toast Toaster, so the test sees what the admin sees: a
 // toast that outlives the default four seconds, and a Dismiss that removes it.
@@ -102,5 +106,38 @@ describe("toastSuccessUntilDismissed", () => {
     fireEvent.click(within(status).getByRole("button", { name: "Dismiss" }));
     advance(5_000);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+  });
+});
+
+describe("toastSuccessWithAction", () => {
+  it("stays past the default success duration with its action and Dismiss; the action closes it, then runs", () => {
+    render(<Toaster />);
+    const onAction = vi.fn();
+    act(() => {
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction });
+      toast.success("plain success");
+    });
+    advance(60_000);
+    advance(5_000);
+    expect(screen.queryByText("plain success")).not.toBeInTheDocument();
+    const status = screen.getByText("Reservation created").closest('[role="status"]') as HTMLElement;
+    expect(within(status).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+
+    fireEvent.click(within(status).getByRole("button", { name: "Open reservation" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    advance(5_000);
+    expect(screen.queryByText("Reservation created")).not.toBeInTheDocument();
+  });
+
+  it("Dismiss closes it without running the action", () => {
+    render(<Toaster />);
+    const onAction = vi.fn();
+    act(() => {
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    advance(5_000);
+    expect(screen.queryByText("Reservation created")).not.toBeInTheDocument();
+    expect(onAction).not.toHaveBeenCalled();
   });
 });
