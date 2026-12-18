@@ -8,8 +8,13 @@ Two invariants, each run on every ledger:
    takes the same row on every run, by one explicit order per ledger
    (`l1_assignment_service.KEY_ROW_ORDER`, `l2_membership_service.KEY_ROW_ORDER`, the
    shape of `route_service.KEY_PIN_ORDER`): the ACTIVE row, then the oldest FAILED row,
-   then the smaller id. The active-row indexes cover ACTIVE rows only, so a key can hold
-   an ACTIVE and a FAILED row, or two FAILED rows. Each layout below is written so that
+   then the smaller id. Before #2029 the active-row indexes covered ACTIVE rows only, so
+   a key could hold an ACTIVE and a FAILED row, or two FAILED rows; since #2029 the
+   one-live-row indexes refuse that (on L2 for rows of one port on one allocation, the
+   layouts here), so each layout of two live rows is seeded below the guard, on the
+   ledger as it stood before (tests/_ledger_live_key_index.py), and the order is kept: it
+   decides which row is meant should a key ever hold more than one. Each layout below is
+   written so that
    the order the rows were inserted in, their creation times, and their ids, read alone,
    point at the OTHER row in at least one case; "meant" is the row the order takes.
    SQLite answers an unordered SELECT in insertion order, so the layouts that insert the
@@ -45,6 +50,8 @@ from app.services.l1_assignment_service import freeze_reservation_wiring
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
+
+from tests._ledger_live_key_index import drop_live_key_indexes
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -179,6 +186,10 @@ class _Ledger:
     async def seed(self, layout, *, intended=None, last_error=None):
         if self.layer == "l2":
             self.va = await _allocation()
+        if self.layer != "l3" and sum(status != "RELEASED" for _n, status, *_ in layout) > 1:
+            # Issue #2029: the one-live-row index refuses a second live row of the key,
+            # so a layout of two is seeded on the ledger as it stood before #2029.
+            await drop_live_key_indexes(test_engine)
         # Foreign rows: another reservation on the same switch on another pair or
         # allocation, and the same reservation on another switch.
         for res, sw in ((RES_2, SW), (RES, SW_2)):
@@ -196,7 +207,14 @@ class _Ledger:
             )
 
     async def _foreign(self, res, sw, status):
-        if self.layer == "l1" and res == RES_2:
+        if status == "FAILED":
+            # One key holds one live row on every ledger (issue #2007,
+            # `uq_route_live_per_res_device`; issue #2029, `uq_l1_live_per_res_switch_pair`
+            # and `uq_l2_live_per_res_switch_port_vlan`): the FAILED foreign row goes on a
+            # key of its own, still another reservation on the same switch, or the same
+            # reservation on another switch.
+            res, sw = (RES_3, sw) if res == RES_2 else (res, SW_3)
+        if self.layer == "l1" and res in (RES_2, RES_3):
             # Another reservation's ACTIVE row on the key's own pair would share its
             # active-pair slot: give it another pair on the same switch.
             async with TestSessionLocal() as s:
@@ -212,17 +230,12 @@ class _Ledger:
                 s.add(row)
                 await s.commit()
                 return row.id
-        if self.layer == "l2" and res == RES_2:
-            saved, self.va = self.va, await _allocation(RES_2, 200)
+        if self.layer == "l2" and res in (RES_2, RES_3):
+            saved, self.va = self.va, await _allocation(res, 200)
             try:
                 return await self.insert(res, sw, status)
             finally:
                 self.va = saved
-        if self.layer == "l3" and status == "FAILED":
-            # One key holds one live pin (issue #2007, `uq_route_live_per_res_device`):
-            # the FAILED foreign pin goes on a key of its own, still another
-            # reservation on the same switch, or the same reservation on another switch.
-            res, sw = (RES_3, sw) if res == RES_2 else (res, SW_3)
         return await self.insert(res, sw, status)
 
     async def row(self, name_or_id) -> tuple:

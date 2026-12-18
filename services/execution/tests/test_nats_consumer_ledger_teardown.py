@@ -33,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._ledger_live_key_index import drop_live_key_indexes
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -1054,8 +1055,10 @@ async def test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it(cre
 
 # --- an L1 key holding an ACTIVE and a FAILED row (issue #2009) ---
 #
-# The active-pair index covers ACTIVE rows only, so one (reservation, switch, pair) key can
-# hold an ACTIVE row and a FAILED build beside it. Each case runs with each row written
+# Before #2029 the active-pair index covered ACTIVE rows only, so one (reservation,
+# switch, pair) key could hold an ACTIVE row and a FAILED build beside it; since #2029 the
+# one-live-row index refuses that, so the layouts are seeded below the guard
+# (tests/_ledger_live_key_index.py). Each case runs with each row written
 # first (the FAILED one also older with the smaller id), so no answer can come from the
 # order the rows were written in, which is the order SQLite answers an unordered SELECT.
 
@@ -1063,7 +1066,9 @@ async def test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it(cre
 async def _seed_l1_active_and_failed_twin(active_first: bool) -> dict:
     """One L1 key holding an ACTIVE row and a FAILED build beside it, written in the
     given order; the FAILED one is the older with the smaller id when written first.
-    Returns the two row ids by name."""
+    Returns the two row ids by name. Since #2029 the one-live-row index refuses that
+    key, so it is seeded below the guard, on the ledger as it stood before #2029."""
+    await drop_live_key_indexes(test_engine)
     from datetime import datetime, timedelta, timezone
 
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -1195,6 +1200,8 @@ async def test_a_teardown_over_a_key_with_two_live_rows_reaches_every_layer(
     from datetime import datetime, timedelta, timezone
 
     rows, removals, ends = TWO_LIVE_ROW_LAYOUTS[layout]
+    # Since #2029 the one-live-row index refuses such a key: seeded below the guard.
+    await drop_live_key_indexes(test_engine)
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     order = [1, 0] if newest_first else [0, 1]
     model = L1ConnectionAssignment if layer == "l1" else L2PortAssignment
@@ -1259,4 +1266,70 @@ async def test_a_teardown_over_a_key_with_two_live_rows_reaches_every_layer(
     assert got == ends
     other_model = L2PortAssignment if layer == "l1" else L1ConnectionAssignment
     assert await _statuses(other_model) == ["RELEASED"]
+    assert await _statuses(RouteAssignment) == ["RELEASED"]
+
+
+# --- an L1 key raced by two replicas, then torn down (issue #2029) ---
+
+
+async def test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer():
+    """Issue #2029, the issue's sequence through the consumer's real apply: two execution
+    replicas handle one reservation's wiring at once; this one connects the pair while
+    the other's connect of the same pair failed, and the other's failure write by key
+    commits between this connect's reads and its insert. Before #2029 both inserts
+    landed (the active-pair index covers ACTIVE rows only), the key held an ACTIVE row
+    and a FAILED build, and on main before #2031 the terminal teardown raised
+    MultipleResultsFound before L2 and L3. Now the connect's insert is refused by the
+    one-live-row index and its lost round flips the other replica's FAILED row ACTIVE,
+    its attempts kept; the key holds that one row. A terminal event's teardown then
+    disconnects it once, releases it, and goes on to L2 and L3, whose removals are
+    driven and whose rows end RELEASED."""
+    from app.services import l1_assignment_service as l1svc
+    from app.services.l1_assignment_service import record_l1_failed
+    from app.services.nats_consumer import _apply_wiring_pairs
+
+    await _seed_l2()
+    await _seed_l3()
+    real_insert = l1svc.insert_live_row
+    raced = []
+
+    async def insert_after_the_other_replica(db, row, what):
+        if not raced:
+            raced.append(row.status)
+            async with TestSessionLocal() as other:
+                await record_l1_failed(
+                    other, RES_ID, SW_L1, "0/0/2", "0/0/1", 1, "boom", intended="ACTIVE"
+                )
+        return await real_insert(db, row, what)
+
+    execute_fn, calls = _recorder()
+    with ExitStack() as stack:
+        for p in _driver_patches(execute_fn):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch.object(l1svc, "insert_live_row", new=insert_after_the_other_replica)
+        )
+        await _apply_wiring_pairs(
+            RES_ID,
+            {},
+            {SW_L1: [("0/0/1", "0/0/2", None)]},
+            [],
+            _inventory(),
+            _db_session_factory(),
+        )
+    assert raced == ["ACTIVE"], "the connect reached its insert"
+    assert calls.count("connect_ports") == 1
+    async with TestSessionLocal() as s:
+        rows = (await s.execute(select(L1ConnectionAssignment))).scalars().all()
+    assert [(r.status, r.intended, r.attempts, r.last_error) for r in rows] == [
+        ("ACTIVE", "ACTIVE", 1, None)
+    ]
+
+    execute_fn, calls = _recorder()
+    await _handle("reservation.cancelled", execute_fn)
+    assert calls.count("disconnect_ports") == 1
+    assert "remove_from_vlan" in calls
+    assert "remove_route" in calls
+    assert await _statuses(L1ConnectionAssignment) == ["RELEASED"]
+    assert await _statuses(L2PortAssignment) == ["RELEASED"]
     assert await _statuses(RouteAssignment) == ["RELEASED"]

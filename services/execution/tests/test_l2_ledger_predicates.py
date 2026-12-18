@@ -36,6 +36,8 @@ from app.services.l2_membership_service import (
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._ledger_live_key_index import drop_live_key_indexes
+
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
 
@@ -201,11 +203,13 @@ async def test_settling_an_undone_join_settles_only_its_own_row():
 
 
 async def test_settling_refuses_two_owing_rows_and_leaves_nothing_for_the_next_commit():
-    """Two FAILED rows of one key can both owe the undo (the unique index covers ACTIVE
-    rows only), so the UPDATE matches 2. The function refuses (its rowcount is not 1)
-    and promises nothing written and the session rolled back: the caller's next commit
-    on the same session (release_l2_membership in the removal path) must not write the
-    refused UPDATE."""
+    """Two FAILED rows of one key both owing the undo, so the UPDATE matches 2. The
+    function refuses (its rowcount is not 1) and promises nothing written and the
+    session rolled back: the caller's next commit on the same session
+    (release_l2_membership in the removal path) must not write the refused UPDATE.
+    Since #2029 the one-live-row index refuses such a key, so it is seeded below the
+    guard (tests/_ledger_live_key_index.py), the ledger as it stood before #2029."""
+    await drop_live_key_indexes(test_engine)
     va = await _alloc()
     owing = {
         "first": await _seed(KEY, "FAILED", va, **OWED, attempts=2),
@@ -245,16 +249,19 @@ async def test_a_join_reuses_only_its_own_failed_row():
 
 async def test_a_join_supersedes_only_a_frozen_reservations_active_row_on_its_port():
     """A frozen reservation's ACTIVE row on the same switch and port is parked as a
-    stale join; its rows on another port, and its rows that are not ACTIVE, are not."""
+    stale join; its rows on another port, and its rows that are not ACTIVE, are not.
+    The row that is not ACTIVE sits on another allocation of that reservation: since
+    #2029 a second live row on the stale row's own allocation is refused."""
     va = await _alloc()
     va_2 = await _alloc(reservation=RES_2, vlan_id=200)
+    va_3 = await _alloc(reservation=RES_2, vlan_id=300)
     async with TestSessionLocal() as s:
         s.add(ReservationWiringState(reservation_id=RES_2, frozen=True, frozen_at=T0))
         await s.commit()
     untouched = {
         "other-port": await _seed((RES_2, SW, PORT_2), "ACTIVE", va_2),
         "not-active": await _seed(
-            (RES_2, SW, PORT), "FAILED", va_2, intended="RELEASED", attempts=2, last_error="x"
+            (RES_2, SW, PORT), "FAILED", va_3, intended="RELEASED", attempts=2, last_error="x"
         ),
     }
     before = await _snapshot(untouched)
