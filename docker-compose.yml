@@ -309,8 +309,24 @@ services:
     networks:
       - herd-net
     restart: unless-stopped
+    # Healthy only when the server answers AND every schema init.sql creates exists
+    # (issue #2117). The image runs init.sql once, on an empty volume; when that run
+    # fails (an init.sql the container cannot read, for example on a host with umask
+    # 077), the restart skips initialization and the server starts with no service
+    # schemas, which a bare pg_isready reported healthy. The user and database are the
+    # container's own (with the image's defaults), so they are the ones init.sql ran
+    # as. The list must equal init.sql's CREATE SCHEMA lines
+    # (tests/unit/test_postgres_init_readable.py); every tagged release's init.sql created all
+    # of them, so a volume from any release passes.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-herd}"]
+      test:
+        - CMD-SHELL
+        - >-
+          [ "$$(psql -XtA -U "$${POSTGRES_USER:-postgres}" -d "$${POSTGRES_DB:-$${POSTGRES_USER:-postgres}}"
+          -c "SELECT bool_and(to_regnamespace(s) IS NOT NULL) FROM unnest(ARRAY['auth', 'inventory',
+          'reservations', 'acl', 'user_profile', 'cabling', 'execution', 'notifications',
+          'ai_orchestrator', 'integration', 'secrets']) AS s")" = t ] ||
+          { echo "not ready, or a schema infra/postgres/init.sql creates is missing (see docs/TROUBLESHOOTING.md)"; exit 1; }
       interval: 10s
       timeout: 5s
       retries: 5

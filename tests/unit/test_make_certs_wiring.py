@@ -55,6 +55,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE = REPO_ROOT / "Makefile"
 CERTS_SCRIPT = REPO_ROOT / "scripts" / "make_certs.sh"
 PORTS_SCRIPT = REPO_ROOT / "scripts" / "check_gateway_ports_free.sh"
+INIT_CHECK_SCRIPT = REPO_ROOT / "scripts" / "check_init_files_readable.sh"
 DYNAMIC = REPO_ROOT / "infra" / "traefik" / "dynamic.yml"
 BASE_COMPOSE = REPO_ROOT / "docker-compose.yml"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -84,6 +85,12 @@ def _checkout(tmp_path: Path, dotenv: str | None = None) -> Path:
     shutil.copy2(MAKEFILE, root / "Makefile")
     shutil.copy2(CERTS_SCRIPT, root / "scripts" / CERTS_SCRIPT.name)
     shutil.copy2(PORTS_SCRIPT, root / "scripts" / PORTS_SCRIPT.name)
+    shutil.copy2(INIT_CHECK_SCRIPT, root / "scripts" / INIT_CHECK_SCRIPT.name)
+    # The start targets also check the Postgres init file (issue #2117).
+    init_sql = root / "infra" / "postgres" / "init.sql"
+    init_sql.parent.mkdir(parents=True)
+    init_sql.write_text("SELECT 1;\n")
+    init_sql.chmod(0o644)
     if dotenv is not None:
         (root / ".env").write_text(dotenv)
     return root

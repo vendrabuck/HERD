@@ -67,6 +67,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_gateway_ports_free.sh"
 CERTS_SCRIPT = REPO_ROOT / "scripts" / "make_certs.sh"
+INIT_CHECK_SCRIPT = REPO_ROOT / "scripts" / "check_init_files_readable.sh"
 MAKEFILE = REPO_ROOT / "Makefile"
 BASE_COMPOSE = REPO_ROOT / "docker-compose.yml"
 DEV_OVERRIDE = REPO_ROOT / "docker-compose.override.yml"
@@ -598,13 +599,20 @@ def _checkout(
     tmp_path: Path, dirname: str, compose: bool = False, dotenv: str | None = None
 ) -> Path:
     """A scratch copy of the checkout's Makefile, guard script, and the
-    certificate script the start targets also run (issue #1239), with a
-    scratch `.env` holding `dotenv` when given."""
+    certificate script the start targets also run (issue #1239), the init file
+    check and a readable init file (issue #2117), with a scratch `.env` holding
+    `dotenv` when given."""
     root = tmp_path / dirname
     (root / "scripts").mkdir(parents=True)
     shutil.copy2(MAKEFILE, root / "Makefile")
     shutil.copy2(SCRIPT, root / "scripts" / SCRIPT.name)
     shutil.copy2(CERTS_SCRIPT, root / "scripts" / CERTS_SCRIPT.name)
+    shutil.copy2(INIT_CHECK_SCRIPT, root / "scripts" / INIT_CHECK_SCRIPT.name)
+    # The start targets also check the Postgres init file (issue #2117).
+    init_sql = root / "infra" / "postgres" / "init.sql"
+    init_sql.parent.mkdir(parents=True)
+    init_sql.write_text("SELECT 1;\n")
+    init_sql.chmod(0o644)
     if compose:
         (root / "docker-compose.yml").write_text("services:\n  a:\n    image: busybox\n")
     if dotenv is not None:

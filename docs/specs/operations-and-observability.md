@@ -1314,6 +1314,28 @@ upgrade in
   set value, the empty string included, is never replaced. Issue #1830. \
   Enforced in: `services/common/herd_common/schema_init.py` (`export_db_schema`, `DB_SCHEMA_VARIABLE`, `create_all_and_stamp`); `services/acl/migrations/env.py` (`export_db_schema`); `services/ai-orchestrator/migrations/env.py` (`export_db_schema`); `services/auth/migrations/env.py` (`export_db_schema`); `services/cabling/migrations/env.py` (`export_db_schema`); `services/execution/migrations/env.py` (`export_db_schema`); `services/integration/migrations/env.py` (`export_db_schema`); `services/inventory/migrations/env.py` (`export_db_schema`); `services/notifications/migrations/env.py` (`export_db_schema`); `services/reservations/migrations/env.py` (`export_db_schema`); `services/secrets/migrations/env.py` (`export_db_schema`); `services/user-profile/migrations/env.py` (`export_db_schema`) \
   Pinned by: `services/common/tests/test_schema_upgrade_on_start.py` (`test_export_db_schema_sets_only_an_unset_variable_and_only_to_a_schema`, `test_the_upgrade_at_start_runs_the_revisions_in_db_schema_or_else_the_callers_schema`); `tests/unit/test_migration_env_exports_db_schema.py` (`test_every_migration_chain_has_an_env_py_and_there_are_eleven`, `test_every_env_py_exports_db_schema_from_settings_before_the_revisions_load`, `test_the_detector_accepts_the_real_shape_and_honest_reshapings`, `test_the_detector_reports_each_broken_env_py`, `test_the_detector_names_what_it_found`, `test_the_derivation_sees_a_chain_without_an_env_py`, `test_the_detector_names_each_shape_it_reports`, `test_the_detector_reports_a_second_binding_of_the_helper_or_settings`, `test_every_revision_reads_db_schema_in_the_common_shape`, `test_every_read_exception_is_a_revision_that_still_needs_it`, `test_the_revision_check_accepts_the_common_shape_and_its_layouts`, `test_the_revision_check_names_each_other_read`, `test_a_read_exception_goes_stale_when_its_file_goes_or_conforms`); `services/common/tests/test_migration_model_parity_live_pg.py` (`test_migration_chain_builds_the_model_schema`); `services/common/tests/test_schema_upgrade_on_start_live_pg.py` (`test_a_used_schema_of_a_real_chain_is_upgraded_at_start_and_its_rows_kept`)
+- **OPS-SCHEMA-17.** A database that did not get the schemas `infra/postgres/init.sql`
+  creates is never reported healthy, and a start that would leave one is refused
+  before it starts (issue #2117). The `postgres` health check passes only when `psql`,
+  connected as the container's `POSTGRES_USER` to its `POSTGRES_DB` (with the image's
+  defaults: `postgres`, and the user's name), answers `t` to a query that every one of
+  the schemas init.sql creates exists; the list in the check equals init.sql's
+  `CREATE SCHEMA` lines, in order. A server that does not answer, or answers anything
+  else, fails the check with the line `not ready, or a schema infra/postgres/init.sql
+  creates is missing (see docs/TROUBLESHOOTING.md)`, so the services that wait on
+  `service_healthy` do not start. Every tagged release's init.sql created all eleven
+  schemas, so a volume any release initialized passes. Before anything is built or
+  started, `make up` (`dev`), `prod`, `stack-up`, and the gate's `_master-stack-up`
+  run `_assert-init-files-readable`, which refuses, naming the file, its mode, and
+  `chmod a+r <file>`, when a file in `POSTGRES_INIT_FILES` (the init files
+  docker-compose.yml mounts under `/docker-entrypoint-initdb.d/`) lacks the
+  other-read permission bit; the container's user is not the checkout's owner, so
+  the owner's own read permission proves nothing. A missing file is refused as a
+  usage error (exit 2). Not checked: the other files the compose files bind-mount
+  from the checkout, and a stack started with `docker compose up` directly, which
+  the health check alone covers. \
+  Enforced in: `docker-compose.yml` (`healthcheck`, `to_regnamespace`); `Makefile` (`_assert-init-files-readable`, `POSTGRES_INIT_FILES`); `scripts/check_init_files_readable.sh` (`-perm -004`) \
+  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_checks_exactly_the_schemas_init_sql_creates`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).

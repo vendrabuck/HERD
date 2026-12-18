@@ -138,6 +138,24 @@ Second most common: config service started but `config.json` was never written. 
 
 Check with `make logs` or `docker compose logs <service>`; the startup error message names the missing setting.
 
+### `make up` refuses: `infra/postgres/init.sql is not readable by the postgres container`
+
+`make up`, `make dev`, `make prod`, `make stack-up`, and the gates (`make master`, `make everything`) check the init file compose mounts into the Postgres container before anything starts (issue #2117), and refuse with:
+
+```
+Refusing to start: infra/postgres/init.sql is not readable by the postgres container (mode -rw-------).
+  Run: chmod a+r infra/postgres/init.sql   (or clone with umask 022).
+  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md.
+```
+
+The checkout was made under a restrictive umask (`077`), so the file is readable by its owner only, and the container's `postgres` user is another user. The check wants the file readable by other users (mode `644` or any mode with the other-read bit); a file at `640` is refused too. Run the `chmod` and start again. If this checkout's stack was started before the check existed, or with a plain `docker compose up`, its database volume may already be missing its schemas: see the next entry.
+
+### Postgres is unhealthy: a schema init.sql creates is missing
+
+`make up` fails with compose reporting the `postgres` container `is unhealthy`, and `docker inspect --format '{{json .State.Health.Log}}' <project>-postgres-1` shows `not ready, or a schema infra/postgres/init.sql creates is missing (see docs/TROUBLESHOOTING.md)`. The health check passes only when the server answers and every schema `infra/postgres/init.sql` creates exists (issue #2117), and it keeps saying this while Postgres is still starting, so read it after the container has been up for a minute. If the server answers, the cause is an init script that failed on the first start of an empty volume: `docker compose logs postgres` shows `psql: error: /docker-entrypoint-initdb.d/init.sql: Permission denied` (the file was not readable, previous entry) or another error, then `Skipping initialization` from the restart. The image runs the init script only on an empty volume, so fixing the file alone does not help: the volume keeps the database without the schemas.
+
+Fix the file (`chmod a+r infra/postgres/init.sql`), then recreate the volume: `docker compose down -v` and `make up` (on a `make prod` stack, `docker compose -f docker-compose.yml down -v` and `make prod`). `down -v` deletes the stack's volumes, its database included, so do this only on a stack whose database never held data: one that never came up, as here. Check first that the schemas are missing, with the user and database from `.env`: `docker compose exec postgres psql -U <POSTGRES_USER> -d <POSTGRES_DB> -c '\dn'` lists only `public`.
+
 ### A service exits at startup naming config.json
 
 The log of every service but config ends with `herd_common.config_loader.ConfigFileUnusable: HERD config file /etc/herd/config.json is unusable (<reason>). It is not the first-boot copy of the environment (no config.bootstrapped beside it), so it holds the operator's own settings, and this service will not start on environment values in their place.` followed by the remedy. `<reason>` is an exception class (`JSONDecodeError`, `UnicodeDecodeError`, `RecursionError`, `ValueError`, `PermissionError`, `FileNotFoundError` for a dangling link, `OSError` for a looping one), `not a JSON object: <type>`, or `not a regular file: <kind>`. The file was saved through the config page (or predates the bootstrap marker, or was edited by hand) and has since become unreadable or stopped being a JSON object; the services refuse to fall back to `.env` because its values may differ from the saved ones, an `AUTH_METHOD` of `ldap` or `oidc` included, whose fallback `local` opens registration (issue #1451, OPS-SET-4).

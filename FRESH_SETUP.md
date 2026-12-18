@@ -18,6 +18,8 @@ git clone <repo-url> HERD
 cd HERD
 ```
 
+Clone with a umask that leaves files readable by other users (the usual `022`). The Postgres container reads `infra/postgres/init.sql` from the checkout as a user of its own, so under umask `077` it cannot, and `make up` refuses to start until you run `chmod a+r infra/postgres/init.sql` (issue #2117; see [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
+
 ## 2. Create the environment file
 
 ```bash
