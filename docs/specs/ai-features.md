@@ -2212,8 +2212,9 @@ log extras is `operations-and-observability.md`.
 
 ### 8.12 Frontend surfaces
 
-**What it does.** The browser shows AI controls only when the status route says AI is
-usable, renders proposals as reviewable ghost nodes, and turns structured refusals into
+**What it does.** The browser offers AI controls only when the status route says AI is
+usable (the topology editor's Use AI button stays on screen, disabled, with the reason
+otherwise), renders proposals as reviewable ghost nodes, and turns structured refusals into
 plain sentences.
 
 **Surfaces.** `frontend/src/api/ai.ts`, `frontend/src/api/recipes.ts`,
@@ -2221,10 +2222,21 @@ plain sentences.
 
 **Rules.**
 
-- **AI-UI-1.** The topology editor's Use AI button renders only when the status reports
-  `enabled`. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`useAIStatus`) \
-  Pinned by: `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`)
+- **AI-UI-1.** The topology editor's Use AI button follows the status. Until the status
+  answers, and when its request fails, there is no button. When it reports `enabled`, the
+  button opens the generate dialog (disabled only while the canvas loads). Otherwise the
+  button is shown disabled (`aria-disabled`, so it stays in the tab order, and with no
+  click handler) with one reason as its hover text and its accessible description: for
+  an admin or superadmin `AI is not set up. To turn it on, set AI_PROVIDER and AI_API_KEY
+  or AI_BASE_URL in .env or on the HERD Configuration page (/config);
+  docs/AI_PROVIDERS.md has the steps.`, or, when the status reports `degraded`, `AI is set
+  up but its provider could not start. The ai-orchestrator log says why;
+  docs/AI_PROVIDERS.md has the fixes.`; for any other role, or no account loaded, `AI is
+  not available here. Ask an administrator to turn it on.` The assistant tab, recipe
+  drafting, the template editor's Suggest with AI, and the purpose suggestion stay hidden
+  while AI is off. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`useAIStatus`, `aiUnavailableReason`); `frontend/src/lib/aiUnavailable.ts` (`aiUnavailableReason`, `AI_OFF_ADMIN_TEXT`, `AI_BROKEN_ADMIN_TEXT`, `AI_OFF_USER_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UseAIButton.test.tsx` (`when AI is enabled, is a plain enabled button that opens the generate dialog, with no reason`, `when AI is off, a %s sees it disabled with the reason for that role (status %j)`, `with no account loaded, the reason is the one for a regular user`, `when the status request fails, shows no Use AI button at all`); `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`)
 - **AI-UI-2.** The generate dialog disables Generate for an empty prompt, names each
   unwireable connection on a `topology_unconnectable` 422, shows the server detail on a
   503 (or a provider-neutral sentence) and on a 504 (or `The AI model did not answer in

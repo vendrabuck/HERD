@@ -1648,7 +1648,8 @@ def test_the_seed_closing_lines_name_what_the_seed_makes():
 
     (scadmin,) = [u for u in ACL_TEST_USERS if u["username"] == "scadmin"]
     assert scadmin["role"] == "admin"
-    assert SEED_LINES[3] == f"Demo sign-in: {scadmin['email']} / {scadmin['password']} (admin, sees all)"
+    sign_in = f"{scadmin['email']} / {scadmin['password']}"
+    assert SEED_LINES[3] == f"Demo sign-in: {sign_in} (admin, sees all)"
     names = [shape[0] for shape in SHAPE_CATALOG]
     assert names.index("Point-to-Point Link") < VALID_TOPOLOGY_TARGET
     assert "Point-to-Point Link" in SEED_LINES[2]

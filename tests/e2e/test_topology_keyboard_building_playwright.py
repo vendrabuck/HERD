@@ -181,9 +181,10 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page, device_pair):
 
             # --- Save from the keyboard. A dialog opened by Connect selected
             # hands focus back to that button when it closes (TOPO-UI-16), and
-            # Save follows it in the toolbar: at most Use AI, Reserve Topology,
-            # and the version description lie between, so four Tab presses reach
-            # it (fewer when Use AI is off or Reserve is disabled).
+            # Save follows it in the toolbar: at most Use AI (focusable even when
+            # AI is off, AI-UI-1), Reserve Topology, and the version description
+            # lie between, so four Tab presses reach it (fewer when Reserve is
+            # disabled).
             expect(
                 pw_page.get_by_role("button", name="Connect selected", exact=True)
             ).to_be_focused(timeout=WAIT_MS)

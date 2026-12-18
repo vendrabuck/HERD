@@ -38,6 +38,7 @@ vi.mock("@/api/topologies", () => ({
 import { server } from "../mocks/server";
 import { TopologyPage } from "@/pages/TopologyPage";
 import { useAuthStore } from "@/stores/authStore";
+import { EMPTY_LAB_TEXT } from "@/lib/firstRun";
 import type { User } from "@/types/auth.types";
 
 /** The real auth store, signed in as `role` (null: no account loaded). The page
@@ -103,6 +104,8 @@ describe("TopologyPage empty-lab note", () => {
       renderPage();
       await waitFor(() => expect(noteParagraph()).not.toBeNull());
       const note = noteParagraph()!;
+      // The copy module's text is the text the page renders.
+      expect(EMPTY_LAB_TEXT).toBe(NOTE);
       expect(note.querySelector("code")).toHaveTextContent(/^make seed$/);
       const links = Array.from(note.querySelectorAll("a")).map((a) => [
         a.textContent,

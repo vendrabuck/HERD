@@ -26,6 +26,7 @@ vi.mock("@/components/devices/DynamicFieldRenderer", () => ({
 
 import { server } from "../mocks/server";
 import { CreateDeviceForm } from "@/components/admin/CreateDeviceForm";
+import { NO_DEVICE_TEMPLATES_TEXT } from "@/lib/firstRun";
 
 const TEMPLATE = {
   id: "tmpl-1",
@@ -245,6 +246,7 @@ describe("CreateDeviceForm", () => {
       const hint = await screen.findByText(
         (_, el) => el?.tagName === "P" && el.textContent === HINT,
       );
+      expect(NO_DEVICE_TEMPLATES_TEXT).toBe(HINT);
       const link = hint.querySelector("a");
       expect(link).toHaveTextContent(/^Templates$/);
       expect(link).toHaveAttribute("href", "/templates");
