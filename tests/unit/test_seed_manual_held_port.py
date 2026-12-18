@@ -1,10 +1,10 @@
 """`make seed-manual`'s `held-port` piece (seedtools/manual.py): a booking refused its
 wiring, and a draft whose commit a held port refuses.
 
-The invariant: after a run that exits 0, user5's "Trunk soak" booking is ACTIVE and
-wired and its fork holds both ends of the sample transit trunk; user2's "Trunk add-on"
+The invariant: after a run that exits 0, user8's "Trunk soak" booking is ACTIVE and
+wired and its fork holds both ends of the sample transit trunk; user5's "Trunk add-on"
 booking is ACTIVE and wired, its fork holds only its activation snapshot, and its draft
-carries one L1 line whose only path runs over that trunk; and user2's "Trunk failover"
+carries one L1 line whose only path runs over that trunk; and user5's "Trunk failover"
 booking is ACTIVE with its wiring refused for a held port and its owner told once. A
 run on a stack that holds all of it sends no write (pinned with every piece in
 test_seed_manual_story.py); a run that finds any of the three no longer the story's
@@ -237,8 +237,19 @@ def test_a_fresh_run_gives_each_booker_its_marked_topology(storied):
 
 def test_a_fresh_run_holds_the_trunk_wires_the_add_on_and_refuses_the_failover(storied):
     hold, save, refused = (_one_live(storied, b) for b in manual.TRUNK_BOOKINGS)
-    assert hold["user_id"] == storied.users["user5"]["id"]
-    assert save["user_id"] == refused["user_id"] == storied.users["user2"]["id"]
+    assert hold["user_id"] == storied.users["user8"]["id"]
+    assert save["user_id"] == refused["user_id"] == storied.users["user5"]["id"]
+    # Nothing of the piece reaches user2, whose bell and list are in figures.
+    ours = {hold["id"], save["id"], refused["id"]}
+    user2 = storied.users["user2"]["id"]
+    assert not [
+        n
+        for n in storied.notifications
+        if n["user_id"] == user2 and n["data"]["reservation_id"] in ours
+    ]
+    assert not [
+        r for r in storied.reservations.values() if r["id"] in ours and r["user_id"] == user2
+    ]
     assert (hold["wiring_refusal"], save["wiring_refusal"]) == (None, None)
     held = storied.forks[hold["id"]]["versions"][-1]["canvas_data"]
     assert storied._trunk_ends(held) == _trunk_ends(storied)
@@ -350,7 +361,7 @@ def test_a_trunk_topology_that_is_not_the_story_s_is_refused_before_any_booking(
     topology["canvas_data"] = {**topology["canvas_data"], "edges": []}
     stack.requests.clear()
     assert _refusal(stack, monkeypatch, only=("held-port",)) == (
-        "user2's topology 'Trunk failover' does not have the story's lines; seed-manual books "
+        "user5's topology 'Trunk failover' does not have the story's lines; seed-manual books "
         "only a topology it made, so rename or delete that topology and run again"
     )
     assert [w for w in _writes(stack) if w[1].startswith("/reservations")] == []
@@ -372,7 +383,7 @@ def test_a_refusal_nobody_is_told_of_stops_the_run(storied, monkeypatch):
     _one_live(stack, TRUNK_REFUSED)["status"] = "COMPLETED"
     monkeypatch.setattr(stack, "_notify", lambda *args, **kwargs: None)
     message = _refusal(stack, monkeypatch, at=T0 + timedelta(hours=1), only=("held-port",))
-    assert message.startswith("user2 has no Wiring not set up notification of reservation ")
+    assert message.startswith("user5 has no Wiring not set up notification of reservation ")
     assert message.endswith(
         "after 30 s (see the notifications service's log, and the owner's notification settings)"
     )

@@ -124,20 +124,20 @@ change because another piece took a device):
   notification; marks read the oldest notification about one of user2's marked
   bookings when none of those is read (every page of the bell is read); turns off
   device health notifications when on.
-- `held-port` (admin, user5, and user2; the week rule): `Manual sample transit switch
+- `held-port` (admin, user8, and user5; the week rule): `Manual sample transit switch
   1` and `2` on the sample patch switch's template, with no failure knob, joined by
   one trunk, 0/0/8 to 0/0/8, and `Manual sample host 1` to `6` on `Helix HF-3300`, each
   eth1 cabled to 0/0/1, 0/0/2, or 0/0/3 of a transit switch, one host of each pair on
   each switch, so every pair's only path runs over the trunk; all eight join Lab Bravo,
   looked up and refused the way the sample gear is. Three topologies, each owned by
-  its booker and carrying the story's mark: user5's "Trunk soak" (hosts 1 and 2, an
-  L1 line), user2's "Trunk add-on" (hosts 5 and 6, unlinked) and "Trunk failover"
-  (hosts 3 and 4, an L1 line). Then three week-long bookings, in this order: user5
-  books Trunk soak, whose fork then holds both trunk ends; user2 books Trunk add-on,
+  its booker and carrying the story's mark: user8's "Trunk soak" (hosts 1 and 2, an
+  L1 line), user5's "Trunk add-on" (hosts 5 and 6, unlinked) and "Trunk failover"
+  (hosts 3 and 4, an L1 line). Then three week-long bookings, in this order: user8
+  books Trunk soak, whose fork then holds both trunk ends; user5 books Trunk add-on,
   which is wired (it has no line), and its fork's draft gets an L1 line between its
-  hosts, which the conflict figure commits and the save refuses (RES-FORK-24); user2
+  hosts, which the conflict figure commits and the save refuses (RES-FORK-24); user5
   books Trunk failover, which turns ACTIVE with its wiring refused for a port another
-  booking holds (RES-FORK-21), and the run waits for that refusal and for user2's
+  booking holds (RES-FORK-21), and the run waits for that refusal and for user5's
   "Wiring not set up" notification (RES-FORK-23). Marker of each: the owner, the
   exact purpose, the topology. The time rule (`plan_trunk`): a row the week rule
   keeps is kept only while it is still the story's (the holder and Trunk add-on
@@ -2211,6 +2211,10 @@ HOST_PORT = "eth1"
 # The draft line the conflict figure commits, between the save booking's two hosts.
 TRUNK_LINK_ID = "manual-sample-trunk-link"
 WIRING_REFUSED_EVENT = "reservation.wiring_refused"
+# The holder, and the owner of the other two bookings: Lab Bravo accounts that no figure
+# signs in as besides these, so the refusal, its notification, and the bookings stay out
+# of user2's bell, list, and topology figures (the calendar shows everyone's bookings).
+HOLD_OWNER = "user8"
 REFUSAL_WAIT_SECONDS = 30
 
 
@@ -2232,7 +2236,7 @@ class TrunkBooking:
 
 TRUNK_HOLD = TrunkBooking(
     "hold",
-    PEER_OWNER,
+    HOLD_OWNER,
     "Trunk soak",
     "Line-rate soak across the transit trunk",
     "performance_benchmark",
@@ -2242,7 +2246,7 @@ TRUNK_HOLD = TrunkBooking(
 )
 TRUNK_SAVE = TrunkBooking(
     "save",
-    STORY_OWNER,
+    PEER_OWNER,
     "Trunk add-on",
     "Second link over the transit trunk",
     "feature_development",
@@ -2252,7 +2256,7 @@ TRUNK_SAVE = TrunkBooking(
 )
 TRUNK_REFUSED = TrunkBooking(
     "refused",
-    STORY_OWNER,
+    PEER_OWNER,
     "Trunk failover",
     "Failover rehearsal over the transit trunk",
     "qa_regression",
@@ -2523,12 +2527,12 @@ def seed_held_port(story: Story) -> str:
         ]
         for b in TRUNK_BOOKINGS
     }
-    user2 = story.account(STORY_OWNER)
+    saver, refused_owner = story.account(TRUNK_SAVE.owner), story.account(TRUNK_REFUSED.owner)
     fits = {
         TRUNK_HOLD.key: lambda r: _refusal_reason(r) is None,
-        TRUNK_SAVE.key: lambda r: _refusal_reason(r) is None and _save_fork_is_fresh(user2, r),
+        TRUNK_SAVE.key: lambda r: _refusal_reason(r) is None and _save_fork_is_fresh(saver, r),
         TRUNK_REFUSED.key: lambda r: (
-            _refusal_reason(r) == "port_claimed" and _told_of_refusal(user2, r)
+            _refusal_reason(r) == "port_claimed" and _told_of_refusal(refused_owner, r)
         ),
     }
     plans = plan_trunk(marked, story.clock(), fits)
@@ -2707,8 +2711,6 @@ STORY: tuple[Piece, ...] = (
         (
             "user-reservations/wiring-refused",
             "user-live-editing/port-conflict",
-            "user-notifications/panel",
-            "user-reservations/list",
             "user-reservations/calendar",
         ),
         seed_held_port,
