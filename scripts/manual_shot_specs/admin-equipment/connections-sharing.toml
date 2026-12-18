@@ -1,0 +1,63 @@
+# The Connections page filtered to one sample access switch, with the Shareable chains
+# list open (admin-equipment.html, "Share a link between switches"). Needs `make seed`
+# then `make seed-manual` (seedtools/manual.py, piece sample-gear): Manual sample access
+# switch 1 and 2, joined eth7 to eth7 (exclusive) and eth8 to eth8 (shared), and by
+# nothing else. The device filter is the page's own state, read with GETs and saved
+# nowhere; the chains list reads each chain with GETs. Nothing is shared or changed:
+# the figure never clicks Share or Make exclusive.
+alt = "The Connections page filtered to Manual sample access switch 1: the Shareable chains on this page list naming the eth8 chain Shared with Make exclusive and the eth7 chain Can be shared with Share, then the table of the switch's two cables with their Side A, Side B, Type, Sharing (Exclusive and Shared), Notes, Created By, Date, and Actions columns."
+user = "admin1"
+route = "/admin/connections"
+clip = 'div:has(> div > h2:text-is("Connections"))'
+viewport = [1280, 900]
+margin = [0, 0, 8, 0]
+
+[[steps]]
+action = "fill"
+selector = 'input[placeholder="Filter by device name..."]'
+text = "Manual sample access switch 1"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name=/^Manual sample access switch 1/]'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Clear" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Shareable chains" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=list[name="Chains that can be shared" s] >> li >> nth=1'
+
+# Move the focus off the toggle, so no focus ring shows.
+[[steps]]
+action = "press"
+key = "Escape"
+
+[[pins]]
+n = 1
+selector = 'role=button[name="Shareable chains" s]'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'role=region[name="Shareable chains" s]'
+side = "r"
+
+# On the row's Shared tag, since a pin over the column heading would sit in the list.
+[[pins]]
+n = 3
+selector = 'tbody >> span:text-is("Shared")'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'tbody >> tr:has-text("eth7") >> role=button[name="Share" s]'
+# Below Share, at the foot of the table: the row's Delete sits right beside it and the
+# row above holds Make exclusive.
+side = "b"
+pad = 2

@@ -71,16 +71,16 @@
       <div class="shot-frame">
         <!-- shot:user-topology/list:start -->
         <div class="shot-stage shot-real">
-          <img src="assets/shots/user-topology/list.png" width="1440" height="444" alt="The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user&#x27;s four topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:88.36%;top:15.38%;width:8.31%;height:8.11%" data-anno="1" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:3.33%;top:27.09%;width:16.67%;height:46.85%" data-anno="2" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:66.12%;top:43.54%;width:5.18%;height:3.6%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:21.11%;top:27.09%;width:75.56%;height:10.81%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <img src="assets/shots/user-topology/list.png" width="1440" height="493" alt="The Topologies page: the heading with its count, the Export JSON, Export CSV, Import, Topology templates, and New Topology controls, the filter panel with Search topologies and Owner set to Mine, the selection bar for one ticked row, and the table of the user&#x27;s five topologies with Name, Owner, Created, and Updated headings and Clone and Delete in each row." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:88.36%;top:13.85%;width:8.31%;height:7.3%" data-anno="1" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.33%;top:24.4%;width:16.67%;height:42.19%" data-anno="2" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:66.56%;top:39.21%;width:5.18%;height:3.25%" data-anno="3" data-anno-pin="r" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:21.11%;top:24.4%;width:75.56%;height:9.74%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/user-topology/list.png">Open the full-size image</a>
         <!-- shot:user-topology/list:end -->
       </div>
-      <p class="shotcap"><b>The Topologies list</b> as user2 sees it with the Owner filter on Mine: user2's four topologies, most recently updated first, with one row ticked.</p>
+      <p class="shotcap"><b>The Topologies list</b> as user2 sees it with the Owner filter on Mine: user2's five topologies, most recently updated first, with one row ticked.</p>
     </figure>
 
     <ol class="legend">
@@ -264,7 +264,26 @@
       <li><b>Add N connections.</b> Adds every drawn line to the canvas at once, where HERD checks each one against the cabling graph and colours it.</li>
     </ol>
     <p><b>Layers.</b> L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from the pill.</p>
-    <p><b>Backbone ports.</b> A port at an end of a link that an admin has shared between two switches is grayed and tagged <code>BACKBONE</code> (none is pictured). It cannot be the end of a line, and clicking it says why; see <a href="admin-equipment.html#sharing">Share a link between switches</a>.</p>
+    <p><b>Backbone ports.</b> A port at an end of a link that an admin has shared between two switches is grayed and tagged <code>BACKBONE</code>. It cannot be the end of a line, and clicking it says why; see <a href="admin-equipment.html#sharing">Share a link between switches</a>.</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:user-topology/backbone-port:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-topology/backbone-port.png" width="952" height="584" alt="The wiring dialog titled Wire Manual sample firewall to Manual sample access switch 1: the firewall&#x27;s ports at the left, eth1 tagged CABLED; the switch&#x27;s ports at the right, eth7 tagged CABLED and eth8 grayed and tagged BACKBONE; and the message that eth8 is a backbone port a drawn link cannot end on." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:67.96%;top:65.15%;width:25.21%;height:4.79%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:8.51%;top:87.41%;width:31.84%;height:5.48%" data-anno="2" data-anno-pin="b" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/user-topology/backbone-port.png">Open the full-size image</a>
+        <!-- shot:user-topology/backbone-port:end -->
+      </div>
+      <p class="shotcap"><b>A backbone port in the wiring dialog,</b> between the sample firewall and Manual sample access switch 1, after a click on the switch's eth8. No line was drawn.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>A backbone port.</b> Grayed and tagged <code>BACKBONE</code>; hover it for "A backbone port: a shared link between switches uses it, so no drawn link can end on it". The switch's eth7, a cable that is not shared, stays <code>CABLED</code> and selectable.</li>
+      <li><b>Why not.</b> Clicking it draws nothing and says "eth8 is a backbone port: a shared link between switches uses it, so a drawn link cannot end on it".</li>
+    </ol>
     <p><b>Wiring straight across.</b> Connect 1:1 in order is the fast path for two devices with the same port layout. On the canvas, two or more connections between the same device pair collapse into one bundled edge with a count badge.</p>
 
     <p class="sectitle">Quick connect</p>

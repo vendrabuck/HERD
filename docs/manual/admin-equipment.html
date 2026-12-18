@@ -169,6 +169,29 @@
 
     <p class="sectitle" id="sharing">Share a link between switches</p>
     <p>A connection between two Layer 2 switches can be shared, so any number of reservations wire across it at once. The Connections table's <b>Sharing</b> column shows each cable as <b>Shared</b> or <b>Exclusive</b>. Click <b>Shareable chains</b>, beside the device filter, to list the chains of the connections on the current page that can be shared. A chain is a cable between two Layer 2 switches, or several cables joined through devices with no driver, such as patch panels; the list names each chain by its cables and marks it <b>Can be shared</b> or <b>Shared</b>. A cable's <b>Share</b> or <b>Make exclusive</b> action, in its row or in that list, opens one confirmation that lists every cable of the chain by device and port and says what the change means. Confirming changes every cable of the chain together.</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:admin-equipment/connections-sharing:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-equipment/connections-sharing.png" width="1280" height="501" alt="The Connections page filtered to Manual sample access switch 1: the Shareable chains on this page list naming the eth8 chain Shared with Make exclusive and the eth7 chain Can be shared with Share, then the table of the switch&#x27;s two cables with their Side A, Side B, Type, Sharing (Exclusive and Shared), Notes, Created By, Date, and Actions columns." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:85.92%;top:17.03%;width:10.33%;height:7.19%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.75%;top:27.6%;width:92.5%;height:28.54%" data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:51.45%;top:71.62%;width:4.27%;height:3.99%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:83.65%;top:84.29%;width:2.5%;height:3.19%" data-anno="4" data-anno-pin="b" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/admin-equipment/connections-sharing.png">Open the full-size image</a>
+        <!-- shot:admin-equipment/connections-sharing:end -->
+      </div>
+      <p class="shotcap"><b>The Connections page with Shareable chains open,</b> filtered to one switch, Manual sample access switch 1. It has two cables to its neighbour: the one on eth8 is shared, the one on eth7 is still exclusive.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>Shareable chains.</b> Shows or hides the list of chains for the connections on the current page; it checks only those, so filter or page to the cables you mean.</li>
+      <li><b>The chains list.</b> Each chain named by its cables, device and port at each end, marked <b>Can be shared</b> with <b>Share</b> or <b>Shared</b> with <b>Make exclusive</b>.</li>
+      <li><b>Sharing.</b> <b>Shared</b> or <b>Exclusive</b> for every cable on the page.</li>
+      <li><b>Share.</b> Opens the confirmation for the whole chain this cable is on; on a shared cable the same place reads <b>Make exclusive</b>.</li>
+    </ol>
     <p>A patch panel only joins two cables, and the switches on either side neither know nor care that it is there. So for a switch-to-switch link that runs through a panel you can record one connection, from switch port to switch port, and write the panel and its port numbers in <b>Notes</b> (up to 2,000 characters). That connection can be shared like any other.</p>
     <p>HERD refuses to share a chain that does not end at two different Layer 2 switches (a server cabled to the same patch panel is enough), a Layer 1 channel, a chain with a port whose wiring a reservation has not released, and a chain an active reservation wires; it refuses to make a chain exclusive while more than one active reservation uses it. The confirmation says which, naming the devices, ports, and reservations. A shared cable that is one of several in its chain cannot be deleted until the chain is made exclusive.</p>
     <p>In the topology editor, a port at an end of a shared connection is tagged <b>BACKBONE</b> in the wiring dialog and reads "(backbone)" in the quick connect list. It cannot be chosen as the end of a line in the wiring dialog, in quick connect, or in the attach dialog.</p>
