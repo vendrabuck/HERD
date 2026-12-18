@@ -5993,12 +5993,16 @@ async def wiring_pass_slot(get_db_session, reservation_id, *, wait: bool = True)
 
     The slot is the reservation's in-process lock, then its cross-replica advisory
     lock (`_replica_pass_lock`), always taken in that order. Every wiring pass holds it
-    from its frozen and version read to its stamp, so no two passes of one reservation
-    run at once on any replica: a later pass reads cabling's intent and the ledger only
-    after the earlier one stamped. With `wait` (the consumer) it waits for both and
-    yields True; without (the wiring lag sweep) it yields False at once when either is
-    taken. What it holds across the pass: one pooled connection, idle outside any
-    transaction, for as long as the pass runs.
+    from its frozen and version read to its stamp, so, while the advisory lock's
+    connection stays open, no two passes of one reservation run at once on any replica:
+    a later pass reads cabling's intent and the ledger only after the earlier one
+    stamped. If that connection is lost mid-pass (a Postgres restart, a terminated
+    backend, `idle_session_timeout`), Postgres releases the lock without the pass
+    noticing, another pass can enter, and the first one fails at its unlock. With
+    `wait` (the consumer) it waits for both and yields True; without (the wiring lag
+    sweep) it yields False at once when either is taken. What it holds across the
+    pass: one pooled connection, idle outside any transaction, for as long as the pass
+    runs; the pass opens others for its reads.
     """
     lock = _wiring_pass_lock(reservation_id)
     if not wait and lock.locked():

@@ -129,10 +129,12 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | the writing retry pass's own stamp, null, or in the past | null | a retry pass's failure write by row id, stale park, or supersession, nil-allocation, or unapplied-pin release | the row's `claimed_until` equals the stamp in the pass's `WiringRowClaims.held`, or (for a row the pass does not hold) is null or in the past, and the failure write's direction is admitted (WIRE-CLAIM-10); for the L3 holder's write after a partly failed switch, the stamp or null or in the past | nothing | WIRE-CLAIM-2, WIRE-CLAIM-8, WIRE-CLAIM-9, WIRE-CLAIM-10 |
 
 **Concurrency.** Inside one replica the consumer handles one message at a time; the
-background retry tick runs in the same process and can interleave with it. No two
-wiring_changed passes of one reservation (the consumer's or the wiring lag sweep's) run
-at once on any replica: each holds the reservation's pass slot, an in-process lock and a
-cross-replica advisory lock, from its frozen and version read to its stamp (WIRE-LAG-4). Successful
+background retry tick runs in the same process and can interleave with it. While the
+lock's connection stays open, no two wiring_changed passes of one reservation (the
+consumer's or the wiring lag sweep's) run at once on any replica: each holds the
+reservation's pass slot, an in-process lock and a cross-replica advisory lock, from its
+frozen and version read to its stamp (WIRE-LAG-4, which also says what happens when that
+connection is lost mid-pass). Successful
 build flips and retry failure writes are SQL compare-and-swaps on status (a retry
 failure write also on the claim stamp, and a retry pass's settles run under a row lock
 taken on the same condition, WIRE-CLAIM-8); every key-based write that decides its
@@ -3001,14 +3003,19 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
   and gives a failing reservation one early try. \
   Enforced in: `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`, `_sweep_one`, `LagSweepMemory`, `LAG_RECONCILES_PER_TICK`, `LAG_BACKOFF_CAP_SECONDS`) \
   Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_at_most_five_a_tick_oldest_first_then_the_least_recently_tried`, `test_a_reservation_that_raises_never_stops_the_others_and_backs_off`, `test_a_permanent_failure_backs_off_up_to_one_hour_and_never_loops_hot`, `test_a_transient_failure_is_retried_at_the_next_tick_quietly`, `test_a_listing_with_no_answer_does_nothing_quietly`, `test_the_sweep_does_nothing_while_cabling_still_fails_and_applies_at_the_first_answer`, `test_many_lagging_reservations_cost_at_most_five_reconciles_a_tick`, `test_an_unverified_reservation_backs_off_like_a_failure`, `test_a_reservation_no_longer_lagging_is_forgotten`, `test_a_reservation_whose_pass_slot_is_taken_elsewhere_is_left_and_not_counted_tried`, `test_a_stored_time_without_a_zone_is_read_as_utc`, `test_a_malformed_listing_entry_makes_the_listing_unusable`, `test_the_walk_stops_at_the_total_when_it_is_a_multiple_of_the_page`)
-- **WIRE-LAG-4.** No two wiring_changed passes of one reservation run at once, on one
-  replica or across replicas, whether each is the consumer's or the sweep's. Every pass
+- **WIRE-LAG-4.** While each pass's lock connection stays open, no two wiring_changed
+  passes of one reservation run at once, on one replica or across replicas, whether each
+  is the consumer's or the sweep's. Every pass
   holds the reservation's pass slot (`wiring_pass_slot`) from its frozen and version
   read to its stamp: first a per-reservation in-process lock, then a session-level
   Postgres advisory lock keyed on `herd-execution-wiring-pass:` and the reservation id,
   taken on a pooled connection of its own in AUTOCOMMIT mode, so no database transaction
   stays open across the pass's driver and HTTP calls; the pass holds that one idle
-  connection for as long as it runs. The consumer waits for the slot
+  connection for as long as it runs and opens others for its reads, so execution needs
+  `DB_POOL_SIZE` + `DB_MAX_OVERFLOW` of at least 3 (the consumer's pass and the sweep's
+  can each hold one lock connection at a time, and each needs one more to read); below
+  that a pass waits for a connection until the pool times out, the consumer naks until
+  the message is dead-lettered, and the sweep backs off. The consumer waits for the slot
   (`handle_wiring_changed`). The sweep never waits: a reservation whose in-process lock
   is taken is skipped before anything is read, and `reconcile_lagging_wiring` tries the
   slot before its corroboration read and answers `WIRING_PASS_BUSY` when either lock is
@@ -3018,7 +3025,14 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
   arrives during a consumer pass leaves the reservation to it; a pass that ran since the
   listing read makes the sweep's a version no-op. If taking or releasing the advisory
   lock raises (a cancellation included), the connection is invalidated rather than
-  returned to the pool; closing it releases the lock. A frozen reservation is never due;
+  returned to the pool; closing it releases the lock. If the lock's connection is lost
+  while a pass runs (a Postgres restart or failover, a network drop, a terminated
+  backend, or `idle_session_timeout`), Postgres releases the session lock and the pass
+  does not notice: another pass of the reservation can enter while the first one still
+  runs, and the first fails at its unlock (the consumer naks; the sweep counts it
+  `failed` and backs off). For that overlap the two passes can interleave as before
+  this rule, so a pass working from older intent can undo a newer build; the stamp
+  still only rises (WIRE-ORDER-1). A frozen reservation is never due;
   a freeze that lands while the sweep's pass runs meets the handler's frozen check and
   the record-time freeze checks (WIRE-LEDGER-4) exactly as it meets the consumer's. The
   retry channels and the terminal teardown take no pass slot and meet the sweep's pass
@@ -3034,9 +3048,13 @@ and until the sweep runs, cabling still lets another reservation claim the freed
 **Known window.** The lag is measured on execution's clock against cabling's stored
 time, so a clock difference between the two moves the window by that difference.
 `latest_saved_at` is the time cabling's save transaction started, not its commit, so
-the window starts early by as long as the save itself ran. A consumer that waits for
-the pass slot holds up the other wiring_changed messages of its replica for as long as
-the pass it waits on runs.
+the window starts early by as long as the save itself ran. The consumer takes one
+`herd.reservations.*` message at a time, so a consumer that waits for the pass slot
+holds up every reservation event on its replica (provisioning on activation and the
+terminal teardown included), not only wiring messages, for as long as the pass it waits
+on runs; the heartbeat keeps the waiting message in progress, so the wait causes no
+redelivery and sends nothing to the DLQ. The serialization of WIRE-LAG-4 holds only
+while each pass's lock connection stays open (see that rule for a lost connection).
 
 ## 9. Errors
 

@@ -13,7 +13,11 @@ SQLite-test no-op gate before a third service invents a third variant.
   rollback), so the caller owns that connection's lifetime and must
   acquire and release on the SAME connection. session_lock is the
   blocking acquire of the same key (herd_common.schema_init's startup
-  schema upgrade, issue #1349).
+  schema upgrade, issue #1349). Execution's per-reservation wiring pass
+  slot (nats_consumer._replica_pass_lock, issue #2107) takes session_lock
+  or session_try_lock on a pooled connection it holds in AUTOCOMMIT mode
+  for the whole pass, so no transaction is opened there and
+  session_try_lock's advice to commit promptly does not apply.
 - Transaction-scoped, blocking acquire, key derived from a Python-computed
   int via SHA256 (reservations._acquire_device_locks, serializing
   concurrent creates on the same device set): xact_lock, keyed through
