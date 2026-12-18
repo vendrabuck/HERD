@@ -939,7 +939,10 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
             if row.wiring_refusal_record is not None:
                 await _record_wiring_refusal(row.id, None)
             continue
-        if (row.wiring_refusal_record or {}).get("reason") == WIRING_REFUSAL_PORT_CLAIMED:
+        # The reason is read only from an object: a stored value of another shape is no
+        # refusal the answer shows, and must not stop the tick for every other row.
+        record = row.wiring_refusal_record
+        if isinstance(record, dict) and record.get("reason") == WIRING_REFUSAL_PORT_CLAIMED:
             # The user is told this one is retried, so neither bar may stop it.
             _fork_backstop_attempts.pop(row.id, None)
             clear_fork_membership_refused(row.id)

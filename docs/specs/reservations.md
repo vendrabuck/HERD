@@ -1824,9 +1824,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   batch. So the backstop's cabling waits in one tick are at most
   `_FORK_BACKSTOP_BATCH` x `_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS` = 5 x 10 = 50
   seconds, however many reservations wait and however cabling fails, plus its database
-  writes. The rotation, like the give-up counter, lives in process memory. \
+  writes. The rotation, like the give-up counter, lives in process memory. The backstop
+  reads a stored refusal's reason (RES-FORK-21) only from a JSON object: a stored value
+  of another shape counts as no port claim, so it never stops the tick, every other row
+  is still asked, and the row itself is asked like one with nothing stored. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`, `_FORK_BACKSTOP_MAX_ATTEMPTS`, `_FORK_BACKSTOP_BATCH`, `_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS`, `_fork_backstop_last_asked`); `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork_best_effort`) \
-  Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`)
+  Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`, `test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling`)
 - **RES-FORK-15.** When cabling's active-fork listing fails, the whole fork reconcile
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
   or is not the declared shape included: an object whose `forks`, when present, is a
@@ -2026,12 +2029,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   its reason). Its payload is `event`, `reservation_id`, and `user_id` (the owner), plus
   the outbox's `event_id`: no reason, port, device, other booking, or cabling's text.
   Every writer that clears does so because cabling's fork now exists, and the stored
-  reasons that can reach each are: activation's create, none (a refusal is stored only on
-  an `ACTIVE` row, and activation is the row's entry into `ACTIVE`, so its clear finds
-  nothing); the sweep's create, `port_claimed` at each of its turns, and
-  `device_not_in_reservation` or `other` once after a process restart (RES-FORK-2); the
-  sweep seeing the active-fork listing, and the lazy create on read, any of the three,
-  since a read can create the fork once its cause is fixed (RES-FORK-22). So the event
+  reasons that can reach each are: activation's create, rarely any (it runs after the
+  row commits as `ACTIVE`, so it finds only a refusal that a racing lazy create on read
+  or the sweep stored in the gap before its own create succeeded); the sweep's create,
+  `port_claimed` at each of its turns, and `device_not_in_reservation` or `other` once
+  after a process restart (RES-FORK-2); the sweep seeing the active-fork listing, and
+  the lazy create on read, any of the three, since a read can create the fork once its cause is fixed (RES-FORK-22). So the event
   is staged for every reason. Nothing is staged when nothing is stored, when the stored
   value is not an object (the answer never showed it; it is cleared all the same), when
   the row is not `ACTIVE` (an end by cancel, release, completion, or failure leaves the

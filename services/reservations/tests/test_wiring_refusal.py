@@ -1156,18 +1156,27 @@ async def test_a_clearing_writer_with_nothing_stored_tells_nobody(cabling, write
     assert _naive((await _stored(rid)).updated_at) == _naive(OLD)
 
 
-# The sweep's create is not in this list: a stored value that is not an object never
-# reaches it (see the report of issue #2135; the select before it reads `.get`).
+# Every writer, the sweep's create included: the sweep reads the stored reason of each
+# row it may create for, so a value it cannot read must not stop the tick, and another
+# user's refused row in the same tick is still asked for and told about.
 @pytest.mark.parametrize("value", [["port_claimed"], "port_claimed", 7], ids=["list", "str", "int"])
-@pytest.mark.parametrize("writer", ["activation", "sweep-listing", "lazy-create"])
+@pytest.mark.parametrize("writer", list(_CLEARING_WRITERS), ids=list(_CLEARING_WRITERS))
 async def test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling(
     cabling, writer, value
 ):
     rid = await _insert(record=value)
+    neighbour = await _insert(user=OTHER_USER, record=_claimed_record((DEV_B, "eth2")))
     assert await _answer(rid) is None
     await _CLEARING_WRITERS[writer](rid, cabling)
     assert (await _stored(rid)).record_is_null
-    assert await _unblocked() == []
+    assert await _unblocked(rid) == []
+    if writer.startswith("sweep-"):
+        # The tick went on past the unreadable value and served the other row.
+        assert (await _stored(neighbour)).record_is_null
+        assert [event["user_id"] for _, event in await _unblocked()] == [str(OTHER_USER)]
+    else:
+        assert (await _stored(neighbour)).wiring_refusal_record == _claimed_record((DEV_B, "eth2"))
+        assert await _unblocked() == []
 
 
 @pytest.mark.parametrize(
