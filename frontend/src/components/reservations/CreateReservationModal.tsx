@@ -14,7 +14,8 @@ import { errorDetail, windowConflictDetail, type WindowConflictDetail } from "@/
 import { isBlockingRouteProblem } from "@/lib/l3";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { createAvailabilityRequest } from "@/lib/availability";
-import type { DeviceAvailability, DynamicRequestSpec } from "@/types/reservation.types";
+import { defaultWindowInputs } from "@/lib/localDateTimeInput";
+import type { DeviceAvailability, DynamicRequestSpec, Reservation } from "@/types/reservation.types";
 import { BusyDeviceList, WindowAvailability } from "./WindowAvailability";
 import type { InvalidRoute } from "@/types/topology.types";
 
@@ -60,6 +61,16 @@ interface CreateReservationModalProps {
   // topology canvas in scope (e.g. a reservation created from elsewhere)
   // simply never sees this refusal shape.
   onRoutingIntentInvalid?: (invalidRoutes: InvalidRoute[]) => void;
+  // Starts the form with the AI dialogs' default window (defaultWindowInputs:
+  // one to five hours after the modal mounts), so a first booking needs no
+  // typing. Read once, at mount: a caller that mounts the modal on open (the
+  // topology editor) gets a window from the time it opened, and nothing later
+  // overwrites a time the user entered.
+  prefillWindow?: boolean;
+  // Called with the created reservation instead of the plain "Reservation
+  // created" toast, so the caller can offer a way to it (the topology editor's
+  // toast with Open reservation).
+  onCreated?: (reservation: Reservation) => void;
   onClose: () => void;
 }
 
@@ -69,11 +80,16 @@ export function CreateReservationModal({
   topologyId,
   initialDynamicEntries,
   onRoutingIntentInvalid,
+  prefillWindow = false,
+  onCreated,
   onClose,
 }: CreateReservationModalProps) {
   const create = useCreateReservation();
-  const [startTime, setStartTime] = useState("");
-  const [endTime, setEndTime] = useState("");
+  const [initialWindow] = useState(() =>
+    prefillWindow ? defaultWindowInputs(new Date()) : { start: "", end: "" },
+  );
+  const [startTime, setStartTime] = useState(initialWindow.start);
+  const [endTime, setEndTime] = useState(initialWindow.end);
   const [purpose, setPurpose] = useState("");
   // "" is the "Unclassified" sentinel (a <select> value can't be null); it
   // maps to purpose_category: null on submit.
@@ -187,7 +203,7 @@ export function CreateReservationModal({
     );
 
     try {
-      await create.mutateAsync({
+      const created = await create.mutateAsync({
         device_ids: deviceIds,
         topology_id: topologyId,
         start_time: new Date(startTime).toISOString(),
@@ -200,7 +216,8 @@ export function CreateReservationModal({
         // device-only requests keep their pre-dynamic wire shape.
         ...(dynamicRequests.length > 0 ? { dynamic_requests: dynamicRequests } : {}),
       });
-      toast.success("Reservation created");
+      if (onCreated) onCreated(created);
+      else toast.success("Reservation created");
       onClose();
     } catch (err: unknown) {
       // ADR 0014 phase 2 addendum (issue #34): match on the structured

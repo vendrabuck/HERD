@@ -364,6 +364,43 @@ def test_container_without_compose_project_refuses_by_name(tmp_path):
     assert "Held by container some-proxy, which compose did not start." in result.stdout
 
 
+PORT_SETTINGS_LINE = (
+    "  Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT"
+    " and HERD_GATEWAY_HTTPS_PORT (see .env.example)."
+)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [("herd-public-gate", "herd-public-gate-traefik-1")],
+        [("herd-x-gate", "t")],
+        [("reportportal", "reportportal-gateway-1")],
+        [("", "some-proxy")],
+    ],
+    ids=["own-gate", "other-gate", "other-project", "bare-container"],
+)
+def test_every_refusal_ends_naming_the_two_port_settings(tmp_path, rows):
+    """A newcomer whose port 443 is busy learns the ports are settings (the newcomer
+    walk, 2026-12-17), whoever holds them; the line comes once, last."""
+    env, _ = _stub_docker(tmp_path, {"443": rows})
+    env["HERD_GATE_PROJECT"] = "herd-public-gate"
+    result = _run_script(env, "herd-public")
+    assert result.returncode == 1
+    lines = result.stdout.splitlines()
+    assert lines[-1] == PORT_SETTINGS_LINE, result.stdout
+    assert lines.count(PORT_SETTINGS_LINE) == 1
+
+
+def test_list_mode_and_free_ports_never_print_the_port_settings_line(tmp_path):
+    env, _ = _stub_docker(tmp_path, {"443": [("reportportal", "r")]})
+    listed = _run_script(env, "--list", "herd-public")
+    assert listed.returncode == 0
+    assert "HERD_GATEWAY_HTTP_PORT" not in listed.stdout
+    env, _ = _stub_docker(tmp_path / "free", {})
+    assert _run_script(env, "herd-public").stdout == ""
+
+
 def test_our_own_project_holding_the_ports_is_allowed(tmp_path):
     rows = [("herd-public", "herd-public-traefik-1")]
     env, _ = _stub_docker(tmp_path, {"80": rows, "443": rows})

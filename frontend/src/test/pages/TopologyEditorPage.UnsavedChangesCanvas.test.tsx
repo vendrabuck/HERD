@@ -473,7 +473,7 @@ describe("TopologyEditorPage unsaved changes on the real canvas: clean on load (
     expect(useTopologyStore.getState().edges.some((e) => e.selected)).toBe(false);
     // React Flow measured each node again (120 by 60 here), not the stored size.
     expect(storeNode("n-b").measured).toEqual({ width: 120, height: 60 });
-    expect(screen.getByText("Select two devices to connect them")).toBeInTheDocument();
+    expect(screen.getByText("Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them")).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: "New destination" })).not.toBeInTheDocument();
     expect(beforeUnloadPrevented()).toBe(false);
 

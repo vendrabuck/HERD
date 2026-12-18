@@ -3,7 +3,7 @@ import { act, render, screen, fireEvent, waitFor, within } from "@testing-librar
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
 
 beforeAll(() => {
   // jsdom has no real dialog behavior. showModal/close must toggle the `open`
@@ -498,6 +498,83 @@ describe("CreateReservationModal", () => {
 });
 
 // Lab purpose classification (issue #646 phase 1).
+describe("CreateReservationModal window prefill and created hand-off (newcomer first booking)", () => {
+  // Local wall-clock 10:00 on 2026-06-01: the default window is 11:00 to 15:00.
+  const NOW = new Date(2026, 5, 1, 10, 0, 0);
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("starts with the AI dialogs' default window, one to five hours from now, when asked to prefill", () => {
+    renderWithProviders(
+      <CreateReservationModal open prefillWindow deviceIds={DEVICE_IDS} onClose={() => {}} />,
+    );
+    expect(screen.getByLabelText("Start time")).toHaveValue("2026-06-01T11:00");
+    expect(screen.getByLabelText("End time")).toHaveValue("2026-06-01T15:00");
+  });
+
+  it("starts empty without prefillWindow, as the Reservations page opens it", () => {
+    renderWithProviders(<CreateReservationModal open deviceIds={DEVICE_IDS} onClose={() => {}} />);
+    expect(screen.getByLabelText("Start time")).toHaveValue("");
+    expect(screen.getByLabelText("End time")).toHaveValue("");
+  });
+
+  it("never overwrites a time the user entered, on a later render or a later clock", () => {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <CreateReservationModal open prefillWindow deviceIds={DEVICE_IDS} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    fillTimes("2026-06-03T09:30", "2026-06-03T10:30");
+    vi.setSystemTime(new Date(2026, 5, 2, 8, 0, 0));
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <CreateReservationModal open prefillWindow deviceIds={["d-1"]} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByLabelText("Start time")).toHaveValue("2026-06-03T09:30");
+    expect(screen.getByLabelText("End time")).toHaveValue("2026-06-03T10:30");
+  });
+
+  it("books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast", async () => {
+    let body: Record<string, unknown> | null = null;
+    const created = { id: "r-new", device_ids: DEVICE_IDS, status: "PENDING" };
+    server.use(
+      http.post("/api/reservations/", async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(created);
+      }),
+    );
+    const onCreated = vi.fn();
+    const onClose = vi.fn();
+    renderWithProviders(
+      <CreateReservationModal
+        open
+        prefillWindow
+        deviceIds={DEVICE_IDS}
+        onCreated={onCreated}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(body).toMatchObject({
+      start_time: new Date(2026, 5, 1, 11, 0).toISOString(),
+      end_time: new Date(2026, 5, 1, 15, 0).toISOString(),
+    });
+  });
+});
+
 describe("CreateReservationModal purpose category", () => {
   it("renders labels for the fetched categories, humanizing an unrecognized one", async () => {
     mockPurposeCategories(["qa_regression", "network_debug"]);

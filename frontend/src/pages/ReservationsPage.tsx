@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { reservationToOpen } from "@/lib/openReservation";
 import toast from "react-hot-toast";
 import { ChevronUp, ChevronDown } from "lucide-react";
 import {
@@ -266,33 +267,41 @@ function ReservationRow({
         </div>
       </td>
       <td className="px-2.5 py-3 text-sm whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-        {/* Cancel comes first, as in the detail modal: a list refresh
+        {/* Details comes first and is on every row: the short id opens the
+            same dialog, but a newcomer does not read an id as the way in.
+            Cancel comes next, as in the detail modal: a list refresh
             (issue #1331) that adds Release never moves Cancel, so a click
             aimed at Cancel cannot land on Release, which has no confirm. */}
-        {(mayRelease || mayCancel) && (
-          <div className="flex gap-1">
-            {mayCancel && (
-              <button
-                {...holdControl(locked, () => setConfirmCancelOpen(true))}
-                aria-label={`Cancel reservation ${shortId}`}
-                className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
-              >
-                Cancel
-              </button>
-            )}
-            {mayRelease && (
-              <button
-                {...holdControl(locked, () => {
-                  void locks.send(reservation.id, () => release.mutateAsync(reservation.id));
-                })}
-                aria-label={`Release reservation ${shortId}`}
-                className={`text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 ${HELD_CONTROL_CLASS}`}
-              >
-                Release
-              </button>
-            )}
-          </div>
-        )}
+        <div className="flex gap-1">
+          <button
+            type="button"
+            onClick={onClick}
+            aria-label={`Details of reservation ${shortId}`}
+            className="text-xs text-blue-600 hover:text-blue-700 px-2 py-1 rounded hover:bg-blue-50 transition-colors"
+          >
+            Details
+          </button>
+          {mayCancel && (
+            <button
+              {...holdControl(locked, () => setConfirmCancelOpen(true))}
+              aria-label={`Cancel reservation ${shortId}`}
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
+            >
+              Cancel
+            </button>
+          )}
+          {mayRelease && (
+            <button
+              {...holdControl(locked, () => {
+                void locks.send(reservation.id, () => release.mutateAsync(reservation.id));
+              })}
+              aria-label={`Release reservation ${shortId}`}
+              className={`text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 ${HELD_CONTROL_CLASS}`}
+            >
+              Release
+            </button>
+          )}
+        </div>
         <ConfirmDialog
           open={confirmCancelOpen}
           title="Cancel Reservation"
@@ -327,7 +336,27 @@ function ReservationRow({
 
 export function ReservationsPage() {
   const [skip, setSkip] = useState(0);
-  const [selectedReservation, setSelectedReservation] = useState<Reservation | null>(null);
+  // A reservation another page asked to open (lib/openReservation.ts): shown
+  // at once, then dropped from the history entry so it opens only this once.
+  // Read per navigation (location.key), not only on mount: Open reservation
+  // can be pressed while this page is already showing, which navigates here
+  // again without remounting it. The replace swaps the entry in place, so no
+  // history entry is added and a reload or a return to it opens nothing.
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [selectedReservation, setSelectedReservation] = useState<Reservation | null>(() =>
+    reservationToOpen(location.state),
+  );
+  const { key: locationKey, state: locationState, pathname, search } = location;
+  useEffect(() => {
+    const requested = reservationToOpen(locationState);
+    if (!requested) return;
+    // Intentional state sync: opening the dialog a navigation asked for.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSelectedReservation(requested);
+    navigate({ pathname, search }, { replace: true, state: null });
+    // Each navigation has its own key, so the state is read once per entry.
+  }, [locationKey, locationState, navigate, pathname, search]);
   const [createOpen, setCreateOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [confirmAction, setConfirmAction] = useState<BulkAction | null>(null);

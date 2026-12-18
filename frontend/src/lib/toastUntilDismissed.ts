@@ -31,3 +31,35 @@ export function toastSuccessUntilDismissed(text: string, options: { className?: 
     { ...options, duration: Infinity },
   );
 }
+
+/**
+ * A success toast that stays until it is dismissed and offers one action
+ * beside its Dismiss button (the topology editor's "Reservation created" with
+ * Open reservation): a toast with a button must not time out under the
+ * user's pointer. The action closes the toast, then runs `onAction`. With
+ * `id`, a later call under the same id replaces the earlier toast instead of
+ * stacking another (react-hot-toast updates a toast in place by id), so
+ * repeated creates leave one toast, offering the latest.
+ * Returns the toast's id.
+ */
+export function toastSuccessWithAction(
+  text: string,
+  action: { label: string; onAction: () => void },
+  options: { id?: string } = {},
+): string {
+  return toast.success(
+    (t) =>
+      createElement(DismissibleToastText, {
+        text,
+        onDismiss: () => toast.dismiss(t.id),
+        action: {
+          label: action.label,
+          onClick: () => {
+            toast.dismiss(t.id);
+            action.onAction();
+          },
+        },
+      }),
+    { ...options, duration: Infinity },
+  );
+}

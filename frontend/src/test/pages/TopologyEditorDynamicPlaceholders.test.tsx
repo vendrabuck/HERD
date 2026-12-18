@@ -264,7 +264,13 @@ describe("TopologyEditorPage dynamic placeholders", () => {
     fillTimes();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Reservation created"));
+    // The editor's own success toast: "Reservation created" with Open reservation.
+    await waitFor(() =>
+      expect(toastSuccess).toHaveBeenCalledWith(expect.any(Function), {
+        id: "reservation-created",
+        duration: Infinity,
+      }),
+    );
     expect(body).toMatchObject({
       device_ids: ["d-1"],
       topology_id: TOPO_ID,
@@ -294,7 +300,13 @@ describe("TopologyEditorPage dynamic placeholders", () => {
     fillTimes();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
-    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Reservation created"));
+    // The editor's own success toast: "Reservation created" with Open reservation.
+    await waitFor(() =>
+      expect(toastSuccess).toHaveBeenCalledWith(expect.any(Function), {
+        id: "reservation-created",
+        duration: Infinity,
+      }),
+    );
     expect(body).toMatchObject({ device_ids: ["d-1"] });
     // The pre-dynamic wire shape: the key is omitted, not sent as [].
     expect(body).not.toHaveProperty("dynamic_requests");
