@@ -26,6 +26,7 @@ vi.mock("@/components/devices/DynamicFieldRenderer", () => ({
 
 import { server } from "../mocks/server";
 import { CreateDeviceForm } from "@/components/admin/CreateDeviceForm";
+import { NO_DEVICE_TEMPLATES_TEXT } from "@/lib/firstRun";
 
 const TEMPLATE = {
   id: "tmpl-1",
@@ -235,5 +236,41 @@ describe("CreateDeviceForm", () => {
       expect(toastError).toHaveBeenCalledWith("name already in use"),
     );
     expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  describe("the hint under an empty Template select", () => {
+    const HINT = "No device templates yet. Create one under Templates first.";
+
+    it("names what must exist first, links to Templates, and describes the select", async () => {
+      renderWithProviders(<CreateDeviceForm />);
+      const hint = await screen.findByText(
+        (_, el) => el?.tagName === "P" && el.textContent === HINT,
+      );
+      expect(NO_DEVICE_TEMPLATES_TEXT).toBe(HINT);
+      const link = hint.querySelector("a");
+      expect(link).toHaveTextContent(/^Templates$/);
+      expect(link).toHaveAttribute("href", "/templates");
+      expect(screen.getByLabelText("Template")).toHaveAccessibleDescription(HINT);
+    });
+
+    it("is absent once a device template exists", async () => {
+      server.use(templatesHandler([TEMPLATE]));
+      renderWithProviders(<CreateDeviceForm />);
+      await screen.findByRole("option", { name: "Firewall template" });
+      expect(screen.queryByText(/No device templates yet/)).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Template")).not.toHaveAttribute("aria-describedby");
+    });
+
+    it("is absent on a failed read, which shows the load error instead", async () => {
+      server.use(
+        http.get("/api/inventory/templates", () =>
+          HttpResponse.json({ detail: "inventory down" }, { status: 500 }),
+        ),
+      );
+      renderWithProviders(<CreateDeviceForm />);
+      await screen.findByRole("alert");
+      expect(screen.queryByText(/No device templates yet/)).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Template")).not.toHaveAttribute("aria-describedby");
+    });
   });
 });

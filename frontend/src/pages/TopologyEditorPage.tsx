@@ -106,6 +106,8 @@ import {
 } from "@/lib/edgeProblems";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
+import { isAdminRole } from "@/lib/roles";
+import { aiUnavailableReason } from "@/lib/aiUnavailable";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
 import { FloatingPanel } from "@/components/ui/FloatingPanel";
@@ -473,6 +475,7 @@ function TopologyEditorInner() {
   const isReadOnly = isArchivedFork || isHistoryViewActive;
 
   const { data: aiStatus } = useAIStatus();
+  const viewerRole = useAuthStore((s) => s.user?.role);
 
   // Resolve a stable map: React Flow node id to inventory device id. Edges store
   // node ids; pathfind needs device ids.
@@ -2315,7 +2318,7 @@ function TopologyEditorInner() {
             </>
           )}
           <div className="ml-auto flex items-center gap-2">
-            {aiStatus?.enabled && (
+            {aiStatus?.enabled ? (
               <button
                 onClick={() => setShowAIDialog(true)}
                 disabled={!canvasReady}
@@ -2323,6 +2326,28 @@ function TopologyEditorInner() {
               >
                 Use AI
               </button>
+            ) : (
+              aiStatus && (
+                /* AI-UI-1: the status answered and AI is off, so the button
+                   shows disabled with the reason (lib/aiUnavailable.ts) on hover
+                   and as its description. aria-disabled, not disabled, keeps it
+                   in the tab order, so the reason stays reachable by keyboard;
+                   it has no click handler. */
+                <>
+                  <button
+                    type="button"
+                    aria-disabled="true"
+                    aria-describedby="use-ai-off-reason"
+                    title={aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
+                    className="text-sm text-purple-600 px-2 py-1 rounded opacity-50 cursor-not-allowed"
+                  >
+                    Use AI
+                  </button>
+                  <span id="use-ai-off-reason" className="sr-only">
+                    {aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
+                  </span>
+                </>
+              )
             )}
             {!isLiveEdit && (
               <button

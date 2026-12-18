@@ -1,9 +1,11 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 import { useCreateDevice } from "@/api/inventory";
 import { useTemplates } from "@/api/templates";
 import { LoadError } from "@/components/ui/LoadError";
-import { loadState } from "@/lib/loadState";
+import { loadState, noEntries } from "@/lib/loadState";
+import { EMPTY_LAB_TEMPLATES_PATH, NO_DEVICE_TEMPLATES_ID } from "@/lib/firstRun";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
 import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import type { DeviceTemplate } from "@/types/template.types";
@@ -44,6 +46,9 @@ export function CreateDeviceForm() {
   const create = useCreateDevice();
   const templatesQuery = useTemplates("device");
   const { data: templates } = templatesQuery;
+  // A successful answer with no device template: the select can offer nothing, so
+  // the line under it says what must exist first (lib/firstRun.ts).
+  const noTemplates = loadState(templatesQuery, noEntries) === "empty";
   const [form, setForm] = useState<FormState>(INITIAL_FORM);
 
   const selectedTemplate: DeviceTemplate | undefined = templates?.find(
@@ -115,6 +120,7 @@ export function CreateDeviceForm() {
         </label>
         <select
           id="dev-template"
+          aria-describedby={noTemplates ? NO_DEVICE_TEMPLATES_ID : undefined}
           value={form.template_id}
           onChange={(e) => handleTemplateChange(e.target.value)}
           className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -126,6 +132,15 @@ export function CreateDeviceForm() {
             </option>
           ))}
         </select>
+        {noTemplates && (
+          <p id={NO_DEVICE_TEMPLATES_ID} className="mt-1 text-xs text-gray-500">
+            No device templates yet. Create one under{" "}
+            <Link to={EMPTY_LAB_TEMPLATES_PATH} className="text-blue-600 hover:underline">
+              Templates
+            </Link>{" "}
+            first.
+          </p>
+        )}
         {loadState(templatesQuery) === "error" && (
           <LoadError
             what="device templates"

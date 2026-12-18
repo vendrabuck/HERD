@@ -13,7 +13,7 @@ This document covers the multi-turn chat surface (iteration 4): the user can ask
 ## The flow
 
 1. Open the reservations page and click any reservation to open its detail modal.
-2. Click the **AI Assistant** tab. (Hidden if the API key is not configured.)
+2. Click the **AI Assistant** tab. (Hidden if the API key is not configured, and on a reservation you do not own, admins included; the assistant answers only its owner.)
 3. Type a question (up to 4000 characters) and press Enter (Shift+Enter for a newline) or click **Send**. Example prompts:
    - "What devices are reserved and how are they connected?"
    - "What is the current config of my firewall?"

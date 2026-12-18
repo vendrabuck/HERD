@@ -27,9 +27,9 @@ The figure covers only work done through HERD. A session opened directly on a de
 
 ## What it looks like
 
-![Topology editor showing a seeded six-switch ring topology](docs/img/topology.png)
+![Topology editor on a seeded topology: a Layer 3 switch at the top linked to two routers, each linked to one more router below it, every line labelled with its layer and hop count](docs/manual/assets/shots/user-topology/editor.png)
 
-*The topology editor with a seeded demo topology: the L1, L2, and L3 edge-layer picker and the Use AI, Reserve Topology, Save, and History actions in the toolbar, the equipment palette on the left, and six switches with their links on the canvas.*
+*The topology editor on the seeded Spine-leaf topology: the L1, L2, and L3 edge-layer picker and the Use AI, Reserve Topology, Save, and History actions in the toolbar, the equipment palette on the left, and five devices on the canvas with each line labelled by its layer and hop count.*
 
 | Inventory | Sign-in |
 |---|---|
@@ -37,22 +37,26 @@ The figure covers only work done through HERD. A session opened directly on a de
 
 *The inventory list with its search and status, template, and topology filters; the sign-in page.*
 
-These are captures of the seeded stack a passing `make everything` leaves running, taken in a headless browser at 1440 by 900 (the sign-in capture is cropped to the form). Every name in them comes from the seed or the test suites and is fictional.
+The inventory and sign-in captures are of the seeded stack a passing `make everything` leaves running, taken in a headless browser at 1440 by 900 (the sign-in capture is cropped to the form); the editor capture is the manual's own figure, taken from the stack `make seed-manual` builds. Every name in them comes from the seed or the test suites and is fictional.
 
 What HERD does, feature by feature, is in [FEATURES.md](FEATURES.md); what is planned is in [PLANNED_FEATURES.md](PLANNED_FEATURES.md).
 
 ## Quickstart
 
-You need Docker Compose 2.27.1 or later, GNU make, `openssl`, and `python3` 3.9 or later. [FRESH_SETUP.md](FRESH_SETUP.md) lists every prerequisite and explains each step.
+You need Docker Compose 2.27.1 or later, GNU make, `openssl`, `python3` 3.9 or later, and [uv](https://docs.astral.sh/uv/) for `make seed` (install it with `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 
 ```bash
 git clone https://github.com/vendrabuck/HERD.git && cd HERD
 make init   # writes .env with generated secrets; prints the superadmin email and password once
 make up     # makes a self-signed TLS certificate if there is none, then builds and starts the stack
-make seed   # optional, needs uv: demo users, devices, cabling, and topologies
+make seed   # recommended for a first look: demo users, devices, cabling, and topologies
 ```
 
-Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed. A fresh clone has no `.gitignore`, so keep `.env` out of any commit.
+The first `make up` builds 14 images from source: expect about 1 GB of downloads and 10 to 15 minutes on an ordinary connection, then about 2 GB of memory and up to about 4 GB of disk for the running stack. These four commands are all a first look needs; [FRESH_SETUP.md](FRESH_SETUP.md) is the reference for every prerequisite and option.
+
+Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed; `make up` and `make seed` each end by printing the address and what to do next. If HERD runs on another machine than your browser (a lab server you reach over SSH, for example), open `https://<that machine's address>` instead of `https://localhost`: the stack answers on every IPv4 address of its host unless `HERD_GATEWAY_BIND` names one ([FRESH_SETUP.md](FRESH_SETUP.md) step 2). A fresh clone has no `.gitignore`, so keep `.env` out of any commit.
+
+AI planning (the Use AI button) is off until you set a provider in `.env`: `AI_API_KEY` for the Anthropic API, or `AI_PROVIDER=openai_compat` with `AI_BASE_URL` and `AI_MODEL` for a local model such as Ollama, which is free. [docs/AI_PROVIDERS.md](docs/AI_PROVIDERS.md) has the steps.
 
 ## Architecture
 

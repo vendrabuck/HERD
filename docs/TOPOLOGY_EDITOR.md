@@ -91,6 +91,10 @@ connection.
    you reuse it. A port with a registered physical cable is tagged `CABLED`
    (informational only, still selectable); an uncabled port is tagged `no cable`
    (informational too, mirroring the old `(no cable)` warning).
+   A port at an end of a connection an admin shared between two switches is tagged
+   `backbone` and cannot be chosen as the end of a line: its row is grayed out, a click
+   says why, and a drag or Connect 1:1 passes it by. Quick connect lists it as
+   `(backbone)`, disabled, and the element attach dialog tags it the same way.
 3. **Connect 1:1 in order** pairs every remaining free port on both sides top to bottom in
    one click, for the common case of wiring two same-size switches straight across.
 4. **Review (N)** expands a summary strip listing every line before you commit.
@@ -282,7 +286,7 @@ When you open the editor bound to a reservation (from the reservation detail mod
 
 - **Editing live reservation banner.** A blue banner marks the mode and shows the current device count and autosave status. Edits autosave as loose drafts ("Draft saved" / "Saving draft..."), so an in-progress change survives leaving and returning.
 - **Commit to reservation.** Committing reconciles the fork: release-before-build set arithmetic in one transaction, appending a new fork version. A result toast reports "Fork saved as vN" with released, built, and unchanged counts, expandable to the exact connections. A line drawn on chosen ports that no cable path joins is never wired on other ports (issue #531); the save still completes, and the toast lists each such line by device and port under "N lines not wired: no cable path on the chosen ports" and stays until dismissed (the save response's `constrained_edges_skipped`, issue #1007). Such a line also turns red on the canvas once a draft autosave reports it, and the live-edit bar counts it ("N lines failed the last draft check"), but it does not block the commit (issue #1066). The commit is blocked while any edge has no physical path, matching the server-side check. Since the 2026-09-04 fork endpoint-membership fix, every canvas node's device must be part of the reservation's device set before the fork save runs, so committing PATCHes any newly drawn device into the reservation FIRST and only then saves the fork; a device the PATCH could not add (or one lost to a race) still gets refused with 409, surfaced as a toast naming the offending device ids, rather than silently growing the reservation. A device you removed from the canvas is the opposite order: it is PATCHed out of the reservation's device set only AFTER the save succeeds, since that PATCH prunes wiring off the newly-saved intended set, not the draft.
-- **Port-conflict dialog.** If a commit would claim a port already held by another active reservation, a "Ports already claimed" dialog lists each blocking reservation, device, and port. Your drawing stays on the canvas; re-wire the conflicting ports and commit again.
+- **Port-conflict dialog.** A commit routes each line around the ports other active reservations hold. If every path for a line goes through a held port, a "Ports already claimed" dialog lists each blocking device and port, with the holding reservation named by its owner and booked window when you may see it and "held by a reservation you cannot see" when not. Your drawing stays on the canvas; re-wire the conflicting ports and commit again.
 - **As-built (read-only).** After the reservation ends the fork is archived. The button becomes **View as-built** and the editor opens the fork read-only, showing the immutable as-built record of the last wiring the reservation was reconciled to.
 
 Only the reservation owner or an admin can open the fork, and the fork is editable only while the reservation is `ACTIVE`. A `PENDING` reservation has no fork yet, so it offers no topology editing.
@@ -298,7 +302,7 @@ The fork's own History sidebar lists its versions the same way the standalone on
 
 ## AI generation (optional)
 
-If the AI orchestrator is configured, the toolbar includes a **Use AI** button. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
+The toolbar includes a **Use AI** button once `GET /api/ai/status` answers; it works when the AI orchestrator is configured and is otherwise disabled, with the reason on hover. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
 
 ## Keyboard and mouse reference
 

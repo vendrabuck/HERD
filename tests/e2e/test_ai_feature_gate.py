@@ -1,8 +1,10 @@
-"""E2E tests for the AI feature gate on the topology editor.
+"""E2E tests for the AI feature gate on the topology editor (AI-UI-1).
 
-The 'Use AI' button should only render when /api/ai/status reports the feature
-as enabled. These tests check the live state against the rendered UI so
-flipping the AI configuration in either direction still gives consistent results.
+The 'Use AI' button renders once /api/ai/status answers: an ordinary button when
+the status reports the feature enabled, and a disabled one (aria-disabled, with
+the reason as its title and its accessible description) when it does not. These
+tests check the live state against the rendered UI so flipping the AI
+configuration in either direction still gives consistent results.
 """
 
 import uuid
@@ -71,17 +73,26 @@ def test_use_ai_button_matches_status(logged_in_browser, base_url, transient_top
     WebDriverWait(logged_in_browser, WAIT).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, ".react-flow"))
     )
-    # Give React Query a beat to resolve the /ai/status query.
-    WebDriverWait(logged_in_browser, WAIT).until(
-        lambda d: True  # .react-flow already present; no extra wait needed
-    )
-
-    buttons = _find_use_ai_buttons(logged_in_browser)
+    # The button renders in both states once the page's /ai/status query answers.
+    buttons = WebDriverWait(logged_in_browser, WAIT).until(_find_use_ai_buttons)
+    assert len(buttons) == 1, buttons
+    button = buttons[0]
+    assert button.is_displayed()
     if enabled:
-        assert buttons, "Use AI button should render when ai/status reports enabled=true"
-        assert buttons[0].is_displayed()
+        assert button.get_attribute("aria-disabled") is None
+        assert not button.get_attribute("title")
     else:
-        assert buttons == [], "Use AI button must not render when ai/status reports enabled=false"
+        # Off: shown disabled with the reason on hover and for a screen reader. The
+        # e2e session signs in as an admin, so the reason is the admin's.
+        assert button.get_attribute("aria-disabled") == "true"
+        reason = button.get_attribute("title")
+        assert reason.startswith("AI is "), reason
+        assert "docs/AI_PROVIDERS.md has the " in reason, reason
+        described = button.get_attribute("aria-describedby")
+        note = logged_in_browser.find_element(By.ID, described)
+        assert note.get_attribute("textContent") == reason
+        button.click()
+        assert logged_in_browser.find_elements(By.ID, "ai-prompt") == []
 
 
 @pytest.mark.skipif(
@@ -95,7 +106,8 @@ def test_use_ai_button_toggles_with_key_change():  # pragma: no cover
     """Placeholder for a manual flip test.
 
     To exercise by hand: set AI_API_KEY=sk-... (or AI_BASE_URL for a local
-    endpoint) in .env, `make restart`, reload the topology editor, confirm the
-    button appears; then blank the config, restart, confirm it disappears.
+    endpoint) in .env, `make up`, reload the topology editor, confirm the
+    button opens the prompt dialog; then blank the config, `make up` again, and
+    confirm the button is disabled and hovering it gives the reason.
     Automating the restart is out of scope for the standard e2e suite.
     """
