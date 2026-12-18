@@ -83,7 +83,8 @@ import {
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
 import { canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
-import { findFreeCanvasPosition } from "@/lib/canvasPlacement";
+import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
+import { revealAfterAdd } from "@/lib/canvasReveal";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
   isBlockingRouteProblem,
@@ -157,6 +158,14 @@ import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
+import {
+  OPEN_RESERVATION_LABEL,
+  RESERVATION_CREATED_TEXT,
+  RESERVATION_CREATED_TOAST_ID,
+  RESERVATIONS_PATH,
+  openReservationState,
+} from "@/lib/openReservation";
 import type { Device, TopologyType } from "@/types/device.types";
 import type { AIGenerateResponse } from "@/types/ai.types";
 import type {
@@ -278,7 +287,13 @@ function TopologyEditorInner() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, fitView, setCenter, getViewport } = useReactFlow();
+  // Whether the user has zoomed or panned the canvas on purpose since the
+  // editor opened (lib/canvasReveal.ts): a wheel, pinch, drag, or double click
+  // on the pane, or the Controls' zoom buttons. A fit, the editor's or the
+  // Fit View button's, is not one: a move React Flow makes itself reaches
+  // onMoveEnd with no event.
+  const viewChosenRef = useRef(false);
   const { data: topology, isLoading, isError, error: topologyError } = useTopology(id);
   const updateTopology = useUpdateTopology();
   const queryClient = useQueryClient();
@@ -1212,9 +1227,25 @@ function TopologyEditorInner() {
         x: rect.left + rect.width / 2,
         y: rect.top + rect.height / 2,
       });
-      return placeCanvasItem(request, findFreeCanvasPosition(centre, nodes), true);
+      const position = findFreeCanvasPosition(centre, nodes);
+      const placed = placeCanvasItem(request, position, true);
+      if (placed) {
+        // The newcomer walk (2026-12-17): show the node just added. A fit is
+        // queued by React Flow until the new node is measured.
+        const viewport = getViewport();
+        const reveal = revealAfterAdd(
+          position,
+          NOMINAL_NODE_SIZE,
+          viewport,
+          { width: rect.width, height: rect.height },
+          viewChosenRef.current,
+        );
+        if (reveal.kind === "fit") void fitView(V12_FIT_VIEW_OPTIONS);
+        else if (reveal.kind === "centre") void setCenter(reveal.at.x, reveal.at.y, { zoom: viewport.zoom });
+      }
+      return placed;
     },
-    [nodes, placeCanvasItem, screenToFlowPosition]
+    [nodes, placeCanvasItem, screenToFlowPosition, getViewport, fitView, setCenter]
   );
 
   const onDragOver = useCallback((event: React.DragEvent) => {
@@ -2527,10 +2558,24 @@ function TopologyEditorInner() {
             fitViewOptions={V12_FIT_VIEW_OPTIONS}
             deleteKeyCode={isReadOnly || !canvasReady ? null : "Delete"}
             multiSelectionKeyCode={MULTI_SELECTION_KEY}
+            onMoveEnd={(event) => {
+              if (event) viewChosenRef.current = true;
+            }}
             ariaLabelConfig={isReadOnly ? NODE_ARIA_LABEL_CONFIG_READ_ONLY : NODE_ARIA_LABEL_CONFIG}
           >
             <Background gap={16} size={1} color="#e5e7eb" />
-            <Controls fitViewOptions={V12_FIT_VIEW_OPTIONS} />
+            <Controls
+              fitViewOptions={V12_FIT_VIEW_OPTIONS}
+              onZoomIn={() => {
+                viewChosenRef.current = true;
+              }}
+              onZoomOut={() => {
+                viewChosenRef.current = true;
+              }}
+              onFitView={() => {
+                viewChosenRef.current = false;
+              }}
+            />
             <MiniMap
               nodeColor={(node) => {
                 if (node.type === "dynamicPlaceholderNode") return "#a855f7";
@@ -2598,6 +2643,18 @@ function TopologyEditorInner() {
               // (which may carry unsaved edits, see review fix F5), so this
               // resolves against `topology.canvas_data`, not `nodes`.
               setRouteProblems(resolveRouteProblems(invalidRoutes, topology?.canvas_data?.nodes ?? []))
+            }
+            prefillWindow
+            onCreated={(reservation) =>
+              toastSuccessWithAction(
+                RESERVATION_CREATED_TEXT,
+                {
+                  label: OPEN_RESERVATION_LABEL,
+                  onAction: () =>
+                    navigate(RESERVATIONS_PATH, { state: openReservationState(reservation) }),
+                },
+                { id: RESERVATION_CREATED_TOAST_ID },
+              )
             }
             onClose={() => setShowReserveModal(false)}
           />

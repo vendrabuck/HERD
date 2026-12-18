@@ -657,6 +657,7 @@ NOT_BEHIND_THE_SCRIPT = {
     "_gate-oidc-stack-tests": "a gate phase: suites against the gate's stack in OIDC mode",
     "_gate-pg-live-tests": "a gate phase: the *_live_pg.py suites against a live Postgres",
     "_test-e2e-run": "the browser end-to-end suite (make test-e2e), against a running stack",
+    "_assert-test-deps": "runs no pytest: the stack suites' preflight looks pytest_asyncio up",
     "ai-eval": "the opt-in AI measurement, against a seeded stack and an AI provider",
     "clean": "runs no pytest: its find removes .pytest_cache directories",
     "nos-test-dialect": "the NOS lab's dialect suites, against the lab",

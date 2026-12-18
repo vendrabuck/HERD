@@ -4,6 +4,10 @@ Common failure modes and how to diagnose them. Organized by what the user sees.
 
 ## Login and setup
 
+### `make up` or `make seed` names `https://localhost`, and another machine cannot open it
+
+`https://localhost` always means the machine the browser runs on. When HERD runs on a lab server you reached over SSH, `make up` and `make seed` say so on their last line (issue #2116): with `HERD_GATEWAY_BIND` unset or `0.0.0.0` the stack answers on every IPv4 address of that server, so open `https://<that machine's address>` from your own machine; with `HERD_GATEWAY_BIND` set to a loopback address such as `127.0.0.1` it answers on that server only, so set `HERD_GATEWAY_BIND` in `.env` to one of its addresses and run `make up` again ([FRESH_SETUP.md](../FRESH_SETUP.md) step 2). After a change of `HERD_GATEWAY_BIND`, `make certs CERT_FORCE=1` names the new address in the certificate (FRESH_SETUP.md step 3). `make gateway-url` prints the bare URL by design, for scripts.
+
 ### Login form inputs are disabled with "System requires initial configuration. Click the wrench icon to set up HERD."
 
 `config.json` has not been written to the `herd-config` volume, so the login page is gating behind the setup flow. Two fixes:
@@ -213,11 +217,12 @@ Refusing to start compose project herd-public: another stack already publishes h
   Held by compose project herd-public-gate (started from /home/you/HERD-public).
   That is this checkout's seeded gate stack: a successful 'make everything'
   left it serving https://localhost, built from this checkout. Either
-    - use it as is at https://localhost, or
+    - use it as is at https://localhost (this address works on this machine only; from another machine open https://<this machine's address>, and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, as .env.example explains), or
     - run 'make gate-down' (this PURGES the gate stack's database), then run 'make up'.
+  Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT (see .env.example).
 ```
 
-Remedy: use the gate stack as it is, or run `make gate-down` and then `make up`. `make gate-down` deletes the gate stack's volumes, so its seeded data is gone; the dev stack's own data is untouched. When the holder is another checkout's gate stack, the message gives the exact `docker compose -p <project> --profile e2e down -v --remove-orphans` teardown instead, since this checkout's `make gate-down` would not touch it; any other project is named with a `docker compose -p <project> down` hint. The guard compares against the project name `docker compose config` reports for the checkout, so a running dev stack of your own never blocks `make up`; when compose cannot render the configuration the guard refuses with `Could not determine this checkout's compose project name`. `make everything` and `make master` run the same check before they start the gate stack (ending in `then rerun the gate here.`), so a gate run never sends its tests into another checkout's serving stack. When the dev project has no containers, `make logs` follows the one HERD stack that holds the gateway ports (a compose project whose `traefik` service holds them: the gate stack, typically) after a line naming it, and when nothing, more than one holder, or a holder that is not a HERD stack holds them it follows nothing, lists each holder with the command that follows its logs, and exits non-zero (issue #1745); those lines go to stderr. The URL in these messages is the one this checkout's Makefile derives from `HERD_GATEWAY_BIND` (`make gateway-url`); for another checkout's stack, which may bind another address, it is a best guess. The guard judges by host port only, so it also refuses when the two stacks are bound to different addresses.
+Remedy: use the gate stack as it is, or run `make gate-down` and then `make up`, or set `HERD_GATEWAY_HTTP_PORT` and `HERD_GATEWAY_HTTPS_PORT` in `.env` and run `make up` again: a stack on other ports starts beside the holder (`docs/ENV_VARS.md`). Every refusal ends with that last line, whoever holds the ports. `make gate-down` deletes the gate stack's volumes, so its seeded data is gone; the dev stack's own data is untouched. When the holder is another checkout's gate stack, the message gives the exact `docker compose -p <project> --profile e2e down -v --remove-orphans` teardown instead, since this checkout's `make gate-down` would not touch it; any other project is named with a `docker compose -p <project> down` hint. The guard compares against the project name `docker compose config` reports for the checkout, so a running dev stack of your own never blocks `make up`; when compose cannot render the configuration the guard refuses with `Could not determine this checkout's compose project name`. `make everything` and `make master` run the same check before they start the gate stack (ending in `then rerun the gate here.`), so a gate run never sends its tests into another checkout's serving stack. When the dev project has no containers, `make logs` follows the one HERD stack that holds the gateway ports (a compose project whose `traefik` service holds them: the gate stack, typically) after a line naming it, and when nothing, more than one holder, or a holder that is not a HERD stack holds them it follows nothing, lists each holder with the command that follows its logs, and exits non-zero (issue #1745); those lines go to stderr. The URL in these messages is the one this checkout's Makefile derives from `HERD_GATEWAY_BIND` (`make gateway-url`); for another checkout's stack, which may bind another address, it is a best guess. The guard judges by host port only, so it also refuses when the two stacks are bound to different addresses.
 
 Before this guard, starting anyway produced two failures. The dev Traefik could not bind the ports and stayed `Created`, and the dev `postgres` and `nats` could come up with no network attached, so every service died with `socket.gaierror: Temporary failure in name resolution` (`dependency ... is unhealthy` from compose). Worse, the gate stack's own Traefik read the dev stack's containers over the shared Docker socket, because both stacks carry the same `traefik.*` labels, and load-balanced each route across both stacks' containers; the dev ones sit on a network the gate Traefik cannot reach, so about half of the requests to `/` and `/api/config/status` hung and the page never finished loading. Each stack's Traefik now admits only containers of its own compose project (a `--providers.docker.constraints` rule on the `com.docker.compose.project` label in `docker-compose.yml`), so a second project on the host can no longer change what a running stack serves. If you still see a route with servers from two stacks (`curl -s http://127.0.0.1:8080/api/http/services` lists more than one server for `config@docker`), that Traefik predates the fix: recreate it with `docker compose -p <project> up -d --no-deps --force-recreate traefik`. Recreate, never restart, a Traefik from before the fix: restarting it fails with a `not a directory` mount error and leaves a root-owned `infra/traefik/traefik.yml` directory behind (see the upgrade note in `docs/OPERATIONS.md`; remove it with `sudo rmdir infra/traefik/traefik.yml`).
 
@@ -1459,6 +1464,21 @@ for a stack whose data you need, apply the missing migration by hand instead
 `create_all`, so this does not apply to a `make prod` stack.
 
 ## E2E / testing
+
+### A stack test target stops with `Test dependencies are not installed (pytest-asyncio is missing): run make install first.`
+
+`make test-contract`, `test-integration`, `test-e2e`, `test-smoke`, and the other stack suites need the test extras that only `make install` (`uv sync --all-extras`) installs; `make seed`'s `uv run` installs the default groups only. Run `make install`, then the target again. Before issue #2116 the same cause showed up as a pytest `INTERNALERROR` ending in `PytestConfigWarning: Unknown config option: asyncio_mode`.
+
+### Playwright exits 127 with `libatomic.so.1: cannot open shared object file`
+
+Playwright's CLI runs on the Node.js it bundles, and that binary needs `libatomic.so.1`. On a host without it (reported on the Ubuntu 24.04 server cloud image, issue #2116) every Playwright command stops before it starts, `uv run playwright install --with-deps chromium` included (its own Ubuntu 24.04 package list names `libatomic1`, but it cannot run to install it). Install it by hand, then let Playwright install the rest:
+
+```bash
+sudo apt-get install -y libatomic1
+uv run playwright install --with-deps chromium
+```
+
+`make test-e2e` and `make test-smoke` print this hint themselves when the install exits 127 (issue #2116). GitHub's Ubuntu runners already have the library, so CI never sees it.
 
 ### An e2e test failed in a gate run and the output is gone
 

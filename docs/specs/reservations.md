@@ -533,6 +533,19 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   taxonomy before any write or query and needs no such rule. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`, `ReservationUpdate`); `services/reservations/app/routers/reservations.py` (`get_my_reservations`); `services/reservations/app/routers/purpose_review.py` (`list_purpose_review`); `services/common/herd_common/column_text.py` (`ColumnText`, `NUL_TEXT_TYPE`, `NUL_TEXT_MESSAGE`) \
   Pinned by: `services/reservations/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_create_with_a_nul_purpose_is_a_422_and_stores_nothing`, `test_an_update_with_a_nul_purpose_is_a_422`, `test_a_filter_holding_a_nul_is_a_422_naming_it`)
+- **RES-CREATE-22.** The create form opened from the topology editor's Reserve Topology
+  starts with a window, the AI dialogs' default (`defaultWindowInputs`: one hour to five
+  hours after the form mounted, as datetime-local values in the viewer's zone), read
+  once at mount, so a first booking needs no typing and nothing later changes a time the
+  user entered; opened from New Reservation on the Reservations page it starts empty. A
+  create from the editor is followed by a success toast reading `Reservation created`
+  that stays until dismissed, with an `Open reservation` button and a `Dismiss` button,
+  under the fixed id `reservation-created`, so a later create replaces the earlier toast
+  instead of stacking another; Open reservation closes the toast and navigates to the Reservations page, whose detail
+  dialog opens on the created reservation (RES-VIEW-6). A create from New Reservation
+  keeps the plain `Reservation created` toast. \
+  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`, `handleSubmit`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorInner`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessWithAction`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/lib/openReservation.ts` (`RESERVATION_CREATED_TEXT`, `OPEN_RESERVATION_LABEL`, `RESERVATION_CREATED_TOAST_ID`, `openReservationState`) \
+  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`starts with the AI dialogs' default window, one to five hours from now, when asked to prefill`, `starts empty without prefillWindow, as the Reservations page opens it`, `never overwrites a time the user entered, on a later render or a later clock`, `books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration with its action and Dismiss; the action closes it, then runs`, `Dismiss closes it without running the action`, `a second toast under the same id replaces the first instead of stacking, and offers the latest action`, `without an id, two toasts stack`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -977,11 +990,13 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   Enforced in: `frontend/src/lib/reservationStatus.ts` (`canCancelAs`, `canReleaseAs`) \
   Pinned by: `frontend/src/test/lib/reservationStatus.test.ts` (`canCancel`, `canRelease`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`an admin sees Cancel but not Release on another user's row`)
 - **RES-CANCEL-7.** In a list row and in the detail modal, Cancel renders before
-  Release. Cancel shows in every status where Release can (RES-CANCEL-6), so a status
+  Release. A list row's actions cell starts with a `Details` button on every row (named
+  `Details of reservation <short id>`), which opens the detail dialog as the row's short
+  id does, so the way into a reservation is labelled; Cancel follows it. Cancel shows in every status where Release can (RES-CANCEL-6), so a status
   refresh that adds Release (RES-LIST-14, RES-VIEW-4) never moves Cancel, and a click
   aimed at Cancel cannot land on Release, which has no confirm (issue #1331). \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`) \
-  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`puts Cancel before Release for an ACTIVE owner`, `keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE`)
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`puts Cancel before Release in an ACTIVE owner's row, so a refresh that adds Release never moves Cancel`, `labels the way into a row's details: a Details button on every row opens the detail dialog`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`puts Cancel before Release for an ACTIVE owner`, `keeps Cancel the first action when a refresh flips PENDING_PROVISION to ACTIVE`)
 - **RES-CANCEL-8.** A list row's Cancel asks first, in a confirm that names the
   reservation, since a refreshing list can reorder its rows while the confirm is open:
   `Cancel reservation <short id> ("<purpose>")? This releases its devices and cannot be
@@ -1413,6 +1428,27 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   only devices the caller may already read one by one. \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`, `HIDDEN_DEVICE_LABEL`) \
   Pinned by: `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `keeps the short id for an admin, whose listing already names every device that exists`, `keeps the short id, not Hidden device, when the batch read fails`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
+- **RES-VIEW-6.** Another page opens one reservation's detail dialog on the Reservations
+  page by navigating there with the reservation in the history state
+  (`openReservationState`); the page reads that state on every navigation (keyed on the
+  location's key), also when it is already showing, opens the dialog on it at once, and
+  replaces the history entry with one without it, adding no entry, so a reload or a
+  return to the entry opens nothing. A booking the list does not show opens too.
+  A state that does not hold an object with a non-empty string `id` and a `device_ids`
+  list opens nothing. The dialog reads the reservation again by id (RES-VIEW-4). \
+  Enforced in: `frontend/src/lib/openReservation.ts` (`openReservationState`, `reservationToOpen`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`opens the reservation another page asked for in its navigation state, once, and drops the request from history`, `opens the booking when Open reservation navigates to the page that is already showing, and adds no history entry`, `opens the booking when arriving from the editor, and a refresh of the consumed entry opens nothing`, `opens a booking the list does not show: the dialog reads it by id`, `opens nothing for %s`)
+- **RES-VIEW-7.** The detail dialog's Routes tab is headed `Possible routes between these
+  devices`, with the note `The shortest chains of lab cables between each pair of booked
+  devices: one route for each sequence of devices passed through, shown on the ports of
+  the first such chain found, at most 256 routes per pair. What HERD wired for this
+  reservation, and on which ports, is on the Wiring tab.` above its route cards: it asks
+  the batch pathfind (TOPO-PATH-1) for every pair of the reservation's devices with no
+  port named, and the pathfind collapses chains through the same devices into one route
+  (TOPO-PATH-4), so a route can run through other ports than a link drawn on the
+  topology, and parallel cables between two devices show as one route. \
+  Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `ROUTES_TAB_HEADING`, `ROUTES_TAB_NOTE`) \
+  Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`says what it shows: possible routes, one per device sequence, with the wiring on the Wiring tab, and asks pathfind with no port`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
@@ -2694,7 +2730,9 @@ RES-ACTIVITY-12). The utilization report's activity section is `operations-and-o
   HERD` (or `Not measured`), directly followed, when declared, by `Long-running test
   declared` and the note, then `Measured since <local date>. HERD sees only actions
   taken through HERD; sessions opened directly on a device are not seen.` (the second
-  sentence alone when `since` is null), then a table of the devices (name, active
+  sentence alone when `since` is null), then, on a measured reservation, `Reserved
+  hours count each device once for every UTC clock hour the measured booking has reached
+  so far. An hour that has begun counts in full.` (RES-ACTIVITY-7), then a table of the devices (name, active
   hours, reserved hours, last activity in local time). By the owner's decision on
   issue #1974, a `CANCELLED` reservation's measured hours are labelled where the figure
   shows: the list cell adds `Cancelled; may never have been activated` and its title
@@ -2705,7 +2743,7 @@ RES-ACTIVITY-12). The utilization report's activity section is `operations-and-o
   legacy row with no `ended_at` and a cancel after `end_time` count to `end_time`
   (RES-ACTIVITY-1). A cancelled reservation that is not measured carries no label.
   No surface uses the words idle, inactive, unused, or wasted for a reservation. \
-  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ActivityCell`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/activity.ts` (`activitySentence`, `activityCellText`, `measuredSinceText`, `CANCELLED_HELD_TEXT`, `CANCELLED_HELD_SHORT`); `frontend/src/api/reservations.ts` (`useReservationActivity`) \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ActivityCell`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/activity.ts` (`activitySentence`, `activityCellText`, `measuredSinceText`, `CANCELLED_HELD_TEXT`, `CANCELLED_HELD_SHORT`, `RESERVED_HOURS_SENTENCE`); `frontend/src/api/reservations.ts` (`useReservationActivity`) \
   Pinned by: `frontend/src/test/pages/ReservationsPageActivity.test.tsx` (`shows A of R h with the full sentence in the title`, `shows a dash for %s`, `shows the long-running test badge in the same cell as the figure, only when declared`, `labels a cancelled row's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled row that is not measured`, `never calls a reservation idle, inactive, unused, or wasted`); `frontend/src/test/components/ActivitySection.test.tsx` (`shows the figure, since when and what HERD cannot see, byte for byte, and the device table`, `puts a declared long-running test and its note directly beside the figure`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `puts no cancelled label on a cancelled reservation that is not measured`, `never shows an answer that belongs to another reservation`, `says Not measured, with no table, for a reservation that is not measured`, `says only what HERD cannot see when the ledger start is unknown`, `an admin who does not own the reservation reads it`, `anyone else sees nothing of it, and nothing is asked`, `says when the figure could not be loaded`); `frontend/src/test/lib/activity.test.ts` (`writes the figure as a sentence and as the list cell's short form`, `says since when in the viewer's local date, then what HERD cannot see`, `labels a cancelled reservation's hours as counted to the earlier end and maybe never activated`, `uses none of the words that judge a reservation`); `tests/e2e/test_reservation_activity_playwright.py` (`test_the_list_the_reservation_and_the_report_show_an_execute`)
 
 **Out of scope.** A device-read signal (sessions, counters) through the driver contract;

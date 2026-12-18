@@ -190,7 +190,7 @@ def test_a_save_that_only_follows_a_selection_appends_no_version(pw_page, device
         # Select a node, then Save again: nothing Save keeps has changed.
         node_a.click()
         expect(pw_page.locator("#connect-selected-note")).to_have_text(
-            "Select one more device to connect", timeout=WAIT_MS
+            "Ctrl-click (Cmd-click on a Mac) a second device to connect them", timeout=WAIT_MS
         )
         _save(pw_page, topology_id)
 

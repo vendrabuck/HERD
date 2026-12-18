@@ -25,16 +25,32 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 const rfProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+const controlsProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+// The view calls an add makes (lib/canvasReveal.ts), and the viewport it reads.
+const flow = vi.hoisted(() => ({
+  fitView: vi.fn(),
+  setCenter: vi.fn(),
+  viewport: { x: 0, y: 0, zoom: 1 },
+}));
 vi.mock("@xyflow/react", async () => {
   const actual = await vi.importActual<typeof import("@xyflow/react")>("@xyflow/react");
   return {
     ...actual,
+    useReactFlow: () => ({
+      ...actual.useReactFlow(),
+      fitView: flow.fitView,
+      setCenter: flow.setCenter,
+      getViewport: () => flow.viewport,
+    }),
     ReactFlow: (props: Record<string, unknown> & { children?: React.ReactNode }) => {
       rfProps.current = props;
       return <div data-testid="react-flow">{props.children as React.ReactNode}</div>;
     },
     Background: () => <div data-testid="rf-background" />,
-    Controls: () => <div data-testid="rf-controls" />,
+    Controls: (props: Record<string, unknown>) => {
+      controlsProps.current = props;
+      return <div data-testid="rf-controls" />;
+    },
     MiniMap: () => <div data-testid="rf-minimap" />,
   };
 });
@@ -207,12 +223,88 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   rfProps.current = null;
+  controlsProps.current = null;
   browserProps.current = null;
   wiringProps.current = null;
   quickProps.current = null;
   attachProps.current = null;
   hydrateGate.current = null;
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+describe("TopologyEditorPage Add to canvas shows the new node (the newcomer walk)", () => {
+  beforeEach(() => {
+    flow.viewport = { x: 0, y: 0, zoom: 1 };
+  });
+
+  function userMoved() {
+    act(() => {
+      (rfProps.current!.onMoveEnd as (e: Event | null, v: unknown) => void)(
+        new MouseEvent("mouseup"),
+        flow.viewport,
+      );
+    });
+  }
+
+  it("fits the whole drawing after each add while the user has not zoomed or panned", async () => {
+    await renderReady();
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    add({ kind: "device", device: device("d-2", "fw-2") });
+    expect(flow.fitView).toHaveBeenCalledTimes(2);
+    expect(flow.fitView).toHaveBeenLastCalledWith({ padding: "4.545454545454546%" });
+    expect(flow.setCenter).not.toHaveBeenCalled();
+  });
+
+  it("a move React Flow makes itself (no event) is not a choice: the next add still fits", async () => {
+    await renderReady();
+    act(() => {
+      (rfProps.current!.onMoveEnd as (e: Event | null, v: unknown) => void)(null, flow.viewport);
+    });
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    expect(flow.fitView).toHaveBeenCalledTimes(1);
+  });
+
+  it("after the user zooms or pans, keeps that view when the node lands inside it", async () => {
+    await renderReady();
+    userMoved();
+    // The node lands centred on (500, 350): inside x 0 to 800, y 0 to 600.
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    expect(flow.fitView).not.toHaveBeenCalled();
+    expect(flow.setCenter).not.toHaveBeenCalled();
+  });
+
+  it("after the user zooms or pans, centres on a node that lands outside the view, at the user's zoom", async () => {
+    await renderReady();
+    flow.viewport = { x: -4000, y: 0, zoom: 1.5 };
+    userMoved();
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    expect(flow.fitView).not.toHaveBeenCalled();
+    expect(flow.setCenter).toHaveBeenCalledWith(500, 350, { zoom: 1.5 });
+  });
+
+  it("the Controls' zoom buttons are a choice and their Fit View gives the choice back", async () => {
+    await renderReady();
+    flow.viewport = { x: -4000, y: 0, zoom: 1.5 };
+    act(() => (controlsProps.current!.onZoomIn as () => void)());
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    expect(flow.setCenter).toHaveBeenCalledTimes(1);
+    act(() => (controlsProps.current!.onFitView as () => void)());
+    add({ kind: "device", device: device("d-2", "fw-2") });
+    expect(flow.fitView).toHaveBeenCalledTimes(1);
+    act(() => (controlsProps.current!.onZoomOut as () => void)());
+    add({ kind: "device", device: device("d-3", "fw-3") });
+    expect(flow.fitView).toHaveBeenCalledTimes(1);
+    expect(flow.setCenter).toHaveBeenCalledTimes(2);
+  });
+
+  it("an add the canvas refuses moves nothing", async () => {
+    await renderReady();
+    add({ kind: "device", device: device("d-1", "fw-1") });
+    flow.fitView.mockClear();
+    expect(add({ kind: "device", device: device("d-1", "fw-1") })).toBe(false);
+    expect(flow.fitView).not.toHaveBeenCalled();
+    expect(flow.setCenter).not.toHaveBeenCalled();
+  });
 });
 
 describe("TopologyEditorPage Add to canvas (issue #1323)", () => {
@@ -276,14 +368,14 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
     await renderReady([deviceNode("a"), deviceNode("b")]);
     const button = connectButton();
     expect(button).toHaveAttribute("aria-disabled", "true");
-    expect(button).toHaveAccessibleDescription("Select two devices to connect them");
+    expect(button).toHaveAccessibleDescription("Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them");
     await userEvent.click(button);
     expect(wiringProps.current).toBeNull();
   });
 
   it("the note follows the selection: one, then three", async () => {
     await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b"), deviceNode("c")]);
-    expect(connectButton()).toHaveAccessibleDescription("Select one more device to connect");
+    expect(connectButton()).toHaveAccessibleDescription("Ctrl-click (Cmd-click on a Mac) a second device to connect them");
     act(() => {
       useTopologyStore.setState({
         nodes: [deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true), deviceNode("c", "PHYSICAL", true)],

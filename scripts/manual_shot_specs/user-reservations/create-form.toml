@@ -3,7 +3,7 @@
 # "Spine-leaf" topology, whose devices are booked only by the released sample, so the
 # window below finds none of them busy. The topology list opens on user2's saved Mine
 # filter (piece accounts-and-prefs), so the link names user2's topology alone.
-# The form opens with empty times; the steps type a fixed window and a purpose, which
+# The form opens with a window one to five hours ahead; the steps type a fixed window and a purpose over it, which
 # saves nothing: the form then asks POST /api/reservations/availability, a read the
 # tool allows. The window is a fixed date that was in the future when this was
 # written; once it has passed, recapture with a later one. AI purpose classification
