@@ -21,9 +21,15 @@ nothing connects to (the lifespan is not run), and `DB_SCHEMA` exactly as the ba
 literal today), or unset where it passes none. After `app.main` and every module
 under `app.models` (every database service has that package today) are imported:
 
-- the schema the process ends up with (`settings.db_schema`) is not empty and is one
-  of the schemas `infra/postgres/init.sql` creates
-  (`docs/specs/CONVENTIONS.md`: each service owns its own Postgres schema);
+- the schema the process ends up with (`settings.db_schema`) is not empty and exists
+  before the service's tables are created (OPS-SCHEMA-17, `docs/specs/CONVENTIONS.md`):
+  a schema of the eleven FROZEN_SCHEMAS (`tests/unit/test_postgres_init_readable.py`)
+  is a `CREATE SCHEMA IF NOT EXISTS` line of `infra/postgres/init.sql`; any other
+  schema is not a line there (init.sql stays at the eleven, so a fresh volume and an
+  upgraded one take the same path) and the service's `app/main.py` holds the text
+  `CREATE SCHEMA IF NOT EXISTS` in a string, outside a docstring, before its first
+  call of `create_all_and_stamp` in the file (the pure function
+  `schema_source_problem`, tested below on fixture inputs in both directions);
 - every table on `app.database.Base.metadata` has that schema, every foreign key of
   those tables targets a table in that schema (no cross-schema foreign keys), and
   every named native enum type of their columns has that schema;
@@ -42,8 +48,11 @@ What a new service needs. A database service has `app/database.py` exposing `Bas
 (from `herd_common.database.make_database`), `app.config.settings.db_schema`, its
 models in an `app.models` package (every module there is imported, so a model
 nothing else imports is still read), a service of the same name in
-`docker-compose.yml` passing `DB_SCHEMA` as a literal, and that schema's
-`CREATE SCHEMA` line in `infra/postgres/init.sql`. A database service with no table
+`docker-compose.yml` passing `DB_SCHEMA` as a literal, and a schema that exists
+before its tables are created: for a service added after 0.9.0, whose schema is not
+one of the eleven init.sql creates, a `CREATE SCHEMA IF NOT EXISTS` that its lifespan
+runs before `create_all_and_stamp`, as `services/ai-orchestrator/app/main.py` does; such
+a service adds no line to init.sql (OPS-SCHEMA-17). A database service with no table
 yet is named in `NO_TABLES_YET` with the reason. A service with no database is named
 in `WITHOUT_DATABASE`. Each of these, when missing, fails with a message naming the
 service and the step.
@@ -66,6 +75,14 @@ The others follow from what the guard reads.
   (`text(...)`, `op.execute`) is not seen.
 - Of the schema-bound objects only tables, foreign key targets, and named native
   enum types are checked; a sequence, or a type created only in a migration, is not.
+- The start-path statement is found as text in `app/main.py`, by its position in the
+  file, never run: which schema it names, whether the code holding it runs (or runs
+  before `create_all_and_stamp`, when it sits in a function the lifespan calls), and
+  a statement in another module are not seen. CI's `integration` job starts every
+  service on a fresh volume, where init.sql has not created a new service's schema,
+  so a statement that does not run first fails that start. The other way round, a
+  statement in a helper defined below the lifespan is refused although it would run
+  first: keep the helper above the lifespan, or the statement in it.
 - `DB_SCHEMA` is read from the base `docker-compose.yml` only, the one file that sets
   it today; `docker-compose.override.yml` and `.env` are not read. A value that is not
   a plain literal fails with a message saying to extend the guard.
@@ -82,6 +99,7 @@ The others follow from what the guard reads.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -93,6 +111,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from tests.unit.test_postgres_init_readable import FROZEN_SCHEMAS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICES_DIR = REPO_ROOT / "services"
@@ -222,13 +242,82 @@ _NEW_DATABASE_SERVICE = (
     "a database service needs app/database.py exposing Base (from "
     "herd_common.database.make_database), app.config.settings.db_schema, its models "
     "in an app.models package, a docker-compose.yml service of the same name passing "
-    "DB_SCHEMA as a literal, and that schema's CREATE SCHEMA line in "
-    "infra/postgres/init.sql"
+    "DB_SCHEMA as a literal, and, for a schema that is not one of the eleven "
+    "infra/postgres/init.sql creates, a CREATE SCHEMA IF NOT EXISTS in its lifespan "
+    "before create_all_and_stamp (OPS-SCHEMA-17; it adds no line to init.sql)"
 )
 
 
 def init_sql_schemas() -> list[str]:
     return re.findall(r"^CREATE SCHEMA IF NOT EXISTS (\w+);$", INIT_SQL.read_text(), re.M)
+
+
+START_STATEMENT = "CREATE SCHEMA IF NOT EXISTS"
+START_CALL = "create_all_and_stamp"
+
+
+def _first_start_statement_and_call(main_py: str) -> tuple[tuple | None, tuple | None]:
+    """Where `app/main.py` first holds START_STATEMENT in a string (an f-string's text
+    included; a docstring or any other bare string statement not) and where it first
+    calls START_CALL, as (line, column), or None for the one it lacks."""
+    tree = ast.parse(main_py)
+    bare = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+    }
+    statements = [
+        (node.lineno, node.col_offset)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and START_STATEMENT in node.value
+        and id(node) not in bare
+    ]
+    calls = [
+        (node.lineno, node.col_offset)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == START_CALL)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == START_CALL)
+        )
+    ]
+    return min(statements, default=None), min(calls, default=None)
+
+
+def schema_source_problem(
+    schema: str, frozen: frozenset[str], init_sql: list[str], main_py: str
+) -> str | None:
+    """Why `schema` may be missing when the service creates its tables, or None
+    (OPS-SCHEMA-17)."""
+    if schema in frozen:
+        if schema in init_sql:
+            return None
+        return (
+            f"DB_SCHEMA {schema!r} is one of the eleven frozen schemas, but "
+            "infra/postgres/init.sql does not create it; every release from v0.1.0 to "
+            "v0.9.0 created it there, so put its CREATE SCHEMA IF NOT EXISTS line back "
+            "(OPS-SCHEMA-17)"
+        )
+    if schema in init_sql:
+        return (
+            f"DB_SCHEMA {schema!r} is not one of the eleven frozen schemas, yet "
+            "infra/postgres/init.sql creates it; init.sql stays at the eleven, since it "
+            "runs only on an empty volume and a deployment upgraded in place would never "
+            "run the new line: remove it, and create the schema in the service's lifespan "
+            "before create_all_and_stamp (OPS-SCHEMA-17, docs/specs/CONVENTIONS.md)"
+        )
+    statement, call = _first_start_statement_and_call(main_py)
+    if statement is not None and (call is None or statement < call):
+        return None
+    return (
+        f"DB_SCHEMA {schema!r} is not one of the eleven infra/postgres/init.sql creates "
+        "and app/main.py runs no CREATE SCHEMA IF NOT EXISTS before create_all_and_stamp; "
+        "a service added after 0.9.0 creates its own schema in its lifespan before "
+        "create_all_and_stamp, as services/ai-orchestrator/app/main.py does, and adds no "
+        "line to init.sql (OPS-SCHEMA-17, docs/specs/CONVENTIONS.md)"
+    )
 
 
 @lru_cache(maxsize=None)
@@ -334,15 +423,14 @@ def test_every_service_is_found():
 
 
 @pytest.mark.parametrize("service", DATABASE_SERVICES)
-def test_the_deployed_schema_is_one_init_sql_creates(service):
+def test_the_deployed_schema_exists_before_its_tables(service):
     schema = imported(service)["database"]["db_schema"]
     assert schema, (
         f"{service}: app.config.settings.db_schema is missing or empty; {_NEW_DATABASE_SERVICE}"
     )
-    assert schema in init_sql_schemas(), (
-        f"{service}: DB_SCHEMA {schema!r} is not created by infra/postgres/init.sql; a new "
-        "service adds its CREATE SCHEMA line there (docs/specs/CONVENTIONS.md)"
-    )
+    main_py = (SERVICES_DIR / service / "app" / "main.py").read_text()
+    problem = schema_source_problem(schema, FROZEN_SCHEMAS, init_sql_schemas(), main_py)
+    assert problem is None, f"{service}: {problem}"
 
 
 @pytest.mark.parametrize("service", DATABASE_SERVICES)
@@ -444,3 +532,75 @@ def test_an_honest_report_has_no_problem():
 )
 def test_each_broken_placement_is_named(report, problem):
     assert placement_problems(report) == [problem]
+
+
+# Fixture inputs for schema_source_problem: a frozen set of two, an init.sql that
+# creates them, and start paths. AI_MAIN is the real start path of the one service
+# that creates its own schema today; the other honest shapes keep the order.
+_FROZEN = frozenset({"auth", "acl"})
+_INIT = ["auth", "acl"]
+AI_MAIN = (SERVICES_DIR / "ai-orchestrator" / "app" / "main.py").read_text()
+_OWN = (
+    "async def lifespan(app):\n"
+    "    async with engine.begin() as conn:\n"
+    "        await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS {settings.db_schema}'))\n"
+    "    await create_all_and_stamp(engine, Base.metadata, schema=settings.db_schema)\n"
+)
+_LATE = (
+    "async def lifespan(app):\n"
+    "    await create_all_and_stamp(engine, Base.metadata)\n"
+    "    await conn.execute(text('CREATE SCHEMA IF NOT EXISTS newsvc'))\n"
+)
+_COMMENT = (
+    "async def lifespan(app):\n"
+    "    # CREATE SCHEMA IF NOT EXISTS newsvc\n"
+    "    await create_all_and_stamp(engine, Base.metadata)\n"
+)
+_DOCSTRING = (
+    '"""Runs CREATE SCHEMA IF NOT EXISTS at start."""\n'
+    "async def lifespan(app):\n"
+    "    await create_all_and_stamp(engine, Base.metadata)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("schema", "main_py"),
+    [
+        ("auth", ""),
+        ("acl", _OWN),
+        ("newsvc", _OWN),
+        ("newsvc", AI_MAIN),
+        (
+            "newsvc",
+            "from herd_common import schema_init\n"
+            "SQL = 'CREATE SCHEMA IF NOT EXISTS '\n"
+            "async def lifespan(app):\n"
+            "    await conn.execute(text(SQL + settings.db_schema))\n"
+            "    await schema_init.create_all_and_stamp(engine, Base.metadata)\n",
+        ),
+        (
+            "newsvc",
+            "async def lifespan(app):\n"
+            "    await conn.execute(text('CREATE SCHEMA IF NOT EXISTS x'))\n",
+        ),
+    ],
+)
+def test_a_schema_that_exists_before_its_tables_has_no_problem(schema, main_py):
+    assert schema_source_problem(schema, _FROZEN, _INIT, main_py) is None
+
+
+@pytest.mark.parametrize(
+    ("schema", "init_sql", "main_py", "said"),
+    [
+        ("auth", ["acl"], _OWN, "is one of the eleven frozen schemas, but"),
+        ("newsvc", [*_INIT, "newsvc"], _OWN, "is not one of the eleven frozen schemas, yet"),
+        ("newsvc", _INIT, "", "runs no CREATE SCHEMA IF NOT EXISTS before"),
+        ("newsvc", _INIT, _LATE, "runs no CREATE SCHEMA IF NOT EXISTS before"),
+        ("newsvc", _INIT, _COMMENT, "runs no CREATE SCHEMA IF NOT EXISTS before"),
+        ("newsvc", _INIT, _DOCSTRING, "runs no CREATE SCHEMA IF NOT EXISTS before"),
+    ],
+)
+def test_each_way_a_schema_can_be_missing_is_named(schema, init_sql, main_py, said):
+    problem = schema_source_problem(schema, _FROZEN, init_sql, main_py)
+    assert problem is not None and said in problem, problem
+    assert problem.startswith(f"DB_SCHEMA {schema!r} ") and "OPS-SCHEMA-17" in problem

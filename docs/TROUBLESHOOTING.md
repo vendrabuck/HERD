@@ -142,6 +142,42 @@ Second most common: config service started but `config.json` was never written. 
 
 Check with `make logs` or `docker compose logs <service>`; the startup error message names the missing setting.
 
+### `make up` refuses: `infra/postgres/init.sql is not readable by the postgres container`
+
+`make up`, `make dev`, `make prod`, `make stack-up`, and the gates (`make master`, `make everything`) check the init file compose mounts into the Postgres container before anything starts (issue #2117), and refuse with:
+
+```
+Refusing to start: infra/postgres/init.sql is not readable by the postgres container (mode -rw-------).
+  The checkout was made under a umask that takes read access away from other users (077 or 027, for example), so the service images built from it cannot read their own code either: fix the whole checkout, not this file.
+  Clone again under umask 022, or run this in the checkout's top directory, then run make up again, which rebuilds the images:
+    git ls-files -z | xargs -0 chmod a+rX; git ls-tree -r -d -z --name-only HEAD | xargs -0 chmod a+rx
+  It makes every tracked file readable and every directory of the checked-out commit below the top one readable and searchable; it changes nothing untracked, so .env and the TLS key keep their modes. A checkout made under such a umask is not expected to work beyond that.
+  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md.
+```
+
+The checkout was made under a umask that takes read access away from other users (`077` or `027`, for example): git wrote every tracked file at `600` or `640` and every directory at `700` or `750`, so no user but the owner (and, at `027`, the owner's group) can read them. The Postgres container reads init.sql as a user of its own, and every service image copies its code from the checkout with those modes and then runs as a non-root user. So `chmod a+r infra/postgres/init.sql` alone gets past this check, and then every service stops at start with `PermissionError: [Errno 13] Permission denied` on its own code. Fix the whole checkout instead, either way:
+
+- clone again under umask 022: `(umask 022; git clone <repo-url> HERD)`, then copy `.env` across;
+- or run the command the message prints, in the checkout's top directory. Its first half makes every file `git ls-files` lists readable (and an executable one executable) by other users; its second half makes every directory of the checked-out commit (`git ls-tree -r -d HEAD`) readable and searchable. It changes nothing untracked: `.env` and `infra/traefik/certs/server.key`, which HERD writes at mode `600`, keep that mode, and so do a folder of your own, `node_modules/`, the top directory, and `.git`. The halves are joined by `;`, so when a tracked file is missing from the working tree, chmod reports it and the directories are still opened.
+
+Then run `make up`, which rebuilds the images; a changed file mode invalidates the build cache, so the new images carry the readable files. A checkout made under such a umask is not expected to work beyond that; issue #2122 tracks making it work without this step. The check itself wants init.sql readable by other users (mode `644`, or any mode with the other-read bit); a file at `640` is refused too. If this checkout's stack was started before the check existed, or with a plain `docker compose up`, its database volume may already be missing its schemas: see the next entry.
+
+### Postgres is unhealthy: a schema init.sql creates is missing
+
+`make up` fails with compose reporting the `postgres` container `is unhealthy`. The container's health log says why: `docker inspect --format '{{json .State.Health.Log}}' <project>-postgres-1`. The check runs every 10 seconds and reports unhealthy after five failures in a row; each failure prints one of three lines (issue #2117, OPS-SCHEMA-17):
+
+- `postgres is not accepting connections yet (see docs/TROUBLESHOOTING.md)`: the server does not answer. It is still starting (a first start on an empty volume runs init.sql first) or it keeps restarting; read `docker compose logs postgres`.
+- `postgres accepts connections, but psql could not log in as POSTGRES_USER over the local socket, or the query failed (see docs/TROUBLESHOOTING.md)`, after psql's own error: the check logs in over the container's local socket without a password, which the image allows by default (`trust`). HERD's compose files keep that default. A `docker-compose.yml` changed to pass `POSTGRES_INITDB_ARGS=--auth-local=...` or to mount its own `pg_hba.conf` turns it off, and Postgres then stays unhealthy for good, with psql's `fe_sendauth: no password supplied` before this line; undo that change. The same line follows psql's `FATAL:  role "<name>" does not exist` or `FATAL:  database "<name>" does not exist` when `POSTGRES_USER` or `POSTGRES_DB` in `.env` was changed after the volume's first start: the image creates that user and database only on an empty volume, so put the old values back.
+- `a schema infra/postgres/init.sql has created since v0.1.0 is missing from this database (see docs/TROUBLESHOOTING.md)`: the server answers, and one of the eleven schemas every release from v0.1.0 on creates is missing, so init.sql did not run to its end on this volume. The usual cause is an init script that failed on the first start of an empty volume: `docker compose logs postgres` shows `psql: error: /docker-entrypoint-initdb.d/init.sql: Permission denied` (the file was not readable, previous entry) or another error, then `Skipping initialization` from the restart. A volume from before v0.1.0 (nine schemas, without `integration` and `secrets`) or a schema dropped by hand gives the same line. A schema added by a release after 0.9.0 never does: the check asks only for the eleven, and a newer service creates its own schema when it starts.
+
+For the third line, repair the volume in place, which keeps every row it holds. The image runs init.sql only on an empty volume, so fixing the file alone does not help. Make the checkout readable first (previous entry), then run init.sql by hand in the running container (an unhealthy container keeps running, so `exec` works), as the container's own user and database, the ones init.sql runs as on a fresh volume:
+
+```bash
+docker compose exec postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-${POSTGRES_USER:-postgres}}" -f /docker-entrypoint-initdb.d/init.sql'
+```
+
+Add `-p <project>` after `docker compose` for a stack other than this checkout's dev stack. Every statement in the file is safe to run again on a volume that holds data: eleven `CREATE SCHEMA IF NOT EXISTS`, each of which skips a schema that exists (psql prints `already exists, skipping`), and one `ALTER DATABASE ... SET search_path`, which sets the database's default search path to the list a fresh volume gets, replacing any value set by hand. Nothing is dropped or rewritten. The next check, within 10 seconds, reports the container healthy; then run `make up` again. Do not use `docker compose down -v` for this: it deletes the stack's volumes, its database included.
+
 ### A service exits at startup naming config.json
 
 The log of every service but config ends with `herd_common.config_loader.ConfigFileUnusable: HERD config file /etc/herd/config.json is unusable (<reason>). It is not the first-boot copy of the environment (no config.bootstrapped beside it), so it holds the operator's own settings, and this service will not start on environment values in their place.` followed by the remedy. `<reason>` is an exception class (`JSONDecodeError`, `UnicodeDecodeError`, `RecursionError`, `ValueError`, `PermissionError`, `FileNotFoundError` for a dangling link, `OSError` for a looping one), `not a JSON object: <type>`, or `not a regular file: <kind>`. The file was saved through the config page (or predates the bootstrap marker, or was edited by hand) and has since become unreadable or stopped being a JSON object; the services refuse to fall back to `.env` because its values may differ from the saved ones, an `AUTH_METHOD` of `ldap` or `oidc` included, whose fallback `local` opens registration (issue #1451, OPS-SET-4).
@@ -1212,17 +1248,7 @@ The execution service consumes `herd.reservations.*` events from NATS JetStream.
 
 ### Notifications container is stuck in a crash loop on a fresh stack
 
-Symptom: `docker compose logs notifications` shows `sqlalchemy.exc.DBAPIError ... InvalidSchemaNameError: schema "notifications" does not exist` during `Base.metadata.create_all`, and the container keeps restarting.
-
-Root cause: the postgres init script (`infra/postgres/init.sql`) didn't pre-create the `notifications` schema for older checkouts. Pull the latest `init.sql`, or patch the running database:
-
-```bash
-docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "CREATE SCHEMA IF NOT EXISTS notifications;"
-docker compose restart notifications
-```
-
-Verify with `curl -k https://localhost/api/notifications/health` returning `{"status":"ok"}`.
+Older releases showed `InvalidSchemaNameError: schema "notifications" does not exist` here when the database volume lacked the `notifications` schema. Since issue #2117 such a volume leaves Postgres unhealthy, and notifications, like every service that waits on Postgres, does not start at all; see "Postgres is unhealthy: a schema init.sql creates is missing" above, whose repair creates the missing schema and keeps the data.
 
 ### Reservation created but the bell didn't tick up
 

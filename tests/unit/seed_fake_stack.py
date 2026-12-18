@@ -102,6 +102,8 @@ class FakeStack:
         self.profile_filters: dict[str, dict] = {}
         self.closed_emails: set[str] = set()
         self.classify_outcome = "ok"
+        # False answers the classify route as a stack with purpose classification off.
+        self.classification_enabled = True
         self.wiring_reads_before_rows = 0
         # False makes `GET /cabling/topologies?owner=mine` list every account's
         # topologies, for a test of the seed's own owner check.
@@ -115,6 +117,12 @@ class FakeStack:
         self.peak_in_flight = 0
         self.fail_on: tuple[str, str, int, int] | None = None
         self.refuse_row: Callable[[dict], str | None] | None = None
+        # A sharing change (`PATCH /cabling/connections/{id}`) answered with this status
+        # and an error body instead of being made, as cabling refuses one (TOPO-SHARE-4).
+        self.refuse_sharing: int | None = None
+        # The reason a fork create refused for a held port stores (RES-FORK-21): cabling
+        # answers `port_claimed`; another value stands in for a refusal of another kind.
+        self.refusal_reason = "port_claimed"
         self._fail_seen = 0
         self._users_by_id: dict[str, dict] = {}
         self._routes = [(re.compile(pattern), handler) for pattern, handler in self._route_table()]
@@ -304,6 +312,8 @@ class FakeStack:
             (r"GET /cabling/connections", self._list_connections),
             (r"POST /cabling/connections", self._create_connection),
             (r"POST /cabling/connections/bulk", self._create_connections_bulk),
+            (r"GET /cabling/connections/(?P<cid>[^/]+)/sharing-chain", self._sharing_chain),
+            (r"PATCH /cabling/connections/(?P<cid>[^/]+)", self._change_sharing),
             (r"GET /cabling/topologies", self._list_topologies),
             (r"POST /cabling/topologies", self._create_topology),
             (r"GET /cabling/topologies/(?P<tid>[^/]+)", self._get_topology),
@@ -322,6 +332,7 @@ class FakeStack:
             (r"GET /reservations/(?P<rid>[^/]+)/fork", self._get_fork),
             (r"GET /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)", self._get_version),
             (r"POST /reservations/(?P<rid>[^/]+)/fork/save", self._save_fork),
+            (r"PUT /reservations/(?P<rid>[^/]+)/fork/canvas", self._put_fork_canvas),
             (
                 r"POST /reservations/(?P<rid>[^/]+)/fork/versions/(?P<vid>[^/]+)/restore",
                 self._restore_fork,
@@ -626,6 +637,80 @@ class FakeStack:
             200, json={"created": created, "rejected": len(rows) - created, "rows": rows}
         )
 
+    def _device_kind(self, device_id: str) -> str | None:
+        """The `connection_type` of the device's template's driver, as inventory
+        reports it to cabling; None for a device or driver the fake does not hold."""
+        device = self.devices.get(device_id)
+        template = next(
+            (t for t in self.templates.values() if device and t["id"] == device["template_id"]),
+            None,
+        )
+        driver = next(
+            (d for d in self.drivers.values() if template and d["id"] == template.get("driver_id")),
+            None,
+        )
+        return driver["connection_type"] if driver else None
+
+    def _chain(self, cid: str) -> tuple[dict | None, dict]:
+        """The connection and its chain read (TOPO-SHARE-9). The fake walks no
+        driverless device: a chain is the cable itself, and it is shareable when both
+        its ends are distinct Layer 2 switches (TOPO-SHARE-3)."""
+        row = next((c for c in self.connections if c["id"] == cid), None)
+        if row is None:
+            return None, {}
+        ends = sorted({row["device_a_id"], row["device_b_id"]})
+        shareable = len(ends) == 2 and all(self._device_kind(d) == "Layer 2 Switch" for d in ends)
+        refusal = None
+        if not shareable:
+            refusal = {
+                "error": "sharing_not_switch_to_switch",
+                "message": "refused",
+                "device_ids": ends,
+            }
+        chain = {
+            "connection_ids": [cid],
+            "end_device_ids": ends,
+            "shareable": shareable,
+            "refusal": refusal,
+        }
+        return row, chain
+
+    def _sharing_chain(self, cid, **_):
+        row, chain = self._chain(cid)
+        if row is None:
+            return httpx.Response(404, json={"detail": "Connection not found"})
+        return httpx.Response(200, json=chain)
+
+    def _change_sharing(self, body, cid, caller, **_):
+        row, chain = self._chain(cid)
+        if row is None:
+            return httpx.Response(404, json={"detail": "Connection not found"})
+        if set(body) != {"sharing", "connection_ids"} or body["sharing"] not in (
+            "shared",
+            "exclusive",
+        ):
+            return httpx.Response(422, json={"detail": "invalid body"})
+        if sorted(body["connection_ids"]) != chain["connection_ids"]:
+            return httpx.Response(
+                409,
+                json={
+                    "detail": {
+                        "error": "sharing_chain_differs",
+                        "message": "refused",
+                        "connection_ids": chain["connection_ids"],
+                    }
+                },
+            )
+        if body["sharing"] == "shared" and not chain["shareable"]:
+            return httpx.Response(422, json={"detail": chain["refusal"]})
+        if self.refuse_sharing is not None:
+            detail = {"error": "sharing_ports_wired", "message": "refused", "held": []}
+            return httpx.Response(self.refuse_sharing, json={"detail": detail})
+        if row.get("sharing", "exclusive") != body["sharing"]:
+            row["sharing"] = body["sharing"]
+            row["modified_by"] = caller["username"]
+        return httpx.Response(200, json={"sharing": "exclusive", **row})
+
     def _list_topologies(self, query, caller, **_):
         items = [
             {k: v for k, v in t.items() if k != "canvas_data"}
@@ -701,9 +786,12 @@ class FakeStack:
             "long_running_note": None,
             "purpose_suggestion": None,
             "purpose_suggestion_dismissed_at": None,
+            "wiring_refusal": None,
         }
         self.reservations[reservation["id"]] = reservation
         self._notify(caller["id"], "Reservation confirmed", reservation["id"])
+        if reservation["status"] == "ACTIVE" and self._trunk_needs(reservation):
+            self._activate_fork(reservation)
         return httpx.Response(201, json=reservation)
 
     def _owned(self, rid: str, caller: dict) -> dict | None:
@@ -721,6 +809,10 @@ class FakeStack:
             if self.provision_outcome == "ACTIVE":
                 instances = [self._id() for _ in reservation["dynamic_requests"]]
                 reservation["device_ids"] = reservation["device_ids"] + instances
+        if reservation.get("wiring_refusal") is not None:
+            if reservation["status"] != "ACTIVE":
+                return httpx.Response(200, json={**reservation, "wiring_refusal": None})
+            self._activate_fork(reservation)
         return httpx.Response(200, json=reservation)
 
     def _cancel_reservation(self, rid, caller, **_):
@@ -786,14 +878,19 @@ class FakeStack:
         """A creation time that grows with the id counter, so order by time is order made."""
         return (datetime(2026, 12, 12) + timedelta(seconds=self._last_id)).isoformat() + "Z"
 
-    def _notify(self, user_id: str, title: str, reservation_id: str) -> None:
+    def _notify(
+        self, user_id: str, title: str, reservation_id: str, event: str | None = None
+    ) -> None:
+        data = {"reservation_id": reservation_id}
+        if event is not None:
+            data["event"] = event
         self.notifications.append(
             {
                 "id": self._id(),
                 "user_id": user_id,
                 "event_type": title.lower().replace(" ", "."),
                 "title": title,
-                "data": {"reservation_id": reservation_id},
+                "data": data,
                 "read_at": None,
                 "created_at": self._stamp(),
             }
@@ -813,6 +910,10 @@ class FakeStack:
         if reservation is None:
             return None, httpx.Response(404, json={"detail": "Reservation not found"})
         fork = self.forks.get(rid)
+        if fork is None and create and reservation.get("wiring_refusal") is not None:
+            if not self._activate_fork(reservation):
+                return None, httpx.Response(503, json={"detail": "Cabling refused the fork"})
+            fork = self.forks.get(rid)
         if fork is None:
             if not create or reservation["status"] != "ACTIVE":
                 return None, httpx.Response(404, json={"detail": "Fork not found"})
@@ -822,6 +923,99 @@ class FakeStack:
             fork["versions"].append(self._version(fork, canvas))
             self.forks[rid] = fork
         return fork, None
+
+    def _trunk_ends(self, canvas: dict | None) -> set[tuple[str, str]]:
+        """The port claims the fake models, and only these: for each L1 line of the
+        canvas whose two devices are cabled to two different devices made on the sample
+        patch switch's template, the ends of every cable between those two (a trunk
+        between two transit switches, the held-port piece's shape; the standard seed
+        and the other pieces build none, so no other booking claims a port here). A
+        `shared` cable is never claimed (BB-SHARE-1)."""
+        canvas = canvas or {}
+        patch = {
+            t["id"]
+            for t in self.templates.values()
+            if t.get("name") == "Manual sample patch switch"
+        }
+        transit = {d["id"] for d in self.devices.values() if d.get("template_id") in patch}
+        node_device = {
+            n["id"]: ((n.get("data") or {}).get("device") or {}).get("id")
+            for n in canvas.get("nodes") or []
+        }
+
+        def neighbours(device: str | None) -> set[str]:
+            return {
+                c["device_b_id"] if c["device_a_id"] == device else c["device_a_id"]
+                for c in self.connections
+                if device in (c["device_a_id"], c["device_b_id"])
+            } & transit
+
+        ends: set[tuple[str, str]] = set()
+        for edge in canvas.get("edges") or []:
+            if (edge.get("data") or {}).get("layer") != "L1":
+                continue
+            for x in neighbours(node_device.get(edge.get("source"))):
+                for y in neighbours(node_device.get(edge.get("target"))) - {x}:
+                    for c in self.connections:
+                        if c.get("sharing") == "shared":
+                            continue
+                        if {c["device_a_id"], c["device_b_id"]} == {x, y}:
+                            ends |= {
+                                (c["device_a_id"], c["port_a"]),
+                                (c["device_b_id"], c["port_b"]),
+                            }
+        return ends
+
+    def _trunk_needs(self, reservation: dict) -> set[tuple[str, str]]:
+        parent = self.topologies.get(reservation.get("topology_id") or "", {})
+        return self._trunk_ends(parent.get("canvas_data"))
+
+    def _held_by_others(self, rid: str) -> set[tuple[str, str]]:
+        held: set[tuple[str, str]] = set()
+        for other, fork in self.forks.items():
+            if other != rid and self.reservations[other]["status"] == "ACTIVE":
+                held |= self._trunk_ends(fork["versions"][-1]["canvas_data"])
+        return held
+
+    def _activate_fork(self, reservation: dict) -> bool:
+        """Cabling's fork create for an ACTIVE reservation, at activation, by the sweep,
+        or on read: refused while another ACTIVE booking's fork holds a port its lines
+        need, which stores `wiring_refusal` (a port claim, retried) and, the first time,
+        tells the owner (RES-FORK-21, RES-FORK-23); otherwise the fork is made from the
+        topology and the refusal cleared. True when the fork exists after it."""
+        rid = reservation["id"]
+        held = self._trunk_needs(reservation) & self._held_by_others(rid)
+        if held:
+            if reservation.get("wiring_refusal") is None:
+                reservation["wiring_refusal"] = {
+                    "reason": self.refusal_reason,
+                    "retrying": True,
+                    "ports": [],
+                    "other_ports": len(held),
+                    "refused_at": self._stamp(),
+                }
+                self._notify(
+                    reservation["user_id"],
+                    "Wiring not set up",
+                    rid,
+                    event="reservation.wiring_refused",
+                )
+            return False
+        reservation["wiring_refusal"] = None
+        if rid not in self.forks:
+            parent = self.topologies.get(reservation.get("topology_id") or "", {})
+            canvas = copy.deepcopy(parent.get("canvas_data") or {"nodes": [], "edges": []})
+            fork = {"id": self._id(), "versions": [], "draft": canvas, "marker": None}
+            fork["versions"].append(self._version(fork, canvas))
+            self.forks[rid] = fork
+        return True
+
+    def _put_fork_canvas(self, body, rid, caller, **_):
+        fork, refusal = self._live_fork(rid, caller)
+        if refusal is not None:
+            return refusal
+        fork["draft"] = copy.deepcopy(body["canvas_data"])
+        return httpx.Response(200, json={"id": fork["id"], "valid": True, "invalid_edges": []})
 
     def _version(self, fork: dict, canvas: dict) -> dict:
         return {
@@ -967,6 +1161,9 @@ class FakeStack:
             return httpx.Response(409, json={"detail": {"error": "not_eligible"}})
         if reservation.get("purpose_suggestion"):
             return httpx.Response(409, json={"detail": {"error": "already_suggested"}})
+        if not self.classification_enabled:
+            detail = {"error": "purpose_classification_disabled"}
+            return httpx.Response(503, json={"detail": detail})
         if self.classify_outcome != "ok":
             return httpx.Response(
                 200, json={"outcome": self.classify_outcome, "purpose_suggestion": None}

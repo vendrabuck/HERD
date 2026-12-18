@@ -19,6 +19,8 @@ git clone <repo-url> HERD
 cd HERD
 ```
 
+Clone with a umask that leaves files readable by other users (the usual `022`): `(umask 022; git clone <repo-url> HERD)` makes sure of it. The Postgres container and every service image read the checkout as users of their own, so a checkout made under a umask that takes read access away from other users (`077` or `027`, for example) does not run: making `infra/postgres/init.sql` readable alone is not enough, since the services then cannot read their own code. `make up` refuses to start on such a checkout and prints the remedy for the whole checkout: clone again under umask 022, or run the command it prints, which makes the tracked files and the directories of the checked-out commit readable and changes nothing untracked (`.env` and the TLS key keep mode `600`), then `make up` again, which rebuilds the images. A checkout made under such a umask is not expected to work beyond that (issue #2117; see [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md); issue #2122 tracks making it work without the step).
+
 ## 2. Create the environment file
 
 ```bash

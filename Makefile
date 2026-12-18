@@ -319,7 +319,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check _gate-purpose-report gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
-	_assert-gateway-ports-free _assert-gate-ports-free _assert-test-deps _ci-stack-up \
+	_assert-gateway-ports-free _assert-gate-ports-free _assert-init-files-readable _assert-test-deps _ci-stack-up \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
@@ -946,7 +946,7 @@ _assert-gate-ports-free:
 # its seeded gate stack. Without the guard this gate's Traefik could not bind,
 # and the seed, integration, and e2e phases (all addressed to $(GATEWAY_URL))
 # would run against that other, serving stack and write into its database.
-_master-stack-up: _assert-gate-ports-free certs
+_master-stack-up: _assert-gate-ports-free _assert-init-files-readable certs
 	@if [ "$$GATE_NO_CACHE" = "1" ]; then $(GATE_COMPOSE) build --no-cache; fi
 	$(GATE_COMPOSE) up -d --build
 
@@ -1094,11 +1094,11 @@ up: dev  ## Start the full stack in dev mode (hot reload), alias of dev
 # with its hint for a reader on another machine when it is a loopback address) and the
 # account to sign in with. It names the .env settings the superadmin came from and
 # never prints or reads a password. Pinned in tests/unit/test_gateway_ports_guard.py.
-dev: _assert-gateway-ports-free certs  ## Start the full stack in dev mode (build + detached)
+dev: _assert-gateway-ports-free _assert-init-files-readable certs  ## Start the full stack in dev mode (build + detached)
 	docker compose up --build -d
 	@echo "HERD is starting at $(GATEWAY_URL_TO_OPEN). Sign in with SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD from .env (the setup step printed both if it wrote them). Editing them after the first start does not change the account."
 
-prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides (no reload)
+prod: _assert-gateway-ports-free _assert-init-files-readable certs  ## Start the stack without dev overrides (no reload)
 	docker compose -f docker-compose.yml up --build -d
 
 # An isolated extra stack beside the one on the default ports (STACK and
@@ -1120,7 +1120,7 @@ prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides
 # come from STACK_PORT_BASE instead. The other targets in STACK_TARGETS given the
 # same STACK and STACK_PORT_BASE address the stack:
 # `make test-contract STACK=... STACK_PORT_BASE=...`.
-stack-up: _assert-gateway-ports-free certs  ## Start an isolated extra stack on its own ports (STACK=<project> STACK_PORT_BASE=<10000..50000>)
+stack-up: _assert-gateway-ports-free _assert-init-files-readable certs  ## Start an isolated extra stack on its own ports (STACK=<project> STACK_PORT_BASE=<10000..50000>)
 	$(STACK_COMPOSE) up -d --build --wait --wait-timeout 600
 	@echo "=== extra stack $(STACK) is up at $(GATEWAY_URL_TO_OPEN) (remove it with: make stack-down STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)) ==="
 
@@ -1146,6 +1146,22 @@ stack-down:  ## Remove an extra stack: its containers, volumes, networks, and bu
 _assert-gateway-ports-free:
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
 		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
+
+# Refuses `make up`/`dev`/`prod`/`stack-up` and the gate's `_master-stack-up` when
+# an init file compose mounts into the postgres container (POSTGRES_INIT_FILES) is
+# not readable by other users (issue #2117). Under a umask that takes read access
+# away from other users (077 or 027, for example) a fresh clone's
+# infra/postgres/init.sql is mode 600 or 640; the container's postgres user
+# cannot read it, the first start fails on it, and the restart skips
+# initialization, leaving a database with none of the service schemas.
+# scripts/check_init_files_readable.sh names the file and its mode, and the remedy
+# for the whole checkout: under such a umask the service images cannot read their own
+# code either, so making this one file readable is not enough.
+# tests/unit/test_postgres_init_readable.py keeps POSTGRES_INIT_FILES equal to the init
+# files docker-compose.yml mounts.
+POSTGRES_INIT_FILES := infra/postgres/init.sql
+_assert-init-files-readable:
+	@sh scripts/check_init_files_readable.sh $(POSTGRES_INIT_FILES)
 
 # Every compose `down` below carries --profile e2e: a profile-gated service that is
 # not enabled is neither an active service nor an orphan, so a plain `down` (even
@@ -2601,10 +2617,11 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 
 # The manual's real screenshots: scripts/manual_shots.py signs in to the running seeded
 # stack at E2E_HOST_BASE_URL (exported above from HERD_GATEWAY_BIND) as each figure's
-# seeded account, reaches the figure's state with read-only steps (every write request
-# is blocked), and rewrites the image and the block between the figure's markers. The
-# check target verifies the markers, that every figure's state is reachable, and that
-# every pinned element exists and is visible; it writes nothing and compares neither
+# seeded account, reaches the figure's state with steps that save nothing (every write
+# request is blocked, save one the stack must refuse, a spec's expect_refused), and
+# rewrites the image and the block between the figure's markers. The check target
+# verifies the markers, that every figure's state is reachable, and that every pinned
+# element exists and is visible; it writes no file and compares neither
 # the images nor the pin positions. Two captures close together on the same data are
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
@@ -2615,7 +2632,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)
 
-manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing nothing
+manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing no file
 	uv run python scripts/manual_shots.py --check $(MANUAL_SHOTS_ARGS)
 
 ## --- Lint and format ---

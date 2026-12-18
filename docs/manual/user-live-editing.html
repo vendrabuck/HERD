@@ -20,7 +20,7 @@
     <a href="admin-setup.html">Admin setup</a>
     <a href="troubleshooting.html">Troubleshooting</a>
     <a href="glossary.html">Glossary</a>
-    <a href="release-0-8-0.html">Release 0.8.0</a>
+    <a href="release-0-9-0.html">Release 0.9.0</a>
   </nav>
 </header>
 
@@ -120,9 +120,9 @@
         <!-- shot:user-live-editing/live-edit:start -->
         <div class="shot-stage shot-real">
           <img src="assets/shots/user-live-editing/live-edit.png" width="1440" height="714" alt="The topology editor in live-edit mode: the blue EDITING LIVE RESERVATION bar with the device count, the autosave status, Cancel, Commit to reservation, and its explanation, above the canvas with the booking&#x27;s devices; the toolbar names the topology and shows the Editing reservation chip." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:26.67%;top:8.58%;width:46.67%;height:14.01%" data-anno="1" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:45.54%;top:10.83%;width:5.74%;height:2.24%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:60.91%;top:10.69%;width:11.18%;height:3.92%" data-anno="3" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:26.67%;top:11.39%;width:46.67%;height:14.01%" data-anno="1" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:45.54%;top:13.63%;width:5.74%;height:2.24%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:60.91%;top:13.49%;width:11.18%;height:3.92%" data-anno="3" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/user-live-editing/live-edit.png">Open the full-size image</a>
         <!-- shot:user-live-editing/live-edit:end -->
@@ -164,30 +164,16 @@
 
     <figure class="shot">
       <div class="shot-frame">
-        <div class="shot-stage">
-          <div class="hd"><div class="hd-modal-bg">
-            <div class="hd-modal">
-              <div class="mhead"><h2>Ports already claimed</h2><span class="x">&times;</span></div>
-              <div class="mbody">
-                <p style="font-size:13.5px;color:var(--gray-700);margin:0 0 4px;">One or more ports are already claimed by another active reservation</p>
-                <p style="font-size:12px;color:var(--gray-500);margin:0 0 12px;" data-anno="2" data-anno-pin="l" data-anno-arrow>Your drawing is kept on the canvas. Re-wire the conflicting ports and save again.</p>
-                <div style="border:1px solid var(--gray-200);border-radius:6px;" data-anno="1" data-anno-pin="r" data-anno-arrow>
-                  <div style="padding:8px 12px;font-size:13px;border-bottom:1px solid var(--gray-100);">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span style="font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;">port 0/0/4</span><span style="color:var(--gray-700);">on <code>Manual sample patch switch</code></span></div>
-                    <p style="color:var(--gray-500);font-size:12px;margin:2px 0 0;">held by user5's reservation (12/18/2026, 9:00:00 AM to 12/25/2026, 9:00:00 AM)</p>
-                  </div>
-                  <div style="padding:8px 12px;font-size:13px;">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span style="font-size:10px;font-weight:600;padding:2px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;">port 0/0/5</span><span style="color:var(--gray-700);">on <code>Manual sample patch switch</code></span></div>
-                    <p style="color:var(--gray-500);font-size:12px;margin:2px 0 0;">held by a reservation you cannot see</p>
-                  </div>
-                </div>
-              </div>
-              <div class="mfoot"><span class="hd-btn primary" style="white-space:nowrap;">Back to editing</span></div>
-            </div>
-          </div></div>
+        <!-- shot:user-live-editing/port-conflict:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-live-editing/port-conflict.png" width="640" height="414" alt="The Ports already claimed dialog: the server&#x27;s sentence, the note that the drawing is kept on the canvas, two rows each naming a port on a transit switch and the booking that holds it by its owner&#x27;s name and window, and the Back to editing button." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:13.91%;top:40.1%;width:72.19%;height:34.54%" data-anno="1" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:13.91%;top:33.33%;width:72.19%;height:3.86%" data-anno="2" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
         </div>
+        <a class="shot-full" href="assets/shots/user-live-editing/port-conflict.png">Open the full-size image</a>
+        <!-- shot:user-live-editing/port-conflict:end -->
       </div>
-      <p class="shotcap"><b>The port-conflict dialog,</b> as a user sees it. Nothing was saved; the dialog names what is in the way, and the second row's holder is a booking the reader may not see. Drawn, not captured: the dialog appears only in answer to a commit, which a capture cannot send.</p>
+      <p class="shotcap"><b>The port-conflict dialog,</b> as user5 sees it after committing a line whose only path runs over the trunk between two switches, which user8's booking already holds. Nothing was saved; each row names a port in the way, the switch it is on, and the booking that holds it.</p>
     </figure>
 
     <ol class="legend">
@@ -228,6 +214,25 @@
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
       <div><span class="ttl">When wiring was not set up</span><p>HERD can refuse to set up a reservation's wiring when it starts: a port it needs is in use by another active booking, or the topology uses a device that is not in the reservation. The reservation is still <span class="badge active">ACTIVE</span>, with no wiring. Every other tab of the detail modal then shows "Wiring was not set up for this reservation." with an <b>Open Wiring tab</b> button, and the Wiring tab says why. It names each port in use on the reservation's own devices, and only counts any other port the wiring needs. For a port in use, the tab says "HERD keeps trying in the background.": HERD asks again on its regular check, and once wiring is set up the notice goes away and the rows appear; the owner's modal checks on its own. When the Wiring tab says "HERD does not keep trying by itself.", fix the cause, then open the reservation's Wiring tab again: opening it tries again. For a device that is not in the reservation, add it with <b>Edit Resources</b>; when the topology could not be wired as drawn, correct the topology and save it. Or release the reservation and book again, with every device the topology uses. <b>Edit topology</b> stays disabled until wiring is set up. The owner also gets one "Wiring not set up" notification in the bell for each new refusal; HERD asking again and hearing the same answer sends nothing more.</p></div>
     </div>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:user-live-editing/wiring-refused:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/user-live-editing/wiring-refused.png" width="896" height="278" alt="The Reservation dialog on its Wiring tab for an ACTIVE reservation whose wiring was refused: the tab bar with Edit topology dimmed, then an amber notice that reads &quot;Wiring was not set up.&quot; then &quot;2 ports this wiring needs are in use by other active bookings. HERD keeps trying in the background.&quot;" loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:9.93%;top:61.51%;width:80.13%;height:19.42%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:67.44%;top:41.37%;width:10.2%;height:10.79%" data-anno="2" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/user-live-editing/wiring-refused.png">Open the full-size image</a>
+        <!-- shot:user-live-editing/wiring-refused:end -->
+      </div>
+      <p class="shotcap"><b>Wiring not set up,</b> on the Wiring tab of a reservation whose owner booked it while another booking held the trunk between two switches its line needs.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>The notice.</b> "Wiring was not set up." and why: here "2 ports this wiring needs are in use by other active bookings. HERD keeps trying in the background." Both ports are on switches outside the reservation, so they are counted, not named. Once the other booking lets them go, HERD wires the reservation and the rows appear.</li>
+      <li><b>Edit topology,</b> disabled until wiring is set up. Hovering it shows "Edit topology opens once wiring is set up."</li>
+    </ol>
 
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg></span>

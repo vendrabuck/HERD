@@ -1,0 +1,59 @@
+# The wiring dialog between the sample firewall and Manual sample access switch 1 on
+# user2's "Backbone check" (user-topology.html, "Backbone ports"). Needs `make
+# seed-manual`: piece sample-gear (the switch's eth8 ends the shared trunk to access
+# switch 2, its eth7 the exclusive one) and piece story-topologies (the topology holds
+# the two devices, unlinked). The steps fold the palette, select the two nodes, press Connect selected,
+# and click the switch's eth8, which draws no line and shows why: all local state.
+# Nothing is added to the canvas, since Add is never pressed.
+alt = "The wiring dialog titled Wire Manual sample firewall to Manual sample access switch 1: the firewall's ports at the left, eth1 tagged CABLED; the switch's ports at the right, eth7 tagged CABLED and eth8 grayed and tagged BACKBONE; and the message that eth8 is a backbone port a drawn link cannot end on."
+user = "user2"
+route = "/topology"
+clip = 'role=dialog[name=/^Wire /]'
+viewport = [1280, 1000]
+margin = [28, 64, 28, 64]
+css = "#root, #root .react-flow * { visibility: hidden !important; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="Backbone check" s]'
+
+# The palette is folded to its title bar, so it does not cover the firewall's node.
+[[steps]]
+action = "click"
+selector = 'div:has(> div > span:text-is("Equipment")) button[title="Collapse"]'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample firewall"))'
+
+[[steps]]
+action = "click"
+selector = '.react-flow__node:has(span:text-is("Manual sample access switch 1"))'
+modifiers = ["Control"]
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Connect selected" s]'
+
+# A backbone row is aria-disabled, so a locator click waits for it forever; the
+# dialog takes a press and release with under its drag threshold of movement as a
+# click (WiringDialog's press tracker), which a 1 px drag is.
+[[steps]]
+action = "drag"
+selector = 'role=dialog >> [data-side="target"]:has(span:text-is("eth8"))'
+offset = [1, 0]
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog >> text=is a backbone port'
+
+[[pins]]
+n = 1
+selector = '[data-side="target"]:has(span:text-is("eth8"))'
+side = "r"
+
+[[pins]]
+n = 2
+selector = 'text=is a backbone port'
+side = "b"
+pad = 2
