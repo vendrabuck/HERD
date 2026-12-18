@@ -6,25 +6,50 @@ fails on it, the restart skips initialization because the data directory exists,
 a bare `pg_isready` health check then reported healthy a database with none of the
 service schemas. Two pins, each tested here without Docker:
 
-- the postgres health check in docker-compose.yml is healthy only when every schema
-  init.sql creates exists: its schema list is read from the compose file and compared
-  with init.sql's `CREATE SCHEMA` lines, and the check's own shell text (with compose's
-  `$$` escapes undone, as compose hands it to the container) is run by `sh` with a
-  STUB `psql` first on PATH, so the exit status for each answer, the user and
-  database it connects as, and the line it prints are proven, not read;
-- `make up` (`dev`), `prod`, `stack-up`, and the gate's `_master-stack-up` run
-  `_assert-init-files-readable` first, which runs `scripts/check_init_files_readable.sh`
-  on POSTGRES_INIT_FILES; the script is run here on scratch files at several modes,
-  the Makefile's list is compared with the init files docker-compose.yml mounts, and
-  one test runs real `make dev` in a scratch copy of the checkout to prove a refusal
-  stops before `docker compose up` (a stub `docker` records every call).
+- the postgres health check in docker-compose.yml is healthy only when the server
+  answers AND the eleven FROZEN schemas exist (OPS-SCHEMA-17). The check proves that
+  init.sql ran on the volume, not that today's list of schemas is present: the names it
+  asks for are exactly FROZEN_SCHEMAS below, the eleven every release from v0.1.0 to
+  v0.9.0 creates, and that set never grows. A volume any release initialized
+  therefore passes under every later release. Adding a twelfth name would make the
+  postgres of every deployment upgraded in place unhealthy (its volume keeps the old
+  schemas and init.sql does not run again), so every service that waits on
+  `service_healthy` would stay stopped: an upgrade outage. A service added after
+  0.9.0 creates its own schema at start instead (`CREATE SCHEMA IF NOT EXISTS` before
+  `create_all_and_stamp`, as services/ai-orchestrator/app/main.py does) and adds no
+  line to init.sql. What is read: the check's shell text, with compose's `$$`
+  escapes undone (as compose hands it to the container), is run by `sh` with STUB
+  `pg_isready` and `psql` first on PATH, so its exit status and health-log line for
+  each answer, and the user and database it connects as, are proven, not read. The
+  query psql receives is pinned whole: its text with the ARRAY's contents taken out
+  must equal QUERY_TEMPLATE (whitespace runs count as one space), the ARRAY must hold
+  only single-quoted names, and those names, compared as a set (their order is not
+  the invariant), must be FROZEN_SCHEMAS. Each frozen name must also be a
+  `CREATE SCHEMA IF NOT EXISTS` line of init.sql; init.sql may create more.
+- `make up` (`dev`), `prod`, `stack-up`, and the gate's `_master-stack-up` list
+  `_assert-init-files-readable` among their prerequisites (a rule line continued with
+  a backslash is read whole; the order among the prerequisites is not checked, since
+  make runs them all before the recipe), which runs
+  `scripts/check_init_files_readable.sh` on POSTGRES_INIT_FILES; the script is run
+  here on scratch files at several modes, the remedy command it prints is run on a
+  scratch git checkout made under umask 077, the Makefile's list is compared with the
+  init files docker-compose.yml mounts, and one test runs real `make dev` in a
+  scratch copy of the checkout to prove a refusal stops before `docker compose up` (a
+  stub `docker` records every call).
 
-Limits: the SQL itself (`to_regnamespace`, `unnest`, `bool_and`) is proven only by a
-real Postgres, which no test here starts; the pull request's reproduction ran it on
-the compose file's image. The script checks the other-read bit only; it does not
+Limits: the SQL itself (`to_regnamespace`, `unnest`, `bool_and`) and the real
+`pg_isready` and `psql` are proven only by a real Postgres, which no test here starts;
+the pull request's reproduction ran them on the compose file's image. The check
+needs a password-less login over the container's local socket (the image's default
+`trust` rule); with a custom pg_hba.conf or `POSTGRES_INITDB_ARGS=--auth-local=...` it
+stays unhealthy with its own line, which no test here can produce for real. The
+rule that a new service creates its own schema is not scanned: CI's `integration`
+job starts every service on a fresh volume, where a new service without that
+statement fails at start. The script checks the other-read bit only; it does not
 know the container's uid, so a file at 640 whose group happened to match is still
-refused. Only the files named in POSTGRES_INIT_FILES are checked, not every bind
-mount in the compose files.
+refused. Only the files named in POSTGRES_INIT_FILES are checked, not every file the
+images are built from: a checkout whose init.sql alone was made readable passes
+here and its service images still cannot read their code.
 """
 
 from __future__ import annotations
@@ -45,10 +70,43 @@ SCRIPT = REPO_ROOT / "scripts" / "check_init_files_readable.sh"
 MAKEFILE = REPO_ROOT / "Makefile"
 INIT_SQL = REPO_ROOT / "infra" / "postgres" / "init.sql"
 HAS_MAKE = shutil.which("make") is not None
+HAS_GIT = shutil.which("git") is not None
 DEAD_DOCKER_HOST = "unix:///nonexistent/herd-test-no-daemon.sock"
-UNHEALTHY_LINE = (
-    "not ready, or a schema infra/postgres/init.sql creates is missing "
-    "(see docs/TROUBLESHOOTING.md)"
+
+# FROZEN. The schemas every release from v0.1.0 to v0.9.0 creates on a fresh volume.
+# The health check asks for exactly these and for nothing else, forever; see the
+# module docstring for why a twelfth name is an upgrade outage.
+FROZEN_SCHEMAS = frozenset(
+    {
+        "auth",
+        "inventory",
+        "reservations",
+        "acl",
+        "user_profile",
+        "cabling",
+        "execution",
+        "notifications",
+        "ai_orchestrator",
+        "integration",
+        "secrets",
+    }
+)
+QUERY_TEMPLATE = "SELECT bool_and(to_regnamespace(s) IS NOT NULL) FROM unnest(ARRAY[{names}]) AS s"
+NO_SERVER_LINE = "postgres is not accepting connections yet (see docs/TROUBLESHOOTING.md)"
+NO_LOGIN_LINE = (
+    "postgres accepts connections, but psql could not log in as POSTGRES_USER over the "
+    "local socket, or the query failed (see docs/TROUBLESHOOTING.md)"
+)
+SCHEMA_MISSING_LINE = (
+    "a schema infra/postgres/init.sql has created since v0.1.0 is missing from this "
+    "database (see docs/TROUBLESHOOTING.md)"
+)
+OUTAGE = (
+    "the health check must never ask for a schema outside the frozen eleven: a "
+    "deployment upgraded in place keeps its volume, init.sql does not run again, so the "
+    "new schema is missing there, postgres stays unhealthy, and no service starts (an "
+    "upgrade outage). A new service creates its own schema at start instead "
+    "(OPS-SCHEMA-17)"
 )
 
 
@@ -68,81 +126,163 @@ def _healthcheck_shell() -> str:
     return raw.replace("$$", "$")
 
 
-def _checked_schemas(shell: str) -> list[str]:
-    match = re.search(r"ARRAY\[([^\]]*)\]", shell)
-    assert match, shell
-    return re.findall(r"'(\w+)'", match.group(1))
+def _query_problems(query: str) -> list[str]:
+    """What is wrong with the health check's query; empty when it is the frozen check."""
+    text = " ".join(query.split())
+    arrays = re.findall(r"ARRAY\[([^\]]*)\]", text)
+    if len(arrays) != 1:
+        return [f"the query must hold exactly one ARRAY[...], found {len(arrays)}: {text}"]
+    contents = arrays[0]
+    names = re.findall(r"'(\w+)'", contents)
+    problems = []
+    if contents != ", ".join(f"'{name}'" for name in names):
+        problems.append(f"the ARRAY must hold only quoted schema names: {contents}")
+    template = text.replace(f"ARRAY[{contents}]", "ARRAY[{names}]")
+    if template != QUERY_TEMPLATE:
+        problems.append(f"the query must be exactly {QUERY_TEMPLATE!r}, got {template!r}")
+    if len(names) != len(set(names)):
+        problems.append(f"a schema is named twice: {names}")
+    extra = sorted(set(names) - FROZEN_SCHEMAS)
+    if extra:
+        problems.append(f"{extra}: {OUTAGE}")
+    missing = sorted(FROZEN_SCHEMAS - set(names))
+    if missing:
+        problems.append(
+            f"{missing}: the check must ask for every frozen schema, or a volume whose "
+            "init.sql run failed part way could pass"
+        )
+    return problems
 
 
-def test_healthcheck_checks_exactly_the_schemas_init_sql_creates():
-    schemas = _init_schemas()
-    assert len(schemas) == 11, schemas
-    assert _checked_schemas(_healthcheck_shell()) == schemas
-
-
-@pytest.mark.parametrize(
-    "shell",
-    [
-        "x ARRAY['auth', 'inventory'] y",
-        "x ARRAY['inventory', 'auth', 'reservations'] y",
-    ],
-)
-def test_the_schema_list_comparison_refuses_a_list_that_differs(shell):
-    assert _checked_schemas(shell) != _init_schemas()
-
-
-def _run_healthcheck(tmp_path: Path, answer: str, rc: int = 0, **env: str | None):
+def _run_healthcheck(
+    tmp_path: Path, answer: str, rc: int = 0, ready_rc: int = 0, **env: str | None
+):
+    """Run the check with stub pg_isready and psql; return the result and their calls."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    calls = tmp_path / "psql-calls"
-    stub = bin_dir / "psql"
-    stub.write_text(
-        "#!/bin/sh\n"
-        f'for a in "$@"; do printf "%s\\n" "$a"; done > "{calls}"\n'
-        '[ -n "$STUB_ANSWER" ] && printf "%s\\n" "$STUB_ANSWER"\n'
-        'exit "$STUB_RC"\n'
-    )
-    stub.chmod(0o755)
+    calls = tmp_path / "calls"
+    for name, code in (
+        ("psql", '[ -n "$STUB_ANSWER" ] && printf "%s\\n" "$STUB_ANSWER"\nexit "$STUB_RC"\n'),
+        ("pg_isready", 'exit "$STUB_READY_RC"\n'),
+    ):
+        stub = bin_dir / name
+        stub.write_text(
+            "#!/bin/sh\n"
+            f'{{ printf "{name}"; for a in "$@"; do printf "\\0%s" "$a"; done; echo; }}'
+            f' >> "{calls}"\n' + code
+        )
+        stub.chmod(0o755)
     base = {k: v for k, v in os.environ.items() if k not in ("POSTGRES_USER", "POSTGRES_DB")}
     base.update({"PATH": f"{bin_dir}:{os.environ['PATH']}", "STUB_ANSWER": answer})
     base["STUB_RC"] = str(rc)
+    base["STUB_READY_RC"] = str(ready_rc)
     for key, value in env.items():
         if value is not None:
             base[key] = value
     result = subprocess.run(
         ["sh", "-c", _healthcheck_shell()], env=base, capture_output=True, text=True, timeout=30
     )
-    args = calls.read_text().splitlines() if calls.exists() else []
-    return result, args
+    ran = [line.split("\0") for line in calls.read_text().splitlines()] if calls.exists() else []
+    return result, ran
 
 
 def _connect_args(args: list[str]) -> tuple[str, str]:
     return args[args.index("-U") + 1], args[args.index("-d") + 1]
 
 
-def test_healthcheck_is_healthy_only_when_every_schema_exists(tmp_path):
-    result, args = _run_healthcheck(tmp_path, "t", POSTGRES_USER="herd", POSTGRES_DB="herd")
-    assert result.returncode == 0, result
-    assert result.stdout == ""
-    query = args[args.index("-c") + 1]
-    assert query.startswith("SELECT bool_and(to_regnamespace(s) IS NOT NULL) FROM unnest(ARRAY[")
-    assert _checked_schemas(query) == _init_schemas()
-    assert args[0] == "-XtA", args  # no psqlrc, tuples only, unaligned
+def _psql_query(tmp_path: Path) -> str:
+    _, ran = _run_healthcheck(tmp_path, "t", POSTGRES_USER="herd", POSTGRES_DB="herd")
+    psql = [call[1:] for call in ran if call[0] == "psql"]
+    assert len(psql) == 1, ran
+    return psql[0][psql[0].index("-c") + 1]
+
+
+def test_healthcheck_asks_for_exactly_the_frozen_schemas(tmp_path):
+    assert _query_problems(_psql_query(tmp_path)) == []
+
+
+def test_every_frozen_schema_is_created_by_init_sql():
+    missing = sorted(FROZEN_SCHEMAS - set(_init_schemas()))
+    assert not missing, (
+        f"{missing}: init.sql must keep creating every schema the health check asks "
+        "for, or a fresh volume would never turn healthy"
+    )
 
 
 @pytest.mark.parametrize(
-    ("answer", "rc"),
+    "names",
     [
-        ("f", 0),  # a schema is missing (the volume issue #2117 left)
-        ("", 0),  # bool_and over nothing (cannot happen with a list, still not healthy)
-        ("", 2),  # the server is not answering yet
-        ("t t", 0),  # anything but exactly `t`
+        sorted(FROZEN_SCHEMAS),
+        sorted(FROZEN_SCHEMAS, reverse=True),
     ],
 )
-def test_healthcheck_is_unhealthy_and_says_why_otherwise(tmp_path, answer, rc):
-    result, _ = _run_healthcheck(tmp_path, answer, rc, POSTGRES_USER="herd", POSTGRES_DB="herd")
+def test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout(names):
+    listed = ",\n   ".join(f"'{name}'" for name in names)
+    query = QUERY_TEMPLATE.replace("{names}", listed).replace(" FROM ", "\n  FROM ")
+    assert _query_problems(query) == []
+
+
+def _frozen_query(old: str = "", new: str = "", end: str = "") -> str:
+    """The frozen query, with one text replaced and a tail appended."""
+    names = ", ".join(f"'{name}'" for name in sorted(FROZEN_SCHEMAS))
+    query = QUERY_TEMPLATE.replace("{names}", names)
+    assert old in query, old
+    return (query.replace(old, new, 1) if old else query) + end
+
+
+@pytest.mark.parametrize(
+    ("query", "reported"),
+    [
+        (_frozen_query(), None),
+        (_frozen_query("'user_profile'", "'user_profile', 'newsvc'"), "upgrade outage"),
+        (_frozen_query("'auth'", "'auth_v2'"), "upgrade outage"),
+        (_frozen_query("'secrets', "), "every frozen schema"),
+        (_frozen_query(end=" WHERE s = 'auth'"), "must be exactly"),
+        (_frozen_query("bool_and", "bool_or"), "must be exactly"),
+        (_frozen_query("IS NOT NULL", "IS NULL"), "must be exactly"),
+        (_frozen_query("SELECT", "SELECT true OR"), "must be exactly"),
+        (_frozen_query("'auth'", "'auth', 'auth'"), "named twice"),
+        (_frozen_query("'auth'", "s.x"), "only quoted schema names"),
+        (_frozen_query("'auth'", "'auth' || ''"), "only quoted schema names"),
+        (_frozen_query(end=" UNION SELECT 1 FROM unnest(ARRAY['x']) AS s"), "exactly one ARRAY"),
+    ],
+)
+def test_the_query_check_reports_each_way_a_query_differs(query, reported):
+    problems = _query_problems(query)
+    if reported is None:
+        assert problems == []
+    else:
+        assert any(reported in p for p in problems), problems
+
+
+def test_healthcheck_is_healthy_only_when_every_schema_exists(tmp_path):
+    result, ran = _run_healthcheck(tmp_path, "t", POSTGRES_USER="herd", POSTGRES_DB="herd")
+    assert (result.returncode, result.stdout) == (0, ""), result
+    assert [call[0] for call in ran] == ["pg_isready", "psql"]
+    assert ran[1][1] == "-XwtA", ran  # no psqlrc, never a password prompt, tuples only
+
+
+@pytest.mark.parametrize(
+    ("ready_rc", "answer", "rc", "line", "programs"),
+    [
+        (2, "t", 0, NO_SERVER_LINE, ["pg_isready"]),  # no answer: psql is not run
+        (1, "t", 0, NO_SERVER_LINE, ["pg_isready"]),  # rejecting connections (starting)
+        (0, "", 2, NO_LOGIN_LINE, ["pg_isready", "psql"]),  # cannot log in
+        (0, "", 1, NO_LOGIN_LINE, ["pg_isready", "psql"]),  # the query failed
+        (0, "f", 0, SCHEMA_MISSING_LINE, ["pg_isready", "psql"]),  # issue #2117's volume
+        (0, "", 0, SCHEMA_MISSING_LINE, ["pg_isready", "psql"]),  # anything but `t`
+        (0, "t t", 0, SCHEMA_MISSING_LINE, ["pg_isready", "psql"]),
+    ],
+)
+def test_healthcheck_is_unhealthy_and_says_why_otherwise(
+    tmp_path, ready_rc, answer, rc, line, programs
+):
+    result, ran = _run_healthcheck(
+        tmp_path, answer, rc, ready_rc, POSTGRES_USER="herd", POSTGRES_DB="herd"
+    )
     assert result.returncode == 1, result
-    assert result.stdout == UNHEALTHY_LINE + "\n"
+    assert result.stdout == line + "\n"
+    assert [call[0] for call in ran] == programs
 
 
 @pytest.mark.parametrize(
@@ -158,8 +298,8 @@ def test_healthcheck_is_unhealthy_and_says_why_otherwise(tmp_path, answer, rc):
 def test_healthcheck_connects_as_the_image_initialized(tmp_path, env, expected):
     """The postgres image's defaults: an empty user is `postgres`, an empty database
     is the user's name, so the check reads the database init.sql ran in."""
-    _, args = _run_healthcheck(tmp_path, "t", **env)
-    assert _connect_args(args) == expected
+    _, ran = _run_healthcheck(tmp_path, "t", **env)
+    assert [_connect_args(call[1:]) for call in ran] == [expected, expected]
 
 
 def _script(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
@@ -168,14 +308,26 @@ def _script(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     )
 
 
+REMEDY_COMMAND = (
+    "git ls-files -z | xargs -0 chmod a+rX && "
+    "find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
+)
+REMEDY = (
+    "  The checkout was made under a restrictive umask (077), so the service images built "
+    "from it cannot read their own code either: fix the whole checkout, not this file.\n"
+    "  Clone again under umask 022, or run this in the checkout's top directory, then run "
+    "make up again, which rebuilds the images:\n"
+    f"    {REMEDY_COMMAND}\n"
+    "  It makes the tracked files and the directories readable, and leaves .env and the TLS "
+    "key as they are. A checkout made under umask 077 is not expected to work beyond that.\n"
+    "  A database volume an earlier start created while the file was unreadable has no "
+    "service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql "
+    "creates is missing' in docs/TROUBLESHOOTING.md.\n"
+)
+
+
 def _refusal(name: str, mode: str) -> str:
-    return (
-        f"Refusing to start: {name} is not readable by the postgres container (mode {mode}).\n"
-        f"  Run: chmod a+r {name}   (or clone with umask 022).\n"
-        "  A database volume an earlier start created while the file was unreadable has no "
-        "service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql "
-        "creates is missing' in docs/TROUBLESHOOTING.md.\n"
-    )
+    return f"Refusing to start: {name} is not readable by the postgres container (mode {mode}).\n"
 
 
 @pytest.mark.parametrize(("mode", "shown"), [(0o600, "-rw-------"), (0o640, "-rw-r-----")])
@@ -184,7 +336,7 @@ def test_script_refuses_a_file_others_cannot_read(tmp_path, mode, shown):
     (tmp_path / "init.sql").chmod(mode)
     result = _script("init.sql", cwd=tmp_path)
     assert result.returncode == 1
-    assert result.stdout == _refusal("init.sql", shown)
+    assert result.stdout == _refusal("init.sql", shown) + REMEDY
     assert result.stderr == ""
 
 
@@ -208,6 +360,7 @@ def test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target(tm
         _refusal("a.sql", "-rw-------")
         + _refusal("c.sql", "-rw-------")
         + _refusal("to-a.sql", "-rw-------")
+        + REMEDY
     )
 
 
@@ -222,13 +375,19 @@ def test_script_missing_file_and_no_argument_are_usage_errors(tmp_path):
     assert none.stderr.startswith("usage: ")
 
 
-def _rule(target: str) -> tuple[list[str], list[str]]:
-    lines = MAKEFILE.read_text().splitlines()
+def _rule(target: str, text: str | None = None) -> tuple[list[str], list[str]]:
+    """The prerequisites and recipe lines of `target`'s rule; a rule line continued
+    with a trailing backslash is read whole."""
+    lines = (MAKEFILE.read_text() if text is None else text).splitlines()
     for i, line in enumerate(lines):
         if line.startswith(f"{target}:") and not line.startswith(f"{target}::"):
-            prereqs = line[len(target) + 1 :].split("##")[0].split()
+            head, end = line, i
+            while head.endswith("\\") and end + 1 < len(lines):
+                end += 1
+                head = head[:-1] + " " + lines[end]
+            prereqs = head[len(target) + 1 :].split("##")[0].split()
             recipe = []
-            for body in lines[i + 1 :]:
+            for body in lines[end + 1 :]:
                 if not body.startswith("\t"):
                     break
                 recipe.append(body)
@@ -238,10 +397,32 @@ def _rule(target: str) -> tuple[list[str], list[str]]:
 
 @pytest.mark.parametrize("target", ["dev", "prod", "stack-up", "_master-stack-up"])
 def test_start_targets_check_the_init_files_first(target):
+    """Make runs every prerequisite before the recipe that builds and starts the stack,
+    so membership is the invariant; their order among themselves is not checked."""
     prereqs, _ = _rule(target)
     assert "_assert-init-files-readable" in prereqs, prereqs
-    # Before anything that builds or starts: certs is the last prerequisite.
-    assert prereqs.index("_assert-init-files-readable") < prereqs.index("certs"), prereqs
+
+
+@pytest.mark.parametrize(
+    ("rule", "found"),
+    [
+        ("dev: a _assert-init-files-readable certs  ## x\n\tup\n", True),
+        ("dev: _assert-init-files-readable a certs\n\tup\n", True),
+        ("dev: a \\\n\t_assert-init-files-readable certs  ## x\n\tup\n", True),
+        ("dev: a \\\n  certs \\\n  _assert-init-files-readable\n\tup\n", True),
+        ("dev: a certs  ## _assert-init-files-readable\n\tup\n", False),
+        ("dev: a certs\n\t_assert-init-files-readable\n", False),
+        ("dev:: a _assert-init-files-readable\n\tup\n", None),
+    ],
+)
+def test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes(rule, found):
+    if found is None:
+        with pytest.raises(AssertionError, match="no rule for dev"):
+            _rule("dev", rule)
+        return
+    prereqs, recipe = _rule("dev", rule)
+    assert ("_assert-init-files-readable" in prereqs) is found
+    assert recipe and recipe[-1].startswith("\t")
 
 
 def test_the_guard_checks_the_init_files_compose_mounts():
@@ -254,6 +435,47 @@ def test_the_guard_checks_the_init_files_compose_mounts():
     ]
     mounted = [p.relative_to(REPO_ROOT).as_posix() for p in init_files()]
     assert definition == [mounted]
+
+
+@pytest.mark.skipif(not HAS_GIT, reason="git is not installed")
+def test_the_printed_remedy_opens_the_tracked_files_and_directories_only(tmp_path):
+    """The command the refusal prints, run on a checkout made under umask 077: every
+    tracked file becomes readable by others (an executable one executable too), every
+    directory searchable, and untracked files (.env, the TLS key) keep their mode."""
+    shown = [line.strip() for line in REMEDY.splitlines() if line.startswith("    ")]
+    assert shown == [REMEDY_COMMAND]
+    repo = tmp_path / "checkout"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    old = os.umask(0o077)
+    try:
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+        for rel in ("infra/postgres/init.sql", "services/svc/app/main.py", "scripts/run.sh"):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text("x\n")
+        (repo / "scripts" / "run.sh").chmod(0o700)
+        (repo / ".env").write_text("x\n")
+        (repo / "infra" / "certs").mkdir()
+        (repo / "infra" / "certs" / "server.key").write_text("x\n")
+        subprocess.run(
+            ["git", "add", "infra/postgres", "services", "scripts"], cwd=repo, check=True, env=env
+        )
+        subprocess.run(["sh", "-c", REMEDY_COMMAND], cwd=repo, check=True, env=env)
+    finally:
+        os.umask(old)
+
+    def mode(rel: str) -> int:
+        return (repo / rel).stat().st_mode & 0o777
+
+    assert mode("infra/postgres/init.sql") == 0o644
+    assert mode("services/svc/app/main.py") == 0o644
+    assert mode("scripts/run.sh") == 0o755
+    for directory in ("infra", "infra/postgres", "infra/certs", "services/svc/app", "scripts"):
+        assert mode(directory) == 0o755, directory
+    assert mode(".env") == 0o600
+    assert mode("infra/certs/server.key") == 0o600
+    assert mode(".git") == 0o700
+    assert _script("infra/postgres/init.sql", cwd=repo).returncode == 0
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")

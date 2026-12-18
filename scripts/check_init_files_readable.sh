@@ -5,8 +5,8 @@
 # Usage: check_init_files_readable.sh <file>...
 #
 # Exits 0 when every file named exists and has the other-read permission bit
-# set, 1 with one message per file that lacks it (naming the file, its mode,
-# and the chmod that fixes it), and 2 on a usage error or a file that does not
+# set; 1 with one line per file that lacks it (naming the file and its mode),
+# followed once by the remedy; and 2 on a usage error or a file that does not
 # exist. A symbolic link is judged by the file it points to. The Makefile passes
 # the init files docker-compose.yml mounts under /docker-entrypoint-initdb.d/
 # (POSTGRES_INIT_FILES); tests/unit/test_postgres_init_readable.py keeps the two
@@ -22,6 +22,15 @@
 # other-read bit is checked, not whether the container's uid happens to match
 # the file's owner or group, so a file at 640 is refused even where that would
 # work.
+#
+# The remedy covers the whole checkout, not the one file: under umask 077 every
+# tracked file is 600 and every directory 700, the service Dockerfiles COPY the
+# source and switch to a non-root user without setting modes, so each image's
+# own code is unreadable too (PermissionError at start). Making the tracked
+# files and the directories readable, then rebuilding, fixes both; it leaves
+# untracked files such as .env and the TLS key at their own modes. Only this
+# one file is checked here: a checkout whose init.sql someone made readable by
+# hand passes and its images still fail (issue #2117's follow-up).
 set -u
 
 if [ "$#" -lt 1 ]; then
@@ -29,7 +38,7 @@ if [ "$#" -lt 1 ]; then
     exit 2
 fi
 
-status=0
+refused=0
 for file in "$@"; do
     if [ ! -f "$file" ]; then
         echo "$file does not exist; it is mounted into the postgres container as an init file." >&2
@@ -40,9 +49,14 @@ for file in "$@"; do
     if [ -z "$(find -L "$file" -prune -perm -004)" ]; then
         mode=$(ls -lL "$file" | cut -c1-10)
         echo "Refusing to start: $file is not readable by the postgres container (mode $mode)."
-        echo "  Run: chmod a+r $file   (or clone with umask 022)."
-        echo "  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md."
-        status=1
+        refused=1
     fi
 done
-exit "$status"
+if [ "$refused" -eq 1 ]; then
+    echo "  The checkout was made under a restrictive umask (077), so the service images built from it cannot read their own code either: fix the whole checkout, not this file."
+    echo "  Clone again under umask 022, or run this in the checkout's top directory, then run make up again, which rebuilds the images:"
+    echo "    git ls-files -z | xargs -0 chmod a+rX && find . -path ./.git -prune -o -type d -exec chmod a+rx {} +"
+    echo "  It makes the tracked files and the directories readable, and leaves .env and the TLS key as they are. A checkout made under umask 077 is not expected to work beyond that."
+    echo "  A database volume an earlier start created while the file was unreadable has no service schemas and stays unhealthy; see 'Postgres is unhealthy: a schema init.sql creates is missing' in docs/TROUBLESHOOTING.md."
+fi
+exit "$refused"
