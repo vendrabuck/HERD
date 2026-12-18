@@ -1,1 +1,0 @@
-- Docs: `PLANNED_FEATURES.md` lists trunk ports and link aggregation (LACP) on a reservation's own ports under Later; neither is built or designed.
