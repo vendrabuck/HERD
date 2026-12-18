@@ -252,6 +252,22 @@ GATEWAY_HOST := $(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_BIND),local
 GATEWAY_HTTP_PORT := $(or $(call env_port,HERD_GATEWAY_HTTP_PORT),80)
 GATEWAY_HTTPS_PORT := $(or $(call env_port,HERD_GATEWAY_HTTPS_PORT),443)
 GATEWAY_URL := https://$(GATEWAY_HOST)$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT)),:$(GATEWAY_HTTPS_PORT))
+# GATEWAY_URL_TO_OPEN is the address as a message tells a person to open it (issue
+# #2116): GATEWAY_URL, followed by GATEWAY_URL_HINT when GATEWAY_HOST is a loopback
+# name (localhost, 127.*, ::1), since a reader on another machine who opens that URL
+# reaches their own machine. With the bind empty or 0.0.0.0 the stack also answers on
+# every address of this host, so the hint says to open one of those; with the bind set
+# to a loopback address it answers nowhere else, so the hint says to change the bind.
+# Both name HERD_GATEWAY_BIND and FRESH_SETUP.md step 2. Every line that tells a
+# person where to open HERD (the closing lines of dev and seed, the stack-up and
+# everything banners, the gate guard's "use it as is" remedy) prints this, never
+# GATEWAY_URL; GATEWAY_URL itself, and so every harness URL and `make gateway-url`,
+# is unchanged. No address of the host is guessed. Pinned in
+# tests/unit/test_gateway_ports_guard.py.
+GATEWAY_URL_HINT_ALL := (this address works on this machine only; from another machine open https://<this machine's address>$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT)),:$(GATEWAY_HTTPS_PORT)), and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, see FRESH_SETUP.md step 2)
+GATEWAY_URL_HINT_LOOPBACK := (this address works on this machine only, and HERD_GATEWAY_BIND in .env limits HERD to it; to reach HERD from another machine set HERD_GATEWAY_BIND to one of this machine's addresses, see FRESH_SETUP.md step 2)
+GATEWAY_URL_HINT := $(if $(filter localhost 127.% ::1,$(GATEWAY_HOST)),$(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_URL_HINT_LOOPBACK),$(GATEWAY_URL_HINT_ALL)))
+GATEWAY_URL_TO_OPEN := $(GATEWAY_URL)$(if $(GATEWAY_URL_HINT), $(GATEWAY_URL_HINT))
 POSTGRES_HOST_PORT := $(or $(call env_port,POSTGRES_PORT),5433)
 NATS_HOST_PORT := $(or $(call env_port,HERD_NATS_PORT),4222)
 SELENIUM_HOST_PORT := $(or $(call env_port,HERD_SELENIUM_PORT),4444)
@@ -302,7 +318,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	nos-test-dialect nos-test-feature \
 	_gate-ldap-stack-tests _gate-oidc-stack-tests _gate-pg-live-tests \
 	_master-stack-up _master-wait-healthy _master-stack-down _gate-ai-mock-off _gate-purpose-drain _gate-purpose-check _gate-purpose-report gate-purpose-drain _everything-seed _clean-images _test-e2e-run \
-	_assert-gateway-ports-free _assert-gate-ports-free _ci-stack-up \
+	_assert-gateway-ports-free _assert-gate-ports-free _assert-test-deps _ci-stack-up \
 	_collect-stack-diagnostics _collect-nos-lab-diagnostics
 
 ## --- Meta ---
@@ -775,7 +791,7 @@ everything: gate-clean  ## Full gate: CI checks + coverage + live LDAP + live OI
 		$(MAKE) _gate-purpose-report && \
 		ok=1 && if [ "$$sig" != 0 ]; then ok=0; false; fi
 	@echo ""
-	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL) ==="
+	@echo "=== everything complete: gate stack left running and seeded at $(GATEWAY_URL_TO_OPEN) ==="
 	@echo "    It holds host ports 80 and 443, so 'make up' refuses to start the dev stack while it runs."
 	@echo "    make gate-down   stop it and purge its database (then 'make up' restores the dev stack)"
 
@@ -873,15 +889,16 @@ _everything-seed:
 	uv run python -m seedtools full
 
 # Public alias so `make seed` works against an already-running stack. It ends with
-# three lines for a first look: the address (GATEWAY_URL, so the stack's own under
-# STACK and the bind address when HERD_GATEWAY_BIND is set), one seeded topology to
+# three lines for a first look: the address (GATEWAY_URL_TO_OPEN, so the stack's own
+# under STACK, the bind address when HERD_GATEWAY_BIND is set, and on a loopback
+# address the hint for a reader on another machine), one seeded topology to
 # open, and one demo sign-in, the scadmin account the seed's ACL fixtures create and
 # print (seedtools/acl_fixtures.py). The gate's seed runs _everything-seed alone, so
 # its log is unchanged. tests/unit/test_gateway_ports_guard.py pins the three lines and
 # tests/unit/test_extra_stack.py the address under STACK.
 seed: _everything-seed  ## Seed a running stack with demo users, devices, cabling, and topologies
 	@echo ""
-	@echo "HERD is at $(GATEWAY_URL)"
+	@echo "HERD is at $(GATEWAY_URL_TO_OPEN)"
 	@echo "Open first: Topology, then search for Point-to-Point Link and open it"
 	@echo "Demo sign-in: scadmin@herd.dev / scadmin123 (admin, sees all)"
 
@@ -917,7 +934,7 @@ seed-manual:  ## Add the user manual's sample data to a running seeded stack (af
 # -- Gate stack helpers (internal, used by master, everything, and gate-down) --
 
 _assert-gate-ports-free:
-	@HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "rerun the gate"
+	@HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "rerun the gate"
 
 # GATE_NO_CACHE=1 (set by master-clean) builds the gate project's images with
 # --no-cache first; `up --build` then reuses those fresh layers.
@@ -1072,12 +1089,13 @@ certs:  ## Generate the gateway's self-signed TLS certificate if it has no key (
 
 up: dev  ## Start the full stack in dev mode (hot reload), alias of dev
 
-# `make up` (and `make dev`) ends with one line: the address (GATEWAY_URL) and the
+# `make up` (and `make dev`) ends with one line: the address (GATEWAY_URL_TO_OPEN,
+# with its hint for a reader on another machine when it is a loopback address) and the
 # account to sign in with. It names the .env settings the superadmin came from and
 # never prints or reads a password. Pinned in tests/unit/test_gateway_ports_guard.py.
 dev: _assert-gateway-ports-free certs  ## Start the full stack in dev mode (build + detached)
 	docker compose up --build -d
-	@echo "HERD is starting at $(GATEWAY_URL). Sign in with SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD from .env (the setup step printed both if it wrote them). Editing them after the first start does not change the account."
+	@echo "HERD is starting at $(GATEWAY_URL_TO_OPEN). Sign in with SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD from .env (the setup step printed both if it wrote them). Editing them after the first start does not change the account."
 
 prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides (no reload)
 	docker compose -f docker-compose.yml up --build -d
@@ -1103,7 +1121,7 @@ prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides
 # `make test-contract STACK=... STACK_PORT_BASE=...`.
 stack-up: _assert-gateway-ports-free certs  ## Start an isolated extra stack on its own ports (STACK=<project> STACK_PORT_BASE=<10000..50000>)
 	$(STACK_COMPOSE) up -d --build --wait --wait-timeout 600
-	@echo "=== extra stack $(STACK) is up at $(GATEWAY_URL) (remove it with: make stack-down STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)) ==="
+	@echo "=== extra stack $(STACK) is up at $(GATEWAY_URL_TO_OPEN) (remove it with: make stack-down STACK=$(STACK) STACK_PORT_BASE=$(STACK_PORT_BASE)) ==="
 
 stack-down:  ## Remove an extra stack: its containers, volumes, networks, and built images (STACK=<project> STACK_PORT_BASE=<base>)
 	$(STACK_COMPOSE) --profile e2e down -v --remove-orphans
@@ -1126,7 +1144,7 @@ stack-down:  ## Remove an extra stack: its containers, volumes, networks, and bu
 # cannot answer (the name comes back empty) the guard fails closed (exit 2).
 _assert-gateway-ports-free:
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
+		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
 
 # Every compose `down` below carries --profile e2e: a profile-gated service that is
 # not enabled is neither an active service nor an orphan, so a plain `down` (even
@@ -1323,6 +1341,30 @@ test-frontend-tz:  ## Run the frontend vitest suite under TZ=America/Los_Angeles
 # run against a stack whose `.env` names a real provider (`make up`, then
 # `make test-integration-ai`); on the mock those tests skip. Pinned by
 # tests/unit/test_ai_model_marker_wiring.py.
+# The stack suites' preflight (issue #2116). The root pyproject.toml sets pytest's
+# asyncio_mode and turns every warning into an error, and pytest-asyncio, which
+# knows that option, comes only from the services' dev extras that `make install`
+# (uv sync --all-extras) installs. `uv run` alone, as in `make seed`, syncs the
+# environment without extras, so a stack suite run before `make install` used to
+# stop at "Unknown config option: asyncio_mode" and nothing named the missing step.
+# Every target in TEST_DEPS_TARGETS depends on this check instead: one `uv run
+# python` that looks pytest_asyncio up without importing it. When it is missing the
+# check prints one line naming `make install` on stderr and fails, before the
+# target starts anything (the e2e run's Selenium container included); when it is
+# installed the check prints nothing and the target runs as before. Any other
+# failure of `uv run` keeps uv's own message and exit status. test-load and
+# test-load-ui are not in the list: they run locust, which the root dev group
+# installs, so they work before `make install`. ci.yml and nightly.yml run
+# `uv sync --all-extras` before any of these targets. Pinned by
+# tests/unit/test_stack_test_preflight.py.
+TEST_DEPS_TARGETS := test-integration test-integration-ai test-contract ai-eval _test-e2e-run test-smoke nos-test-feature
+$(TEST_DEPS_TARGETS): _assert-test-deps
+
+_assert-test-deps:
+	@uv run python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest_asyncio') else 3)"; rc=$$?; \
+		if [ "$$rc" = 3 ]; then echo "Test dependencies are not installed (pytest-asyncio is missing): run make install first." >&2; fi; \
+		exit $$rc
+
 test-integration:  ## Run cross-service integration tests, model-dependent AI tests excluded (needs a running stack)
 	uv run pytest tests/integration/ -v --timeout=30 -x -m "not ai_model" -p no:randomly
 
@@ -1388,6 +1430,20 @@ ai-eval:  ## Run the opt-in AI generate wireability measurement (needs a seeded 
 # test is selected by at least one pass of nightly.yml, everything, and master.
 E2E_MARK_EXPR :=
 
+# The Playwright chromium install that test-smoke and the e2e run start with (a no-op
+# once the browser is cached). Playwright's Python package runs its CLI on the Node.js
+# it bundles (playwright/driver/node), and that binary needs libatomic.so.1. A host
+# without it, such as the Ubuntu 24.04 server cloud image (issue #2116), stops the
+# command at once with exit 127 from the dynamic loader, before Playwright can install
+# anything, so `uv run playwright install --with-deps chromium`, which installs the
+# browser's own OS libraries through sudo apt-get, cannot start either, although its
+# Ubuntu 24.04 list names libatomic1. On exit 127 the recipe adds one line naming the
+# package and the next command; any other exit keeps Playwright's own output, and the
+# exit status is Playwright's either way. A host where the browser's OS libraries are
+# missing needs the --with-deps command once (ci.yml and nightly.yml run it). Pinned by
+# tests/unit/test_stack_test_preflight.py.
+PLAYWRIGHT_INSTALL_CHROMIUM = uv run playwright install chromium || { rc=$$?; if [ "$$rc" = 127 ]; then echo "Playwright's bundled Node.js could not start (exit 127, a missing shared library). On a minimal Debian or Ubuntu host install libatomic1 first: sudo apt-get install -y libatomic1, then run uv run playwright install --with-deps chromium (it asks for sudo) for the browser's own libraries." >&2; fi; exit $$rc; }
+
 # Shared body for test-e2e and test-e2e-seeded (issue #629), so the two
 # cannot drift apart. HERD_E2E_REQUIRE_NO_SKIP is whatever the caller's
 # environment/command line already has: test-e2e leaves it unset, test-e2e-seeded
@@ -1403,7 +1459,7 @@ E2E_MARK_EXPR :=
 _test-e2e-run:
 	-docker compose --profile e2e rm -fsv selenium
 	docker compose --profile e2e up -d --force-recreate --wait --wait-timeout 120 selenium
-	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
+	$(PLAYWRIGHT_INSTALL_CHROMIUM)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
 	uv run pytest tests/e2e/ -v --tb=short -p no:randomly -m "$(E2E_MARK_EXPR)"
 
@@ -1424,7 +1480,7 @@ test-e2e-stop:  ## Stop and remove the e2e Selenium container
 # tests create what they need and never skip on a working stack, seeded or
 # not. The full e2e runs (test-e2e, test-e2e-seeded) collect the same tests.
 test-smoke:  ## Run the Playwright smoke pass over every routed page (needs a running stack)
-	uv run playwright install chromium  # no-op once cached; on a fresh host, missing OS libs need: uv run playwright install --with-deps chromium (sudo)
+	$(PLAYWRIGHT_INSTALL_CHROMIUM)
 	@uv run python -c "import os, tempfile; print('e2e failure artifacts (if any) go to: ' + (os.environ.get('HERD_E2E_ARTIFACT_DIR') or os.path.join(tempfile.gettempdir(), 'herd-e2e-artifacts')))"
 	HERD_E2E_REQUIRE_NO_SKIP=1 uv run pytest tests/e2e/ -m smoke -v --tb=short -p no:randomly
 

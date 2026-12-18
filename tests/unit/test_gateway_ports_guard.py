@@ -48,7 +48,15 @@ These tests pin both fixes without a stack and without a Docker daemon:
   but GATEWAY_URL, so no password is read or printed; `make seed` ends, after a
   successful seed only, with the URL, the seeded topology to open, and the demo
   sign-in the seed's ACL fixtures create, while the gate's `_everything-seed`
-  prints none of them (a stub `uv` stands in for the seed).
+  prints none of them (a stub `uv` stands in for the seed);
+- every line that tells a person where to open HERD (those two, the `stack-up` and
+  `everything` banners, and the dev and gate guards' "use it as is" remedy) prints
+  GATEWAY_URL_TO_OPEN (issue #2116): on a loopback host (localhost, 127.*) the URL
+  is followed by a hint that it works on this machine only, naming
+  HERD_GATEWAY_BIND and FRESH_SETUP.md step 2, one wording for the default bind
+  and another for a loopback bind, and on any other address by nothing; only
+  gateway-url, the gate's health wait, and the three `make logs` lines still name
+  the bare GATEWAY_URL in a recipe, and GATEWAY_URL itself stays bare.
 """
 
 import os
@@ -1083,7 +1091,7 @@ def test_the_follow_is_execd_so_docker_is_makes_own_child(tmp_path, own, holders
 def test_everything_banner_says_make_up_is_refused_while_the_gate_runs():
     _, recipe = _rule("everything")
     tail = "\n".join(recipe[-4:])
-    assert "gate stack left running and seeded at $(GATEWAY_URL)" in tail
+    assert "gate stack left running and seeded at $(GATEWAY_URL_TO_OPEN) ===" in tail
     assert "'make up' refuses to start the dev stack while it runs" in tail
     assert "make gate-down" in tail and "purge its database" in tail
 
@@ -1545,6 +1553,37 @@ SEED_LINES = [
 ]
 SIGN_IN_DOTENV = f"SUPERADMIN_EMAIL=admin@localhost\nSUPERADMIN_PASSWORD={SECRET}\n"
 
+# What follows a loopback address wherever a message tells a person to open HERD
+# (GATEWAY_URL_HINT, issue #2116). HINT_ALL is for the default bind (empty or
+# 0.0.0.0: the stack answers on every address of the host); HINT_LOOPBACK for a
+# bind that is itself a loopback address (it answers nowhere else).
+HINT_ALL = (
+    "(this address works on this machine only; from another machine open "
+    "https://<this machine's address>{port}, and HERD_GATEWAY_BIND in .env picks the "
+    "addresses HERD answers on, see FRESH_SETUP.md step 2)"
+)
+HINT_LOOPBACK = (
+    "(this address works on this machine only, and HERD_GATEWAY_BIND in .env limits HERD "
+    "to it; to reach HERD from another machine set HERD_GATEWAY_BIND to one of this "
+    "machine's addresses, see FRESH_SETUP.md step 2)"
+)
+# (.env, the address as printed to a person): the default bind, by absence, empty,
+# and 0.0.0.0, with the default and another HTTPS port; a loopback bind; and an
+# address bind, which gets no hint.
+OPEN_CASES = [
+    ("", "https://localhost " + HINT_ALL.format(port="")),
+    ("HERD_GATEWAY_BIND=\n", "https://localhost " + HINT_ALL.format(port="")),
+    ("HERD_GATEWAY_BIND=0.0.0.0\n", "https://localhost " + HINT_ALL.format(port="")),
+    (
+        "HERD_GATEWAY_HTTPS_PORT=10443\n",
+        "https://localhost:10443 " + HINT_ALL.format(port=":10443"),
+    ),
+    ("HERD_GATEWAY_BIND=127.0.0.1\n", "https://127.0.0.1 " + HINT_LOOPBACK),
+    ("HERD_GATEWAY_BIND=127.0.1.1\n", "https://127.0.1.1 " + HINT_LOOPBACK),
+    (f"HERD_GATEWAY_BIND={BOUND}\n", f"https://{BOUND}"),
+    (PORTS_DOTENV, f"https://{BOUND}:10443"),
+]
+
 
 def _stub_uv(tmp_path: Path, rc: int = 0) -> None:
     """A stub `uv` beside the stub docker: it records nothing and exits `rc`, so
@@ -1555,14 +1594,7 @@ def _stub_uv(tmp_path: Path, rc: int = 0) -> None:
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
-@pytest.mark.parametrize(
-    ("dotenv", "url"),
-    [
-        ("", "https://localhost"),
-        (f"HERD_GATEWAY_BIND={BOUND}\n", f"https://{BOUND}"),
-        (PORTS_DOTENV, f"https://{BOUND}:10443"),
-    ],
-)
+@pytest.mark.parametrize(("dotenv", "url"), OPEN_CASES)
 @pytest.mark.parametrize("target", ["up", "dev"])
 def test_up_ends_with_the_address_and_the_account_never_a_password(tmp_path, dotenv, url, target):
     root = _checkout(tmp_path, "herd-public", dotenv=SIGN_IN_DOTENV + dotenv)
@@ -1597,19 +1629,31 @@ def test_up_reads_no_setting_for_its_closing_line():
     .env read of its own (dotenv_value, env_or_dotenv) that could pick one up."""
     _, recipe = _rule("dev")
     (closing,) = [line for line in recipe if "HERD is starting" in line]
-    assert re.findall(r"\$\(([^)]*)\)", closing) == ["GATEWAY_URL"]
+    assert re.findall(r"\$\(([^)]*)\)", closing) == ["GATEWAY_URL_TO_OPEN"]
     assert "$$" not in closing
+    # GATEWAY_URL_TO_OPEN and its hint are built from the gateway variables only.
+    text = MAKEFILE.read_text()
+    for name in (
+        "GATEWAY_URL_TO_OPEN",
+        "GATEWAY_URL_HINT",
+        "GATEWAY_URL_HINT_ALL",
+        "GATEWAY_URL_HINT_LOOPBACK",
+    ):
+        (definition,) = re.findall(rf"^{name} := (.*)$", text, re.M)
+        names = set(re.findall(r"\$\(([A-Z_]+)\)", definition))
+        assert names <= {
+            "GATEWAY_URL",
+            "GATEWAY_HOST",
+            "GATEWAY_BIND",
+            "GATEWAY_HTTPS_PORT",
+            "GATEWAY_URL_HINT",
+            "GATEWAY_URL_HINT_ALL",
+            "GATEWAY_URL_HINT_LOOPBACK",
+        }, (name, names)
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
-@pytest.mark.parametrize(
-    ("dotenv", "url"),
-    [
-        ("", "https://localhost"),
-        (f"HERD_GATEWAY_BIND={BOUND}\n", f"https://{BOUND}"),
-        (PORTS_DOTENV, f"https://{BOUND}:10443"),
-    ],
-)
+@pytest.mark.parametrize(("dotenv", "url"), OPEN_CASES)
 def test_seed_ends_with_the_address_a_topology_and_a_demo_sign_in(tmp_path, dotenv, url):
     root = _checkout(tmp_path, "herd-public", dotenv=SIGN_IN_DOTENV + dotenv)
     env, calls = _stub_docker(tmp_path, {})
@@ -1653,3 +1697,108 @@ def test_the_seed_closing_lines_name_what_the_seed_makes():
     names = [shape[0] for shape in SHAPE_CATALOG]
     assert names.index("Point-to-Point Link") < VALID_TOPOLOGY_TARGET
     assert "Point-to-Point Link" in SEED_LINES[2]
+
+
+# -- The address as a message tells a person to open it (issue #2116) -----------
+
+# Recipe lines that may still name GATEWAY_URL itself, by target: none of them
+# tells a person where to open HERD. gateway-url prints the bare URL for scripts
+# (nightly.yml reads it with `make -s gateway-url`); the gate's health wait is a
+# curl; the three `make logs` lines name the stack whose logs are followed, by the
+# gateway ports it holds.
+BARE_GATEWAY_URL_LINES = {"gateway-url": 1, "_master-wait-healthy": 1, "logs": 3}
+
+
+def _recipes() -> dict[str, list[str]]:
+    """Every explicit rule's recipe lines, by target (the first word before `:`)."""
+    recipes: dict[str, list[str]] = {}
+    target = None
+    for line in MAKEFILE.read_text().splitlines():
+        if line.startswith("\t"):
+            if target is not None:
+                recipes.setdefault(target, []).append(line)
+        elif re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*:(?!=)", line):
+            target = line.split(":", 1)[0]
+        elif line.strip() and not line.startswith("#"):
+            target = None
+    return recipes
+
+
+def test_only_the_listed_lines_name_the_bare_gateway_url():
+    found = {
+        target: sum("$(GATEWAY_URL)" in line for line in lines)
+        for target, lines in _recipes().items()
+        if any("$(GATEWAY_URL)" in line for line in lines)
+    }
+    assert found == BARE_GATEWAY_URL_LINES
+
+
+@pytest.mark.parametrize(
+    ("target", "words"),
+    [
+        ("dev", "HERD is starting at $(GATEWAY_URL_TO_OPEN). Sign in"),
+        ("seed", '"HERD is at $(GATEWAY_URL_TO_OPEN)"'),
+        ("stack-up", "is up at $(GATEWAY_URL_TO_OPEN) (remove it with"),
+        ("everything", "gate stack left running and seeded at $(GATEWAY_URL_TO_OPEN) ==="),
+    ],
+)
+def test_each_line_telling_a_person_where_to_open_herd_prints_the_helper(target, words):
+    _, recipe = _rule(target)
+    assert sum(words in line for line in recipe) == 1, recipe
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(("dotenv", "address"), OPEN_CASES)
+def test_the_address_to_open_names_the_bind_setting_on_loopback_only(tmp_path, dotenv, address):
+    """GATEWAY_URL_TO_OPEN carries the hint exactly when the host is a loopback
+    name, while GATEWAY_URL (so every harness URL and `make gateway-url`) stays bare."""
+    root = _checkout(tmp_path, "herd-public", dotenv=dotenv)
+    env, _ = _stub_docker(tmp_path, {})
+    out = _print_make(root, env, '@echo "$(GATEWAY_URL_TO_OPEN)|$(GATEWAY_URL)"')
+    shown, bare = out.rstrip("\n").split("|")
+    assert shown == address
+    assert bare == address.split(" ", 1)[0]
+    assert ("HERD_GATEWAY_BIND" in shown) == ("localhost" in bare or "127." in bare)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_the_gate_remedy_carries_the_hint_through_real_make(tmp_path):
+    """The dev guard's refusal tells the reader where to use the gate stack: on the
+    default bind that line carries the hint; the 'serving' line does not."""
+    root = _checkout(tmp_path, "herd-public", dotenv="")
+    env, calls = _stub_docker(
+        tmp_path, {"443": [("herd-public-gate", "t", "", "traefik")]}, compose_name="herd-public"
+    )
+    up = _make(root, "up", env)
+    assert up.returncode != 0
+    hint = HINT_ALL.format(port="")
+    assert f"    - use it as is at https://localhost {hint}, or\n" in up.stdout
+    assert up.stdout.count(hint) == 1
+    assert "left it serving https://localhost, built from this checkout" in up.stdout
+    assert not _ran_up(calls)
+
+
+def test_an_empty_hint_leaves_the_remedy_as_it_was(tmp_path):
+    env, _ = _stub_docker(tmp_path, {"443": [("herd-x-gate", "t")]})
+    env["HERD_GATEWAY_URL_HINT"] = ""
+    result = _run_script(env, "herd-public")
+    assert "    - use it as is at https://localhost, or\n" in result.stdout
+    env["HERD_GATEWAY_URL_HINT"] = "(a hint)"
+    result = _run_script(env, "herd-public")
+    assert "    - use it as is at https://localhost (a hint), or\n" in result.stdout
+
+
+def test_both_guards_pass_the_hint():
+    for target in ("_assert-gateway-ports-free", "_assert-gate-ports-free"):
+        _, recipe = _rule(target)
+        assert 'HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)"' in "\n".join(recipe), target
+
+
+def test_the_hint_points_at_a_section_that_documents_the_bind():
+    """Both hints send the reader to FRESH_SETUP.md step 2; that section exists and
+    describes HERD_GATEWAY_BIND."""
+    text = (REPO_ROOT / "FRESH_SETUP.md").read_text()
+    sections = re.split(r"^## ", text, flags=re.M)
+    (step2,) = [s for s in sections if s.startswith("2. ")]
+    assert "HERD_GATEWAY_BIND" in step2
+    assert "see FRESH_SETUP.md step 2" in HINT_ALL and "see FRESH_SETUP.md step 2" in HINT_LOOPBACK

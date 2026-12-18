@@ -25,7 +25,10 @@
 # HERD_GATEWAY_HOST (default localhost) is the address the message says a gate
 # stack serves; the Makefile passes the GATEWAY_HOST it derives from
 # HERD_GATEWAY_BIND (issue #1256), so the remedy names https://<that address>,
-# with `:<HTTPS port>` appended when that port is not 443.
+# with `:<HTTPS port>` appended when that port is not 443. HERD_GATEWAY_URL_HINT
+# (default empty) follows that URL, after a space, on each "use it as is" line: the
+# Makefile passes its GATEWAY_URL_HINT, which says how to reach a loopback address
+# from another machine (issue #2116), and is empty for any other address.
 # With --list it prints one line per holder that is not ours, nothing else, and
 # exits 0: "project <name> herd" for a compose project whose every container on
 # those ports is its `traefik` service (com.docker.compose.service), as on every
@@ -149,6 +152,7 @@ gateway_host=${HERD_GATEWAY_HOST:-}
 [ -n "$gateway_host" ] || gateway_host=localhost
 url="https://$gateway_host"
 [ "$https_port" = 443 ] || url="$url:$https_port"
+url_hint=${HERD_GATEWAY_URL_HINT:+ $HERD_GATEWAY_URL_HINT}
 echo "Refusing to start compose project $own: another stack already publishes host port $http_port or $https_port."
 while IFS='|' read -r holder workdir; do
     [ -n "$holder" ] || continue
@@ -168,12 +172,12 @@ while IFS='|' read -r holder workdir; do
             if [ -n "$own_gate" ] && [ "$holder" = "$own_gate" ]; then
                 echo "  That is this checkout's seeded gate stack: a successful 'make everything'"
                 echo "  left it serving $url, built from this checkout. Either"
-                echo "    - use it as is at $url, or"
+                echo "    - use it as is at $url$url_hint, or"
                 echo "    - run 'make gate-down' (this PURGES the gate stack's database), then $retry."
             else
                 echo "  That is the seeded gate stack a successful 'make everything' in another"
                 echo "  checkout left serving $url. Either"
-                echo "    - use it as is at $url, or"
+                echo "    - use it as is at $url$url_hint, or"
                 echo "    - stop it with 'docker compose -p $holder --profile e2e down -v --remove-orphans'"
                 echo "      (the teardown 'make gate-down' runs in that checkout; this PURGES the gate"
                 echo "      stack's database), then $retry here."
