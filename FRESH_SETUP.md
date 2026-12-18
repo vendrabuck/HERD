@@ -10,6 +10,7 @@ Complete guide for building HERD from scratch on a new machine.
 - Node.js 22.22.2+ and npm 11.11.0+ (for local frontend dev/testing; `frontend/package.json` declares `engines.node: ">=22"`, but `engine-strict` in `frontend/.npmrc` binds every dependency's own engines floor too, and jsdom 31 declares `^22.22.2 || ^24.15.0 || >=26`, so a Node 22.x host below 22.22.2 is refused by `npm ci`/`npm install`, issue #885)
 - uv (for local backend dev/testing); it runs the Python 3.12 that `.python-version` pins, and downloads one when the host has none
 - openssl (`make up` uses it to make the self-signed TLS certificate when there is none)
+- For the browser tests on a minimal Debian or Ubuntu host (reported on the Ubuntu 24.04 server cloud image): `libatomic1`, which the Node.js that Playwright bundles needs before any Playwright command can start, `--with-deps` included: `sudo apt-get install -y libatomic1` (step 7)
 
 ## 1. Clone the repository
 
@@ -142,7 +143,7 @@ make logs
 
 ## 6. Access the application
 
-- Web UI: `https://<your-host-ip>` (or `https://localhost`); with `HERD_GATEWAY_BIND` set, only `https://<that address>`, the URL `make gateway-url` prints
+- Web UI: `https://<your-host-ip>` (or `https://localhost`); with `HERD_GATEWAY_BIND` set, only `https://<that address>`, the URL `make gateway-url` prints. `make up` and `make seed` end by printing that address; when it is `localhost` or another loopback address they add, on the same line, that it works on this machine only and how to reach HERD from another one (step 2)
 - HTTP auto-redirects to HTTPS
 - Traefik dashboard: bound to loopback only (`127.0.0.1:8080` on the Docker host, issue #708). The dashboard and its `/api` have no authentication, so it is never published on a routable interface under `make prod`. To view it from another machine, open an SSH tunnel and browse the local end: `ssh -L 8080:127.0.0.1:8080 <user>@<your-host-ip>`, then `http://localhost:8080`. This applies to `make up` as well; on the Docker host itself `http://localhost:8080` works directly.
 - API endpoints: `https://<your-host-ip>/api/auth`, `/api/inventory`, `/api/reservations`, `/api/cabling`, `/api/acl`, `/api/execution`, `/api/ai`, `/api/config`, `/api/notifications`, `/api/user-profile`, `/api/v1`, `/api/secrets`
@@ -157,6 +158,17 @@ For running tests and linting locally (outside Docker):
 make install            # uv sync --all-extras (Python deps)
 make frontend-install   # cd frontend && npm install
 ```
+
+`make install` comes before every Python test target, the stack suites included (`make test-contract`, `make test-integration`, `make test-e2e`, `make test-smoke`): `make seed` alone leaves out the test extras, and those targets then stop with `Test dependencies are not installed (pytest-asyncio is missing): run make install first.` `make test-load` needs only the default install.
+
+The browser suites (`make test-e2e`, `make test-smoke`) install Playwright's chromium themselves. The first time on a host, also install the browser's OS libraries:
+
+```bash
+sudo apt-get install -y libatomic1                # minimal Debian or Ubuntu images only; Playwright's own Node.js needs it
+uv run playwright install --with-deps chromium    # asks for sudo to install the browser's libraries
+```
+
+Without `libatomic1` every Playwright command stops with exit 127 and `libatomic.so.1: cannot open shared object file`, and `make test-e2e` and `make test-smoke` add a line naming `libatomic1`.
 
 ### Run tests
 

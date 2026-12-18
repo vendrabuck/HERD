@@ -256,7 +256,10 @@ GATE_HEADERS: tuple[Header, ...] = (
     Header("Checking no ended reservation waits for purpose classification (still on the AI mock)"),
     Header("Taking the stack off the AI mock (the stack left up uses .env's provider)"),
     Header("Reporting what .env's provider may still classify (a reading, never fails the gate)"),
-    Header("everything complete: gate stack left running and seeded at $(GATEWAY_URL)", end=True),
+    Header(
+        "everything complete: gate stack left running and seeded at $(GATEWAY_URL_TO_OPEN)",
+        end=True,
+    ),
 )
 
 # The row for the gate's `gate-clean` prerequisite, which prints no header.
