@@ -16,7 +16,9 @@ Each UI verdict is read back through the API: the same availability question, as
 as the admin, answers the device busy with `free_at` equal to the booking's end.
 
 Two more tests (issue #1971) hold the dialog's availability request in a Playwright
-route, so the check is provably in flight: the create dialog says it is checking, and
+route, so the check is provably in flight. Opened from the editor, the create dialog
+starts with its default window filled (one to five hours from now), so its first
+request asks about that window with nothing typed: the dialog says it is checking, and
 once the client's 15 s bound passes it shows the failed check (`The server did not
 answer.`) with Retry, and Retry asks again and shows the answer. Another (issue #1968)
 sets the create dialog's start to the values a datetime-local input reports while a
@@ -232,15 +234,6 @@ def _open_create_dialog(page, topology_id: str):
     return dialog
 
 
-def _local_window(page, start_offset: timedelta, length: timedelta) -> tuple[str, str]:
-    """datetime-local values, in the browser's zone, for a window from now plus `start_offset`."""
-    start = datetime.now(timezone.utc) + start_offset
-    return (
-        page.evaluate(_LOCAL_INPUT_JS, start.isoformat()),
-        page.evaluate(_LOCAL_INPUT_JS, (start + length).isoformat()),
-    )
-
-
 def test_a_check_that_never_answers_is_shown_failed_with_retry(pw_page, reservable):
     page = pw_page
     _lab, _cleanup, topology_id = reservable
@@ -254,9 +247,10 @@ def test_a_check_that_never_answers_is_shown_failed_with_retry(pw_page, reservab
 
     page.route(AVAILABILITY_GLOB, hold)
     dialog = _open_create_dialog(page, topology_id)
-    start_local, end_local = _local_window(page, timedelta(hours=1), timedelta(hours=1))
-    dialog.locator("#res-start").fill(start_local)
-    dialog.locator("#res-end").fill(end_local)
+    # Nothing typed: the editor's dialog opens with its default window filled,
+    # and asks about it on its own.
+    expect(dialog.locator("#res-start")).not_to_have_value("")
+    expect(dialog.locator("#res-end")).not_to_have_value("")
 
     for _ in range(100):
         if held:
@@ -309,9 +303,8 @@ def test_a_start_year_typed_digit_by_digit_is_asked_about_once(pw_page, reservab
 
     page.on("request", record)
     dialog = _open_create_dialog(page, topology_id)
-    start_local, end_local = _local_window(page, timedelta(hours=1), timedelta(hours=2))
-    dialog.locator("#res-start").fill(start_local)
-    dialog.locator("#res-end").fill(end_local)
+    # The default window (one to five hours from now) is asked about once, with
+    # nothing typed.
     free_line = dialog.get_by_text("The device is not booked in this window.", exact=True)
     expect(free_line).to_be_visible(timeout=WAIT_MS)
     asked = len(bodies)
