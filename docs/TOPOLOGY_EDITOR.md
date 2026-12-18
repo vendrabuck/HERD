@@ -70,7 +70,7 @@ save.
 Without a pointer, select the two nodes (Tab to the first and press Enter, Tab to the
 second and press Control+Enter, Command+Enter on macOS) and press **Connect selected** in
 the toolbar. It opens the same surface a drag between them would. The note beside it says
-why it is unavailable (for example "Select one more device to connect" or the topology
+why it is unavailable (for example "Ctrl-click (Cmd-click on a Mac) a second device to connect them" or the topology
 type mismatch) or which pair it will connect.
 
 Click-and-drag from one device's handle to another's to open the **wiring dialog**, titled

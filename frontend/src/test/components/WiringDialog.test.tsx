@@ -116,6 +116,26 @@ describe("WiringDialog", () => {
     expect(within(eth2Row).queryByText("no cable")).not.toBeInTheDocument();
   });
 
+  it("each tag explains itself on hover and to a screen reader: the row's title is its accessible description", () => {
+    render(<WiringDialog {...baseProps()} />);
+    const cabled = screen.getByTestId("port-row-sp2");
+    expect(cabled).toHaveAttribute(
+      "title",
+      "Cabled: patched into the lab, so a line on this port can be wired",
+    );
+    expect(cabled).toHaveAccessibleDescription(
+      "Cabled: patched into the lab, so a line on this port can be wired",
+    );
+    const uncabled = screen.getByTestId("port-row-sp1");
+    expect(uncabled).toHaveAttribute(
+      "title",
+      "No cable: nothing is patched to this port, so a line on it cannot be wired",
+    );
+    expect(uncabled).toHaveAccessibleDescription(
+      "No cable: nothing is patched to this port, so a line on it cannot be wired",
+    );
+  });
+
   it("the review strip shows the uncabled status label restored via resolveEdgeStroke (review round 3 item 6)", () => {
     render(<WiringDialog {...baseProps()} />);
     connectViaClick("eth1", "0/0/1"); // both uncabled

@@ -2182,8 +2182,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   ready, exactly two nodes are selected, and the pair passes the drag's own refusals
   (TOPO-UI-5): two devices of one topology type, or a device and a network element. Beside
   it a polite live region, which also describes the button, reads
-  `Select two devices to connect them` (none selected),
-  `Select one more device to connect` (one), `<n> selected: select only two to connect`
+  `Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them` (none selected),
+  `Ctrl-click (Cmd-click on a Mac) a second device to connect them` (one), `<n> selected: select only two to connect`
   (three or more), the drag's refusal text for a refused pair, or
   `Connects <first> to <second>`. Pressing it opens what a handle drag between the two
   would open (the wiring dialog, the quick-connect popover when Quick connect is on, or

@@ -276,14 +276,14 @@ describe("TopologyEditorPage Connect selected (issue #1323)", () => {
     await renderReady([deviceNode("a"), deviceNode("b")]);
     const button = connectButton();
     expect(button).toHaveAttribute("aria-disabled", "true");
-    expect(button).toHaveAccessibleDescription("Select two devices to connect them");
+    expect(button).toHaveAccessibleDescription("Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them");
     await userEvent.click(button);
     expect(wiringProps.current).toBeNull();
   });
 
   it("the note follows the selection: one, then three", async () => {
     await renderReady([deviceNode("a", "PHYSICAL", true), deviceNode("b"), deviceNode("c")]);
-    expect(connectButton()).toHaveAccessibleDescription("Select one more device to connect");
+    expect(connectButton()).toHaveAccessibleDescription("Ctrl-click (Cmd-click on a Mac) a second device to connect them");
     act(() => {
       useTopologyStore.setState({
         nodes: [deviceNode("a", "PHYSICAL", true), deviceNode("b", "PHYSICAL", true), deviceNode("c", "PHYSICAL", true)],

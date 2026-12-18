@@ -98,7 +98,7 @@ describe("connectionRefusal (issue #1323: one rule for a drag and for Connect se
 describe("connectSelectedState (issue #1323)", () => {
   it("with nothing selected, asks for two devices", () => {
     expect(connectSelectedState([device("a"), device("b")])).toEqual({ pair: null, note: CONNECT_SELECTED_NONE });
-    expect(CONNECT_SELECTED_NONE).toBe("Select two devices to connect them");
+    expect(CONNECT_SELECTED_NONE).toBe("Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them");
   });
 
   it("with one selected, asks for one more", () => {
@@ -106,7 +106,7 @@ describe("connectSelectedState (issue #1323)", () => {
       pair: null,
       note: CONNECT_SELECTED_ONE,
     });
-    expect(CONNECT_SELECTED_ONE).toBe("Select one more device to connect");
+    expect(CONNECT_SELECTED_ONE).toBe("Ctrl-click (Cmd-click on a Mac) a second device to connect them");
   });
 
   it("with three selected, says how many and asks for only two", () => {

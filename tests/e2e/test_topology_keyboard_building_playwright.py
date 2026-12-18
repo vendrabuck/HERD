@@ -147,7 +147,7 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page, device_pair):
             )
             pw_page.keyboard.press("Enter")
             note = pw_page.locator("#connect-selected-note")
-            expect(note).to_have_text("Select one more device to connect", timeout=WAIT_MS)
+            expect(note).to_have_text("Ctrl-click (Cmd-click on a Mac) a second device to connect them", timeout=WAIT_MS)
             _press_until(pw_page, "Tab", ("attr", "aria-label", f"Device {b_name}"))
             pw_page.keyboard.down(key)
             # A beat for React Flow to see the held key: its key listener sets
@@ -243,7 +243,7 @@ def test_keyboard_only_add_two_devices_connect_and_save(pw_page, device_pair):
         expect(pw_page.locator(".react-flow__node")).to_have_count(2, timeout=WAIT_MS)
         expect(pw_page.locator(".react-flow__node.selected")).to_have_count(0)
         expect(pw_page.locator("#connect-selected-note")).to_have_text(
-            "Select two devices to connect them", timeout=WAIT_MS
+            "Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them", timeout=WAIT_MS
         )
     finally:
         cleanup.close()
