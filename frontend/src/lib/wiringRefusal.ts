@@ -143,6 +143,18 @@ export function refusalCauseSentences(
 }
 
 /**
+ * What a refusal the server retries says next: that HERD keeps trying, what
+ * happens once the held ports are free, and that the owner has nothing to do
+ * (issue #2135). No promise of when. "Starts setting it up" because the
+ * wiring is built after the refusal clears, and a row of it can still fail.
+ */
+export const WIRING_RETRYING_SENTENCES = [
+  "HERD keeps trying in the background.",
+  "When the ports this wiring needs are free, HERD starts setting it up by itself and this notice goes away.",
+  "You have nothing to do.",
+] as const;
+
+/**
  * What happens next. While the server retries it says so. Otherwise the
  * Wiring tab reads the fork once each time it opens, which asks cabling to
  * create it from the reservation's current devices and the topology's current
@@ -153,7 +165,7 @@ export function refusalCauseSentences(
  * whose topology uses a device it does not include is refused when it is made.
  */
 export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
-  if (refusal.retrying) return ["HERD keeps trying in the background."];
+  if (refusal.retrying) return [...WIRING_RETRYING_SENTENCES];
   const reason = refusal.details?.reason;
   const recovery =
     reason === "device_not_in_reservation"

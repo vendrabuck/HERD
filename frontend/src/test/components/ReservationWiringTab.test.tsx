@@ -30,6 +30,12 @@ import { ReservationWiringTab } from "@/components/reservations/ReservationWirin
 import { useAuthStore } from "@/stores/authStore";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
+// What a refusal the server retries says next, spelled out here so the test pins
+// the words (issue #2135).
+const RETRYING =
+  "HERD keeps trying in the background. When the ports this wiring needs are free, " +
+  "HERD starts setting it up by itself and this notice goes away. You have nothing to do.";
+
 const RES_ID = "res-1";
 // The fork read's options when the reservation shows no wiring refusal.
 const NOT_REFUSED = { whileRefused: false };
@@ -453,7 +459,7 @@ describe("ReservationWiringTab wiring refusal", () => {
     const notice = screen.getByRole("status");
     expect(notice).toHaveTextContent("Wiring was not set up.");
     expect(detail()).toBe(
-      "Port eth1 on fw-01 is in use by another active booking. HERD keeps trying in the background.",
+      `Port eth1 on fw-01 is in use by another active booking. ${RETRYING}`,
     );
     expect(screen.queryByText(/No per-connection wiring/i)).not.toBeInTheDocument();
   });
@@ -468,7 +474,7 @@ describe("ReservationWiringTab wiring refusal", () => {
     [4, "4 ports this wiring needs are in use by other active bookings."],
   ])("counts %i held port(s) it does not name", (other_ports, sentence) => {
     renderRefused(refusal({ ports: [], other_ports }));
-    expect(detail()).toBe(`${sentence} HERD keeps trying in the background.`);
+    expect(detail()).toBe(`${sentence} ${RETRYING}`);
   });
 
   it.each([
@@ -477,7 +483,7 @@ describe("ReservationWiringTab wiring refusal", () => {
   ])("counts %i held port(s) it does not name after the ports it names", (other_ports, sentence) => {
     renderRefused(refusal({ other_ports }));
     expect(detail()).toBe(
-      `Port eth1 on fw-01 is in use by another active booking. ${sentence} HERD keeps trying in the background.`,
+      `Port eth1 on fw-01 is in use by another active booking. ${sentence} ${RETRYING}`,
     );
   });
 

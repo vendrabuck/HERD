@@ -66,6 +66,12 @@ vi.mock("@/components/reservations/EditDevicesModal", () => ({
 import { server } from "../mocks/server";
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
 import { useAuthStore } from "@/stores/authStore";
+
+// What a refusal the server retries says next, spelled out here so the test pins
+// the words (issue #2135).
+const RETRYING =
+  "HERD keeps trying in the background. When the ports this wiring needs are free, " +
+  "HERD starts setting it up by itself and this notice goes away. You have nothing to do.";
 import { STATUS_POLL_INTERVAL_MS } from "@/lib/statusPolling";
 import { EDIT_TOPOLOGY_REFUSED_TEXT } from "@/lib/wiringRefusal";
 import type { Reservation } from "@/types/reservation.types";
@@ -702,7 +708,7 @@ describe("ReservationDetailModal wiring refusal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Wiring tab", hidden: true }));
     // The Wiring tab says it in full, once, and the one-line form is gone.
     expect(await screen.findByTestId("wiring-refusal-detail")).toHaveTextContent(
-      "is in use by another active booking. HERD keeps trying in the background.",
+      `is in use by another active booking. ${RETRYING}`,
     );
     expect(screen.getAllByTestId("wiring-refusal-notice")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Open Wiring tab", hidden: true })).not.toBeInTheDocument();
