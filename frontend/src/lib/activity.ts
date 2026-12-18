@@ -14,6 +14,16 @@ export function activityCellText(active: number, reserved: number): string {
   return `${active} of ${reserved} h`;
 }
 
+/**
+ * How the reserved hours are counted (RES-ACTIVITY-7), said under the figure on
+ * the Details tab: each device counts every UTC hour its measured window meets,
+ * which ends now on a running booking, and a begun hour counts whole. So two
+ * devices ten minutes into a two-hour booking read "0 of 2", one hour each, not
+ * the four the whole booking will reach (the newcomer walk, 2026-12-17).
+ */
+export const RESERVED_HOURS_SENTENCE =
+  "Reserved hours count each device once for every UTC clock hour the measured booking has reached so far. An hour that has begun counts in full.";
+
 /** What HERD sees and does not see, said wherever the figure is shown. */
 export const ACTIVITY_SCOPE_SENTENCE =
   "HERD sees only actions taken through HERD; sessions opened directly on a device are not seen.";

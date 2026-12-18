@@ -118,6 +118,47 @@ describe("ReservationRoutesTab", () => {
     expect(screen.getByText(DEVICE_C.slice(0, 8))).toBeInTheDocument();
   });
 
+  it("says what it shows: possible routes on any ports, with the wiring on the Wiring tab, and asks pathfind with no port", async () => {
+    let sentPairs: Record<string, unknown>[] = [];
+    server.use(
+      deviceNamesHandler([
+        { id: DEVICE_A, name: "spine-1" },
+        { id: DEVICE_B, name: "leaf-1" },
+      ]),
+      http.post("/api/cabling/pathfind/batch", async ({ request }) => {
+        sentPairs = ((await request.json()) as { pairs: Record<string, unknown>[] }).pairs;
+        return HttpResponse.json({
+          results: [
+            {
+              source_device_id: DEVICE_A,
+              target_device_id: DEVICE_B,
+              reachable: true,
+              hop_count: 2,
+              paths: [
+                [
+                  { device_id: DEVICE_A, port_in: null, port_out: "eth6" },
+                  { device_id: DEVICE_B, port_in: "eth6", port_out: null },
+                ],
+              ],
+            },
+          ],
+        });
+      }),
+    );
+    renderWithProviders(<ReservationRoutesTab deviceIds={[DEVICE_A, DEVICE_B]} />);
+
+    expect(
+      await screen.findByRole("heading", { level: 3, name: "Possible routes between these devices" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Every shortest chain of lab cables between each pair of booked devices, on any of their ports. What HERD wired for this reservation, and on which ports, is on the Wiring tab.",
+      ),
+    ).toBeInTheDocument();
+    // The note's "on any of their ports" holds because the tab names no port.
+    expect(sentPairs).toEqual([{ source_device_id: DEVICE_A, target_device_id: DEVICE_B }]);
+  });
+
   it("renders an unreachable badge when no physical path exists", async () => {
     server.use(
       deviceNamesHandler([
