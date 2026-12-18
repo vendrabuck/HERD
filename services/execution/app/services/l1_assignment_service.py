@@ -21,6 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.services._uuid_utils import as_uuid as _as_uuid
+from app.services.ledger_live_key import (
+    LIVE_ROW_ROUNDS,
+    LiveRowWriteRefused,
+    insert_live_row,
+    lose_round_on_unique_refusal,
+)
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
@@ -50,10 +56,13 @@ TEARDOWN_PENDING_DISCONNECT = "reservation ended; pending disconnect"
 
 # Issue #2009, the route_service.KEY_PIN_ORDER shape for L1: the one order the live rows
 # of an L1 key (reservation, switch, canonical port pair) are ranked in wherever a reader
-# or a key-based writer takes one of them. The active-pair index covers ACTIVE rows only,
-# so one key can hold an ACTIVE and a FAILED row, or two FAILED rows; this order decides
-# which one is meant: the ACTIVE row, then a FAILED row, then a row in any other status,
-# by an explicit rank rather than the string order of the status names; rows of one rank
+# or a key-based writer takes one of them. Before issue #2029 one key could hold an
+# ACTIVE and a FAILED row, or two FAILED rows (the active-pair index covers ACTIVE rows
+# only); since then `uq_l1_live_per_res_switch_pair` holds a key to one live row and
+# migration 0030 settled the keys that held more, so every pick meets at most one row.
+# The order is kept as it was, and decides which one is meant should a key ever hold
+# more than one: the ACTIVE row, then a FAILED row, then a row in any other status, by
+# an explicit rank rather than the string order of the status names; rows of one rank
 # oldest first by `created_at`, then by `id`, which is unique, so the same row is taken
 # on every run.
 ROW_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=L1ConnectionAssignment.status, else_=2)
@@ -148,10 +157,60 @@ async def record_l1_connect(
       while frozen, tear the just-built cross-connect down. This is the record-time
       analogue of the issue #412 guard: the commit path re-checks the invariant the
       caller checked before the driver call.
+
+    Issue #2029: an L1 key holds at most one live row (`uq_l1_live_per_res_switch_pair`,
+    WIRE-LEDGER-3). The ACTIVE insert, the frozen park's insert, and the FAILED flip are
+    refused (SQLSTATE 23505) when another writer committed a row of the pair after this
+    call's reads: an ACTIVE row of another reservation (the active-pair index), or a
+    live row of this reservation's key, ACTIVE or FAILED (the one-live-row index). Each
+    is handled as the lost insert above: the session is rolled back and the record runs
+    once more from the read, which returns this reservation's ACTIVE winner, flips its
+    FAILED winner by the compare-and-swap, or on a frozen reservation parks it. Before
+    #2029 an ACTIVE insert beside a concurrent failure write's FAILED row of the key was
+    not refused and left the key with two live rows, and a refused frozen park or flip
+    raised its IntegrityError to the caller.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
     ca, cb = canonical_port_pair(port_a, port_b)
+
+    async def _lost_insert() -> L1ConnectionAssignment | None:
+        """A write of this call lost to a unique index and the session was rolled back
+        (this discards the supersede below too): read the winner's committed row."""
+        winner = await _find_active(db, switch_uuid, ca, cb)
+        if winner is not None and winner.reservation_id == res_uuid:
+            # This reservation's own connect (a redelivered event).
+            return winner
+        if _retry_lost_insert:
+            # Issue #2026: a connect of the pair committed its ACTIVE row after this
+            # call's read. The re-read finds it still ACTIVE under another reservation,
+            # or finds no ACTIVE row (that row was released or failed since, and whose
+            # it was is no longer known). Both connects land the same cross-connect on
+            # the pair, so run the record once more from the read: an ACTIVE row of
+            # another reservation is superseded as any other, and with none left this
+            # reservation's own row is inserted. Issue #2029: the same when the winner
+            # is a live row of this reservation's key that is not ACTIVE (a failure
+            # written by key, a frozen park): the next round flips or parks that row.
+            return await record_l1_connect(
+                db,
+                res_uuid,
+                switch_uuid,
+                ca,
+                cb,
+                physical_connection_id,
+                _retry_lost_insert=False,
+            )
+        logger.warning(
+            "L1 connect of reservation %s on switch %s pair (%s, %s) recorded no row: "
+            "its write lost to a unique index twice; the pair's ACTIVE row is %s",
+            res_uuid,
+            switch_uuid,
+            ca,
+            cb,
+            "gone" if winner is None else f"reservation {winner.reservation_id}'s",
+            extra={"action": "l1_connect_insert_lost_twice"},
+        )
+        return winner
 
     existing = await _find_active(db, switch_uuid, ca, cb)
     if existing is not None and existing.reservation_id == res_uuid:
@@ -204,7 +263,13 @@ async def record_l1_connect(
     # that lands while the driver call is off-loop; only the commit path can.
     state = await get_wiring_state(db, res_uuid)
     if state is not None and state.frozen:
-        return await _park_frozen_build(db, res_uuid, switch_uuid, ca, cb)
+        parked = await _park_frozen_build(db, res_uuid, switch_uuid, ca, cb)
+        if parked is not None:
+            return parked
+        # Issue #2029: the park's insert lost to another writer's live row of the key,
+        # committed since the park's read; the session is rolled back (the supersede
+        # above with it) and the connect goes the lost insert's way below.
+        return await _lost_insert()
 
     # Reuse this reservation's own prior FAILED row for the same pair (a build that
     # failed, then succeeded on a later apply or a retry): flip it ACTIVE in place
@@ -224,14 +289,21 @@ async def record_l1_connect(
         if physical_connection_id and reusable.physical_connection_id is None:
             values["physical_connection_id"] = _as_uuid(physical_connection_id)
         reusable_id = reusable.id
-        result = await db.execute(
-            update(L1ConnectionAssignment)
-            .where(
-                L1ConnectionAssignment.id == reusable_id,
-                L1ConnectionAssignment.status == "FAILED",
+        try:
+            result = await db.execute(
+                update(L1ConnectionAssignment)
+                .where(
+                    L1ConnectionAssignment.id == reusable_id,
+                    L1ConnectionAssignment.status == "FAILED",
+                )
+                .values(**values)
             )
-            .values(**values)
-        )
+        except IntegrityError as exc:
+            # The flip makes the row ACTIVE, so another reservation's connect of the
+            # pair that committed its ACTIVE row after this call's read refuses it on the
+            # active-pair index: the lost insert's way below (issue #2029).
+            await lose_round_on_unique_refusal(db, exc)
+            return await _lost_insert()
         if result.rowcount == 0:
             # A concurrent writer (the consumer apply and either retry channel all
             # reach this function) flipped or released the row between our SELECT and
@@ -273,45 +345,12 @@ async def record_l1_connect(
         status="ACTIVE",
         intended="ACTIVE",
     )
-    db.add(assignment)
-    try:
-        await db.commit()
-    except IntegrityError:
-        # A concurrent connect claimed this pair first. Roll back (this discards the
-        # supersede above too) and read the winner's already-committed row.
-        await db.rollback()
-        winner = await _find_active(db, switch_uuid, ca, cb)
-        if winner is not None and winner.reservation_id == res_uuid:
-            # This reservation's own connect (a redelivered event).
-            return winner
-        if _retry_lost_insert:
-            # Issue #2026: a connect of the pair committed its ACTIVE row after this
-            # call's read. The re-read finds it still ACTIVE under another reservation,
-            # or finds no ACTIVE row (that row was released or failed since, and whose
-            # it was is no longer known). Both connects land the same cross-connect on
-            # the pair, so run the record once more from the read: an ACTIVE row of
-            # another reservation is superseded as any other, and with none left this
-            # reservation's own row is inserted.
-            return await record_l1_connect(
-                db,
-                res_uuid,
-                switch_uuid,
-                ca,
-                cb,
-                physical_connection_id,
-                _retry_lost_insert=False,
-            )
-        logger.warning(
-            "L1 connect of reservation %s on switch %s pair (%s, %s) recorded no row: "
-            "its insert lost to the active-pair index twice; the pair's ACTIVE row is %s",
-            res_uuid,
-            switch_uuid,
-            ca,
-            cb,
-            "gone" if winner is None else f"reservation {winner.reservation_id}'s",
-            extra={"action": "l1_connect_insert_lost_twice"},
-        )
-        return winner
+    # A concurrent connect claimed this pair first (the active-pair index), or another
+    # writer of this reservation's key committed a live row of it since the reads above
+    # (the one-live-row index, issue #2029): the session is rolled back (this discards
+    # the supersede above too) and the winner's committed row is read.
+    if not await insert_live_row(db, assignment, f"L1 connect row of switch {switch_uuid}"):
+        return await _lost_insert()
     await db.refresh(assignment)
     logger.info(
         "Recorded ACTIVE L1 assignment for switch %s pair (%s, %s), reservation %s",
@@ -342,9 +381,13 @@ async def release_l1_connection(
 
     Issue #2008: the row is read `FOR UPDATE` and the lock is held to the commit. The
     row released is the key's first live row in `KEY_ROW_ORDER` (issue #2009,
-    `_key_row_for_write`), only that row locked: on a key holding an ACTIVE row and a
-    FAILED twin the ACTIVE row is released and the twin is left as it is; of two FAILED
-    rows the oldest is released.
+    `_key_row_for_write`), only that row locked. Since issue #2029 a key holds at most one
+    live row (`uq_l1_live_per_res_switch_pair`), so the key's live row is the row the
+    caller drove whenever that row is still live: the retry channel's successful
+    disconnect and `supersede_release_if_reclaimed`, which release by key a row they hold,
+    can no longer release another live row of the key instead. Should a key hold more
+    than one (a ledger below the guard), the ACTIVE row is released and a FAILED twin is
+    left as it is; of two FAILED rows the oldest.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -421,7 +464,7 @@ async def _park_frozen_build(
     switch_uuid: uuid.UUID,
     port_a: str,
     port_b: str,
-) -> L1ConnectionAssignment:
+) -> L1ConnectionAssignment | None:
     """Park a post-freeze successful build as FAILED intended RELEASED (issue #461).
 
     The connect succeeded on hardware but the reservation's wiring froze while the
@@ -435,7 +478,10 @@ async def _park_frozen_build(
 
     The row parked is the key's first live row in `KEY_ROW_ORDER` (issue #2009), read
     `FOR UPDATE` and held to the commit (issue #2008, `_key_row_for_write`); a row
-    released meanwhile is not loaded, and a fresh row records the park.
+    released meanwhile is not loaded, and a fresh row records the park. Issue #2029:
+    that fresh row is refused by the one-live-row index when another writer committed a
+    live row of the key after the read; the session is then rolled back and None is
+    answered, and `record_l1_connect` goes round against that row.
     """
     # Issue #2008: the row parked is the key's first live row in KEY_ROW_ORDER (#2009),
     # read under its row lock and held to the commit below.
@@ -452,7 +498,10 @@ async def _park_frozen_build(
             attempts=0,
             last_error=FROZEN_BUILD_PENDING_RELEASE,
         )
-        db.add(row)
+        # Issue #2029: refused when another writer committed a live row of the key
+        # since the read above; the caller goes round and parks that row.
+        if not await insert_live_row(db, row, f"L1 frozen park row of switch {switch_uuid}"):
+            return None
     else:
         row.status = "FAILED"
         row.intended = "RELEASED"
@@ -460,7 +509,7 @@ async def _park_frozen_build(
         # This write finalizes the row for the release channel; drop the claim so the
         # pending disconnect is drivable at once (issue #817).
         row.claimed_until = None
-    await db.commit()
+        await db.commit()
     await db.refresh(row)
     logger.warning(
         "Build for frozen reservation %s landed on switch %s pair (%s, %s); "
@@ -975,6 +1024,16 @@ async def record_l1_failed(
     with the attempts added and an unset physical connection filled in the statement:
     where no row lock is taken (SQLite) a row that moved since the read is not written,
     the stale writer is logged, and the row is answered as it stands.
+
+    Issue #2029, the key-based path: the insert is refused by the one-live-row index
+    (`uq_l1_live_per_res_switch_pair`, WIRE-LEDGER-3) when another writer committed a
+    live row of the key after the read, a connect's insert or another failure write
+    (two failure writes that waited on a row released meanwhile both read no row). The
+    session is rolled back and the write runs again from the read, a lost round, which
+    writes the failure on the winner by the update branch above (or leaves an ACTIVE
+    winner as it is for a build failure). At most `LIVE_ROW_ROUNDS` rounds; then
+    `LiveRowWriteRefused` is raised, nothing written. Before #2029 both inserts landed
+    and the key held two live rows.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1005,110 +1064,118 @@ async def record_l1_failed(
     # cannot load, #1199) cannot be driven, and stays as before.
     frozen_parks = intended == "ACTIVE" and is_retryable_failure(last_error)
 
-    # Issue #2008: the row is read under its row lock and written by a compare-and-swap
-    # on the status it was read in (see the docstring).
-    result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
-    row = result.scalars().first()
-    if row is not None:
-        if row.status == "ACTIVE" and intended == "ACTIVE":
-            # The issue #412 guard, scoped to the direction it actually protects:
-            # a racing writer (manual retry, phase-4 reattempt, or a concurrent
-            # apply) proved this pair connects AFTER our failed BUILD attempt
-            # began, so this failure is stale information: never downgrade the
-            # winner (the #276/#318 CAS discipline). attempts and intended stay
-            # untouched by the refused write: an ACTIVE row is immutable to a
-            # stale connect-direction failure writer, and inflating attempts
-            # would push a healthy pair toward the retry cap for no reason.
-            #
-            # This does NOT extend to a RELEASE-direction failure (intended
-            # RELEASED): an ACTIVE row there is not a race, it is the normal,
-            # expected starting state of a disconnect that failed (the pair is
-            # still genuinely connected), and recording that as a retryable
-            # FAILED row is the entire point of issue #369. See
-            # pair_needs_release for the matching release-side idempotency gate.
-            logger.warning(
-                "Ignoring stale L1 build failure for switch %s pair (%s, %s), "
-                "reservation %s: row is ACTIVE (a concurrent writer won)",
-                switch_uuid,
-                ca,
-                cb,
-                res_uuid,
-            )
-            # Nothing is written: end the transaction so the row lock is not held.
-            await db.commit()
-            return row
-        values: dict = {
-            "status": "FAILED",
-            "intended": intended,
-            "attempts": func.coalesce(L1ConnectionAssignment.attempts, 0) + attempts,
-            "last_error": last_error,
-            # The drive this failure records is over, so release the claim (issue #817).
-            "claimed_until": None,
-        }
-        if frozen_parks:
-            # Issue #1501: decided in this UPDATE's own statement.
-            values |= frozen_build_failure_values(L1ConnectionAssignment, values["attempts"])
-        if physical_connection_id:
-            # Filled only while the row records none.
-            values["physical_connection_id"] = func.coalesce(
-                L1ConnectionAssignment.physical_connection_id, _as_uuid(physical_connection_id)
-            )
-        row_id, status_read = row.id, row.status
-        result = await db.execute(
-            update(L1ConnectionAssignment)
-            .where(
-                L1ConnectionAssignment.id == row_id,
-                L1ConnectionAssignment.status == status_read,
-            )
-            .values(**values)
-            .execution_options(synchronize_session=False)
-        )
-        if (result.rowcount or 0) != 1:
-            # Issue #2008: the row moved since the read (only where no row lock is
-            # taken): nothing is written, and the row is answered as it stands.
-            await db.rollback()
-            logger.warning(
-                "Ignoring stale L1 %s failure for switch %s pair (%s, %s), reservation %s: "
-                "row %s is no longer %s (a concurrent writer won)",
-                "build" if intended == "ACTIVE" else "release",
-                switch_uuid,
-                ca,
-                cb,
-                res_uuid,
-                row_id,
-                status_read,
-            )
-            return (
-                await db.execute(
-                    select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == row_id)
+    # Issue #2029: at most LIVE_ROW_ROUNDS rounds; a round whose insert is refused by
+    # the one-live-row index reads the key again and writes on the winner.
+    for _round in range(LIVE_ROW_ROUNDS):
+        # Issue #2008: the row is read under its row lock and written by a compare-and-swap
+        # on the status it was read in (see the docstring).
+        result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
+        row = result.scalars().first()
+        if row is not None:
+            if row.status == "ACTIVE" and intended == "ACTIVE":
+                # The issue #412 guard, scoped to the direction it actually protects:
+                # a racing writer (manual retry, phase-4 reattempt, or a concurrent
+                # apply) proved this pair connects AFTER our failed BUILD attempt
+                # began, so this failure is stale information: never downgrade the
+                # winner (the #276/#318 CAS discipline). attempts and intended stay
+                # untouched by the refused write: an ACTIVE row is immutable to a
+                # stale connect-direction failure writer, and inflating attempts
+                # would push a healthy pair toward the retry cap for no reason.
+                #
+                # This does NOT extend to a RELEASE-direction failure (intended
+                # RELEASED): an ACTIVE row there is not a race, it is the normal,
+                # expected starting state of a disconnect that failed (the pair is
+                # still genuinely connected), and recording that as a retryable
+                # FAILED row is the entire point of issue #369. See
+                # pair_needs_release for the matching release-side idempotency gate.
+                logger.warning(
+                    "Ignoring stale L1 build failure for switch %s pair (%s, %s), "
+                    "reservation %s: row is ACTIVE (a concurrent writer won)",
+                    switch_uuid,
+                    ca,
+                    cb,
+                    res_uuid,
                 )
-            ).scalar_one_or_none()
-        await db.commit()
-        await db.refresh(row)
-        return row
+                # Nothing is written: end the transaction so the row lock is not held.
+                await db.commit()
+                return row
+            values: dict = {
+                "status": "FAILED",
+                "intended": intended,
+                "attempts": func.coalesce(L1ConnectionAssignment.attempts, 0) + attempts,
+                "last_error": last_error,
+                # The drive this failure records is over, so release the claim (issue #817).
+                "claimed_until": None,
+            }
+            if frozen_parks:
+                # Issue #1501: decided in this UPDATE's own statement.
+                values |= frozen_build_failure_values(L1ConnectionAssignment, values["attempts"])
+            if physical_connection_id:
+                # Filled only while the row records none.
+                values["physical_connection_id"] = func.coalesce(
+                    L1ConnectionAssignment.physical_connection_id, _as_uuid(physical_connection_id)
+                )
+            row_id, status_read = row.id, row.status
+            result = await db.execute(
+                update(L1ConnectionAssignment)
+                .where(
+                    L1ConnectionAssignment.id == row_id,
+                    L1ConnectionAssignment.status == status_read,
+                )
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            if (result.rowcount or 0) != 1:
+                # Issue #2008: the row moved since the read (only where no row lock is
+                # taken): nothing is written, and the row is answered as it stands.
+                await db.rollback()
+                logger.warning(
+                    "Ignoring stale L1 %s failure for switch %s pair (%s, %s), reservation %s: "
+                    "row %s is no longer %s (a concurrent writer won)",
+                    "build" if intended == "ACTIVE" else "release",
+                    switch_uuid,
+                    ca,
+                    cb,
+                    res_uuid,
+                    row_id,
+                    status_read,
+                )
+                return (
+                    await db.execute(
+                        select(L1ConnectionAssignment).where(L1ConnectionAssignment.id == row_id)
+                    )
+                ).scalar_one_or_none()
+            await db.commit()
+            await db.refresh(row)
+            return row
 
-    row = L1ConnectionAssignment(
-        reservation_id=res_uuid,
-        switch_device_id=switch_uuid,
-        port_a=ca,
-        port_b=cb,
-        physical_connection_id=_as_uuid(physical_connection_id) if physical_connection_id else None,
-        status="FAILED",
-        intended=intended,
-        attempts=attempts,
-        last_error=last_error,
-    )
-    if frozen_parks:
-        # Issue #1501: decided in this INSERT's own statement.
-        frozen_values = frozen_build_failure_values(
-            L1ConnectionAssignment, attempts, reservation_id=res_uuid
+        row = L1ConnectionAssignment(
+            reservation_id=res_uuid,
+            switch_device_id=switch_uuid,
+            port_a=ca,
+            port_b=cb,
+            physical_connection_id=(
+                _as_uuid(physical_connection_id) if physical_connection_id else None
+            ),
+            status="FAILED",
+            intended=intended,
+            attempts=attempts,
+            last_error=last_error,
         )
-        row.intended = frozen_values["intended"]
-        row.attempts = frozen_values["attempts"]
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    return row
+        if frozen_parks:
+            # Issue #1501: decided in this INSERT's own statement.
+            frozen_values = frozen_build_failure_values(
+                L1ConnectionAssignment, attempts, reservation_id=res_uuid
+            )
+            row.intended = frozen_values["intended"]
+            row.attempts = frozen_values["attempts"]
+        # Issue #2029: refused when another writer committed a live row of the key since
+        # the read above (two failure writes that waited on a row released meanwhile, or a
+        # connect's insert racing this one); the next round writes on that row.
+        if await insert_live_row(db, row, f"L1 failure row of switch {switch_uuid}"):
+            await db.refresh(row)
+            return row
+    raise LiveRowWriteRefused("L1 failure write lost to a concurrent writer on every round")
 
 
 async def park_stale_l1_build(

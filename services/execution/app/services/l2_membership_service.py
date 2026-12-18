@@ -32,6 +32,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
 from app.services.l1_assignment_service import get_wiring_state
+from app.services.ledger_live_key import (
+    LIVE_ROW_ROUNDS,
+    LiveRowWriteRefused,
+    insert_live_row,
+    lose_round_on_unique_refusal,
+)
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
@@ -104,15 +110,36 @@ JOIN_UNDO_PENDING_REMOVAL = (
 
 
 # Issue #2009, the route_service.KEY_PIN_ORDER shape for L2: the one order the live rows
-# of an L2 key (reservation, switch, port) are ranked in wherever a reader or a key-based
-# writer takes one of them. The membership index covers ACTIVE rows only (and per
-# allocation), so one key can hold an ACTIVE and a FAILED row, or two FAILED rows; this
-# order decides which one is meant: the ACTIVE row, then a FAILED row, then a row in any
-# other status, by an explicit rank rather than the string order of the status names;
-# rows of one rank oldest first by `created_at`, then by `id`, which is unique, so the
-# same row is taken on every run.
+# of one port (reservation, switch, port) are ranked in wherever a reader or a key-based
+# writer takes one of them. Since issue #2029 `uq_l2_live_per_res_switch_port_vlan` holds
+# each (reservation, switch, port, allocation) key to one live row, and migration 0030
+# settled the keys that held more; rows of one port on two allocations stay legal (the
+# owner's decision on #2029), and the writers keep one row per port as before, so a pick
+# meets more than one row only when two writers racing on one port named two
+# allocations. This order decides which one is meant: the ACTIVE row, then a FAILED row,
+# then a row in any other status, by an explicit rank rather than the string order of the
+# status names; rows of one rank oldest first by `created_at`, then by `id`, which is
+# unique, so the same row is taken on every run. A writer that names an allocation puts
+# the port's row on it first (`_allocation_first`).
 ROW_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=L2PortAssignment.status, else_=2)
 KEY_ROW_ORDER = (ROW_STATUS_RANK, L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
+
+# What one round of an L2 key writer answers when it lost to a concurrent writer of the
+# key (issue #2029): a unique index refused its insert, or its move of a row onto an
+# allocation. The session is rolled back and the writer goes round again.
+_ROUND_LOST = object()
+
+
+def _allocation_first(vlan_uuid: uuid.UUID | None) -> tuple:
+    """ORDER BY terms that put the port's row on allocation `vlan_uuid` before its rows
+    on other allocations (issue #2029); nothing when no allocation is given. The L2 key
+    of the one-live-row index includes the allocation, so a writer that names one
+    writes on that key's row when the port has one, and never moves another row of the
+    port onto it, which the index would refuse. With one live row per port, the order
+    is `KEY_ROW_ORDER` unchanged."""
+    if vlan_uuid is None:
+        return ()
+    return (L2PortAssignment.vlan_assignment_id != vlan_uuid,)
 
 
 def _owes_undo(model=L2PortAssignment):
@@ -260,6 +287,7 @@ async def _find_reusable_failed(
     reservation_id: uuid.UUID,
     switch_uuid: uuid.UUID,
     port: str,
+    prefer_allocation: uuid.UUID | None = None,
 ) -> L2PortAssignment | None:
     """This reservation's non-RELEASED (FAILED) membership row for a port, if any.
 
@@ -268,7 +296,10 @@ async def _find_reusable_failed(
     switch, port), NOT vlan_assignment_id: a re-save can reallocate the fabric's VLAN
     number, so the failed row's stored allocation may differ from the current one; the
     membership identity a reservation owns is the physical (switch, port). Of two
-    FAILED rows the first in `KEY_ROW_ORDER`, the oldest (issue #2009).
+    FAILED rows the first in `KEY_ROW_ORDER`, the oldest (issue #2009). Issue #2029:
+    given `prefer_allocation`, a FAILED row on that allocation comes first
+    (`_allocation_first`), so the flip or park that names it writes that row in place
+    instead of moving another row of the port onto it.
     """
     result = await db.execute(
         select(L2PortAssignment)
@@ -278,7 +309,7 @@ async def _find_reusable_failed(
             L2PortAssignment.port == port,
             L2PortAssignment.status == "FAILED",
         )
-        .order_by(*KEY_ROW_ORDER)
+        .order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER)
     )
     return result.scalars().first()
 
@@ -378,11 +409,57 @@ async def record_l2_membership_active(
     this join's add at once, its live-holder check first. An undo that answers False,
     or ends by any exception (a BaseException, the class name only), logs
     `l2_frozen_join_undo_failed`; the exception goes on, and the row is unchanged.
+
+    Issue #2029: the key of the one-live-row index (`uq_l2_live_per_res_switch_port_vlan`,
+    WIRE-LEDGER-3) is (reservation, switch, port, allocation). The FAILED row the flip and
+    the frozen park take is this allocation's when the port has one (`_allocation_first`),
+    so neither moves another row of the port onto an allocation that already has one. A
+    write of this call that a unique index refuses (the ACTIVE insert, the frozen park's
+    insert, the flip, or the frozen park's move onto this allocation, refused because
+    another writer committed a live row of the key since this call's reads) rolls the
+    session back, the other reservations' rows parked above with it, and the call goes
+    round again, a lost round, against the key as it now stands: an ACTIVE winner is
+    returned by the existing-ACTIVE short-circuit, a FAILED winner is flipped ACTIVE by
+    the compare-and-swap, and on a frozen reservation it is parked. At most
+    `LIVE_ROW_ROUNDS` rounds; then `LiveRowWriteRefused` is raised, nothing written. A
+    round that reaches the undo of a lost join, or of a frozen join left beside a parked
+    row, ends the call, so no undo runs twice. Before #2029 a refused ACTIVE insert
+    answered the pair's ACTIVE row, None when the winner was a FAILED row of the key, and
+    the join was then recorded nowhere.
     """
     res_uuid = _as_uuid(reservation_id)
     vlan_uuid = _as_uuid(vlan_assignment_id)
     switch_uuid = _as_uuid(switch_device_id)
+    for _round in range(LIVE_ROW_ROUNDS):
+        row = await _record_l2_membership_active_once(
+            db,
+            res_uuid,
+            vlan_uuid,
+            switch_uuid,
+            port,
+            row_id=row_id,
+            claims=claims,
+            undo_lost_join=undo_lost_join,
+        )
+        if row is not _ROUND_LOST:
+            return row
+    raise LiveRowWriteRefused("L2 join write lost to a concurrent writer on every round")
 
+
+async def _record_l2_membership_active_once(
+    db: AsyncSession,
+    res_uuid: uuid.UUID,
+    vlan_uuid: uuid.UUID,
+    switch_uuid: uuid.UUID,
+    port: str,
+    *,
+    row_id: uuid.UUID | None,
+    claims: WiringRowClaims | None,
+    undo_lost_join: Callable[[], Awaitable[bool]] | None,
+) -> L2PortAssignment | None | object:
+    """One round of `record_l2_membership_active` (see its docstring): the row it
+    answers, or `_ROUND_LOST` when a write lost to a concurrent writer of the key and the
+    session was rolled back (issue #2029)."""
     existing = await _find_active(db, switch_uuid, port, vlan_uuid)
     if existing is not None:
         return existing
@@ -466,7 +543,9 @@ async def record_l2_membership_active(
     if state is not None and state.frozen:
         # Issue #1413: why this join's allocation is not recorded, when it is not.
         left_action = None
-        row = await _find_reusable_failed(db, res_uuid, switch_uuid, port)
+        row = await _find_reusable_failed(
+            db, res_uuid, switch_uuid, port, prefer_allocation=vlan_uuid
+        )
         if row is not None:
             # Overwrite the allocation with the one the successful join actually used,
             # so the pending remove drives the real fabric VLAN. Issue #1413: one UPDATE
@@ -474,22 +553,28 @@ async def record_l2_membership_active(
             # known to have landed on its own number (a lost join's owed removal, or an
             # earlier frozen join): that number has no other row to clean the port out
             # of it, so that row is left as it is.
-            result = await db.execute(
-                update(L2PortAssignment)
-                .where(
-                    L2PortAssignment.id == row.id,
-                    L2PortAssignment.status == "FAILED",
-                    ~_landed_add_pending_removal(),
+            try:
+                result = await db.execute(
+                    update(L2PortAssignment)
+                    .where(
+                        L2PortAssignment.id == row.id,
+                        L2PortAssignment.status == "FAILED",
+                        ~_landed_add_pending_removal(),
+                    )
+                    .values(
+                        intended="RELEASED",
+                        vlan_assignment_id=vlan_uuid,
+                        last_error=FROZEN_JOIN_PENDING_REMOVAL,
+                        # This write finalizes the row for the release channel (#817).
+                        claimed_until=None,
+                    )
+                    .execution_options(synchronize_session=False)
                 )
-                .values(
-                    intended="RELEASED",
-                    vlan_assignment_id=vlan_uuid,
-                    last_error=FROZEN_JOIN_PENDING_REMOVAL,
-                    # This write finalizes the row for the release channel (issue #817).
-                    claimed_until=None,
-                )
-                .execution_options(synchronize_session=False)
-            )
+            except IntegrityError as exc:
+                # Issue #2029: the move onto this allocation lost to a live row of that
+                # key committed since the read; the next round parks that row.
+                await lose_round_on_unique_refusal(db, exc)
+                return _ROUND_LOST
             if (result.rowcount or 0) == 0:
                 # The row is parked for a landed add, or moved since it was read:
                 # re-read this reservation's row for the port (no write follows on
@@ -535,8 +620,12 @@ async def record_l2_membership_active(
                 attempts=0,
                 last_error=FROZEN_JOIN_PENDING_REMOVAL,
             )
-            db.add(row)
-        await db.commit()
+            # Issue #2029: refused when another writer committed a live row of the key
+            # since the reads above; the next round parks that row.
+            if not await insert_live_row(db, row, f"L2 frozen park row of switch {switch_uuid}"):
+                return _ROUND_LOST
+        else:
+            await db.commit()
         await db.refresh(row)
         if left_action is None:
             logger.warning(
@@ -644,27 +733,37 @@ async def record_l2_membership_active(
             raise
         return await _fail(undone)
 
-    reusable = await _find_reusable_failed(db, res_uuid, switch_uuid, port)
+    reusable = await _find_reusable_failed(
+        db, res_uuid, switch_uuid, port, prefer_allocation=vlan_uuid
+    )
     if reusable is not None:
         reusable_id = reusable.id
-        result = await db.execute(
-            update(L2PortAssignment)
-            .where(
-                L2PortAssignment.id == reusable_id,
-                L2PortAssignment.status == "FAILED",
-                # Issue #1413: never move a row off the number it still owes a removal from.
-                ~_owes_undo(),
+        try:
+            result = await db.execute(
+                update(L2PortAssignment)
+                .where(
+                    L2PortAssignment.id == reusable_id,
+                    L2PortAssignment.status == "FAILED",
+                    # Issue #1413: never move a row off the number it still owes a
+                    # removal from.
+                    ~_owes_undo(),
+                )
+                .values(
+                    status="ACTIVE",
+                    intended="ACTIVE",
+                    vlan_assignment_id=vlan_uuid,
+                    last_error=None,
+                    released_at=None,
+                    # The row is settled ACTIVE, so it holds no drive claim (issue #817).
+                    claimed_until=None,
+                )
             )
-            .values(
-                status="ACTIVE",
-                intended="ACTIVE",
-                vlan_assignment_id=vlan_uuid,
-                last_error=None,
-                released_at=None,
-                # The row is settled ACTIVE, so it holds no drive claim (issue #817).
-                claimed_until=None,
-            )
-        )
+        except IntegrityError as exc:
+            # Issue #2029: the flip lost to a live row of this key (or to another
+            # reservation's ACTIVE row on the allocation) committed since the reads
+            # above; the next round returns or flips that row.
+            await lose_round_on_unique_refusal(db, exc)
+            return _ROUND_LOST
         if result.rowcount == 0:
             # A concurrent writer (the consumer apply and either retry channel all
             # reach this function) flipped or released the row between our SELECT and
@@ -701,12 +800,11 @@ async def record_l2_membership_active(
         status="ACTIVE",
         intended="ACTIVE",
     )
-    db.add(row)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        return await _find_active(db, switch_uuid, port, vlan_uuid)
+    # Refused when a concurrent join recorded this allocation's membership first, or
+    # when another writer committed a live row of this key since the reads above (issue
+    # #2029); the next round returns an ACTIVE winner and flips a FAILED one.
+    if not await insert_live_row(db, row, f"L2 join row of switch {switch_uuid}"):
+        return _ROUND_LOST
     await db.refresh(row)
     logger.info(
         "Recorded ACTIVE L2 membership for switch %s port %s, reservation %s",
@@ -758,10 +856,11 @@ async def release_l2_membership(
     Issue #2009: of the rows those filters admit, the first in `KEY_ROW_ORDER` (the ACTIVE
     row, then the oldest), and only that row is locked (`LIMIT 1`).
 
-    `row_id` (issue #2092) is the row the caller checked: given, only that row of the key
-    is admitted, so on a key holding two live rows (issue #2029) the write never lands on
-    the other one, which the caller did not check and another pass may hold a claim on.
-    None means not given, and the key's order picks the row as above.
+    `row_id` (issue #2092) is the row the caller checked: given, only that row of the port
+    is admitted, so on a port holding two live rows (since #2029 only on two allocations)
+    the write never lands on the other one, which the caller did not check and another
+    pass may hold a claim on. None means not given, and the key's order picks the row as
+    above.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -862,16 +961,46 @@ async def _record_l2_failed_for_row(
         values["vlan_assignment_id"] = vlan_uuid
     if claims is None or row_id not in claims.held:
         values = direction_guarded_values(L2PortAssignment, values, intended)
-    result = await db.execute(
-        update(L2PortAssignment)
-        .where(
-            L2PortAssignment.id == row_id,
-            L2PortAssignment.status == expected_status,
-            *claim_write_clauses(L2PortAssignment, row_id, claims),
+    try:
+        result = await db.execute(
+            update(L2PortAssignment)
+            .where(
+                L2PortAssignment.id == row_id,
+                L2PortAssignment.status == expected_status,
+                *claim_write_clauses(L2PortAssignment, row_id, claims),
+            )
+            .values(**values)
+            .returning(L2PortAssignment.intended)
         )
-        .values(**values)
-        .returning(L2PortAssignment.intended)
-    )
+    except IntegrityError as exc:
+        # Issue #2029: the move onto `vlan_uuid` is refused because the port already has
+        # a live row of this reservation on that allocation (the one-live-row index).
+        # The failure is written on this row as it stands, its allocation kept: a later
+        # pass re-resolves the allocation, and the row is never merged into the other.
+        await lose_round_on_unique_refusal(db, exc)
+        logger.warning(
+            "L2 failure of switch %s port %s, reservation %s written on row %s without "
+            "moving it onto allocation %s, which another live row of the port holds",
+            switch_uuid,
+            port,
+            res_uuid,
+            row_id,
+            vlan_uuid,
+            extra={"action": "l2_failure_kept_allocation"},
+        )
+        return await _record_l2_failed_for_row(
+            db,
+            row_id,
+            expected_status,
+            res_uuid=res_uuid,
+            switch_uuid=switch_uuid,
+            port=port,
+            attempts=attempts,
+            last_error=last_error,
+            vlan_uuid=None,
+            intended=intended,
+            claims=claims,
+        )
     found = result.first()
     if found is not None and found[0] != intended:
         # The direction is not admitted (issue #1496): every value was written back
@@ -1004,6 +1133,20 @@ async def record_l2_failed(
     attempts added in the statement; under the lock it matches, and where no row lock is
     taken (SQLite) a row that moved since the read is not written, the stale writer is
     logged, and the row is answered as it stands.
+
+    Issue #2029: the key of the one-live-row index (`uq_l2_live_per_res_switch_port_vlan`,
+    WIRE-LEDGER-3) is (reservation, switch, port, allocation). The key path takes the
+    port's row on this failure's allocation first when the port has one
+    (`_allocation_first`), so it never moves another row of the port onto an allocation
+    that already has one. Its insert, or its move onto the allocation, is refused when
+    another writer committed a live row of that key after the read (two failure writes
+    that waited on a row released meanwhile both read no row); the session is rolled
+    back and the write runs again from the read, a lost round, which writes the failure
+    on the winner. At most `LIVE_ROW_ROUNDS` rounds; then `LiveRowWriteRefused` is
+    raised, nothing written. On the `row_id` path a move the index refuses (the port
+    already holds a live row of this reservation on `vlan_assignment_id`) is not retried:
+    the failure is written on the row with its own allocation kept, and one WARNING line
+    with the action `l2_failure_kept_allocation` says so.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1032,132 +1175,145 @@ async def record_l2_failed(
     # (a nil allocation has no VLAN number a removal could drive, checked per branch).
     build_parks = intended == "ACTIVE" and is_retryable_failure(last_error)
 
-    result = await db.execute(
-        select(L2PortAssignment)
-        .where(
-            L2PortAssignment.reservation_id == res_uuid,
-            L2PortAssignment.switch_device_id == switch_uuid,
-            L2PortAssignment.port == port,
-            L2PortAssignment.status != "RELEASED",
-        )
-        # Issue #1413: read under the row lock (nothing on SQLite). A writer holding it
-        # (a release) commits first; under READ COMMITTED this read then re-checks
-        # `status != RELEASED` on the row as committed, so a row released meanwhile is
-        # not loaded and rewritten by the ORM update below: the INSERT branch records
-        # this failure on a fresh row instead. Issue #2009: the key's first live row in
-        # KEY_ROW_ORDER, and only that row locked.
-        .order_by(*KEY_ROW_ORDER)
-        .limit(1)
-        .with_for_update()
-    )
-    row = result.scalars().first()
-    if row is not None:
-        if row.status == "ACTIVE" and intended == "ACTIVE":
-            logger.warning(
-                "Ignoring stale L2 build failure for switch %s port %s, reservation %s: "
-                "row is ACTIVE (a concurrent writer won)",
-                switch_uuid,
-                port,
-                res_uuid,
-            )
-            # Nothing is written: end the transaction so the row lock is not held.
-            await db.commit()
-            return row
-        # Issue #1413: judged on the row as read, before the writes below.
-        landed_add = (
-            row.status == "FAILED"
-            and row.intended == "RELEASED"
-            and row.last_error in _LANDED_ADD_REASONS
-        )
-        if landed_add and intended == "ACTIVE":
-            # Issue #1413: a build failure never moves a row off the number an add is
-            # known to have landed on (a lost join's owed removal, or a frozen join);
-            # the row is left as it is.
-            logger.warning(
-                "Ignoring L2 build failure for switch %s port %s, reservation %s: the "
-                "row is parked for the removal of an add that landed on its number",
-                switch_uuid,
-                port,
-                res_uuid,
-            )
-            await db.commit()
-            return row
-        # A failed removal of such a row keeps its reason, so the own-number rules still
-        # apply to it, unless the failure is a pinned non-retryable one (a deleted
-        # switch, a broken driver package): that reason is recorded, so the tick stops
-        # selecting a row it cannot drive.
-        keeps_reason = landed_add and is_retryable_failure(last_error)
-        frozen_parks = build_parks and (vlan_uuid or row.vlan_assignment_id) not in (None, _NIL)
-        values: dict = {
-            "status": "FAILED",
-            "intended": intended,
-            "attempts": func.coalesce(L2PortAssignment.attempts, 0) + attempts,
-            # The drive this failure records is over, so release the claim (issue #817).
-            "claimed_until": None,
-        }
-        if frozen_parks:
-            # Issue #1501: decided in this UPDATE's own statement.
-            values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
-        # Issue #1413: keeps_reason above (the build-direction case returned there).
-        if not keeps_reason:
-            values["last_error"] = last_error
-        if vlan_uuid is not None:
-            values["vlan_assignment_id"] = vlan_uuid
-        # Issue #2008: one UPDATE matching the row's id and the status it was read in.
-        # Under the row lock it matches; where no row lock is taken (SQLite) a row that
-        # moved since the read is not written and is answered as it stands.
-        row_id, status_read = row.id, row.status
+    # Issue #2029: at most LIVE_ROW_ROUNDS rounds; a round whose write a unique index
+    # refuses reads the key again and writes on the winner.
+    for _round in range(LIVE_ROW_ROUNDS):
         result = await db.execute(
-            update(L2PortAssignment)
-            .where(L2PortAssignment.id == row_id, L2PortAssignment.status == status_read)
-            .values(**values)
-            .execution_options(synchronize_session=False)
-        )
-        if (result.rowcount or 0) != 1:
-            await db.rollback()
-            logger.warning(
-                "Ignoring stale L2 %s failure for switch %s port %s, reservation %s: "
-                "row %s is no longer %s (a concurrent writer won)",
-                "build" if intended == "ACTIVE" else "release",
-                switch_uuid,
-                port,
-                res_uuid,
-                row_id,
-                status_read,
+            select(L2PortAssignment)
+            .where(
+                L2PortAssignment.reservation_id == res_uuid,
+                L2PortAssignment.switch_device_id == switch_uuid,
+                L2PortAssignment.port == port,
+                L2PortAssignment.status != "RELEASED",
             )
-            return (
-                await db.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
-            ).scalar_one_or_none()
-        await db.commit()
-        await db.refresh(row)
-        if keeps_reason:
-            _log_landed_add_reason_kept(row, last_error)
-        return row
-
-    row = L2PortAssignment(
-        reservation_id=res_uuid,
-        # A build that never resolved an allocation still needs a non-null column; the
-        # nil UUID is a harmless placeholder for such a row (it is FAILED and drives no
-        # allocation lifecycle). A resolved allocation always overwrites it.
-        vlan_assignment_id=vlan_uuid if vlan_uuid is not None else uuid.UUID(int=0),
-        switch_device_id=switch_uuid,
-        port=port,
-        status="FAILED",
-        intended=intended,
-        attempts=attempts,
-        last_error=last_error,
-    )
-    if build_parks and vlan_uuid not in (None, _NIL):
-        # Issue #1501: decided in this INSERT's own statement.
-        frozen_values = frozen_build_failure_values(
-            L2PortAssignment, attempts, reservation_id=res_uuid
+            # Issue #1413: read under the row lock (nothing on SQLite). A writer holding it
+            # (a release) commits first; under READ COMMITTED this read then re-checks
+            # `status != RELEASED` on the row as committed, so a row released meanwhile is
+            # not loaded and rewritten by the ORM update below: the INSERT branch records
+            # this failure on a fresh row instead. Issue #2009: the key's first live row in
+            # KEY_ROW_ORDER, and only that row locked. Issue #2029: the row on this
+            # failure's allocation first, when the port has one (`_allocation_first`).
+            .order_by(*_allocation_first(vlan_uuid), *KEY_ROW_ORDER)
+            .limit(1)
+            .with_for_update()
         )
-        row.intended = frozen_values["intended"]
-        row.attempts = frozen_values["attempts"]
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    return row
+        row = result.scalars().first()
+        if row is not None:
+            if row.status == "ACTIVE" and intended == "ACTIVE":
+                logger.warning(
+                    "Ignoring stale L2 build failure for switch %s port %s, reservation %s: "
+                    "row is ACTIVE (a concurrent writer won)",
+                    switch_uuid,
+                    port,
+                    res_uuid,
+                )
+                # Nothing is written: end the transaction so the row lock is not held.
+                await db.commit()
+                return row
+            # Issue #1413: judged on the row as read, before the writes below.
+            landed_add = (
+                row.status == "FAILED"
+                and row.intended == "RELEASED"
+                and row.last_error in _LANDED_ADD_REASONS
+            )
+            if landed_add and intended == "ACTIVE":
+                # Issue #1413: a build failure never moves a row off the number an add is
+                # known to have landed on (a lost join's owed removal, or a frozen join);
+                # the row is left as it is.
+                logger.warning(
+                    "Ignoring L2 build failure for switch %s port %s, reservation %s: the "
+                    "row is parked for the removal of an add that landed on its number",
+                    switch_uuid,
+                    port,
+                    res_uuid,
+                )
+                await db.commit()
+                return row
+            # A failed removal of such a row keeps its reason, so the own-number rules still
+            # apply to it, unless the failure is a pinned non-retryable one (a deleted
+            # switch, a broken driver package): that reason is recorded, so the tick stops
+            # selecting a row it cannot drive.
+            keeps_reason = landed_add and is_retryable_failure(last_error)
+            frozen_parks = build_parks and (vlan_uuid or row.vlan_assignment_id) not in (None, _NIL)
+            values: dict = {
+                "status": "FAILED",
+                "intended": intended,
+                "attempts": func.coalesce(L2PortAssignment.attempts, 0) + attempts,
+                # The drive this failure records is over, so release the claim (issue #817).
+                "claimed_until": None,
+            }
+            if frozen_parks:
+                # Issue #1501: decided in this UPDATE's own statement.
+                values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
+            # Issue #1413: keeps_reason above (the build-direction case returned there).
+            if not keeps_reason:
+                values["last_error"] = last_error
+            if vlan_uuid is not None:
+                values["vlan_assignment_id"] = vlan_uuid
+            # Issue #2008: one UPDATE matching the row's id and the status it was read in.
+            # Under the row lock it matches; where no row lock is taken (SQLite) a row that
+            # moved since the read is not written and is answered as it stands.
+            row_id, status_read = row.id, row.status
+            try:
+                result = await db.execute(
+                    update(L2PortAssignment)
+                    .where(L2PortAssignment.id == row_id, L2PortAssignment.status == status_read)
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
+            except IntegrityError as exc:
+                # Issue #2029: the move onto this failure's allocation lost to a live row of
+                # that key committed since the read; the next round writes on that row.
+                await lose_round_on_unique_refusal(db, exc)
+                continue
+            if (result.rowcount or 0) != 1:
+                await db.rollback()
+                logger.warning(
+                    "Ignoring stale L2 %s failure for switch %s port %s, reservation %s: "
+                    "row %s is no longer %s (a concurrent writer won)",
+                    "build" if intended == "ACTIVE" else "release",
+                    switch_uuid,
+                    port,
+                    res_uuid,
+                    row_id,
+                    status_read,
+                )
+                return (
+                    await db.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
+                ).scalar_one_or_none()
+            await db.commit()
+            await db.refresh(row)
+            if keeps_reason:
+                _log_landed_add_reason_kept(row, last_error)
+            return row
+
+        row = L2PortAssignment(
+            reservation_id=res_uuid,
+            # A build that never resolved an allocation still needs a non-null column; the
+            # nil UUID is a harmless placeholder for such a row (it is FAILED and drives no
+            # allocation lifecycle). A resolved allocation always overwrites it.
+            vlan_assignment_id=vlan_uuid if vlan_uuid is not None else uuid.UUID(int=0),
+            switch_device_id=switch_uuid,
+            port=port,
+            status="FAILED",
+            intended=intended,
+            attempts=attempts,
+            last_error=last_error,
+        )
+        if build_parks and vlan_uuid not in (None, _NIL):
+            # Issue #1501: decided in this INSERT's own statement.
+            frozen_values = frozen_build_failure_values(
+                L2PortAssignment, attempts, reservation_id=res_uuid
+            )
+            row.intended = frozen_values["intended"]
+            row.attempts = frozen_values["attempts"]
+        # Issue #2029: refused when another writer committed a live row of the key since
+        # the read above (two failure writes that waited on a row released meanwhile, or a
+        # join's insert racing this one); the next round writes on that row.
+        if await insert_live_row(db, row, f"L2 failure row of switch {switch_uuid}"):
+            await db.refresh(row)
+            return row
+    raise LiveRowWriteRefused("L2 failure write lost to a concurrent writer on every round")
 
 
 async def park_stale_l2_build(

@@ -47,6 +47,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from tests._ledger_live_key_index import drop_live_key_indexes
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -929,7 +930,9 @@ async def test_a_failed_build_twinned_by_an_active_row_of_its_key_is_left_alone(
     the ACTIVE row, and does not park the twin. The removal is made to fail here; a
     successful removal on L1 is
     test_l1_teardown_of_an_active_row_with_a_failed_twin_releases_it_and_goes_on
-    in test_nats_consumer_ledger_teardown.py."""
+    in test_nats_consumer_ledger_teardown.py. Since #2029 the one-live-row index
+    refuses the twin, so it is seeded below the guard (tests/_ledger_live_key_index.py)."""
+    await drop_live_key_indexes(test_engine)
     allocation = await _allocation() if layer == "l2" else None
     await _seed(layer, "ACTIVE", "ACTIVE", allocation=allocation, attempts=0, last_error=None)
     twin = await _seed(layer, "FAILED", "ACTIVE", allocation=allocation)

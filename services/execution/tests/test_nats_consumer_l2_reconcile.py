@@ -42,6 +42,7 @@ from tests._driver_audit import (
     read_runs,
     run_input_params,
 )
+from tests._ledger_live_key_index import drop_live_key_indexes
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -1302,8 +1303,10 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(recorder_
 
 # --- an L2 key holding an ACTIVE and a FAILED row (issue #2009) ---
 #
-# The membership index covers ACTIVE rows only, so one (reservation, switch, port) key can
-# hold an ACTIVE membership and a FAILED leave beside it on the same allocation. Each case
+# Before #2029 the membership index covered ACTIVE rows only, so one (reservation,
+# switch, port) key could hold an ACTIVE membership and a FAILED leave beside it on the
+# same allocation; since #2029 the one-live-row index refuses that, so the layout is
+# seeded below the guard (tests/_ledger_live_key_index.py). Each case
 # runs with each row written first (the FAILED one also older with the smaller id), so no
 # answer can come from the order the rows were written in.
 
@@ -1311,6 +1314,7 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(recorder_
 async def _seed_active_and_failed_leave(active_first):
     from datetime import datetime, timedelta, timezone
 
+    await drop_live_key_indexes(test_engine)
     va = await _seed_alloc()
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     low = uuid.UUID("00000000-0000-4000-8000-000000000001")
@@ -1368,3 +1372,43 @@ async def test_a_reconcile_dropping_a_port_beside_a_failed_leave_records_the_act
     expected = ("FAILED", "RELEASED") if remove_fails else ("RELEASED", "RELEASED")
     assert (status, intended) == expected
     assert await _l2_row(ids["failed"]) == before
+
+
+async def test_a_join_racing_another_replicas_failed_join_leaves_one_row():
+    """Issue #2029 through the consumer's real reconcile: this replica's join of the
+    port succeeds while another replica's join of the same port on the same allocation
+    failed, and the other's failure write by key commits between this join's reads and
+    its insert. Before #2029 both rows landed (the membership index covers ACTIVE rows
+    only): an ACTIVE row and a FAILED build of one key. Now the join's insert is refused
+    by the one-live-row index and its lost round flips the other replica's FAILED row
+    ACTIVE, its attempts kept: one live row for the key."""
+    from app.services import l2_membership_service as l2svc
+    from app.services.l2_membership_service import record_l2_failed
+
+    real_insert = l2svc.insert_live_row
+    raced = []
+
+    async def insert_after_the_other_replica(db, row, what):
+        if not raced:
+            raced.append(row.status)
+            async with TestSessionLocal() as other:
+                await record_l2_failed(
+                    other,
+                    RES_ID,
+                    row.vlan_assignment_id,
+                    SW_L2,
+                    "0/0/1",
+                    1,
+                    "boom",
+                    intended="ACTIVE",
+                )
+        return await real_insert(db, row, what)
+
+    with patch.object(l2svc, "insert_live_row", new=insert_after_the_other_replica):
+        calls = await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")])
+    assert raced == ["ACTIVE"], "the join reached its insert"
+    assert [(a, p) for a, p, _v in calls if a == "add_to_vlan"] == [("add_to_vlan", "0/0/1")]
+    rows = await _l2_rows()
+    assert [(r.status, r.intended, r.attempts, r.last_error) for r in rows] == [
+        ("ACTIVE", "ACTIVE", 1, None)
+    ]

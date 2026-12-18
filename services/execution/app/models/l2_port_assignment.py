@@ -24,6 +24,29 @@ _active_l2_unique = Index(
     postgresql_where=text("status = 'ACTIVE'"),
 )
 
+# Partial-unique index (issue #2029, WIRE-LEDGER-3): at most one live row, one that is
+# not RELEASED, per L2 key (reservation, switch, port, VLAN allocation). The allocation
+# is part of the key by the owner's decision: a port may hold one live row per
+# allocation, and only a second live row on the same allocation is refused. RELEASED
+# rows are the audit trail and never block a new row. An insert, or a write that moves
+# a row onto an allocation, that loses a race to another writer's live row of the key
+# is refused (SQLSTATE 23505), and the writers in l2_membership_service roll back and
+# write on the winner instead. It sits beside `uq_l2_active_per_switch_port_vlan`,
+# which spans reservations and which it does not imply. Migration 0030 settles keys
+# that held more than one live row before it builds this index. Declared here (not
+# only in the migration) so Base.metadata.create_all builds it for a fresh install and
+# for the SQLite unit-test DB.
+_live_l2_unique = Index(
+    "uq_l2_live_per_res_switch_port_vlan",
+    "reservation_id",
+    "switch_device_id",
+    "port",
+    "vlan_assignment_id",
+    unique=True,
+    sqlite_where=text("status <> 'RELEASED'"),
+    postgresql_where=text("status <> 'RELEASED'"),
+)
+
 # Partial index for the future retry sweep's per-tick candidate query, mirroring
 # ix_l1_connection_assignments_failed_created_at (issue #390 pattern): FAILED-only,
 # ordered by created_at, so the sweep is an index scan rather than a sequential scan
@@ -86,9 +109,15 @@ class L2PortAssignment(Base):
 
     __tablename__ = "l2_port_assignments"
     __table_args__ = (
-        (_active_l2_unique, _failed_l2_created_at, _unreleased_l2_reservation, {"schema": _schema})
+        (
+            _active_l2_unique,
+            _live_l2_unique,
+            _failed_l2_created_at,
+            _unreleased_l2_reservation,
+            {"schema": _schema},
+        )
         if _schema
-        else (_active_l2_unique, _failed_l2_created_at, _unreleased_l2_reservation)
+        else (_active_l2_unique, _live_l2_unique, _failed_l2_created_at, _unreleased_l2_reservation)
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

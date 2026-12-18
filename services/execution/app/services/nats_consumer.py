@@ -6452,12 +6452,15 @@ async def _teardown_ledger_rows(
     # stale settlement relies on. Pinned-reason rows are left as they are, as in the
     # reconcile's stale settlement (WIRE-STALE-1): an unresolvable hop keyed on raw hop
     # endpoints, or a switch whose driver package cannot load (#1199); neither can be
-    # driven. FAILED intended-RELEASED rows are already release-direction work. A pair
-    # that also has an ACTIVE row is not parked: the skip only stops the FAILED twin
-    # from being parked. Such a twin (only a concurrent-insert race creates one) is left
-    # as it is: the ACTIVE row's own release_l1_connection takes the key's first row in
-    # KEY_ROW_ORDER, the ACTIVE row (issue #2009). A row a retry pass holds a live
-    # claim on is left as it is (the holder's own record settles it, as before #1501):
+    # driven. FAILED intended-RELEASED rows are already release-direction work. A row
+    # whose key is in the ACTIVE list read above is not parked. Before issue #2029 that
+    # was the FAILED twin of an ACTIVE row of one key, which only a concurrent-insert
+    # race created; since #2029 a key holds at most one live row
+    # (`uq_l1_live_per_res_switch_pair`), so the skip meets only a row written between
+    # the two reads after the ACTIVE row left ACTIVE (a build failure written by key after
+    # the freeze is a pending release instead, WIRE-LEDGER-17, which is not parked
+    # anyway). A row a retry pass holds a live claim on is left as it is (the holder's
+    # own record settles it, as before #1501):
     # the park runs only inside write_guard with an empty claim ledger, which locks the
     # row only while it is unclaimed, so a claim taken after the read is respected too.
     # Issue #1814: the park leaves the row held (`hold`) until this pass's release or

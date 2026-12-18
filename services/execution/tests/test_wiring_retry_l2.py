@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import FirstAttemptFails, failed_attempt_lines, no_retry_backoff
+from tests._ledger_live_key_index import drop_live_key_indexes
 from tests._port_clearance import cleared
 from tests._upstream_stub import StubUpstreamReader, always
 
@@ -1625,9 +1626,12 @@ async def test_the_settlement_releases_the_row_it_checked_not_the_keys_first():
     the same allocation: the older one under another pass's live claim, the newer one
     the row the pass checked. With the number held live on the port, the settlement
     releases the newer row by its id; the older row, first in the key's order, keeps
-    every value, its claim included. Fails when the release picks by key alone."""
+    every value, its claim included. Fails when the release picks by key alone. Since
+    #2029 the one-live-row index refuses that key, so it is seeded below the guard
+    (tests/_ledger_live_key_index.py)."""
     from app.services.l2_membership_service import settle_removal_if_number_held
 
+    await drop_live_key_indexes(test_engine)
     released, released_vlan = await _seed_released_alloc()
     older = await _teardown_row("lost_join", released)
     claim = _stamp(3)
@@ -2732,8 +2736,8 @@ def _row_moves_after_read(change):
 
     real = l2_membership_service._find_reusable_failed
 
-    async def _read_then_move(db, res, sw, port):
-        row = await real(db, res, sw, port)
+    async def _read_then_move(db, res, sw, port, prefer_allocation=None):
+        row = await real(db, res, sw, port, prefer_allocation)
         async with TestSessionLocal() as s:
             await change(s, await s.get(L2PortAssignment, row.id))
             await s.commit()

@@ -30,7 +30,9 @@ key takes the same row on every run, by `KEY_ROW_ORDER` (the ACTIVE row, then th
 FAILED row, then the smaller id). The layouts of tests/test_wiring_ledger_key_rows.py run
 on the real tables, where an unordered SELECT answers in whatever order the plan chooses:
 the release gates, the failure writes by key, the L2 release by key (ORDER BY, LIMIT 1,
-FOR UPDATE), and a build over two FAILED rows.
+FOR UPDATE), and a build over two FAILED rows. Since #2029 the execution schema holds
+each L1 and L2 key to one live row, so these layouts run below the guard, in a scratch
+schema of their own whose one-live-row indexes are dropped (`below_the_guard`).
 
 Issue #2026. Invariant: a successful L1 connect supersedes another reservation's row on
 the pair (WIRE-LEDGER-11) only while that row is still ACTIVE, the state the connect read
@@ -69,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -83,6 +86,8 @@ from app.services import route_service as l3
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._ledger_live_key_index import drop_live_key_indexes
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -112,8 +117,8 @@ T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 LATER = T0 + timedelta(minutes=1)
 
 
-def _engine(application_name: str | None = None):
-    settings = {"search_path": EXECUTION_SCHEMA, "lock_timeout": LOCK_TIMEOUT}
+def _engine(application_name: str | None = None, schema: str = EXECUTION_SCHEMA):
+    settings = {"search_path": schema, "lock_timeout": LOCK_TIMEOUT}
     if application_name is not None:
         settings["application_name"] = application_name
     return create_async_engine(PG_DSN, connect_args={"server_settings": settings})
@@ -218,9 +223,10 @@ class _Ledger:
         self.model = MODELS[layer]
         self.res, self.sw = uuid.uuid4(), uuid.uuid4()
         self.foreign_res, self.foreign_sw = uuid.uuid4(), uuid.uuid4()
-        # L3: a key holds one live pin (issue #2007), so a FAILED foreign pin goes on a
-        # key of its own, still another reservation on the switch, or the reservation on
-        # another switch; the cleanup reaches both through `res` and `sw`.
+        # A key holds one live row on every ledger (L3: issue #2007; L1 and L2: issue
+        # #2029), so a FAILED foreign row goes on a key of its own, still another
+        # reservation on the switch, or the reservation on another switch; the cleanup
+        # reaches both through `res` and `sw`.
         self.third_res, self.third_sw = uuid.uuid4(), uuid.uuid4()
         self.va: uuid.UUID | None = None
         self.ids: dict[str, uuid.UUID] = {}
@@ -284,7 +290,7 @@ class _Ledger:
         for res, sw in ((self.foreign_res, self.sw), (self.res, self.foreign_sw)):
             for status in ("ACTIVE", "FAILED"):
                 va = foreign_va if self.layer == "l2" and res == self.foreign_res else None
-                if self.layer == "l3" and status == "FAILED":
+                if status == "FAILED":
                     res, sw = (
                         (self.third_res, sw) if res == self.foreign_res else (res, self.third_sw)
                     )
@@ -379,6 +385,49 @@ async def ledgers(session_factory):
     finally:
         for led in made:
             await led.cleanup()
+
+
+@pytest.fixture
+async def below_the_guard(pg_engine):
+    """Issue #2029: the ledgers as they stood before it, for the #2009 layouts of two live
+    rows of one key, which the one-live-row indexes refuse on the execution schema. A
+    scratch schema of its own, created for the test and dropped after, whose ledger
+    tables are built from the models and whose two one-live-row indexes are dropped
+    (tests/_ledger_live_key_index.py); the ACTIVE-only indexes stay. Its `sf`, `ledgers`,
+    and `tagged` stand in for the fixtures of those names; nothing is written to the
+    execution schema but the scratch schema's CREATE and DROP."""
+    name = f"ledger_order_{uuid.uuid4().hex[:12]}"
+    async with pg_engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{name}"'))
+    engine = _engine(schema=name)
+    engines = [engine]
+    try:
+        await assert_connected_schema(engine, name)
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda c: L1ConnectionAssignment.metadata.create_all(
+                    c,
+                    tables=[
+                        model.__table__
+                        for model in (*MODELS.values(), VlanAssignment, ReservationWiringState)
+                    ],
+                )
+            )
+        await drop_live_key_indexes(engine)
+        sf = async_sessionmaker(engine, expire_on_commit=False)
+
+        def tagged():
+            app = f"herd-test-2009-{uuid.uuid4().hex[:10]}"
+            tagged_engine = _engine(app, schema=name)
+            engines.append(tagged_engine)
+            return async_sessionmaker(tagged_engine, expire_on_commit=False), app
+
+        yield SimpleNamespace(sf=sf, ledgers=lambda layer: _Ledger(sf, layer), tagged=tagged)
+    finally:
+        for made in engines:
+            await made.dispose()
+        async with pg_engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
 
 
 async def _freeze(led):
@@ -633,6 +682,9 @@ async def test_a_build_failure_by_key_on_an_active_row_ends_its_transaction(
 
 
 # --- issue #2009: one order per ledger, on PostgreSQL ---------------------------------
+#
+# Since #2029 the execution schema holds each L1 and L2 key to one live row, so these
+# layouts of two live rows run below the guard, in `below_the_guard`'s scratch schema.
 
 ACTIVE_AND_FAILED = {
     "active-written-first": [("meant", "ACTIVE", T0, "low"), ("other", "FAILED", LATER, "high")],
@@ -667,9 +719,10 @@ def _meant_status(layout):
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
 async def test_the_release_gate_and_a_release_failure_by_key_take_the_first_row(
-    ledgers, session_factory, layer, layout
+    below_the_guard, layer, layout
 ):
-    led = ledgers(layer)
+    session_factory = below_the_guard.sf
+    led = below_the_guard.ledgers(layer)
     meant_failed = _meant_status(layout) == "FAILED"
     await led.seed(layout, intended={"meant": "RELEASED"} if meant_failed else None)
     before = await led.foreign_snapshot()
@@ -696,9 +749,10 @@ async def test_the_release_gate_and_a_release_failure_by_key_take_the_first_row(
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED)
 async def test_a_build_failure_by_key_changes_neither_row_of_a_key_with_an_active_row(
-    ledgers, session_factory, layer, layout
+    below_the_guard, layer, layout
 ):
-    led = ledgers(layer)
+    session_factory = below_the_guard.sf
+    led = below_the_guard.ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()
     rows = {name: await led.row(name) for name in ("meant", "other")}
@@ -711,12 +765,13 @@ async def test_a_build_failure_by_key_changes_neither_row_of_a_key_with_an_activ
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED, TWO_FAILED)
-async def test_a_release_by_key_releases_the_first_row(ledgers, session_factory, layer, layout):
+async def test_a_release_by_key_releases_the_first_row(below_the_guard, layer, layout):
     """release_l1_connection and release_l2_membership by key release the key's first row
     in KEY_ROW_ORDER (ORDER BY, LIMIT 1, FOR UPDATE) and leave the other live row as it
     is; on L1, before, the read took the key's one live row and raised
     MultipleResultsFound on such a key."""
-    led = ledgers(layer)
+    session_factory = below_the_guard.sf
+    led = below_the_guard.ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()
     other = await led.row("other")
@@ -736,10 +791,9 @@ async def test_a_release_by_key_releases_the_first_row(ledgers, session_factory,
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(TWO_FAILED)
-async def test_a_build_over_two_failed_rows_flips_the_oldest(
-    ledgers, session_factory, layer, layout
-):
-    led = ledgers(layer)
+async def test_a_build_over_two_failed_rows_flips_the_oldest(below_the_guard, layer, layout):
+    session_factory = below_the_guard.sf
+    led = below_the_guard.ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()
     other = await led.row("other")
@@ -762,13 +816,15 @@ async def _probe_other(led, s):
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 @_layouts(ACTIVE_AND_FAILED)
 async def test_a_failure_write_by_key_locks_only_the_row_it_takes(
-    pg_engine, ledgers, tagged, layer, layout
+    pg_engine, below_the_guard, layer, layout
 ):
     """The key's read takes one row (LIMIT 1 under the lock): a writer of the key's other
     live row does not wait on the failure write, so two writers of one key never hold
     each other's rows. Not run on L3, where the one-live-pin index refuses a second live
-    pin of a key (issue #2007), so the key read meets one live pin."""
-    led = ledgers(layer)
+    pin of a key (issue #2007), so the key read meets one live pin. Since #2029 the same
+    holds on L1 and L2, so the layouts are seeded below the guard (`below_the_guard`)."""
+    tagged = below_the_guard.tagged
+    led = below_the_guard.ledgers(layer)
     await led.seed(layout)
     before = await led.foreign_snapshot()
     row, waited = await _run_held_after_locked_read(

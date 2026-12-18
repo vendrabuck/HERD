@@ -56,6 +56,8 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._ledger_live_key_index import LIVE_INDEXES
+
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
@@ -303,6 +305,10 @@ async def test_migration_0025_widens_a_populated_ledger_and_leaves_every_row(pg_
                     c, tables=[L1ConnectionAssignment.__table__, L2PortAssignment.__table__]
                 )
             )
+            # The ledgers as they stood before migration 0030 (issue #2029) built its
+            # one-live-row indexes, which postdate the revision under test.
+            for index in LIVE_INDEXES.values():
+                await conn.execute(text(f"DROP INDEX {index}"))
             # The 0024 shape: the revision under test, run backwards on empty tables.
             assert _migration._schema is None
             await conn.run_sync(_run, _migration.downgrade)

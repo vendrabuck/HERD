@@ -29,6 +29,31 @@ _active_l1_unique = Index(
     postgresql_where=text("status = 'ACTIVE'"),
 )
 
+# Partial-unique index (issue #2029, WIRE-LEDGER-3): at most one live row, one that is
+# not RELEASED, per L1 key (reservation, switch, canonical port pair). RELEASED rows are
+# the audit trail and never block a new row. This is the database's guard of the
+# invariant every writer keeps (a FAILED row is flipped or written in place, a new row
+# is inserted only when the key holds no live row): an insert that loses a race to
+# another writer's insert of the key, whatever the status of either, is refused
+# (SQLSTATE 23505), and each insert branch in l1_assignment_service rolls back and
+# writes on the winner instead. It sits beside `uq_l1_active_per_switch_pair`, which
+# it does not imply: that index spans reservations (one ACTIVE cross-connect per pair
+# on a switch), this one holds one reservation's key to one live row. Migration 0030
+# settles keys that held more than one live row before it builds this index. Declared
+# here (not only in the migration) so Base.metadata.create_all builds it for a fresh
+# install and for the SQLite unit-test DB; SQLite and Postgres both enforce partial
+# unique indexes.
+_live_l1_unique = Index(
+    "uq_l1_live_per_res_switch_pair",
+    "reservation_id",
+    "switch_device_id",
+    "port_a",
+    "port_b",
+    unique=True,
+    sqlite_where=text("status <> 'RELEASED'"),
+    postgresql_where=text("status <> 'RELEASED'"),
+)
+
 # Partial index for the wiring auto-retry sweep's per-tick candidate query
 # (due_failed_rows: WHERE status = 'FAILED' AND attempts < max_attempts AND the
 # row is unclaimed AND neither skip rule sets it aside, ORDER BY created_at). The table
@@ -101,9 +126,15 @@ class L1ConnectionAssignment(Base):
 
     __tablename__ = "l1_connection_assignments"
     __table_args__ = (
-        (_active_l1_unique, _failed_l1_created_at, _unreleased_l1_reservation, {"schema": _schema})
+        (
+            _active_l1_unique,
+            _live_l1_unique,
+            _failed_l1_created_at,
+            _unreleased_l1_reservation,
+            {"schema": _schema},
+        )
         if _schema
-        else (_active_l1_unique, _failed_l1_created_at, _unreleased_l1_reservation)
+        else (_active_l1_unique, _live_l1_unique, _failed_l1_created_at, _unreleased_l1_reservation)
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
