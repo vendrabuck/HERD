@@ -26,7 +26,10 @@ service schemas. Two pins, each tested here without Docker:
   must equal QUERY_TEMPLATE (whitespace runs count as one space), the ARRAY must hold
   only single-quoted names, and those names, compared as a set (their order is not
   the invariant), must be FROZEN_SCHEMAS. Each frozen name must also be a
-  `CREATE SCHEMA IF NOT EXISTS` line of init.sql; init.sql may create more.
+  `CREATE SCHEMA IF NOT EXISTS` line of init.sql; init.sql may create more. The check
+  may not be disabled, and no overlay compose file in the repository root
+  (`docker-compose*.yml`, untracked local ones included) may give postgres a
+  healthcheck of its own.
 - `make up` (`dev`), `prod`, `stack-up`, and the gate's `_master-stack-up` list
   `_assert-init-files-readable` among their prerequisites (a rule line continued with
   a backslash is read whole; the order among the prerequisites is not checked, since
@@ -64,6 +67,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_postgres_init import init_files
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -200,6 +204,21 @@ def _psql_query(tmp_path: Path) -> str:
 
 def test_healthcheck_asks_for_exactly_the_frozen_schemas(tmp_path):
     assert _query_problems(_psql_query(tmp_path)) == []
+
+
+def test_no_compose_file_disables_or_replaces_the_check():
+    """The stacks layer docker-compose.override.yml, docker-compose.ai-mock.yml, and
+    docker-compose.stack.yml over the base file; a `healthcheck` for postgres in any of
+    them would replace the pinned one for the stacks that load it."""
+    base = _load_compose_text((REPO_ROOT / "docker-compose.yml").read_text())
+    assert not base["services"]["postgres"]["healthcheck"].get("disable")
+    overlays = sorted(
+        p for p in REPO_ROOT.glob("docker-compose*.yml") if p.name != "docker-compose.yml"
+    )
+    assert overlays, "no overlay compose files found"
+    for path in overlays:
+        services = _load_compose_text(path.read_text()).get("services") or {}
+        assert "healthcheck" not in (services.get("postgres") or {}), path.name
 
 
 def test_every_frozen_schema_is_created_by_init_sql():

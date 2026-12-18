@@ -1334,7 +1334,8 @@ upgrade in
   docs/TROUBLESHOOTING.md)` after psql's own error; any answer but `t`, `a schema
   infra/postgres/init.sql has created since v0.1.0 is missing from this database (see
   docs/TROUBLESHOOTING.md)`. The services that wait on `service_healthy` do not start
-  until it passes. The check needs a password-less login over the local socket, the
+  until it passes, and no overlay compose file (`docker-compose*.yml`) gives postgres a
+  check of its own. The check needs a password-less login over the local socket, the
   image's default `trust` rule: with a custom `pg_hba.conf` or
   `POSTGRES_INITDB_ARGS=--auth-local=...`, Postgres stays unhealthy with the second
   line. A service added after 0.9.0 creates its own schema when it starts: its
@@ -1365,7 +1366,7 @@ upgrade in
   readable passes the preflight and its services fail at start; and a stack started
   with `docker compose up` directly, which the health check alone covers. \
   Enforced in: `docker-compose.yml` (`healthcheck`, `pg_isready`, `to_regnamespace`); `services/ai-orchestrator/app/main.py` (`CREATE SCHEMA IF NOT EXISTS`); `Makefile` (`_assert-init-files-readable`, `POSTGRES_INIT_FILES`); `scripts/check_init_files_readable.sh` (`-perm -004`, `git ls-files`) \
-  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_asks_for_exactly_the_frozen_schemas`, `test_every_frozen_schema_is_created_by_init_sql`, `test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout`, `test_the_query_check_reports_each_way_a_query_differs`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_the_printed_remedy_opens_the_tracked_files_and_directories_only`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`)
+  Pinned by: `tests/unit/test_postgres_init_readable.py` (`test_healthcheck_asks_for_exactly_the_frozen_schemas`, `test_no_compose_file_disables_or_replaces_the_check`, `test_every_frozen_schema_is_created_by_init_sql`, `test_the_query_check_accepts_the_frozen_set_in_any_order_and_layout`, `test_the_query_check_reports_each_way_a_query_differs`, `test_healthcheck_is_healthy_only_when_every_schema_exists`, `test_healthcheck_is_unhealthy_and_says_why_otherwise`, `test_healthcheck_connects_as_the_image_initialized`, `test_script_refuses_a_file_others_cannot_read`, `test_script_accepts_a_file_others_can_read`, `test_script_reports_every_unreadable_file_and_judges_a_link_by_its_target`, `test_script_missing_file_and_no_argument_are_usage_errors`, `test_start_targets_check_the_init_files_first`, `test_the_rule_reader_follows_continuations_and_ignores_comments_and_recipes`, `test_the_guard_checks_the_init_files_compose_mounts`, `test_the_printed_remedy_opens_the_tracked_files_and_directories_only`, `test_make_dev_stops_before_compose_on_an_unreadable_init_file`)
 
 **Out of scope.** Each service's own migrations. Which consumers use the gate
 (`provisioning-and-wiring.md`, WIRE-CONSUME-5, and `integration.md`).
