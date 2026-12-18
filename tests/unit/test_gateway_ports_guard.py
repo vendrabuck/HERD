@@ -53,7 +53,7 @@ These tests pin both fixes without a stack and without a Docker daemon:
   `everything` banners, and the dev and gate guards' "use it as is" remedy) prints
   GATEWAY_URL_TO_OPEN (issue #2116): on a loopback host (localhost, 127.*) the URL
   is followed by a hint that it works on this machine only, naming
-  HERD_GATEWAY_BIND and FRESH_SETUP.md step 2, one wording for the default bind
+  HERD_GATEWAY_BIND and .env.example, one wording for the default bind
   and another for a loopback bind, and on any other address by nothing; only
   gateway-url, the gate's health wait, and the three `make logs` lines still name
   the bare GATEWAY_URL in a recipe, and GATEWAY_URL itself stays bare.
@@ -1560,12 +1560,12 @@ SIGN_IN_DOTENV = f"SUPERADMIN_EMAIL=admin@localhost\nSUPERADMIN_PASSWORD={SECRET
 HINT_ALL = (
     "(this address works on this machine only; from another machine open "
     "https://<this machine's address>{port}, and HERD_GATEWAY_BIND in .env picks the "
-    "addresses HERD answers on, see FRESH_SETUP.md step 2)"
+    "addresses HERD answers on, as .env.example explains)"
 )
 HINT_LOOPBACK = (
     "(this address works on this machine only, and HERD_GATEWAY_BIND in .env limits HERD "
     "to it; to reach HERD from another machine set HERD_GATEWAY_BIND to one of this "
-    "machine's addresses, see FRESH_SETUP.md step 2)"
+    "machine's addresses, as .env.example explains)"
 )
 # (.env, the address as printed to a person): the default bind, by absence, empty,
 # and 0.0.0.0, with the default and another HTTPS port; a loopback bind; and an
@@ -1794,11 +1794,12 @@ def test_both_guards_pass_the_hint():
         assert 'HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)"' in "\n".join(recipe), target
 
 
-def test_the_hint_points_at_a_section_that_documents_the_bind():
-    """Both hints send the reader to FRESH_SETUP.md step 2; that section exists and
-    describes HERD_GATEWAY_BIND."""
-    text = (REPO_ROOT / "FRESH_SETUP.md").read_text()
-    sections = re.split(r"^## ", text, flags=re.M)
-    (step2,) = [s for s in sections if s.startswith("2. ")]
-    assert "HERD_GATEWAY_BIND" in step2
-    assert "see FRESH_SETUP.md step 2" in HINT_ALL and "see FRESH_SETUP.md step 2" in HINT_LOOPBACK
+def test_the_hint_points_at_a_file_that_documents_the_bind():
+    """Both hints send the reader to .env.example; its HERD_GATEWAY_BIND block says
+    what unset and one address do."""
+    text = (REPO_ROOT / ".env.example").read_text()
+    block = text[text.index("# Gateway bind address") : text.index("# HERD_GATEWAY_BIND=")]
+    assert "Unset (the default) serves every IPv4 interface" in block
+    assert "Set it to one address to" in block
+    for hint in (HINT_ALL, HINT_LOOPBACK):
+        assert hint.endswith(", as .env.example explains)")

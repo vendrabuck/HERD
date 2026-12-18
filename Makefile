@@ -258,14 +258,15 @@ GATEWAY_URL := https://$(GATEWAY_HOST)$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT
 # reaches their own machine. With the bind empty or 0.0.0.0 the stack also answers on
 # every address of this host, so the hint says to open one of those; with the bind set
 # to a loopback address it answers nowhere else, so the hint says to change the bind.
-# Both name HERD_GATEWAY_BIND and FRESH_SETUP.md step 2. Every line that tells a
+# Both name HERD_GATEWAY_BIND and .env.example, which documents it (the Makefile
+# names no tracked markdown document: tests/unit/test_change_scope_wiring.py). Every line that tells a
 # person where to open HERD (the closing lines of dev and seed, the stack-up and
 # everything banners, the gate guard's "use it as is" remedy) prints this, never
 # GATEWAY_URL; GATEWAY_URL itself, and so every harness URL and `make gateway-url`,
 # is unchanged. No address of the host is guessed. Pinned in
 # tests/unit/test_gateway_ports_guard.py.
-GATEWAY_URL_HINT_ALL := (this address works on this machine only; from another machine open https://<this machine's address>$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT)),:$(GATEWAY_HTTPS_PORT)), and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, see FRESH_SETUP.md step 2)
-GATEWAY_URL_HINT_LOOPBACK := (this address works on this machine only, and HERD_GATEWAY_BIND in .env limits HERD to it; to reach HERD from another machine set HERD_GATEWAY_BIND to one of this machine's addresses, see FRESH_SETUP.md step 2)
+GATEWAY_URL_HINT_ALL := (this address works on this machine only; from another machine open https://<this machine's address>$(if $(filter-out 443,$(GATEWAY_HTTPS_PORT)),:$(GATEWAY_HTTPS_PORT)), and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, as .env.example explains)
+GATEWAY_URL_HINT_LOOPBACK := (this address works on this machine only, and HERD_GATEWAY_BIND in .env limits HERD to it; to reach HERD from another machine set HERD_GATEWAY_BIND to one of this machine's addresses, as .env.example explains)
 GATEWAY_URL_HINT := $(if $(filter localhost 127.% ::1,$(GATEWAY_HOST)),$(if $(filter-out 0.0.0.0,$(GATEWAY_BIND)),$(GATEWAY_URL_HINT_LOOPBACK),$(GATEWAY_URL_HINT_ALL)))
 GATEWAY_URL_TO_OPEN := $(GATEWAY_URL)$(if $(GATEWAY_URL_HINT), $(GATEWAY_URL_HINT))
 POSTGRES_HOST_PORT := $(or $(call env_port,POSTGRES_PORT),5433)

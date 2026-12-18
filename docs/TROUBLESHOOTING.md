@@ -199,7 +199,7 @@ Refusing to start compose project herd-public: another stack already publishes h
   Held by compose project herd-public-gate (started from /home/you/HERD-public).
   That is this checkout's seeded gate stack: a successful 'make everything'
   left it serving https://localhost, built from this checkout. Either
-    - use it as is at https://localhost (this address works on this machine only; from another machine open https://<this machine's address>, and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, see FRESH_SETUP.md step 2), or
+    - use it as is at https://localhost (this address works on this machine only; from another machine open https://<this machine's address>, and HERD_GATEWAY_BIND in .env picks the addresses HERD answers on, as .env.example explains), or
     - run 'make gate-down' (this PURGES the gate stack's database), then run 'make up'.
 ```
 
