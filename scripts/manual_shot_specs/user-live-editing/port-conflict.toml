@@ -1,0 +1,47 @@
+# The port-conflict dialog (user-live-editing.html, "When someone got there first"), as
+# user5 sees it on Commit to reservation. Needs `make seed-manual`, piece held-port:
+# user5's ACTIVE booking "Second link over the transit trunk" is wired, and its fork's
+# draft holds one L1 line between its two hosts whose only path runs over the sample
+# transit trunk, which user8's booking holds. The commit is the one write this figure
+# sends, through the capture tool's `expect_refused` rule (scripts/manual_shots.py,
+# REFUSED_POSTS): the stack refuses it with 409 and writes nothing; any other answer
+# fails the figure. Opening the editor sends no write (PR #2099). The window's dates
+# change between captures.
+expect_refused = ["POST /api/reservations/{id}/fork/save"]
+alt = "The Ports already claimed dialog: the server's sentence, the note that the drawing is kept on the canvas, two rows each naming a port on a transit switch and the booking that holds it by its owner's name and window, and the Back to editing button."
+user = "user5"
+route = "/reservations"
+clip = 'role=dialog[name="Ports already claimed" s]'
+viewport = [1280, 900]
+margin = [28, 64, 28, 64]
+css = "#root { visibility: hidden; } dialog[open] { visibility: visible; } dialog::backdrop { background: rgba(15, 23, 42, 0.34); }"
+
+[[steps]]
+action = "click"
+selector = 'tr:has(:text-is("ACTIVE")) >> role=button[name=/open reservation: Second link over the transit trunk$/]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Edit topology" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Commit to reservation" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Commit to reservation" s]'
+
+[[steps]]
+action = "expect"
+selector = 'role=dialog[name="Ports already claimed" s] >> [data-testid="conflict-holder"] >> nth=0'
+
+[[pins]]
+n = 1
+selector = 'ul'
+side = "r"
+
+[[pins]]
+n = 2
+selector = 'p:text-is("Your drawing is kept on the canvas. Re-wire the conflicting ports and save again.")'
+side = "l"
