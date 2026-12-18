@@ -5,7 +5,7 @@
 # row's checkbox is local state and saves nothing; the spec ticks the PENDING booking
 # and the newest COMPLETED one, so the selection bar shows Cancel selected and a
 # disabled Release selected with its note. Legend item 7, All reservations, has no pin.
-alt = "The Reservations page for a user: the My Reservations and Calendar tabs and the New Reservation button, the filter panel at the left, the selection bar for two ticked rows, and the table of the user's reservations with their checkboxes, ids, owner, status badges, topology, devices, period, activity, purpose, and Cancel and Release buttons."
+alt = "The Reservations page for a user: the My Reservations and Calendar tabs and the New Reservation button, the filter panel at the left, the selection bar for two ticked rows, and the table of the user's reservations with their checkboxes, ids, owner, status badges, topology, devices, period, activity, and purpose, and the Details, Cancel, and Release buttons."
 user = "user2"
 route = "/reservations"
 clip = 'div:has(> div > a[href="/reservations/calendar"])'
