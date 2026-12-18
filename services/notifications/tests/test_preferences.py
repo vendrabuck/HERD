@@ -1,4 +1,5 @@
-from app.schemas.preferences import DEFAULT_EVENT_TYPES, NotificationPreferences
+import pytest
+from app.schemas.preferences import DEFAULT_EVENT_TYPES, NotificationPreferences, preference_key
 
 
 def _assert_safe_defaults(prefs: NotificationPreferences) -> None:
@@ -103,3 +104,42 @@ class TestWiringRefusedDefault:
             {"events": {"reservation.wiring_refused": False}}
         )
         assert prefs.event_enabled("reservation.wiring_refused") is False
+
+
+class TestWiringUnblockedFollowsTheRefusal:
+    """RES-FORK-25, INTEG-PREFS-11: reservation.wiring_unblocked has no toggle of its
+    own; the owner's reservation.wiring_refused choice decides it, in both directions."""
+
+    @pytest.mark.parametrize("choice", [True, False])
+    def test_the_refusal_choice_decides_the_all_clear(self, choice):
+        prefs = NotificationPreferences.with_defaults(
+            {"events": {"reservation.wiring_refused": choice}}
+        )
+        assert prefs.event_enabled("reservation.wiring_unblocked") is choice
+
+    def test_a_stored_key_of_its_own_is_never_read(self):
+        prefs = NotificationPreferences.with_defaults(
+            {
+                "events": {
+                    "reservation.wiring_refused": False,
+                    "reservation.wiring_unblocked": True,
+                }
+            }
+        )
+        assert prefs.event_enabled("reservation.wiring_unblocked") is False
+
+    def test_it_is_on_by_default_and_has_no_settings_key(self):
+        prefs = NotificationPreferences.with_defaults(None)
+        assert prefs.event_enabled("reservation.wiring_unblocked") is True
+        assert "reservation.wiring_unblocked" not in DEFAULT_EVENT_TYPES
+        assert "reservation.wiring_unblocked" not in prefs.events
+
+    def test_every_other_event_keeps_its_own_key(self):
+        prefs = NotificationPreferences.with_defaults(
+            {"events": {"reservation.wiring_refused": False}}
+        )
+        for event_type in DEFAULT_EVENT_TYPES:
+            if event_type != "reservation.wiring_refused":
+                assert prefs.event_enabled(event_type) is True
+        assert preference_key("reservation.created") == "reservation.created"
+        assert preference_key("reservation.wiring_unblocked") == "reservation.wiring_refused"

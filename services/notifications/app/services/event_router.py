@@ -121,6 +121,14 @@ _WIRING_REFUSAL_CAUSES = {
     "other": "its topology could not be wired as drawn.",
 }
 WIRING_REFUSED_TITLE = "Wiring not set up"
+# What a refusal the sweep retries says next (RES-FORK-23): the retry, what happens
+# once the ports are free (the wiring_unblocked message below), and that the owner has
+# nothing to do. No promise of when.
+WIRING_RETRYING_TEXT = (
+    "HERD keeps trying in the background. When the ports it needs are free, HERD "
+    "starts setting up its wiring by itself and tells you. You have nothing to do."
+)
+WIRING_UNBLOCKED_TITLE = "Wiring no longer blocked"
 
 
 def _render_wiring_refused(event: dict) -> tuple[str, str]:
@@ -128,15 +136,15 @@ def _render_wiring_refused(event: dict) -> tuple[str, str]:
 
     Built only from the reservation's short id, the payload's fixed `reason` (one of
     the three causes; any other value, a non-string included, reads as `other`), and
-    `retrying`, which says HERD keeps trying only for a port claim whose `retrying` is
-    the JSON boolean true, so no port, device, other booking, or upstream text can
-    reach any channel.
+    `retrying`, which says HERD keeps trying, and what happens once the ports are
+    free, only for a port claim whose `retrying` is the JSON boolean true, so no port,
+    device, other booking, or upstream text can reach any channel.
     """
     reason = event.get("reason")
     if not isinstance(reason, str) or reason not in _WIRING_REFUSAL_CAUSES:
         reason = "other"
     after = (
-        "HERD keeps trying in the background."
+        WIRING_RETRYING_TEXT
         if reason == "port_claimed" and event.get("retrying") is True
         else "Open its Wiring tab to see what to do."
     )
@@ -144,6 +152,20 @@ def _render_wiring_refused(event: dict) -> tuple[str, str]:
     return (
         WIRING_REFUSED_TITLE,
         f"{_reservation_label(event)} is active, but its wiring was not set up: {cause} {after}",
+    )
+
+
+def _render_wiring_unblocked(event: dict) -> tuple[str, str]:
+    """Tell the owner a stored wiring refusal was cleared because cabling's fork now
+    exists (RES-FORK-25). That is the moment HERD starts building the wiring, not the
+    moment it is built, so the text never says the wiring is set up. It is true for
+    every reason the refusal had, so it names none. Built only from the reservation's
+    short id: no port, device, other booking, or upstream text can reach any channel.
+    """
+    return (
+        WIRING_UNBLOCKED_TITLE,
+        f"{_reservation_label(event)} is no longer blocked: HERD is now setting up its "
+        "wiring. Its Wiring tab shows the progress.",
     )
 
 
@@ -203,6 +225,7 @@ _RENDERERS = {
     "reservation.failed": _render_failed,
     "reservation.expiring_soon": _render_expiring_soon,
     "reservation.wiring_refused": _render_wiring_refused,
+    "reservation.wiring_unblocked": _render_wiring_unblocked,
     "device.health_transition": _render_health_transition,
 }
 

@@ -549,29 +549,48 @@ async def _cable(client, device_a_id: str, port_a: str, device_b_id: str, port_b
     return resp.json()["id"]
 
 
-async def _poll_for_wiring_refused_notification(client, reservation_id: str, timeout: float):
-    """The owner's in-app reservation.wiring_refused notification for the reservation,
-    or None once `timeout` seconds pass."""
+async def _notifications_of(client, event_type: str, reservation_id: str) -> list[dict]:
+    """The caller's in-app notifications of `event_type` for the reservation."""
+    resp = await client.get("/notifications/notifications", params={"limit": 50})
+    assert resp.status_code == 200, resp.text
+    return [
+        item
+        for item in resp.json().get("items", [])
+        if item.get("event_type") == event_type
+        and (item.get("data") or {}).get("reservation_id") == reservation_id
+    ]
+
+
+async def _poll_for_notification(
+    client, event_type: str, reservation_id: str, timeout: float
+) -> dict | None:
+    """The caller's first in-app notification of `event_type` for the reservation, or
+    None once `timeout` seconds pass."""
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
-        resp = await client.get("/notifications/notifications", params={"limit": 50})
-        if resp.status_code == 200:
-            for item in resp.json().get("items", []):
-                if item.get("event_type") != "reservation.wiring_refused":
-                    continue
-                if (item.get("data") or {}).get("reservation_id") == reservation_id:
-                    return item
+        found = await _notifications_of(client, event_type, reservation_id)
+        if found:
+            return found[0]
         await asyncio.sleep(0.5)
     return None
 
 
+async def _poll_for_wiring_refused_notification(client, reservation_id: str, timeout: float):
+    """The owner's in-app reservation.wiring_refused notification for the reservation,
+    or None once `timeout` seconds pass."""
+    return await _poll_for_notification(
+        client, "reservation.wiring_refused", reservation_id, timeout
+    )
+
+
 # The suite's global --timeout=30 covers fixture teardown too, and this test can spend
-# up to 20 s waiting on the sweep and 15 s on the notification, so it gets its own.
-@pytest.mark.timeout(90)
+# up to 20 s waiting on the sweep, 15 s on each notification, and 12 s proving the
+# all-clear is not sent twice, so it gets its own.
+@pytest.mark.timeout(120)
 async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
-    admin_client, fresh_devices
+    admin_client, user_client, fresh_devices
 ):
-    """RES-FORK-2, RES-FORK-21, and RES-FORK-23 over the stack. Two pairs of devices
+    """RES-FORK-2, RES-FORK-21, RES-FORK-23, and RES-FORK-25 over the stack. Two pairs of devices
     are cabled through two transit devices joined by one trunk cable (S1 p9 to S2 p9),
     so both reservations' wiring needs that cable. The first holds it; the second is
     refused at activation with a port claim, stays ACTIVE, and answers
@@ -579,7 +598,9 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
     hold) and counting two. Its owner gets one in-app notification through the outbox
     and the notifications consumer. Once the first is released, the sweep (5 s on the
     dev/test stack) asks cabling again, the second's fork is created, and its refusal
-    is cleared.
+    is cleared. Its owner then gets exactly one "Wiring no longer blocked"
+    notification, still one after two more sweep ticks; the holder, never refused,
+    gets none, and neither does another user.
     """
     prefs = await admin_client.get("/notifications/notifications/preferences")
     assert prefs.status_code == 200, prefs.text
@@ -625,7 +646,9 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
         assert told["title"] == "Wiring not set up"
         assert told["body"] == (
             f"Reservation {waiting[:8]} is active, but its wiring was not set up: a port it "
-            "needs is in use by another active booking. HERD keeps trying in the background."
+            "needs is in use by another active booking. HERD keeps trying in the background. "
+            "When the ports it needs are free, HERD starts setting up its wiring by itself "
+            "and tells you. You have nothing to do."
         )
         assert {k: v for k, v in told["data"].items() if k != "event_id"} == {
             "event": "reservation.wiring_refused",
@@ -647,9 +670,30 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
                 break
         assert body["wiring_refusal"] is None, body
 
+        unblocked = "reservation.wiring_unblocked"
+        cleared = await _poll_for_notification(admin_client, unblocked, waiting, 15.0)
+        assert cleared is not None, "the owner was not told the wiring is no longer blocked"
+        assert cleared["title"] == "Wiring no longer blocked"
+        assert cleared["body"] == (
+            f"Reservation {waiting[:8]} is no longer blocked: HERD is now setting up its "
+            "wiring. Its Wiring tab shows the progress."
+        )
+        assert {k: v for k, v in cleared["data"].items() if k != "event_id"} == {
+            "event": unblocked,
+            "reservation_id": waiting,
+            "user_id": refused["user_id"],
+        }
+
         fork = await admin_client.get(f"/reservations/{waiting}/fork")
         assert fork.status_code == 200, fork.text
         assert fork.json()["status"] == "ACTIVE"
+
+        # Two more sweep ticks (5 s each on the dev/test stack) list the fork and clear
+        # nothing: the owner is still told once, and nobody else is told at all.
+        await asyncio.sleep(12)
+        assert len(await _notifications_of(admin_client, unblocked, waiting)) == 1
+        assert await _notifications_of(admin_client, unblocked, holder) == []
+        assert await _notifications_of(user_client, unblocked, waiting) == []
     finally:
         for reservation_id in reservations:
             await admin_client.delete(f"/reservations/{reservation_id}")

@@ -390,12 +390,13 @@ Every event goes to the NATS JetStream stream `HERD_RESERVATIONS` through the ou
 | `herd.reservations.updated` | reservations | a successful PATCH | execution, notifications, integration | `event`, `reservation_id`, `user_id`, `device_ids`, `added_device_ids`, `removed_device_ids`, `end_time_changed`, `end_time`, `purpose_category` | RES-PATCH-13 |
 | `herd.reservations.expiring_soon` | reservations | the reminder cycle | notifications, integration | `event`, `reservation_id`, `user_id`, `device_ids`, `end_time`, `purpose_category` | RES-SWEEP-9 |
 | `herd.reservations.wiring_refused` | reservations | a refusal record whose reason differs from the stored one | notifications | `event`, `reservation_id`, `user_id`, `reason`, `retrying` | RES-FORK-23 |
+| `herd.reservations.wiring_unblocked` | reservations | a stored refusal cleared because cabling's fork now exists | notifications | `event`, `reservation_id`, `user_id` | RES-FORK-25 |
 | `herd.reservations.wiring_changed` | reservations | fork save, activation after fork create, sweep heal, removed-device prune | execution | `event`, `reservation_id`, `fork_version`, `released`, `built` (both null on a heal) | RES-FORK-3, RES-FORK-8, RES-FORK-13, RES-FORK-16, RES-EVENT-2, RES-EVENT-3 |
 
 Integration delivers an event only to webhooks subscribed to its name, and only the six
 names `created`, `updated`, `cancelled`, `completed`, `failed`, and `expiring_soon` can
-be subscribed, so `provision_requested`, `wiring_refused`, and `wiring_changed` reach
-no webhook. What each consumer does with an event is specified in that consumer's
+be subscribed, so `provision_requested`, `wiring_refused`, `wiring_unblocked`, and
+`wiring_changed` reach no webhook. What each consumer does with an event is specified in that consumer's
 area.
 
 ## 7. Internal API
@@ -1692,14 +1693,16 @@ Reporting by category is `operations-and-observability.md`.
 **What it does.** When a reservation goes live, HERD gives it a private, editable copy of
 its topology. The API lets the owner or an admin read and edit it through the
 reservation; the user interface offers it to the owner only. When cabling refuses to
-make the copy, the reservation says why and its owner is notified. When the reservation
+make the copy, the reservation says why and its owner is notified, and notified again
+once the copy is made after all. When the reservation
 ends, the copy is frozen as the as-built record.
 
 **Surfaces.** User interface `frontend/src/components/reservations/ReservationDetailModal.tsx`
 (Edit topology, View as-built) and the live-edit mode of
 `frontend/src/pages/TopologyEditorPage.tsx`; the seven `/{id}/fork` and `/{id}/wiring`
 routes in section 5, which forward to cabling or execution with the internal token;
-events `herd.reservations.wiring_changed` and `herd.reservations.wiring_refused`; the
+events `herd.reservations.wiring_changed`, `herd.reservations.wiring_refused`, and
+`herd.reservations.wiring_unblocked`; the
 fork reconcile and pending-prune reconcile on the expiration loop.
 
 **Rules.**
@@ -1821,9 +1824,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   batch. So the backstop's cabling waits in one tick are at most
   `_FORK_BACKSTOP_BATCH` x `_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS` = 5 x 10 = 50
   seconds, however many reservations wait and however cabling fails, plus its database
-  writes. The rotation, like the give-up counter, lives in process memory. \
+  writes. The rotation, like the give-up counter, lives in process memory. The backstop
+  reads a stored refusal's reason (RES-FORK-21) only from a JSON object: a stored value
+  of another shape counts as no port claim, so it never stops the tick, every other row
+  is still asked, and the row itself is asked like one with nothing stored. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`, `_FORK_BACKSTOP_MAX_ATTEMPTS`, `_FORK_BACKSTOP_BATCH`, `_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS`, `_fork_backstop_last_asked`); `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork_best_effort`) \
-  Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`)
+  Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`, `test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling`)
 - **RES-FORK-15.** When cabling's active-fork listing fails, the whole fork reconcile
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
   or is not the declared shape included: an object whose `forks`, when present, is a
@@ -1946,11 +1952,13 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   racing one, take turns: the later reads what the earlier committed. A fork create cabling accepts, at
   activation, by the sweep, or on read, clears both, and so does the sweep when cabling's
   active-fork listing names the reservation (one with a topology, the rows the sweep
-  reads). Each write is best-effort, in a session of
+  reads); these four are the only writers that clear it, and a clear reads the stored
+  value under the same row lock, only on an `ACTIVE` row with something stored, and
+  tells the owner (RES-FORK-25). Each write is best-effort, in a session of
   its own: a database failure is logged at ERROR with `action`
   `reservation_wiring_refusal_record_failed` and changes nothing activation, the sweep,
   or the fork read do, the read's 503 included (RES-FORK-5); the write and its event
-  (RES-FORK-23) then both roll back. Every reservation response
+  (RES-FORK-23, RES-FORK-25) then both roll back. Every reservation response
   carries `wiring_refusal`: null unless the reservation is `ACTIVE` and has a stored
   refusal; otherwise `reason`, `retrying` (true for a port claim on a reservation with a
   topology, the rows the sweep asks again), `ports` (the stored conflicts on a device of
@@ -1967,16 +1975,18 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   wiring when its answer carries a `wiring_refusal` (RES-FORK-21): the detail modal and
   its Wiring tab show a notice built from it, never from cabling's text. The Wiring tab
   says the cause, naming each held port by its device's name (the short id when the name
-  is not known) and only counting `other_ports`, and either that HERD keeps trying in
-  the background or, for a final refusal, that it does not keep trying by itself and how
-  to recover; every other tab shows one line and a
+  is not known) and only counting `other_ports`, and either, while `retrying`, that HERD
+  keeps trying in the background, that when the ports the wiring needs are free HERD
+  starts setting it up by itself and the notice goes away, and that the owner has
+  nothing to do (no promise of when; issue #2135), or, for a final refusal, that it does
+  not keep trying by itself and how to recover; every other tab shows one line and a
   button that opens the Wiring tab. A refusal whose fields it cannot read still says
   wiring was not set up. While `retrying`, the owner's open detail modal polls the
   reservation and the Wiring tab does not read the fork; for a final refusal the tab
   reads the fork once each time it opens, which creates it when the cause was fixed
   (RES-FORK-5). Edit topology is disabled, with the reason, while a refusal shows. \
-  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`WiringRefusalNotice`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`WiringRefusalNotice`); `frontend/src/lib/wiringRefusal.ts` (`readWiringRefusal`, `refusalCauseSentences`, `refusalNextSentences`) \
-  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `falls back to the device's short id when its name is not known`, `says the topology uses a device outside the reservation, and the recovery`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
+  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`WiringRefusalNotice`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`WiringRefusalNotice`); `frontend/src/lib/wiringRefusal.ts` (`readWiringRefusal`, `refusalCauseSentences`, `refusalNextSentences`, `WIRING_RETRYING_SENTENCES`) \
+  Pinned by: `frontend/src/test/lib/wiringRefusal.test.ts` (`says HERD tries again while it retries, and the recovery when it does not`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `falls back to the device's short id when its name is not known`, `says the topology uses a device outside the reservation, and the recovery`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
 
 - **RES-FORK-23.** The owner is told once per refusal. A refusal record written on a
   reservation (RES-FORK-21) whose reason differs from the one stored (nothing stored, a
@@ -1989,7 +1999,9 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   restart tell nobody again; a new list of held ports under the same reason is stored
   without an event; a write that does not happen (the row is not `ACTIVE`, or the
   database fails) stages nothing. Notifications turns the event into one message for
-  the owner (`integration.md` INTEG-ROUTE-8). It is not a public event: integration's
+  the owner (`integration.md` INTEG-ROUTE-8), which for a refusal the sweep retries
+  also says that HERD starts setting up the wiring by itself once the ports are free and
+  tells the owner (RES-FORK-25). It is not a public event: integration's
   webhooks cannot subscribe to it (INTEG-HOOK-3), and the v1 facade does not carry it. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_record_wiring_refusal`, `_wiring_refused_event`, `WIRING_REFUSED_SUBJECT`); `services/reservations/app/models/reservation.py` (`wiring_refusal_retrying`) \
   Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_new_refusal_tells_the_owner_once_with_the_fixed_reason_only`, `test_the_sweep_asking_again_tells_the_owner_nothing_more`, `test_new_held_ports_under_the_same_reason_are_stored_without_telling_again`, `test_a_different_reason_or_a_refusal_after_a_clear_tells_the_owner_again`, `test_a_port_claim_on_a_reservation_with_no_topology_is_told_as_not_retried`, `test_a_row_not_active_or_a_failed_write_tells_nobody`, `test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_ends`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`, `test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
@@ -2010,6 +2022,37 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   already shows them of the same booking. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`) \
   Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
+- **RES-FORK-25.** The owner is told once when a refusal clears. A clear of a stored
+  refusal (RES-FORK-21) that writes the row stages `reservation.wiring_unblocked` on
+  `herd.reservations.wiring_unblocked` in the same transaction as the write, when the
+  value it cleared is a JSON object (the shape the answer shows as a refusal, whatever
+  its reason). Its payload is `event`, `reservation_id`, and `user_id` (the owner), plus
+  the outbox's `event_id`: no reason, port, device, other booking, or cabling's text.
+  Every writer that clears does so because cabling's fork now exists, and the stored
+  reasons that can reach each are: activation's create, rarely any (it runs after the
+  row commits as `ACTIVE`, so it finds only a refusal that a racing lazy create on read
+  or the sweep stored in the gap before its own create succeeded); the sweep's create,
+  `port_claimed` at each of its turns, and `device_not_in_reservation` or `other` once
+  after a process restart (RES-FORK-2); the sweep seeing the active-fork listing, and
+  the lazy create on read, any of the three, since a read can create the fork once its cause is fixed (RES-FORK-22). So the event
+  is staged for every reason. Nothing is staged when nothing is stored, when the stored
+  value is not an object (the answer never showed it; it is cleared all the same), when
+  the row is not `ACTIVE` (an end by cancel, release, completion, or failure leaves the
+  stored value as it is and the answer null, and tells nobody), when a refusal is
+  replaced by another (RES-FORK-23), or when the write does not happen: a database
+  failure rolls the clear and its event back together, and the stored refusal is still
+  owed its one event by the next clear. Two clears take turns on the row lock, and the
+  later finds nothing stored and stages nothing; the clear's UPDATE repeats the read's
+  conditions, so a read made stale by another writer also stages nothing.
+  Notifications turns the event into one message for the owner, under the owner's
+  `reservation.wiring_refused` preference (`integration.md` INTEG-ROUTE-9,
+  INTEG-PREFS-11). The message says HERD is now setting up the wiring, not that it is
+  set up: execution builds it afterwards, and a row can still fail
+  (`provisioning-and-wiring.md`). It is not a public event: integration's webhooks
+  cannot subscribe to it (INTEG-HOOK-3), and the v1 facade does not carry it (issue
+  #2135). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_record_wiring_refusal`, `_wiring_unblocked_event`, `WIRING_UNBLOCKED_SUBJECT`, `_create_reservation_fork_best_effort`, `_lazy_create_reservation_fork`); `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`) \
+  Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_every_writer_that_clears_a_refusal_tells_the_owner_exactly_once`, `test_two_writers_clearing_one_refusal_tell_the_owner_once`, `test_a_clearing_writer_with_nothing_stored_tells_nobody`, `test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling`, `test_a_refusal_on_a_row_that_ended_is_never_cleared_or_told`, `test_cancel_or_release_ends_the_notice_without_telling`, `test_a_refusal_replaced_by_another_refusal_tells_nothing_of_a_clear`, `test_a_clear_whose_event_fails_keeps_the_refusal_and_is_told_by_the_next`, `test_the_clear_update_keeps_its_conditions_when_its_read_is_stale`, `test_a_lazy_create_cabling_accepts_clears_the_refusal`, `test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_ends`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_two_clears_of_one_refusal_take_turns_and_tell_the_owner_once`, `test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
 
 **Out of scope.** Fork contents, save reconcile, port claims, version history, restore
 semantics, and the wiring ledgers are cabling's and execution's (`topology.md`,
@@ -2858,7 +2901,7 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive; a 404 drops it from a release, except on auto-complete (RES-HOLD-5, RES-HOLD-9) |
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
-| Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
+| Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-10) |
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
 | Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read keeps the marker (RES-FORK-16) |

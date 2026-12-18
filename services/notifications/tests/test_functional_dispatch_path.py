@@ -267,7 +267,9 @@ async def test_a_wiring_refusal_reaches_its_owner_once_in_app_and_honors_the_opt
             "reservation.wiring_refused",
             "Wiring not set up",
             "Reservation 0f1e2d3c is active, but its wiring was not set up: a port it needs "
-            "is in use by another active booking. HERD keeps trying in the background.",
+            "is in use by another active booking. HERD keeps trying in the background. When "
+            "the ports it needs are free, HERD starts setting up its wiring by itself and "
+            "tells you. You have nothing to do.",
         )
     ]
 
@@ -290,3 +292,53 @@ async def test_a_wiring_refusal_reaches_its_owner_once_in_app_and_honors_the_opt
     )
     notif_count, _ = await _counts(opted_out)
     assert notif_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "told"),
+    [
+        ({}, True),
+        ({"reservation.wiring_refused": True}, True),
+        ({"reservation.wiring_refused": False}, False),
+        ({"reservation.wiring_refused": False, "reservation.wiring_unblocked": True}, False),
+    ],
+    ids=["default", "refusal-on", "refusal-off", "refusal-off-own-key-on"],
+)
+async def test_a_cleared_refusal_reaches_its_owner_once_under_the_refusal_choice(events, told):
+    """RES-FORK-25 through the real consumer path: reservation.wiring_unblocked stores
+    one in-app row for the owner, a redelivery stores no second, and the owner's
+    "Wiring not set up" choice decides it (INTEG-PREFS-11)."""
+    set_preferences_client(
+        _StubPrefs(NotificationPreferences(channels={"in_app": True}, events=events))
+    )
+    owner = uuid.uuid4()
+    payload = json.dumps(
+        {
+            "event": "reservation.wiring_unblocked",
+            "reservation_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            "user_id": str(owner),
+            "event_id": str(uuid.uuid4()),
+        }
+    ).encode()
+    for delivered in (1, 2):
+        msg = _FakeMsg(payload, num_delivered=delivered, stream_seq=41)
+        result = await nats_consumer.process_message(
+            msg, AsyncMock(), nats_consumer.handle_event, _session_factory
+        )
+        assert result == "ack"
+    async with _SessionLocal() as session:
+        rows = (
+            (await session.execute(select(Notification).where(Notification.user_id == owner)))
+            .scalars()
+            .all()
+        )
+    expected = [
+        (
+            "reservation.wiring_unblocked",
+            "Wiring no longer blocked",
+            "Reservation 0f1e2d3c is no longer blocked: HERD is now setting up its wiring. "
+            "Its Wiring tab shows the progress.",
+        )
+    ]
+    assert [(row.event_type, row.title, row.body) for row in rows] == (expected if told else [])

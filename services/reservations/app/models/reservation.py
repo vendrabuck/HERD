@@ -204,7 +204,8 @@ class Reservation(Base):
     # booking holding a port. SQL NULL when there is no refusal; `none_as_null=True`
     # is load-bearing for the same reason as on pending_fork_prune_device_ids.
     # wiring_refused_at is when the stored value last changed. Both are cleared when a
-    # fork is created or the sweep sees one. The column is mapped as
+    # fork is created or the sweep sees one, and a refusal cleared that way tells the
+    # owner once (reservation.wiring_unblocked, RES-FORK-25). The column is mapped as
     # `wiring_refusal_record` so that `wiring_refusal` can be the answer every
     # reservation response reads (the property below).
     wiring_refusal_record: Mapped[dict | None] = mapped_column(

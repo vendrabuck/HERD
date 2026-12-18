@@ -204,7 +204,17 @@ describe("the refusal's sentences", () => {
   it("says HERD tries again while it retries, and the recovery when it does not", () => {
     const shown = (retrying: boolean, reason: "port_claimed" | "device_not_in_reservation" | "other") =>
       ({ retrying, refusedAt: 0, details: { reason, ports: [], otherPorts: 0 } });
-    expect(refusalNextSentences(shown(true, "port_claimed"))).toEqual(["HERD keeps trying in the background."]);
+    expect(refusalNextSentences(shown(true, "port_claimed"))).toEqual([
+      "HERD keeps trying in the background.",
+      "When the ports this wiring needs are free, HERD starts setting it up by itself and this notice goes away.",
+      "You have nothing to do.",
+    ]);
+    // A refusal the server does not retry promises nothing of the kind.
+    for (const reason of ["port_claimed", "device_not_in_reservation", "other"] as const) {
+      const text = refusalNextSentences(shown(false, reason)).join(" ");
+      expect(text).not.toContain("by itself and this notice goes away");
+      expect(text).not.toContain("You have nothing to do.");
+    }
     expect(refusalNextSentences(shown(false, "other"))).toEqual([
       "HERD does not keep trying by itself.",
       "To fix it, correct the topology and save it, then open this reservation's Wiring tab again.",

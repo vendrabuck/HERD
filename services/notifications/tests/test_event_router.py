@@ -381,7 +381,8 @@ _OPEN_TAB = "Open its Wiring tab to see what to do."
             "port_claimed",
             True,
             _STILL + "a port it needs is in use by another active booking. "
-            "HERD keeps trying in the background.",
+            "HERD keeps trying in the background. When the ports it needs are free, HERD "
+            "starts setting up its wiring by itself and tells you. You have nothing to do.",
         ),
         (
             "port_claimed",
@@ -466,3 +467,69 @@ async def test_wiring_refused_text_carries_nothing_but_the_fixed_words():
 async def test_wiring_refused_without_a_user_id_is_skipped():
     event = {"event": "reservation.wiring_refused", "reservation_id": _WIRING_RID}
     assert await event_router.build_messages(event) == []
+
+
+# --- reservation.wiring_unblocked (RES-FORK-25, INTEG-ROUTE-9) ------------------------
+
+_UNBLOCKED_BODY = (
+    "Reservation 0f1e2d3c is no longer blocked: HERD is now setting up its wiring. "
+    "Its Wiring tab shows the progress."
+)
+
+
+@pytest.mark.asyncio
+async def test_wiring_unblocked_tells_the_owner_their_wiring_is_being_set_up():
+    user_id = _user()
+    event = {
+        "event": "reservation.wiring_unblocked",
+        "reservation_id": _WIRING_RID,
+        "user_id": user_id,
+        "event_id": str(uuid.uuid4()),
+    }
+    [msg] = await event_router.build_messages(event)
+    assert str(msg.user_id) == user_id
+    assert msg.event_type == "reservation.wiring_unblocked"
+    assert msg.title == "Wiring no longer blocked"
+    assert msg.body == _UNBLOCKED_BODY
+    assert msg.data == event
+    # It never says the wiring is done: execution builds it after this message.
+    assert "set up." not in msg.body and "is wired" not in msg.body
+
+
+@pytest.mark.asyncio
+async def test_wiring_unblocked_text_carries_nothing_but_the_fixed_words():
+    leak = "eth1 on core-sw-9 held by reservation 7c1d; cabling said 409 password=hunter2"
+    event = {
+        "event": "reservation.wiring_unblocked",
+        "reservation_id": _WIRING_RID,
+        "user_id": _user(),
+        "reason": leak,
+        "ports": [{"device_id": str(uuid.uuid4()), "port": leak}],
+        "detail": leak,
+    }
+    [msg] = await event_router.build_messages(event)
+    assert (msg.title, msg.body) == ("Wiring no longer blocked", _UNBLOCKED_BODY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_id",
+    [None, "", "not-a-uuid", 42],
+    ids=["missing", "empty", "malformed", "integer"],
+)
+async def test_wiring_unblocked_without_a_usable_owner_is_skipped(user_id):
+    event = {"event": "reservation.wiring_unblocked", "reservation_id": _WIRING_RID}
+    if user_id is not None:
+        event["user_id"] = user_id
+    assert await event_router.build_messages(event) == []
+
+
+@pytest.mark.asyncio
+async def test_wiring_unblocked_without_a_reservation_id_still_reads():
+    [msg] = await event_router.build_messages(
+        {"event": "reservation.wiring_unblocked", "user_id": _user()}
+    )
+    assert msg.body == (
+        "Reservation is no longer blocked: HERD is now setting up its wiring. "
+        "Its Wiring tab shows the progress."
+    )

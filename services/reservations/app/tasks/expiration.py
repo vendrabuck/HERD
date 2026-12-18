@@ -900,7 +900,8 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
 
     A row cabling already lists a fork for has its stored wiring refusal cleared
     (RES-FORK-21), when it holds one: the fork may have been made on another path
-    (a lazy create on read) after the refusal was recorded.
+    (a lazy create on read) after the refusal was recorded. The clear tells the
+    owner once, unless another writer cleared it first (RES-FORK-25).
 
     A row that ends between this select and its create can still get a fork: the
     end's own archive call may run before the fork exists. Such a fork is ACTIVE
@@ -938,7 +939,10 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
             if row.wiring_refusal_record is not None:
                 await _record_wiring_refusal(row.id, None)
             continue
-        if (row.wiring_refusal_record or {}).get("reason") == WIRING_REFUSAL_PORT_CLAIMED:
+        # The reason is read only from an object: a stored value of another shape is no
+        # refusal the answer shows, and must not stop the tick for every other row.
+        record = row.wiring_refusal_record
+        if isinstance(record, dict) and record.get("reason") == WIRING_REFUSAL_PORT_CLAIMED:
             # The user is told this one is retried, so neither bar may stop it.
             _fork_backstop_attempts.pop(row.id, None)
             clear_fork_membership_refused(row.id)
