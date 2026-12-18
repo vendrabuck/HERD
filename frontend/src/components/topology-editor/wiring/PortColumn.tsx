@@ -26,6 +26,15 @@ export type PortStatus = "free" | "session-wired" | "canvas-wired" | "backbone";
 export const BACKBONE_PORT_TITLE =
   "A backbone port: a shared link between switches uses it, so no drawn link can end on it";
 
+// What the CABLED and no cable tags mean, on hover (the row's title) and to a
+// screen reader (the title is the row's accessible description, its name being
+// its text). A cabled port has a cable recorded into the lab, so HERD can wire a
+// line on it; a line on an uncabled port shows "uncabled port" on the canvas and
+// HERD wires nothing for it. Both stay selectable (issue #517 review item 1).
+export const CABLED_PORT_TITLE = "Cabled: patched into the lab, so a line on this port can be wired";
+export const UNCABLED_PORT_TITLE =
+  "No cable: nothing is patched to this port, so a line on it cannot be wired";
+
 export interface PortRowVisual {
   status: PortStatus;
   layer?: EdgeLayerType;
@@ -129,7 +138,9 @@ function PortRowImpl({
             ? "already connected on the canvas"
             : visual.status === "backbone"
               ? BACKBONE_PORT_TITLE
-              : undefined
+              : visual.cabled
+                ? CABLED_PORT_TITLE
+                : UNCABLED_PORT_TITLE
       }
     >
       <span

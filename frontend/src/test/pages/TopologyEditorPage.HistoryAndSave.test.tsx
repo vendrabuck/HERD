@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
-import { Routes, Route } from "react-router-dom";
+import { Routes, Route, useLocation } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Node } from "@xyflow/react";
@@ -183,10 +183,17 @@ function renderPage() {
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
           <Route path="/topology" element={<div>topology list page</div>} />
+          <Route path="/reservations" element={<ReservationsProbe />} />
         </Routes>
       </MemoryDataRouter>
     </QueryClientProvider>,
   );
+}
+
+// Where Open reservation lands: shows the reservation the navigation asks to open.
+function ReservationsProbe() {
+  const state = useLocation().state as { openReservation?: { id: string } } | null;
+  return <div>reservations page opening {state?.openReservation?.id ?? "nothing"}</div>;
 }
 
 async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
@@ -999,6 +1006,43 @@ describe("TopologyEditorPage toolbar handlers and misc branches", () => {
     fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
     expect(await screen.findByLabelText("Instance count 1")).toHaveValue(2);
     expect(screen.getByLabelText("Instance count 2")).toHaveValue(5);
+  });
+});
+
+describe("TopologyEditorPage first booking (newcomer path)", () => {
+  it("opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays", async () => {
+    const created = { id: "res-created-1", device_ids: ["d-1"], status: "PENDING" };
+    let body: Record<string, unknown> | null = null;
+    server.use(
+      ...baseHandlers(),
+      http.post("/api/reservations/", async ({ request }) => {
+        body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(created);
+      }),
+    );
+    await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
+    const start = (await screen.findByLabelText("Start time")) as HTMLInputElement;
+    expect(start.value).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    expect((screen.getByLabelText("End time") as HTMLInputElement).value).toMatch(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
+    expect(body).toMatchObject({ device_ids: ["d-1"], topology_id: TOPO_ID });
+    const [render_, options] = toastSuccess.mock.calls[0] as [
+      (t: { id: string }) => React.ReactElement,
+      { id: string; duration: number },
+    ];
+    expect(options).toEqual({ id: "reservation-created", duration: Infinity });
+    const toastView = render(render_({ id: "t-1" }));
+    expect(toastView.getByText("Reservation created")).toBeInTheDocument();
+    fireEvent.click(toastView.getByRole("button", { name: "Open reservation" }));
+    expect(
+      await screen.findByText("reservations page opening res-created-1"),
+    ).toBeInTheDocument();
   });
 });
 

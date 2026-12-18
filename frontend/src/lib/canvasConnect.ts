@@ -71,8 +71,13 @@ export interface ConnectSelectedState {
   note: string;
 }
 
-export const CONNECT_SELECTED_NONE = "Select two devices to connect them";
-export const CONNECT_SELECTED_ONE = "Select one more device to connect";
+// The canvas adds a node to the selection on a click with the multi-selection
+// key held (multiSelectionKey below: Control, or Command on a Mac, where a
+// Control click is a right click); a Shift click does not add one, so the two
+// hints name the key.
+export const CONNECT_SELECTED_NONE =
+  "Click a device, then Ctrl-click (Cmd-click on a Mac) a second device to connect them";
+export const CONNECT_SELECTED_ONE = "Ctrl-click (Cmd-click on a Mac) a second device to connect them";
 export function connectSelectedTooMany(count: number): string {
   return `${count} selected: select only two to connect`;
 }

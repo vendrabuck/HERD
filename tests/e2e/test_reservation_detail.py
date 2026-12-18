@@ -41,9 +41,12 @@ def test_reservation_detail_modal_opens(admin_browser, base_url, transient_reser
             (By.XPATH, "//dialog[@open]//*[contains(text(), 'Reservation')]")
         )
     )
-    # Five tab buttons: Details, Inventory, Routes, Wiring, Schedule.
+    # Five tab buttons: Details, Inventory, Routes, Wiring, Schedule. Scoped to the
+    # open dialog: every list row has a Details button of its own.
     for label in ("Details", "Inventory", "Routes", "Wiring", "Schedule"):
-        admin_browser.find_element(By.XPATH, f"//button[normalize-space()='{label}']")
+        admin_browser.find_element(
+            By.XPATH, f"//dialog[@open]//button[normalize-space()='{label}']"
+        )
 
 
 def test_reservation_detail_tabs_switch(admin_browser, base_url, transient_reservation):

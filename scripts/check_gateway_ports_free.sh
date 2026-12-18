@@ -29,6 +29,8 @@
 # (default empty) follows that URL, after a space, on each "use it as is" line: the
 # Makefile passes its GATEWAY_URL_HINT, which says how to reach a loopback address
 # from another machine (issue #2116), and is empty for any other address.
+# A refusal ends with one line naming the two port settings, so a stack can move
+# off the held ports instead of stopping the holder.
 # With --list it prints one line per holder that is not ours, nothing else, and
 # exits 0: "project <name> herd" for a compose project whose every container on
 # those ports is its `traefik` service (com.docker.compose.service), as on every
@@ -190,4 +192,5 @@ while IFS='|' read -r holder workdir; do
 done <<BLOCKING
 $blocking
 BLOCKING
+echo "  Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT (see .env.example)."
 exit 1

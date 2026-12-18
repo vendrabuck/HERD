@@ -51,7 +51,10 @@ CSV export does not carry element attachments (see [BULK_IMPORT_EXPORT.md](BULK_
    (named `Add to canvas: <device>`), which works from the keyboard too.
 2. The device appears as a node labeled with its name and a small device-type icon. A
    `+` add lands at the centre of the visible canvas, or on the nearest free spot
-   around it, so adding several in a row never stacks them on one spot.
+   around it, so adding several in a row never stacks them on one spot. The canvas
+   then shows the new node: until you zoom or pan yourself it fits the view to the
+   whole drawing after each add; after that it keeps your zoom and only pans to a new
+   node that landed out of view (Fit View hands the view back to the automatic fit).
 3. Drop duplicates are prevented: dropping the same device twice is a no-op, and a card
    leaves the palette once its device is on the canvas.
 
@@ -70,7 +73,7 @@ save.
 Without a pointer, select the two nodes (Tab to the first and press Enter, Tab to the
 second and press Control+Enter, Command+Enter on macOS) and press **Connect selected** in
 the toolbar. It opens the same surface a drag between them would. The note beside it says
-why it is unavailable (for example "Select one more device to connect" or the topology
+why it is unavailable (for example "Ctrl-click (Cmd-click on a Mac) a second device to connect them" or the topology
 type mismatch) or which pair it will connect.
 
 Click-and-drag from one device's handle to another's to open the **wiring dialog**, titled
@@ -90,7 +93,10 @@ connection.
    edge, are grayed out and tagged `WIRED`; clicking one explains why instead of letting
    you reuse it. A port with a registered physical cable is tagged `CABLED`
    (informational only, still selectable); an uncabled port is tagged `no cable`
-   (informational too, mirroring the old `(no cable)` warning).
+   (informational too, mirroring the old `(no cable)` warning). Hovering a port says
+   what its tag means, and a screen reader reads the same text as the port's
+   description: "Cabled: patched into the lab, so a line on this port can be wired" or
+   "No cable: nothing is patched to this port, so a line on it cannot be wired".
    A port at an end of a connection an admin shared between two switches is tagged
    `backbone` and cannot be chosen as the end of a line: its row is grayed out, a click
    says why, and a drag or Connect 1:1 passes it by. Quick connect lists it as
