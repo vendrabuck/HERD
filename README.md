@@ -43,16 +43,20 @@ What HERD does, feature by feature, is in [FEATURES.md](FEATURES.md); what is pl
 
 ## Quickstart
 
-You need Docker Compose 2.27.1 or later, GNU make, `openssl`, and `python3` 3.9 or later. [FRESH_SETUP.md](FRESH_SETUP.md) lists every prerequisite and explains each step.
+You need Docker Compose 2.27.1 or later, GNU make, `openssl`, `python3` 3.9 or later, and [uv](https://docs.astral.sh/uv/) for `make seed` (install it with `curl -LsSf https://astral.sh/uv/install.sh | sh`).
 
 ```bash
 git clone https://github.com/vendrabuck/HERD.git && cd HERD
 make init   # writes .env with generated secrets; prints the superadmin email and password once
 make up     # makes a self-signed TLS certificate if there is none, then builds and starts the stack
-make seed   # optional, needs uv: demo users, devices, cabling, and topologies
+make seed   # recommended for a first look: demo users, devices, cabling, and topologies
 ```
 
-Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed. A fresh clone has no `.gitignore`, so keep `.env` out of any commit.
+The first `make up` builds 14 images from source: expect about 1 GB of downloads and 10 to 15 minutes on an ordinary connection, then about 2 GB of memory and up to about 4 GB of disk for the running stack. These four commands are all a first look needs; [FRESH_SETUP.md](FRESH_SETUP.md) is the reference for every prerequisite and option.
+
+Open `https://localhost`, accept the certificate warning (or trust the certificate, [FRESH_SETUP.md](FRESH_SETUP.md) step 3), and sign in with the email and password `make init` printed; `make up` and `make seed` each end by printing the address and what to do next. A fresh clone has no `.gitignore`, so keep `.env` out of any commit.
+
+AI planning (the Use AI button) is off until you set a provider in `.env`: `AI_API_KEY` for the Anthropic API, or `AI_PROVIDER=openai_compat` with `AI_BASE_URL` and `AI_MODEL` for a local model such as Ollama, which is free. [docs/AI_PROVIDERS.md](docs/AI_PROVIDERS.md) has the steps.
 
 ## Architecture
 

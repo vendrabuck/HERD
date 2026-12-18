@@ -872,8 +872,18 @@ _everything-seed:
 	fi
 	uv run python -m seedtools full
 
-# Public alias so `make seed` works against an already-running stack.
+# Public alias so `make seed` works against an already-running stack. It ends with
+# three lines for a first look: the address (GATEWAY_URL, so the stack's own under
+# STACK and the bind address when HERD_GATEWAY_BIND is set), one seeded topology to
+# open, and one demo sign-in, the scadmin account the seed's ACL fixtures create and
+# print (seedtools/acl_fixtures.py). The gate's seed runs _everything-seed alone, so
+# its log is unchanged. tests/unit/test_gateway_ports_guard.py pins the three lines and
+# tests/unit/test_extra_stack.py the address under STACK.
 seed: _everything-seed  ## Seed a running stack with demo users, devices, cabling, and topologies
+	@echo ""
+	@echo "HERD is at $(GATEWAY_URL)"
+	@echo "Open first: Topology, then search for Point-to-Point Link and open it"
+	@echo "Demo sign-in: scadmin@herd.dev / scadmin123 (admin, sees all)"
 
 # The two lab demos on their own, against an already-seeded stack: what the
 # retired scripts/seed_frr_demo.sh and scripts/seed_nos_lab.sh wrapped. Both are
@@ -1062,8 +1072,12 @@ certs:  ## Generate the gateway's self-signed TLS certificate if it has no key (
 
 up: dev  ## Start the full stack in dev mode (hot reload), alias of dev
 
+# `make up` (and `make dev`) ends with one line: the address (GATEWAY_URL) and the
+# account to sign in with. It names the .env settings the superadmin came from and
+# never prints or reads a password. Pinned in tests/unit/test_gateway_ports_guard.py.
 dev: _assert-gateway-ports-free certs  ## Start the full stack in dev mode (build + detached)
 	docker compose up --build -d
+	@echo "HERD is starting at $(GATEWAY_URL). Once it answers, sign in as the superadmin made from SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in .env on the first start (make init printed both when it set them)."
 
 prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides (no reload)
 	docker compose -f docker-compose.yml up --build -d
