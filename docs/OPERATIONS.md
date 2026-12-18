@@ -58,6 +58,8 @@ The config login limits failed attempts. From a source address's third consecuti
 
 ## Upgrade path
 
+Before any upgrade, read the `### Upgrading from X.Y.Z` block of each release you are moving past in [CHANGELOG.md](../CHANGELOG.md); it lists the steps that release needs, some of them before the `git pull` below. The paragraphs after the commands describe how the upgrade behaves and the steps of older releases.
+
 On a production host (a stack started with `make prod`):
 
 ```bash
