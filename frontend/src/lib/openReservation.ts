@@ -34,3 +34,5 @@ export function reservationToOpen(state: unknown): Reservation | null {
 /** The topology editor's toast after a booking, and its action's label. */
 export const RESERVATION_CREATED_TEXT = "Reservation created";
 export const OPEN_RESERVATION_LABEL = "Open reservation";
+/** The toast's fixed id: a later create replaces the earlier toast, never stacks. */
+export const RESERVATION_CREATED_TOAST_ID = "reservation-created";

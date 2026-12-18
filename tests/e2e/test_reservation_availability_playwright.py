@@ -179,11 +179,26 @@ def test_the_create_dialog_lists_a_device_booked_in_the_typed_window(pw_page, bo
 
     page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
     wait_canvas_ready(page)
+    window_start = page.evaluate("(v) => new Date(v).toISOString()", start_local)
+    window_end = page.evaluate("(v) => new Date(v).toISOString()", end_local)
     page.get_by_role("button", name="Reserve Topology (1 device)", exact=True).click()
     dialog = page.locator("dialog[open]")
     expect(dialog).to_have_accessible_name("Create Reservation", timeout=WAIT_MS)
-    dialog.locator("#res-start").fill(start_local)
-    dialog.locator("#res-end").fill(end_local)
+
+    # The form opens with its default window (one to five hours ahead), which also
+    # overlaps the booking, so a busy list alone would not prove the typed window was
+    # asked about. Wait for the availability answer to the typed window itself.
+    def _typed_window(response) -> bool:
+        request = response.request
+        if request.method != "POST" or not request.url.endswith("/api/reservations/availability"):
+            return False
+        body = json.loads(request.post_data or "null") or {}
+        return body.get("start_time") == window_start and body.get("end_time") == window_end
+
+    with page.expect_response(_typed_window, timeout=WAIT_MS) as typed:
+        dialog.locator("#res-start").fill(start_local)
+        dialog.locator("#res-end").fill(end_local)
+    assert typed.value.ok, typed.value.status
 
     busy = dialog.get_by_role("list", name="Busy in this window", exact=True)
     expect(busy.get_by_role("listitem")).to_have_count(1, timeout=WAIT_MS)
@@ -193,8 +208,6 @@ def test_the_create_dialog_lists_a_device_booked_in_the_typed_window(pw_page, bo
     expect(item.get_by_text(free_from, exact=True)).to_be_visible()
 
     # Read-back: the same question through the API.
-    window_start = page.evaluate("(v) => new Date(v).toISOString()", start_local)
-    window_end = page.evaluate("(v) => new Date(v).toISOString()", end_local)
     entry = _availability(lab, lab.b.id, window_start, window_end)
     assert entry["free"] is False, entry
     assert _instant(entry["free_at"]) == _instant(future["end_time"]), (entry, future)

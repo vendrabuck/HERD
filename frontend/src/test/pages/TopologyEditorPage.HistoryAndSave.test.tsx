@@ -1034,9 +1034,9 @@ describe("TopologyEditorPage first booking (newcomer path)", () => {
     expect(body).toMatchObject({ device_ids: ["d-1"], topology_id: TOPO_ID });
     const [render_, options] = toastSuccess.mock.calls[0] as [
       (t: { id: string }) => React.ReactElement,
-      { duration: number },
+      { id: string; duration: number },
     ];
-    expect(options).toEqual({ duration: Infinity });
+    expect(options).toEqual({ id: "reservation-created", duration: Infinity });
     const toastView = render(render_({ id: "t-1" }));
     expect(toastView.getByText("Reservation created")).toBeInTheDocument();
     fireEvent.click(toastView.getByRole("button", { name: "Open reservation" }));

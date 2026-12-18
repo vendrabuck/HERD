@@ -338,16 +338,25 @@ export function ReservationsPage() {
   const [skip, setSkip] = useState(0);
   // A reservation another page asked to open (lib/openReservation.ts): shown
   // at once, then dropped from the history entry so it opens only this once.
+  // Read per navigation (location.key), not only on mount: Open reservation
+  // can be pressed while this page is already showing, which navigates here
+  // again without remounting it. The replace swaps the entry in place, so no
+  // history entry is added and a reload or a return to it opens nothing.
   const location = useLocation();
   const navigate = useNavigate();
   const [selectedReservation, setSelectedReservation] = useState<Reservation | null>(() =>
     reservationToOpen(location.state),
   );
-  const openRequested = reservationToOpen(location.state) !== null;
+  const { key: locationKey, state: locationState, pathname, search } = location;
   useEffect(() => {
-    if (!openRequested) return;
-    navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null });
-  }, [openRequested, navigate, location.pathname, location.search]);
+    const requested = reservationToOpen(locationState);
+    if (!requested) return;
+    // Intentional state sync: opening the dialog a navigation asked for.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setSelectedReservation(requested);
+    navigate({ pathname, search }, { replace: true, state: null });
+    // Each navigation has its own key, so the state is read once per entry.
+  }, [locationKey, locationState, navigate, pathname, search]);
   const [createOpen, setCreateOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [confirmAction, setConfirmAction] = useState<BulkAction | null>(null);

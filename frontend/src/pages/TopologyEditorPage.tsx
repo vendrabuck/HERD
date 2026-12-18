@@ -162,6 +162,7 @@ import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
 import {
   OPEN_RESERVATION_LABEL,
   RESERVATION_CREATED_TEXT,
+  RESERVATION_CREATED_TOAST_ID,
   RESERVATIONS_PATH,
   openReservationState,
 } from "@/lib/openReservation";
@@ -2645,11 +2646,15 @@ function TopologyEditorInner() {
             }
             prefillWindow
             onCreated={(reservation) =>
-              toastSuccessWithAction(RESERVATION_CREATED_TEXT, {
-                label: OPEN_RESERVATION_LABEL,
-                onAction: () =>
-                  navigate(RESERVATIONS_PATH, { state: openReservationState(reservation) }),
-              })
+              toastSuccessWithAction(
+                RESERVATION_CREATED_TEXT,
+                {
+                  label: OPEN_RESERVATION_LABEL,
+                  onAction: () =>
+                    navigate(RESERVATIONS_PATH, { state: openReservationState(reservation) }),
+                },
+                { id: RESERVATION_CREATED_TOAST_ID },
+              )
             }
             onClose={() => setShowReserveModal(false)}
           />

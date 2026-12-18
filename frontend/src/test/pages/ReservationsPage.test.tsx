@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { openReservationState } from "@/lib/openReservation";
 import type { Reservation } from "@/types/reservation.types";
 import userEvent from "@testing-library/user-event";
@@ -602,6 +602,105 @@ describe("ReservationsPage", () => {
     expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
     await waitFor(() => expect(location!.state).toBeNull());
     // Still open after the history entry lost the request.
+    expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
+  });
+
+  // Open reservation pressed while the Reservations page is already showing (the
+  // editor's toast outlives the editor): the page stays mounted and must still open
+  // the booking, and the request is consumed by replacing the entry, not by adding one.
+  function renderWithNavigator(entries: Parameters<typeof MemoryRouter>[0]["initialEntries"], index?: number) {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const probe: {
+      navigate: ReturnType<typeof useNavigate> | null;
+      location: ReturnType<typeof useLocation> | null;
+    } = { navigate: null, location: null };
+    function Probe() {
+      probe.navigate = useNavigate();
+      probe.location = useLocation();
+      return null;
+    }
+    const view = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={entries} initialIndex={index}>
+          <Routes>
+            <Route path="/reservations" element={<ReservationsPage />} />
+            <Route path="/topology/:id" element={<div>editor page</div>} />
+          </Routes>
+          <Probe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return { probe, view };
+  }
+
+  it("opens the booking when Open reservation navigates to the page that is already showing, and adds no history entry", async () => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [RESERVATION], total: 1, skip: 0, limit: 50 }),
+      ),
+    );
+    const { probe } = renderWithNavigator(["/topology/t-1", "/reservations"], 1);
+    await waitFor(() => expect(screen.getByText("alice")).toBeInTheDocument());
+    expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+
+    act(() => {
+      probe.navigate!("/reservations", { state: openReservationState(RESERVATION as Reservation) });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id),
+    );
+    await waitFor(() => expect(probe.location!.state).toBeNull());
+
+    // Back goes to the entry before the toast's navigation, which never held a
+    // request; forward returns to the consumed entry. Neither reopens the dialog.
+    fireEvent.click(screen.getByText("close-detail-modal"));
+    act(() => probe.navigate!(-1));
+    await waitFor(() => expect(probe.location!.pathname).toBe("/reservations"));
+    act(() => probe.navigate!(1));
+    await waitFor(() => expect(probe.location!.pathname).toBe("/reservations"));
+    expect(probe.location!.state).toBeNull();
+    expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+    // One more back passes the page's first entry and reaches the editor, so the
+    // consumed request replaced its entry instead of adding one.
+    act(() => probe.navigate!(-2));
+    await waitFor(() => expect(screen.getByText("editor page")).toBeInTheDocument());
+  });
+
+  it("opens the booking when arriving from the editor, and a refresh of the consumed entry opens nothing", async () => {
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [], total: 0, skip: 0, limit: 50 }),
+      ),
+    );
+    const { probe, view } = renderWithNavigator(["/topology/t-1"]);
+    act(() => {
+      probe.navigate!("/reservations", { state: openReservationState(RESERVATION as Reservation) });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id),
+    );
+    await waitFor(() => expect(probe.location!.state).toBeNull());
+    const consumed = { pathname: probe.location!.pathname, state: probe.location!.state };
+    view.unmount();
+
+    // A refresh mounts the page again on the entry as it now stands.
+    renderWithNavigator([consumed]);
+    await waitFor(() => expect(screen.getByText("No reservations yet")).toBeInTheDocument());
+    expect(screen.queryByTestId("reservation-detail-modal")).not.toBeInTheDocument();
+  });
+
+  it("opens a booking the list does not show: the dialog reads it by id", async () => {
+    const other = { ...RESERVATION, id: "77777777-2222-3333-4444-555555555555", purpose: "other run" };
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [other], total: 1, skip: 0, limit: 50 }),
+      ),
+    );
+    renderWithNavigator([
+      { pathname: "/reservations", state: openReservationState(RESERVATION as Reservation) },
+    ]);
+    expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
+    await waitFor(() => expect(screen.getByText("other run", ROW_PURPOSE)).toBeInTheDocument());
     expect(screen.getByTestId("reservation-detail-modal")).toHaveTextContent(RESERVATION.id);
   });
 

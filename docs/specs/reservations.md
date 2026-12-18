@@ -539,12 +539,13 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   once at mount, so a first booking needs no typing and nothing later changes a time the
   user entered; opened from New Reservation on the Reservations page it starts empty. A
   create from the editor is followed by a success toast reading `Reservation created`
-  that stays until dismissed, with an `Open reservation` button and a `Dismiss` button;
-  Open reservation closes the toast and navigates to the Reservations page, whose detail
+  that stays until dismissed, with an `Open reservation` button and a `Dismiss` button,
+  under the fixed id `reservation-created`, so a later create replaces the earlier toast
+  instead of stacking another; Open reservation closes the toast and navigates to the Reservations page, whose detail
   dialog opens on the created reservation (RES-VIEW-6). A create from New Reservation
   keeps the plain `Reservation created` toast. \
-  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`, `handleSubmit`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorInner`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessWithAction`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/lib/openReservation.ts` (`RESERVATION_CREATED_TEXT`, `OPEN_RESERVATION_LABEL`, `openReservationState`) \
-  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`starts with the AI dialogs' default window, one to five hours from now, when asked to prefill`, `starts empty without prefillWindow, as the Reservations page opens it`, `never overwrites a time the user entered, on a later render or a later clock`, `books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration with its action and Dismiss; the action closes it, then runs`, `Dismiss closes it without running the action`)
+  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`, `handleSubmit`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorInner`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessWithAction`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/lib/openReservation.ts` (`RESERVATION_CREATED_TEXT`, `OPEN_RESERVATION_LABEL`, `RESERVATION_CREATED_TOAST_ID`, `openReservationState`) \
+  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`starts with the AI dialogs' default window, one to five hours from now, when asked to prefill`, `starts empty without prefillWindow, as the Reservations page opens it`, `never overwrites a time the user entered, on a later render or a later clock`, `books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration with its action and Dismiss; the action closes it, then runs`, `Dismiss closes it without running the action`, `a second toast under the same id replaces the first instead of stacking, and offers the latest action`, `without an id, two toasts stack`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -1429,20 +1430,25 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Pinned by: `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `keeps the short id for an admin, whose listing already names every device that exists`, `keeps the short id, not Hidden device, when the batch read fails`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
 - **RES-VIEW-6.** Another page opens one reservation's detail dialog on the Reservations
   page by navigating there with the reservation in the history state
-  (`openReservationState`); the page opens the dialog on it at once and replaces the
-  history entry with one without it, so a reload or a return to the entry opens nothing.
+  (`openReservationState`); the page reads that state on every navigation (keyed on the
+  location's key), also when it is already showing, opens the dialog on it at once, and
+  replaces the history entry with one without it, adding no entry, so a reload or a
+  return to the entry opens nothing. A booking the list does not show opens too.
   A state that does not hold an object with a non-empty string `id` and a `device_ids`
   list opens nothing. The dialog reads the reservation again by id (RES-VIEW-4). \
   Enforced in: `frontend/src/lib/openReservation.ts` (`openReservationState`, `reservationToOpen`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
-  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`opens the reservation another page asked for in its navigation state, once, and drops the request from history`, `opens nothing for %s`)
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`opens the reservation another page asked for in its navigation state, once, and drops the request from history`, `opens the booking when Open reservation navigates to the page that is already showing, and adds no history entry`, `opens the booking when arriving from the editor, and a refresh of the consumed entry opens nothing`, `opens a booking the list does not show: the dialog reads it by id`, `opens nothing for %s`)
 - **RES-VIEW-7.** The detail dialog's Routes tab is headed `Possible routes between these
-  devices`, with the note `Every shortest chain of lab cables between each pair of booked
-  devices, on any of their ports. What HERD wired for this reservation, and on which
-  ports, is on the Wiring tab.` above its route cards: it asks the batch pathfind
-  (TOPO-PATH-1) for every pair of the reservation's devices with no port named, so a
-  route can run through other ports than a link drawn on the topology. \
+  devices`, with the note `The shortest chains of lab cables between each pair of booked
+  devices: one route for each sequence of devices passed through, shown on the ports of
+  the first such chain found, at most 256 routes per pair. What HERD wired for this
+  reservation, and on which ports, is on the Wiring tab.` above its route cards: it asks
+  the batch pathfind (TOPO-PATH-1) for every pair of the reservation's devices with no
+  port named, and the pathfind collapses chains through the same devices into one route
+  (TOPO-PATH-4), so a route can run through other ports than a link drawn on the
+  topology, and parallel cables between two devices show as one route. \
   Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `ROUTES_TAB_HEADING`, `ROUTES_TAB_NOTE`) \
-  Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`says what it shows: possible routes on any ports, with the wiring on the Wiring tab, and asks pathfind with no port`)
+  Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`says what it shows: possible routes, one per device sequence, with the wiring on the Wiring tab, and asks pathfind with no port`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \

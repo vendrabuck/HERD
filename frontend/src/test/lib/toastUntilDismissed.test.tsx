@@ -141,3 +141,31 @@ describe("toastSuccessWithAction", () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 });
+
+describe("toastSuccessWithAction with an id", () => {
+  it("a second toast under the same id replaces the first instead of stacking, and offers the latest action", () => {
+    render(<Toaster />);
+    const first = vi.fn();
+    const second = vi.fn();
+    act(() => {
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction: first }, { id: "same" });
+    });
+    act(() => {
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction: second }, { id: "same" });
+    });
+    advance(1_000);
+    expect(screen.getAllByText("Reservation created")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Open reservation" }));
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+  });
+
+  it("without an id, two toasts stack", () => {
+    render(<Toaster />);
+    act(() => {
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction: vi.fn() });
+      toastSuccessWithAction("Reservation created", { label: "Open reservation", onAction: vi.fn() });
+    });
+    expect(screen.getAllByText("Reservation created")).toHaveLength(2);
+  });
+});

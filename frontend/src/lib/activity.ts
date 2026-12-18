@@ -18,7 +18,7 @@ export function activityCellText(active: number, reserved: number): string {
  * How the reserved hours are counted (RES-ACTIVITY-7), said under the figure on
  * the Details tab: each device counts every UTC hour its measured window meets,
  * which ends now on a running booking, and a begun hour counts whole. So two
- * devices in the first UTC hour of a two-hour booking read "0 of 2", one hour
+ * devices in the first UTC hour of a two-hour booking count R = 2, one hour
  * each, though the booking holds them for two hours (the newcomer walk, 2026-12-17).
  */
 export const RESERVED_HOURS_SENTENCE =
