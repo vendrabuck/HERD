@@ -26,6 +26,19 @@ DEFAULT_EVENT_TYPES = (
     "reservation.wiring_refused",
 )
 
+# Event types that have no preference of their own and follow another one's
+# (RES-FORK-25): the message that a refusal cleared is governed by the owner's
+# "Wiring not set up" choice, so a user who muted the refusal never hears the
+# all-clear either. Never a key of DEFAULT_EVENT_TYPES, so Settings shows no toggle.
+PREFERENCE_KEY_OF = {
+    "reservation.wiring_unblocked": "reservation.wiring_refused",
+}
+
+
+def preference_key(event_type: str) -> str:
+    """The `events` key that decides whether `event_type` is sent."""
+    return PREFERENCE_KEY_OF.get(event_type, event_type)
+
 
 class NotificationChannels(BaseModel):
     """Per-user channel opt-in.
@@ -46,7 +59,7 @@ class NotificationPreferences(BaseModel):
     events: dict[str, bool] = Field(default_factory=dict)
 
     def event_enabled(self, event_type: str) -> bool:
-        return self.events.get(event_type, True)
+        return self.events.get(preference_key(event_type), True)
 
     def channel_enabled(self, channel: str) -> bool:
         return bool(getattr(self.channels, channel, True))
