@@ -36,7 +36,7 @@ Required values (also listed in `.env.example`):
 
 Optional but recommended: `SUPERADMIN_EMAIL`, `SUPERADMIN_USERNAME`, `SUPERADMIN_PASSWORD` seed the initial admin account on first startup. They are not required for bootstrap; if omitted, create the first admin through the UI after setup.
 
-Optional: `AI_API_KEY` and `AI_MODEL` enable AI topology generation. Leaving them blank is supported; the Use AI button just stays hidden.
+Optional: `AI_API_KEY` and `AI_MODEL` enable AI topology generation. Leaving them blank is supported; the Use AI button then shows disabled, and hovering it says why.
 
 If any required var is missing, the config service logs a warning listing them and falls back to Option B; a refused `AUTH_SECRET_KEY` or `AUTH_ALGORITHM` is logged the same way, with the refusal message, and nothing is written.
 

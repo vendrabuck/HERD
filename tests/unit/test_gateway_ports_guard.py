@@ -42,10 +42,17 @@ These tests pin both fixes without a stack and without a Docker daemon:
   stack is about to bind, so a stack on other ports beside a holder of 80 and 443
   starts and a second stack on the same ports is refused; the Makefile reads both
   from the environment or `.env` as it reads the bind, passes them to both guards,
-  and GATEWAY_URL (so every exported harness URL) carries a non-default HTTPS port.
+  and GATEWAY_URL (so every exported harness URL) carries a non-default HTTPS port;
+- `make up` (and `make dev`) ends, after a successful compose up only, with one line
+  naming that URL and the .env settings the superadmin came from, expanding nothing
+  but GATEWAY_URL, so no password is read or printed; `make seed` ends, after a
+  successful seed only, with the URL, the seeded topology to open, and the demo
+  sign-in the seed's ACL fixtures create, while the gate's `_everything-seed`
+  prints none of them (a stub `uv` stands in for the seed).
 """
 
 import os
+import re
 import shutil
 import signal
 import stat
@@ -1519,3 +1526,130 @@ def test_the_postgres_live_phase_takes_its_port_from_postgres_host_port():
     assert "\tpgport=$(POSTGRES_HOST_PORT); \\" in recipe
     assert "@127.0.0.1:$${pgport}/" in text
     assert "POSTGRES_PORT=" not in text
+
+
+# -- What `make up` and `make seed` print last (the newcomer's first hour) ------
+
+SECRET = "not-printed-Zq7"  # a SUPERADMIN_PASSWORD the closing lines must never show
+
+UP_LINE = (
+    "HERD is starting at {url}. Sign in with SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD from "
+    ".env (the setup step printed both if it wrote them). Editing them after the first "
+    "start does not change the account."
+)
+SEED_LINES = [
+    "",
+    "HERD is at {url}",
+    "Open first: Topology, then search for Point-to-Point Link and open it",
+    "Demo sign-in: scadmin@herd.dev / scadmin123 (admin, sees all)",
+]
+SIGN_IN_DOTENV = f"SUPERADMIN_EMAIL=admin@localhost\nSUPERADMIN_PASSWORD={SECRET}\n"
+
+
+def _stub_uv(tmp_path: Path, rc: int = 0) -> None:
+    """A stub `uv` beside the stub docker: it records nothing and exits `rc`, so
+    `make seed` runs its closing lines (or fails before them) with no stack."""
+    uv = tmp_path / "stub" / "bin" / "uv"
+    uv.write_text(f"#!/bin/sh\nexit {rc}\n")
+    uv.chmod(uv.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("dotenv", "url"),
+    [
+        ("", "https://localhost"),
+        (f"HERD_GATEWAY_BIND={BOUND}\n", f"https://{BOUND}"),
+        (PORTS_DOTENV, f"https://{BOUND}:10443"),
+    ],
+)
+@pytest.mark.parametrize("target", ["up", "dev"])
+def test_up_ends_with_the_address_and_the_account_never_a_password(tmp_path, dotenv, url, target):
+    root = _checkout(tmp_path, "herd-public", dotenv=SIGN_IN_DOTENV + dotenv)
+    env, calls = _stub_docker(tmp_path, {}, compose_name="herd-public")
+    result = _make(root, target, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == UP_LINE.format(url=url)
+    assert SECRET not in result.stdout + result.stderr
+    assert _ran_up(calls)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_up_prints_no_closing_line_when_compose_up_fails(tmp_path):
+    """The line follows a successful `docker compose up` only: a failed start ends
+    with compose's own error, not an address that does not answer."""
+    root = _checkout(tmp_path, "herd-public")
+    env, _ = _stub_docker(tmp_path, {}, compose_name="herd-public")
+    docker = tmp_path / "stub" / "bin" / "docker"
+    docker.write_text(
+        docker.read_text().replace(
+            'echo "$*" >> "$d/calls.log"\n',
+            'echo "$*" >> "$d/calls.log"\ncase " $* " in *" up "*) exit 1 ;; esac\n',
+        )
+    )
+    result = _make(root, "up", env)
+    assert result.returncode != 0
+    assert "HERD is starting" not in result.stdout
+
+
+def test_up_reads_no_setting_for_its_closing_line():
+    """The closing line expands GATEWAY_URL and nothing else: no password, and no
+    .env read of its own (dotenv_value, env_or_dotenv) that could pick one up."""
+    _, recipe = _rule("dev")
+    (closing,) = [line for line in recipe if "HERD is starting" in line]
+    assert re.findall(r"\$\(([^)]*)\)", closing) == ["GATEWAY_URL"]
+    assert "$$" not in closing
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("dotenv", "url"),
+    [
+        ("", "https://localhost"),
+        (f"HERD_GATEWAY_BIND={BOUND}\n", f"https://{BOUND}"),
+        (PORTS_DOTENV, f"https://{BOUND}:10443"),
+    ],
+)
+def test_seed_ends_with_the_address_a_topology_and_a_demo_sign_in(tmp_path, dotenv, url):
+    root = _checkout(tmp_path, "herd-public", dotenv=SIGN_IN_DOTENV + dotenv)
+    env, calls = _stub_docker(tmp_path, {})
+    _stub_uv(tmp_path)
+    result = _make(root, "seed", env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-4:] == [line.format(url=url) for line in SEED_LINES]
+    assert SECRET not in result.stdout + result.stderr
+    assert _calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_a_failed_seed_prints_no_closing_lines(tmp_path):
+    root = _checkout(tmp_path, "herd-public")
+    env, _ = _stub_docker(tmp_path, {})
+    _stub_uv(tmp_path, rc=1)
+    result = _make(root, "seed", env)
+    assert result.returncode != 0
+    assert "Demo sign-in" not in result.stdout and "HERD is at" not in result.stdout
+
+
+def test_the_gate_seed_prints_no_closing_lines():
+    """`make everything` seeds through _everything-seed, so its log keeps the seed's
+    own summary as the last lines of that phase."""
+    _, recipe = _rule("_everything-seed")
+    assert not any("Demo sign-in" in line or "HERD is at" in line for line in recipe)
+
+
+def test_the_seed_closing_lines_name_what_the_seed_makes():
+    """The demo sign-in is the scadmin account the seed's ACL fixtures create, with
+    the password they already print, and the topology is one the seed's first set
+    always makes (it comes before VALID_TOPOLOGY_TARGET runs out)."""
+    from seedtools.acl_fixtures import ACL_TEST_USERS
+    from seedtools.catalog import VALID_TOPOLOGY_TARGET
+    from seedtools.topologies import SHAPE_CATALOG
+
+    (scadmin,) = [u for u in ACL_TEST_USERS if u["username"] == "scadmin"]
+    assert scadmin["role"] == "admin"
+    sign_in = f"{scadmin['email']} / {scadmin['password']}"
+    assert SEED_LINES[3] == f"Demo sign-in: {sign_in} (admin, sees all)"
+    names = [shape[0] for shape in SHAPE_CATALOG]
+    assert names.index("Point-to-Point Link") < VALID_TOPOLOGY_TARGET
+    assert "Point-to-Point Link" in SEED_LINES[2]

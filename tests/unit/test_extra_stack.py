@@ -2020,3 +2020,18 @@ def test_no_stack_suite_probes_a_loopback_port_at_a_literal_number():
 def test_the_literal_probe_scan_flags_both_kinds(source, hits):
     found = _literal_loopback_probes_text(source, REPO_ROOT / "tests" / "unit" / "probe.py")
     assert len(found) == hits, found
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_seed_under_stack_names_the_stack_s_own_address(tmp_path):
+    """`make seed` ends with the address to open (its first closing line,
+    tests/unit/test_gateway_ports_guard.py pins all three): under STACK it is the
+    stack's own URL, whatever HERD_BASE_URL the environment exports."""
+    root = _checkout(tmp_path, dotenv=f"HERD_GATEWAY_BIND={BOUND}\n")
+    env, calls = _stub_docker(tmp_path)
+    _stub_uv(calls)
+    env["HERD_BASE_URL"] = "https://elsewhere/api"
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", "seed")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"HERD is at https://{BOUND}:20443" in result.stdout.splitlines()
+    assert "elsewhere" not in result.stdout

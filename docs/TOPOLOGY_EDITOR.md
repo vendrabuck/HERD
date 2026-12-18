@@ -302,7 +302,7 @@ The fork's own History sidebar lists its versions the same way the standalone on
 
 ## AI generation (optional)
 
-If the AI orchestrator is configured, the toolbar includes a **Use AI** button. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
+The toolbar includes a **Use AI** button once `GET /api/ai/status` answers; it works when the AI orchestrator is configured and is otherwise disabled, with the reason on hover. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
 
 ## Keyboard and mouse reference
 

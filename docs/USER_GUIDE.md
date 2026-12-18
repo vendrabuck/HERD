@@ -202,7 +202,7 @@ See [TOPOLOGY_EDITOR.md](TOPOLOGY_EDITOR.md) for the full walkthrough. In short:
 
 ## AI topology generation (optional feature)
 
-If your admin has configured an AI provider, the topology editor gets a **Use AI** button. It takes a prompt (plus optional reference files) and proposes a topology you can accept, modify, or reject. See [AI_GENERATE.md](AI_GENERATE.md) for details.
+If your admin has configured an AI provider, the topology editor's **Use AI** button works; otherwise it is greyed out and hovering it says why. It takes a prompt (plus optional reference files) and proposes a topology you can accept, modify, or reject. See [AI_GENERATE.md](AI_GENERATE.md) for details.
 
 If the button isn't there, the feature is off on this deployment. The check is `ai_is_configured()`: for the default `anthropic` provider, either `AI_API_KEY` (hosted API) or `AI_BASE_URL` (a local Anthropic-compatible endpoint) being set is enough; for `openai_compat`, `AI_BASE_URL` must be set. Nothing you can do as a user; ask your admin if it should be enabled.
 

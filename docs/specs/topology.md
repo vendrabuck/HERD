@@ -1634,6 +1634,18 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   read, no read of the list holds them (`useReadAfterAction`, issue #1799). \
   Enforced in: `frontend/src/api/topologies.ts` (`useDeleteTopology`, `TOPOLOGY_DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/TopologyPage.tsx` (`handleDelete`); `frontend/src/pages/TopologyPage.tsx` (`TopologyRow`, `listRead`) \
   Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/pages/TopologyPage.test.tsx` (`closes the confirm dialog when the delete mutation fails, as after a success (issue #1782)`); `frontend/src/test/api/topologies.test.tsx` (`useDeleteTopology toasts on failure`, `useDeleteTopology toasts the in-use reason for the structured 409 (#977)`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/readAfterAction.test.tsx` (`after a delete the server took, Clone on the deleted row and on the others is held until the read lands`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
+- **TOPO-UILIST-9.** The topologies page is where a sign-in lands (`DEFAULT_AFTER_LOGIN`).
+  For an admin or superadmin it asks inventory for one row of the device list and one
+  row of the template list (every type) and, only when both answer a paged list with
+  `total` 0 and no items, shows one line above the list: `No devices or templates yet.
+  For demo data, run make seed in the HERD checkout. For your own gear, add a driver,
+  then a template, then a device.`, with `make seed` as code and the last three phrases
+  linked to `/admin/drivers`, `/templates`, and `/admin/add-device`. A loading, failed,
+  or malformed answer, or any device or template, shows nothing. Any other role, or no
+  account loaded, sees nothing new and sends neither request. The topology list's own
+  empty line is unchanged. \
+  Enforced in: `frontend/src/pages/TopologyPage.tsx` (`EmptyLabNote`, `isAdminRole`); `frontend/src/components/devices/EmptyLabNote.tsx` (`EmptyLabNote`, `answeredEmpty`); `frontend/src/lib/firstRun.ts` (`EMPTY_LAB_TEXT`, `EMPTY_LAB_LEAD`, `EMPTY_LAB_SEED_COMMAND`) \
+  Pinned by: `frontend/src/test/pages/TopologyPageEmptyLab.test.tsx` (`a %s on a stack with no devices and no templates reads the note, with its three links`, `an admin reads no note once %s`, `an admin reads no note when the inventory reads fail`, `an admin reads no note when an answer is not a paged list`, `a viewer with role %s reads no note and sends no request for it`)
 
 **Out of scope.** The shared left filter panel component is
 `frontend/src/components/ui/ListFilterPanel.tsx`, specified with the other list pages.
