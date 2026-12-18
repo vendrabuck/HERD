@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from seedtools import manual
@@ -627,3 +628,33 @@ def test_an_ended_trunk_booking_leaves_purpose_review(storied, monkeypatch):
     code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1), only=("purpose-queue",))
     assert (code, err) == (0, ""), out
     assert all(r["purpose_suggestion_dismissed_at"] for r in rows)
+
+
+def test_with_classification_off_an_ended_trunk_booking_stops_no_run(storied, monkeypatch):
+    # No suggestion ever comes on such a stack, so nothing waits in Purpose Review and
+    # there is nothing to dismiss; a stop here would skip every later piece.
+    stack = storied.clone()
+    stack.classification_enabled = False
+    rows = [_one_live(stack, b) for b in manual.TRUNK_BOOKINGS]
+    for row in rows:
+        _end(row, "COMPLETED")
+    code, out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1), only=("purpose-queue",))
+    assert (code, err) == (0, ""), out
+    assert "0 other suggestion(s) of the story dismissed" in out
+    assert not any(r["purpose_suggestion_dismissed_at"] for r in rows)
+
+
+def test_another_503_from_the_classifier_still_stops_the_run(storied, monkeypatch):
+    stack = storied.clone()
+    (row,) = [_one_live(stack, TRUNK_HOLD)]
+    _end(row, "COMPLETED")
+
+    def unavailable(request):
+        if request.method == "POST" and request.url.path.endswith(f"/{row['id']}/classify"):
+            return httpx.Response(503, json={"detail": "Service unavailable"})
+        return None
+
+    stack.on_request = unavailable
+    code, _out, err = _run(stack, monkeypatch, at=T0 + timedelta(hours=1), only=("purpose-queue",))
+    assert code == 1
+    assert f"POST /api/reservations/admin/purpose-review/{row['id']}/classify answered 503" in err

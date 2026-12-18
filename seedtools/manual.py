@@ -119,8 +119,11 @@ change because another piece took a device):
   dismisses the suggestion of every other ended row of the queue's markers (what a
   stopped run left) and of every ended row another piece's marker names, so of the
   story's rows only the three wait in Purpose Review (a used stack's own ended rows
-  may wait there too). A queue row a reviewer dismissed is replaced by a new booking.
-  Marker: the owner, the exact purpose, no topology.
+  may wait there too). On a stack with purpose classification off, another piece's
+  ended row is left as it is (the classifier answers 503
+  `purpose_classification_disabled`, no suggestion comes, so nothing waits). A queue
+  row a reviewer dismissed is replaced by a new booking. Marker: the owner, the exact
+  purpose, no topology.
 - `notifications` (user2): extends the future booking's end by two hours once (its
   end is one day after its start until then), which makes a "Reservation updated"
   notification; marks read the oldest notification about one of user2's marked
@@ -2060,7 +2063,7 @@ def seed_purpose_queue(story: Story) -> str:
     for row in [*leftovers, *_story_marked_rows(story)]:
         if row.get("status") not in ENDED or row.get("purpose_suggestion_dismissed_at"):
             continue
-        suggested = row.get("purpose_suggestion") or _classify(client, row)
+        suggested = row.get("purpose_suggestion") or _classify(client, row, off_is_none=True)
         if suggested:
             url = f"{BASE}/reservations/admin/purpose-review/{row['id']}/dismiss"
             expect(client.post(url), {200})
@@ -2104,15 +2107,24 @@ def _held(story: Story) -> set[str]:
     return set(canvas_device_ids((topology or {}).get("canvas_data")))
 
 
-def _classify(client: httpx.Client, row: dict) -> dict | None:
+def _classify(client: httpx.Client, row: dict, *, off_is_none: bool = False) -> dict | None:
     """Ask for a suggestion now when the row has none; the suggestion, or None. A 409
     `already_suggested` means the sweep classified it first, which is as good; a 409
     `not_eligible` (the stack did not queue the row for classification when it ended)
-    and any other 409 are refused, each in its own words."""
+    and any other 409 are refused, each in its own words. With `off_is_none` (another
+    piece's ended row, which only needs dismissing if it waits in Purpose Review), a 503
+    `purpose_classification_disabled` is None: on a stack with classification off no
+    suggestion comes, so nothing waits; any other failure fails the run as before."""
     if row.get("purpose_suggestion"):
         return row["purpose_suggestion"]
     url = f"{BASE}/reservations/admin/purpose-review/{row['id']}/classify"
-    response = expect(client.post(url), {200, 409})
+    response = client.post(url)
+    try:
+        expect(response, {200, 409})
+    except SeedRequestError:
+        if off_is_none and response.status_code == 503 and _conflict_error(response) == OFF:
+            return None
+        raise
     if response.status_code == 409:
         code = _conflict_error(response)
         if code == "already_suggested":
@@ -2137,8 +2149,13 @@ def _classify(client: httpx.Client, row: dict) -> dict | None:
     return answer.get("purpose_suggestion")
 
 
+# The classify route's 503 detail while the stack's purpose classification is off.
+OFF = "purpose_classification_disabled"
+
+
 def _conflict_error(response: httpx.Response) -> str | None:
-    """The `detail.error` code of a 409, or None when it has none."""
+    """The `detail.error` code of a 409 (or of the classify route's 503), or None when
+    it has none."""
     try:
         detail = response.json().get("detail")
     except (ValueError, AttributeError):

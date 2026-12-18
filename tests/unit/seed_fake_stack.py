@@ -102,6 +102,8 @@ class FakeStack:
         self.profile_filters: dict[str, dict] = {}
         self.closed_emails: set[str] = set()
         self.classify_outcome = "ok"
+        # False answers the classify route as a stack with purpose classification off.
+        self.classification_enabled = True
         self.wiring_reads_before_rows = 0
         # False makes `GET /cabling/topologies?owner=mine` list every account's
         # topologies, for a test of the seed's own owner check.
@@ -1159,6 +1161,9 @@ class FakeStack:
             return httpx.Response(409, json={"detail": {"error": "not_eligible"}})
         if reservation.get("purpose_suggestion"):
             return httpx.Response(409, json={"detail": {"error": "already_suggested"}})
+        if not self.classification_enabled:
+            detail = {"error": "purpose_classification_disabled"}
+            return httpx.Response(503, json={"detail": detail})
         if self.classify_outcome != "ok":
             return httpx.Response(
                 200, json={"outcome": self.classify_outcome, "purpose_suggestion": None}
