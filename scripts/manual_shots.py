@@ -89,6 +89,12 @@ figure's id is `<page>/<figure>`, and `<page>` names `docs/manual/<page>.html`. 
   and the check still passes on a stack where it is on. The guard aborts the request
   either way.
 
+- `expect_refused`: a list of `"POST <path>"` strings (`parse_expect_refused`), each
+  a path of REFUSED_POSTS exactly as written there (`{id}` included), each once: a
+  request that writes when the stack accepts it, which the figure's page must send
+  and the stack must refuse. It is the one way a capture sends a write that is not
+  on the allowlists below, and it changes nothing for any other spec or request.
+
 What a run does with a figure: it opens the route as the spec's user, runs the steps,
 adds the css, waits for the network and the fonts to settle, and measures the clip and
 every pin. A step or pin selector that matches nothing, or more than one element where
@@ -115,6 +121,16 @@ the rest only these POSTs to the stack's own origin (its scheme, host, and port)
   (`DRY_RUN_POSTS`): its query string must be exactly `format=csv&dry_run=true` or
   `format=json&dry_run=true`, since the service reads `dry_run` from the query alone
   and rolls a dry run back.
+
+A separate rule, not an allowlist: a POST of REFUSED_POSTS that the figure's spec names
+in `expect_refused` (`refused_post_path`: the stack's own origin, no query, the path
+with `{id}` one canonical lowercase UUID) is sent by the guard once a figure, and its
+answer reaches the page only when it is the refusal status REFUSED_POSTS names; the
+service code behind each entry was read and writes nothing on that refusal, and a
+`make seed-manual` piece holds the state that makes the refusal certain. Any other
+answer is aborted and fails the figure saying the stack may have changed (the tool
+cannot unsend it, so the stack is rebuilt and reseeded), and so does a second send,
+and a figure whose page never sent it fails too (`refuse_unsent`).
 
 Paths and queries are compared character for character as the browser sends them,
 never decoded, so a request that differs from an allowed one by a prefix, a suffix, a
@@ -255,6 +271,7 @@ TOP_KEYS = {
     "steps",
     "pins",
     "tolerate_blocked",
+    "expect_refused",
 }
 REQUIRED = ("alt", "user", "route", "clip")
 SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -284,6 +301,29 @@ READ_ONLY_POSTS = (
 DRY_RUN_POSTS = {
     "/api/inventory/devices/import": ("format=csv&dry_run=true", "format=json&dry_run=true"),
 }
+# POSTs that write when the stack accepts them, which a capture sends only where the
+# stack is sure to refuse them, writing nothing (`expect_refused`, a separate rule from
+# the allowlists above). Each maps a path, in which `{id}` stands for one canonical
+# lowercase UUID, to the one status its refusal answers. The guard sends such a POST
+# only for a figure whose spec names it, to the stack's own origin, with no query, at
+# most once a figure; it hands the answer to the page only when the status is this
+# one, and otherwise aborts it and fails the figure, saying the stack may have changed.
+# Every other spec, and every other request, finds it blocked as before. A route goes
+# here only when its refusal path was read and writes nothing, and a `make seed-manual`
+# piece holds the state that makes the refusal certain:
+# - reservations `POST /{reservation_id}/fork/save` (save_reservation_fork), 409: a port
+#   another ACTIVE booking holds. Reservations writes nothing before it relays cabling's
+#   409 (the wiring staging and the activity record come after a 2xx only), and naming
+#   each holder only reads (`_name_port_claim_holders`); cabling's `save_fork_internal`
+#   raises the claim's 409 from `check_claims_after_choice` inside `save_fork`'s
+#   reconcile, before `commit_fork_with_new_version` commits, and its session is never
+#   committed on that path, so the draft canvas it set and the port locks are rolled
+#   back. The held-port piece's "Trunk add-on" booking draws a line whose only path
+#   runs over a trunk another booking's fork holds.
+REFUSED_POSTS = {
+    "/api/reservations/{id}/fork/save": 409,
+}
+UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 # The methods a `tolerate_blocked` entry may name: the guard lets every read through, so
 # naming one is a mistake.
@@ -364,6 +404,8 @@ class FigureSpec:
     pins: tuple[Pin, ...] = field(default_factory=tuple)
     # `tolerate_blocked`: (method, path) pairs, see `parse_tolerated`.
     tolerate_blocked: tuple[tuple[str, str], ...] = ()
+    # `expect_refused`: keys of REFUSED_POSTS, see `parse_expect_refused`.
+    expect_refused: tuple[str, ...] = ()
 
     @property
     def image(self) -> str:
@@ -578,6 +620,43 @@ def parse_tolerated(where: str, value: object) -> tuple[tuple[str, str], ...]:
     return tuple(entries)
 
 
+def parse_expect_refused(where: str, value: object) -> tuple[str, ...]:
+    """The `expect_refused` key: a list of `"POST <path>"` strings, each a key of
+    REFUSED_POSTS exactly (`{id}` included), each once."""
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise SpecError(f'{where}: "expect_refused" must be an array of strings')
+    paths: list[str] = []
+    for i, entry in enumerate(value, 1):
+        label = f"{where}: expect_refused entry {i} ({entry!r})"
+        method, _, path = entry.partition(" ")
+        if method != "POST" or path not in REFUSED_POSTS:
+            raise SpecError(
+                f'{label} must be "POST <path>" naming a path of REFUSED_POSTS '
+                f"({', '.join(sorted(REFUSED_POSTS))})"
+            )
+        if path in paths:
+            raise SpecError(f"{label} appears twice")
+        paths.append(path)
+    return tuple(paths)
+
+
+def refused_post_path(method: str, url: str, base_url: str, paths: Iterable[str]) -> str | None:
+    """The REFUSED_POSTS path of `paths` a request is, or None: a POST to the stack's
+    own origin, with no query or fragment, whose path is `base_url`'s own path plus the
+    pattern with `{id}` one canonical lowercase UUID, compared as the browser sent it."""
+    if method.upper() != "POST" or _origin(url) != _origin(base_url):
+        return None
+    parts = urlsplit(url)
+    if parts.query or parts.fragment or "?" in url or "#" in url:
+        return None
+    prefix = urlsplit(base_url).path.rstrip("/")
+    for path in paths:
+        pattern = re.escape(prefix + path).replace(re.escape("{id}"), UUID_PATTERN)
+        if re.fullmatch(pattern, parts.path):
+            return path
+    return None
+
+
 def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpec:
     """Parse one spec's TOML text; `figure_id` is `<page>/<figure>`."""
     where = str(path) if path else figure_id
@@ -655,6 +734,7 @@ def parse_spec(figure_id: str, text: str, path: Path | None = None) -> FigureSpe
         steps=steps,
         pins=tuple(sorted(pins, key=lambda p: p.n)),
         tolerate_blocked=parse_tolerated(where, data.get("tolerate_blocked", [])),
+        expect_refused=parse_expect_refused(where, data.get("expect_refused", [])),
     )
 
 
@@ -1055,7 +1135,12 @@ class Blocked:
         return f"{text} {self.answered}" if self.answered else text
 
 
-def make_guard(blocked: list[Blocked], base_url: str):
+def make_guard(
+    blocked: list[Blocked],
+    base_url: str,
+    expect_refused: tuple[str, ...] = (),
+    refused: list[tuple[str, int]] | None = None,
+):
     """The browser context's route handler.
 
     A read continues. Any other request `is_allowed_request` refuses is aborted and
@@ -1065,7 +1150,14 @@ def make_guard(blocked: list[Blocked], base_url: str):
     request: an answer from 300 to 399 is not handed on, the request is aborted, and
     `blocked` records it, printed `<METHOD> <url> answered <status>, a redirect to
     <target>` (queries left out). An allowed POST that gets no answer is aborted as a failed
-    request and not recorded."""
+    request and not recorded.
+
+    A POST that is one of `expect_refused` (`refused_post_path`, the spec's
+    REFUSED_POSTS paths) is sent by the guard the same way, once a figure: its path and
+    status are appended to `refused`, and its answer reaches the page only when the
+    status is the refusal REFUSED_POSTS names; any other answer is aborted and recorded,
+    and so is a second send."""
+    sent = refused if refused is not None else []
 
     def guard(route, request) -> None:
         from playwright.sync_api import Error as PlaywrightError
@@ -1073,6 +1165,43 @@ def make_guard(blocked: list[Blocked], base_url: str):
         method = request.method
         if method.upper() in READ_METHODS:
             route.continue_()
+            return
+        path = refused_post_path(method, request.url, base_url, expect_refused)
+        if path is not None:
+            if any(p == path for p, _ in sent):
+                blocked.append(
+                    Blocked(
+                        method,
+                        request.url,
+                        "sent again; a request a spec expects refused is sent once a figure",
+                    )
+                )
+                route.abort()
+                return
+            try:
+                response = route.fetch(max_redirects=0)
+            except PlaywrightError:
+                sent.append((path, 0))
+                blocked.append(Blocked(method, request.url, "got no answer"))
+                route.abort()
+                return
+            sent.append((path, response.status))
+            if response.status != REFUSED_POSTS[path]:
+                blocked.append(
+                    Blocked(
+                        method,
+                        request.url,
+                        f"answered {response.status} where the stack must refuse it with "
+                        f"{REFUSED_POSTS[path]}; the stack may have changed, so rebuild and "
+                        "reseed it before the next capture",
+                    )
+                )
+                route.abort()
+                return
+            try:
+                route.fulfill(response=response)
+            except PlaywrightError:
+                pass
             return
         if not is_allowed_request(method, request.url, base_url):
             blocked.append(Blocked(method, request.url))
@@ -1131,6 +1260,17 @@ def is_tolerated(entry: tuple[str, str], request: Blocked, base_url: str) -> boo
     parts = urlsplit(request.url)
     prefix = urlsplit(base_url).path.rstrip("/")
     return parts.path == prefix + path and not parts.query and not parts.fragment
+
+
+def refuse_unsent(expect_refused: tuple[str, ...], refused: list[tuple[str, int]]) -> None:
+    """Fail the figure when its page never sent a request its spec expects refused:
+    the figure's state is the refusal's answer, and without the request it is not."""
+    missing = [p for p in expect_refused if not any(s == p for s, _ in refused)]
+    if missing:
+        raise ShotError(
+            f"the spec expects POST {', POST '.join(missing)} refused, and the page never "
+            "sent it; a step must send it (the figure shows the refusal's answer)"
+        )
 
 
 def refuse_writes(
@@ -1230,7 +1370,9 @@ class _Run:
             reduced_motion="reduce",
         )
         blocked: list[Blocked] = []
-        context.route("**/*", make_guard(blocked, self.base_url))
+        self.refused: list[tuple[str, int]] = []
+        guard = make_guard(blocked, self.base_url, spec.expect_refused, self.refused)
+        context.route("**/*", guard)
         return context, blocked
 
     def session(self, spec: FigureSpec) -> dict | None:
@@ -1449,6 +1591,7 @@ class _Run:
             page.evaluate("document.fonts.ready.then(() => true)")
             self._settle(page, "before the capture")
             refuse_writes(blocked, spec.tolerate_blocked, self.check, self.base_url)
+            refuse_unsent(spec.expect_refused, self.refused)
             clip_el = self._one(page, spec.clip, "clip", visible=True)
             clip = clip_box(self._box(clip_el, "clip", spec.clip), spec.margin, spec.viewport)
             boxes: dict[int, Placed] = {}
