@@ -2615,10 +2615,11 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 
 # The manual's real screenshots: scripts/manual_shots.py signs in to the running seeded
 # stack at E2E_HOST_BASE_URL (exported above from HERD_GATEWAY_BIND) as each figure's
-# seeded account, reaches the figure's state with read-only steps (every write request
-# is blocked), and rewrites the image and the block between the figure's markers. The
-# check target verifies the markers, that every figure's state is reachable, and that
-# every pinned element exists and is visible; it writes nothing and compares neither
+# seeded account, reaches the figure's state with steps that save nothing (every write
+# request is blocked, save one the stack must refuse, a spec's expect_refused), and
+# rewrites the image and the block between the figure's markers. The check target
+# verifies the markers, that every figure's state is reachable, and that every pinned
+# element exists and is visible; it writes no file and compares neither
 # the images nor the pin positions. Two captures close together on the same data are
 # byte-identical; captures hours apart may not be (hours and dates on the screens move).
 # MANUAL_SHOTS_ARGS passes options, e.g. MANUAL_SHOTS_ARGS="--only <page>/<figure>".
@@ -2629,7 +2630,7 @@ manual-index:  ## Regenerate the manual's search index after a manual page edit
 manual-screenshots:  ## Capture the manual's real screenshots from the running seeded stack
 	uv run python scripts/manual_shots.py $(MANUAL_SHOTS_ARGS)
 
-manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing nothing
+manual-screenshots-check:  ## Check each manual figure's state and pinned elements on the running seeded stack (no image compare), writing no file
 	uv run python scripts/manual_shots.py --check $(MANUAL_SHOTS_ARGS)
 
 ## --- Lint and format ---

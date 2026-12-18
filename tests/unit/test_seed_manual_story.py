@@ -607,7 +607,9 @@ def test_an_exclusive_trunk_found_shared_is_warned_about_left_shared_and_the_run
     assert [w for w in _writes(stack) if w[1].startswith("/cabling/")] == [
         ("PATCH", f"/cabling/connections/{trunks['eth8']['id']}")
     ]
-    assert _summary_lines(out)[-1] == "accounts-and-prefs: admin3 inventory"
+    # held-port runs last (a stop there skips no piece); accounts-and-prefs ran first.
+    assert _summary_lines(out)[-2] == "accounts-and-prefs: admin3 inventory"
+    assert _summary_lines(out)[-1].startswith("held-port: hold ")
 
 
 @pytest.mark.parametrize("hidden", ["eth7", "eth8"])
@@ -718,6 +720,7 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
         "the story dismissed",
         "notifications: nothing to do",
         "accounts-and-prefs: nothing to do",
+        "held-port: hold 00000000 kept; save 00000000 kept; refused 00000000 kept",
     ]
 
 

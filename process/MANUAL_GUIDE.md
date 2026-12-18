@@ -198,10 +198,12 @@ Adding or converting a figure, end to end:
    `make gateway-url` must print `https://192.168.1.27:20443` before anything else runs;
    without `HERD_GATEWAY_BIND` it prints `https://localhost:20443`, an address that stack
    never answers.
-   Since the story grew to eight pieces, a capture stack also keeps the story's sample
+   Since the story grew to nine pieces, a capture stack also keeps the story's sample
    gear with its shared trunk, user2's five topologies, the live-edited, finished, and
    future bookings, user5's booking, three Purpose Review rows, the `newcomer` account,
-   and saved list settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding").
+   and saved list settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding"),
+   and the `held-port` piece's transit switches, six hosts, three topologies, and
+   three week-long bookings of user8 and user5, one of them refused its wiring.
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
@@ -212,6 +214,33 @@ Adding or converting a figure, end to end:
    and the device import as a dry run (DEVELOPMENT.md, "Real screenshots", lists them
    exactly). A step that types into a list's search box fails the figure, since the box
    saves the search as a preference; a filtered list comes from the seed.
+   One request that writes may be sent, under a separate rule (since the 0.9.0 manual):
+   a POST the tool lists in `REFUSED_POSTS` with the status that refuses it, sent only
+   for a spec that names it in `expect_refused`, once a figure. Today that is only the
+   fork save, `POST /api/reservations/{id}/fork/save`, refused 409, for the
+   port-conflict dialog: the `held-port` seed piece draws a line on a booking's draft
+   whose only path runs over a trunk another booking holds. A spec that uses
+   `expect_refused` must first prove by a read that the refusal's cause is present, so
+   a stack where the cause is gone fails the figure before anything is sent: for the
+   port-conflict dialog, the "Failover rehearsal" booking's Wiring tab saying its ports
+   are in use by other active bookings, which means an ACTIVE fork holds the trunk. The
+   tool enforces the order: the spec marks that read `proves_refusal = true` on an
+   `expect` step (a spec with `expect_refused` and no such step is refused when read),
+   and the guard aborts the request unsent until that step has passed. Whether the read
+   really shows the cause, the tool cannot know; the reviewer of the spec checks it.
+   What the read cannot catch is the cause going in the seconds between it and the
+   request. The answer reaches the page only when it is that refusal; any other answer
+   fails the figure, and since the tool cannot unsend a write the stack accepted, the
+   stack is then reseeded (`make seed-manual`, which books such a booking again) before
+   the next capture. A route joins the list only with, in its comment, where the
+   service code shows that the refusal path writes nothing (no row, outbox event, usage
+   or quota count, audit entry, or notification), and with a seed piece that makes the
+   refusal certain. A request that writes on the path a figure takes never joins it:
+   `POST /api/ai/generate` records AI usage and the assistant stores its conversation,
+   so the AI proposal, the Commit AI proposal dialog, and the assistant figures stay
+   drawn. Tests in `tests/unit/test_manual_shots.py` pin both directions: the save is
+   blocked for every other spec, every near miss of its path, and before the proving
+   read, and the expected refusal reaches the page.
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
    `scripts/manual_shot_specs/user-reservations/detail-modal.toml`: the account (a
    seeded one, one the story creates such as `newcomer`, or `none` for a figure taken
