@@ -1533,9 +1533,9 @@ def test_the_postgres_live_phase_takes_its_port_from_postgres_host_port():
 SECRET = "not-printed-Zq7"  # a SUPERADMIN_PASSWORD the closing lines must never show
 
 UP_LINE = (
-    "HERD is starting at {url}. Once it answers, sign in as the superadmin made from "
-    "SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in .env on the first start (make init "
-    "printed both when it set them)."
+    "HERD is starting at {url}. Once it answers, sign in as the superadmin made on the "
+    "first start from SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in .env (the init step "
+    "printed both if it set them)."
 )
 SEED_LINES = [
     "",

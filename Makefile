@@ -1077,7 +1077,7 @@ up: dev  ## Start the full stack in dev mode (hot reload), alias of dev
 # never prints or reads a password. Pinned in tests/unit/test_gateway_ports_guard.py.
 dev: _assert-gateway-ports-free certs  ## Start the full stack in dev mode (build + detached)
 	docker compose up --build -d
-	@echo "HERD is starting at $(GATEWAY_URL). Once it answers, sign in as the superadmin made from SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in .env on the first start (make init printed both when it set them)."
+	@echo "HERD is starting at $(GATEWAY_URL). Once it answers, sign in as the superadmin made on the first start from SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD in .env (the init step printed both if it set them)."
 
 prod: _assert-gateway-ports-free certs  ## Start the stack without dev overrides (no reload)
 	docker compose -f docker-compose.yml up --build -d

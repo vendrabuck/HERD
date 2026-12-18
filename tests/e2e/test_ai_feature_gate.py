@@ -87,7 +87,7 @@ def test_use_ai_button_matches_status(logged_in_browser, base_url, transient_top
         assert button.get_attribute("aria-disabled") == "true"
         reason = button.get_attribute("title")
         assert reason.startswith("AI is "), reason
-        assert "docs/AI_PROVIDERS.md" in reason, reason
+        assert "docs/AI_PROVIDERS.md has the " in reason, reason
         described = button.get_attribute("aria-describedby")
         note = logged_in_browser.find_element(By.ID, described)
         assert note.get_attribute("textContent") == reason
