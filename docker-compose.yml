@@ -309,8 +309,36 @@ services:
     networks:
       - herd-net
     restart: unless-stopped
+    # Healthy only when the server answers AND the eleven schemas init.sql has created
+    # since v0.1.0 exist (issue #2117, OPS-SCHEMA-17). The image runs init.sql once, on
+    # an empty volume; when that run fails (an init.sql the container cannot read, for
+    # example on a host with umask 077 or 027), the restart skips initialization and the
+    # server starts with no service schemas, which a bare pg_isready reported healthy.
+    # The list is FROZEN: it proves init.sql ran on this volume, not that today's list
+    # of schemas is present, so a volume any release initialized passes under every
+    # later release. Never add a name to it: a deployment upgraded in place keeps its
+    # volume, init.sql does not run again, and a new name would leave postgres
+    # unhealthy and the whole stack stopped. A service added after 0.9.0 creates its
+    # own schema at start instead (tests/unit/test_postgres_init_readable.py).
+    # Three answers, three lines in the health log: no server yet (pg_isready), a
+    # server psql cannot log in to over the local socket without a password (the
+    # image's default trust rule; a custom pg_hba.conf or --auth-local breaks it), and
+    # a missing schema. The user and database are the container's own (with the
+    # image's defaults), so they are the ones init.sql ran as.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-herd}"]
+      test:
+        - CMD-SHELL
+        - >-
+          u="$${POSTGRES_USER:-postgres}"; d="$${POSTGRES_DB:-$$u}";
+          pg_isready -q -U "$$u" -d "$$d" ||
+          { echo "postgres is not accepting connections yet (see docs/TROUBLESHOOTING.md)"; exit 1; };
+          a="$$(psql -XwtA -U "$$u" -d "$$d"
+          -c "SELECT bool_and(to_regnamespace(s) IS NOT NULL) FROM unnest(ARRAY['auth',
+          'inventory', 'reservations', 'acl', 'user_profile', 'cabling', 'execution',
+          'notifications', 'ai_orchestrator', 'integration', 'secrets']) AS s")" ||
+          { echo "postgres accepts connections, but psql could not log in as POSTGRES_USER over the local socket, or the query failed (see docs/TROUBLESHOOTING.md)"; exit 1; };
+          [ "$$a" = t ] ||
+          { echo "a schema infra/postgres/init.sql has created since v0.1.0 is missing from this database (see docs/TROUBLESHOOTING.md)"; exit 1; }
       interval: 10s
       timeout: 5s
       retries: 5

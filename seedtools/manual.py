@@ -51,18 +51,20 @@ change because another piece took a device):
   2 Switch Driver`), ports eth1 to eth8, joined by two trunks, eth7 to eth7 and eth8 to
   eth8. The eth8 trunk is shared through the product's chain read and sharing change
   (TOPO-SHARE-9, TOPO-SHARE-7), so the Connections page shows a Shared and an Exclusive
-  cable and the wiring dialog tags both eth8 ports backbone; the eth7 trunk stays
-  exclusive, and one found shared is refused, never changed. All eight devices join Lab
-  Bravo. Each object is looked up by
-  name (a config version by its description, v3 by `restored_from_id`) and created
-  only when absent; one of the sample's name that differs (a driver of another kind,
-  a template on another driver, a device on another template, address, sample field,
-  or poll interval, a firewall not created by admin1, a cable port another connection
-  holds) is refused, never changed.
-  On a device that matches, what a stopped run left out is completed: its ports, its
-  Lab Bravo membership, its cables, its config versions. The three templates are made
-  with the Layer 3 switch, Layer 1 switch, and switch icons (seedtools/icons.py), and one found with
-  a null icon is given its icon; an icon already set is kept.
+  cable and the wiring dialog tags both eth8 ports backbone. The seed never shares the
+  eth7 trunk; one found shared is left as it is, with a WARNING line that the
+  Connections figure expects it exclusive, and the run goes on. An eth8 trunk whose
+  chain read names another cable or calls it not shareable, or a trunk not listed
+  after it was made, stops the run before any sharing change. All eight devices join
+  Lab Bravo. Each object is looked up by name (a config version by its description,
+  v3 by `restored_from_id`) and created only when absent; one of the sample's name
+  that differs (a driver of another kind, a template on another driver, a device on
+  another template, address, sample field, or poll interval, a firewall not created by
+  admin1, a cable port another connection holds) is refused, never changed. On a
+  device that matches, what a stopped run left out is completed: its ports, its Lab
+  Bravo membership, its cables, its config versions. The three templates are made
+  with the Layer 3 switch, Layer 1 switch, and switch icons (seedtools/icons.py), and
+  one found with a null icon is given its icon; an icon already set is kept.
 - `story-topologies` (user2, permanent): "Spine-leaf" (the L3 switch, its two cabled
   routers, and the next two AVAILABLE routers by name; two L3 edges, an L1 and an L2
   edge; the switch's node carries routing intent, one route out of each uplink),
@@ -1092,21 +1094,24 @@ def _ensure_trunk_sharing(client: httpx.Client, access: list[dict]) -> str:
     trunk `shared`, the EXCLUSIVE_TRUNK_PORT trunk `exclusive`; returns "already shared"
     or "shared now".
 
-    The exclusive trunk found shared is refused, never changed. The shared one, found
-    exclusive, is shared through the product's own two steps, the chain read
-    (`GET /cabling/connections/{id}/sharing-chain`, TOPO-SHARE-9) and the change
-    (`PATCH /cabling/connections/{id}` naming that chain, TOPO-SHARE-7), only when the
-    read names exactly that one cable and calls it shareable: both of its ends are
-    Layer 2 switches with a driver, so no other cable can join its chain (TOPO-SHARE-2).
-    A refusal of the change (a wiring row on one of its ports, TOPO-SHARE-4) stops the
-    run with the route and the status."""
+    The exclusive trunk found shared is left as it is, with one WARNING line, and the
+    run goes on: an admin's Share on the Connections page is an honest change, and a
+    stop here would skip every later piece, the week-long bookings' renewal included.
+    The shared one, found exclusive, is shared through the product's own two steps, the
+    chain read (`GET /cabling/connections/{id}/sharing-chain`, TOPO-SHARE-9) and the
+    change (`PATCH /cabling/connections/{id}` naming that chain, TOPO-SHARE-7), only when
+    the read names exactly that one cable and calls it shareable: both of its ends are
+    Layer 2 switches with a driver, so no other cable can join its chain (TOPO-SHARE-2);
+    a read that does not is refused before the change. A trunk not listed is refused
+    (`_trunk`). A refusal of the change (a wiring row on one of its ports, TOPO-SHARE-4)
+    stops the run with the route and the status."""
     pair = f"{ACCESS_SWITCH_NAMES[0]!r} and {ACCESS_SWITCH_NAMES[1]!r}"
     kept = _trunk(client, access, EXCLUSIVE_TRUNK_PORT)
     if kept.get("sharing", "exclusive") != "exclusive":
-        raise ManualSeedRefused(
-            f"the sample trunk {EXCLUSIVE_TRUNK_PORT} between {pair} is shared, and the "
-            "story keeps it exclusive; seed-manual changes no sharing but its other "
-            "trunk's, so make it exclusive on the Connections page and run again"
+        print(
+            f"  WARNING: the sample trunk {EXCLUSIVE_TRUNK_PORT} between {pair} was found "
+            "shared and is left as it is; the Connections figure "
+            "(admin-equipment/connections-sharing) expects it exclusive"
         )
     trunk = _trunk(client, access, SHARED_TRUNK_PORT)
     if trunk.get("sharing") == "shared":
