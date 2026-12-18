@@ -25,12 +25,10 @@ import math
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import httpx
-from herd_common.advisory_lock import advisory_key_from_string, xact_try_lock
 from herd_common.jetstream import nak_delay
 from herd_common.upstream_body import (
     LIST_UNENDED,
@@ -49,6 +47,7 @@ from app.services.nats_consumer import (
     NATS_MAX_DELIVER,
     NATS_NAK_BACKOFF_SECONDS,
     WIRING_PASS_APPLIED,
+    WIRING_PASS_BUSY,
     WIRING_PASS_UNVERIFIED,
     reconcile_lagging_wiring,
     wiring_pass_running,
@@ -67,8 +66,6 @@ LAG_BACKOFF_CAP_SECONDS = 3600
 ACTIVE_FORKS_PAGE = 1000
 # Reservation ids per read of reservation_wiring_state.
 STATE_READ_CHUNK = 1000
-# The advisory-lock key prefix that keeps two replicas' sweeps off one reservation.
-SWEEP_LOCK_PREFIX = "herd-execution-wiring-lag-sweep:"
 
 
 def redelivery_window_seconds() -> int:
@@ -238,20 +235,6 @@ async def read_applied_states(
     return states
 
 
-@asynccontextmanager
-async def sweep_slot(get_db_session, reservation_id: uuid.UUID):
-    """Yield whether this replica holds the sweep's slot for `reservation_id`.
-
-    A transaction-scoped advisory lock (`xact_try_lock`) taken in a session of its
-    own and held, with no commit, until the block ends and the session closes, so a
-    second replica's sweep is refused the same reservation while this one reconciles
-    it. True with no SQL on a database that is not Postgres.
-    """
-    key = advisory_key_from_string(f"{SWEEP_LOCK_PREFIX}{reservation_id}")
-    async with get_db_session() as db:
-        yield await xact_try_lock(db, key)
-
-
 def _backoff_seconds(failures: int) -> float:
     base = max(1, settings.wiring_retry_interval_seconds)
     return float(min(base * 2 ** (failures - 1), LAG_BACKOFF_CAP_SECONDS))
@@ -352,52 +335,59 @@ async def run_wiring_lag_sweep(
 
 
 async def _sweep_one(fork, state, get_db_session, client, reader, memory, monotonic, stats):
+    """Reconcile one lagging reservation. Its pass slot (`wiring_pass_slot`) is tried
+    inside `reconcile_lagging_wiring`; a slot another pass holds counts `busy` and
+    changes nothing the sweep remembers."""
     reservation_id = fork.reservation_id
     if wiring_pass_running(reservation_id):
         stats["busy"] += 1
         return
     attempt = memory.entry(fork)
-    async with sweep_slot(get_db_session, reservation_id) as held:
-        if not held:
-            stats["busy"] += 1
-            return
+    started = monotonic()
+    try:
+        outcome = await reconcile_lagging_wiring(
+            reservation_id, fork.version, get_db_session, client=client, reader=reader
+        )
+    except TransientUpstreamError as exc:
         stats["attempted"] += 1
-        attempt.last_attempt = monotonic()
-        try:
-            outcome = await reconcile_lagging_wiring(
-                reservation_id, fork.version, get_db_session, client=client, reader=reader
-            )
-        except TransientUpstreamError as exc:
-            stats["upstream_failed"] += 1
-            logger.debug(
-                "wiring lag sweep: an upstream gave no answer; retried next tick",
-                extra={
-                    "action": "wiring_lag_reconcile_deferred",
-                    "reservation_id": str(reservation_id),
-                    "fork_version": fork.version,
-                    "error_class": type(exc).__name__,
-                },
-            )
-            return
-        except Exception as exc:
-            stats["failed"] += 1
-            attempt.failures += 1
-            wait = _backoff_seconds(attempt.failures)
-            attempt.not_before = attempt.last_attempt + wait
-            logger.warning(
-                "wiring lag sweep could not reconcile a reservation; its dead-lettered "
-                "wiring_changed, if any, stays in the DLQ",
-                extra={
-                    "action": "wiring_lag_reconcile_failed",
-                    "reservation_id": str(reservation_id),
-                    "fork_version": fork.version,
-                    "error_class": type(exc).__name__,
-                    "failures": attempt.failures,
-                    "retry_in_seconds": wait,
-                },
-            )
-            return
+        attempt.last_attempt = started
+        stats["upstream_failed"] += 1
+        logger.debug(
+            "wiring lag sweep: an upstream gave no answer; retried next tick",
+            extra={
+                "action": "wiring_lag_reconcile_deferred",
+                "reservation_id": str(reservation_id),
+                "fork_version": fork.version,
+                "error_class": type(exc).__name__,
+            },
+        )
+        return
+    except Exception as exc:
+        stats["attempted"] += 1
+        attempt.last_attempt = started
+        stats["failed"] += 1
+        attempt.failures += 1
+        wait = _backoff_seconds(attempt.failures)
+        attempt.not_before = started + wait
+        logger.warning(
+            "wiring lag sweep could not reconcile a reservation; its dead-lettered "
+            "wiring_changed, if any, stays in the DLQ",
+            extra={
+                "action": "wiring_lag_reconcile_failed",
+                "reservation_id": str(reservation_id),
+                "fork_version": fork.version,
+                "error_class": type(exc).__name__,
+                "failures": attempt.failures,
+                "retry_in_seconds": wait,
+            },
+        )
+        return
 
+    if outcome == WIRING_PASS_BUSY:
+        stats["busy"] += 1
+        return
+    stats["attempted"] += 1
+    attempt.last_attempt = started
     if outcome == WIRING_PASS_APPLIED:
         stats["reconciled"] += 1
         memory.attempts.pop(reservation_id, None)
@@ -413,7 +403,7 @@ async def _sweep_one(fork, state, get_db_session, client, reader, memory, monoto
     elif outcome == WIRING_PASS_UNVERIFIED:
         stats["unverified"] += 1
         attempt.failures += 1
-        attempt.not_before = attempt.last_attempt + _backoff_seconds(attempt.failures)
+        attempt.not_before = started + _backoff_seconds(attempt.failures)
     else:
         # Frozen, or a pass that ran since the read stamped the version.
         stats["already_applied"] += 1

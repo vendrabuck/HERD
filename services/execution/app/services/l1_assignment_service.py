@@ -13,6 +13,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -548,38 +550,34 @@ async def stamp_last_applied(
 
     The monotonic ordering marker (ADR 0007 Decision 4). Called after a version is
     processed, even when the pass left FAILED rows: the version was processed, so a
-    replay of the same version is a no-op skip. Never lowers the marker (a stale
-    stamp cannot regress it) and never clears frozen. Upsert is read-then-insert with
-    an IntegrityError fallback so a concurrent first-write cannot double-insert.
+    replay of the same version is a no-op skip. One statement, a compare-and-swap that
+    only raises the marker (issue #2107): `INSERT ... ON CONFLICT (reservation_id) DO
+    UPDATE ... WHERE last_applied_fork_version IS NULL OR last_applied_fork_version <
+    fork_version`, then a commit. The database decides against the committed row (on
+    Postgres a writer that conflicts with an uncommitted one waits for it and then
+    re-checks the condition), so two writers in any order leave the higher version and
+    a lower stamp never lowers the marker. Never touches frozen or frozen_at. Returns
+    the row as it stands after the commit.
     """
     res_uuid = _as_uuid(reservation_id)
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    stmt = insert(ReservationWiringState).values(
+        reservation_id=res_uuid, last_applied_fork_version=fork_version
+    )
+    marker = ReservationWiringState.last_applied_fork_version
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[ReservationWiringState.reservation_id],
+        set_={"last_applied_fork_version": stmt.excluded.last_applied_fork_version},
+        where=or_(marker.is_(None), marker < stmt.excluded.last_applied_fork_version),
+    )
+    await db.execute(stmt)
+    await db.commit()
     result = await db.execute(
-        select(ReservationWiringState).where(ReservationWiringState.reservation_id == res_uuid)
+        select(ReservationWiringState)
+        .where(ReservationWiringState.reservation_id == res_uuid)
+        .execution_options(populate_existing=True)
     )
-    row = result.scalar_one_or_none()
-    if row is not None:
-        if row.last_applied_fork_version is None or fork_version > row.last_applied_fork_version:
-            row.last_applied_fork_version = fork_version
-            await db.commit()
-        return row
-
-    row = ReservationWiringState(
-        reservation_id=res_uuid,
-        last_applied_fork_version=fork_version,
-    )
-    db.add(row)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        result = await db.execute(
-            select(ReservationWiringState).where(ReservationWiringState.reservation_id == res_uuid)
-        )
-        row = result.scalar_one()
-        if row.last_applied_fork_version is None or fork_version > row.last_applied_fork_version:
-            row.last_applied_fork_version = fork_version
-            await db.commit()
-    return row
+    return result.scalar_one()
 
 
 async def active_assignments_for_reservation(

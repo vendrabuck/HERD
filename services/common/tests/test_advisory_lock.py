@@ -20,7 +20,6 @@ from herd_common.advisory_lock import (
     session_try_lock,
     session_unlock,
     xact_lock,
-    xact_try_lock,
 )
 
 # ---------------------------------------------------------------------------
@@ -239,30 +238,3 @@ async def test_session_lock_noop_on_sqlite_no_sql():
     conn.execute = AsyncMock()
     await session_lock(conn, "herd-schema-upgrade:acl")
     conn.execute.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# xact_try_lock: transaction-scoped, non-blocking, self-gated on dialect.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("dialect_name", ["sqlite", None])
-async def test_xact_try_lock_on_another_dialect_or_no_bind_answers_true_with_no_sql(dialect_name):
-    session = _mock_session(dialect_name) if dialect_name else MagicMock(bind=None)
-    session.execute = AsyncMock()
-    assert await xact_try_lock(session, 12345) is True
-    session.execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("held", [True, False])
-async def test_xact_try_lock_issues_the_non_blocking_xact_lock_and_returns_its_answer(held):
-    session = _mock_session("postgresql")
-    result = MagicMock()
-    result.scalar_one.return_value = held
-    session.execute = AsyncMock(return_value=result)
-    assert await xact_try_lock(session, 987654321) is held
-    (stmt, params), _kwargs = session.execute.await_args
-    assert "pg_try_advisory_xact_lock(:key)" in str(stmt)
-    assert params == {"key": 987654321}

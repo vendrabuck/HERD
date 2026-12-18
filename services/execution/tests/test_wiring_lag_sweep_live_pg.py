@@ -1,18 +1,21 @@
-"""Postgres-live proof that the wiring lag sweep stays apart from other passes (#2107).
+"""Postgres-live proof that no two wiring passes of one reservation run at once (#2107).
 
-Invariant: a change cabling has accepted is applied to the switches without anyone
-having to notice, and the sweep that applies it never runs a second pass of a
-reservation beside one already running.
+Invariant: after any interleaving of the sweep's pass with consumer passes on this or
+another replica, the reservation's wiring ends at cabling's latest fork with no further
+save, and the recorded applied version never goes down.
 
 - A consumer pass that arrives while the sweep's pass of the same reservation runs
-  waits for it (the in-process pass lock), then applies its own version on top: the
-  ledger ends as cabling intends, one live row per key, the version stamped by the
-  later pass.
+  waits for it (the in-process half of the pass slot), then applies its own version on
+  top: the ledger ends as cabling intends, one live row per key, the version stamped by
+  the later pass.
 - A sweep that finds the consumer's pass of the reservation running leaves it alone:
   no corroboration read, no driver call; once that pass stamped, nothing is owed.
-- Two replicas' sweeps (two processes, so neither sees the other's pass lock) never
-  reconcile one reservation at once: the transaction-scoped advisory lock refuses the
-  second, which reads nothing more and drives nothing.
+- Another replica (a process with its own in-process locks, `_as_another_replica`):
+  its consumer pass of a newer save waits for the sweep's pass on the advisory lock and
+  keeps its build (the reviewer's race 1); a sweep finds its consumer pass running and
+  is refused the lock; two replicas' sweeps never reconcile one reservation at once.
+  The pass holds the lock on a connection that is idle, outside any transaction.
+- Two concurrent stamps leave the higher version whatever their order (race 2).
 
 The overlap is staged with events (a fork read that waits), never timing.
 
@@ -33,7 +36,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import ExitStack
+import weakref
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -42,11 +46,12 @@ import pytest
 from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
-from app.services import wiring_lag_sweep
-from app.services.nats_consumer import handle_wiring_changed
+from app.services import nats_consumer
+from app.services.l1_assignment_service import stamp_last_applied
+from app.services.nats_consumer import WIRING_PASS_LOCK_PREFIX, handle_wiring_changed
 from app.services.wiring_lag_sweep import LagSweepMemory, run_wiring_lag_sweep
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._upstream_stub import StubUpstreamReader, always
@@ -257,6 +262,44 @@ async def _two_labs_wired(maker, calls):
     return lab, foreign
 
 
+@contextmanager
+def _as_another_replica():
+    """Passes that look up their in-process lock inside this block act as another
+    process: they get a lock map of their own, so only the advisory lock can keep them
+    apart from a pass of this process."""
+    with patch.object(nats_consumer, "_WIRING_PASS_LOCKS", weakref.WeakValueDictionary()):
+        yield
+
+
+_PASS_LOCK_ROWS = """
+    SELECT l.granted, a.state
+    FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+    WHERE l.locktype = 'advisory'
+      AND l.objid = (hashtext(:key)::bigint & 4294967295)::oid
+"""
+
+
+async def _pass_lock_rows(maker, lab):
+    """(granted, backend state) of every session holding or waiting for the lab's
+    cross-replica pass lock."""
+    async with maker() as s:
+        rows = await s.execute(
+            text(_PASS_LOCK_ROWS), {"key": f"{WIRING_PASS_LOCK_PREFIX}{lab.res}"}
+        )
+        return sorted((bool(granted), state) for granted, state in rows)
+
+
+async def _until_waiting_or_done(maker, lab, task):
+    """Return once `task` has finished or waits for the lab's pass lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + COORDINATION_TIMEOUT
+    while loop.time() < deadline:
+        if task.done() or (False, "active") in await _pass_lock_rows(maker, lab):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the pass neither finished nor waited for the pass lock")
+
+
 async def test_a_consumer_pass_inside_the_sweeps_pass_waits_and_then_applies_on_top(sessions):
     calls: list[tuple[str, str]] = []
     lab, foreign = await _two_labs_wired(sessions, calls)
@@ -368,11 +411,7 @@ async def test_two_replicas_sweeps_never_reconcile_one_reservation_at_once(sessi
         first_requests: list[str] = []
         second_requests: list[str] = []
         calls.clear()
-        # Two processes: neither sees the other's in-process pass lock.
-        with (
-            _driver_stack(calls),
-            patch.object(wiring_lag_sweep, "wiring_pass_running", return_value=False),
-        ):
+        with _driver_stack(calls):
             first = asyncio.create_task(
                 run_wiring_lag_sweep(
                     _factory(sessions),
@@ -382,15 +421,17 @@ async def test_two_replicas_sweeps_never_reconcile_one_reservation_at_once(sessi
                 )
             )
             await asyncio.wait_for(held.entered.wait(), COORDINATION_TIMEOUT)
-            second_task = asyncio.create_task(
-                run_wiring_lag_sweep(
-                    _factory(sessions),
-                    client=_upstream([_entry(lab, 2)], second_requests),
-                    reader=lab.reader(always(lab.kept)),
-                    memory=LagSweepMemory(),
+            # A second process: it does not see the first's in-process pass lock.
+            with _as_another_replica():
+                second_task = asyncio.create_task(
+                    run_wiring_lag_sweep(
+                        _factory(sessions),
+                        client=_upstream([_entry(lab, 2)], second_requests),
+                        reader=lab.reader(always(lab.kept)),
+                        memory=LagSweepMemory(),
+                    )
                 )
-            )
-            done, _pending = await asyncio.wait({second_task}, timeout=COORDINATION_TIMEOUT)
+                done, _pending = await asyncio.wait({second_task}, timeout=COORDINATION_TIMEOUT)
             held.release.set()
             assert done, "the second replica's sweep waited instead of leaving the reservation"
             second = second_task.result()
@@ -407,3 +448,181 @@ async def test_two_replicas_sweeps_never_reconcile_one_reservation_at_once(sessi
         assert await _rows(sessions, [lab.res, foreign.res], own=False) == before_foreign
     finally:
         await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def test_another_replicas_consumer_pass_waits_for_the_sweeps_pass_and_keeps_its_build(
+    sessions,
+):
+    """The reviewer's race 1, staged: replica A's sweep reconciles version 2 from the
+    intent it read (kept only). While its protected-port read is in flight, replica B's
+    consumer gets a fresh save, version 3, which builds e3 on switch C. B waits for the
+    pass lock A holds, so A's pass ends first (e2 released, stamped 2) and B's carried
+    build lands on top: e3 stays live and the stamp is 3. Without the lock, B finished
+    first and A's stale intent released e3 while the stamp read 3, so no later tick saw
+    a lag. A holds the lock on a connection that is idle, not in a transaction."""
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        before_foreign = await _rows(sessions, [lab.res, foreign.res], own=False)
+        entered, release = asyncio.Event(), asyncio.Event()
+        armed = {"first": True}
+
+        async def _held_protected(_device):
+            if armed["first"]:
+                armed["first"] = False
+                entered.set()
+                await release.wait()
+            return ()
+
+        sweep_reader = StubUpstreamReader(
+            devices=lambda dev: lab.devices.get(str(dev)),
+            templates=always(TEMPLATE),
+            fork_intents=always(lab.kept),
+            protected_ports=_held_protected,
+        )
+        calls.clear()
+        with _driver_stack(calls):
+            sweep = asyncio.create_task(
+                run_wiring_lag_sweep(
+                    _factory(sessions),
+                    client=_upstream([_entry(lab, 2)], []),
+                    reader=sweep_reader,
+                    memory=LagSweepMemory(),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), COORDINATION_TIMEOUT)
+            assert await _pass_lock_rows(sessions, lab) == [(True, "idle")], (
+                "the sweep's pass holds the lock on a connection with no open transaction"
+            )
+            with _as_another_replica():
+                consumer = asyncio.create_task(
+                    handle_wiring_changed(
+                        {
+                            "reservation_id": lab.res,
+                            "fork_version": 3,
+                            "released": lab.removed,
+                            "built": lab.added,
+                        },
+                        _factory(sessions),
+                        reader=lab.reader(always([*lab.kept, *lab.added])),
+                    )
+                )
+                await _until_waiting_or_done(sessions, lab, consumer)
+            release.set()
+            stats = await asyncio.wait_for(sweep, COORDINATION_TIMEOUT)
+            outcome = await asyncio.wait_for(consumer, COORDINATION_TIMEOUT)
+
+        assert (stats["reconciled"], outcome) == (1, "applied")
+        assert await _live_by_switch(sessions, lab) == sorted(
+            [(lab.sw, "ACTIVE"), (lab.sw_b, "RELEASED"), (lab.sw_c, "ACTIVE")]
+        ), "cabling's version 3: e1 and e3 live, e2 released"
+        assert await _stamp(sessions, lab) == 3
+        assert [d for d, a in calls if a == "disconnect_ports"] == [lab.sw_b]
+        assert [d for d, a in calls if a == "connect_ports"] == [lab.sw_c]
+        assert await _pass_lock_rows(sessions, lab) == [], "both passes released the lock"
+        assert await _rows(sessions, [lab.res, foreign.res], own=False) == before_foreign
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def test_a_sweep_leaves_a_reservation_whose_pass_runs_on_another_replica(sessions):
+    """The other order: replica B's consumer pass of version 2 is in flight (its fork
+    read waits). Replica A's sweep, which cannot see B's in-process lock, is refused
+    the pass lock: busy, no corroboration read, no driver call. B then finishes alone."""
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        held = _HeldRead(lab.kept)
+        requests: list[str] = []
+        calls.clear()
+        with _driver_stack(calls):
+            with _as_another_replica():
+                consumer = asyncio.create_task(
+                    handle_wiring_changed(
+                        {"reservation_id": lab.res, "fork_version": 2},
+                        _factory(sessions),
+                        reader=lab.reader(held),
+                    )
+                )
+                await asyncio.wait_for(held.entered.wait(), COORDINATION_TIMEOUT)
+            sweep = asyncio.create_task(
+                run_wiring_lag_sweep(
+                    _factory(sessions),
+                    client=_upstream([_entry(lab, 2)], requests),
+                    reader=lab.reader(always(lab.kept)),
+                    memory=LagSweepMemory(),
+                )
+            )
+            done, _pending = await asyncio.wait({sweep}, timeout=COORDINATION_TIMEOUT)
+            held.release.set()
+            assert done, "the sweep waited for the other replica's pass instead of leaving it"
+            stats = sweep.result()
+            sweep_calls = list(calls)
+            await asyncio.wait_for(consumer, COORDINATION_TIMEOUT)
+
+        assert (stats["busy"], stats["attempted"], stats["reconciled"]) == (1, 0, 0)
+        assert requests == ["/internal/forks"], "no corroboration read"
+        assert sweep_calls == [], "nothing driven while the other replica's pass ran"
+        assert await _stamp(sessions, lab) == 2
+        assert [d for d, a in calls if a == "disconnect_ports"] == [lab.sw_b]
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def _backend_pid(session) -> int:
+    return (await session.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+
+
+async def _until_done_or_lock_wait(maker, task, pid):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + COORDINATION_TIMEOUT
+    while loop.time() < deadline:
+        if task.done():
+            return
+        async with maker() as s:
+            waiting = (
+                await s.execute(
+                    text("SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid"),
+                    {"pid": pid},
+                )
+            ).scalar_one_or_none()
+        if waiting == "Lock":
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("the second stamp neither finished nor waited for a lock")
+
+
+@pytest.mark.parametrize("row", ["existing", "missing"])
+@pytest.mark.parametrize("first, second", [(2, 3), (3, 2)], ids=["lower-first", "higher-first"])
+async def test_two_stamp_writers_leave_the_higher_version(sessions, row, first, second):
+    """The reviewer's race 2: writer A stamps `first`; right after A's first statement,
+    before A commits, writer B stamps `second` on another connection and runs until it
+    finishes or waits for A's row. Whatever the order, the marker ends at 3 and never
+    goes down. A read-then-write stamp read 1 in A, let B commit 3, then wrote 2 over it."""
+    rid = uuid.uuid4()
+    try:
+        if row == "existing":
+            async with sessions() as s:
+                s.add(ReservationWiringState(reservation_id=rid, last_applied_fork_version=1))
+                await s.commit()
+        async with sessions() as a, sessions() as b:
+            b_pid = await _backend_pid(b)
+            real_execute = a.execute
+            state = {"b": None}
+
+            async def _execute_then_let_b_in(*args, **kwargs):
+                result = await real_execute(*args, **kwargs)
+                if state["b"] is None:
+                    state["b"] = asyncio.create_task(stamp_last_applied(b, rid, second))
+                    await _until_done_or_lock_wait(sessions, state["b"], b_pid)
+                return result
+
+            a.execute = _execute_then_let_b_in
+            await asyncio.wait_for(stamp_last_applied(a, rid, first), COORDINATION_TIMEOUT)
+            await asyncio.wait_for(state["b"], COORDINATION_TIMEOUT)
+        async with sessions() as s:
+            final = await s.get(ReservationWiringState, rid)
+        assert final.last_applied_fork_version == 3
+        assert final.frozen is False
+    finally:
+        await _cleanup(sessions, [str(rid)])

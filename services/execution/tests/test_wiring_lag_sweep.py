@@ -7,8 +7,11 @@ to notice, once the upstream answers again, whatever made the pass fail.
   and the listing parse.
 - The sweep's choices with the reconcile replaced by a recorder: the cap per tick, the
   fair order, a raising reservation that never stops the others and backs off, a
-  transient failure retried at the next tick, a reservation whose pass is running, a
-  listing that gives no answer (nothing, quietly).
+  transient failure retried at the next tick, an unverified reservation backing off, a
+  reservation whose pass slot is taken, a listing that gives no answer (nothing,
+  quietly), the memory forgetting a reservation that no longer lags.
+- The pass slot at unit level: the sweep's pass tries it before any read and answers
+  busy when it is taken; the consumer's pass waits for it and runs inside it.
 - Functional, through the real consumer and the real sweep on an in-memory ledger: a
   removed link whose wiring_changed fails five deliveries (the stub upstream fails five
   times, then answers) is dead-lettered with the link still ACTIVE, and the sweep, once
@@ -20,8 +23,11 @@ to notice, once the upstream answers again, whatever made the pass fail.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
+import math
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -36,6 +42,7 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.services import nats_consumer, wiring_lag_sweep
 from app.services.nats_consumer import (
     WIRING_PASS_APPLIED,
+    WIRING_PASS_BUSY,
     WIRING_PASS_STALE,
     WIRING_PASS_UNVERIFIED,
     handle_wiring_changed,
@@ -392,6 +399,54 @@ async def test_a_listing_with_no_answer_does_nothing_quietly(caplog):
     assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
 
 
+async def test_a_stored_time_without_a_zone_is_read_as_utc():
+    """A `latest_saved_at` with no offset is UTC (cabling sends one with an offset): it
+    is compared with the sweep's aware clock instead of failing every tick."""
+    rid = uuid.uuid4()
+    await _seed_states((rid, 1, False))
+    naive = OLD.replace(tzinfo=None).isoformat()
+    upstream = _Upstream([_entry(rid) | {"latest_saved_at": naive}])
+    recorder = _Recorder()
+    stats = await _sweep(upstream, recorder, LagSweepMemory(), _Clock())
+    assert (stats["lagging"], recorder.calls) == (1, [(rid, 2)])
+    just_saved = (NOW - timedelta(seconds=1)).replace(tzinfo=None).isoformat()
+    upstream = _Upstream([_entry(rid) | {"latest_saved_at": just_saved}])
+    stats = await _sweep(upstream, _Recorder(), LagSweepMemory(), _Clock())
+    assert stats["lagging"] == 0, "read as UTC, one second old"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "not-an-object",
+        {"latest_fork_version": 2, "latest_saved_at": None},
+        {"reservation_id": 7, "latest_fork_version": 2},
+        {"reservation_id": "00000000-0000-0000-0000-000000000001", "latest_fork_version": "2"},
+        {"reservation_id": "00000000-0000-0000-0000-000000000001", "latest_fork_version": True},
+        {"reservation_id": "00000000-0000-0000-0000-000000000001"},
+        {
+            "reservation_id": "00000000-0000-0000-0000-000000000001",
+            "latest_fork_version": 2,
+            "latest_saved_at": 1765000000,
+        },
+    ],
+    ids=[
+        "entry-not-object",
+        "no-id",
+        "id-not-string",
+        "version-string",
+        "version-bool",
+        "no-version",
+        "time-not-string",
+    ],
+)
+async def test_a_malformed_listing_entry_makes_the_listing_unusable(entry):
+    upstream = _Upstream([], listing_body={"forks": [entry], "total": 1})
+    recorder = _Recorder()
+    stats = await _sweep(upstream, recorder, LagSweepMemory(), _Clock())
+    assert (stats["listing_unavailable"], recorder.calls) == (True, [])
+
+
 async def test_a_reservation_whose_pass_is_running_here_is_left_to_that_pass():
     rid = uuid.uuid4()
     await _seed_states((rid, 1, False))
@@ -402,13 +457,17 @@ async def test_a_reservation_whose_pass_is_running_here_is_left_to_that_pass():
     assert upstream.count("/internal/") == 1, "the listing only: no corroboration read"
 
 
-async def test_a_reservation_another_replica_is_sweeping_is_left_to_it():
+async def test_a_reservation_whose_pass_slot_is_taken_elsewhere_is_left_and_not_counted_tried():
+    """reconcile_lagging_wiring answers WIRING_PASS_BUSY (another pass holds the slot,
+    on any replica): the sweep counts it busy, not attempted, and remembers no try."""
     rid = uuid.uuid4()
     await _seed_states((rid, 1, False))
-    upstream, recorder = _Upstream([_entry(rid)]), _Recorder()
-    with patch.object(wiring_lag_sweep, "xact_try_lock", new=AsyncMock(return_value=False)):
-        stats = await _sweep(upstream, recorder, LagSweepMemory(), _Clock())
-    assert (recorder.calls, stats["busy"], stats["attempted"]) == ([], 1, 0)
+    upstream, recorder = _Upstream([_entry(rid)]), _Recorder({rid: WIRING_PASS_BUSY})
+    memory = LagSweepMemory()
+    stats = await _sweep(upstream, recorder, memory, _Clock())
+    assert (recorder.calls, stats["busy"], stats["attempted"]) == ([(rid, 2)], 1, 0)
+    attempt = memory.attempts[rid]
+    assert (attempt.failures, attempt.last_attempt, attempt.not_before) == (0, -math.inf, -math.inf)
 
 
 @pytest.mark.parametrize(
@@ -430,6 +489,41 @@ async def test_an_outcome_that_applied_nothing_logs_no_recovery(caplog, outcome,
     assert (rid in memory.attempts) is remembered
 
 
+async def test_an_unverified_reservation_backs_off_like_a_failure():
+    """WIRE-LAG-3: a reservation reservations does not corroborate waits the same way a
+    failing one does: the next tick inside the wait counts it waiting and sends no
+    second status read; once the wait ends it is asked again and the wait doubles."""
+    rid = uuid.uuid4()
+    await _seed_states((rid, 1, False))
+    upstream, recorder = _Upstream([_entry(rid)]), _Recorder({rid: WIRING_PASS_UNVERIFIED})
+    memory, clock = LagSweepMemory(), _Clock()
+    await _sweep(upstream, recorder, memory, clock)
+    assert memory.attempts[rid].not_before == clock.value + 60
+    clock.value += 59
+    stats = await _sweep(upstream, recorder, memory, clock)
+    assert (stats["waiting"], stats["attempted"], len(recorder.calls)) == (1, 0, 1)
+    clock.value += 1
+    await _sweep(upstream, recorder, memory, clock)
+    assert len(recorder.calls) == 2
+    assert memory.attempts[rid].not_before == clock.value + 120
+
+
+async def test_a_reservation_no_longer_lagging_is_forgotten():
+    """WIRE-LAG-3: the memory keeps only the reservations lagging at this tick."""
+    failing, fixed = uuid.uuid4(), uuid.uuid4()
+    await _seed_states((failing, 1, False), (fixed, 1, False))
+    upstream = _Upstream([_entry(failing), _entry(fixed)])
+    recorder = _Recorder({rid: RuntimeError("down") for rid in (failing, fixed)})
+    memory, clock = LagSweepMemory(), _Clock()
+    await _sweep(upstream, recorder, memory, clock)
+    assert set(memory.attempts) == {failing, fixed}
+    async with TestSessionLocal() as s:
+        (await s.get(ReservationWiringState, fixed)).last_applied_fork_version = 2
+        await s.commit()
+    await _sweep(upstream, recorder, memory, clock)
+    assert set(memory.attempts) == {failing}
+
+
 async def test_one_info_line_per_recovered_reservation_with_ids_only(caplog):
     first, second = uuid.uuid4(), uuid.uuid4()
     await _seed_states((first, 1, False))
@@ -447,36 +541,93 @@ async def test_one_info_line_per_recovered_reservation_with_ids_only(caplog):
 # --- the entry point the sweep calls: the consumer's own gate and handler ---------------
 
 
-async def test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_event():
-    handler = AsyncMock(return_value=WIRING_PASS_APPLIED)
-    upstream = _Upstream([])
+async def test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slot():
     rid = uuid.uuid4()
-    with patch.object(nats_consumer, "handle_wiring_changed", new=handler):
+    upstream, sessions = _Upstream([]), _Sessions()
+    seen = {}
+
+    async def _pass(*args):
+        seen["args"] = args
+        seen["slot_taken"] = nats_consumer.wiring_pass_running(rid)
+        return WIRING_PASS_APPLIED
+
+    with patch.object(nats_consumer, "_apply_wiring_changed", new=_pass):
         outcome = await nats_consumer.reconcile_lagging_wiring(
-            rid, 7, "sessions", client=upstream.client, reader="reader"
+            rid, 7, sessions, client=upstream.client, reader="reader"
         )
     assert outcome == WIRING_PASS_APPLIED
     assert upstream.requests == [f"/internal/{rid}"]
-    (event, sessions), kwargs = handler.await_args
-    assert event == {
-        "event": "reservation.wiring_changed",
-        "reservation_id": str(rid),
-        "fork_version": 7,
-        "released": None,
-        "built": None,
-    }
-    assert (sessions, kwargs) == ("sessions", {"reader": "reader"})
+    assert seen["args"] == (str(rid), 7, None, None, sessions, "reader"), "a heal: no delta"
+    assert seen["slot_taken"] is True, "the pass runs inside the reservation's pass slot"
+    assert not nats_consumer.wiring_pass_running(rid)
 
 
 @pytest.mark.parametrize("status", ["CANCELLED", "COMPLETED", "PENDING_PROVISION"])
 async def test_a_reservation_reservations_does_not_call_active_is_not_reconciled(status):
     handler = AsyncMock()
-    with patch.object(nats_consumer, "handle_wiring_changed", new=handler):
+    with patch.object(nats_consumer, "_apply_wiring_changed", new=handler):
         outcome = await nats_consumer.reconcile_lagging_wiring(
-            uuid.uuid4(), 2, "sessions", client=_Upstream([], status=status).client
+            uuid.uuid4(), 2, _Sessions(), client=_Upstream([], status=status).client
         )
     assert outcome == WIRING_PASS_UNVERIFIED
     handler.assert_not_awaited()
+
+
+@contextlib.asynccontextmanager
+async def _refused(_get_db_session, _reservation_id, *, wait):
+    assert wait is False, "the sweep never waits for the slot"
+    yield False
+
+
+@pytest.mark.parametrize("held_where", ["this-process", "another-replica"])
+async def test_a_taken_pass_slot_answers_busy_with_nothing_read(held_where):
+    """The slot is tried before the corroboration read: taken in this process (the
+    in-process lock) or on another replica (the advisory lock refused), the sweep's
+    pass reads nothing and runs nothing."""
+    rid = uuid.uuid4()
+    upstream, handler = _Upstream([]), AsyncMock()
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(nats_consumer, "_apply_wiring_changed", new=handler))
+        if held_where == "another-replica":
+            stack.enter_context(patch.object(nats_consumer, "_replica_pass_lock", new=_refused))
+            outcome = await nats_consumer.reconcile_lagging_wiring(
+                rid, 2, _Sessions(), client=upstream.client
+            )
+        else:
+            async with nats_consumer._wiring_pass_lock(rid):
+                outcome = await asyncio.wait_for(
+                    nats_consumer.reconcile_lagging_wiring(
+                        rid, 2, _Sessions(), client=upstream.client
+                    ),
+                    5,
+                )
+    assert outcome == WIRING_PASS_BUSY
+    assert upstream.requests == []
+    handler.assert_not_awaited()
+
+
+async def test_the_consumers_pass_waits_for_the_slot_and_runs_in_it():
+    """handle_wiring_changed asks for the slot with wait=True and runs its pass inside."""
+    rid = str(uuid.uuid4())
+    order = []
+
+    @contextlib.asynccontextmanager
+    async def _slot(_get_db_session, reservation_id, *, wait):
+        order.append(("enter", reservation_id, wait))
+        yield True
+        order.append(("exit", reservation_id))
+
+    async def _pass(*args):
+        order.append(("pass", args[0]))
+        return WIRING_PASS_APPLIED
+
+    with (
+        patch.object(nats_consumer, "wiring_pass_slot", new=_slot),
+        patch.object(nats_consumer, "_apply_wiring_changed", new=_pass),
+    ):
+        outcome = await handle_wiring_changed({"reservation_id": rid, "fork_version": 3}, None)
+    assert outcome == WIRING_PASS_APPLIED
+    assert order == [("enter", rid, True), ("pass", rid), ("exit", rid)]
 
 
 # --- functional: through the consumer, the dead letter, and the sweep ------------------
@@ -727,13 +878,24 @@ async def test_many_live_reservations_with_no_lag_cost_one_listing_and_one_state
     assert recorder.calls == []
 
 
+async def test_the_walk_stops_at_the_total_when_it_is_a_multiple_of_the_page():
+    """2,000 live forks are two full pages: the listing's total ends the walk, with no
+    third request for an empty page."""
+    rids = [uuid.uuid4() for _ in range(2000)]
+    await _seed_states(*((rid, 3, False) for rid in rids))
+    upstream = _Upstream([_entry(rid, 3) for rid in rids])
+    stats = await _sweep(upstream, _Recorder(), LagSweepMemory(), _Clock())
+    assert stats["live"] == 2000
+    assert upstream.requests == ["/internal/forks"] * 2
+
+
 async def test_many_lagging_reservations_cost_at_most_five_reconciles_a_tick():
     rids = [uuid.uuid4() for _ in range(1500)]
     await _seed_states(*((rid, 2 if i % 10 else 1, False) for i, rid in enumerate(rids)))
     upstream = _Upstream([_entry(rid, 2) for rid in rids])
     sessions = _Sessions()
     handler = AsyncMock(return_value=WIRING_PASS_APPLIED)
-    with patch.object(nats_consumer, "handle_wiring_changed", new=handler):
+    with patch.object(nats_consumer, "_apply_wiring_changed", new=handler):
         stats = await run_wiring_lag_sweep(
             sessions, client=upstream.client, memory=LagSweepMemory(), now=NOW, monotonic=_Clock()
         )
@@ -741,5 +903,5 @@ async def test_many_lagging_reservations_cost_at_most_five_reconciles_a_tick():
     assert upstream.count("/internal/forks") == 2
     assert upstream.count("/internal/") - 2 == LAG_RECONCILES_PER_TICK, "one corroboration each"
     assert handler.await_count == LAG_RECONCILES_PER_TICK
-    # Two state reads, plus one slot session per reconcile.
+    # Two state reads, plus one pass-slot session per reconcile.
     assert sessions.opened == 2 + LAG_RECONCILES_PER_TICK

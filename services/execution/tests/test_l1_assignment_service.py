@@ -7,6 +7,7 @@ the frozen setter, and the migration backfill reconstruction helper.
 """
 
 import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -1144,44 +1145,53 @@ async def test_stamp_last_applied_never_regresses(db):
 
 
 @pytest.mark.asyncio
-async def test_stamp_last_applied_loses_race_advances_winners_row(db):
-    """The leading read misses the row (nothing exists yet from this session's own
-    query), so stamp_last_applied tries the insert; a concurrent writer's commit
-    already landed on the same primary key in between, so our commit trips
-    IntegrityError. We roll back, re-read, and advance the winner's row rather
-    than leaving it unstamped or raising (the counterpart to the does-not-regress
-    test: here our value is HIGHER than the winner's, so the retry branch's
-    monotonic guard lets it through)."""
+async def test_stamp_last_applied_advances_a_row_another_session_inserted(db):
+    """Another writer's row lands after this session opened and before its stamp: the
+    upsert's conflict branch raises that row's marker to ours, and there is still one
+    row for the reservation (issue #2107: one compare-and-swap statement, no read
+    first)."""
     rid = uuid.uuid4()
-    real_execute = db.execute
-    calls = {"n": 0}
+    async with TestSessionLocal() as competitor:
+        competitor.add(ReservationWiringState(reservation_id=rid, last_applied_fork_version=1))
+        await competitor.commit()
 
-    async def execute_miss_once(*args, **kwargs):
-        if calls["n"] == 0:
-            calls["n"] += 1
-            # The competing writer's commit lands only now, after our own leading
-            # read has already missed the row.
-            async with TestSessionLocal() as competitor:
-                competitor.add(
-                    ReservationWiringState(reservation_id=rid, last_applied_fork_version=1)
-                )
-                await competitor.commit()
-            return await real_execute(
-                select(ReservationWiringState).where(
-                    ReservationWiringState.reservation_id == uuid.UUID(int=0)
-                )
-            )
-        return await real_execute(*args, **kwargs)
-
-    db.execute = execute_miss_once
     row = await stamp_last_applied(db, rid, 9)
 
     assert row.reservation_id == rid
     assert row.last_applied_fork_version == 9
-
-    rows = (await real_execute(select(ReservationWiringState))).scalars().all()
-    assert len(rows) == 1, "the race must not leave two rows for one reservation"
+    rows = (await db.execute(select(ReservationWiringState))).scalars().all()
+    assert len(rows) == 1, "the upsert must not leave two rows for one reservation"
     assert rows[0].last_applied_fork_version == 9
+
+
+@pytest.mark.asyncio
+async def test_stamp_last_applied_sets_a_row_whose_marker_is_null(db):
+    """A row with no marker (the freeze path creates one) takes the first stamp."""
+    rid = uuid.uuid4()
+    db.add(ReservationWiringState(reservation_id=rid, last_applied_fork_version=None))
+    await db.commit()
+
+    row = await stamp_last_applied(db, rid, 2)
+
+    assert row.last_applied_fork_version == 2
+
+
+@pytest.mark.asyncio
+async def test_stamp_last_applied_keeps_frozen_and_frozen_at(db):
+    """The stamp writes the marker only: a frozen row stays frozen with its time."""
+    rid = uuid.uuid4()
+    frozen_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    db.add(
+        ReservationWiringState(
+            reservation_id=rid, last_applied_fork_version=1, frozen=True, frozen_at=frozen_at
+        )
+    )
+    await db.commit()
+
+    row = await stamp_last_applied(db, rid, 4)
+
+    assert (row.last_applied_fork_version, row.frozen) == (4, True)
+    assert row.frozen_at.replace(tzinfo=timezone.utc) == frozen_at
 
 
 @pytest.mark.asyncio
@@ -1363,30 +1373,17 @@ def test_backfill_intended_skips_run_missing_switch_id():
 
 
 @pytest.mark.asyncio
-async def test_stamp_last_applied_loses_race_does_not_regress_a_higher_winner_value():
-    """The retry branch's monotonic guard applies on the loser's path too: if the
-    winner's committed value is already ahead of what we tried to stamp, the retry
-    leaves it alone rather than regressing it."""
+async def test_stamp_last_applied_does_not_lower_a_higher_value_another_session_wrote():
+    """The compare-and-swap is decided against the committed row: a higher marker
+    another session committed is left alone by a lower stamp."""
     from app.services.l1_assignment_service import stamp_last_applied
-    from sqlalchemy.exc import IntegrityError
 
     rid = uuid.uuid4()
     async with TestSessionLocal() as session:
         session.add(ReservationWiringState(reservation_id=rid, last_applied_fork_version=9))
         await session.commit()
 
-    calls = {"n": 0}
-
     async with TestSessionLocal() as session:
-        real_commit = session.commit
-
-        async def commit_once_then_real():
-            if calls["n"] == 0:
-                calls["n"] += 1
-                raise IntegrityError("stmt", {}, Exception("dup"))
-            await real_commit()
-
-        session.commit = commit_once_then_real
         row = await stamp_last_applied(session, rid, 3)
 
     assert row.last_applied_fork_version == 9, "a lower stamp must not regress the winner's value"
