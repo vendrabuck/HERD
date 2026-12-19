@@ -1453,6 +1453,10 @@ describe("ReservationsPage Topology column (issue #2140)", () => {
     ["a failed read", () => HttpResponse.json({ detail: "boom" }, { status: 500 })],
     ["an answer whose items are not a list", () => HttpResponse.json({ items: {} })],
     ["an answer whose item has no name", () => HttpResponse.json({ items: [{ id: TOPO_A }] })],
+    [
+      "an answer that holds a topology it did not ask for",
+      () => HttpResponse.json({ items: [{ id: "99999999-0000-4000-8000-000000000099", name: "not asked" }] }),
+    ],
   ])("says Name not available after %s, never Deleted topology", async (_case, answer) => {
     server.use(listOf(rowA), http.get("/api/cabling/topologies", answer));
     renderWithProviders(<ReservationsPage />);

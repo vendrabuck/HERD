@@ -92,4 +92,20 @@ describe("fetchTopologyNames (issue #2140)", () => {
     server.use(http.get("/api/cabling/topologies", () => HttpResponse.json({ items: [{ id: 7, name: "x" }] })));
     await expect(fetchTopologyNames(["t-1"])).rejects.toThrow("could not be read");
   });
+
+  // A cabling that ignores the `id` filter answers its first page of
+  // topologies; an asked id missing from it is not known to be deleted.
+  it("fails on an answer that holds a topology it did not ask for, rather than calling the rest deleted", async () => {
+    server.use(
+      http.get("/api/cabling/topologies", () =>
+        HttpResponse.json({
+          items: [
+            { id: "t-1", name: "asked" },
+            { id: "t-other", name: "not asked" },
+          ],
+        }),
+      ),
+    );
+    await expect(fetchTopologyNames(["t-1", "t-2"])).rejects.toThrow("not asked for");
+  });
 });

@@ -136,8 +136,8 @@ export const TOPOLOGY_NAMES_CHUNK = 100;
  * route's repeated `id` filter (TOPO-LIST-7): one read per 100 distinct ids,
  * never one per row. An id the answer leaves out has no topology (deleted),
  * so the map does not hold it. An answer whose `items` is not a list of
- * objects with a string `id` and `name` fails the read, so a misread never
- * reads as "deleted".
+ * objects with a string `id` and `name`, or that holds an id that was not
+ * asked for, fails the read, so a misread never reads as "deleted".
  */
 export async function fetchTopologyNames(ids: readonly string[]): Promise<Map<string, string>> {
   const distinct = [...new Set(ids)];
@@ -163,7 +163,15 @@ export async function fetchTopologyNames(ids: readonly string[]): Promise<Map<st
       ) {
         throw new Error("The topology names answer could not be read");
       }
-      return items as { id: string; name: string }[];
+      const answered = items as { id: string; name: string }[];
+      // A cabling that ignores the `id` filter (one older than TOPO-LIST-7, in
+      // a mixed-version deploy) answers its first page of topologies; reading
+      // that as the answer would call every asked id it left out deleted.
+      const asked = new Set(chunk);
+      if (!answered.every((t) => asked.has(t.id))) {
+        throw new Error("The topology names answer holds a topology that was not asked for");
+      }
+      return answered;
     }),
   );
   return new Map(answers.flat().map((t) => [t.id, t.name]));
