@@ -538,6 +538,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "the restarter, not a FastAPI HERD service, with an empty body",
     ),
     (
+        "services/execution/app/services/device_names.py",
+        "_read_batches",
+        "call_service POST /internal/devices/batch",
+    ): ("bounded", (20000, "INVENTORY_BATCH_MAX_IDS (500) device ids")),
+    (
         "services/execution/app/services/nats_consumer.py",
         "_create_dynamic_device",
         'build_request POST f"{settings.inventory_service_url}/devices/internal"',
