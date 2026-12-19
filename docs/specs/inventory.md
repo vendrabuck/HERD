@@ -1310,9 +1310,10 @@ reservations) fetches them by id in one request instead of one request per devic
   Pinned by: `services/inventory/tests/test_devices.py` (`test_batch_admin_gets_all_requested_and_unknown_ids_omitted`, `test_batch_non_admin_with_no_visible_ids_returns_empty`); `tests/integration/test_device_batch_fetch.py` (`test_non_admin_batch_omits_devices_outside_visibility`)
 - **INV-BATCH-4.** Unlike the list, the batch does not force `dut_only` for a
   non-admin: a visible non-Management device is returned. By decision; see the
-  `get_devices_batch` docstring. \
+  `get_devices_batch` docstring. The reservation screens' shared name source completes
+  a non-admin's DUT-only list with it (`reservations.md`, RES-VIEW-5). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch`) \
-  Pinned by: none
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_batch_names_a_granted_switch_the_list_leaves_out`)
 - **INV-BATCH-5.** A non-admin batch fails closed: 401 `invalid token subject` for a
   non-UUID subject and 503 when the visibility lookup fails. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch`) \
@@ -3000,7 +3001,6 @@ exist); #1025 tracks the corrections.
 - INV-STATUS-9: an admin status write ignores reservation holds.
 - INV-TPL-6: a key repeated across sections.
 - INV-TPL-24: a template's type cannot change.
-- INV-BATCH-4: the batch does not force `dut_only`.
 - INV-PORT-9: repeated port names on one device.
 - INV-GRP-15: a device left in no group is not returned to `No Pool`.
 - INV-GRP-16: renaming or deleting `No Pool`.
