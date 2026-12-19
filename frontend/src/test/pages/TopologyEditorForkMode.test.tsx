@@ -830,6 +830,53 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(forkSaveHit).toBe(false);
   });
 
+  it("the save toast names a device the save took off the canvas by its stored name (issue #2140)", async () => {
+    const gone = forkNode("gone-node", "d-gone");
+    gone.data.device.name = "spine-gone";
+    server.use(
+      ...baseHandlers(
+        makeFork({
+          canvas_data: { nodes: [forkNode("fork-node", "d-fork"), gone], edges: [], selectedEdgeLayer: "L2" },
+        }),
+        { ...RESERVATION, device_ids: ["d-fork", "d-gone"] },
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
+        HttpResponse.json({
+          fork_id: "fork-1",
+          version_number: 2,
+          released: [
+            { device_a_id: "d-fork", port_a: "eth0", device_b_id: "d-gone", port_b: "eth1", layer: "L2",
+              physical_connection_id: null, edge_key: null },
+          ],
+          built: [],
+          unchanged_count: 0,
+        }),
+      ),
+      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json(RESERVATION)),
+    );
+
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("gone-node"),
+    );
+    await waitForCanvasReady();
+    act(() =>
+      useTopologyStore.getState().onNodesChange(
+        new NodeChangeset<Node<CanvasNodeData>>([{ id: "gone-node", type: "remove" }]),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+
+    await waitFor(() => expect(toastCustom).toHaveBeenCalled());
+    const renderToast = toastCustom.mock.calls[0][0] as (t: { id: string }) => React.ReactElement<{
+      deviceLabels: Record<string, string>;
+    }>;
+    expect(renderToast({ id: "t" }).props.deviceLabels).toEqual({
+      "d-fork": "d-fork",
+      "d-gone": "spine-gone",
+    });
+  });
+
   it("PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)", async () => {
     // The reservation still holds d-other, but it has been removed from the
     // canvas: the prune semantics require the settle-PATCH to run after the
