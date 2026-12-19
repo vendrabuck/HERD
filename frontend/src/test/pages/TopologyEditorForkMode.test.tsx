@@ -832,6 +832,60 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     expect(forkSaveHit).toBe(false);
   });
 
+  // Issue #2140: the PATCH asks for the union of the reservation's devices and
+  // the canvas's, so a refused device can be one the user already took off the
+  // canvas. The canvas holds no name for it; the toast says so in words.
+  it("a device-set PATCH refused for a device the canvas no longer holds names it Unknown device, never by its id (issue #2140)", async () => {
+    const OFF_CANVAS = "5d1c7d62-0000-4000-8000-00000000000f";
+    const asked: string[][] = [];
+    server.use(
+      ...baseHandlers(
+        makeFork({
+          canvas_data: {
+            nodes: [forkNode("fork-node", "d-fork"), forkNode("new-node", "d-new")],
+            edges: [],
+            selectedEdgeLayer: "L2",
+          },
+        }),
+        { ...RESERVATION, device_ids: ["d-fork", OFF_CANVAS] },
+      ),
+      http.patch(`/api/reservations/${RES_ID}`, async ({ request }) => {
+        asked.push(((await request.json()) as { device_ids: string[] }).device_ids);
+        return HttpResponse.json(
+          {
+            detail: `Time conflict: devices ['${OFF_CANVAS}'] already reserved in the requested window`,
+            conflicts: [
+              {
+                device_id: OFF_CANVAS,
+                free_at: "2030-01-07T12:00:00Z",
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2030-01-07T10:00:00Z", end_time: "2030-01-07T12:00:00Z" }],
+              },
+            ],
+          },
+          { status: 409 },
+        );
+      }),
+    );
+
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("new-node"),
+    );
+    await waitForCanvasReady();
+
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Update refused: 1 device is booked in this window\n\u2068Unknown device\u2069: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    expect(asked.at(-1)).toContain(OFF_CANVAS);
+    expect(String(toastError.mock.calls.at(-1)?.[0])).not.toContain(OFF_CANVAS.slice(0, 8));
+  });
+
   it("the save toast names a device the save took off the canvas by its stored name (issue #2140)", async () => {
     const gone = forkNode("gone-node", "d-gone");
     gone.data.device.name = "spine-gone";
