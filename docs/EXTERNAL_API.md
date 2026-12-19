@@ -218,7 +218,9 @@ Response:
 - `frozen` (boolean): true once the reservation has ended and its wiring is
   torn down (no further builds will be applied).
 - `connections`: one row per wiring-ledger entry. Common fields on every row:
-  `id`, `switch_device_id`, `layer`, `status` (`ACTIVE` applied, `RELEASED`
+  `id`, `switch_device_id`, `switch_name` (the switch's name, or null when HERD
+  could not read it, for example because the switch has since been deleted),
+  `layer`, `status` (`ACTIVE` applied, `RELEASED`
   removed, `FAILED` the driver call failed), `intended` (`ACTIVE` the row's
   last write was a build, `RELEASED` it was a release), `attempts`,
   `last_error` (string or null), `retryable` (boolean: whether the failure is
