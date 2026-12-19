@@ -1,8 +1,7 @@
 import { useMemo } from "react";
 import { Modal } from "@/components/ui/Modal";
-import { useDevicesByIds } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { detailText } from "@/lib/errors";
-import { reservationDeviceLabel } from "@/lib/deviceLabels";
 import { isAdminRole } from "@/lib/roles";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { useAuthStore } from "@/stores/authStore";
@@ -18,6 +17,8 @@ const FORK_CONFLICT_FALLBACK_MESSAGE =
  * (RES-FORK-24).
  */
 export const HIDDEN_HOLDER_TEXT = "held by a reservation you cannot see";
+
+const NO_LISTING: ReadonlyMap<string, string> = new Map();
 
 interface ForkConflictDialogProps {
   open: boolean;
@@ -64,7 +65,7 @@ function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin
 // `forkConflictDetail`, which has checked every field rendered here (issue
 // #1406); the message still goes through `detailText` so a blank one falls
 // back and a long one is cut. Issue #2068: each device is named through the
-// batch read, which applies the viewer's visibility (`reservationDeviceLabel`),
+// batch read, which applies the viewer's visibility (`useDeviceNames`),
 // and each holder by owner and window where the server named them.
 export function ForkConflictDialog({ open, detail, onClose }: ForkConflictDialogProps) {
   const conflicts = useMemo(() => detail?.conflicts ?? [], [detail]);
@@ -73,16 +74,9 @@ export function ForkConflictDialog({ open, detail, onClose }: ForkConflictDialog
     () => (open ? Array.from(new Set(conflicts.map((c) => c.device_id))) : []),
     [open, conflicts],
   );
-  const devicesQuery = useDevicesByIds(deviceIds);
-  const answered = devicesQuery.isSuccess ? devicesQuery.data : undefined;
-  const names = useMemo(
-    () => new Map((answered ?? []).map((d) => [d.id, d.name])),
-    [answered],
-  );
-  const answeredWithout = useMemo(
-    () => new Set(answered ? deviceIds.filter((id) => !names.has(id)) : []),
-    [answered, deviceIds, names],
-  );
+  // No listing: every id goes to the batch read, so each device is named only
+  // as the viewer may see it.
+  const names = useDeviceNames(deviceIds, { names: NO_LISTING });
   return (
     <Modal open={open} onClose={onClose} title="Ports already claimed" className="max-w-lg">
       <p className="text-sm text-gray-700">
@@ -104,7 +98,7 @@ export function ForkConflictDialog({ open, detail, onClose }: ForkConflictDialog
               <span className="text-gray-700">
                 on{" "}
                 <bdi className={`font-mono text-xs ${BREAK_ANYWHERE_CLASS}`}>
-                  {containedText(reservationDeviceLabel(c.device_id, names, answeredWithout, isAdmin))}
+                  {containedText(names.text(c.device_id))}
                 </bdi>
               </span>
             </div>

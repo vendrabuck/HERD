@@ -6,7 +6,7 @@ import {
   topologyRoutingIntentInvalidDetail,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
-import { useAllDeviceNames } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { useAIStatus } from "@/api/ai";
 import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
@@ -17,7 +17,6 @@ import {
   type WindowConflictDetail,
 } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
-import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
@@ -153,8 +152,11 @@ export function CreateReservationModal({
   // the server judges the booking. A create the server still refuses for the
   // window (a booking made meanwhile) shows the refused devices instead, until
   // the window or the devices change.
-  const { data: deviceNames } = useAllDeviceNames({ enabled: open && deviceIds.length > 0 });
-  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
+  // Named through the shared name source (issue #2141): a busy device that is
+  // a granted switch or has no driver is named too, and words stand where no
+  // name can be had.
+  const names = useDeviceNames(deviceIds, { enabled: open && deviceIds.length > 0 });
+  const nameOf = names.text;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, deviceIds, startTime, endTime),
     [open, deviceIds, startTime, endTime],

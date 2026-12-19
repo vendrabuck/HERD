@@ -87,6 +87,7 @@ vi.mock("@/api/templates", () => ({
 // #2075); these tests name every device, so the read never answers.
 vi.mock("@/api/inventory", () => ({
   useDevicesByIds: () => ({ isSuccess: false, data: undefined }),
+  useAllDeviceNames: () => ({ isSuccess: false, isError: false, data: undefined }),
 }));
 
 vi.mock("@/components/reservations/ReservationInventoryTab", () => ({

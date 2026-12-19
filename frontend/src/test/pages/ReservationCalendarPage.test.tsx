@@ -21,6 +21,7 @@ vi.mock("@/lib/calendarLanes", async (importOriginal) => {
 });
 
 import { server } from "../mocks/server";
+import { useAuthStore } from "@/stores/authStore";
 import { CALENDAR_NAMES_WAIT_MS, ReservationCalendarPage } from "@/pages/ReservationCalendarPage";
 import { getDayRange, getWeekRange } from "@/utils/dateUtils";
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
@@ -466,20 +467,65 @@ describe("ReservationCalendarPage", () => {
       }
     });
 
-    it("fails open: when the device list fails, the rows are drawn with id labels, in id order", async () => {
+    /** The batch read: answers the ids in `names`, after `held` opens when given; 503 for "fail". */
+    function batchRead(
+      names: Record<string, string> | "fail",
+      bodies: string[][] = [],
+      held?: Promise<void>,
+    ) {
+      return http.post("/api/inventory/devices/batch", async ({ request }) => {
+        const { device_ids } = (await request.json()) as { device_ids: string[] };
+        bodies.push([...device_ids].sort());
+        if (held) await held;
+        if (names === "fail") return HttpResponse.json({ detail: "down" }, { status: 503 });
+        return HttpResponse.json({
+          items: device_ids
+            .filter((id) => id in names)
+            .map((id) => ({ id, name: names[id], template_name: "t" })),
+        });
+      });
+    }
+
+    it("when the device list fails, the batch read names every row, and the rows are drawn once in name order", async () => {
+      const bodies: string[][] = [];
       server.use(
         http.get("/api/inventory/devices", () =>
           HttpResponse.json({ detail: "Forbidden" }, { status: 403 }),
         ),
+        batchRead({ [ZULU]: "zulu", [ALPHA]: "alpha" }, bodies),
+        http.get("/api/reservations/calendar", () => HttpResponse.json(BOOKINGS)),
+      );
+      const record = recordRowOrders();
+      try {
+        renderPage();
+        await screen.findByRole("button", { name: "owner-z" });
+        expect(rowLabels()).toEqual(["alpha", "zulu"]);
+        expect(record.orders).toEqual([["alpha", "zulu"]]);
+        expect(bodies).toEqual([[ZULU, ALPHA].sort()]);
+      } finally {
+        record.stop();
+      }
+    });
+
+    it("fails open: when both reads fail, the rows are drawn with words, never an id, in id order", async () => {
+      server.use(
+        http.get("/api/inventory/devices", () =>
+          HttpResponse.json({ detail: "Forbidden" }, { status: 403 }),
+        ),
+        batchRead("fail"),
         http.get("/api/reservations/calendar", () => HttpResponse.json(BOOKINGS)),
       );
       renderPage();
       await screen.findByRole("button", { name: "owner-z" });
-      expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+      expect(rowLabels()).toEqual(["Unknown device", "Unknown device"]);
+      // Same words, so the rows keep the ids' order: zulu's row first.
+      expect(within(screen.getByRole("button", { name: "owner-z" }).closest(".flex.border-b") as HTMLElement).getByText("Unknown device")).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain(ZULU.slice(0, 8));
+      expect(document.body.textContent).not.toContain(ALPHA.slice(0, 8));
       expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
     });
 
-    it("draws the rows with id labels when the device list has not answered within the bound", async () => {
+    it("draws the rows with Loading name when the names have not settled within the bound", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       const devices = gate();
       server.use(
@@ -503,7 +549,8 @@ describe("ReservationCalendarPage", () => {
           vi.advanceTimersByTime(CALENDAR_NAMES_WAIT_MS / 2);
         });
         await screen.findByRole("button", { name: "owner-z" });
-        expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+        expect(rowLabels()).toEqual(["Loading name", "Loading name"]);
+        expect(document.body.textContent).not.toContain(ZULU.slice(0, 8));
 
         // A list that answers after the bound still names the rows (and so
         // sorts them by name); waiting longer would hold the bookings back.
@@ -523,6 +570,7 @@ describe("ReservationCalendarPage", () => {
           if (devicesFail) return HttpResponse.json({ detail: "down" }, { status: 503 });
           return devicesPage(NAMED);
         }),
+        batchRead("fail"),
         http.get("/api/reservations/calendar", async () => {
           if (held) await held.opened;
           return HttpResponse.json(BOOKINGS);
@@ -530,7 +578,7 @@ describe("ReservationCalendarPage", () => {
       );
       const { client } = renderPage();
       await screen.findByRole("button", { name: "owner-z" });
-      expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+      expect(rowLabels()).toEqual(["Unknown device", "Unknown device"]);
 
       // Both lists refetch and are held in flight: the failed device query is
       // back to pending meanwhile (TanStack Query drops its error on a fetch
@@ -539,8 +587,9 @@ describe("ReservationCalendarPage", () => {
       devicesFail = false;
       const refetch = client.invalidateQueries();
       try {
-        await waitFor(() => expect(client.isFetching()).toBe(2));
-        expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+        await waitFor(() => expect(client.isFetching()).toBeGreaterThanOrEqual(2));
+        // The rows stay; while the names are read again they say so.
+        await waitFor(() => expect(rowLabels()).toEqual(["Loading name", "Loading name"]));
         expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
       } finally {
         held.release();
@@ -550,20 +599,106 @@ describe("ReservationCalendarPage", () => {
       expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
     });
 
-    it("a device the device list does not hold keeps its id label", async () => {
+    it("a device the listing does not hold is named through the batch read, and the rows wait for it", async () => {
+      const bodies: string[][] = [];
+      const batch = gate();
       server.use(
-        // The list does not hold every device a row can name: a deleted device, or
-        // for a non-admin a device the list's DUT-only filter leaves out.
+        // For a regular user the listing holds DUTs only: their own instance
+        // device is not in it, though they may read it.
         http.get("/api/inventory/devices", () => devicesPage([{ id: ALPHA, name: "alpha" }])),
+        batchRead({ [HIDDEN]: "aardvark-vm-1" }, bodies, batch.opened),
         http.get("/api/reservations/calendar", () =>
           HttpResponse.json([booking("a", ALPHA), booking("h", HIDDEN)]),
         ),
       );
-      renderPage();
-      await screen.findByRole("button", { name: "owner-h" });
-      // Sorted by label: the hidden device's id prefix (a digit first) before "alpha".
-      expect(rowLabels()).toEqual([HIDDEN.slice(0, 8), "alpha"]);
-      expect(screen.getByText(HIDDEN.slice(0, 8))).toHaveAttribute("title", HIDDEN);
+      laneCalls.count = 0;
+      const record = recordRowOrders();
+      try {
+        renderPage();
+        await calendarAnswered(2);
+        await waitFor(() => expect(bodies).toEqual([[HIDDEN]]));
+        expect(screen.getByText("Loading calendar...")).toBeInTheDocument();
+        expect(rowLabels()).toEqual([]);
+
+        batch.release();
+        await screen.findByRole("button", { name: "owner-h" });
+        expect(rowLabels()).toEqual(["aardvark-vm-1", "alpha"]);
+        expect(screen.getByText("aardvark-vm-1")).toHaveAttribute("title", "aardvark-vm-1");
+        // Drawn once: never first with the device unnamed and then moved.
+        expect(record.orders).toEqual([["aardvark-vm-1", "alpha"]]);
+        expect(bodies).toEqual([[HIDDEN]]);
+      } finally {
+        record.stop();
+        batch.release();
+      }
+    });
+
+    it.each([
+      ["user", "Hidden device"],
+      ["admin", "Unknown device"],
+    ])(
+      "a %s's row for a device the batch read answered without reads %s, after the named rows",
+      async (role, words) => {
+        useAuthStore.setState({
+          user: { id: "me", role, username: "u", email: "u@example.com" },
+          accessToken: "t",
+          isAuthenticated: true,
+        } as never);
+        server.use(
+          http.get("/api/inventory/devices", () => devicesPage([{ id: ALPHA, name: "alpha" }])),
+          batchRead({}),
+          http.get("/api/reservations/calendar", () =>
+            HttpResponse.json([booking("a", ALPHA), booking("h", HIDDEN)]),
+          ),
+        );
+        renderPage();
+        await screen.findByRole("button", { name: "owner-h" });
+        expect(rowLabels()).toEqual(["alpha", words]);
+        expect(screen.getByText(words)).toHaveAttribute("title", words);
+        expect(document.body.textContent).not.toContain(HIDDEN.slice(0, 8));
+      },
+    );
+
+    it("a new window waits for its own rows' names, so its rows are drawn once too", async () => {
+      const bodies: string[][] = [];
+      const batch = gate();
+      const WEEK = 7 * 24 * HOUR;
+      const nextWeek: Reservation = (() => {
+        const r = booking("n", HIDDEN);
+        return {
+          ...r,
+          start_time: new Date(Date.parse(r.start_time) + WEEK).toISOString(),
+          end_time: new Date(Date.parse(r.end_time) + WEEK).toISOString(),
+        };
+      })();
+      const { start } = getWeekRange(new Date());
+      server.use(
+        http.get("/api/inventory/devices", () => devicesPage(NAMED)),
+        batchRead({ [HIDDEN]: "aardvark-vm-1" }, bodies, batch.opened),
+        http.get("/api/reservations/calendar", ({ request }) => {
+          const from = new URL(request.url).searchParams.get("range_start");
+          return HttpResponse.json(from === start.toISOString() ? BOOKINGS : [nextWeek, booking("a", ALPHA)]);
+        }),
+      );
+      const record = recordRowOrders();
+      try {
+        renderPage();
+        await screen.findByRole("button", { name: "owner-z" });
+        expect(rowLabels()).toEqual(["alpha", "zulu"]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Next" }));
+        await waitFor(() => expect(bodies).toEqual([[HIDDEN]]));
+        expect(screen.getByText("Loading calendar...")).toBeInTheDocument();
+        expect(rowLabels()).toEqual([]);
+
+        batch.release();
+        await screen.findByRole("button", { name: "owner-n" });
+        expect(rowLabels()).toEqual(["aardvark-vm-1", "alpha"]);
+        expect(record.orders).toEqual([["alpha", "zulu"], ["aardvark-vm-1", "alpha"]]);
+      } finally {
+        record.stop();
+        batch.release();
+      }
     });
 
     it("an empty range says so at once: only rows wait for the names", async () => {

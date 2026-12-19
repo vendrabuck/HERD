@@ -2,7 +2,8 @@ import { useState, useMemo, useRef, useEffect, useId } from "react";
 import type { MouseEvent } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { useAvailability, useUpdateReservation } from "@/api/reservations";
-import { usePaginatedDevices, useAllDeviceNames } from "@/api/inventory";
+import { usePaginatedDevices } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -13,8 +14,7 @@ import {
   editDevicesAvailabilityRequest,
   nextAvailabilityRecheck,
 } from "@/lib/availability";
-import { freeFromText, type DeviceNameLookup } from "@/lib/errors";
-import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
+import { freeFromText } from "@/lib/errors";
 import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
 import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
 
@@ -44,7 +44,6 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
   );
   const [search, setSearch] = useState("");
   const update = useUpdateReservation();
-  const { data: deviceNames } = useAllDeviceNames();
 
   // Candidates match the reservation's topology type. Only an ACTIVE row holds its
   // devices, so only there must an added device be AVAILABLE now. A PENDING row
@@ -114,10 +113,17 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     return answer && !answer.free ? answer : null;
   };
 
-  // A selected device's name, or nothing when the name map does not hold it:
-  // the selected list (with its busy marks) then reads `Unknown device` and the
-  // refusal toast writes the same words, never the id (issue #2140).
-  const nameOf: DeviceNameLookup = (id) => deviceNames?.get(id);
+  // The selected devices' names, through the shared name source (issue #2141):
+  // the device listing, and one batch read for the ids it lacks, such as the
+  // instance devices a dynamic request booked. Asked for the reservation's own
+  // devices and those added since, so removing one asks nothing new. Where no
+  // name can be had the selected list writes words and the refusal toast
+  // `Unknown device`, never the id (issue #2140).
+  const askedIds = useMemo(
+    () => [...reservation.device_ids, ...selectedIds],
+    [reservation.device_ids, selectedIds],
+  );
+  const names = useDeviceNames(askedIds);
 
   const handleToggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -185,7 +191,7 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
       // again (issue #1939); any other refusal is the server's sentence.
       // A device the name map does not hold reads as words in the toast, never
       // its id (issue #2140, `windowConflictLines`).
-      toastReservationSaveFailure(err, "Failed to update devices", nameOf);
+      toastReservationSaveFailure(err, "Failed to update devices", names.nameOf);
     }
   };
 
@@ -220,8 +226,10 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                   className="flex items-center justify-between px-3 py-1.5 border-b border-gray-100 last:border-b-0"
                 >
                   <span className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm text-gray-700">
-                      {nameOf(id) ?? UNKNOWN_DEVICE_LABEL}
+                    <span
+                      className={`text-sm ${names.label(id).named ? "text-gray-700" : "text-gray-500"}`}
+                    >
+                      {names.text(id)}
                     </span>
                     {busyAnswer(id) && (
                       <>

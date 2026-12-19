@@ -963,6 +963,35 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     expect(document.body.textContent).not.toContain(D2.slice(0, 8));
   });
 
+  it("names a busy granted switch the listing lacks through the batch read (issue #2141)", async () => {
+    const batchBodies: string[][] = [];
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({ items: [{ id: D1, name: "router-alpha" }], total: 1, skip: 0, limit: 500 }),
+      ),
+      http.post("/api/inventory/devices/batch", async ({ request }) => {
+        const { device_ids } = (await request.json()) as { device_ids: string[] };
+        batchBodies.push([...device_ids].sort());
+        const named: Record<string, string> = { [D2]: "core-sw-2" };
+        return HttpResponse.json({
+          items: device_ids
+            .filter((id) => id in named)
+            .map((id) => ({ id, name: named[id], template_name: "t" })),
+        });
+      }),
+      availability({ [D2]: false }),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    const busy = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() =>
+      expect(within(busy).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        `core-sw-2Busy${FREE_FROM}`,
+      ]),
+    );
+    expect(batchBodies).toEqual([[D2]]);
+  });
+
   // Issue #1971: a check that never answers fails at the client bound like any
   // other failed check, with Retry, instead of checking for as long as the
   // dialog stays open. Only setTimeout and clearTimeout are faked, and the

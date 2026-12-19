@@ -4,7 +4,8 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
-import { describe, it, expect } from "vitest";
+import { afterEach, beforeEach, describe, it, expect } from "vitest";
+import { useAuthStore } from "@/stores/authStore";
 
 import { server } from "../mocks/server";
 import { ReservationRoutesTab } from "@/components/reservations/ReservationRoutesTab";
@@ -104,7 +105,7 @@ describe("ReservationRoutesTab", () => {
       <ReservationRoutesTab deviceIds={[DEVICE_A, DEVICE_B]} />,
     );
 
-    // Header uses resolved device names from useAllDeviceNames. The endpoint
+    // Header uses resolved device names from the device listing. The endpoint
     // names also appear in the hop chain, so each resolved name shows up twice
     // (card header plus its hop tile).
     await waitFor(() =>
@@ -114,8 +115,10 @@ describe("ReservationRoutesTab", () => {
     expect(screen.getAllByText("leaf-1").length).toBe(2);
     // 2 hops -> plural label.
     expect(screen.getByText("2 hops")).toBeInTheDocument();
-    // Intermediate hop with an unknown name falls back to the id prefix.
-    expect(screen.getByText(DEVICE_C.slice(0, 8))).toBeInTheDocument();
+    // An intermediate hop the listing does not name is asked in the batch read;
+    // unscripted here, it fails, and the hop reads words, never its id.
+    await waitFor(() => expect(screen.getByText("Unknown device")).toBeInTheDocument());
+    expect(document.body.textContent).not.toContain(DEVICE_C.slice(0, 8));
   });
 
   it("says what it shows: possible routes, one per device sequence, with the wiring on the Wiring tab, and asks pathfind with no port", async () => {
@@ -237,5 +240,174 @@ describe("ReservationRoutesTab", () => {
     await waitFor(() =>
       expect(screen.getByText("Failed to load routes.")).toBeInTheDocument(),
     );
+  });
+});
+
+// Issue #2141: a regular user's device listing holds only DUTs (INV-VIS-4), so
+// their own instance devices and a switch granted to their group are named
+// through one batch read for the ids it lacks; an id never stands in a name's
+// place.
+describe("ReservationRoutesTab names every device the viewer may read (issue #2141)", () => {
+  const INSTANCE = "dddddddd-0000-0000-0000-000000000000";
+  const GRANTED_SWITCH = "eeeeeeee-0000-0000-0000-000000000000";
+  const GONE = "ffffffff-0000-0000-0000-000000000000";
+  let batchBodies: string[][];
+
+  function setRole(role: string) {
+    useAuthStore.setState({
+      user: { id: "me", role, username: "u", email: "u@example.com" },
+      accessToken: "t",
+      isAuthenticated: true,
+    } as never);
+  }
+
+  function batchHandler(answer: Record<string, string> | "fail" | "hold", held?: Promise<void>) {
+    return http.post("/api/inventory/devices/batch", async ({ request }) => {
+      const { device_ids } = (await request.json()) as { device_ids: string[] };
+      batchBodies.push([...device_ids].sort());
+      if (answer === "fail") return HttpResponse.json({ detail: "x" }, { status: 503 });
+      if (answer === "hold") {
+        await held;
+        return HttpResponse.json({ items: [] });
+      }
+      return HttpResponse.json({
+        items: device_ids
+          .filter((id) => id in answer)
+          .map((id) => ({ id, name: answer[id], template_name: "t" })),
+      });
+    });
+  }
+
+  // A route from the user's DUT to their own instance device through a granted
+  // switch, and a second pair through a device that no longer exists.
+  const ROUTES = {
+    [`${DEVICE_A}::${INSTANCE}`]: {
+      reachable: true,
+      hop_count: 2,
+      paths: [
+        [
+          { device_id: DEVICE_A, port_in: null, port_out: "eth1" },
+          { device_id: GRANTED_SWITCH, port_in: "Ethernet1", port_out: "Ethernet2" },
+          { device_id: INSTANCE, port_in: "eth0", port_out: null },
+        ],
+      ],
+    },
+    [`${DEVICE_A}::${GONE}`]: {
+      reachable: true,
+      hop_count: 1,
+      paths: [
+        [
+          { device_id: DEVICE_A, port_in: null, port_out: "eth2" },
+          { device_id: GONE, port_in: "eth9", port_out: null },
+        ],
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    batchBodies = [];
+    setRole("user");
+  });
+
+  afterEach(() => setRole("user"));
+
+  function hopTexts() {
+    return Array.from(document.querySelectorAll(".bg-gray-50.text-center span")).map(
+      (el) => el.textContent,
+    );
+  }
+
+  it("names the instance device and the granted switch from one batch read, for the ids the listing lacks only", async () => {
+    server.use(
+      deviceNamesHandler([{ id: DEVICE_A, name: "dut-1" }]),
+      pathfindHandler(ROUTES),
+      batchHandler({ [INSTANCE]: "client-vm-584e356a-1", [GRANTED_SWITCH]: "core-sw-2" }),
+    );
+    renderWithProviders(<ReservationRoutesTab deviceIds={[DEVICE_A, INSTANCE, GONE]} />);
+    await waitFor(() => expect(screen.getAllByText("core-sw-2")).toHaveLength(1));
+    // The instance device heads its card with the DUT and the unreachable card
+    // with the gone device, and ends its hop chain.
+    expect(screen.getAllByText("client-vm-584e356a-1")).toHaveLength(3);
+    expect(batchBodies).toEqual([[GRANTED_SWITCH, INSTANCE, GONE].sort()]);
+    // The device the batch answered without is one a regular user may not see,
+    // or one that no longer exists: Hidden device, in both cards and the hop.
+    expect(screen.getAllByText("Hidden device")).toHaveLength(3);
+    for (const id of [INSTANCE, GRANTED_SWITCH, GONE]) {
+      expect(document.body.textContent).not.toContain(id.slice(0, 8));
+    }
+  });
+
+  it("says Unknown device to an admin for an id the batch read answered without", async () => {
+    setRole("admin");
+    server.use(
+      deviceNamesHandler([
+        { id: DEVICE_A, name: "dut-1" },
+        { id: INSTANCE, name: "client-vm-584e356a-1" },
+        { id: GRANTED_SWITCH, name: "core-sw-2" },
+      ]),
+      pathfindHandler(ROUTES),
+      batchHandler({}),
+    );
+    renderWithProviders(<ReservationRoutesTab deviceIds={[DEVICE_A, INSTANCE, GONE]} />);
+    await waitFor(() => expect(screen.getAllByText("Unknown device")).toHaveLength(3));
+    expect(batchBodies).toEqual([[GONE]]);
+    expect(screen.queryByText("Hidden device")).toBeNull();
+  });
+
+  it("says Loading name while the batch read is out and Unknown device when it fails, never the id", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(
+      deviceNamesHandler([{ id: DEVICE_A, name: "dut-1" }]),
+      pathfindHandler(ROUTES),
+      batchHandler("hold", held),
+    );
+    const view = renderWithProviders(
+      <ReservationRoutesTab deviceIds={[DEVICE_A, INSTANCE, GONE]} />,
+    );
+    await waitFor(() => expect(batchBodies).toHaveLength(1));
+    expect(hopTexts()).toEqual(["dut-1", "Loading name", "Loading name", "dut-1", "Loading name"]);
+    release();
+    view.unmount();
+
+    batchBodies = [];
+    server.use(batchHandler("fail"));
+    renderWithProviders(<ReservationRoutesTab deviceIds={[DEVICE_A, INSTANCE, GONE]} />);
+    await waitFor(() => expect(screen.getAllByText("Unknown device").length).toBeGreaterThan(0));
+    expect(hopTexts()).toEqual(["dut-1", "Unknown device", "Unknown device", "dut-1", "Unknown device"]);
+    expect(screen.queryByText("Hidden device")).toBeNull();
+    for (const id of [INSTANCE, GRANTED_SWITCH, GONE]) {
+      expect(document.body.textContent).not.toContain(id.slice(0, 8));
+    }
+  });
+
+  it("keeps Hidden device for a hop the server redacted, and asks nothing for it", async () => {
+    server.use(
+      deviceNamesHandler([
+        { id: DEVICE_A, name: "spine-1" },
+        { id: DEVICE_B, name: "leaf-1" },
+      ]),
+      pathfindHandler({
+        [`${DEVICE_A}::${DEVICE_B}`]: {
+          reachable: true,
+          hop_count: 2,
+          paths: [
+            [
+              { device_id: DEVICE_A, port_in: null, port_out: "eth0" },
+              { device_id: null, port_in: null, port_out: null, hidden: true },
+              { device_id: DEVICE_B, port_in: "eth3", port_out: null },
+            ],
+          ],
+        },
+      }),
+      batchHandler({}),
+    );
+    renderWithProviders(<ReservationRoutesTab deviceIds={[DEVICE_A, DEVICE_B]} />);
+    await waitFor(() => expect(screen.getByText("Hidden device")).toBeInTheDocument());
+    // The listing names both ends and the redacted hop has no id: no batch read.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(batchBodies).toEqual([]);
   });
 });

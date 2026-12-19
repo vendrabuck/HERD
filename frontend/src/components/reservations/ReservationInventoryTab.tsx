@@ -1,6 +1,11 @@
 import { useState, useMemo, useId } from "react";
 import { Link } from "react-router-dom";
-import { useDevice, useAllDeviceNames } from "@/api/inventory";
+import { isAxiosError } from "axios";
+import { useDevice } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
+import { reservationDeviceLabel, type DeviceLabel, type DeviceNameState } from "@/lib/deviceLabels";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -26,13 +31,7 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function DevicePortsDetail({
-  deviceId,
-  deviceNameMap,
-}: {
-  deviceId: string;
-  deviceNameMap: Map<string, string> | undefined;
-}) {
+function DevicePortsDetail({ deviceId }: { deviceId: string }) {
   const portsQuery = usePorts(deviceId);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
@@ -46,18 +45,25 @@ function DevicePortsDetail({
   const connectionsState = loadState(connectionsQuery, noEntries);
 
   const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
+    const map = new Map<string, { deviceId: string; portName: string }>();
     if (!connections) return map;
     for (const conn of connections) {
       const isA = conn.device_a_id === deviceId;
       const thisPort = isA ? conn.port_a : conn.port_b;
       const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
       const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
+      map.set(thisPort, { deviceId: otherDeviceId, portName: otherPort });
     }
     return map;
-  }, [connections, deviceId, deviceNameMap]);
+  }, [connections, deviceId]);
+  // The far end of a cable is named through the shared name source (issue
+  // #2141): a switch granted to the viewer's group or another device they may
+  // read is named; one they may not see reads `Hidden device`; never its id.
+  const peerIds = useMemo(
+    () => [...connectionMap.values()].map((c) => c.deviceId),
+    [connectionMap],
+  );
+  const names = useDeviceNames(peerIds);
 
   if (portsState === "error") {
     return (
@@ -118,12 +124,7 @@ function DevicePortsDetail({
                 <td className="px-4 py-1.5 text-gray-700">{port.name}</td>
                 <td className="px-4 py-1.5">
                   {conn ? (
-                    <Link
-                      to={`/inventory/${conn.deviceId}`}
-                      className="text-blue-600 hover:underline"
-                    >
-                      {conn.deviceName}, {conn.portName}
-                    </Link>
+                    <PeerCell label={names.label(conn.deviceId)} deviceId={conn.deviceId} portName={conn.portName} />
                   ) : (
                     <span className="text-gray-300">-</span>
                   )}
@@ -137,18 +138,52 @@ function DevicePortsDetail({
   );
 }
 
-function DeviceRow({
+/**
+ * The far end of a cable: its name as a link to the device, or, where no name
+ * can be had, the words in gray and no link (a page the viewer cannot open).
+ */
+function PeerCell({
+  label,
   deviceId,
-  deviceNameMap,
+  portName,
 }: {
+  label: DeviceLabel;
   deviceId: string;
-  deviceNameMap: Map<string, string> | undefined;
+  portName: string;
 }) {
+  if (!label.named) {
+    return (
+      <span className="text-gray-500">
+        {label.text}, {portName}
+      </span>
+    );
+  }
+  return (
+    <Link to={`/inventory/${deviceId}`} className="text-blue-600 hover:underline">
+      {label.text}, {portName}
+    </Link>
+  );
+}
+
+/**
+ * What the row's own device read says of its name (issue #2141): the read
+ * answers every device the viewer may read, their instance devices included;
+ * a 404 is one they may not see or one deleted since (INV-VIS-6).
+ */
+function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
+  if (query.data) return { kind: "named", name: query.data.name };
+  if (query.isPending) return { kind: "pending" };
+  if (isAxiosError(query.error) && query.error.response?.status === 404) return { kind: "withheld" };
+  return { kind: "failed" };
+}
+
+function DeviceRow({ deviceId }: { deviceId: string }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
-  const { data: device } = useDevice(deviceId);
-
-  const name = device?.name ?? deviceNameMap?.get(deviceId) ?? deviceId.slice(0, 8) + "...";
+  const deviceQuery = useDevice(deviceId);
+  const device = deviceQuery.data;
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
+  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin);
   const templateName = device?.template_name ?? "-";
   const status = device?.status ?? "-";
 
@@ -172,22 +207,24 @@ function DeviceRow({
         onClick={() => setExpanded((open) => !open)}
       >
         <ChevronIcon expanded={expanded} />
-        <span className="text-sm font-medium text-gray-800 flex-1">{name}</span>
+        <span
+          className={`text-sm font-medium flex-1 ${nameLabel.named ? "text-gray-800" : "text-gray-500"}`}
+        >
+          {nameLabel.text}
+        </span>
         <span className="text-xs text-gray-400">{templateName}</span>
         <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${ownValue(statusColor, status) ?? "bg-gray-100 text-gray-600"}`}>
           {status}
         </span>
       </button>
       <div id={panelId} className={expanded ? "pl-7 pb-2" : undefined}>
-        {expanded && <DevicePortsDetail deviceId={deviceId} deviceNameMap={deviceNameMap} />}
+        {expanded && <DevicePortsDetail deviceId={deviceId} />}
       </div>
     </div>
   );
 }
 
 export function ReservationInventoryTab({ deviceIds }: Props) {
-  const { data: deviceNameMap } = useAllDeviceNames();
-
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -201,7 +238,7 @@ export function ReservationInventoryTab({ deviceIds }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} deviceId={id} deviceNameMap={deviceNameMap} />
+            <DeviceRow key={id} deviceId={id} />
           ))}
         </div>
       </div>

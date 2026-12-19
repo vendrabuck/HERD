@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { server } from "../mocks/server";
 import { tabTo } from "../rowNavigationHarness";
 import { ReservationInventoryTab } from "@/components/reservations/ReservationInventoryTab";
+import { useAuthStore } from "@/stores/authStore";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
 function renderWithProviders(node: ReactNode) {
@@ -45,7 +46,16 @@ function deviceListHandler(items: Array<Record<string, unknown>>) {
   );
 }
 
+function setRole(role: string) {
+  useAuthStore.setState({
+    user: { id: "me", role, username: "u", email: "u@example.com" },
+    accessToken: "t",
+    isAuthenticated: true,
+  } as never);
+}
+
 beforeEach(() => {
+  setRole("user");
   server.use(
     deviceListHandler([DEVICE_A, DEVICE_B]),
     http.get("/api/inventory/devices/:id", ({ params }) => {
@@ -127,7 +137,7 @@ describe("ReservationInventoryTab", () => {
     const row = await screen.findByText("fw-edge-1");
     fireEvent.click(row);
 
-    // Connected port resolves the peer device name from the all-names map and
+    // Connected port resolves the peer device name from the device listing and
     // links to its inventory detail page.
     const link = await screen.findByRole("link", { name: /sw-core-1, eth5\/5/ });
     expect(link).toHaveAttribute("href", `/inventory/${DEVICE_B.id}`);
@@ -225,15 +235,177 @@ describe("ReservationInventoryTab", () => {
     });
   });
 
-  it("falls back to a truncated id when the device lookup is missing", async () => {
-    const orphanId = "ffffffff-9999-9999-9999-999999999999";
-    // Not present in the device list or detail endpoint, so both the name map
-    // and the detail query miss; the row falls back to the truncated id.
-    renderWithProviders(<ReservationInventoryTab deviceIds={[orphanId]} />);
+  it.each([
+    ["user", 404, "Hidden device"],
+    ["admin", 404, "Unknown device"],
+    ["user", 500, "Unknown device"],
+  ])(
+    "a %s's row whose device read answers %d reads %s, never the id",
+    async (role, status, words) => {
+      setRole(role);
+      const orphanId = "ffffffff-9999-9999-9999-999999999999";
+      server.use(
+        http.get("/api/inventory/devices/:id", () =>
+          HttpResponse.json({ detail: "x" }, { status }),
+        ),
+      );
+      renderWithProviders(<ReservationInventoryTab deviceIds={[orphanId]} />);
+      await waitFor(() => expect(screen.getByText(words)).toBeInTheDocument());
+      expect(screen.getByText(words)).toHaveClass("text-gray-500");
+      expect(document.body.textContent).not.toContain(orphanId.slice(0, 8));
+    },
+  );
 
-    await waitFor(() =>
-      expect(screen.getByText(`${orphanId.slice(0, 8)}...`)).toBeInTheDocument(),
+  it("a row says Loading name while its device read is out", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(
+      http.get("/api/inventory/devices/:id", async () => {
+        await held;
+        return HttpResponse.json(DEVICE_A);
+      }),
     );
+    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
+    expect(screen.getByText("Loading name")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(DEVICE_A.id.slice(0, 8));
+    release();
+    expect(await screen.findByText("fw-edge-1")).toBeInTheDocument();
+  });
+});
+
+// Issue #2141: the far end of a cable is named through the shared name source:
+// the listing (for a regular user DUTs only) and one batch read for the peers it
+// lacks, which names a switch granted to the user's group; a peer they may not
+// see reads Hidden device, with no link; an id never stands in its place.
+describe("ReservationInventoryTab names the far end of each cable (issue #2141)", () => {
+  const DUT = { id: "aaaaaaaa-0000-0000-0000-000000000001", name: "dut-1", template_name: "T", status: "RESERVED" };
+  const GRANTED = "bbbbbbbb-1111-0000-0000-000000000002";
+  const UNGRANTED = "cccccccc-2222-0000-0000-000000000003";
+  let batchBodies: string[][];
+
+  function connections() {
+    return http.get("/api/cabling/connections", () =>
+      HttpResponse.json({
+        items: [
+          { id: "c1", device_a_id: DUT.id, port_a: "eth1", device_b_id: GRANTED, port_b: "Ethernet1" },
+          { id: "c2", device_a_id: UNGRANTED, port_a: "Ethernet9", device_b_id: DUT.id, port_b: "eth2" },
+        ],
+        total: 2,
+        skip: 0,
+        limit: 500,
+      }),
+    );
+  }
+
+  function batch(answer: Record<string, string> | "fail" | Promise<void>) {
+    return http.post("/api/inventory/devices/batch", async ({ request }) => {
+      const { device_ids } = (await request.json()) as { device_ids: string[] };
+      batchBodies.push([...device_ids].sort());
+      if (answer instanceof Promise) {
+        await answer;
+        return HttpResponse.json({ items: [] });
+      }
+      if (answer === "fail") return HttpResponse.json({ detail: "down" }, { status: 503 });
+      return HttpResponse.json({
+        items: device_ids
+          .filter((id) => id in answer)
+          .map((id) => ({ id, name: answer[id], template_name: "t" })),
+      });
+    });
+  }
+
+  function peerCells() {
+    return within(screen.getByRole("table"))
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => r.querySelectorAll("td")[1].textContent);
+  }
+
+  beforeEach(() => {
+    batchBodies = [];
+    setRole("user");
+    server.use(
+      deviceListHandler([DUT]),
+      http.get("/api/inventory/devices/:id", () => HttpResponse.json(DUT)),
+      http.get("/api/inventory/devices/:id/ports", () =>
+        HttpResponse.json([
+          { id: "p1", name: "eth1", device_id: DUT.id },
+          { id: "p2", name: "eth2", device_id: DUT.id },
+        ]),
+      ),
+      connections(),
+    );
+  });
+
+  async function expand() {
+    renderWithProviders(<ReservationInventoryTab deviceIds={[DUT.id]} />);
+    fireEvent.click(await screen.findByText("dut-1"));
+  }
+
+  it("names a granted switch from one batch read for the peers the listing lacks, and says Hidden device for one the user may not see", async () => {
+    server.use(batch({ [GRANTED]: "core-sw-2" }));
+    await expand();
+    const link = await screen.findByRole("link", { name: "core-sw-2, Ethernet1" });
+    expect(link).toHaveAttribute("href", `/inventory/${GRANTED}`);
+    expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Hidden device, Ethernet9"]);
+    // A peer the user cannot open is not a link.
+    expect(screen.queryByRole("link", { name: /Hidden device/ })).toBeNull();
+    expect(batchBodies).toEqual([[GRANTED, UNGRANTED].sort()]);
+    for (const id of [GRANTED, UNGRANTED]) {
+      expect(document.body.textContent).not.toContain(id.slice(0, 8));
+    }
+  });
+
+  it("an admin's peer that the batch read answered without reads Unknown device", async () => {
+    setRole("admin");
+    server.use(batch({ [GRANTED]: "core-sw-2" }));
+    await expand();
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Unknown device, Ethernet9"]),
+    );
+  });
+
+  it("says Loading name while the batch read is out, and Unknown device when it fails", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(batch(held));
+    await expand();
+    await waitFor(() => expect(batchBodies).toHaveLength(1));
+    expect(peerCells()).toEqual(["Loading name, Ethernet1", "Loading name, Ethernet9"]);
+    release();
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["Hidden device, Ethernet1", "Hidden device, Ethernet9"]),
+    );
+  });
+
+  it("says Unknown device for each peer when the batch read fails, never the id", async () => {
+    server.use(batch("fail"));
+    await expand();
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["Unknown device, Ethernet1", "Unknown device, Ethernet9"]),
+    );
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(document.body.textContent).not.toContain(GRANTED.slice(0, 8));
+  });
+
+  it("asks nothing when the listing names every peer", async () => {
+    server.use(
+      deviceListHandler([
+        DUT,
+        { id: GRANTED, name: "core-sw-2" },
+        { id: UNGRANTED, name: "edge-sw-9" },
+      ]),
+      batch({}),
+    );
+    await expand();
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "edge-sw-9, Ethernet9"]),
+    );
+    expect(batchBodies).toEqual([]);
   });
 });
 
