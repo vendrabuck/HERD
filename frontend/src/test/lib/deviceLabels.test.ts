@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { SWITCH_NAME_UNAVAILABLE_LABEL, wiringSwitchLabel } from "@/lib/deviceLabels";
+import {
+  HIDDEN_DEVICE_LABEL,
+  LOADING_NAME_LABEL,
+  SWITCH_NAME_UNAVAILABLE_LABEL,
+  reservationDeviceLabel,
+  wiringSwitchLabel,
+} from "@/lib/deviceLabels";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 
 // Issue #2139, WIRE-STATUS-13: the Wiring tab names a row's switch from the row,
 // then the viewer's name map, then a fixed label; never from its id.
@@ -57,5 +64,47 @@ describe("wiringSwitchLabel", () => {
 
   it("the label is words", () => {
     expect(SWITCH_NAME_UNAVAILABLE_LABEL).toBe("Switch name unavailable");
+  });
+});
+
+// Issue #2141: a reservation screen's label for a device, from what the shared
+// name source knows of it; words where no name can be had, never the id.
+describe("reservationDeviceLabel", () => {
+  it.each([true, false])("shows the name as given (admin %s)", (isAdmin) => {
+    expect(reservationDeviceLabel({ kind: "named", name: " core sw " }, isAdmin)).toEqual({
+      text: " core sw ",
+      named: true,
+    });
+  });
+
+  it.each([true, false])("says Loading name while a read is out (admin %s)", (isAdmin) => {
+    expect(reservationDeviceLabel({ kind: "pending" }, isAdmin)).toEqual({
+      text: LOADING_NAME_LABEL,
+      named: false,
+    });
+  });
+
+  it("says Hidden device to a non-admin and Unknown device to an admin for an id the batch read answered without", () => {
+    expect(reservationDeviceLabel({ kind: "withheld" }, false)).toEqual({
+      text: HIDDEN_DEVICE_LABEL,
+      named: false,
+    });
+    expect(reservationDeviceLabel({ kind: "withheld" }, true)).toEqual({
+      text: UNKNOWN_DEVICE_LABEL,
+      named: false,
+    });
+  });
+
+  it.each([true, false])("says Unknown device when no name could be had (admin %s)", (isAdmin) => {
+    expect(reservationDeviceLabel({ kind: "failed" }, isAdmin)).toEqual({
+      text: UNKNOWN_DEVICE_LABEL,
+      named: false,
+    });
+  });
+
+  it("the words are fixed", () => {
+    expect(LOADING_NAME_LABEL).toBe("Loading name");
+    expect(HIDDEN_DEVICE_LABEL).toBe("Hidden device");
+    expect(UNKNOWN_DEVICE_LABEL).toBe("Unknown device");
   });
 });

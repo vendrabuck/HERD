@@ -1,3 +1,5 @@
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
+
 /**
  * The fixed text a reservation screen shows in place of a device the viewer
  * may not see (issue #763 for a redacted path hop, issue #2075 for a
@@ -6,24 +8,48 @@
 export const HIDDEN_DEVICE_LABEL = "Hidden device";
 
 /**
- * How the reservation dialog names one of the reservation's devices
- * (issue #2075): its name when the names map or the batch read has it; for a
- * non-admin, `Hidden device` once the batch read has answered without it (the
- * batch applies the caller's visibility, so the device is one the caller may
- * not see, or no longer exists); otherwise the first 8 characters of its id,
- * while the batch read is out, when it failed, or for an admin, whose listing
- * already holds every device that exists.
+ * The words a reservation screen shows where a device's name belongs while the
+ * read that names it is still out (issue #2141). Never the device's id.
  */
-export function reservationDeviceLabel(
-  id: string,
-  names: ReadonlyMap<string, string>,
-  answeredWithout: ReadonlySet<string>,
-  isAdmin: boolean,
-): string {
-  const name = names.get(id);
-  if (name) return name;
-  if (!isAdmin && answeredWithout.has(id)) return HIDDEN_DEVICE_LABEL;
-  return id.slice(0, 8);
+export const LOADING_NAME_LABEL = "Loading name";
+
+/**
+ * What the shared name source (`useDeviceNames`, issue #2141) knows of one
+ * device: its name; that a read naming it is still out; that the batch read,
+ * which applies the caller's visibility, answered without it; or that no name
+ * could be had (the reads failed, or the id was not asked for).
+ */
+export type DeviceNameState =
+  | { kind: "named"; name: string }
+  | { kind: "pending" }
+  | { kind: "withheld" }
+  | { kind: "failed" };
+
+/** A device's label on a reservation screen: the text, and whether it is the device's name. */
+export interface DeviceLabel {
+  text: string;
+  named: boolean;
+}
+
+/**
+ * How a reservation screen names a device (issues #2075 and #2141): its name
+ * when a read has it; `Loading name` while a read naming it is out; for a
+ * non-admin, `Hidden device` once the batch read answered without it (a device
+ * they may not see, or one that no longer exists: the batch cannot tell them
+ * apart); for an admin, whose reads hold every device that exists, `Unknown
+ * device` then, as after a failed read. No part of the id is ever the text.
+ */
+export function reservationDeviceLabel(state: DeviceNameState, isAdmin: boolean): DeviceLabel {
+  switch (state.kind) {
+    case "named":
+      return { text: state.name, named: true };
+    case "pending":
+      return { text: LOADING_NAME_LABEL, named: false };
+    case "withheld":
+      return { text: isAdmin ? UNKNOWN_DEVICE_LABEL : HIDDEN_DEVICE_LABEL, named: false };
+    case "failed":
+      return { text: UNKNOWN_DEVICE_LABEL, named: false };
+  }
 }
 
 /**
@@ -43,7 +69,7 @@ export interface WiringSwitchLabel {
  * A name that is empty or only white space is no name: it would head the row
  * with nothing. Any other name is returned exactly as given.
  */
-function usableName(name: string | null | undefined): string | undefined {
+export function usableName(name: string | null | undefined): string | undefined {
   return name && name.trim() ? name : undefined;
 }
 
