@@ -1511,21 +1511,22 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
 - **RES-CAL-6.** The calendar page draws its device rows once, in their final order
   (issue #2137). The rows are sorted by the device's name from the device list, or by
   its id where the list has no name for it, and the timeline is drawn only once the
-  device list has answered or failed, or `CALENDAR_NAMES_WAIT_MS` (15 seconds from the
-  page's first render) has passed without either; until then the page shows the same
+  device list has answered or failed, or `CALENDAR_NAMES_WAIT_MS` (15 seconds from when the
+  page opens) has passed without either; until then the page shows the same
   `Loading calendar...` line it shows while the calendar itself loads. Names are a
   label, never a gate: a device list that fails (after the client's one retry) or has
   not answered within the bound draws the rows with an id label, the first eight
   characters of the id, so a failed or forbidden device read never hides a booking. A
-  device outside the caller's device list, such as one a non-admin cannot see, keeps
-  its id label. Once the timeline is drawn, no refetch of either list takes it away or
+  device the device list does not hold, such as a deleted device or, for a non-admin, a
+  device the list's DUT-only filter leaves out, keeps its id label. Once the timeline is drawn, no refetch of either list takes it away or
   shows the loading line again; a device list that answers only after the rows were
   drawn with ids (late, or on a refetch after a failure) names them and so re-sorts
-  them, the one case in which the rows move. An empty range says `No reservations in
+  them, the one case in which the rows move while the bookings and the names stay the
+  same. An empty range says `No reservations in
   this range` without waiting for the names, and a calendar that cannot be loaded
   shows its error (RES-CAL-3) without waiting either. \
   Enforced in: `frontend/src/pages/ReservationCalendarPage.tsx` (`ReservationCalendarPage`, `CALENDAR_NAMES_WAIT_MS`) \
-  Pinned by: `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`draws nothing but the loading line until the device list answers, then the rows once, in name order`, `fails open: when the device list fails, the rows are drawn with id labels, in id order`, `draws the rows with id labels when the device list has not answered within the bound`, `never blanks a drawn timeline while either list refetches, a failed device list included`, `a device outside the caller's device list keeps its id label (a non-admin's view)`, `an empty range says so at once: only rows wait for the names`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`)
+  Pinned by: `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`draws nothing but the loading line until the device list answers, then the rows once, in name order`, `fails open: when the device list fails, the rows are drawn with id labels, in id order`, `draws the rows with id labels when the device list has not answered within the bound`, `never blanks a drawn timeline while either list refetches, a failed device list included`, `a device the device list does not hold keeps its id label`, `an empty range says so at once: only rows wait for the names`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`)
 
 **Out of scope.** Utilization reports (`GET /reports/utilization` and its CSV) live in
 this service but belong to `operations-and-observability.md`.

@@ -550,9 +550,10 @@ describe("ReservationCalendarPage", () => {
       expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
     });
 
-    it("a device outside the caller's device list keeps its id label (a non-admin's view)", async () => {
+    it("a device the device list does not hold keeps its id label", async () => {
       server.use(
-        // A non-admin's device list holds only the devices visible to them.
+        // The list does not hold every device a row can name: a deleted device, or
+        // for a non-admin a device the list's DUT-only filter leaves out.
         http.get("/api/inventory/devices", () => devicesPage([{ id: ALPHA, name: "alpha" }])),
         http.get("/api/reservations/calendar", () =>
           HttpResponse.json([booking("a", ALPHA), booking("h", HIDDEN)]),
