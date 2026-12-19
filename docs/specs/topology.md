@@ -190,7 +190,7 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 | DELETE | `/connections/{id}` | admin | 204 | TOPO-CONN-10, TOPO-CONN-11 |
 | POST | `/pathfind` | any signed-in user; a non-admin only between visible devices | 200 | TOPO-PATH-1 to TOPO-PATH-5, TOPO-PATH-8, TOPO-PATH-9, TOPO-PATH-11 |
 | POST | `/pathfind/batch` | any signed-in user; a non-admin's hidden pairs are refused per pair | 200 | TOPO-PATH-7, TOPO-PATH-10, TOPO-PATH-11 |
-| GET | `/topologies` | any signed-in user | 200 | TOPO-LIST-1 to TOPO-LIST-6 |
+| GET | `/topologies` | any signed-in user | 200 | TOPO-LIST-1 to TOPO-LIST-7 |
 | POST | `/topologies` | any signed-in user | 201 | TOPO-CRUD-1, TOPO-TVER-2 |
 | GET | `/topologies/{id}` | any signed-in user | 200 | TOPO-CRUD-2, TOPO-STRIP-3, TOPO-SHAPE-6 |
 | PUT | `/topologies/{id}` | creator, or any admin | 200 | TOPO-EDIT-1 to TOPO-EDIT-8, TOPO-TVER-1, TOPO-STRIP-2, TOPO-STRIP-4, TOPO-SHAPE-5, TOPO-SHAPE-6 |
@@ -505,6 +505,14 @@ routes `GET /topologies`, `POST /topologies`, `GET /topologies/{id}`.
 - **TOPO-LIST-6.** `total` counts the filtered set; `limit` is 1 to 500 (default 50). \
   Enforced in: `services/cabling/app/routes/topologies.py` (`list_topologies`) \
   Pinned by: `services/cabling/tests/test_topology_list_controls.py` (`test_total_is_filtered_not_the_page_size`, `test_search_owner_sort_and_page_combined`)
+- **TOPO-LIST-7.** `id`, repeated, at most 100 (`TOPOLOGY_LIST_MAX_IDS`), keeps only the
+  topologies with one of those ids, for any role (TOPO-LIST-1), and narrows with the
+  other filters; an id with no topology is left out of the answer and a repeated id
+  counts once. More than 100, or an id that is not a UUID, is 422; no `id` is no filter.
+  The Reservations list reads the names of a page's topologies through it in one request
+  (RES-LIST-15, issue #2140). \
+  Enforced in: `services/cabling/app/routes/topologies.py` (`list_topologies`, `TOPOLOGY_LIST_MAX_IDS`) \
+  Pinned by: `services/cabling/tests/test_topology_list_controls.py` (`test_id_filter_returns_only_the_named_topologies`, `test_id_filter_reads_another_users_topologies`, `test_id_filter_leaves_out_an_id_with_no_topology`, `test_id_filter_counts_a_repeated_id_once`, `test_id_filter_narrows_with_the_other_filters`, `test_id_filter_with_no_id_is_no_filter`, `test_id_filter_takes_100_ids_and_refuses_101`, `test_id_filter_refuses_an_id_that_is_not_a_uuid`); `tests/integration/test_topology_names_by_id.py` (`test_a_regular_user_reads_names_by_id_and_a_deleted_topology_is_left_out`)
 - **TOPO-CRUD-1.** Any signed-in user creates a topology from a name of 1 to 100
   characters; `created_by` is the JWT `sub`, `owner_name` the `username` claim (empty
   when absent), and the canvas starts null. The body carries no canvas. \
