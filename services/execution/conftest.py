@@ -49,6 +49,33 @@ def _cabling_protects_no_port(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _inventory_names_no_switch(monkeypatch):
+    """Every test's switch name read for the wiring status (issue #2139) answers no
+    names, without a request to inventory.
+
+    The read is `app.services.device_names.fetch_device_names`, which the wiring status
+    route makes once per call; a test written before it, or one whose subject is not
+    the name, would otherwise send a request to an inventory that is not there. It
+    fails open either way, so the answer is the same as that request's: every
+    `switch_name` null. A test of the name replaces the name again (its own
+    `monkeypatch.setattr` runs after this fixture); a test of the fetcher itself calls
+    the function object it imported, which this fixture does not touch. Returns the
+    answer function, so a test can count or inspect the reads.
+    """
+    from app.services import device_names
+
+    asked: list[list[str]] = []
+
+    async def no_names(device_ids):
+        asked.append([str(d) for d in device_ids])
+        return {}
+
+    no_names.asked = asked
+    monkeypatch.setattr(device_names, "fetch_device_names", no_names)
+    return no_names
+
+
+@pytest.fixture(autouse=True)
 def _temp_root_in_tmp_path(tmp_path, monkeypatch):
     """Every test's temporary files land under its own `tmp_path`, never in /tmp.
 

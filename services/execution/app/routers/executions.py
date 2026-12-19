@@ -33,7 +33,7 @@ from app.schemas.execution import (
     ManualExecuteRequest,
     PaginatedExecutionRunResponse,
 )
-from app.services import device_visibility
+from app.services import device_names, device_visibility
 from app.services.driver_loader import (
     DriverPackageError,
     get_driver_config_schema,
@@ -739,10 +739,18 @@ class WiringConnectionStatus(BaseModel):
     a disconnect/release. It lets a caller distinguish a FAILED build (still needs
     to connect) from a FAILED teardown (still needs to disconnect) instead of the
     row's status alone, which is FAILED either way.
+
+    `switch_name` (issue #2139; additive field) is the name of the switch the row is
+    on, read from inventory once per status read (`device_names.fetch_device_names`),
+    so a person reads the unit's name instead of its id. It is null when the name
+    could not be read: the read fails open, so the rows still answer.
     """
 
     id: uuid.UUID
     switch_device_id: uuid.UUID
+    # The switch's name as inventory answers it, for a person to read (issue #2139,
+    # additive); null when the name could not be read (WIRE-STATUS-11, WIRE-STATUS-12).
+    switch_name: str | None = None
     layer: str = "l1"
     # L1 cross-connect fields (present for layer "l1").
     port_a: str | None = None
@@ -839,7 +847,9 @@ async def internal_wiring_status(
     from reservation_wiring_state. A reservation with no rows and no state row is the
     empty/pre-apply case: an empty connection list, null version, not frozen. Each row
     carries `retryable` so a caller can distinguish a driver failure (hardware-retryable)
-    from a pinned unresolvable/not-a-simple-chain intent (recovery is a re-save).
+    from a pinned unresolvable/not-a-simple-chain intent (recovery is a re-save), and
+    `switch_name`, its switch's name from one batched inventory read per call, which
+    fails open to null (issue #2139, WIRE-STATUS-11, WIRE-STATUS-12).
     """
     rows = await all_assignments_for_reservation(db, reservation_id)
     l2_rows = await all_memberships_for_reservation(db, reservation_id)
@@ -908,6 +918,12 @@ async def internal_wiring_status(
         )
         for row in l3_rows
     )
+
+    # One batched name read for every switch the rows are on (issue #2139). It fails
+    # open: no name read leaves every switch_name null and the rows still answer.
+    names = await device_names.fetch_device_names(c.switch_device_id for c in connections)
+    for connection in connections:
+        connection.switch_name = names.get(connection.switch_device_id)
 
     return WiringStatusResponse(
         reservation_id=reservation_id,
