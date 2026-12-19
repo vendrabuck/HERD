@@ -17,16 +17,20 @@ vi.mock("@/api/reservations", () => ({
   useReservationFork: (...args: unknown[]) => forkMock(...args),
   useRetryReservationWiring: () => ({ mutate: retryMutate, isPending: retryPending }),
 }));
+// The viewer's device-name map. Set per test: the default holds the switch, as an
+// admin's does; a non-admin's (`NON_ADMIN_NAMES`) holds no switch (issue #2139).
+const ADMIN_NAMES = new Map([
+  ["sw-1", "leaf-a"],
+  ["dev-aaaaaaaa-1", "fw-01"],
+]);
+const NON_ADMIN_NAMES = new Map([["dev-aaaaaaaa-1", "fw-01"]]);
+let deviceNameMap: Map<string, string> | undefined = ADMIN_NAMES;
 vi.mock("@/api/inventory", () => ({
-  useAllDeviceNames: () => ({
-    data: new Map([
-      ["sw-1", "leaf-a"],
-      ["dev-aaaaaaaa-1", "fw-01"],
-    ]),
-  }),
+  useAllDeviceNames: () => ({ data: deviceNameMap }),
 }));
 
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
+import { SWITCH_NAME_UNAVAILABLE_LABEL } from "@/lib/deviceLabels";
 import { useAuthStore } from "@/stores/authStore";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
@@ -131,6 +135,7 @@ beforeEach(() => {
   forkMock.mockReset();
   forkMock.mockReturnValue({ data: undefined });
   setViewer(OWNER_ID);
+  deviceNameMap = ADMIN_NAMES;
 });
 
 describe("ReservationWiringTab", () => {
@@ -570,5 +575,83 @@ describe("ReservationWiringTab wiring refusal", () => {
     render(<ReservationWiringTab reservation={resv("ACTIVE", { wiring_refusal: refusal() })} statusLive />);
     expect(screen.getByTestId("wiring-refusal-notice")).toBeInTheDocument();
     expect(screen.getByText("et1 to et2")).toBeInTheDocument();
+  });
+});
+
+// Issue #2139: a row is headed by its switch's name, never by any part of its id.
+describe("ReservationWiringTab switch names", () => {
+  // An id whose first 8 characters the old heading showed.
+  const UNNAMED_ID = "7171ba23-0000-4000-8000-000000000001";
+
+  function rowsOnEveryLayer(overrides: Partial<WiringConnectionStatus>) {
+    return [
+      conn({ id: "c-1", ...overrides }),
+      l2Conn({ id: "m-1", port: "eth3", vlan: 1952, ...overrides }),
+      l3Conn({ id: "r-1", ...overrides }),
+    ];
+  }
+
+  it("a non-admin owner reads the row's switch name on every layer", () => {
+    deviceNameMap = NON_ADMIN_NAMES;
+    setStatus({ data: status({ connections: rowsOnEveryLayer({ switch_name: "core-sw-01" }) }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getAllByText("core-sw-01")).toHaveLength(3);
+    expect(screen.queryByText(SWITCH_NAME_UNAVAILABLE_LABEL)).not.toBeInTheDocument();
+    expect(screen.getByText("port eth3 VLAN 1952")).toBeInTheDocument();
+  });
+
+  it("the row's name is shown over the viewer's name map", () => {
+    setStatus({ data: status({ connections: [conn({ switch_name: "core-sw-01" })] }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("core-sw-01")).toBeInTheDocument();
+    expect(screen.queryByText("leaf-a")).not.toBeInTheDocument();
+  });
+
+  it("an admin whose row came without a name reads it from the name map", () => {
+    setViewer("admin-1", "admin");
+    setStatus({ data: status({ connections: rowsOnEveryLayer({ switch_name: null }) }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getAllByText("leaf-a")).toHaveLength(3);
+  });
+
+  it("with no name anywhere every layer's row says so in words, and the id is only in its tooltip", () => {
+    deviceNameMap = NON_ADMIN_NAMES;
+    setStatus({
+      data: status({
+        connections: rowsOnEveryLayer({ switch_device_id: UNNAMED_ID, switch_name: null }),
+      }),
+    });
+    const { container } = render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    const labels = screen.getAllByText(SWITCH_NAME_UNAVAILABLE_LABEL);
+    expect(labels).toHaveLength(3);
+    for (const label of labels) {
+      expect(label).toHaveAttribute("title", `Switch id ${UNNAMED_ID}`);
+    }
+    // No part of the id is text a reader sees.
+    expect(container.textContent).not.toContain(UNNAMED_ID.slice(0, 8));
+  });
+
+  it("a server older than the field, with no map entry, says the name is unavailable", () => {
+    deviceNameMap = undefined;
+    setStatus({ data: status({ connections: [conn({ switch_device_id: UNNAMED_ID })] }) });
+    const { container } = render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText(SWITCH_NAME_UNAVAILABLE_LABEL)).toBeInTheDocument();
+    expect(container.textContent).not.toContain(UNNAMED_ID.slice(0, 8));
+  });
+
+  it("a named row carries no id tooltip", () => {
+    setStatus({ data: status({ connections: [conn({ switch_name: "core-sw-01" })] }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("core-sw-01")).not.toHaveAttribute("title");
+  });
+
+  it("shows no part of the cable's id", () => {
+    const cableId = "c0ffee12-0000-4000-8000-000000000002";
+    setStatus({
+      data: status({ connections: [conn({ switch_name: "core-sw-01", physical_connection_id: cableId })] }),
+    });
+    const { container } = render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(container.textContent).not.toContain(cableId.slice(0, 8));
+    expect(container.textContent).not.toMatch(/cable/i);
   });
 });

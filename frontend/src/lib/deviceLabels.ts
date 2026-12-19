@@ -25,3 +25,32 @@ export function reservationDeviceLabel(
   if (!isAdmin && answeredWithout.has(id)) return HIDDEN_DEVICE_LABEL;
   return id.slice(0, 8);
 }
+
+/**
+ * The fixed text the Wiring tab heads a row with when the switch's name cannot
+ * be had (issue #2139): the server could not read it, or the switch is gone
+ * from inventory. Never the switch's id.
+ */
+export const SWITCH_NAME_UNAVAILABLE_LABEL = "Switch name unavailable";
+
+/** A wiring row's heading: the text, and whether it is the switch's name. */
+export interface WiringSwitchLabel {
+  text: string;
+  named: boolean;
+}
+
+/**
+ * How the Wiring tab names the switch a row is on (issue #2139, WIRE-STATUS-13):
+ * the `switch_name` the server put on the row; when that is null or absent, the
+ * name from the viewer's device-name map (an admin's holds every device; a
+ * non-admin's holds no switch); otherwise `Switch name unavailable`. An id, or
+ * part of one, is never the text.
+ */
+export function wiringSwitchLabel(
+  switchName: string | null | undefined,
+  switchId: string,
+  names: ReadonlyMap<string, string> | undefined,
+): WiringSwitchLabel {
+  const name = switchName || names?.get(switchId);
+  return name ? { text: name, named: true } : { text: SWITCH_NAME_UNAVAILABLE_LABEL, named: false };
+}

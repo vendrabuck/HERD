@@ -529,6 +529,9 @@ export type WiringLayer = "l1" | "l2" | "l3";
 export interface WiringConnectionStatus {
   id: string;
   switch_device_id: string;
+  // The switch's name (issue #2139): null when the server could not read it, absent
+  // from a server older than the field. Shown through `wiringSwitchLabel`.
+  switch_name?: string | null;
   layer?: WiringLayer;
   // L1 cross-connect fields (present for layer "l1").
   port_a?: string | null;
