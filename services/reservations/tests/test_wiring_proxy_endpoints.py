@@ -128,6 +128,57 @@ async def test_status_allowed_for_completed_reservation():
     call.assert_awaited_once()
 
 
+def _named_rows_body(rid: uuid.UUID, switch: str) -> dict:
+    """A status answer with one row per layer, each naming its switch, one row's name null."""
+    rows = []
+    for layer, name in (("l1", "core-sw-01"), ("l2", "core-sw-01"), ("l3", None)):
+        rows.append(
+            {
+                "id": str(uuid.uuid4()),
+                "switch_device_id": switch,
+                "switch_name": name,
+                "layer": layer,
+                "status": "ACTIVE",
+                "intended": "ACTIVE",
+                "attempts": 1,
+                "retryable": False,
+            }
+        )
+    return {
+        "reservation_id": str(rid),
+        "last_applied_fork_version": 2,
+        "frozen": False,
+        "connections": rows,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "role"),
+    [(OWNER_ID, "user"), (ADMIN_ID, "admin")],
+    ids=["non-admin owner", "admin"],
+)
+async def test_status_relays_each_rows_switch_name_unchanged(caller, role):
+    """WIRE-STATUS-11 through RES-FORK-18: the switch name execution puts on each row
+    (issue #2139) reaches a non-admin owner and an admin as execution wrote it, a null
+    name included; reservations neither adds, drops, nor fills one."""
+    rid = await _insert_reservation(owner=OWNER_ID)
+    body = _named_rows_body(rid, str(uuid.uuid4()))
+    with patch(
+        "app.routers.reservations._execution_wiring_call",
+        new=AsyncMock(return_value=_resp(200, body)),
+    ):
+        async with _client_as(caller, role=role) as ac:
+            resp = await ac.get(f"/{rid}/wiring-status")
+    assert resp.status_code == 200
+    assert resp.json() == body
+    assert [c["switch_name"] for c in resp.json()["connections"]] == [
+        "core-sw-01",
+        "core-sw-01",
+        None,
+    ]
+
+
 @pytest.mark.asyncio
 async def test_status_execution_5xx_maps_to_503():
     rid = await _insert_reservation()

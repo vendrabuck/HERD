@@ -378,6 +378,7 @@
         "route_count": "anyOf",
         "status": "string",
         "switch_device_id": "string",
+        "switch_name": "anyOf",
         "vlan": "anyOf",
         "vlan_assignment_id": "anyOf"
       },

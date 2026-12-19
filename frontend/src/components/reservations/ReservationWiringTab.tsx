@@ -5,6 +5,7 @@ import {
   useRetryReservationWiring,
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { wiringSwitchLabel } from "@/lib/deviceLabels";
 import { isAdminRole } from "@/lib/roles";
 import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
@@ -94,14 +95,25 @@ function ConnectionRow({
   conn: WiringConnectionStatus;
   deviceNames: Map<string, string> | undefined;
 }) {
-  const switchName = deviceNames?.get(conn.switch_device_id) ?? conn.switch_device_id.slice(0, 8);
+  // The switch's name from the row, else the viewer's name map, else a fixed
+  // label; the id is only in the fallback's tooltip, for support (issue #2139).
+  const switchLabel = wiringSwitchLabel(conn.switch_name, conn.switch_device_id, deviceNames);
   const isFailed = conn.status === "FAILED";
   const notRetryable = isFailed && !conn.retryable;
 
   return (
     <div className="border border-gray-200 rounded overflow-hidden">
       <div className="flex items-center gap-2 px-3 py-2 bg-gray-50 border-b border-gray-100">
-        <span className="text-sm font-medium text-gray-800">{switchName}</span>
+        {switchLabel.named ? (
+          <span className="text-sm font-medium text-gray-800">{switchLabel.text}</span>
+        ) : (
+          <span
+            className="text-sm font-medium text-gray-500"
+            title={`Switch id ${conn.switch_device_id}`}
+          >
+            {switchLabel.text}
+          </span>
+        )}
         <span className="text-xs font-mono text-gray-500">{rowDetail(conn)}</span>
         {isFailed && conn.intended === "RELEASED" && (
           <span className="text-xs px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
@@ -120,9 +132,6 @@ function ConnectionRow({
         <span>
           Attempts: <span className="font-medium text-gray-700">{conn.attempts}</span>
         </span>
-        {conn.physical_connection_id && (
-          <span className="font-mono">cable {conn.physical_connection_id.slice(0, 8)}</span>
-        )}
       </div>
       {isFailed && conn.last_error && (
         <p className="px-3 pb-2 text-xs text-red-600 break-words">{conn.last_error}</p>
