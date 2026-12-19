@@ -1033,7 +1033,7 @@ Events consumed from `HERD_RESERVATIONS` (all produced by reservations, section 
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| GET | `/internal/reservations/{reservation_id}/wiring-status` | `X-Internal-Token` | reservations (wiring status proxy) | `{reservation_id, last_applied_fork_version, frozen, connections: [...]}` | WIRE-STATUS-1 to WIRE-STATUS-6 |
+| GET | `/internal/reservations/{reservation_id}/wiring-status` | `X-Internal-Token` | reservations (wiring status proxy) | `{reservation_id, last_applied_fork_version, frozen, connections: [...]}`, each row with `switch_name` | WIRE-STATUS-1 to WIRE-STATUS-6, WIRE-STATUS-11, WIRE-STATUS-12 |
 | POST | `/internal/reservations/{reservation_id}/wiring/retry` | `X-Internal-Token` | reservations (wiring retry proxy) | `{reservation_id, results: [...]}`, each result carrying `outcome` | WIRE-RETRY-1 to WIRE-RETRY-12, WIRE-STATUS-5, WIRE-STATUS-6 |
 | POST | `/internal/wiring/unreleased-ports` | `X-Internal-Token` | cabling (before it makes a connection shared, ADR 0019) | `{held: [{device_id, port, reservation_id, layer}]}` | WIRE-PROT-8, WIRE-PROT-9 |
 
@@ -2884,6 +2884,45 @@ reservations' proxy.
   `Failed to load wiring status.` (issue #1331). \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`); `frontend/src/components/ui/LoadError.tsx` (`LoadErrorNotice`) \
   Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a failed refresh keeps the rows and says the refresh failed`, `a failed first load still shows the load failure`)
+- **WIRE-STATUS-11.** Every row of every layer carries `switch_name`, the name inventory
+  holds for the row's switch, beside `switch_device_id` (issue #2139). The names come
+  from ONE batched read per status answer, inventory's `POST /internal/devices/batch`
+  with the internal token, naming each distinct switch once (more than 500 are asked
+  500 at a time, one request after another); a status answer with no rows asks
+  nothing. Only the name is taken from that answer, and a switch inventory does not
+  return (deleted since) gets null. Reservations relays the field unchanged
+  (RES-FORK-18), so the owner and an admin read it, and the owner reads the name of a
+  switch their own device list does not show: by decision, the owner was promised the
+  unit's name, which is what the row was always about; inventory's visibility rules do
+  not change, and nothing else about the switch is answered. \
+  Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_status`, `WiringConnectionStatus`); `services/execution/app/services/device_names.py` (`fetch_device_names`, `INVENTORY_BATCH_MAX_IDS`) \
+  Pinned by: `services/execution/tests/test_wiring_status_switch_names.py` (`test_every_row_of_every_layer_carries_its_switch_name`, `test_the_row_shape_is_the_old_shape_plus_switch_name`, `test_a_switch_gone_from_inventory_answers_null_on_its_rows_only`, `test_an_empty_status_asks_inventory_nothing`, `test_the_route_asks_through_the_one_fetcher`, `test_names_come_from_one_internal_batch_read_of_the_distinct_ids`, `test_a_device_inventory_does_not_return_gets_no_name`, `test_a_device_the_read_did_not_ask_for_is_left_out`, `test_more_ids_than_one_batch_takes_are_asked_in_batches`); `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_relays_each_rows_switch_name_unchanged`); `tests/integration/test_wiring_status_switch_names.py` (`test_a_non_admin_owner_reads_the_switch_name_and_a_deleted_switch_reads_null`)
+- **WIRE-STATUS-12.** The name read fails OPEN, by decision: a missing internal token, a
+  transport error, any status other than 200, a body that is not a list of objects each
+  with a UUID `id` and a non-empty string `name` (one bad item spoils the whole
+  answer), or no answer within 5 seconds in all (`SWITCH_NAMES_DEADLINE_SECONDS`)
+  leaves every row's `switch_name` null, and the status answer is still 200 with every
+  other field as it was. One WARNING with `action` `wiring_switch_names_unavailable`
+  names the failure by status, `read_json_body` reason, or exception class, never by
+  inventory's body text. A name is a label no decision rests on, and the status read is
+  how the owner sees what their wiring is doing, so a name that cannot be had must not
+  cost them the rows. A device whose name is only white space (inventory's device name
+  has a minimum length and is not stripped) gets null on its rows, as one deleted since
+  does, and the other names still answer; any other name is passed on unchanged. The
+  route closes its database session after its last database read and before the name
+  read, so a slow inventory holds no pooled database connection while each poll waits
+  for it. \
+  Enforced in: `services/execution/app/services/device_names.py` (`fetch_device_names`, `_names_from_body`, `SWITCH_NAMES_DEADLINE_SECONDS`); `services/execution/app/routers/executions.py` (`internal_wiring_status`) \
+  Pinned by: `services/execution/tests/test_wiring_status_switch_names.py` (`test_an_unusable_answer_gives_no_names_and_one_warning_without_body_text`, `test_a_name_of_only_white_space_is_no_name_and_the_others_still_answer`, `test_a_name_is_passed_on_exactly_as_inventory_holds_it`, `test_the_name_read_runs_with_no_database_transaction_open`, `test_one_bad_item_among_good_ones_gives_no_names`, `test_a_transport_error_gives_no_names`, `test_an_answer_past_the_deadline_gives_no_names`, `test_the_deadline_bounds_every_batch_together`, `test_no_internal_token_gives_no_names_and_asks_nothing`, `test_inventory_not_answering_usably_leaves_every_name_null_and_answers_200`, `test_inventory_unreachable_leaves_every_name_null_and_answers_200`)
+- **WIRE-STATUS-13.** The tab heads each row with the row's `switch_name`; when that is
+  null, absent, empty, or only white space, with the name from the viewer's device-name
+  map (an admin's holds every device, a non-admin's no switch; a name there that is
+  empty or only white space counts as none too); when neither has it, with `Switch name
+  unavailable` in gray, whose tooltip is `Switch id <the full id>` for support. A name
+  is shown as given, never trimmed. No part of a switch's id, and no part of the row's
+  cable id, is text on the row. \
+  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`); `frontend/src/lib/deviceLabels.ts` (`wiringSwitchLabel`, `SWITCH_NAME_UNAVAILABLE_LABEL`) \
+  Pinned by: `frontend/src/test/lib/deviceLabels.test.ts` (`takes the row's name first`, `takes the map's name when the row has none`, `treats an empty name on the row as none`, `treats a name of only white space as none, on the row and in the map`, `shows a name exactly as given, never trimmed`, `says the name is unavailable when neither has it`, `never answers any part of the id`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a non-admin owner reads the row's switch name on every layer`, `the row's name is shown over the viewer's name map`, `an admin whose row came without a name reads it from the name map`, `with no name anywhere every layer's row says so in words, and the id is only in its tooltip`, `a server older than the field, with no map entry, says the name is unavailable`, `a named row carries no id tooltip`, `shows no part of the cable's id`); `tests/e2e/test_wiring_switch_name_playwright.py` (`test_a_regular_user_reads_the_switch_name_in_the_wiring_tab`)
 
 **Out of scope.** Who may see the tab and the proxy's status gate (`reservations.md`,
 RES-FORK-4, RES-FORK-18, RES-FORK-19).
@@ -3203,6 +3242,7 @@ Events are in section 6; the internal routes this area serves are in section 7.
 | Out | inventory | `GET /devices/{id}/internal`, `GET /templates/{id}/internal` (internal token, 10 s) | classify hop endpoints, load switch drivers | any non-200 other than 404, or a transport error, nacks the event (WIRE-ORDER-11); in a retry the tick logs it and the manual route answers 503; a 404 reads as missing (WIRE-PAIR-4, WIRE-L1-3); for an allocation's `delete_vlan` it stops only that allocation's deletes, logged and not re-raised (WIRE-VLAN-12) |
 | Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 10 s) | L3 config routes and the drive gate | 5xx, 401, 403, or transport nacks (WIRE-ORDER-14, WIRE-L3-18); 409 (a stored version past the depth bound) records the switch FAILED `l3_switch_unconfigured`, no attempt, no driver load (WIRE-ORDER-14); 404 or another non-200 below 500 means no config (WIRE-L3-4, WIRE-L3-16) |
 | Out | inventory | `GET /drivers/{id}/internal-download` (through the driver loader) | fetch a driver package on a cache miss | The switch's rows are parked FAILED and retryable by both retry channels; a broken package is parked non-retryable (WIRE-DRIVER-7); in the VRF capability check a failed download nacks instead, and a download that does not hash to the switch's SHA256 refuses the switch with its load text (WIRE-L3-14) |
+| Out | inventory | `POST /internal/devices/batch` (internal token, 5 s in all, at most 500 ids a request) | the switch names on the wiring status rows | Fail open: every `switch_name` null and the status still answers, one WARNING (WIRE-STATUS-12) |
 | Out | driver package | `login`, `connect_ports`, `disconnect_ports`, `create_vlan`, `delete_vlan`, `add_to_vlan`, `remove_from_vlan`, `configure_route`, `remove_route`, `logout` in the sandbox | change the switch | Three attempts in line, then a FAILED row; never nacks (WIRE-DRIVER-2, WIRE-DRIVER-4) |
 | Out | NATS | `herd.reservations.dlq.execution` publish | dead-letter a message | Logged; the message is still acked (WIRE-CONSUME-12) |
 
@@ -3243,10 +3283,10 @@ of one hour for an unchanged line (WIRE-RETRY-25).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path), `test_wiring_lag_sweep.py` (the lag sweep's decision, order, back-off, cost, and a dead-lettered pass recovered through the real consumer); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
-| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py`, and `services/execution/tests/test_wiring_lag_sweep_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
-| Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
+| Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_status_switch_names.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py`, and `services/execution/tests/test_wiring_lag_sweep_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
+| Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_wiring_status_switch_names.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
 | Stress and load | `services/execution/tests/test_wiring_lag_sweep.py` (the two cost tests: 2,500 live reservations with no lag, 1,500 with 150 lagging, counting requests and state reads) | No load test drives fork saves, wiring retries, or teardown on a stack; `tests/load/locustfile.py` covers reservations and topology validation only |
-| Browser end-to-end | `tests/e2e/test_reservation_wiring.py`, `test_wiring_failed_row_playwright.py`, `test_wiring_layered_playwright.py`, `test_l3_routing_playwright.py` | Run nightly and in the gates, not per pull request |
+| Browser end-to-end | `tests/e2e/test_reservation_wiring.py`, `test_wiring_switch_name_playwright.py`, `test_wiring_failed_row_playwright.py`, `test_wiring_layered_playwright.py`, `test_l3_routing_playwright.py` | Run nightly and in the gates, not per pull request |
 
 Not run for this document: nothing was checked against a running stack. The
 live-Postgres claim suite, the integration suite, and the browser suite were read, not
@@ -3715,6 +3755,12 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   first logs in to the switch.
   Recorded in issue #1209, [DRIVERS.md](../DRIVERS.md), and the docstring of
   `_release_orphaned_allocations`.
+- The switch name read of the wiring status fails open (WIRE-STATUS-12): with inventory
+  down or answering something unusable, every row's `switch_name` is null and the tab
+  says `Switch name unavailable`, never the id. A non-admin owner reads the name of a
+  switch their own device list does not show (WIRE-STATUS-11), and the name only.
+  Recorded in issue #2139 and the docstring of
+  `services/execution/app/services/device_names.py`.
 - HERD removes from a switch only what HERD put there (WIRE-VLAN-11, #1769), so a VLAN
   is left on a switch at release whenever its `create_vlan` there did not answer
   `created: true`: the VLAN was already there, the driver does not answer `created` (any
