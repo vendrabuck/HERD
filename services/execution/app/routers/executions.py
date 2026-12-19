@@ -919,6 +919,16 @@ async def internal_wiring_status(
         for row in l3_rows
     )
 
+    last_applied_fork_version = state.last_applied_fork_version if state else None
+    frozen = bool(state.frozen) if state else False
+
+    # Every database read is done and every row is built, so the session gives its
+    # pooled connection back before the name read waits on inventory (up to
+    # SWITCH_NAMES_DEADLINE_SECONDS on every poll), following the precedent of #1416
+    # (inventory's driver download) and #1417 (cabling's topology export). close(), not
+    # rollback(): nothing loaded is expired, though nothing after this line reads it.
+    await db.close()
+
     # One batched name read for every switch the rows are on (issue #2139). It fails
     # open: no name read leaves every switch_name null and the rows still answer.
     names = await device_names.fetch_device_names(c.switch_device_id for c in connections)
@@ -927,8 +937,8 @@ async def internal_wiring_status(
 
     return WiringStatusResponse(
         reservation_id=reservation_id,
-        last_applied_fork_version=(state.last_applied_fork_version if state else None),
-        frozen=bool(state.frozen) if state else False,
+        last_applied_fork_version=last_applied_fork_version,
+        frozen=frozen,
         connections=connections,
     )
 

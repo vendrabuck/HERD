@@ -20,6 +20,25 @@ describe("wiringSwitchLabel", () => {
     expect(wiringSwitchLabel("", ID, MAP)).toEqual({ text: "from-the-map", named: true });
   });
 
+  it("treats a name of only white space as none, on the row and in the map", () => {
+    for (const blank of [" ", "   ", "\t", " \n "]) {
+      expect(wiringSwitchLabel(blank, ID, MAP)).toEqual({ text: "from-the-map", named: true });
+      expect(wiringSwitchLabel(blank, ID, new Map([[ID, blank]]))).toEqual({
+        text: SWITCH_NAME_UNAVAILABLE_LABEL,
+        named: false,
+      });
+    }
+  });
+
+  it("shows a name exactly as given, never trimmed", () => {
+    const padded = "  core sw 01 \t";
+    expect(wiringSwitchLabel(padded, ID, MAP)).toEqual({ text: padded, named: true });
+    expect(wiringSwitchLabel(null, ID, new Map([[ID, padded]]))).toEqual({
+      text: padded,
+      named: true,
+    });
+  });
+
   it("says the name is unavailable when neither has it", () => {
     const unnamed = { text: SWITCH_NAME_UNAVAILABLE_LABEL, named: false };
     expect(wiringSwitchLabel(null, ID, new Map())).toEqual(unnamed);

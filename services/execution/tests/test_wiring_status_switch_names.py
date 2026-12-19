@@ -22,6 +22,7 @@ from app.database import Base, get_db
 from app.main import app
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import device_names
@@ -142,6 +143,22 @@ async def test_a_device_the_read_did_not_ask_for_is_left_out():
     )
     async with inventory.lifespan():
         assert await fetch_device_names([SWITCH_A]) == {SWITCH_A: NAME_A}
+
+
+@pytest.mark.parametrize("blank", [" ", "   ", "\t", " \n "], ids=repr)
+async def test_a_name_of_only_white_space_is_no_name_and_the_others_still_answer(blank, caplog):
+    inventory = Inventory({SWITCH_A: blank, SWITCH_B: NAME_B})
+    with caplog.at_level(logging.WARNING, logger="app.services.device_names"):
+        async with inventory.lifespan():
+            assert await fetch_device_names([SWITCH_A, SWITCH_B]) == {SWITCH_B: NAME_B}
+    assert [r for r in caplog.records if r.name == "app.services.device_names"] == []
+
+
+async def test_a_name_is_passed_on_exactly_as_inventory_holds_it():
+    padded = "  core sw 01 \t"
+    inventory = Inventory({SWITCH_A: padded})
+    async with inventory.lifespan():
+        assert await fetch_device_names([SWITCH_A]) == {SWITCH_A: padded}
 
 
 async def test_more_ids_than_one_batch_takes_are_asked_in_batches(monkeypatch):
@@ -430,3 +447,38 @@ async def test_the_route_asks_through_the_one_fetcher(client, _inventory_names_n
     assert resp.status_code == 200
     assert _inventory_names_no_switch.asked == [[str(SWITCH_A)] * 3]
     assert all(c["switch_name"] is None for c in resp.json()["connections"])
+
+
+async def test_the_name_read_runs_with_no_database_transaction_open(client, monkeypatch):
+    """The route's session gives its pooled connection back before it waits on
+    inventory (WIRE-STATUS-12): when the name read runs, the request's session is in
+    no transaction, and the rows and the wiring state read before it still answer."""
+    sessions: list[AsyncSession] = []
+
+    async def remembered_db():
+        async with TestSessionLocal() as session:
+            sessions.append(session)
+            yield session
+
+    app.dependency_overrides[get_db] = remembered_db
+    in_transaction_during_read: list[list[bool]] = []
+
+    async def names_noting_the_session(device_ids):
+        in_transaction_during_read.append([s.in_transaction() for s in sessions])
+        return dict.fromkeys(device_ids, NAME_A)
+
+    monkeypatch.setattr(device_names, "fetch_device_names", names_noting_the_session)
+    await _seed_three_layers(SWITCH_A)
+    async with TestSessionLocal() as s:
+        s.add(
+            ReservationWiringState(reservation_id=RES_ID, last_applied_fork_version=7, frozen=True)
+        )
+        await s.commit()
+
+    resp = await _read_status(client)
+    assert resp.status_code == 200
+    assert in_transaction_during_read == [[False]]
+    body = resp.json()
+    assert (body["last_applied_fork_version"], body["frozen"]) == (7, True)
+    assert [c["switch_name"] for c in body["connections"]] == [NAME_A] * 3
+    assert {c["layer"] for c in body["connections"]} == {"l1", "l2", "l3"}

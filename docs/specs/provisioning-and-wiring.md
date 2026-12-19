@@ -2906,16 +2906,23 @@ reservations' proxy.
   names the failure by status, `read_json_body` reason, or exception class, never by
   inventory's body text. A name is a label no decision rests on, and the status read is
   how the owner sees what their wiring is doing, so a name that cannot be had must not
-  cost them the rows. \
-  Enforced in: `services/execution/app/services/device_names.py` (`fetch_device_names`, `_names_from_body`, `SWITCH_NAMES_DEADLINE_SECONDS`) \
-  Pinned by: `services/execution/tests/test_wiring_status_switch_names.py` (`test_an_unusable_answer_gives_no_names_and_one_warning_without_body_text`, `test_one_bad_item_among_good_ones_gives_no_names`, `test_a_transport_error_gives_no_names`, `test_an_answer_past_the_deadline_gives_no_names`, `test_the_deadline_bounds_every_batch_together`, `test_no_internal_token_gives_no_names_and_asks_nothing`, `test_inventory_not_answering_usably_leaves_every_name_null_and_answers_200`, `test_inventory_unreachable_leaves_every_name_null_and_answers_200`)
+  cost them the rows. A device whose name is only white space (inventory's device name
+  has a minimum length and is not stripped) gets null on its rows, as one deleted since
+  does, and the other names still answer; any other name is passed on unchanged. The
+  route closes its database session after its last database read and before the name
+  read, so a slow inventory holds no pooled database connection while each poll waits
+  for it. \
+  Enforced in: `services/execution/app/services/device_names.py` (`fetch_device_names`, `_names_from_body`, `SWITCH_NAMES_DEADLINE_SECONDS`); `services/execution/app/routers/executions.py` (`internal_wiring_status`) \
+  Pinned by: `services/execution/tests/test_wiring_status_switch_names.py` (`test_an_unusable_answer_gives_no_names_and_one_warning_without_body_text`, `test_a_name_of_only_white_space_is_no_name_and_the_others_still_answer`, `test_a_name_is_passed_on_exactly_as_inventory_holds_it`, `test_the_name_read_runs_with_no_database_transaction_open`, `test_one_bad_item_among_good_ones_gives_no_names`, `test_a_transport_error_gives_no_names`, `test_an_answer_past_the_deadline_gives_no_names`, `test_the_deadline_bounds_every_batch_together`, `test_no_internal_token_gives_no_names_and_asks_nothing`, `test_inventory_not_answering_usably_leaves_every_name_null_and_answers_200`, `test_inventory_unreachable_leaves_every_name_null_and_answers_200`)
 - **WIRE-STATUS-13.** The tab heads each row with the row's `switch_name`; when that is
-  null or absent, with the name from the viewer's device-name map (an admin's holds
-  every device, a non-admin's no switch); when neither has it, with `Switch name
-  unavailable` in gray, whose tooltip is `Switch id <the full id>` for support. No part
-  of a switch's id, and no part of the row's cable id, is text on the row. \
+  null, absent, empty, or only white space, with the name from the viewer's device-name
+  map (an admin's holds every device, a non-admin's no switch; a name there that is
+  empty or only white space counts as none too); when neither has it, with `Switch name
+  unavailable` in gray, whose tooltip is `Switch id <the full id>` for support. A name
+  is shown as given, never trimmed. No part of a switch's id, and no part of the row's
+  cable id, is text on the row. \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`); `frontend/src/lib/deviceLabels.ts` (`wiringSwitchLabel`, `SWITCH_NAME_UNAVAILABLE_LABEL`) \
-  Pinned by: `frontend/src/test/lib/deviceLabels.test.ts` (`takes the row's name first`, `takes the map's name when the row has none`, `treats an empty name on the row as none`, `says the name is unavailable when neither has it`, `never answers any part of the id`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a non-admin owner reads the row's switch name on every layer`, `the row's name is shown over the viewer's name map`, `an admin whose row came without a name reads it from the name map`, `with no name anywhere every layer's row says so in words, and the id is only in its tooltip`, `a server older than the field, with no map entry, says the name is unavailable`, `a named row carries no id tooltip`, `shows no part of the cable's id`); `tests/e2e/test_wiring_switch_name_playwright.py` (`test_a_regular_user_reads_the_switch_name_in_the_wiring_tab`)
+  Pinned by: `frontend/src/test/lib/deviceLabels.test.ts` (`takes the row's name first`, `takes the map's name when the row has none`, `treats an empty name on the row as none`, `treats a name of only white space as none, on the row and in the map`, `shows a name exactly as given, never trimmed`, `says the name is unavailable when neither has it`, `never answers any part of the id`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a non-admin owner reads the row's switch name on every layer`, `the row's name is shown over the viewer's name map`, `an admin whose row came without a name reads it from the name map`, `with no name anywhere every layer's row says so in words, and the id is only in its tooltip`, `a server older than the field, with no map entry, says the name is unavailable`, `a named row carries no id tooltip`, `shows no part of the cable's id`); `tests/e2e/test_wiring_switch_name_playwright.py` (`test_a_regular_user_reads_the_switch_name_in_the_wiring_tab`)
 
 **Out of scope.** Who may see the tab and the proxy's status gate (`reservations.md`,
 RES-FORK-4, RES-FORK-18, RES-FORK-19).

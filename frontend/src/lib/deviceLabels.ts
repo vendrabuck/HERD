@@ -40,17 +40,26 @@ export interface WiringSwitchLabel {
 }
 
 /**
+ * A name that is empty or only white space is no name: it would head the row
+ * with nothing. Any other name is returned exactly as given.
+ */
+function usableName(name: string | null | undefined): string | undefined {
+  return name && name.trim() ? name : undefined;
+}
+
+/**
  * How the Wiring tab names the switch a row is on (issue #2139, WIRE-STATUS-13):
- * the `switch_name` the server put on the row; when that is null or absent, the
- * name from the viewer's device-name map (an admin's holds every device; a
- * non-admin's holds no switch); otherwise `Switch name unavailable`. An id, or
- * part of one, is never the text.
+ * the `switch_name` the server put on the row; when that is null, absent, or
+ * only white space, the name from the viewer's device-name map (an admin's holds
+ * every device; a non-admin's holds no switch); otherwise `Switch name
+ * unavailable`. A name is shown as given, never trimmed. An id, or part of one,
+ * is never the text.
  */
 export function wiringSwitchLabel(
   switchName: string | null | undefined,
   switchId: string,
   names: ReadonlyMap<string, string> | undefined,
 ): WiringSwitchLabel {
-  const name = switchName || names?.get(switchId);
+  const name = usableName(switchName) ?? usableName(names?.get(switchId));
   return name ? { text: name, named: true } : { text: SWITCH_NAME_UNAVAILABLE_LABEL, named: false };
 }

@@ -213,8 +213,11 @@ def test_a_regular_user_reads_the_switch_name_in_the_wiring_tab(pw_page, pw_cont
             f"/inventory/device-groups/{created['device_group']}/permissions/bulk",
             json={"user_group_ids": [created["user_group"]]},
         )
-        listed = pw_api(user, "GET", "/inventory/devices", params={"limit": 200}).json()
-        assert switch["id"] not in {d["id"] for d in listed["items"]}
+        # The user may not read the switch: its own read answers it as an unknown
+        # device (INV-VIS-6), whatever the device list's paging.
+        hidden = pw_api(user, "GET", f"/inventory/devices/{switch['id']}", allow_errors=True)
+        assert hidden.status_code == 404, hidden.text
+        assert hidden.json()["detail"] == "Device not found"
 
         # --- The user draws the topology and books the DUTs ---
         created["topology"] = pw_api(

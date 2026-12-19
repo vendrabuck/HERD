@@ -203,13 +203,17 @@ async def test_a_non_admin_owner_reads_the_switch_name_and_a_deleted_switch_read
     await _cable(admin_client, dut_b["id"], switch["id"], "p2")
     await grant()
 
-    # The case broken before #2139: the owner's own device list holds the DUTs and no
-    # switch, so the browser's name map never had the switch's name.
+    # The case broken before #2139: the owner may read the DUTs and not the switch, so
+    # the browser's name map never had the switch's name. The switch is proved hidden
+    # by its own read, which answers a device the caller may not see as an unknown one
+    # (INV-VIS-6), so the proof does not depend on how the device list pages.
     listed = await user_client.get("/inventory/devices", params={"limit": 200})
     listed.raise_for_status()
     listed_ids = {d["id"] for d in listed.json()["items"]}
     assert {dut_a["id"], dut_b["id"]} <= listed_ids
-    assert switch["id"] not in listed_ids
+    hidden = await user_client.get(f"/inventory/devices/{switch['id']}")
+    assert hidden.status_code == 404, hidden.text
+    assert hidden.json()["detail"] == "Device not found"
     topology_id = reservation_id = None
     try:
         resp = await user_client.post(

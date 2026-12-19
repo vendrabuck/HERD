@@ -15,8 +15,9 @@ transport error, a status other than 200, a body that is not a list of objects e
 with a UUID `id` and a non-empty string `name`, or no answer within
 `SWITCH_NAMES_DEADLINE_SECONDS` gives no names at all (every row's `switch_name` is
 null), with one WARNING that names the failure by status, reason code, or exception
-class, never by body text. A device inventory does not return (deleted since) gets no
-name. Only the name is read; nothing else about a device reaches the answer.
+class, never by body text. A device inventory does not return (deleted since), or
+whose name is only white space, gets no name; any other name is passed on unchanged.
+Only the name is read; nothing else about a device reaches the answer.
 """
 
 from __future__ import annotations
@@ -66,6 +67,12 @@ def _names_from_body(resp: httpx.Response) -> dict[uuid.UUID, str]:
                 device_id = uuid.UUID(item["id"])
             except ValueError:
                 raise UpstreamBodyUnusable(WRONG_FIELD) from None
+            if not name.strip():
+                # Inventory may hold a name of only white space (its DeviceName has a
+                # minimum length and no strip); it would head the row with nothing, so
+                # that device gets no name, as one deleted since does. A real name is
+                # kept exactly as inventory holds it.
+                continue
             names[device_id] = name
     except UpstreamBodyUnusable as exc:
         raise _NamesUnavailable(exc.reason) from None
