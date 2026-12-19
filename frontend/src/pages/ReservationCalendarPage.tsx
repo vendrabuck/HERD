@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useCalendarReservations } from "@/api/reservations";
 import { useAllDevices } from "@/api/inventory";
@@ -16,6 +16,16 @@ import {
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
 
 type ViewMode = "day" | "week" | "month";
+
+/**
+ * The longest the timeline waits for the device names before it is drawn with
+ * id labels anyway (issue #2137, RES-CAL-6): the bound of the refresh, login,
+ * canvas batch, and availability calls. The API client has no timeout of its
+ * own, so without this a device list that never answers would hold the
+ * calendar on its loading line for as long as the page stays open. Counted
+ * from the page's first render.
+ */
+export const CALENDAR_NAMES_WAIT_MS = 15000;
 
 const ALL_STATUSES: ReservationStatus[] = [
   "ACTIVE",
@@ -156,7 +166,24 @@ export function ReservationCalendarPage() {
     return buildRowLayouts(reservations ?? [], range.start.getTime(), range.end.getTime());
   }, [reservations, viewMode, currentDate]);
 
-  const { data: devices } = useAllDevices();
+  const devicesQuery = useAllDevices();
+  const devices = devicesQuery.data;
+
+  // Issue #2137 (RES-CAL-6): the rows are sorted by device name, so they are
+  // drawn only once the device list has answered or failed, never first by id
+  // and then again by name (the same rows moving under the user). Names are a
+  // label, never a gate: a failed read, or none within CALENDAR_NAMES_WAIT_MS,
+  // draws the rows with id labels. The latch is set once per page and never
+  // cleared, so a later refetch of the list (which puts a failed query back
+  // to pending) never takes the drawn timeline away again.
+  const namesSettled = devices !== undefined || devicesQuery.isError;
+  const [namesReady, setNamesReady] = useState(namesSettled);
+  if (namesSettled && !namesReady) setNamesReady(true);
+  useEffect(() => {
+    if (namesReady) return;
+    const timer = setTimeout(() => setNamesReady(true), CALENDAR_NAMES_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [namesReady]);
 
   const deviceNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -185,6 +212,7 @@ export function ReservationCalendarPage() {
   }, [reservations, deviceNames]);
 
   const columns = getTimeColumns(start, end, viewMode);
+  const hasRows = reservations !== undefined && reservations.length > 0;
 
   const toggleStatus = (s: ReservationStatus) => {
     setStatusFilter((prev) =>
@@ -274,7 +302,7 @@ export function ReservationCalendarPage() {
         {/* Timeline */}
         <div className="bg-white rounded-lg border border-gray-200 overflow-x-auto">
           <LoadErrorNotice what="the calendar" query={calendarQuery} className="m-4" />
-          {isLoading && (
+          {(isLoading || (hasRows && !namesReady)) && (
             <p className="text-sm text-gray-400 text-center py-8">Loading calendar...</p>
           )}
           {loadState(calendarQuery) === "error" && (
@@ -289,7 +317,7 @@ export function ReservationCalendarPage() {
           {reservations && reservations.length === 0 && !isLoading && (
             <p className="text-sm text-gray-400 text-center py-8">No reservations in this range</p>
           )}
-          {reservations && reservations.length > 0 && (
+          {hasRows && namesReady && (
             <div className="min-w-[800px]">
               {/* Header row */}
               <div className="flex border-b border-gray-200">

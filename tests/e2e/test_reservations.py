@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
@@ -118,14 +118,35 @@ def test_calendar_today_button_clickable(logged_in_browser, base_url):
     assert today.is_displayed()
 
 
-# None when the element under the block's centre is the block or inside it,
-# else the start of the covering element's markup.
+# Scrolls the block to the middle of the view and probes its centre in ONE
+# script (issue #2137): a script runs as one task, so no render of the page can
+# come between the scroll and the probe and move the block's row away. None
+# when the element under the block's centre is the block or inside it, else the
+# start of the covering element's markup ("nothing" when the centre is outside
+# the viewport).
 _COVERED_AT_CENTRE_JS = """
+arguments[0].scrollIntoView({block: 'center'});
 const r = arguments[0].getBoundingClientRect();
 const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
 if (arguments[0].contains(hit)) return null;
 return hit ? hit.outerHTML.slice(0, 200) : "nothing";
 """
+
+# The two blocks' places, read in ONE script so both come from one layout.
+_TWO_BLOCKS_JS = """
+const [a, b] = [arguments[0], arguments[1]];
+const ra = a.getBoundingClientRect();
+const rb = b.getBoundingClientRect();
+return {
+  sameRow: a.parentElement === b.parentElement,
+  left: [ra.left, rb.left],
+  top: [ra.top, rb.top],
+};
+"""
+
+# The title of the label cell of the row the block is drawn in: the device's
+# name once the page knows it, its id before (ReservationCalendarPage).
+_ROW_LABEL_TITLE_JS = "return arguments[0].parentElement.previousElementSibling.title;"
 
 
 def _calendar_block(driver, purpose, timeout=WAIT):
@@ -165,7 +186,11 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
     no device status check, no inventory write, and nothing provisioned, and
     holds only its window. The calendar opens on the browser's current week,
     so the test goes forward a week at a time until the block shows, as often
-    as the window's distance needs. Both reservations are cancelled again in the
+    as the window's distance needs. It measures only once the block's row is
+    labelled with the device's name, the moment the row order is final (the
+    rows are sorted by name, RES-CAL-6), and reads every position in the same
+    script that scrolls, so no render can move a row between a scroll and a
+    measurement (issue #2137). Both reservations are cancelled again in the
     finally (a second cancel of a cancelled one changes nothing); the test
     makes no topology or device, so there is nothing else to tear down.
     """
@@ -195,12 +220,14 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
     created = []
     try:
         device_id = None
+        device_name = None
         resp = None
         for device in candidates[:10]:
             resp = _book(driver, device["id"], purposes[0], start, end)
             if resp.status_code == 201:
                 created.append(resp.json()["id"])
                 device_id = device["id"]
+                device_name = device["name"]
                 break
         if device_id is None:
             pytest.skip(
@@ -229,16 +256,26 @@ def test_calendar_overlapping_blocks_are_each_visible_and_clickable(logged_in_br
                     raise
                 driver.find_element(By.XPATH, "//button[normalize-space()='Next']").click()
 
+        # The row order is final once the block's row carries the device's
+        # name: before the device list answers, a page without RES-CAL-6 draws
+        # the rows sorted by id and moves them when the names arrive.
+        WebDriverWait(driver, WAIT, ignored_exceptions=[StaleElementReferenceException]).until(
+            lambda d: (
+                d.execute_script(_ROW_LABEL_TITLE_JS, _calendar_block(d, purposes[1]))
+                == device_name
+            ),
+            f"the row of {purposes[1]!r} is not labelled {device_name!r}",
+        )
+
         blocks = [_calendar_block(driver, p) for p in purposes]
-        rows = [b.find_element(By.XPATH, "./..") for b in blocks]
-        assert rows[0] == rows[1], "the two blocks are not in one device row"
-        assert blocks[0].location["x"] == blocks[1].location["x"]
-        assert blocks[0].location["y"] != blocks[1].location["y"], (
-            "the two blocks are drawn at the same height"
+        places = driver.execute_script(_TWO_BLOCKS_JS, blocks[0], blocks[1])
+        assert places["sameRow"], "the two blocks are not in one device row"
+        assert places["left"][0] == places["left"][1], places
+        assert places["top"][0] != places["top"][1], (
+            f"the two blocks are drawn at the same height: {places}"
         )
 
         for block, purpose in zip(blocks, purposes):
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", block)
             covered = driver.execute_script(_COVERED_AT_CENTRE_JS, block)
             assert covered is None, f"the block for {purpose!r} is covered at its centre: {covered}"
             block.click()
