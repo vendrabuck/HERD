@@ -50,6 +50,7 @@ Hits the permission-check endpoints as a non-admin user.
 - `on_start`: logs in with `SEED_USER_EMAIL` / `SEED_USER_PASSWORD`, pulls its own user id from `/api/auth/me`, caches the first four device ids.
 - Tasks:
   - `batch_check` (weight 3): `POST /api/acl/check/batch` for all cached devices
+  - `read_device_names` (weight 2): `POST /api/inventory/devices/batch` for all cached devices, the one batch read a regular user's reservation screen sends for the names its device list lacks (issue #2141; row `/api/inventory/devices/batch [names a page lacks]`, unbudgeted until the data are refreshed)
   - `single_check` (weight 2): `POST /api/acl/check` for one device
 - Think time: 1 to 3 seconds.
 

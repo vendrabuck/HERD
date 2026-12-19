@@ -164,6 +164,10 @@ NOT_IN_THE_DATA = {
         "ReservationUser's read of a list page's topology names, added by issue #2140 after "
         "every run in the store"
     ),
+    "POST /api/inventory/devices/batch [names a page lacks]": (
+        "ACLChecker's batch read of the device names a regular user's page lacks, added by "
+        "issue #2141 after every run in the store"
+    ),
 }
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")

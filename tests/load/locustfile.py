@@ -718,6 +718,19 @@ class ACLChecker(HerdUser):
         )
 
     @task(2)
+    def read_device_names(self):
+        # The one batch read a regular user's reservation screen sends for the
+        # device names its DUT-only list lacks (issue #2141, RES-VIEW-5); the
+        # visibility resolution and the read by id are what the server does for it.
+        if not self._device_ids:
+            return
+        self._auth_post(
+            "/api/inventory/devices/batch",
+            json={"device_ids": self._device_ids},
+            name="/api/inventory/devices/batch [names a page lacks]",
+        )
+
+    @task(2)
     def single_check(self):
         if not self._user_id or not self._device_ids:
             return
