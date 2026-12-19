@@ -282,3 +282,67 @@ async def test_commit_with_element_attachment_produces_valid_topology(
             await delete_port_checked(admin_client, port_id)
         finally:
             await admin_client.delete(f"/inventory/templates/{port_template_id}")
+
+
+async def test_commit_refused_for_a_booked_window_relays_the_conflict_list(
+    admin_client, base_url, user_token, visible_fresh_device
+):
+    """Issue #2140: a regular user's commit that loses its device to another booking in
+    the window answers reservations' 409 status with `{error: reservation_window_conflict,
+    message, conflicts}`, each entry naming the device by id with when it is free again,
+    so the dialog can name it from the proposal; the sentence stays in `message`. The
+    topology the commit created is rolled back."""
+    start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=2)
+    end = start + timedelta(hours=1)
+    device_id = visible_fresh_device["id"]
+    topology_name = f"int-commit-busy-{uuid.uuid4().hex[:8]}"
+    held_id: str | None = None
+    try:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            verify=False,
+            headers={"Authorization": f"Bearer {user_token}"},
+            timeout=30.0,
+        ) as uclient:
+            held = await uclient.post(
+                "/reservations/",
+                json={
+                    "device_ids": [device_id],
+                    "purpose": "holds the window",
+                    "start_time": start.isoformat(),
+                    "end_time": end.isoformat(),
+                },
+            )
+            assert held.status_code == 201, held.text
+            held_id = held.json()["id"]
+
+            resp = await uclient.post(
+                "/ai/commit",
+                json={
+                    "topology_name": topology_name,
+                    "purpose": "loses the window",
+                    "start_time": start.isoformat(),
+                    "end_time": end.isoformat(),
+                    "devices": [{"role": "dut", "device_id": device_id}],
+                    "edges": [],
+                    "apply_configs": False,
+                },
+            )
+            assert resp.status_code == 409, resp.text
+            detail = resp.json()["detail"]
+            assert detail["error"] == "reservation_window_conflict", detail
+            message = detail["message"]
+            assert message.startswith("Failed to create reservation: Time conflict"), detail
+            assert [c["device_id"] for c in detail["conflicts"]] == [device_id], detail
+            (entry,) = detail["conflicts"]
+            assert set(entry) == {"device_id", "free_at", "free_at_is_lower_bound", "busy"}, entry
+            assert isinstance(entry["free_at_is_lower_bound"], bool), entry
+            assert entry["busy"], entry
+
+            # The rollback deleted the topology the commit had created.
+            left = await uclient.get("/cabling/topologies", params={"search": topology_name})
+            assert left.status_code == 200, left.text
+            assert left.json()["total"] == 0, left.json()
+    finally:
+        if held_id:
+            await admin_client.delete(f"/reservations/{held_id}")

@@ -919,6 +919,50 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
+  // Issue #2140: a device the names read does not hold is named in words in
+  // both busy lists, the window check's and a refused create's, never by its id.
+  it("names a busy device the names read lacks Unknown device, never by its id", async () => {
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({ items: [{ id: D1, name: "router-alpha" }], total: 1, skip: 0, limit: 500 }),
+      ),
+      availability({ [D2]: false }),
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          {
+            detail: `Time conflict: devices ['${D2}'] already reserved in the requested window`,
+            conflicts: [
+              {
+                device_id: D2,
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2030-03-01T09:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    const busy = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() =>
+      expect(within(busy).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+        `Unknown deviceBusy${FREE_FROM}`,
+      ]),
+    );
+    expect(document.body.textContent).not.toContain(D2.slice(0, 8));
+
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const alert = await screen.findByRole("alert");
+    const refusedList = within(alert).getByRole("list", { name: "Not created: booked in this window" });
+    expect(within(refusedList).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      `Unknown deviceBusy${FREE_FROM}`,
+    ]);
+    expect(document.body.textContent).not.toContain(D2.slice(0, 8));
+  });
+
   // Issue #1971: a check that never answers fails at the client bound like any
   // other failed check, with Retry, instead of checking for as long as the
   // dialog stays open. Only setTimeout and clearTimeout are faked, and the
