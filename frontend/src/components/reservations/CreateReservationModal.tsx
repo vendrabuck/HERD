@@ -17,6 +17,7 @@ import {
   type WindowConflictDetail,
 } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
@@ -153,7 +154,7 @@ export function CreateReservationModal({
   // window (a booking made meanwhile) shows the refused devices instead, until
   // the window or the devices change.
   const { data: deviceNames } = useAllDeviceNames({ enabled: open && deviceIds.length > 0 });
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, deviceIds, startTime, endTime),
     [open, deviceIds, startTime, endTime],
