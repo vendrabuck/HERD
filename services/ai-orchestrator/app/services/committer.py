@@ -181,6 +181,14 @@ def _is_instant(value: Any) -> bool:
     return True
 
 
+def _as_uuid(value: str) -> uuid.UUID | None:
+    """The UUID a device id spells, or None for text that is not one."""
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
+
+
 def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[str, Any]] | None:
     """Return reservations' window-conflict list, rebuilt field by field, or None.
 
@@ -188,11 +196,14 @@ def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[s
     its string `detail`: one `{device_id, free_at, free_at_is_lower_bound, busy}`
     per refused device, `busy` a list of `{start_time, end_time}`. The list is
     taken only when it is non-empty and every entry has exactly the shape: a string
-    `device_id` that is one of this commit's own devices, times that are strings
-    naming an instant, and a boolean flag. Each entry is rebuilt from those fields
-    alone, so no other key of the upstream body is relayed. Anything else is None,
-    and the caller keeps the plain text relay (AI-COMMIT-11).
+    `device_id` that is a UUID naming one of this commit's own devices, times that
+    are strings naming an instant, and a boolean flag. Ids are compared as UUIDs, so
+    another spelling of the same id (upper case) still matches; the entry keeps
+    reservations' spelling. Each entry is rebuilt from those fields alone, so no
+    other key of the upstream body is relayed. Anything else is None, and the caller
+    keeps the plain text relay (AI-COMMIT-11).
     """
+    own = {parsed for parsed in map(_as_uuid, device_ids) if parsed is not None}
     try:
         body = resp.json()
     except ValueError:
@@ -212,7 +223,7 @@ def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[s
         busy = entry.get("busy")
         if (
             not isinstance(device_id, str)
-            or device_id not in device_ids
+            or _as_uuid(device_id) not in own
             or not _is_instant(free_at)
             or not isinstance(lower_bound, bool)
             or not isinstance(busy, list)

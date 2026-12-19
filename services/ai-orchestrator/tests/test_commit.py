@@ -379,6 +379,59 @@ async def test_commit_relays_every_conflict_in_reservations_order(async_client):
 
 
 @pytest.mark.parametrize(
+    ("proposed", "refused"),
+    [
+        (DEVICE_B.upper(), DEVICE_B),
+        (DEVICE_B, DEVICE_B.upper()),
+    ],
+    ids=["the commit spells it in upper case", "reservations spells it in upper case"],
+)
+async def test_commit_matches_a_device_spelled_another_way_as_the_same_uuid(
+    async_client, proposed, refused
+):
+    """A device id is compared as a UUID, so a second spelling of one of the
+    commit's own devices still gets the structured relay, in reservations' spelling."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        _mock_valid_validate(mock)
+        mock.post(f"{RESERVATIONS_URL}/").respond(
+            409,
+            json={"detail": _SENTENCE, "conflicts": [_conflict_entry(device_id=refused)]},
+        )
+        mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
+        body = _commit_body()
+        body["devices"][1]["device_id"] = proposed
+        headers = {"Authorization": f"Bearer {_user_token()}"}
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["error"] == "reservation_window_conflict"
+    assert resp.json()["detail"]["conflicts"] == [_conflict_entry(device_id=refused)]
+
+
+async def test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid(async_client):
+    """Only a UUID is compared: a commit device and a refused entry with the same
+    text that is not a UUID keep the plain text relay."""
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        _mock_valid_validate(mock)
+        mock.post(f"{RESERVATIONS_URL}/").respond(
+            409,
+            json={"detail": _SENTENCE, "conflicts": [_conflict_entry(device_id="fw-b-device")]},
+        )
+        mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
+        body = _commit_body()
+        body["devices"][1]["device_id"] = "fw-b-device"
+        headers = {"Authorization": f"Bearer {_user_token()}"}
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == f"Failed to create reservation: {_SENTENCE}"
+
+
+@pytest.mark.parametrize(
     ("case", "body"),
     [
         ("no conflicts list", {"detail": _SENTENCE}),
@@ -389,6 +442,10 @@ async def test_commit_relays_every_conflict_in_reservations_order(async_client):
         (
             "a device this commit did not propose",
             {"detail": _SENTENCE, "conflicts": [_conflict_entry(device_id="cccccccc-0000")]},
+        ),
+        (
+            "a device id that is not a UUID",
+            {"detail": _SENTENCE, "conflicts": [_conflict_entry(device_id="fw-b")]},
         ),
         (
             "a device id that is not text",

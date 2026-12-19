@@ -1179,14 +1179,16 @@ route `POST /commit` (body `CommitRequest`); the flow in
   new topology is deleted and the failure re-raised; a refused reservation is relayed with
   reservations' status as `Failed to create reservation: <detail>`. A window-conflict 409
   (RES-CONFLICT-6) whose `conflicts` is a non-empty list of entries that each have a
-  string `device_id` naming one of the commit's own devices, a `free_at` string naming an
-  instant, a boolean `free_at_is_lower_bound`, and a `busy` list of runs whose
+  string `device_id` that is a UUID naming one of the commit's own devices (the two are
+  compared as UUIDs, so another spelling of the same id, upper case, still matches, and
+  the entry keeps reservations' spelling; text that is not a UUID never matches), a
+  `free_at` string naming an instant, a boolean `free_at_is_lower_bound`, and a `busy` list of runs whose
   `start_time` and `end_time` are strings naming instants is relayed instead as 409 `{"error": "reservation_window_conflict",
   "message": "Failed to create reservation: <detail>", "conflicts": [...]}`, each entry
   rebuilt from those four fields alone, so no other key of the upstream body is relayed;
   any other 409 keeps the text relay (issue #2140). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
