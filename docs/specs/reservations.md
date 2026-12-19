@@ -620,8 +620,9 @@ check ahead of a booking (section 8.18).
   adds a device (RES-PATCH-9), or on a PATCH extension (RES-PATCH-4) answers 409
   `{"detail": "<sentence>", "conflicts": [...]}`. `detail` is the sentence of section 9,
   a string, unchanged, naming the refused devices in the order the request listed them,
-  because the frontend's `detailText`, the v1 facade (`integration.md`), and the AI
-  commit read it as text and still read only it. `conflicts` holds one
+  because the frontend's `detailText` and the v1 facade (`integration.md`) read it as
+  text and still read only it, and the AI commit relays it as its `message`
+  (AI-COMMIT-11). `conflicts` holds one
   `{device_id, free_at, free_at_is_lower_bound, busy}` per refused device in the same
   order: `busy` its runs as `{start_time, end_time}`, `free_at` the end of the last run
   (not the first, when a gap splits the window), and `free_at_is_lower_bound` as
@@ -696,9 +697,10 @@ check ahead of a booking (section 8.18).
   appended when `free_at_is_lower_bound` is true. A device the caller's name map does
   not hold is named `Unknown device` on such a line and in the dialogs' busy lists, never
   by its id (issue #2140). The AI
-  commit's refusal reaches its dialog as ai-orchestrator's relayed text, the sentence
-  alone (`ai-features.md`), so that dialog shows only the sentence; it asks availability
-  before the commit instead (RES-AVAIL-8). \
+  commit's refusal reaches its dialog as ai-orchestrator's structured relay of the same
+  list (AI-COMMIT-11), and the dialog toasts `Commit refused: <n> devices are booked in
+  this window` and the same per-device lines, each device named as the proposal names it
+  (AI-UI-7, issue #2140); it also asks availability before the commit (RES-AVAIL-8). \
   Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `windowConflictLines`, `bookedInWindowText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
   Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `leads with its own words, then one line per refused device, in the server's order, by name (issue #2140)`, `names no holder and no id: nothing but its own words, names, and times reaches the text (issue #2140)`, `says one device in the singular`, `a device the caller cannot name reads as the words its nameOf answers, never its id`, `counts in the singular and the plural`, `is one line per device, in order, each name isolated`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free, a device it cannot name in words (issue #2140)`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free, a device it cannot name in words (issue #2140)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`)
 

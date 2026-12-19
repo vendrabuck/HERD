@@ -248,7 +248,7 @@ describe("aiCommitWindowConflictDetail (issue #2140)", () => {
     expect(aiCommitWindowConflictDetail(relay(BODY))).toEqual(BODY);
   });
 
-  it.each([
+  const NOT_A_RELAY: [string, unknown][] = [
     ["another status", relay(BODY, 422)],
     ["a plain string detail", relay(`Failed to create reservation: ${SENTENCE}`)],
     ["another error code", relay({ ...BODY, error: "topology_unwireable" })],
@@ -262,7 +262,9 @@ describe("aiCommitWindowConflictDetail (issue #2140)", () => {
     ["a run whose time is no instant", relay({ ...BODY, conflicts: [conflictEntry({ busy: [{ start_time: "x", end_time: "y" }] })] })],
     ["the conflicts beside the detail, not inside it", { response: { status: 409, data: WELL_FORMED } }],
     ["no response", new Error("Network Error")],
-  ])("is null for %s", (_case, err) => {
+  ];
+
+  it.each(NOT_A_RELAY)("is null for %s", (_case, err) => {
     expect(aiCommitWindowConflictDetail(err)).toBeNull();
   });
 });
