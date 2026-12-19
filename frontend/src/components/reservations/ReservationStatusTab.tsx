@@ -4,6 +4,7 @@ import { useAllDeviceNames } from "@/api/inventory";
 import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { extensionAvailabilityRequest } from "@/lib/availability";
 import type { Reservation } from "@/types/reservation.types";
 import { WindowAvailability } from "./WindowAvailability";
@@ -31,7 +32,8 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
   // holds in the added span and when each is free again. Advice only: Save
   // stays enabled, the server judges the extension.
   const { data: deviceNames } = useAllDeviceNames({ enabled: editing });
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  // A device the name map does not hold reads as words, never its id (issue #2140).
+  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const extensionRequest = useMemo(
     () => (editing ? extensionAvailabilityRequest(reservation, endTime) : null),
     [editing, reservation, endTime],

@@ -913,24 +913,20 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
   });
 
-  it("a save refused for the window names each busy device and when it is free", async () => {
-    const sentence = "Time conflict: devices ['d-3'] already reserved in the requested window";
+  it("a save refused for the window names each busy device and when it is free, a device it cannot name in words (issue #2140)", async () => {
+    const sentence = "Time conflict: devices ['d-3', 'dddddddd-unlisted'] already reserved in the requested window";
+    const busyEntry = (device_id: string) => ({
+      device_id,
+      free_at: FREE_AT,
+      free_at_is_lower_bound: false,
+      busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
+    });
     server.use(
       devices(),
       availability({}),
       http.patch("/api/reservations/:id", () =>
         HttpResponse.json(
-          {
-            detail: sentence,
-            conflicts: [
-              {
-                device_id: "d-3",
-                free_at: FREE_AT,
-                free_at_is_lower_bound: false,
-                busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
-              },
-            ],
-          },
+          { detail: sentence, conflicts: [busyEntry("d-3"), busyEntry("dddddddd-unlisted")] },
           { status: 409 },
         ),
       ),
@@ -942,10 +938,13 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        `${sentence}\n⁨switch-gamma⁩: busy in this window, ${FREE_FROM}`,
+        "Update refused: 2 devices are booked in this window\n" +
+          `⁨switch-gamma⁩: busy in this window, ${FREE_FROM}\n` +
+          `⁨Unknown device⁩: busy in this window, ${FREE_FROM}`,
         { className: "[overflow-wrap:anywhere]" },
       ),
     );
+    expect(String(toastError.mock.calls.at(-1)?.[0])).not.toMatch(/dddddddd|Time conflict/);
     expect(onClose).not.toHaveBeenCalled();
   });
 

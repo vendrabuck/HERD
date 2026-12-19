@@ -823,10 +823,12 @@ describe("TopologyEditorPage live-edit fork mode", () => {
 
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        `${sentence}\n⁨d-new⁩: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
+        `Update refused: 1 device is booked in this window\n⁨d-new⁩: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
         { className: "[overflow-wrap:anywhere]" },
       ),
     );
+    // Issue #2140: the server's id sentence is left to machine readers.
+    expect(String(toastError.mock.calls.at(-1)?.[0])).not.toContain(sentence);
     expect(forkSaveHit).toBe(false);
   });
 

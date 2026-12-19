@@ -5,6 +5,7 @@ import { useAvailability, useUpdateReservation } from "@/api/reservations";
 import { usePaginatedDevices, useAllDeviceNames } from "@/api/inventory";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
@@ -122,7 +123,8 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     return map;
   }, [selectedIds, deviceNames]);
 
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  // A device the name map does not hold reads as words, never its id (issue #2140).
+  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
 
   const handleToggle = (id: string) => {
     setSelectedIds((prev) => {

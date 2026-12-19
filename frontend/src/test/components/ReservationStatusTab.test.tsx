@@ -351,8 +351,8 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     }
   });
 
-  it("a refused extension's toast names each busy device and when it is free", async () => {
-    const sentence = "Time conflict: devices ['d-2'] already reserved in the extended window";
+  it("a refused extension's toast names each busy device and when it is free, a device it cannot name in words (issue #2140)", async () => {
+    const sentence = "Time conflict: devices ['d-2', 'eeeeeeee-unlisted'] already reserved in the extended window";
     server.use(
       names(),
       http.post("/api/reservations/availability", () =>
@@ -369,6 +369,12 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
                 free_at_is_lower_bound: true,
                 busy: [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }],
               },
+              {
+                device_id: "eeeeeeee-unlisted",
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }],
+              },
             ],
           },
           { status: 409 },
@@ -383,8 +389,11 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     fireEvent.click(screen.getByText("Save"));
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        `${sentence}\n⁨router-beta⁩: busy in this window, ${FREE_FROM} at the earliest`,
+        "Update refused: 2 devices are booked in this window\n" +
+          `⁨router-beta⁩: busy in this window, ${FREE_FROM} at the earliest\n` +
+          `⁨Unknown device⁩: busy in this window, ${FREE_FROM}`,
       ),
     );
+    expect(String(toastError.mock.calls.at(-1)?.[0])).not.toMatch(/eeeeeeee|Time conflict/);
   });
 });

@@ -279,24 +279,29 @@ export function windowConflictDetail(err: unknown): WindowConflictDetail | null 
     ?.response;
   if (response?.status !== 409) return null;
   const body = response.data;
-  const matches =
-    hasFields(body, {
-      detail: isString,
-      conflicts: (list) =>
-        isListOf(list, (entry) =>
-          hasFields(entry, {
-            device_id: isString,
-            free_at: isInstantString,
-            free_at_is_lower_bound: isBoolean,
-            busy: (runs) =>
-              isListOf(runs, (run) =>
-                hasFields(run, { start_time: isInstantString, end_time: isInstantString }),
-              ),
-          }),
-        ) && list.length > 0,
-    });
+  const matches = hasFields(body, { detail: isString, conflicts: isWindowConflictList });
   return matches ? (body as WindowConflictDetail) : null;
 }
+
+/**
+ * A window conflict's `conflicts` as the narrowers check it (issue #1939): a
+ * non-empty list whose every entry has a string `device_id`, `free_at` a
+ * string naming an instant, `free_at_is_lower_bound` a boolean, and `busy` a
+ * list of runs whose two times name instants. Shared by `windowConflictDetail`
+ * and the AI commit's `aiCommitWindowConflictDetail` (issue #2140).
+ */
+const isWindowConflictList: FieldCheck = (list) =>
+  isListOf(list, (entry) =>
+    hasFields(entry, {
+      device_id: isString,
+      free_at: isInstantString,
+      free_at_is_lower_bound: isBoolean,
+      busy: (runs) =>
+        isListOf(runs, (run) =>
+          hasFields(run, { start_time: isInstantString, end_time: isInstantString }),
+        ),
+    }),
+  ) && (list as unknown[]).length > 0;
 
 /**
  * When a busy device is free again, as the dialogs and toasts say it (issue
@@ -310,12 +315,37 @@ export function freeFromText(freeAt: string, isLowerBound: boolean): string {
 }
 
 /**
- * The toast text for a failed create or PATCH (issue #1939). For the window
- * conflict 409: the server's sentence, then one "<device>: busy in this
- * window, free from <time>" line per refused device, in the server's order,
- * each name from `nameOf` through `isolated`. Any other failure, the plain
- * 409 of an older server included, is `errorDetail(err, fallback)`. The toast
- * that shows it takes `BREAK_ANYWHERE_CLASS`.
+ * How many refused devices a window conflict names, as the dialogs and toasts
+ * say it (issue #1939): `1 device is booked in this window`, or
+ * `<n> devices are booked in this window`.
+ */
+export function bookedInWindowText(count: number): string {
+  return `${count} device${count === 1 ? " is" : "s are"} booked in this window`;
+}
+
+/**
+ * One `<device>: busy in this window, free from <time>` line per refused
+ * device of a window conflict, in the server's order (issue #1939), each name
+ * from `nameOf` through `isolated`. `nameOf` answers words, never an id, for
+ * a device whose name the caller cannot read (issue #2140).
+ */
+export function windowConflictLines(
+  conflicts: readonly WindowConflictDevice[],
+  nameOf: (deviceId: string) => string,
+): string[] {
+  return conflicts.map(
+    (c) =>
+      `${isolated(nameOf(c.device_id))}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`,
+  );
+}
+
+/**
+ * The toast text for a failed PATCH (issue #1939). For the window conflict
+ * 409: `Update refused: <n> devices are booked in this window` (issue #2140;
+ * the server's own sentence names devices by id and is left to machine
+ * readers), then the lines of `windowConflictLines`. Any other failure, the
+ * plain 409 of an older server included, is `errorDetail(err, fallback)`. The
+ * toast that shows it takes `BREAK_ANYWHERE_CLASS`.
  */
 export function windowConflictErrorText(
   err: unknown,
@@ -324,11 +354,10 @@ export function windowConflictErrorText(
 ): string {
   const conflict = windowConflictDetail(err);
   if (!conflict) return errorDetail(err, fallback);
-  const lines = conflict.conflicts.map(
-    (c) =>
-      `${isolated(nameOf(c.device_id))}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`,
-  );
-  return `${detailText(conflict.detail, fallback)}\n${lines.join("\n")}`;
+  return [
+    `Update refused: ${bookedInWindowText(conflict.conflicts.length)}`,
+    ...windowConflictLines(conflict.conflicts, nameOf),
+  ].join("\n");
 }
 
 /**
@@ -360,6 +389,33 @@ export function aiCommitTopologyUnwireableDetail(
           reason: isString,
         }),
       ),
+  );
+}
+
+/** The AI commit's relay of a reservation window conflict (issue #2140), read by `aiCommitWindowConflictDetail`. */
+export interface AICommitWindowConflictDetail {
+  error: "reservation_window_conflict";
+  /** `Failed to create reservation: <the reservations service's sentence>`, for a reader of text. */
+  message: string;
+  conflicts: WindowConflictDevice[];
+}
+
+/**
+ * Narrows a failed AI commit to its structured window-conflict 409 (issue
+ * #2140, AI-COMMIT-11): the reservation create lost a device to another
+ * booking, and ai-orchestrator relays reservations' `conflicts` under
+ * `error: reservation_window_conflict` with a string `message`. Every entry is
+ * checked as `windowConflictDetail` checks it. Anything else is null, so the
+ * dialog keeps its `Commit failed: <detail>` toast.
+ */
+export function aiCommitWindowConflictDetail(err: unknown): AICommitWindowConflictDetail | null {
+  return structuredDetail<AICommitWindowConflictDetail>(
+    err,
+    409,
+    (d) =>
+      d.error === "reservation_window_conflict" &&
+      isString(d.message) &&
+      isWindowConflictList(d.conflicts),
   );
 }
 
