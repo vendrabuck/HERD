@@ -1,10 +1,10 @@
 import { http, HttpResponse } from "msw";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
 // Counts the lane layouts the page asks for (issue #1903: once per row per
 // answer and range, not on every render); the real function does the work.
@@ -21,7 +21,7 @@ vi.mock("@/lib/calendarLanes", async (importOriginal) => {
 });
 
 import { server } from "../mocks/server";
-import { ReservationCalendarPage } from "@/pages/ReservationCalendarPage";
+import { CALENDAR_NAMES_WAIT_MS, ReservationCalendarPage } from "@/pages/ReservationCalendarPage";
 import { getDayRange, getWeekRange } from "@/utils/dateUtils";
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
 
@@ -32,7 +32,7 @@ function renderPage() {
       <MemoryRouter>{node}</MemoryRouter>
     </QueryClientProvider>
   );
-  return render(wrap(<ReservationCalendarPage />));
+  return { ...render(wrap(<ReservationCalendarPage />)), client };
 }
 
 function devicesOk() {
@@ -354,6 +354,233 @@ describe("ReservationCalendarPage", () => {
       expect(t.style.top).toBe("44px");
       expect(track(t).style.minHeight).toBe("84px");
       expect(parseFloat(b.style.left) + parseFloat(b.style.width)).toBeGreaterThan(99.5);
+    });
+  });
+
+  describe("the rows are drawn once, in their final order (issue #2137, RES-CAL-6)", () => {
+    const HOUR = 3_600_000;
+    // Ids sort the other way round from names: by id the row of "zulu" comes
+    // first, by name the row of "alpha" does.
+    const ZULU = "0aaa0000-0000-4000-8000-000000000001";
+    const ALPHA = "0bbb0000-0000-4000-8000-000000000002";
+    const HIDDEN = "0ccc0000-0000-4000-8000-000000000003";
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    function booking(id: string, deviceId: string): Reservation {
+      const { start } = getWeekRange(new Date());
+      const base = start.getTime() + 24 * HOUR;
+      return {
+        id,
+        user_id: `user-${id}`,
+        owner_name: `owner-${id}`,
+        device_ids: [deviceId],
+        topology_id: null,
+        topology_type: "PHYSICAL",
+        purpose: `purpose of ${id}`,
+        start_time: new Date(base).toISOString(),
+        end_time: new Date(base + HOUR).toISOString(),
+        status: "ACTIVE",
+        created_at: new Date(base).toISOString(),
+      };
+    }
+
+    const BOOKINGS = [booking("z", ZULU), booking("a", ALPHA)];
+    const NAMED = [
+      { id: ZULU, name: "zulu" },
+      { id: ALPHA, name: "alpha" },
+    ];
+
+    /** A response the test answers when it chooses: `release()` lets every waiting request through. */
+    function gate() {
+      let release: () => void = () => undefined;
+      const opened = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { opened, release: () => release() };
+    }
+
+    function devicesPage(items: Array<{ id: string; name: string }>) {
+      return HttpResponse.json({ items, total: items.length, skip: 0, limit: 500 });
+    }
+
+    /** The device labels of the drawn rows, top to bottom ([] while no timeline is drawn). */
+    function rowLabels(): string[] {
+      const timeline = document.querySelector(".min-w-\\[800px\\]");
+      if (!timeline) return [];
+      return Array.from(timeline.children)
+        .slice(1)
+        .map((row) => row.firstElementChild?.textContent ?? "");
+    }
+
+    /**
+     * Every distinct row order the document has shown, in order, read after
+     * each DOM change, so an order that lasted a single render is caught too.
+     */
+    function recordRowOrders(): { orders: string[][]; stop: () => void } {
+      const orders: string[][] = [];
+      const note = () => {
+        const labels = rowLabels();
+        if (labels.length === 0) return;
+        const last = orders[orders.length - 1];
+        if (!last || last.join("|") !== labels.join("|")) orders.push(labels);
+      };
+      const observer = new MutationObserver(note);
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      return { orders, stop: () => observer.disconnect() };
+    }
+
+    /** Resolves once the page holds the calendar's answer: it lays out one row per device. */
+    async function calendarAnswered(rows: number) {
+      await waitFor(() => expect(laneCalls.count).toBe(rows));
+    }
+
+    it("draws nothing but the loading line until the device list answers, then the rows once, in name order", async () => {
+      const devices = gate();
+      server.use(
+        http.get("/api/inventory/devices", async () => {
+          await devices.opened;
+          return devicesPage(NAMED);
+        }),
+        http.get("/api/reservations/calendar", () => HttpResponse.json(BOOKINGS)),
+      );
+      laneCalls.count = 0;
+      const record = recordRowOrders();
+      try {
+        renderPage();
+        await calendarAnswered(2);
+        expect(screen.getByText("Loading calendar...")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "owner-z" })).not.toBeInTheDocument();
+        expect(rowLabels()).toEqual([]);
+
+        devices.release();
+        await screen.findByRole("button", { name: "owner-z" });
+        expect(rowLabels()).toEqual(["alpha", "zulu"]);
+        expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
+        expect(record.orders).toEqual([["alpha", "zulu"]]);
+      } finally {
+        record.stop();
+        devices.release();
+      }
+    });
+
+    it("fails open: when the device list fails, the rows are drawn with id labels, in id order", async () => {
+      server.use(
+        http.get("/api/inventory/devices", () =>
+          HttpResponse.json({ detail: "Forbidden" }, { status: 403 }),
+        ),
+        http.get("/api/reservations/calendar", () => HttpResponse.json(BOOKINGS)),
+      );
+      renderPage();
+      await screen.findByRole("button", { name: "owner-z" });
+      expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+      expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
+    });
+
+    it("draws the rows with id labels when the device list has not answered within the bound", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const devices = gate();
+      server.use(
+        http.get("/api/inventory/devices", async () => {
+          await devices.opened;
+          return devicesPage(NAMED);
+        }),
+        http.get("/api/reservations/calendar", () => HttpResponse.json(BOOKINGS)),
+      );
+      laneCalls.count = 0;
+      try {
+        renderPage();
+        await calendarAnswered(2);
+        act(() => {
+          vi.advanceTimersByTime(CALENDAR_NAMES_WAIT_MS / 2);
+        });
+        expect(screen.getByText("Loading calendar...")).toBeInTheDocument();
+        expect(rowLabels()).toEqual([]);
+
+        act(() => {
+          vi.advanceTimersByTime(CALENDAR_NAMES_WAIT_MS / 2);
+        });
+        await screen.findByRole("button", { name: "owner-z" });
+        expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+
+        // A list that answers after the bound still names the rows (and so
+        // sorts them by name); waiting longer would hold the bookings back.
+        devices.release();
+        await waitFor(() => expect(rowLabels()).toEqual(["alpha", "zulu"]));
+      } finally {
+        devices.release();
+      }
+    });
+
+    it("never blanks a drawn timeline while either list refetches, a failed device list included", async () => {
+      let devicesFail = true;
+      let held: ReturnType<typeof gate> | null = null;
+      server.use(
+        http.get("/api/inventory/devices", async () => {
+          if (held) await held.opened;
+          if (devicesFail) return HttpResponse.json({ detail: "down" }, { status: 503 });
+          return devicesPage(NAMED);
+        }),
+        http.get("/api/reservations/calendar", async () => {
+          if (held) await held.opened;
+          return HttpResponse.json(BOOKINGS);
+        }),
+      );
+      const { client } = renderPage();
+      await screen.findByRole("button", { name: "owner-z" });
+      expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+
+      // Both lists refetch and are held in flight: the failed device query is
+      // back to pending meanwhile (TanStack Query drops its error on a fetch
+      // without data), the calendar keeps its answer.
+      held = gate();
+      devicesFail = false;
+      const refetch = client.invalidateQueries();
+      try {
+        await waitFor(() => expect(client.isFetching()).toBe(2));
+        expect(rowLabels()).toEqual([ZULU.slice(0, 8), ALPHA.slice(0, 8)]);
+        expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
+      } finally {
+        held.release();
+      }
+      await refetch;
+      await waitFor(() => expect(rowLabels()).toEqual(["alpha", "zulu"]));
+      expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
+    });
+
+    it("a device outside the caller's device list keeps its id label (a non-admin's view)", async () => {
+      server.use(
+        // A non-admin's device list holds only the devices visible to them.
+        http.get("/api/inventory/devices", () => devicesPage([{ id: ALPHA, name: "alpha" }])),
+        http.get("/api/reservations/calendar", () =>
+          HttpResponse.json([booking("a", ALPHA), booking("h", HIDDEN)]),
+        ),
+      );
+      renderPage();
+      await screen.findByRole("button", { name: "owner-h" });
+      // Sorted by label: the hidden device's id prefix (a digit first) before "alpha".
+      expect(rowLabels()).toEqual([HIDDEN.slice(0, 8), "alpha"]);
+      expect(screen.getByText(HIDDEN.slice(0, 8))).toHaveAttribute("title", HIDDEN);
+    });
+
+    it("an empty range says so at once: only rows wait for the names", async () => {
+      const devices = gate();
+      server.use(
+        http.get("/api/inventory/devices", async () => {
+          await devices.opened;
+          return devicesPage(NAMED);
+        }),
+        http.get("/api/reservations/calendar", () => HttpResponse.json([])),
+      );
+      try {
+        renderPage();
+        expect(await screen.findByText("No reservations in this range")).toBeInTheDocument();
+        expect(screen.queryByText("Loading calendar...")).not.toBeInTheDocument();
+      } finally {
+        devices.release();
+      }
     });
   });
 });
