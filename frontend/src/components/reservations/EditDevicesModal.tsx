@@ -5,7 +5,6 @@ import { useAvailability, useUpdateReservation } from "@/api/reservations";
 import { usePaginatedDevices, useAllDeviceNames } from "@/api/inventory";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
-import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
@@ -123,9 +122,6 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     return map;
   }, [selectedIds, deviceNames]);
 
-  // A device the name map does not hold reads as words, never its id (issue #2140).
-  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
-
   const handleToggle = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -190,7 +186,9 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     } catch (err: unknown) {
       // A window conflict names each refused device and when it is free
       // again (issue #1939); any other refusal is the server's sentence.
-      toastReservationSaveFailure(err, "Failed to update devices", nameOf);
+      // A device the name map does not hold reads as words in the toast, never
+      // its id (issue #2140, `windowConflictLines`).
+      toastReservationSaveFailure(err, "Failed to update devices", (id) => deviceNames?.get(id));
     }
   };
 

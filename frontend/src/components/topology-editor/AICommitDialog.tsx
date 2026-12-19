@@ -122,7 +122,8 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
     [proposal.devices],
   );
   // A device is named as the proposal names it; one it does not hold reads as
-  // words, never its id (issue #2140).
+  // words, never its id, in the busy list (`nameOf`) and in the refusal toast
+  // (`windowConflictLines`) (issue #2140).
   const nameOf = (id: string) => proposedNames.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, proposedIds, bookedStart, bookedEnd),
@@ -203,7 +204,7 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
       // the reservations sentence, which names devices by id, is not shown.
       const conflict = aiCommitWindowConflictDetail(err);
       if (conflict) {
-        const lines = windowConflictLines(conflict.conflicts, nameOf);
+        const lines = windowConflictLines(conflict.conflicts, (id) => proposedNames.get(id));
         toast.error(
           [`Commit refused: ${bookedInWindowText(conflict.conflicts.length)}`, ...lines].join("\n"),
           { className: BREAK_ANYWHERE_CLASS },

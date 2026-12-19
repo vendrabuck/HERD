@@ -940,7 +940,7 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
       expect(toastError).toHaveBeenCalledWith(
         "Update refused: 2 devices are booked in this window\n" +
           `⁨switch-gamma⁩: busy in this window, ${FREE_FROM}\n` +
-          `⁨Unknown device⁩: busy in this window, ${FREE_FROM}`,
+          `Unknown device: busy in this window, ${FREE_FROM}`,
         { className: "[overflow-wrap:anywhere]" },
       ),
     );

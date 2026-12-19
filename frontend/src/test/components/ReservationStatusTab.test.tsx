@@ -391,7 +391,7 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
       expect(toastError).toHaveBeenCalledWith(
         "Update refused: 2 devices are booked in this window\n" +
           `⁨router-beta⁩: busy in this window, ${FREE_FROM} at the earliest\n` +
-          `⁨Unknown device⁩: busy in this window, ${FREE_FROM}`,
+          `Unknown device: busy in this window, ${FREE_FROM}`,
       ),
     );
     expect(String(toastError.mock.calls.at(-1)?.[0])).not.toMatch(/eeeeeeee|Time conflict/);

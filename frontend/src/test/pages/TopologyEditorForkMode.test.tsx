@@ -878,7 +878,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
 
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        `Update refused: 1 device is booked in this window\n\u2068Unknown device\u2069: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
+        `Update refused: 1 device is booked in this window\nUnknown device: busy in this window, free from ${new Date("2030-01-07T12:00:00Z").toLocaleString()}`,
         { className: "[overflow-wrap:anywhere]" },
       ),
     );

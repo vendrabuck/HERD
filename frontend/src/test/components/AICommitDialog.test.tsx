@@ -294,7 +294,7 @@ describe("AICommitDialog", () => {
       expect(toastError).toHaveBeenCalledWith(
         "Commit refused: 2 devices are booked in this window\n" +
           `\u2068fw1\u2069: busy in this window, free from ${FREE}\n` +
-          `\u2068Unknown device\u2069: busy in this window, free from ${FREE} at the earliest`,
+          `Unknown device: busy in this window, free from ${FREE} at the earliest`,
         { className: "[overflow-wrap:anywhere]" },
       ),
     );

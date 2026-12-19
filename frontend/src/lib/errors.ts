@@ -3,6 +3,7 @@ import type { AICommitTopologyUnwireableDetail } from "@/types/ai.types";
 import { isUnreadableAnswer } from "@/api/answerGuard";
 import { ownValue } from "@/lib/ownValue";
 import { isolated } from "@/lib/operatorText";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 
 /**
  * The raw `detail` of an axios error's response body, typed `unknown` on
@@ -324,19 +325,28 @@ export function bookedInWindowText(count: number): string {
 }
 
 /**
+ * A device's name as the caller can read it, or undefined when it cannot
+ * (issue #2140): a lookup with no fallback of its own, so the text that
+ * stands in for a missing name is chosen where the sentence is written.
+ */
+export type DeviceNameLookup = (deviceId: string) => string | undefined;
+
+/**
  * One `<device>: busy in this window, free from <time>` line per refused
- * device of a window conflict, in the server's order (issue #1939), each name
- * from `nameOf` through `isolated`. `nameOf` answers words, never an id, for
- * a device whose name the caller cannot read (issue #2140).
+ * device of a window conflict, in the server's order (issue #1939). A name
+ * `nameOf` answers is operator text and goes through `isolated`; a device it
+ * answers no name for reads `Unknown device`, fixed words with no isolate,
+ * never its id (issue #2140).
  */
 export function windowConflictLines(
   conflicts: readonly WindowConflictDevice[],
-  nameOf: (deviceId: string) => string,
+  nameOf: DeviceNameLookup,
 ): string[] {
-  return conflicts.map(
-    (c) =>
-      `${isolated(nameOf(c.device_id))}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`,
-  );
+  return conflicts.map((c) => {
+    const name = nameOf(c.device_id);
+    const device = name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
+    return `${device}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`;
+  });
 }
 
 /**
@@ -350,7 +360,7 @@ export function windowConflictLines(
 export function windowConflictErrorText(
   err: unknown,
   fallback: string,
-  nameOf: (deviceId: string) => string,
+  nameOf: DeviceNameLookup,
 ): string {
   const conflict = windowConflictDetail(err);
   if (!conflict) return errorDetail(err, fallback);

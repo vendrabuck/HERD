@@ -63,7 +63,7 @@ const WELL_FORMED = {
 };
 
 const NAMES: Record<string, string> = { [DEV_A]: "router-alpha", [DEV_B]: "switch-beta" };
-const nameOf = (id: string) => NAMES[id] ?? "unknown";
+const nameOf = (id: string): string | undefined => NAMES[id];
 
 describe("windowConflictDetail (issue #1939)", () => {
   it("reads a well-formed window conflict", () => {
@@ -185,15 +185,25 @@ describe("windowConflictErrorText (issue #1939)", () => {
     );
   });
 
-  it("a device the caller cannot name reads as the words its nameOf answers, never its id", () => {
+  // Fixed words are not operator text, so they take no isolate (the
+  // `isolated` rule), as in the fork save toast; a name always does.
+  it("a device the lookup cannot name reads Unknown device, outside any isolate, never its id", () => {
     const text = windowConflictErrorText(conflictError(WELL_FORMED), "Fallback", (id) =>
-      id === DEV_A ? "router-alpha" : "Unknown device",
+      id === DEV_A ? "router-alpha" : undefined,
     );
     expect(text.split("\n").slice(1).map((line) => line.split(":")[0])).toEqual([
       "\u2068router-alpha\u2069",
-      "\u2068Unknown device\u2069",
+      "Unknown device",
     ]);
     expect(text).not.toContain("a1b2c3d4");
+  });
+
+  it("isolates a device that is named Unknown device, since a name is operator text", () => {
+    const text = windowConflictErrorText(conflictError(WELL_FORMED), "Fallback", () => "Unknown device");
+    expect(text.split("\n").slice(1).map((line) => line.split(":")[0])).toEqual([
+      "\u2068Unknown device\u2069",
+      "\u2068Unknown device\u2069",
+    ]);
   });
 
   it("keeps an older server's plain 409 sentence", () => {

@@ -82,7 +82,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import { UNKNOWN_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
+import { canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import { revealAfterAdd } from "@/lib/canvasReveal";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
@@ -1742,8 +1742,9 @@ function TopologyEditorInner() {
           });
         } catch (err) {
           // A window conflict names each refused device, as the canvas draws
-          // it, and when it is free again (issue #1939); one the canvas does
-          // not hold reads as words, never its id (issue #2140).
+          // it, and when it is free again (issue #1939); for one the canvas does
+          // not hold the lookup answers nothing and the toast says so in words,
+          // never with its id (issue #2140, `windowConflictLines`).
           const canvasLabels = new Map(
             persistableCanvas.nodes
               .filter(isDeviceNode)
@@ -1752,7 +1753,7 @@ function TopologyEditorInner() {
           toastReservationSaveFailure(
             err,
             "Failed to update the reservation's device set",
-            (deviceId) => canvasLabels.get(deviceId) ?? UNKNOWN_DEVICE_LABEL,
+            (deviceId) => canvasLabels.get(deviceId),
           );
           return;
         }

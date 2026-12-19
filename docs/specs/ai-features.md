@@ -2290,8 +2290,9 @@ plain sentences.
   device, each named as the proposal names it and `Unknown device` when the proposal holds
   no such device, never by its id; the reservations sentence is not shown (issue #2140).
   Otherwise the dialog shows `Commit failed: <detail>`. Each role in a listed edge and each
-  device name goes through `isolated`, and both toasts take `BREAK_ANYWHERE_CLASS` (issue
-  #1854). \
+  device name goes through `isolated`; `Unknown device` is fixed words and takes no
+  isolate, as in the fork save toast (TOPO-UIFORK-9); both toasts take
+  `BREAK_ANYWHERE_CLASS` (issue #1854). \
   Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`, `aiCommitWindowConflictDetail`, `windowConflictLines`, `bookedInWindowText`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`, `aiCommitWindowConflictDetail`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `names a device lost to another booking by its proposed name, never its id (issue #2140)`, `names a refused device the proposal does not hold in words (issue #2140)`, `keeps the generic text for a 409 whose conflicts it cannot read (issue #2140)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/lib/windowConflict.test.ts` (`reads the AI commit's structured relay`, `is null for %s`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
