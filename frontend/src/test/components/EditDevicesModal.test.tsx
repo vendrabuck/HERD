@@ -913,6 +913,41 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     expect(screen.queryByText(/Could not check availability/)).not.toBeInTheDocument();
   });
 
+  // Issue #2140: the selected list, which carries the busy marks, names a
+  // device the names read does not hold in words, never by part of its id:
+  // one the reservation holds, and a busy one just added.
+  it("the selected list names a device the names read lacks Unknown device, busy or not, never by its id (issue #2140)", async () => {
+    const HELD = "5d1c7d62-0000-4000-8000-0000000000a1";
+    const ADDED = "e7f8a9b0-0000-4000-8000-0000000000a2";
+    const unlisted = makeDevice(ADDED, "switch-unlisted", "Cisco 9300");
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) => {
+        if (new URL(request.url).searchParams.get("limit") === "500") {
+          return HttpResponse.json({ items: NAMES, total: NAMES.length, skip: 0, limit: 500 });
+        }
+        const items = [...CANDIDATES, unlisted];
+        return HttpResponse.json({ items, total: items.length, skip: 0, limit: 50 });
+      }),
+      availability({ [ADDED]: false }),
+    );
+    renderModal({ reservation: { ...FUTURE, device_ids: ["d-1", HELD] } });
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-unlisted" }));
+    const selected = screen.getByText(/Selected Devices/).closest("h4")!.nextElementSibling as HTMLElement;
+    const rows = () =>
+      within(selected)
+        .getAllByRole("button", { name: "Remove" })
+        .map((button) => button.parentElement!.textContent);
+    await waitFor(() =>
+      expect(rows()).toEqual([
+        "router-alphaRemove",
+        "Unknown deviceRemove",
+        `Unknown deviceBusy${FREE_FROM}Remove`,
+      ]),
+    );
+    expect(selected.textContent).not.toContain(HELD.slice(0, 8));
+    expect(selected.textContent).not.toContain(ADDED.slice(0, 8));
+  });
+
   it("a save refused for the window names each busy device and when it is free, a device it cannot name in words (issue #2140)", async () => {
     const sentence = "Time conflict: devices ['d-3', 'dddddddd-unlisted'] already reserved in the requested window";
     const busyEntry = (device_id: string) => ({

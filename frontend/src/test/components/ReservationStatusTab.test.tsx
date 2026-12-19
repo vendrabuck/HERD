@@ -300,6 +300,36 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     expect(screen.getByText("Save")).toBeEnabled();
   });
 
+  it("lists a busy device the names read lacks as Unknown device, never by its id (issue #2140)", async () => {
+    const UNLISTED = "9c8b7a6f-0000-4000-8000-0000000000b1";
+    server.use(
+      names(),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: id !== UNLISTED,
+            free_at: id === UNLISTED ? FREE_AT : null,
+            free_at_is_lower_bound: false,
+            busy: id === UNLISTED ? [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }] : [],
+          })),
+        });
+      }),
+    );
+    renderWithProviders(
+      <ReservationStatusTab reservation={{ ...BASE, device_ids: ["d-1", UNLISTED] }} onUpdated={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: laterLocal } });
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() => expect(list.textContent).toBe(`Unknown deviceBusy${FREE_FROM}`));
+    expect(list.textContent).not.toContain(UNLISTED.slice(0, 8));
+  });
+
   // Issue #1968: the end's day typed digit by digit (1, then 12) passes through
   // a later end the user never meant; only the settled end is asked about.
   it("asks about a typed end once it has settled, never about the value a digit passed through", async () => {
