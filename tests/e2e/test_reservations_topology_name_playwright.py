@@ -8,8 +8,9 @@ and a device group, owns two reservations, each booked from its own topology:
 
 The list's Topology column shows the first topology's NAME and, for the second,
 `Deleted topology`; the Type column holds PHYSICAL; no cell shows 8 characters of a
-topology id (RES-LIST-15). The page reads the names in one request to
-`/api/cabling/topologies` carrying the page's topology ids (TOPO-LIST-7).
+topology id (RES-LIST-15). The test waits for a names read to
+`/api/cabling/topologies` that carries both topology ids (TOPO-LIST-7); it does not
+count the reads, which the page's vitest test does.
 
 An admin books device a for the hour after the ACTIVE reservation ends. The user
 extends the ACTIVE reservation past that booking in its Schedule tab; the save is
