@@ -200,7 +200,10 @@ Cancel a reservation. Returns `204`.
 ### PUT /api/v1/reservations/{id}/release
 
 Release a reservation early, freeing its devices before the scheduled end time.
-Returns the updated `V1ReservationResponse`.
+Returns the updated `V1ReservationResponse`. A token with role admin or superadmin may
+release any user's reservation, as an admin can in the web app; a token with role user
+may release only the reservations of the account it acts for. Reading one reservation
+by id (`GET /api/v1/reservations/{id}`) stays owner only for every role.
 
 ### GET /api/v1/reservations/{id}/wiring-status
 

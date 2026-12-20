@@ -118,7 +118,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Manually execute driver actions (`POST /api/execution/execute`)
 - Retry failed execution runs (`POST /api/execution/runs/{id}/retry`)
 - Re-drive the pinned release wiring rows of an ended reservation (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`, issue #1199)
-- Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list.
+- Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. A device added to another user's reservation must be one that user can see (RES-PATCH-7). The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list with the exact `id` filter.
 - List all registered user accounts (`GET /api/auth/users`)
 
 Backend connections represent physical cables or virtual links between devices.
@@ -2058,9 +2058,9 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/` | GET | yes (own only) | own, or all with `all=true` | own, or all with `all=true` |
 | `/api/reservations/calendar` | GET | yes | yes | yes |
 | `/api/reservations/{id}` | GET | yes (owner only) | yes (owner only) | yes (owner only) |
-| `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE | any reservation, PENDING or ACTIVE |
+| `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see |
 | `/api/reservations/{id}` | DELETE | yes (owner only) | any reservation | any reservation |
-| `/api/reservations/{id}/release` | PUT | yes (owner only) | any reservation | any reservation |
+| `/api/reservations/{id}/release` | PUT | yes (owner only) | any reservation, ACTIVE | any reservation, ACTIVE |
 | `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/long-running` | DELETE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/activity` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
@@ -2162,14 +2162,20 @@ three `/api/auth/oidc/` routes (single sign-on, ADR 0016) answer 404 unless
 `AUTH_METHOD=oidc`; they take no
 bearer token, and the callback and the exchange act only for a browser holding the
 one-time cookie the previous step set. `PATCH /api/reservations/{id}`
-is owner-scoped: any authenticated user may call it, but the update only ever applies to
-a reservation the caller owns (404 otherwise), with no admin bypass.
+applies to a reservation the caller owns, and for an admin or superadmin to any user's
+reservation (issue #2164); a regular user who does not own it gets 404. An admin or
+superadmin who adds devices to another user's reservation may add only devices that
+user can see: an added device outside the owner's device-group visibility is refused
+with 403 `The reservation's owner does not have access to one or more of the devices
+being added`, and when the owner's visibility cannot be read the edit is refused with
+503 and nothing changes (RES-PATCH-7).
 
 `GET /api/reservations/` defaults to the caller's own reservations. Admins and
 superadmins may pass `all=true` to list every user's reservations; a non-admin who
 passes `all=true` is rejected with 403 `Only admins can list all reservations` (issue
 #340). The search and filter parameters (`search`, `status`, `purpose_category`,
-`starts_after`, `starts_before`, `ends_after`, `ends_before`, issue #959) only narrow the
+`starts_after`, `starts_before`, `ends_after`, `ends_before`, issue #959, and the
+repeatable exact `id`, issue #2164) only narrow the
 row set the caller may already see: they apply inside the own-reservations scope, or
 inside the admin `all=true` view, never around it, and `all=true` stays admin-only with
 any combination of them. `DELETE /api/reservations/{id}` lets an admin or superadmin cancel any
@@ -2177,9 +2183,9 @@ reservation, not just their own; a non-admin cancelling a reservation they do no
 still gets 404. An admin cancelling a reservation they do not own is recorded in the
 reservation's `cancelled_by` field (an owner self-cancel leaves it null), and emits the
 same `reservation.cancelled` event as an owner self-cancel.
-`PUT /api/reservations/{id}/release` is owner-only for every role: it passes only the
-caller's id, so an admin who does not own the reservation gets 404 (issue #843 mirrors
-this in the UI through `canReleaseAs`).
+`PUT /api/reservations/{id}/release` ends an `ACTIVE` reservation early for its owner,
+and for an admin or superadmin on any user's reservation (issue #2164; the UI's
+`canReleaseAs` matches it); a regular user who does not own it gets 404.
 `PUT` and `DELETE /api/reservations/{id}/long-running` (issue #1943) are owner-only for
 every role too: the holder declares and clears a long-running test, and anyone else, an
 admin or superadmin included, gets the 404 an unknown id gets. Both answer 409 on a

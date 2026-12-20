@@ -2559,15 +2559,17 @@ reservation's fork opens read-only.
 - **TOPO-UIFORK-11.** Live edit reads its reservation by id (`GET /reservations/{id}`,
   owner only, RES-VIEW-1), never by scanning a page of the owner's list; for an admin or
   superadmin a 404 from it is followed by the admin lookup (`GET /reservations/?all=true`
-  searched by the id, RES-VIEW-4), so an admin edits another user's reservation here as
-  its owner does (issue #2164), and a lookup with no row of that id is a failed read;
+  with the exact `id` filter, RES-LIST-16, RES-VIEW-4), so an admin edits another user's
+  reservation here as its owner does (issue #2164), and a lookup with no row of that id
+  is a failed read;
   that read
   supplies the header's purpose (`Editing reservation (<purpose>)`, or
   `As-built (read-only) (<purpose>)` for an archived fork, the purpose in a `<bdi>`
   holding `containedText` of it and carrying `BREAK_ANYWHERE_CLASS`, CONVENTIONS, Toasts,
   issue #1854; a reservation with no purpose, or one not read, adds no parenthesis), the
   `ACTIVE` status that shows Restore, and the current device set the pre-save add unions
-  with the canvas (TOPO-UIFORK-2). Commit stays disabled, reading
+  with the canvas (TOPO-UIFORK-2); the add's PATCH, sent by an admin on another user's
+  reservation, adds only devices the owner can see (`reservations.md`, RES-PATCH-7). Commit stays disabled, reading
   `Loading reservation...`, until the read lands. A failed read keeps it disabled under a
   red line: the 404 a regular user who is not the owner gets reads
   `Only the reservation's owner or an admin can commit from this editor`, and any other failure says
