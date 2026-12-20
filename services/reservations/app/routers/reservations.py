@@ -94,6 +94,7 @@ from app.services.reservation_service import (
     declare_long_running,
     device_holds,
     get_reservation,
+    get_reservation_owned_or_admin,
     judged_devices_or_all_exclusive,
     list_all_reservations,
     list_calendar_reservations,
@@ -972,12 +973,14 @@ async def update_reservation_by_id(
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
-    """Update a reservation (end_time, purpose, device_ids). Owner only, ACTIVE/PENDING only."""
+    """Update a reservation (end_time, purpose, device_ids). The owner, or an admin
+    or superadmin on any owner's reservation (issue #2164, RES-PATCH-2); ACTIVE or
+    PENDING only."""
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
 
     # Non-admin users can only add visible devices
-    if body.device_ids is not None and role not in ("admin", "superadmin"):
+    if body.device_ids is not None and not _is_admin_role(role):
         visible = await _fetch_visible_device_ids(user_id, credentials.credentials)
         if visible is not None:
             invisible = [str(d) for d in body.device_ids if str(d) not in visible]
@@ -994,6 +997,7 @@ async def update_reservation_by_id(
             user_id,
             body,
             token=credentials.credentials,
+            is_admin=_is_admin_role(role),
         )
     except TopologyDeviceNotMember as exc:
         raise HTTPException(
@@ -1031,7 +1035,7 @@ async def cancel_reservation_by_id(
         reservation_id,
         user_id,
         token=credentials.credentials,
-        is_admin=role in ("admin", "superadmin"),
+        is_admin=_is_admin_role(role),
     )
     if not reservation:
         raise HTTPException(status_code=404, detail="Reservation not found")
@@ -1045,9 +1049,16 @@ async def release_reservation_early(
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
+    """End an ACTIVE reservation early. The owner, or an admin or superadmin on any
+    owner's reservation (issue #2164, RES-RELEASE-1); anyone else gets 404."""
     user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
     reservation = await release_reservation(
-        db, reservation_id, user_id, token=credentials.credentials
+        db,
+        reservation_id,
+        user_id,
+        token=credentials.credentials,
+        is_admin=_is_admin_role(role),
     )
     if not reservation:
         raise HTTPException(status_code=404, detail="Reservation not found")
@@ -1217,16 +1228,20 @@ async def _load_owned_or_admin(
 ) -> Reservation | None:
     """Load a reservation for its owner, or for an admin over any owner.
 
-    The same owner-first, admin-fallback idiom cancel_reservation uses for the
-    admin-cancel-any override (issue #340): a non-admin who is not the owner misses
+    The routes' spelling of the ONE owner-or-admin loader,
+    `get_reservation_owned_or_admin` (issue #2164), which the edit, release, and
+    cancel paths in the service call too: a non-admin who is not the owner misses
     the owner-filtered load and gets None (the router maps that to 404, never a 403
     that would leak the reservation's existence).
     """
-    reservation = await get_reservation(db, reservation_id, user_id)
-    if reservation is None and role in ("admin", "superadmin"):
-        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
-        reservation = result.scalar_one_or_none()
-    return reservation
+    return await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=_is_admin_role(role)
+    )
+
+
+def _is_admin_role(role: str | None) -> bool:
+    """Whether a JWT role may act on another user's reservation (issue #2164)."""
+    return role in ("admin", "superadmin")
 
 
 CABLING_UNAVAILABLE = "Cabling service is unavailable"

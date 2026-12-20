@@ -4050,6 +4050,27 @@ async def get_reservation(
     return result.scalar_one_or_none()
 
 
+async def get_reservation_owned_or_admin(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, *, is_admin: bool
+) -> Reservation | None:
+    """Load a reservation for its owner, or for an admin over any owner.
+
+    The ONE answer to "may this caller act on this reservation" for every route that
+    lets an admin act on another user's reservation (issue #2164): the edit (PATCH),
+    the release, the cancel, the fork and wiring routes, the cable far-end names, and
+    the activity read. The owner-filtered load comes first, so an owner's own action
+    is unchanged; only when it misses and the caller is an admin or superadmin is the
+    row loaded by id alone. A caller who is neither misses and gets None, which every
+    route answers with the 404 an unknown id gets, never a 403 that would tell them
+    the reservation exists.
+    """
+    reservation = await get_reservation(db, reservation_id, user_id)
+    if reservation is None and is_admin:
+        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
+        reservation = result.scalar_one_or_none()
+    return reservation
+
+
 async def reservations_by_ids(
     db: AsyncSession, reservation_ids: set[uuid.UUID]
 ) -> dict[uuid.UUID, Reservation]:
@@ -4345,8 +4366,15 @@ async def update_reservation(
     user_id: uuid.UUID,
     data: ReservationUpdate,
     token: str = "",
+    *,
+    is_admin: bool = False,
 ) -> Reservation | None:
     """Update an ACTIVE or PENDING reservation (end_time, purpose, device_ids).
+
+    Caller rule (issue #2164, RES-PATCH-2): the owner, or an admin or superadmin on
+    any owner's reservation, through `get_reservation_owned_or_admin`; anyone else
+    gets None (404). `modified_by` names the caller who acted; the
+    `reservation.updated` event names the owner, who is the one notified.
 
     Hold rule (issues #897, #994): a PENDING row holds nothing, so an edit of it
     writes no inventory status. On an ACTIVE row the device-set change commits
@@ -4367,7 +4395,9 @@ async def update_reservation(
     lock; a purpose-only edit also skips the re-read (its status compare-and-swap
     still takes the row lock).
     """
-    reservation = await get_reservation(db, reservation_id, user_id)
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
 
@@ -4590,7 +4620,10 @@ async def update_reservation(
         {
             "event": "reservation.updated",
             "reservation_id": str(reservation.id),
-            "user_id": str(user_id),
+            # The OWNER, not the acting caller, so notification fan-out reaches the
+            # owner when an admin edits their reservation (issue #2164), as the
+            # cancel event does; on the owner's own edit the two are the same.
+            "user_id": str(reservation.user_id),
             "device_ids": [str(d) for d in reservation.device_ids],
             "added_device_ids": [str(d) for d in added_ids],
             "removed_device_ids": [str(d) for d in removed_ids],
@@ -4876,14 +4909,13 @@ async def cancel_reservation(
     # misses AND the caller is an admin do we fall back to an id-only load, which
     # is the admin-cancel-any override (issue #340). A non-admin cancelling a
     # reservation they do not own still misses here and returns None -> 404.
-    reservation = await get_reservation(db, reservation_id, user_id)
-    admin_override = False
-    if reservation is None and is_admin:
-        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
-        reservation = result.scalar_one_or_none()
-        admin_override = reservation is not None
+    # The load is the ONE owner-or-admin loader (issue #2164).
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
+    admin_override = reservation.user_id != user_id
     # FAILED is terminal here too: a FAILED reservation already released its
     # devices, and those devices may now be held by a newer ACTIVE reservation.
     # Running the release path would flip that newer reservation's devices to
@@ -5001,8 +5033,19 @@ async def release_reservation(
     reservation_id: uuid.UUID,
     user_id: uuid.UUID,
     token: str = "",
+    *,
+    is_admin: bool = False,
 ) -> Reservation | None:
-    reservation = await get_reservation(db, reservation_id, user_id)
+    """End an ACTIVE reservation early as COMPLETED (RES-RELEASE-1 to RES-RELEASE-4).
+
+    The owner, or an admin or superadmin on any owner's reservation (issue #2164),
+    through `get_reservation_owned_or_admin`; anyone else gets None (404).
+    `modified_by` names the caller who acted; the `reservation.completed` event names
+    the owner, as the sweep's completion does.
+    """
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
     if reservation.status != ReservationStatus.ACTIVE:
@@ -5036,7 +5079,9 @@ async def release_reservation(
         {
             "event": "reservation.completed",
             "reservation_id": str(reservation.id),
-            "user_id": str(user_id),
+            # The owner, as on the sweep's completion and on cancel (issue #2164):
+            # an admin's release notifies the owner, not the admin.
+            "user_id": str(reservation.user_id),
             "device_ids": [str(d) for d in reservation.device_ids],
             "topology_id": str(reservation.topology_id) if reservation.topology_id else None,
             "topology_type": reservation.topology_type.value,

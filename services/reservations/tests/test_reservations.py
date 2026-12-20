@@ -4461,10 +4461,11 @@ _ORDER_BODIES = {"visible": [DEVICE_A], "invisible": [DEVICE_A, DEVICE_B]}
 
 def _expected_order_answer(role, body_case, owner, status) -> tuple[int, str | None]:
     """The spec's order for PATCH /{id}: RES-PATCH-7 (non-admin visibility), then
-    RES-PATCH-2 (owner, 404), then RES-PATCH-1 (status, 400)."""
+    RES-PATCH-2 (the caller: the owner, or an admin on any owner's row since issue
+    #2164; anyone else 404), then RES-PATCH-1 (status, 400)."""
     if role not in _ADMIN_ROLES and body_case == "invisible":
         return 403, "You do not have access to one or more requested devices"
-    if owner != "own":
+    if owner == "missing" or (owner == "other" and role not in _ADMIN_ROLES):
         return 404, "Reservation not found"
     if status not in _EDITABLE:
         return 400, f"Cannot update a {status.value} reservation"
@@ -4494,7 +4495,9 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
     the caller's token. Naming only visible devices, the non-admin meets the owner
     check (404 for a missing id or another user's row) and then the status check
     (400 with the status named). An admin or superadmin is never looked up, so the
-    same invisible body meets the owner and status checks instead. Every refusal
+    same invisible body meets the caller and status checks instead: 404 only for a
+    missing id, and on another user's row the status check and then the edit, as on
+    their own (issue #2164). Every refusal
     leaves the stored device set unchanged and never reaches the device fetch.
 
     The issue's eight-row table is the cases `missing`, `other-ACTIVE`, and
