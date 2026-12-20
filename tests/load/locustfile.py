@@ -204,9 +204,15 @@ class ReservationUser(HerdUser):
             params={"all": "true", "limit": 50},
             name="/api/reservations/ [all, start]",
         )
+        # One (reservation, device) pair of each of those reservations, for the read
+        # of a device's cable far ends' names (issue #2141).
+        self._reservation_devices = []
         if resp.status_code == 200:
             items = resp.json()["items"]
             self._activity_ids = [r["id"] for r in items]
+            self._reservation_devices = [
+                (r["id"], r["device_ids"][0]) for r in items if r.get("device_ids")
+            ]
             self._page_topology_ids = sorted(
                 {r["topology_id"] for r in items if r.get("topology_id")}
             )
@@ -260,6 +266,19 @@ class ReservationUser(HerdUser):
             },
             # One stats row, not one per time window (issue #1305).
             name="/api/reservations/availability",
+        )
+
+    @task(1)
+    def read_cable_peer_names(self):
+        """The names of one reservation device's cable far ends (issue #2141,
+        RES-VIEW-9), which the Inventory tab asks for a far end the batch read does not
+        name: a connections read in cabling and a batch name read in inventory."""
+        if not self._reservation_devices:
+            return
+        reservation_id, device_id = random.choice(self._reservation_devices)
+        self._auth_get(
+            f"/api/reservations/{reservation_id}/devices/{device_id}/cable-peer-names",
+            name="/api/reservations/[id]/devices/[id]/cable-peer-names",
         )
 
     @task(1)
