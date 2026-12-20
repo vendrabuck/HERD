@@ -882,3 +882,20 @@ class ReservationActivity(BaseModel):
     long_running_declared_at: datetime | None
     long_running_note: str | None
     scope: str
+
+
+class CablePeerName(BaseModel):
+    """The far end of one of a reservation device's cables, by id and name only."""
+
+    device_id: uuid.UUID
+    name: str
+
+
+class CablePeerNamesResponse(BaseModel):
+    """`GET /{id}/devices/{device_id}/cable-peer-names` (issue #2141, RES-VIEW-9): the
+    names of the devices at the far ends of the device's cables, sorted by id. Nothing
+    else about those devices is answered."""
+
+    reservation_id: uuid.UUID
+    device_id: uuid.UUID
+    peers: list[CablePeerName]

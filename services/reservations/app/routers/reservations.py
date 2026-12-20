@@ -33,6 +33,8 @@ from app.schemas.reservation import (
     AvailabilityResponseWithHolders,
     BusyRun,
     BusyRunWithHolders,
+    CablePeerName,
+    CablePeerNamesResponse,
     ConflictingDevice,
     DeviceAvailability,
     DeviceAvailabilityWithHolders,
@@ -58,6 +60,7 @@ from app.services.activity_service import (
     record_fork_save_activity,
     reservation_activity,
 )
+from app.services.cable_peer_names import fetch_cable_peer_names
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
@@ -1842,6 +1845,54 @@ async def retry_reservation_wiring(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
     return _relay_execution_response(resp)
+
+
+DEVICE_NOT_IN_RESERVATION = "Device not in this reservation"
+
+
+@router.get(
+    "/{reservation_id}/devices/{device_id}/cable-peer-names",
+    response_model=CablePeerNamesResponse,
+)
+async def get_cable_peer_names(
+    reservation_id: uuid.UUID,
+    device_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    """The names of the devices at the far ends of one reservation device's cables
+    (issue #2141, RES-VIEW-9), for the reservation dialog's Inventory tab.
+
+    The owner or any admin, as the wiring status (`_load_owned_or_admin`); anyone else,
+    and an unknown id, gets 404 `Reservation not found`, and a device the reservation
+    does not hold 404 `Device not in this reservation`; allowed for ANY status, like
+    the tab. The far ends are those of the cables the caller's own connections read
+    shows them (the caller's token is forwarded to cabling), and only each one's name
+    is answered, so a switch a regular user may not read is named and nothing else
+    about it is told; their device visibility does not change. Any failure of the two
+    reads is 503 with fixed wording (`cable_peer_names`).
+    """
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    reservation = await _load_owned_or_admin(db, reservation_id, user_id, role)
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    held = {str(d) for d in reservation.device_ids}
+    # The two reads below may wait on cabling and inventory: no pooled database
+    # connection is held while they do (as the wiring status, issue #2139).
+    await db.close()
+    if str(device_id) not in held:
+        raise HTTPException(status_code=404, detail=DEVICE_NOT_IN_RESERVATION)
+    try:
+        peers = await fetch_cable_peer_names(device_id, f"Bearer {credentials.credentials}")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=unavailable_detail(exc))
+    return CablePeerNamesResponse(
+        reservation_id=reservation_id,
+        device_id=device_id,
+        peers=[CablePeerName(device_id=peer, name=name) for peer, name in peers],
+    )
 
 
 class VisibleDevicesUnavailable(Exception):
