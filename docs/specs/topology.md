@@ -2593,7 +2593,8 @@ reservation's fork opens read-only.
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may
   see it (`useDeviceNames` and `reservationDeviceLabel`, RES-VIEW-5: its name; `Loading
-  name` while the read is out; once the read answered without it, `Hidden device` for a
+  name` while the read is out; `Unnamed device` for a name that is empty or only white
+  space; once the read answered without it, `Hidden device` for a
   non-admin and `Unknown device` for an admin; `Unknown device` after a failure; never any
   part of its id, issue #2141), then the holder: for
   a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to

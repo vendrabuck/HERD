@@ -357,6 +357,7 @@ as confirmed under its lock (RES-PATCH-15).
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
+| GET | `/{id}/devices/{device_id}/cable-peer-names` | owner, or any admin | 200 | RES-VIEW-9 |
 | POST | `/{id}/wiring/retry` | owner, or any admin; not `PENDING` or `PENDING_PROVISION` | 200 | RES-FORK-4, RES-FORK-18 |
 | GET | `/admin/purpose-review` | admin | 200 | RES-PURPOSE-9, RES-PURPOSE-14, RES-PURPOSE-15, RES-PURPOSE-17 |
 | POST | `/admin/purpose-review/{id}/accept` | admin | 200 | RES-PURPOSE-10, RES-PURPOSE-14, RES-PURPOSE-17 |
@@ -1461,14 +1462,15 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   nothing again; nothing is asked when the listing names every id. A name that is empty
   or only white space counts as none. Where no name can be had the label is words in
   gray, never any part of the id (`reservationDeviceLabel`): `Loading name` while a read
-  naming it is out; once the batch read answered without it, `Hidden device` for a
+  naming it is out; `Unnamed device` for a device the batch read returned with a name
+  that is empty or only white space (one the caller may read); once the batch read answered without it, `Hidden device` for a
   non-admin (a device they may not see, or one that no longer exists: the batch cannot
   tell them apart) and `Unknown device` for an admin, whose reads hold every device that
   exists; `Unknown device` when the reads failed. No read returns more to a non-admin
   than before: the batch read answers only devices the caller may already read one by
   one. \
   Enforced in: `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`, `LOADING_NAME_LABEL`, `HIDDEN_DEVICE_LABEL`, `DeviceNameState`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`) \
-  Pinned by: `frontend/src/test/hooks/useDeviceNames.test.tsx` (`names from the listing and asks the batch read once for exactly the ids it lacks`, `asks nothing when the listing names every id`, `does not ask again on a new render, a new array, or another order of the same ids`, `waits for the listing before asking the batch read, and is pending meanwhile`, `is pending while the batch read is out, and failed once it fails`, `asks the batch read for every id when the listing fails`, `labels an id the batch read answered without, for a %s, %s`, `takes a given map in place of the listing, and reads no listing`, `asks nothing and is not settled while disabled`, `treats a name of only white space as none, and asks the batch read for it`, `never answers any part of an id as text, in any state`); `frontend/src/test/lib/deviceLabels.test.ts` (`says Hidden device to a non-admin and Unknown device to an admin for an id the batch read answered without`, `says Loading name while a read is out (admin %s)`, `says Unknown device when no name could be had (admin %s)`, `the words are fixed`); `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `says Unknown device to an admin for an id the batch read answered without (one that no longer exists)`, `says Unknown device, not Hidden device and never the id, when the batch read fails`, `says Loading name, never the id, while the batch read is out`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
+  Pinned by: `frontend/src/test/hooks/useDeviceNames.test.tsx` (`names from the listing and asks the batch read once for exactly the ids it lacks`, `asks nothing when the listing names every id`, `does not ask again on a new render, a new array, or another order of the same ids`, `waits for the listing before asking the batch read, and is pending meanwhile`, `is pending while the batch read is out, and failed once it fails`, `asks the batch read for every id when the listing fails`, `labels an id the batch read answered without, for a %s, %s`, `takes a given map in place of the listing, and reads no listing`, `asks nothing and is not settled while disabled`, `treats a name of only white space as none, and asks the batch read for it`, `a %s reads Unnamed device for a device the batch read returns with a name of only white space, never Hidden device`, `never answers any part of an id as text, in any state`); `frontend/src/test/lib/deviceLabels.test.ts` (`says Hidden device to a non-admin and Unknown device to an admin for an id the batch read answered without`, `says Loading name while a read is out (admin %s)`, `says Unknown device when no name could be had (admin %s)`, `says Unnamed device for a device returned with no name (admin %s)`, `the words are fixed`); `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `says Unknown device to an admin for an id the batch read answered without (one that no longer exists)`, `says Unknown device, not Hidden device and never the id, when the batch read fails`, `says Loading name, never the id, while the batch read is out`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
 - **RES-VIEW-6.** Another page opens one reservation's detail dialog on the Reservations
   page by navigating there with the reservation in the history state
   (`openReservationState`); the page reads that state on every navigation (keyed on the
@@ -1498,16 +1500,50 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   server redacted (no `device_id`, TOPO-PATH-9) keeps `Hidden device` and is asked about
   nothing. On the Inventory tab a device row's title comes from that device's own read
   (`GET /inventory/devices/{id}`, which answers every device the caller may read):
-  `Loading name` while it is out, and on a 404 `Hidden device` for a non-admin and
-  `Unknown device` for an admin, `Unknown device` on any other failure. Each expanded
-  row's `Connected To` column names the far end of each cable through the shared source
-  for that row's peers (at most one batch read per expanded row): a peer the caller may
-  read is named, as a link to its device page; a label that is not a name is gray text,
-  not a link. The far end of a DUT's cable is usually a switch the owner may not read,
-  which the batch read does not name, so it reads `Hidden device`; naming it for the
-  owner needs a reservation-scoped answer that does not exist yet. \
-  Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `hopLabel`); `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`ReservationInventoryTab`, `rowNameState`, `PeerCell`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
-  Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names the instance device and the granted switch from one batch read, for the ids the listing lacks only`, `says Unknown device to an admin for an id the batch read answered without`, `says Loading name while the batch read is out and Unknown device when it fails, never the id`, `keeps Hidden device for a hop the server redacted, and asks nothing for it`, `renders a reachable route card with device names and hop count`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_their_granted_switch_and_not_the_one_they_may_not_see`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a %s's row whose device read answers %d reads %s, never the id`, `a row says Loading name while its device read is out`, `names a granted switch from one batch read for the peers the listing lacks, and says Hidden device for one the user may not see`, `an admin's peer that the batch read answered without reads Unknown device`, `says Loading name while the batch read is out, and Unknown device when it fails`, `says Unknown device for each peer when the batch read fails, never the id`, `asks nothing when the listing names every peer`)
+  `Loading name` while it is out, `Unnamed device` for a name that is empty or only white
+  space, and on a 404 `Hidden device` for a non-admin and `Unknown device` for an admin,
+  `Unknown device` on any other failure. Each expanded row's `Connected To` column names
+  the far end of each cable (`cablePeerLabel`): through the shared source for that row's
+  far ends first (at most one batch read per expanded row), where a far end the caller
+  may read is named as a link to its device page; a far end that source answered
+  without, or could not name because its read failed, is named from the
+  reservation-scoped read of RES-VIEW-9, asked once per expanded row and only then, as
+  plain text with no link (its page would not open for the caller): its name;
+  `Unnamed device` for a name that is empty or only white space; `Loading name` while
+  that read is out; `Unknown device` when it answered without that far end (gone
+  since); and when that read failed, the shared source's own label (`Hidden device` for
+  a non-admin, `Unknown device` for an admin or after the batch read failed). A label
+  that is not a name is gray text, never a link, and no part of an id is ever text in
+  the column. \
+  Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `hopLabel`); `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`ReservationInventoryTab`, `rowNameState`, `PeerCell`); `frontend/src/lib/deviceLabels.ts` (`cablePeerLabel`, `CablePeerAnswer`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`); `frontend/src/api/reservations.ts` (`useCablePeerNames`, `fetchCablePeerNames`) \
+  Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names the instance device and the granted switch from one batch read, for the ids the listing lacks only`, `says Unknown device to an admin for an id the batch read answered without`, `says Loading name while the batch read is out and Unknown device when it fails, never the id`, `keeps Hidden device for a hop the server redacted, and asks nothing for it`, `renders a reachable route card with device names and hop count`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a %s's row whose device read answers %d reads %s, never the id`, `a row says Loading name while its device read is out`, `a row whose device read answers a name of only white space reads Unnamed device`, `names a granted switch from the batch read as a link, and the switch the user may not see from the reservation-scoped read as text`, `says Loading name while the reservation-scoped read is out`, `says Hidden device to a regular user when the reservation-scoped read %s, never the id`, `says Unnamed device for a far end whose name is empty or only white space`, `an admin's peer the batch read answered without is named by the scoped read, else Unknown device`, `says Loading name while the batch read is out, and asks the scoped read only once it has answered`, `names every peer from the scoped read when the batch read fails, with no link, never the id`, `says Unknown device for each peer when the batch read and the scoped read both fail`, `asks neither the batch read nor the scoped read when the listing names every peer`, `asks no scoped read when the batch read names every peer`); `frontend/src/test/lib/deviceLabels.test.ts` (`a name the shared source holds wins and links, whatever the scoped read says`, `for a far end the shared source %s, the scoped read decides`, `a far end still loading or returned with no name keeps the shared source's words`, `only a name the viewer may read links to its page`); `frontend/src/test/lint/reservationDeviceNames.test.ts` (`no file but the shared source and the listed ones calls a raw name read`, `no reservation screen cuts a device's id`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
+- **RES-VIEW-9.** `GET /{id}/devices/{device_id}/cable-peer-names` names the devices at
+  the far ends of one reservation device's cables, for the Inventory tab of RES-VIEW-8
+  (issue #2141), by the decision #2139 made for the Wiring tab's switches: the
+  reservation's owner reads the name of a switch they may not otherwise read, and only
+  its name. The owner or any admin, for ANY status (`_load_owned_or_admin`); anyone
+  else, and an unknown reservation, gets 404 `Reservation not found`, and a device the
+  reservation does not hold 404 `Device not in this reservation`, in both cases before
+  any other service is asked. The far ends are read from cabling's `GET /connections`
+  for that device with the CALLER's own token, every page of 500, so they are exactly
+  the far ends the tab's own connections read shows the caller by id (a non-admin sees
+  a cable when either end is visible to them, and cabling fails closed when it cannot
+  tell); a cable with the device on both ends adds nothing, and each far end is asked
+  once. Their names come from inventory's `POST /internal/devices/batch` with the
+  internal token, at most 500 ids a request, of which only `id` and `name` are read. The
+  answer is `{reservation_id, device_id, peers: [{device_id, name}]}`, sorted by
+  `device_id`; a far end inventory does not return (deleted since) is left out, and a
+  name is answered exactly as inventory holds it, white space included. The caller's
+  device visibility does not change: no device route answers them anything new. No
+  pooled database connection is held during the two reads. Any failure is 503 with
+  fixed wording, never the other service's text: a missing internal token (nothing is
+  sent), a transport error (`Failed to contact <service> service: <class>`), a status
+  other than 200 (`cabling GET /connections returned <status>`, `inventory POST
+  /internal/devices/batch returned <status>`), a body that is not the declared shape
+  (`<the same call> answered a body that could not be read`), or both reads not done
+  within 10 seconds (`Cable peer names were not read in time`). \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_cable_peer_names`, `DEVICE_NOT_IN_RESERVATION`); `services/reservations/app/services/cable_peer_names.py` (`fetch_cable_peer_names`, `PEER_NAMES_DEADLINE_SECONDS`, `CONNECTIONS_PAGE_SIZE`, `INVENTORY_BATCH_MAX_IDS`); `services/reservations/app/schemas/reservation.py` (`CablePeerNamesResponse`, `CablePeerName`) \
+  Pinned by: `services/reservations/tests/test_cable_peer_names.py` (`test_the_owner_reads_the_names_of_the_far_ends_and_nothing_else`, `test_answers_for_every_status`, `test_an_admin_reads_anyones`, `test_a_user_who_does_not_own_it_learns_nothing_and_nothing_is_asked`, `test_a_device_the_reservation_does_not_hold_is_404_and_nothing_is_asked`, `test_a_device_with_no_cables_names_nothing_and_asks_inventory_nothing`, `test_a_far_end_inventory_does_not_return_is_left_out_and_a_blank_name_is_kept`, `test_a_loopback_and_a_repeated_far_end_are_asked_once`, `test_every_page_of_cables_is_read_and_names_are_asked_in_batches`, `test_an_empty_page_ends_the_walk_whatever_the_total_says`, `test_an_unusable_answer_is_503_with_fixed_words`, `test_a_transport_failure_is_503_naming_the_service`, `test_no_internal_token_is_503_and_sends_nothing`, `test_reads_not_done_within_the_deadline_are_503`, `test_no_database_connection_is_held_during_the_reads`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`, `test_the_cable_peer_names_read_tells_anyone_else_nothing`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
@@ -2059,8 +2095,10 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-22.** The user interface tells the user why an `ACTIVE` reservation has no
   wiring when its answer carries a `wiring_refusal` (RES-FORK-21): the detail modal and
   its Wiring tab show a notice built from it, never from cabling's text. The Wiring tab
-  says the cause, naming each held port by its device's name (the short id when the name
-  is not known) and only counting `other_ports`, and either, while `retrying`, that HERD
+  says the cause, naming each held port by its device's label from the shared name
+  source of RES-VIEW-5 (its name, or `Loading name`, `Unnamed device`, `Hidden device`,
+  or `Unknown device`, never any part of its id; issue #2141) and only counting
+  `other_ports`, and either, while `retrying`, that HERD
   keeps trying in the background, that when the ports the wiring needs are free HERD
   starts setting it up by itself and the notice goes away, and that the owner has
   nothing to do (no promise of when; issue #2135), or, for a final refusal, that it does
@@ -2070,8 +2108,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   reservation and the Wiring tab does not read the fork; for a final refusal the tab
   reads the fork once each time it opens, which creates it when the cause was fixed
   (RES-FORK-5). Edit topology is disabled, with the reason, while a refusal shows. \
-  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`WiringRefusalNotice`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`WiringRefusalNotice`); `frontend/src/lib/wiringRefusal.ts` (`readWiringRefusal`, `refusalCauseSentences`, `refusalNextSentences`, `WIRING_RETRYING_SENTENCES`) \
-  Pinned by: `frontend/src/test/lib/wiringRefusal.test.ts` (`says HERD tries again while it retries, and the recovery when it does not`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `falls back to the device's short id when its name is not known`, `says the topology uses a device outside the reservation, and the recovery`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
+  Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`WiringRefusalNotice`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`WiringRefusalNotice`); `frontend/src/lib/wiringRefusal.ts` (`readWiringRefusal`, `refusalCauseSentences`, `heldPortsSentence`, `refusalNextSentences`, `WIRING_RETRYING_SENTENCES`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
+  Pinned by: `frontend/src/test/lib/wiringRefusal.test.ts` (`says HERD tries again while it retries, and the recovery when it does not`, `writes the words the lookup gives for a device it cannot name, never the id (issue #2141)`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `names a held port's device the listing lacks through the batch read, and one it answered without in words, never the id (issue #2141)`, `says the topology uses a device outside the reservation, and the recovery`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
 
 - **RES-FORK-23.** The owner is told once per refusal. A refusal record written on a
   reservation (RES-FORK-21) whose reason differs from the one stored (nothing stored, a
@@ -2901,6 +2939,8 @@ sweep, and event delivery never return an error to a caller.
 | 404 | `Reservation not found` | `GET /{id}`, `PATCH /{id}`, release, or either long-running route by anyone but the owner; cancel by a non-owner non-admin; any route on an unknown id; on `PATCH /{id}`, a non-admin naming an invisible device gets the 403 of RES-PATCH-7 instead when the visibility lookup answers | RES-VIEW-1, RES-VIEW-2, RES-PATCH-2, RES-CANCEL-1, RES-RELEASE-1, RES-RELEASE-2, RES-PURPOSE-2, RES-PURPOSE-13, RES-LONGRUN-1 |
 | 404 | `Reservation not found` | a fork or wiring route by anyone but the owner or an admin | RES-FORK-4 |
 | 404 | `Reservation not found` | `GET /{id}/activity` by anyone but the owner or an admin, or on an unknown id | RES-ACTIVITY-8 |
+| 404 | `Reservation not found` | `GET /{id}/devices/{device_id}/cable-peer-names` by anyone but the owner or an admin, or on an unknown id | RES-VIEW-9 |
+| 404 | `Device not in this reservation` | `GET /{id}/devices/{device_id}/cable-peer-names` for a device the reservation does not hold | RES-VIEW-9 |
 | 404 | `Reservation not found` | an internal status lookup or provision result for an unknown id | RES-INTERNAL-2, RES-DYN-6 |
 | 404 | `Reservation not found` | `POST /availability` with an `exclude_reservation_id` the caller may not name (not their own, for a non-admin) or that no reservation has | RES-AVAIL-6 |
 | 404 | `Fork not found` | reading the fork of a non-`ACTIVE` reservation that has none | RES-FORK-5 |
@@ -2957,6 +2997,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse | RES-FORK-18 |
 | 503 | `Cabling fork-create returned <status>` | a lazy fork create was refused or failed | RES-FORK-5, RES-UPSTREAM-1 |
 | 503 | `Failed to contact cabling service: <class>` or the execution equivalent | the upstream of a fork or wiring route is unreachable | RES-FORK-10, RES-FORK-18, RES-UPSTREAM-1 |
+| 503 | `cabling GET /connections returned <status>`, `inventory POST /internal/devices/batch returned <status>`, `<the same call> answered a body that could not be read`, `Failed to contact <cabling or inventory> service: <class>`, `Cable peer names were not read in time`, or `internal_api_token not configured; cable peer names not read` | the reads behind the cable peer names cannot be answered | RES-VIEW-9 |
 | 503 | `internal_api_token not configured; cannot reach cabling forks`, or `...; cannot reach execution` | a fork or wiring route while reservations has no internal token | RES-UPSTREAM-1 |
 | 503 | `A service this request depends on is unavailable` | a create, PATCH, fork, or wiring route caught a `RuntimeError` that no rule words | RES-UPSTREAM-2 |
 
@@ -2991,6 +3032,8 @@ the row's other failures unless the row says otherwise.
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
 | Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read keeps the marker (RES-FORK-16) |
 | Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
+| Out | cabling | `GET /connections?device_id=<id>` (the caller's JWT, paged by 500, 10 s in all with the row below) | the far ends of a reservation device's cables, as the caller sees them | Fail closed: 503, a 200 that cannot be read included (RES-VIEW-9) |
+| Out | inventory | `POST /internal/devices/batch` (internal token, at most 500 ids a request) | the names of those far ends, `id` and `name` only | Fail closed: 503, a 200 that cannot be read included (RES-VIEW-9) |
 | Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
