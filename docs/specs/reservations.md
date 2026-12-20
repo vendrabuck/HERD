@@ -31,7 +31,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Actor | May | May not |
 |---|---|---|
 | User | Create reservations on devices they can see; list, read, edit, cancel, and release their own; set the purpose category on their own; declare and clear a long-running test on their own `PENDING` or `ACTIVE` reservation; read the calendar (filtered to reservations whose every device they can see); read and edit the fork of their own ACTIVE reservation; read the activity through HERD of their own reservation | See, edit, cancel, or release another user's reservation; list all reservations; use the purpose review surface |
-| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); edit, cancel, and release any reservation (issue #2164), adding to another user's only devices its owner can see (RES-PATCH-7); set any reservation's purpose category; read and edit any reservation's fork and wiring, through the API and the user interface; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation through `GET /{id}` (404, RES-VIEW-2; the user interface reads it through the list instead, RES-VIEW-4), declare or clear its long-running test (404, RES-LONGRUN-1), or use the AI Assistant on it (AI-CONV-1) |
+| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); edit, cancel, and release any reservation (issue #2164), adding to a regular user's only devices that user can see (RES-PATCH-7); set any reservation's purpose category; read and edit any reservation's fork and wiring, through the API and the user interface; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation through `GET /{id}` (404, RES-VIEW-2; the user interface reads it through the list instead, RES-VIEW-4), declare or clear its long-running test (404, RES-LONGRUN-1), or use the AI Assistant on it (AI-CONV-1) |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Read a reservation's status, list reservations by device or topology, ask whether a user holds a device now, list a device's current holders, post a provision result (section 7) | Anything through the user-facing routes |
 
@@ -1197,19 +1197,24 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   still refuses an invisible device as not found (400). The calendar, which returns
   rows, fails closed instead (RES-CAL-3). An admin or superadmin who PATCHes another
   user's reservation may add only devices that reservation's OWNER can see (issue
-  #2164): after the caller and status checks, and before any other call, the ids the
-  body adds (those not already on the reservation; a device already on it is not judged
-  again) are judged against the owner's visibility, read from inventory's
+  #2164). After the caller and status checks, and before any other call, when the body
+  adds ids (those not already on the reservation), the owner's role is read first,
+  from auth's `GET /internal/admins` (active admin and superadmin accounts,
+  IAM-INTERNAL-3) with the internal token. An owner on that list sees every device by
+  role, so nothing is judged and their visibility is not read. For any other owner the
+  added ids (a device already on the reservation is not judged again) are judged
+  against the owner's visibility, read from inventory's
   `GET /device-groups/visible-devices` for the owner with the admin's token, the same
-  lookup as above. That lookup answers by the owner's device-group membership, whatever
-  the owner's role. An added device outside it is 403 `The reservation's owner does not
-  have access to one or more of the devices being added`, and nothing changes. The
-  check fails closed: when the owner's visibility cannot be read the PATCH is 503
-  `Could not verify the reservation owner's device access; the reservation was not
-  changed. Retry the request.` and nothing changes. A PATCH that adds no device, and an
-  admin's or superadmin's PATCH of their own reservation, reads no owner visibility. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`update_reservation_by_id`, `_fetch_visible_device_ids`, `_fetch_visible_device_ids_strict`); `services/reservations/app/services/reservation_service.py` (`_fetch_devices`, `update_reservation`, `_judge_added_devices_for_owner`, `AddedDevicesNotVisibleToOwner`, `OwnerVisibilityUnavailable`, `OWNER_CANNOT_SEE_ADDED_DEVICES`, `OWNER_VISIBILITY_UNAVAILABLE`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_non_admin_invisible_device_rejected`, `test_patch_device_ids_precheck_runs_for_a_non_admin_only`, `test_patch_without_device_ids_never_runs_the_visibility_precheck`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device`, `test_admin_add_of_a_device_the_owner_cannot_see_is_403_and_changes_nothing`, `test_admin_add_is_refused_when_any_added_device_is_outside_the_owners_set`, `test_admin_add_when_the_owners_visibility_cannot_be_read_is_503_and_changes_nothing`, `test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility`, `test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_lookup`, `test_update_reservation_with_no_owner_reader_refuses_an_admins_add`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`)
+  lookup as above, which answers by device-group membership. An added device outside
+  it is 403 `The reservation's owner does not have access to one or more of the devices
+  being added`, and nothing changes. The check fails closed: when the owner's role or
+  visibility cannot be read (no internal token, a transport error, a non-200, or a body
+  that is not the declared shape) the PATCH is 503 `Could not verify the reservation
+  owner's device access; the reservation was not changed. Retry the request.` and
+  nothing changes. A PATCH that adds no device, and an admin's or superadmin's PATCH of
+  their own reservation, reads neither the owner's role nor their visibility. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`update_reservation_by_id`, `_fetch_visible_device_ids`, `_fetch_visible_device_ids_strict`); `services/reservations/app/services/reservation_service.py` (`_fetch_devices`, `update_reservation`, `_judge_added_devices_for_owner`, `AddedDevicesNotVisibleToOwner`, `OwnerVisibilityUnavailable`, `OWNER_CANNOT_SEE_ADDED_DEVICES`, `OWNER_VISIBILITY_UNAVAILABLE`, `_owner_is_admin`) \
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_non_admin_invisible_device_rejected`, `test_patch_device_ids_precheck_runs_for_a_non_admin_only`, `test_patch_without_device_ids_never_runs_the_visibility_precheck`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device`, `test_admin_add_of_a_device_the_owner_cannot_see_is_403_and_changes_nothing`, `test_admin_add_is_refused_when_any_added_device_is_outside_the_owners_set`, `test_admin_add_when_the_owners_visibility_cannot_be_read_is_503_and_changes_nothing`, `test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility`, `test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_lookup`, `test_update_reservation_with_no_owner_reader_refuses_an_admins_add`); `services/reservations/tests/test_admin_add_owner_role.py` (`test_a_plain_admin_adds_to_an_admin_owners_reservation_a_device_outside_every_group`, `test_a_regular_owner_is_judged_by_their_groups_after_the_role_read`, `test_an_unreadable_role_refuses_the_add_with_503_and_changes_nothing`, `test_no_internal_token_refuses_the_add_with_503_and_asks_nothing`, `test_no_role_read_when_nothing_is_added_or_the_reservation_is_the_callers`, `test_owner_is_admin_reads_the_list_and_raises_when_it_cannot`, `test_an_admin_owner_is_not_judged_even_when_the_visibility_lookup_is_down`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`, `test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outside_every_group`)
 - **RES-PATCH-8.** On a topology-backed reservation, a device-set change re-runs
   cabling's validation for connectivity and membership with the routing pass skipped
   (`l3=0`). A validation answer that cannot be read is RES-TOPO-6's 503 `Cabling
@@ -2993,7 +2998,7 @@ sweep, and event delivery never return an error to a caller.
 | 400 | the plain-string detail create uses for the same condition | PATCH: missing device, mixed types, unavailable device, unreachable edges | RES-PATCH-6, RES-PATCH-7, RES-PATCH-8, RES-PATCH-9 |
 | 400 | `{"error": "topology_device_not_member", "device_ids": [...]}` | PATCH device set leaves a canvas device unbooked | RES-PATCH-8 |
 | 403 | `You do not have access to one or more requested devices` | a non-admin names an invisible device on create or PATCH; on PATCH before the owner and status checks, so whatever the reservation's owner or status, an unknown id included | RES-CREATE-7, RES-PATCH-7 |
-| 403 | `The reservation's owner does not have access to one or more of the devices being added` | an admin's or superadmin's PATCH of another user's `ACTIVE` or `PENDING` reservation adds a device outside the owner's visibility | RES-PATCH-7 |
+| 403 | `The reservation's owner does not have access to one or more of the devices being added` | an admin's or superadmin's PATCH of another user's `ACTIVE` or `PENDING` reservation, whose owner is a regular user, adds a device outside the owner's visibility | RES-PATCH-7 |
 | 403 | `You do not have access to one or more requested devices` | `POST /availability` by a non-admin naming a device outside their visibility or an id no device has | RES-AVAIL-4 |
 | 403 | `Only admins can list all reservations` | `GET /?all=true` as a non-admin | RES-LIST-1 |
 | 403 | `Only the reservation owner or an admin may set its purpose category` | purpose-category PATCH by a third user | RES-PURPOSE-2 |
@@ -3051,7 +3056,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Failed to contact inventory service while checking the hypervisor of a dynamic template` | the hypervisor check of a dynamic request cannot be answered | RES-DYN-10 |
 | 503 | `Could not verify device visibility; reservations were not returned. Retry the request.` | non-admin calendar while the visibility lookup cannot be answered | RES-CAL-3 |
 | 503 | `Could not verify device visibility; availability was not checked. Retry the request.` | non-admin `POST /availability` while the visibility lookup cannot be answered | RES-AVAIL-4 |
-| 503 | `Could not verify the reservation owner's device access; the reservation was not changed. Retry the request.` | an admin's or superadmin's PATCH that adds a device to another user's reservation while the owner's visibility cannot be read | RES-PATCH-7 |
+| 503 | `Could not verify the reservation owner's device access; the reservation was not changed. Retry the request.` | an admin's or superadmin's PATCH that adds a device to another user's reservation while the owner's role or visibility cannot be read | RES-PATCH-7 |
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
@@ -3084,7 +3089,8 @@ the row's other failures unless the row says otherwise.
 
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
-| Out | inventory | `GET /device-groups/visible-devices` (caller's JWT) | non-admin visibility on create, PATCH, calendar; on an admin's PATCH that adds devices to another user's reservation, the OWNER's visibility | Create and PATCH: the pre-check is skipped, and an invisible device is still refused through the batch fetch below (RES-CREATE-8, RES-PATCH-7). An admin's add for another owner: fail closed, 503 and nothing changed (RES-PATCH-7). Calendar: fail closed, 503 and no rows (RES-CAL-3) |
+| Out | auth | `GET /internal/admins` (internal token, 5 s) | on an admin's PATCH that adds devices to another user's reservation, whether the owner is an admin or superadmin (RES-PATCH-7) | Fail closed: 503 and nothing changed, a 200 that cannot be read and a missing internal token included (RES-PATCH-7) |
+| Out | inventory | `GET /device-groups/visible-devices` (caller's JWT) | non-admin visibility on create, PATCH, calendar; on an admin's PATCH that adds devices to another user's reservation whose owner is a regular user, the OWNER's visibility | Create and PATCH: the pre-check is skipped, and an invisible device is still refused through the batch fetch below (RES-CREATE-8, RES-PATCH-7). An admin's add for another owner: fail closed, 503 and nothing changed (RES-PATCH-7). Calendar: fail closed, 503 and no rows (RES-CAL-3) |
 | Out | inventory | `POST /devices/batch` (caller's JWT) | device existence, visibility, type, exclusivity, status on create and PATCH | Fail closed: 503 on create and on PATCH device changes, a 200 that cannot be read included (RES-CREATE-9, RES-PATCH-6); on a PATCH end-time extension every device is treated as exclusive |
 | Out | inventory | `GET /templates/{id}` (caller's JWT) | dynamic template check | Fail closed: 503, a 200 that cannot be read included (RES-DYN-1) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token) | the hypervisor of a dynamic template | 404: the booking is refused with 422. Anything else that is not a usable 200, a 200 that cannot be read included: fail closed, 503 (RES-DYN-10) |
@@ -3206,8 +3212,8 @@ than an integration test's bound.
 
 - An admin or superadmin may edit, release, and cancel any user's reservation (RES-PATCH-2,
   RES-RELEASE-2, RES-CANCEL-6, issue #2164) but may not read one they do not own by id
-  (RES-VIEW-2), and adds to another user's reservation only devices its owner can see
-  (RES-PATCH-7). Recorded in [ROLES.md](../ROLES.md) (the reservations rows of the
+  (RES-VIEW-2), and adds to a regular user's reservation only devices that user can see;
+  an owner who is an admin or superadmin sees every device (RES-PATCH-7). Recorded in [ROLES.md](../ROLES.md) (the reservations rows of the
   endpoint matrix and the notes under it).
 - The same refusal answers 422 on create and 400 on PATCH (missing device, mixed types,
   unavailable device, unreachable edges, canvas device not booked). ROLES.md records the

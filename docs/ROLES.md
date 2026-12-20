@@ -118,7 +118,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Manually execute driver actions (`POST /api/execution/execute`)
 - Retry failed execution runs (`POST /api/execution/runs/{id}/retry`)
 - Re-drive the pinned release wiring rows of an ended reservation (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`, issue #1199)
-- Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. A device added to another user's reservation must be one that user can see (RES-PATCH-7). The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list with the exact `id` filter.
+- Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. A device added to another user's reservation must be one that user can see; an owner who is an admin or superadmin sees every device (RES-PATCH-7). The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list with the exact `id` filter.
 - List all registered user accounts (`GET /api/auth/users`)
 
 Backend connections represent physical cables or virtual links between devices.
@@ -1675,7 +1675,8 @@ X-Internal-Token: <internal-api-token>
 
 Returns user-ids for users with role admin or superadmin (active accounts only).
 Used by the notifications service to fan out `device.health_transition` events
-to all admins. Internal-token only.
+to all admins, and by reservations to learn whether a reservation's owner is an
+admin when another admin adds devices to it (RES-PATCH-7). Internal-token only.
 
 ### Get a user's groups (internal)
 
@@ -2165,10 +2166,11 @@ one-time cookie the previous step set. `PATCH /api/reservations/{id}`
 applies to a reservation the caller owns, and for an admin or superadmin to any user's
 reservation (issue #2164); a regular user who does not own it gets 404. An admin or
 superadmin who adds devices to another user's reservation may add only devices that
-user can see: an added device outside the owner's device-group visibility is refused
-with 403 `The reservation's owner does not have access to one or more of the devices
-being added`, and when the owner's visibility cannot be read the edit is refused with
-503 and nothing changes (RES-PATCH-7).
+user can see. An owner who is an admin or superadmin sees every device by role, so
+nothing is judged. For an owner who is a regular user, an added device outside their
+device-group visibility is refused with 403 `The reservation's owner does not have
+access to one or more of the devices being added`. When the owner's role or visibility
+cannot be read the edit is refused with 503 and nothing changes (RES-PATCH-7).
 
 `GET /api/reservations/` defaults to the caller's own reservations. Admins and
 superadmins may pass `all=true` to list every user's reservations; a non-admin who
