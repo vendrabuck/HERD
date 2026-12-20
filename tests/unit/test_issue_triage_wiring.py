@@ -20,11 +20,18 @@ What it requires:
   `issue-triage-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}`
   and `cancel-in-progress: true`, so an `issues` run is cancelled only by a newer
   `issues` run for the same issue, and an issue or label event never cancels a
-  scheduled or hand-started run.
+  scheduled or hand-started run. No job sets a `concurrency` of its own (a job-level
+  group could cancel across issues again, or, through a YAML alias of the top-level
+  mapping, read the issue's number a second time). The parsed scan sets the group
+  aside by replacing the top-level mapping, not by changing it in place, so an alias
+  of that mapping anywhere else is scanned with its group.
 - The wait: exactly one `sleep` step, of at least 60 seconds, whose `if:` is exactly
-  `github.event_name == 'issues' || github.event_name == 'label'`, before the listing;
-  with the concurrency above it is what lets a burst of label changes on one issue be
-  judged once.
+  `github.event_name == 'issues' || github.event_name == 'label'`, before the listing
+  in the one job, and short enough that at least 120 seconds of the job's
+  `timeout-minutes` are left after it (refused when seconds + 120 > 60 * minutes), and
+  no step sets a `timeout-minutes` of its own, so an event-started run reaches the
+  listing; with the concurrency above it is what lets a burst of label changes on one
+  issue be judged once.
 - Permissions: the top-level `permissions` is `{}`, and every job's is exactly
   `contents: read` and `issues: read`.
 - Nothing can turn the check off or green on failure: no `continue-on-error`,
@@ -53,7 +60,8 @@ What it requires:
   check, `python3 -I scripts/check_bug_priority_labels.py` with
   `--limit "$ISSUE_LIMIT"` and that same file as its last word; the script exists.
   A shell line `shlex` cannot split is a problem, not a crash.
-- Every job has `runs-on: ubuntu-latest` and an integer `timeout-minutes`.
+- Exactly one job, with `runs-on: ubuntu-latest` and an integer `timeout-minutes`
+  (so the wait, the listing, and the check run in order in one job).
 - Pins: every `uses`, at step level and at job level (a reusable workflow), read from
   the parsed YAML, is `<action>@<40-character commit SHA>` that ci.yml also uses for
   that action; the `uses:` lines read as text carry the same `# v...` comment as
@@ -69,7 +77,12 @@ Limits:
   the step (the runner's environment, an action's output) is not seen.
 - The expression allowlist reads `${{ }}` in parsed strings; a bare `if:` condition is
   read only by the `github.event` and `secrets` scans, by the rule that the listing
-  and check steps carry none, and by the wait's pinned condition.
+  and check steps carry none, and by the wait's pinned condition. So a bare `if:`
+  that reads the whole `github` context without naming `event`, such as
+  `if: contains(toJSON(github), 'x')` on the checkout step, passes; an `if:` reaches
+  no shell.
+- "Exactly one job" counts job keys: a `strategy` matrix on that job, which runs it
+  several times side by side, is not refused (each copy waits, lists, and judges).
 - What `actions/checkout` and gh do is trusted, and a later change to ci.yml's pin is
   what this file must follow.
 - The repository's ruleset is not read: that no required check names this job is a
@@ -108,6 +121,9 @@ CONCURRENCY_GROUP = (
 CONCURRENCY = {"group": CONCURRENCY_GROUP, "cancel-in-progress": True}
 WAIT_IF = "github.event_name == 'issues' || github.event_name == 'label'"
 MIN_WAIT_SECONDS = 60
+# What an event-started run must have left of its job's timeout after the wait, for
+# the checkout, the listing, and the check (each a few seconds on a hosted runner).
+WAIT_HEADROOM_SECONDS = 120
 JOB_PERMISSIONS = {"contents": "read", "issues": "read"}
 LISTING_ENV = {"GH_TOKEN": "${{ github.token }}"}
 CHECKOUT_WITH = {"persist-credentials": False}
@@ -307,6 +323,8 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
     jobs = workflow.get("jobs") or {}
     if not jobs:
         problems.append("the workflow has no job")
+    elif len(jobs) != 1:
+        problems.append(f"the workflow has {len(jobs)} jobs, expected 1")
     for job_name, job in jobs.items():
         if job.get("permissions") != JOB_PERMISSIONS:
             problems.append(
@@ -321,6 +339,8 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
         problems += _forbidden_keys(f"job {job_name}", job)
         if "if" in job:
             problems.append(f"job {job_name} has an `if:`")
+        if "concurrency" in job:
+            problems.append(f"job {job_name} sets a job-level `concurrency`")
         env = job.get("env") or {}
         limit = str(env.get(LIMIT_VARIABLE[1:], ""))
         if set(env) != {LIMIT_VARIABLE[1:]} or not limit.isdigit() or int(limit) < MIN_LIMIT:
@@ -332,10 +352,14 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
     # Untrusted event text, expressions, and secrets. The pinned group, and only it,
     # may read the issue's number: it is set aside from the parsed scan once it is
     # exactly the pinned value, and its one line is the only line the text scan lets
-    # through.
+    # through. The top-level mapping is replaced, not changed in place, so a YAML
+    # alias of it anywhere else (the same object to PyYAML) keeps its group and is
+    # scanned.
     scanned = copy.deepcopy(workflow)
     if isinstance(scanned.get("concurrency"), dict) and group == CONCURRENCY_GROUP:
-        del scanned["concurrency"]["group"]
+        scanned["concurrency"] = {
+            key: value for key, value in scanned["concurrency"].items() if key != "group"
+        }
     strings = list(_strings(scanned))
     if any(_EVENT.search(item) for item in strings):
         problems.append(
@@ -364,7 +388,7 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
     # The steps.
     listings: list[tuple[str, list[str]]] = []
     checks: list[tuple[str, list[str]]] = []
-    waits: list[tuple[str, int, int, object]] = []
+    waits: list[tuple[str, int, int, object, dict]] = []
     listing_steps_at: list[int] = []
     step_at = -1
     for job_name, job in jobs.items():
@@ -372,6 +396,8 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
             step_at += 1
             label = f"job {job_name} step {index} ({step.get('name', '')})"
             problems += _forbidden_keys(label, step)
+            if "timeout-minutes" in step:
+                problems.append(f"{label}: sets a step-level `timeout-minutes`")
             if "uses" in step:
                 if not str(step["uses"]).startswith("actions/checkout@"):
                     problems.append(f"{label}: uses {step['uses']!r}, only actions/checkout")
@@ -411,7 +437,7 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
                 kind = "check"
                 checks.append((label, words))
             elif len(words) == 2 and words[0] == "sleep" and words[1].isdigit():
-                waits.append((label, step_at, int(words[1]), step.get("if")))
+                waits.append((label, step_at, int(words[1]), step.get("if"), job))
             else:
                 problems.append(f"{label}: runs {words}, not sleep, the listing, or the check")
             if kind is not None and "if" in step:
@@ -424,13 +450,20 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
 
     if len(waits) != 1:
         problems.append(f"{len(waits)} wait steps run `sleep`, expected 1")
-    for label, at, seconds, condition in waits:
+    for label, at, seconds, condition, job in waits:
         if seconds < MIN_WAIT_SECONDS:
             problems.append(f"{label}: the wait is {seconds} seconds, at least {MIN_WAIT_SECONDS}")
         if condition != WAIT_IF:
             problems.append(f"{label}: the wait's `if:` is {condition!r}, expected {WAIT_IF!r}")
         if any(at > listing_at for listing_at in listing_steps_at):
             problems.append(f"{label}: the wait comes after the listing")
+        timeout = job.get("timeout-minutes")
+        if isinstance(timeout, int) and not isinstance(timeout, bool):
+            if seconds + WAIT_HEADROOM_SECONDS > 60 * timeout:
+                problems.append(
+                    f"{label}: the wait of {seconds} seconds leaves less than "
+                    f"{WAIT_HEADROOM_SECONDS} seconds of the job's {timeout} minute timeout"
+                )
     if len(listings) != 1:
         problems.append(f"{len(listings)} steps run `gh issue list`, expected 1")
     if len(checks) != 1:
@@ -903,6 +936,52 @@ BROKEN = {
         _text("# Triggers:", "# Triggers: SECRETS.HERD_PAT"),
         "names a secret",
     ),
+    "a job-level concurrency with a fixed group": (
+        _text(
+            "    timeout-minutes: 5\n",
+            "    timeout-minutes: 5\n    concurrency:\n"
+            "      group: issue-triage-all\n      cancel-in-progress: true\n",
+        ),
+        "sets a job-level `concurrency`",
+    ),
+    "the top-level concurrency lent to the job through an alias": (
+        lambda w, t: t.replace("\nconcurrency:\n", "\nconcurrency: &c\n", 1).replace(
+            "    timeout-minutes: 5\n", "    timeout-minutes: 5\n    concurrency: *c\n", 1
+        ),
+        "sets a job-level `concurrency`",
+    ),
+    "the group held under another key and aliased to the top level": (
+        _text(
+            "\nconcurrency:\n" + GROUP_LINE + "  cancel-in-progress: true\n",
+            "\nx-shared: &c\n" + GROUP_LINE + "  cancel-in-progress: true\nconcurrency: *c\n",
+        ),
+        "github.event field",
+    ),
+    "the wait in a job of its own": (
+        lambda w, t: w.__setitem__(
+            "jobs",
+            {
+                "wait": {
+                    **{k: v for k, v in _job(w).items() if k != "steps"},
+                    "steps": [_job(w)["steps"].pop(1)],
+                },
+                **w["jobs"],
+            },
+        ),
+        "the workflow has 2 jobs, expected 1",
+    ),
+    "a wait that leaves too little of the timeout": (
+        _text("run: sleep 60", "run: sleep 181"),
+        "leaves less than 120 seconds",
+    ),
+    "a timeout too short for the wait": (
+        _text("    timeout-minutes: 5\n", "    timeout-minutes: 2\n"),
+        "leaves less than 120 seconds",
+    ),
+    "a step timeout on the wait shorter than its sleep": (
+        _text("        run: sleep 60\n", "        run: sleep 60\n        timeout-minutes: 0\n"),
+        "sets a step-level `timeout-minutes`",
+    ),
     "no wait": (lambda w, t: _job(w)["steps"].pop(1), "0 wait steps"),
     "a short wait": (_text("run: sleep 60", "run: sleep 10"), "the wait is 10 seconds"),
     "a wait on every event": (_text(f"        if: {WAIT_IF}\n", ""), "the wait's `if:`"),
@@ -954,6 +1033,10 @@ HONEST = {
     "a comment edited": _text("# Triggers:", "# Triggers (reviewed):"),
     "cron hour moved": _text('"37 15 * * *"', '"37 17 * * *"'),
     "a longer wait": _text("run: sleep 60", "run: sleep 90"),
+    "the longest wait the timeout allows": _text("run: sleep 60", "run: sleep 180"),
+    "the shortest timeout the wait allows": _text(
+        "    timeout-minutes: 5\n", "    timeout-minutes: 3\n"
+    ),
     "the group in double quotes": _text(GROUP_LINE, f'  group: "{CONCURRENCY_GROUP}"\n'),
     "cancel-in-progress before the group": _text(
         GROUP_LINE + "  cancel-in-progress: true\n",

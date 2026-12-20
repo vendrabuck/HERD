@@ -70,10 +70,9 @@ permissions: {}
 # group reads the whole tracker again, so an older run in the same group still in
 # progress has nothing left to say and is cancelled (a cancelled run is not a
 # failure); runs for different issues are in different groups and never cancel each
-# other. Grouping by event name,
-# not by ref (every trigger here runs on the default branch), keeps an issue or label
-# event from cancelling a scheduled or hand-started run and the red result it may be
-# reporting.
+# other. Grouping by event name, not by ref (every trigger here runs on the default
+# branch), keeps an issue or label event from cancelling a scheduled or hand-started
+# run and the red result it may be reporting.
 concurrency:
   group: issue-triage-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}
   cancel-in-progress: true
