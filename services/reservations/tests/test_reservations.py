@@ -4459,15 +4459,36 @@ _ORDER_TARGETS = [("missing", None)] + [
 _ORDER_BODIES = {"visible": [DEVICE_A], "invisible": [DEVICE_A, DEVICE_B]}
 
 
+def _admin_add_is_judged_for_the_owner(role, body_case, owner, status) -> bool:
+    """RES-PATCH-7's owner rule (issue #2164): an admin's PATCH of another user's
+    editable row that adds a device is judged against the owner's visibility."""
+    return (
+        role in _ADMIN_ROLES
+        and owner == "other"
+        and status in _EDITABLE
+        and body_case == "invisible"
+    )
+
+
 def _expected_order_answer(role, body_case, owner, status) -> tuple[int, str | None]:
     """The spec's order for PATCH /{id}: RES-PATCH-7 (non-admin visibility), then
-    RES-PATCH-2 (owner, 404), then RES-PATCH-1 (status, 400)."""
+    RES-PATCH-2 (the caller: the owner, or an admin on any owner's row since issue
+    #2164; anyone else 404), then RES-PATCH-1 (status, 400), then RES-PATCH-7's
+    owner rule for an admin's add to another user's row (403)."""
     if role not in _ADMIN_ROLES and body_case == "invisible":
         return 403, "You do not have access to one or more requested devices"
-    if owner != "own":
+    if owner == "missing" or (owner == "other" and role not in _ADMIN_ROLES):
         return 404, "Reservation not found"
     if status not in _EDITABLE:
         return 400, f"Cannot update a {status.value} reservation"
+    if _admin_add_is_judged_for_the_owner(role, body_case, owner, status):
+        # The lookup answers {DEVICE_A} for the owner too, so the added DEVICE_B is
+        # one the owner cannot see.
+        return (
+            403,
+            "The reservation's owner does not have access to one or more of the devices "
+            "being added",
+        )
     return 200, None
 
 
@@ -4493,9 +4514,13 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
     status, and the visibility lookup is awaited exactly once, for the caller with
     the caller's token. Naming only visible devices, the non-admin meets the owner
     check (404 for a missing id or another user's row) and then the status check
-    (400 with the status named). An admin or superadmin is never looked up, so the
-    same invisible body meets the owner and status checks instead. Every refusal
-    leaves the stored device set unchanged and never reaches the device fetch.
+    (400 with the status named). An admin or superadmin is not looked up for
+    themselves, so the same invisible body meets the caller and status checks
+    instead: 404 only for a missing id, the edit on their own row, and on another
+    user's editable row the owner's visibility, looked up once for the owner with
+    the admin's token, which refuses the added DEVICE_B with 403 (issue #2164).
+    Every refusal leaves the stored device set unchanged and never reaches the
+    device fetch.
 
     The issue's eight-row table is the cases `missing`, `other-ACTIVE`, and
     `own-COMPLETED` for role `user` with both bodies, plus `other-ACTIVE` and
@@ -4512,18 +4537,27 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
             end_offset=timedelta(hours=5) if future else timedelta(hours=3),
         )
     visible_mock, fetch, validate, statuses = _patch_mocks(visible={DEVICE_A})
+    # The other user is a regular user (RES-PATCH-7 reads the owner's role first).
+    role_read = patch(
+        "app.services.reservation_service._owner_is_admin", new=AsyncMock(return_value=False)
+    )
     try:
         async with _client_as(CALLER_ID, role) as ac:
-            with visible_mock as lookup, fetch as fetch_mock, validate, statuses:
+            with visible_mock as lookup, fetch as fetch_mock, validate, statuses, role_read as rr:
                 resp = await ac.patch(f"/{rid}", json={"device_ids": _ORDER_BODIES[body_case]})
     finally:
         app.dependency_overrides.clear()
 
     code, detail = _expected_order_answer(role, body_case, owner, status)
     assert resp.status_code == code, resp.text
-    if role in _ADMIN_ROLES:
+    if _admin_add_is_judged_for_the_owner(role, body_case, owner, status):
+        rr.assert_awaited_once_with(uuid.UUID(OTHER_USER_ID))
+        lookup.assert_awaited_once_with(uuid.UUID(OTHER_USER_ID), CALLER_TOKEN)
+    elif role in _ADMIN_ROLES:
+        rr.assert_not_awaited()
         lookup.assert_not_awaited()
     else:
+        rr.assert_not_awaited()
         lookup.assert_awaited_once_with(uuid.UUID(CALLER_ID), CALLER_TOKEN)
     stored = None if owner == "missing" else {str(d) for d in (await _stored(rid)).device_ids}
     if code != 200:

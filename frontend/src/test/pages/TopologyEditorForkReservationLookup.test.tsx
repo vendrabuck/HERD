@@ -74,6 +74,7 @@ import { server } from "../mocks/server";
 import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { useAuthStore } from "@/stores/authStore";
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-far";
@@ -278,7 +279,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     expect(traffic.listReads).toBe(0);
   });
 
-  it("a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit", async () => {
+  it("a reservation the caller may not read (404 for a regular user who is not the owner) fails closed and says only the owner or an admin can commit", async () => {
     const traffic = newTraffic();
     server.use(
       ...handlers(traffic, () =>
@@ -290,7 +291,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
 
     // Reloading can never help a non-owner, so the line gives no reload advice.
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "Only the reservation's owner can commit from this editor",
+      "Only the reservation's owner or an admin can commit from this editor",
     );
     expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeDisabled();
     // No purpose to show, and Restore stays hidden without a known ACTIVE status.
@@ -301,7 +302,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     fireEvent.click(screen.getByRole("button", { name: "force commit" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls).toEqual([
-      ["Only the reservation's owner can commit from this editor"],
+      ["Only the reservation's owner or an admin can commit from this editor"],
     ]);
     expect(traffic.calls).toEqual([]);
   });
@@ -364,5 +365,107 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Commit to reservation" }));
     await waitFor(() => expect(traffic.calls).toEqual(["patch", "save", "patch"]));
     expect(new Set(traffic.patches[0].device_ids)).toEqual(new Set(["d-keep", "d-off", "d-new"]));
+  });
+});
+
+// Issue #2164: an admin or superadmin edits another user's reservation from this
+// editor as its owner does. The by-id read answers only the owner, so its 404
+// is followed by the admin lookup (the list with all=true and the exact id filter);
+// a regular user who is not the owner gets the 404 alone and no lookup.
+describe("live edit for an admin on another user's reservation (issue #2164)", () => {
+  afterEach(() => {
+    useAuthStore.setState({ user: null });
+  });
+
+  function adminHandlers(traffic: Traffic, lookups: string[]) {
+    return [
+      http.get("/api/reservations/", ({ request }) => {
+        traffic.listReads += 1;
+        lookups.push(new URL(request.url).search);
+        return HttpResponse.json({ items: [RESERVATION], total: 1, skip: 0, limit: 5 });
+      }),
+    ];
+  }
+
+  it.each(["admin", "superadmin"])(
+    "an %s reads the reservation through the admin lookup, sees Restore, and commits the union",
+    async (role) => {
+      useAuthStore.setState({
+        user: { id: "admin-1", role, username: "boss", email: "boss@example.com" } as never,
+      });
+      const traffic = newTraffic();
+      const lookups: string[] = [];
+      // The lookup's handler first: MSW answers with the first match.
+      server.use(
+        ...adminHandlers(traffic, lookups),
+        ...handlers(traffic, () =>
+          HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+        ),
+      );
+      renderPage();
+      await canvasLoaded();
+
+      expect(await screen.findByText(chip("Editing reservation (past the first page)"))).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(lookups).toHaveLength(1);
+      const params = new URLSearchParams(lookups[0]);
+      expect(params.get("all")).toBe("true");
+      expect(params.getAll("id")).toEqual([RES_ID]);
+      expect(params.get("search")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "History" }));
+      expect(screen.getByRole("button", { name: "Restore" })).toBeInTheDocument();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Commit to reservation" }));
+      await waitFor(() => expect(traffic.calls).toEqual(["patch", "save", "patch"]));
+      expect(new Set(traffic.patches[0].device_ids)).toEqual(new Set(["d-keep", "d-off", "d-new"]));
+      expect(new Set(traffic.patches[1].device_ids)).toEqual(new Set(["d-keep", "d-new"]));
+    },
+  );
+
+  it("a regular user who is not the owner makes no lookup and cannot commit", async () => {
+    useAuthStore.setState({
+      user: { id: "user-9", role: "user", username: "other", email: "other@example.com" } as never,
+    });
+    const traffic = newTraffic();
+    const lookups: string[] = [];
+    server.use(
+      ...adminHandlers(traffic, lookups),
+      ...handlers(traffic, () =>
+        HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+      ),
+    );
+    renderPage();
+    await canvasLoaded();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Only the reservation's owner or an admin can commit from this editor",
+    );
+    expect(lookups).toEqual([]);
+    expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "force commit" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(traffic.calls).toEqual([]);
+  });
+
+  it("an admin's lookup that finds no such reservation fails closed with the reload advice", async () => {
+    useAuthStore.setState({
+      user: { id: "admin-1", role: "admin", username: "boss", email: "boss@example.com" } as never,
+    });
+    const traffic = newTraffic();
+    server.use(
+      http.get("/api/reservations/", () =>
+        HttpResponse.json({ items: [{ ...RESERVATION, id: `${RES_ID}-other` }], total: 1, skip: 0, limit: 5 }),
+      ),
+      ...handlers(traffic, () =>
+        HttpResponse.json({ detail: "Reservation not found" }, { status: 404 }),
+      ),
+    );
+    renderPage();
+    await canvasLoaded();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not load this reservation, so committing is disabled. Reload the page to try again.",
+    );
+    expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeDisabled();
+    expect(traffic.calls).toEqual([]);
   });
 });

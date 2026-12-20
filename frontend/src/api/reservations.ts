@@ -7,7 +7,7 @@ import {
   keepPreviousData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { CanceledError } from "axios";
+import { CanceledError, isAxiosError } from "axios";
 import toast from "react-hot-toast";
 import type {
   AvailabilityRequest,
@@ -42,6 +42,7 @@ import type {
 } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import type { ReservationReadMode } from "@/lib/reservationStatus";
 import apiClient, { withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
@@ -175,9 +176,14 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * `reservationInFlightSince`), every `STATUS_POLL_INTERVAL_MS` and every
  * `STATUS_POLL_SLOW_INTERVAL_MS` once that transition is older than
  * `STATUS_POLL_STALE_THRESHOLD_MS`; the detail modal asks for that, the
- * topology editor does not. The route answers only the owner (an admin gets
- * 404 on anyone else's), so the detail modal passes a null id, and makes no
- * request, for a reservation the caller does not own.
+ * topology editor does not. `GET /reservations/{id}` answers only the owner,
+ * every role included, so with `readMode: "admin"` (an admin or superadmin,
+ * `reservationReadAs`) a 404 from it is followed by the admin lookup,
+ * `fetchAnyReservation`, under the same key (issue #2164,
+ * `fetchReservationAsAdmin`), and with `readMode: "admin-lookup"` (an admin on a
+ * reservation known to be another user's) the admin lookup alone is sent. Every
+ * mode answers the same stored row, so the key is shared. The detail modal
+ * passes a null id, and makes no request, when no read would answer the caller.
  *
  * A wiring refusal the server retries (`wiring_refusal.retrying`) keeps the
  * polling going too (`reservationDetailInFlightSince`), dated from its
@@ -185,17 +191,49 @@ export function useCalendarReservations(params: CalendarQueryParams) {
  * showed, the fork now exists, so the Wiring tab's rows are read again; the
  * tab's fork read, held while the refusal showed, starts on its own.
  */
+/** Thrown by the admin read of one reservation when no reservation has the id. */
+export const RESERVATION_NOT_FOUND_TEXT = "Reservation not found";
+
 /**
- * Any user's reservation by id, for an admin (`GET /reservations/?all=true`,
- * whose search matches a reservation whose id starts with the term). The one
- * reservation `GET /reservations/{id}` would not give an admin, since that
- * route answers its owner only. Null when no reservation has the id.
+ * Any user's reservation by id, for an admin (`GET /reservations/?all=true` with
+ * the exact `id` filter, RES-LIST-16, which keeps only the row with that id). The
+ * one reservation `GET /reservations/{id}` would not give an admin, since that
+ * route answers its owner only. Only a returned row whose id is the one asked for
+ * is the answer; null when there is none.
  */
 async function fetchAnyReservation(id: string): Promise<Reservation | null> {
-  const params = new URLSearchParams({ skip: "0", limit: "5", all: "true", search: id });
+  const params = new URLSearchParams({ skip: "0", limit: "1", all: "true", id });
   const resp = await apiClient.get<PaginatedResponse<Reservation>>("/reservations/", { params });
   return resp.data.items.find((r) => r.id === id) ?? null;
 }
+
+/** The admin lookup alone (`readMode: "admin-lookup"`): no row with the id is an error. */
+async function fetchOtherUsersReservationAsAdmin(id: string): Promise<Reservation> {
+  const reservation = await fetchAnyReservation(id);
+  if (!reservation) throw new Error(RESERVATION_NOT_FOUND_TEXT);
+  return reservation;
+}
+
+/**
+ * One reservation for an admin or superadmin (issue #2164): the by-id read
+ * first, which answers their own unchanged, and on its 404 the admin lookup,
+ * which answers them whoever owns it. A lookup that finds nothing is an error,
+ * as the by-id read's 404 is.
+ */
+async function fetchReservationAsAdmin(id: string): Promise<Reservation> {
+  try {
+    return await fetchReservation(id);
+  } catch (err) {
+    if (!(isAxiosError(err) && err.response?.status === 404)) throw err;
+  }
+  return fetchOtherUsersReservationAsAdmin(id);
+}
+
+const READ_BY_MODE: Record<ReservationReadMode, (id: string) => Promise<Reservation>> = {
+  owner: fetchReservation,
+  admin: fetchReservationAsAdmin,
+  "admin-lookup": fetchOtherUsersReservationAsAdmin,
+};
 
 const adminLookup = (id: string) => ({
   queryKey: ["reservations", "admin-lookup", id],
@@ -233,12 +271,13 @@ export async function readAdminReservationsByIds(
 
 export function useReservation(
   id: string | null | undefined,
-  options?: { pollWhileInFlight?: boolean },
+  options?: { pollWhileInFlight?: boolean; readMode?: ReservationReadMode },
 ) {
   const queryClient = useQueryClient();
+  const readMode = options?.readMode ?? "owner";
   const query = useQuery({
     queryKey: ["reservations", id ?? ""],
-    queryFn: () => fetchReservation(id!),
+    queryFn: () => READ_BY_MODE[readMode](id!),
     enabled: !!id,
     refetchInterval: options?.pollWhileInFlight
       ? pollWhileInFlight((reservation: Reservation) => reservationDetailInFlightSince(reservation))

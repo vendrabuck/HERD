@@ -2859,8 +2859,9 @@ reservations' proxy.
 - **WIRE-STATUS-9.** While the tab is open it re-reads the status every 4 seconds as long
   as wiring is in flight, and stops once it is not and after a failed read (issue #1331).
   Wiring is in flight when the reservation is (`reservations.md`, RES-LIST-13), judged
-  only on the detail modal's live by-id read, which the modal makes for the owner alone
-  (`reservations.md`, RES-VIEW-4; for anyone else the reservation never counts), when a
+  only on the detail modal's live read, which the modal makes for the owner and for an
+  admin or superadmin (`reservations.md`, RES-VIEW-4, issue #2164; for a regular user who
+  does not own it the reservation never counts), when a
   row's status is not `ACTIVE`, `RELEASED`, or `FAILED` (a status this build does not
   know polls), or, on wiring that is not frozen, when the newest version of the fork,
   read once for an `ACTIVE` reservation with a topology and only by its owner or an

@@ -1,4 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
+import { AxiosError, AxiosHeaders } from "axios";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CanvasData } from "@/types/topology.types";
@@ -358,6 +359,75 @@ describe("useForkAutosave", () => {
       });
       expect(result.current.status).toBe("error");
       expect(onDraftValidated).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a draft the server refuses with 403 (RES-FORK-4)", () => {
+    const OWNER_TEXT =
+      "The reservation's owner does not have access to one or more of the devices being added";
+
+    function answered(status: number, detail: unknown): AxiosError {
+      const config = { headers: new AxiosHeaders() };
+      return new AxiosError("refused", "ERR_BAD_REQUEST", config, null, {
+        status,
+        statusText: "",
+        headers: {},
+        config,
+        data: { detail },
+      });
+    }
+
+    function render() {
+      return renderHook(
+        (props: { canvas: CanvasData }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+        { initialProps: { canvas: canvasWith("a") } },
+      );
+    }
+
+    it("holds the server's sentence for the refused canvas and sends no second PUT", async () => {
+      putForkCanvasMock.mockRejectedValueOnce(answered(403, OWNER_TEXT));
+      const { result, rerender } = render();
+      rerender({ canvas: canvasWith("hidden-device") });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.status).toBe("error");
+      expect(result.current.refusal).toBe(OWNER_TEXT);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+      expect(result.current.refusal).toBe(OWNER_TEXT);
+    });
+
+    it("drops the sentence once the canvas changes, and a return to the stored draft is saved", async () => {
+      putForkCanvasMock.mockRejectedValueOnce(answered(403, OWNER_TEXT));
+      const { result, rerender } = render();
+      rerender({ canvas: canvasWith("hidden-device") });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.refusal).toBe(OWNER_TEXT);
+      // The refused device removed: the canvas is the stored draft again.
+      rerender({ canvas: canvasWith("a") });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.refusal).toBeNull();
+      expect(result.current.status).toBe("saved");
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("names no refusal for a failure that is not a 403", async () => {
+      putForkCanvasMock.mockRejectedValueOnce(answered(503, "Could not verify"));
+      const { result, rerender } = render();
+      rerender({ canvas: canvasWith("b") });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.status).toBe("error");
+      expect(result.current.refusal).toBeNull();
     });
   });
 });

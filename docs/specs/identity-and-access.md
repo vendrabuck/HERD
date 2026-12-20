@@ -433,7 +433,7 @@ None. Neither service publishes or consumes a NATS event.
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| GET | `/internal/admins` (auth) | `X-Internal-Token` | notifications (health fan-out) | list of user ids | IAM-INTERNAL-2, IAM-INTERNAL-3 |
+| GET | `/internal/admins` (auth) | `X-Internal-Token` | notifications (health fan-out); reservations (whether a reservation's owner is an admin, `reservations.md`) | list of user ids | IAM-INTERNAL-2, IAM-INTERNAL-3 |
 | GET | `/internal/users/{user_id}/contact` (auth) | `X-Internal-Token` | notifications (outbound channels) | `{user_id, email, username}`; `email` is the contact email when set, else the login email | IAM-INTERNAL-2, IAM-INTERNAL-4 |
 | GET | `/internal/users/{user_id}/groups` (auth) | `X-Internal-Token` | acl (`POST /internal/check`) | list of groups, same shape as `GET /groups/user/{user_id}` | IAM-INTERNAL-2, IAM-INTERNAL-5 |
 | POST | `/internal/check` (acl) | `X-Internal-Token` | inventory (scheduled apply re-check, through `herd_common`) | `{allowed, grants}` | IAM-INTERNAL-2, IAM-ACL-12 |

@@ -5,6 +5,7 @@ import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import { extensionAvailabilityRequest } from "@/lib/availability";
+import { canEditAs } from "@/lib/reservationStatus";
 import type { Reservation } from "@/types/reservation.types";
 import { WindowAvailability } from "./WindowAvailability";
 
@@ -40,8 +41,8 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
     [editing, reservation, endTime],
   );
 
-  const isOwner = user?.id === reservation.user_id;
-  const canEdit = isOwner && (reservation.status === "ACTIVE" || reservation.status === "PENDING");
+  // The owner or an admin, while PENDING or ACTIVE (issue #2164, RES-PATCH-2).
+  const canEdit = canEditAs(reservation, user);
 
   const handleSave = async () => {
     const data: Record<string, string> = {};

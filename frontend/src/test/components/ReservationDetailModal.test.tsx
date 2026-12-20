@@ -271,11 +271,11 @@ describe("ReservationDetailModal", () => {
     expect(screen.getByTestId("edit-devices-modal")).toBeInTheDocument();
   });
 
-  // Cancel follows the backend's cancel rule (owner or admin, issue #340);
-  // Release follows its release rule (owner only). Issue #843.
-  it("offers an admin Cancel but not Release on another user's reservation", () => {
+  // Cancel and Release follow the backend's rule: the owner or an admin (issue
+  // #340 for cancel, issue #2164 for release). Issue #843.
+  it("offers an admin Cancel and Release on another user's reservation", () => {
     renderModal({ user_id: "someone-else" });
-    expect(screen.queryByRole("button", { name: "Release", hidden: true })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel", hidden: true })).toBeInTheDocument();
   });
 
@@ -475,8 +475,8 @@ describe("ReservationDetailModal fork navigation", () => {
 // In these the caller (user-1) owns RESERVATION, so the modal reads it by id;
 // the by-id route answers only the owner (RES-VIEW-1, RES-VIEW-2).
 describe("ReservationDetailModal live status (issue #1331)", () => {
-  it.each(["admin", "user"])("a viewer (%s) who does not own the reservation sends no by-id read", async (role) => {
-    setCallerRole(role);
+  it("a regular user who does not own the reservation sends no read", async () => {
+    setCallerRole("user");
     let asked = 0;
     server.use(
       http.get("/api/reservations/res-1", () => {
@@ -493,16 +493,88 @@ describe("ReservationDetailModal live status (issue #1331)", () => {
     expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
   });
 
-  it("the owner's modal does send the by-id read (the twin of the case above)", async () => {
-    let asked = 0;
+  // Issue #2164: an admin's edit starts from the stored row. The by-id read
+  // answers only the owner, so for a row the dialog knows to be another user's
+  // an admin sends the admin lookup alone (the list with all=true and the exact
+  // id filter, RES-VIEW-4), and never the by-id read that would answer 404.
+  function countReads(stored: Reservation, byIdStatus = 404) {
+    const asked = { byId: 0, lookup: [] as string[] };
     server.use(
       http.get("/api/reservations/res-1", () => {
-        asked += 1;
-        return HttpResponse.json({ ...RESERVATION, status: "ACTIVE" });
+        asked.byId += 1;
+        return byIdStatus === 200
+          ? HttpResponse.json(stored)
+          : HttpResponse.json({ detail: "Reservation not found" }, { status: byIdStatus });
+      }),
+      http.get("/api/reservations/", ({ request }) => {
+        asked.lookup.push(new URL(request.url).search);
+        return HttpResponse.json({ items: [stored], total: 1, skip: 0, limit: 1 });
       }),
     );
+    return asked;
+  }
+
+  async function settle() {
+    // Long enough for every mounted query to have sent its request.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+  }
+
+  it.each(["admin", "superadmin"])(
+    "an %s who does not own the reservation reads it through the admin lookup alone and shows it",
+    async (role) => {
+      setCallerRole(role);
+      const stored = { ...RESERVATION, user_id: "someone-else", status: "ACTIVE" as const };
+      const asked = countReads(stored);
+      renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
+      expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+      await settle();
+      expect(asked.byId).toBe(0);
+      expect(asked.lookup).toHaveLength(1);
+      const params = new URLSearchParams(asked.lookup[0]);
+      expect(params.get("all")).toBe("true");
+      expect(params.getAll("id")).toEqual(["res-1"]);
+      expect(params.get("search")).toBeNull();
+      // The status the read answered gates the actions: Release opens up.
+      expect(screen.getByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
+    },
+  );
+
+  it.each(["admin", "superadmin"])(
+    "an %s's lookup that answers another reservation is not shown: the snapshot stays",
+    async (role) => {
+      setCallerRole(role);
+      // A server that ignored the id filter would answer its first row.
+      const asked = countReads({ ...RESERVATION, id: "res-other", status: "ACTIVE" });
+      renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
+      await settle();
+      expect(asked.lookup).toHaveLength(1);
+      expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+      expect(screen.queryByText("ACTIVE")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["admin", "superadmin"])(
+    "an %s's own reservation is read by id alone, with no lookup",
+    async (role) => {
+      setCallerRole(role);
+      const asked = countReads({ ...RESERVATION, status: "ACTIVE" }, 200);
+      renderModal({ status: "PENDING_PROVISION" });
+      expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+      await settle();
+      expect(asked.byId).toBe(1);
+      expect(asked.lookup).toHaveLength(0);
+    },
+  );
+
+  it("the owner's modal sends the by-id read alone (the twin of the cases above)", async () => {
+    const asked = countReads({ ...RESERVATION, status: "ACTIVE" }, 200);
     renderModal({ status: "PENDING_PROVISION" });
-    await waitFor(() => expect(asked).toBe(1));
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    await settle();
+    expect(asked.byId).toBe(1);
+    expect(asked.lookup).toHaveLength(0);
   });
 
   it("shows the reservation read by id over the clicked row's snapshot", async () => {
@@ -589,6 +661,8 @@ describe("ReservationDetailModal Wiring tab polling (issue #1331)", () => {
   }
 
   it("does not poll the rows on a frozen copy for a viewer who does not own it", async () => {
+    // A regular user: an admin reads the reservation (RES-VIEW-4, issue #2164).
+    setCallerRole("user");
     const wiring = serveWiring();
     renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
     fireEvent.click(screen.getByRole("button", { name: "Wiring", hidden: true }));
@@ -811,7 +885,8 @@ describe("ReservationDetailModal wiring refusal", () => {
     expect(asked).toBe(1);
   });
 
-  it("does not poll on a snapshot for a viewer who does not own the reservation", async () => {
+  it("does not poll on a snapshot for a regular user who does not own the reservation", async () => {
+    setCallerRole("user");
     let asked = 0;
     server.use(
       http.get("/api/reservations/res-1", () => {

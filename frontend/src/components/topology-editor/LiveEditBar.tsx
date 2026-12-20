@@ -1,10 +1,12 @@
+import { NOT_OWNER_COMMIT_TEXT } from "@/lib/reservationStatus";
 import type { ForkAutosaveStatus } from "@/hooks/useForkAutosave";
 
 /**
  * The editor's read of the reservation itself (issue #1319). "loaded" whenever
  * a copy is held, even when a later background refetch failed; "not-owner" is
  * the read's 404, which `GET /reservations/{id}` answers to anyone but the
- * owner (RES-VIEW-1); "failed" is any other failure.
+ * owner (RES-VIEW-1); an admin reads through the admin lookup instead and never
+ * meets it (issue #2164); "failed" is any other failure.
  */
 export type LiveEditReservationStatus = "loading" | "loaded" | "failed" | "not-owner";
 
@@ -28,6 +30,8 @@ interface LiveEditBarProps {
   // disabled until it is "loaded", and a failed read says why in red.
   reservationStatus: LiveEditReservationStatus;
   autosaveStatus?: ForkAutosaveStatus;
+  // The server's sentence for a refused draft (useForkAutosave's `refusal`).
+  autosaveRefusal?: string | null;
   onCommit: () => void;
   onCancel: () => void;
 }
@@ -55,6 +59,7 @@ export function LiveEditBar({
   forkLoaded,
   reservationStatus,
   autosaveStatus,
+  autosaveRefusal = null,
   onCommit,
   onCancel,
 }: LiveEditBarProps) {
@@ -94,6 +99,12 @@ export function LiveEditBar({
             Edits autosave as drafts; committing saves a fork version and
             leaves the master topology untouched.
           </p>
+          {autosaveRefusal && (
+            <p className="text-xs text-red-600 mt-1" role="alert">
+              Draft not saved: {autosaveRefusal.replace(/\.$/, "")}. Remove the devices the
+              owner cannot see from the canvas to save the draft.
+            </p>
+          )}
           {blocked && (
             <p className="text-xs text-red-600 mt-1">
               {invalidEdgeCount} edge{invalidEdgeCount !== 1 ? "s" : ""} have no
@@ -102,7 +113,7 @@ export function LiveEditBar({
           )}
           {reservationStatus === "not-owner" && (
             <p className="text-xs text-red-600 mt-1" role="alert">
-              Only the reservation&apos;s owner can commit from this editor
+              {NOT_OWNER_COMMIT_TEXT}
             </p>
           )}
           {reservationStatus === "failed" && (

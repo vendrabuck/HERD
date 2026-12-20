@@ -18,11 +18,16 @@ import { useAuthStore } from "@/stores/authStore";
 import { errorDetail, purposeClassifyRefusal } from "@/lib/errors";
 import { isAdminRole } from "@/lib/roles";
 import {
+  actsOnReservationAs,
   canCancelAs,
   canClassifyPurpose,
   canDeclareLongRunningAs,
+  canEditAs,
+  canEditForkAs,
   canReadCablePeerNamesAs,
   canReleaseAs,
+  canViewAsBuiltAs,
+  reservationReadAs,
 } from "@/lib/reservationStatus";
 import {
   PURPOSE_CLASSIFY_ALREADY_SUGGESTED_MESSAGE,
@@ -92,14 +97,18 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // it arrives, refreshed every few seconds while a transition is in flight
   // (PENDING_PROVISION, or a window boundary the expiration sweep has yet to
   // act on), so the status badge and the actions it gates follow provisioning.
-  // Until the read answers, or when it fails, the snapshot shows. The by-id
-  // read answers only the owner (RES-VIEW-1, RES-VIEW-2; an admin gets 404 on
-  // anyone else's), so it is sent only when the caller owns the clicked row;
-  // anyone else sees the snapshot, which does not refresh.
+  // Until the read answers, or when it fails, the snapshot shows. The owner,
+  // an admin or superadmin included, reads it by id; an admin or superadmin
+  // reads another user's reservation through the admin lookup, since the by-id
+  // read answers only the owner (RES-VIEW-1, RES-VIEW-2), so an admin's edit
+  // starts from the stored row too (issue #2164). A regular user
+  // who does not own the clicked row (a calendar block) sends no read and sees
+  // the snapshot, which does not refresh (`reservationReadAs`).
   const user = useAuthStore((s) => s.user);
-  const ownsSnapshot = !!snapshot && !!user && user.id === snapshot.user_id;
-  const { data: live } = useReservation(ownsSnapshot ? snapshot.id : null, {
+  const readMode = snapshot ? reservationReadAs(user, snapshot) : null;
+  const { data: live } = useReservation(readMode ? snapshot?.id : null, {
     pollWhileInFlight: true,
+    readMode: readMode ?? undefined,
   });
   const statusLive = !!snapshot && live?.id === snapshot.id;
   const reservation = snapshot && statusLive ? live : snapshot;
@@ -176,9 +185,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const templateNames = new Map((dynamicTemplates ?? []).map((t) => [t.id, t.name]));
 
   const isOwner = user?.id === reservation.user_id;
-  const canEditPurposeCategory = isOwner || isAdminRole(user?.role);
-  // GET /{id}/activity answers the owner or an admin only (RES-ACTIVITY-8).
-  const canViewActivity = isOwner || isAdminRole(user?.role);
+  // The owner or an admin (`actsOnReservationAs`, issue #2164): the category
+  // PATCH (RES-PURPOSE-2) and GET /{id}/activity (RES-ACTIVITY-8) both answer
+  // exactly these callers.
+  const canEditPurposeCategory = actsOnReservationAs(reservation, user);
+  const canViewActivity = actsOnReservationAs(reservation, user);
   const handlePurposeCategoryChange = async (value: string) => {
     const next = value === "" ? null : value;
     const previous = localPurposeCategory;
@@ -238,22 +249,20 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
       if (done) onClose();
     });
   };
-  const canEdit = isOwner && (reservation.status === "ACTIVE" || reservation.status === "PENDING");
-  // The fork is editable only while the reservation is ACTIVE (ADR 0006); after
-  // it ends the fork is the frozen, read-only as-built record. A fork exists only
-  // once the reservation has activated, so a still-PENDING reservation has no fork
-  // view to open yet.
-  const isEnded =
-    reservation.status === "COMPLETED" ||
-    reservation.status === "CANCELLED" ||
-    reservation.status === "FAILED";
-  const canEditFork = isOwner && reservation.status === "ACTIVE" && !!reservation.topology_id;
+  // Edit Resources, Edit topology, and View as-built show for the owner or an
+  // admin (issue #2164), each in its own statuses (`canEditAs`, `canEditForkAs`,
+  // `canViewAsBuiltAs`). The fork is editable only while the reservation is
+  // ACTIVE (ADR 0006); after it ends the fork is the frozen, read-only as-built
+  // record. A fork exists only once the reservation has activated, so a
+  // still-PENDING reservation has no fork view to open yet.
+  const canEdit = canEditAs(reservation, user);
+  const canEditFork = canEditForkAs(reservation, user);
   // An ACTIVE reservation whose wiring cabling refused has no fork: the
   // editor's fork read would ask cabling to create it, be refused, and leave
   // the editor unable to load. So Edit topology is disabled, with the reason,
   // until the refusal clears (the live read polls while the server retries).
   const wiringRefusal = shownWiringRefusal(reservation);
-  const canViewAsBuilt = isOwner && isEnded && !!reservation.topology_id;
+  const canViewAsBuilt = canViewAsBuiltAs(reservation, user);
 
   // Both open the reservation's fork view (ADR 0006 Decision 6): the editor loads
   // the fork through GET /reservations/{id}/fork, not the parent topology_id, so

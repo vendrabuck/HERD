@@ -1,9 +1,16 @@
 import {
+  actsOnReservationAs,
   canCancel,
+  canCancelAs,
   canClassifyPurpose,
   canDeclareLongRunningAs,
+  canEditAs,
+  canEditForkAs,
   canReadCablePeerNamesAs,
   canRelease,
+  canReleaseAs,
+  canViewAsBuiltAs,
+  reservationReadAs,
 } from "@/lib/reservationStatus";
 import { RESERVATION_STATUSES } from "@/lib/reservationFilters";
 import type { PurposeClassification, ReservationStatus } from "@/types/reservation.types";
@@ -132,4 +139,81 @@ describe("canReadCablePeerNamesAs", () => {
       expect(canReadCablePeerNamesAs(reservation, null)).toBe(false);
     },
   );
+});
+
+// Issue #2164: who may change a reservation. Every helper below is the caller
+// rule (the owner, or an admin or superadmin whoever owns it) and its own status
+// gate, matching the backend's one loader `get_reservation_owned_or_admin`. The
+// table is written out per status and per caller, never computed through the
+// helpers; every status is listed, so a new one fails until it is placed.
+describe("the edit helpers by caller and status (issue #2164)", () => {
+  type Row = { edit: boolean; fork: boolean; asBuilt: boolean; cancel: boolean; release: boolean };
+  const BY_STATUS: Record<ReservationStatus, Row> = {
+    PENDING: { edit: true, fork: false, asBuilt: false, cancel: true, release: false },
+    PENDING_PROVISION: { edit: false, fork: false, asBuilt: false, cancel: true, release: false },
+    ACTIVE: { edit: true, fork: true, asBuilt: false, cancel: true, release: true },
+    COMPLETED: { edit: false, fork: false, asBuilt: true, cancel: false, release: false },
+    CANCELLED: { edit: false, fork: false, asBuilt: true, cancel: false, release: false },
+    FAILED: { edit: false, fork: false, asBuilt: true, cancel: false, release: false },
+  };
+  const NOBODY: Row = { edit: false, fork: false, asBuilt: false, cancel: false, release: false };
+  const CALLERS = [
+    { label: "the owner (a regular user)", user: { id: "owner-1", role: "user" }, acts: true },
+    { label: "the owner (an admin)", user: { id: "owner-1", role: "admin" }, acts: true },
+    { label: "an admin", user: { id: "admin-2", role: "admin" }, acts: true },
+    { label: "a superadmin", user: { id: "super-3", role: "superadmin" }, acts: true },
+    { label: "another regular user", user: { id: "user-4", role: "user" }, acts: false },
+    { label: "a caller with no role", user: { id: "user-5", role: null }, acts: false },
+    { label: "no user", user: null, acts: false },
+  ];
+
+  it("classifies every status", () => {
+    expect(Object.keys(BY_STATUS).sort()).toEqual([...RESERVATION_STATUSES].sort());
+  });
+
+  describe.each(CALLERS)("$label", ({ user, acts }) => {
+    it.each(Object.entries(BY_STATUS) as [ReservationStatus, Row][])("%s", (status, row) => {
+      const want = acts ? row : NOBODY;
+      const reservation = { status, user_id: "owner-1", topology_id: "topo-1" };
+      expect(actsOnReservationAs(reservation, user)).toBe(acts);
+      expect(canEditAs(reservation, user)).toBe(want.edit);
+      expect(canEditForkAs(reservation, user)).toBe(want.fork);
+      expect(canViewAsBuiltAs(reservation, user)).toBe(want.asBuilt);
+      expect(canCancelAs(reservation, user)).toBe(want.cancel);
+      expect(canReleaseAs(reservation, user)).toBe(want.release);
+      // No topology, no fork to edit or view, whoever asks.
+      const noTopology = { ...reservation, topology_id: null };
+      expect(canEditForkAs(noTopology, user)).toBe(false);
+      expect(canViewAsBuiltAs(noTopology, user)).toBe(false);
+    });
+  });
+});
+
+// Issue #2164: how the page reads one reservation. An admin or superadmin reads
+// another user's known row through the admin lookup alone, and their own row, or a
+// row known only by id (the editor), by id and then the lookup; a regular user
+// reads by id, and not at all when the row is known to be someone else's.
+describe("reservationReadAs", () => {
+  const mine = { user_id: "user-1" };
+  const theirs = { user_id: "someone-else" };
+  it.each(["admin", "superadmin"])(
+    "an %s reads another user's known row through the lookup alone, and by id otherwise",
+    (role) => {
+      const user = { id: "user-1", role };
+      expect(reservationReadAs(user, mine)).toBe("admin");
+      expect(reservationReadAs(user, theirs)).toBe("admin-lookup");
+      expect(reservationReadAs(user)).toBe("admin");
+    },
+  );
+  it("a regular user reads their own by id and another user's not at all", () => {
+    const user = { id: "user-1", role: "user" };
+    expect(reservationReadAs(user, mine)).toBe("owner");
+    expect(reservationReadAs(user, theirs)).toBeNull();
+    // The editor knows only the id: it asks by id and shows the 404 it gets.
+    expect(reservationReadAs(user)).toBe("owner");
+  });
+  it("no user reads nothing", () => {
+    expect(reservationReadAs(null, mine)).toBeNull();
+    expect(reservationReadAs(undefined)).toBeNull();
+  });
 });

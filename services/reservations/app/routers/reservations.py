@@ -77,8 +77,13 @@ from app.services.reporting_service import (
 from app.services.reservation_service import (
     _DEVICE_HOLDING_STATUSES,
     _FORK_SAVE_TIMEOUT_SECONDS,
+    OWNER_CANNOT_SEE_ADDED_DEVICES,
+    OWNER_VISIBILITY_UNAVAILABLE,
     PURPOSE_CATEGORY_NONE,
+    AddedDevicesNotVisibleToOwner,
     LongRunningStatusRefused,
+    OwnerVisibilityUnavailable,
+    OwnerVisibleDeviceIds,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -94,6 +99,8 @@ from app.services.reservation_service import (
     declare_long_running,
     device_holds,
     get_reservation,
+    get_reservation_owned_or_admin,
+    judge_fork_canvas_devices_for_owner,
     judged_devices_or_all_exclusive,
     list_all_reservations,
     list_calendar_reservations,
@@ -210,6 +217,11 @@ async def create_new_reservation(
     return reservation
 
 
+# The most reservation ids one list read may name (issue #2164, RES-LIST-16), as
+# cabling's topology list caps its `id` filter (TOPO-LIST-7).
+RESERVATION_LIST_MAX_IDS = 100
+
+
 @router.get("/", response_model=PaginatedReservationResponse)
 async def get_my_reservations(
     skip: int = Query(0, ge=0),
@@ -262,6 +274,16 @@ async def get_my_reservations(
     ends_before: AwareDatetime | None = Query(
         None, description="Only reservations whose end_time is before this instant."
     ),
+    ids: list[uuid.UUID] | None = Query(
+        None,
+        alias="id",
+        max_length=RESERVATION_LIST_MAX_IDS,
+        description=(
+            "Only reservations with one of these exact ids, given as repeated id "
+            "parameters (at most 100). An id with no reservation the caller may list "
+            "is left out of the answer."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
 ):
@@ -283,6 +305,7 @@ async def get_my_reservations(
         starts_before=_as_utc(starts_before, "starts_before"),
         ends_after=_as_utc(ends_after, "ends_after"),
         ends_before=_as_utc(ends_before, "ends_before"),
+        ids=tuple(ids or ()),
     )
     # Visibility is resolved before ordering: the `all` gate below decides which
     # ROW SET the caller can see at all, and each branch's own query (the owner
@@ -972,12 +995,16 @@ async def update_reservation_by_id(
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
-    """Update a reservation (end_time, purpose, device_ids). Owner only, ACTIVE/PENDING only."""
+    """Update a reservation (end_time, purpose, device_ids). The owner, or an admin
+    or superadmin on any owner's reservation (issue #2164, RES-PATCH-2); ACTIVE or
+    PENDING only. An admin's add to another user's reservation is judged against
+    the owner's visibility: 403 for a device the owner cannot see, 503 when that
+    cannot be read (RES-PATCH-7)."""
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
 
     # Non-admin users can only add visible devices
-    if body.device_ids is not None and role not in ("admin", "superadmin"):
+    if body.device_ids is not None and not _is_admin_role(role):
         visible = await _fetch_visible_device_ids(user_id, credentials.credentials)
         if visible is not None:
             invisible = [str(d) for d in body.device_ids if str(d) not in visible]
@@ -987,14 +1014,22 @@ async def update_reservation_by_id(
                     detail="You do not have access to one or more requested devices",
                 )
 
+    token = credentials.credentials
+
     try:
         reservation = await update_reservation(
             db,
             reservation_id,
             user_id,
             body,
-            token=credentials.credentials,
+            token=token,
+            is_admin=_is_admin_role(role),
+            owner_visible_device_ids=_owner_visible_device_ids_reader(token),
         )
+    except AddedDevicesNotVisibleToOwner:
+        raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
+    except OwnerVisibilityUnavailable:
+        raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
     except TopologyDeviceNotMember as exc:
         raise HTTPException(
             status_code=400,
@@ -1031,7 +1066,7 @@ async def cancel_reservation_by_id(
         reservation_id,
         user_id,
         token=credentials.credentials,
-        is_admin=role in ("admin", "superadmin"),
+        is_admin=_is_admin_role(role),
     )
     if not reservation:
         raise HTTPException(status_code=404, detail="Reservation not found")
@@ -1045,9 +1080,16 @@ async def release_reservation_early(
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
+    """End an ACTIVE reservation early. The owner, or an admin or superadmin on any
+    owner's reservation (issue #2164, RES-RELEASE-1); anyone else gets 404."""
     user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
     reservation = await release_reservation(
-        db, reservation_id, user_id, token=credentials.credentials
+        db,
+        reservation_id,
+        user_id,
+        token=credentials.credentials,
+        is_admin=_is_admin_role(role),
     )
     if not reservation:
         raise HTTPException(status_code=404, detail="Reservation not found")
@@ -1217,16 +1259,20 @@ async def _load_owned_or_admin(
 ) -> Reservation | None:
     """Load a reservation for its owner, or for an admin over any owner.
 
-    The same owner-first, admin-fallback idiom cancel_reservation uses for the
-    admin-cancel-any override (issue #340): a non-admin who is not the owner misses
+    The routes' spelling of the ONE owner-or-admin loader,
+    `get_reservation_owned_or_admin` (issue #2164), which the edit, release, and
+    cancel paths in the service call too: a non-admin who is not the owner misses
     the owner-filtered load and gets None (the router maps that to 404, never a 403
     that would leak the reservation's existence).
     """
-    reservation = await get_reservation(db, reservation_id, user_id)
-    if reservation is None and role in ("admin", "superadmin"):
-        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
-        reservation = result.scalar_one_or_none()
-    return reservation
+    return await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=_is_admin_role(role)
+    )
+
+
+def _is_admin_role(role: str | None) -> bool:
+    """Whether a JWT role may act on another user's reservation (issue #2164)."""
+    return role in ("admin", "superadmin")
 
 
 CABLING_UNAVAILABLE = "Cabling service is unavailable"
@@ -1406,12 +1452,17 @@ async def update_reservation_fork_canvas(
     body: ForkCanvasBody,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Loose-draft edit of the reservation's fork canvas (ADR 0006 Decision 2).
 
     Owner-or-admin gated and ACTIVE-only: a fork is editable only while its
-    reservation is live (409 otherwise). Forwards the canvas to cabling's loose PUT,
-    which stores without reconcile. A cabling 409 (ARCHIVED fork) relays verbatim.
+    reservation is live (409 otherwise). An admin's draft of another user's
+    reservation that names a device not already on it is judged for the OWNER, the
+    PATCH's rule (`judge_fork_canvas_devices_for_owner`, RES-FORK-4): 403 for a
+    device the owner cannot see, 503 when that cannot be read, and cabling is not
+    called. Forwards the canvas to cabling's loose PUT, which stores without
+    reconcile. A cabling 409 (ARCHIVED fork) relays verbatim.
     """
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
@@ -1420,6 +1471,17 @@ async def update_reservation_fork_canvas(
         raise HTTPException(status_code=404, detail="Reservation not found")
     if reservation.status != ReservationStatus.ACTIVE:
         raise HTTPException(status_code=409, detail=FORK_EDIT_REQUIRES_ACTIVE)
+    try:
+        await judge_fork_canvas_devices_for_owner(
+            reservation,
+            user_id,
+            body.canvas_data,
+            _owner_visible_device_ids_reader(credentials.credentials),
+        )
+    except AddedDevicesNotVisibleToOwner:
+        raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
+    except OwnerVisibilityUnavailable:
+        raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
 
     try:
         resp = await _cabling_fork_call(
@@ -1946,6 +2008,19 @@ async def _fetch_visible_device_ids_strict(user_id: uuid.UUID, token: str) -> se
         logger.warning("visible-devices returned a misshapen body for user %s", user_id)
         raise VisibleDevicesUnavailable("misshapen body")
     return set(ids)
+
+
+def _owner_visible_device_ids_reader(token: str) -> OwnerVisibleDeviceIds:
+    """The reader of a reservation owner's visible device ids for an admin's add to
+    their reservation (RES-PATCH-7) or an admin's fork canvas draft of it
+    (RES-FORK-4): inventory is asked with the admin's token (inventory lets an admin
+    ask about any user), and a lookup that cannot be answered raises, so the service
+    refuses (issue #2164)."""
+
+    async def owner_visible_device_ids(owner_id: uuid.UUID) -> set[str]:
+        return await _fetch_visible_device_ids_strict(owner_id, token)
+
+    return owner_visible_device_ids
 
 
 async def _fetch_visible_device_ids(user_id: uuid.UUID, token: str) -> set[str] | None:

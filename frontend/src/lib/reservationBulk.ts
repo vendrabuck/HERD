@@ -1,5 +1,4 @@
-import { isAdminRole } from "@/lib/roles";
-import { canCancelAs, canReleaseAs } from "@/lib/reservationStatus";
+import { actsOnReservationAs, canCancelAs, canReleaseAs } from "@/lib/reservationStatus";
 import type { Reservation } from "@/types/reservation.types";
 import {
   REFUSES_WITH_4XX_OR_503,
@@ -20,7 +19,7 @@ export type BulkAction = "cancel" | "release";
 
 // finished: the reservation already ended (COMPLETED, CANCELLED, FAILED).
 // not_active: Release only, a live reservation that is not ACTIVE yet.
-// not_yours: the caller does not own it.
+// not_yours: the caller neither owns it nor is an admin.
 // sent: a Cancel or Release for it was already sent and the list has not been
 // read since (it is locked, useReservationLocks, issue #1799).
 export type SkipReason = "sent" | "finished" | "not_active" | "not_yours";
@@ -45,11 +44,9 @@ function skipReason(action: BulkAction, reservation: Reservation, user: Caller) 
   if (allowed) return null;
   // The caller rule first: a row the caller may not touch is "not yours"
   // whatever its status, so the reason never hints at another user's
-  // reservation state. Cancel is open to the owner or an admin, Release to the
-  // owner alone (see canCancelAs and canReleaseAs).
-  const mayAct =
-    !!user && (user.id === reservation.user_id || (action === "cancel" && isAdminRole(user.role)));
-  if (!mayAct) return "not_yours" as const;
+  // reservation state. Cancel and Release are both open to the owner or an
+  // admin (issue #2164; see actsOnReservationAs).
+  if (!actsOnReservationAs(reservation, user)) return "not_yours" as const;
   return FINISHED_STATUSES.includes(reservation.status)
     ? ("finished" as const)
     : ("not_active" as const);

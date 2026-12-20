@@ -16,9 +16,10 @@ vi.mock("react-router-dom", async () => {
 // Auth store: the logged-in user owns the reservation by default. The component
 // reads `user` via the selector form.
 let currentUserId = "owner-1";
+let currentRole = "user";
 vi.mock("@/stores/authStore", () => {
   const state = () => ({
-    user: { id: currentUserId, role: "user", username: "alice", email: "alice@example.com" },
+    user: { id: currentUserId, role: currentRole, username: "alice", email: "alice@example.com" },
     accessToken: "test-token",
     refreshToken: "test-refresh",
     isAuthenticated: true,
@@ -129,6 +130,7 @@ const onClose = vi.fn();
 
 beforeEach(() => {
   currentUserId = "owner-1";
+  currentRole = "user";
   navigateSpy.mockReset();
   onClose.mockReset();
 });
@@ -195,4 +197,61 @@ describe("ReservationDetailModal Edit topology button", () => {
       "/topology/topo-123?reservationId=11111111-2222-3333-4444-555555555555",
     );
   });
+});
+
+// Issue #2164: an admin and a superadmin may make every edit of another user's
+// reservation that its owner may, in the same statuses; a regular user who does
+// not own it sees no edit control. The expectations are written out per caller
+// and status, not computed through the helpers under test.
+type Caller = "owner" | "admin" | "superadmin" | "other user";
+const CALLERS: Record<Caller, { id: string; role: string }> = {
+  owner: { id: "owner-1", role: "user" },
+  admin: { id: "admin-9", role: "admin" },
+  superadmin: { id: "super-9", role: "superadmin" },
+  "other user": { id: "user-9", role: "user" },
+};
+const CONTROLS = ["Edit Resources", "Edit topology", "View as-built", "Release", "Cancel"] as const;
+type Control = (typeof CONTROLS)[number];
+const SHOWN_BY_STATUS: Record<Reservation["status"], Control[]> = {
+  PENDING: ["Edit Resources", "Cancel"],
+  PENDING_PROVISION: ["Cancel"],
+  ACTIVE: ["Edit topology", "Edit Resources", "Release", "Cancel"],
+  COMPLETED: ["View as-built"],
+  CANCELLED: ["View as-built"],
+  FAILED: ["View as-built"],
+};
+
+describe("ReservationDetailModal edit controls by caller (issue #2164)", () => {
+  const cases = (Object.keys(CALLERS) as Caller[]).flatMap((caller) =>
+    (Object.keys(SHOWN_BY_STATUS) as Reservation["status"][]).map(
+      (status) => [caller, status] as const,
+    ),
+  );
+  it.each(cases)("%s on a %s reservation of a regular user", (caller, status) => {
+    currentUserId = CALLERS[caller].id;
+    currentRole = CALLERS[caller].role;
+    renderModal({ ...BASE, status });
+    const expected = caller === "other user" ? [] : SHOWN_BY_STATUS[status];
+    for (const control of CONTROLS) {
+      const button = screen.queryByRole("button", { name: control });
+      if (expected.includes(control)) {
+        expect(button, `${control} shown`).toBeInTheDocument();
+      } else {
+        expect(button, `${control} hidden`).not.toBeInTheDocument();
+      }
+    }
+  });
+
+  it.each(["admin", "superadmin"] as const)(
+    "an %s's Edit topology on another user's reservation opens the same fork view",
+    (caller) => {
+      currentUserId = CALLERS[caller].id;
+      currentRole = CALLERS[caller].role;
+      renderModal(BASE);
+      fireEvent.click(screen.getByRole("button", { name: "Edit topology" }));
+      expect(navigateSpy).toHaveBeenCalledWith(
+        "/topology/topo-123?reservationId=11111111-2222-3333-4444-555555555555",
+      );
+    },
+  );
 });

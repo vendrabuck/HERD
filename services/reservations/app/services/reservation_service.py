@@ -3892,6 +3892,8 @@ class ReservationListFilters:
     starts_before: datetime | None = None
     ends_after: datetime | None = None
     ends_before: datetime | None = None
+    # Exact ids (issue #2164, RES-LIST-16): only rows whose id is one of these.
+    ids: tuple[uuid.UUID, ...] = ()
 
 
 def _id_prefix_term(term: str) -> str | None:
@@ -3920,6 +3922,10 @@ def _apply_list_filters(stmt, filters: ReservationListFilters | None):
             id_text = func.replace(cast(Reservation.id, String), "-", "")
             clause = or_(clause, id_text.like(prefix + "%"))
         stmt = stmt.where(clause)
+    if filters.ids:
+        # Equality on the id column, never a text match: a row is kept only when its
+        # id is exactly one named (RES-LIST-16).
+        stmt = stmt.where(Reservation.id.in_(set(filters.ids)))
     if filters.statuses:
         stmt = stmt.where(Reservation.status.in_(filters.statuses))
     if filters.purpose_category == PURPOSE_CATEGORY_NONE:
@@ -4050,6 +4056,32 @@ async def get_reservation(
     return result.scalar_one_or_none()
 
 
+async def get_reservation_owned_or_admin(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, *, is_admin: bool
+) -> Reservation | None:
+    """Load a reservation for its owner, or for an admin over any owner.
+
+    The ONE answer to "may this caller act on this reservation" for every route that
+    lets an admin act on another user's reservation (issue #2164): the edit (PATCH),
+    the release, the cancel, the fork and wiring routes, the cable far-end names, and
+    the activity read. The owner-filtered load comes first, so an owner's own action
+    is unchanged; only when it misses and the caller is an admin or superadmin is the
+    row loaded by id alone. A caller who is neither misses and gets None, which every
+    route answers with the 404 an unknown id gets, never a 403 that would tell them
+    the reservation exists.
+
+    The one route an admin may use on another user's reservation that does not load
+    through here is `PATCH /{id}/purpose-category` (`set_purpose_category`): it loads
+    by id alone and answers anyone who is neither the owner nor an admin with its own
+    403, by RES-PURPOSE-2.
+    """
+    reservation = await get_reservation(db, reservation_id, user_id)
+    if reservation is None and is_admin:
+        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
+        reservation = result.scalar_one_or_none()
+    return reservation
+
+
 async def reservations_by_ids(
     db: AsyncSession, reservation_ids: set[uuid.UUID]
 ) -> dict[uuid.UUID, Reservation]:
@@ -4086,6 +4118,175 @@ class ReservationStatusChanged(LookupError):
 RESERVATION_CHANGED_DURING_EDIT = (
     "Reservation was changed by another edit during the update; nothing was changed"
 )
+
+# RES-PATCH-7's owner rule (issue #2164): an admin's PATCH of another user's
+# reservation adds only devices that reservation's owner can see.
+OWNER_CANNOT_SEE_ADDED_DEVICES = (
+    "The reservation's owner does not have access to one or more of the devices being added"
+)
+OWNER_VISIBILITY_UNAVAILABLE = (
+    "Could not verify the reservation owner's device access; the reservation was not "
+    "changed. Retry the request."
+)
+
+# Reads the device ids a user can see (`_fetch_visible_device_ids_strict` in the
+# router), raising when inventory cannot answer.
+OwnerVisibleDeviceIds = Callable[[uuid.UUID], Awaitable[set[str]]]
+
+
+class AddedDevicesNotVisibleToOwner(Exception):
+    """An admin's PATCH of another user's reservation names an added device the
+    owner cannot see (RES-PATCH-7, issue #2164); the router answers 403."""
+
+    def __init__(self) -> None:
+        super().__init__(OWNER_CANNOT_SEE_ADDED_DEVICES)
+
+
+class OwnerVisibilityUnavailable(Exception):
+    """The owner's device visibility could not be read for an admin's add to their
+    reservation, so the add is refused (RES-PATCH-7, issue #2164); the router answers
+    503."""
+
+    def __init__(self) -> None:
+        super().__init__(OWNER_VISIBILITY_UNAVAILABLE)
+
+
+# The bound on auth's admin list read of an admin's add (RES-PATCH-7).
+OWNER_ROLE_READ_TIMEOUT_SECONDS = 5.0
+
+
+async def _owner_is_admin(owner_id: uuid.UUID) -> bool:
+    """Whether the reservation's owner is an active admin or superadmin, read from
+    auth's `GET /internal/admins` with the internal token (the one cross-service
+    answer to "which users are admins", which notifications' admin fan-out reads
+    too), raising `OwnerVisibilityUnavailable` when that cannot be answered (no
+    token, a transport error, a non-200, or a body that is not a list of ids).
+    """
+    if not settings.internal_api_token:
+        logger.warning(
+            "No internal token configured; the owner's role cannot be read",
+            extra={"action": "owner_role_unavailable", "reason": "no_token"},
+        )
+        raise OwnerVisibilityUnavailable()
+    try:
+        resp = await call_service(
+            settings.auth_service_url,
+            "GET",
+            "/internal/admins",
+            timeout=OWNER_ROLE_READ_TIMEOUT_SECONDS,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "auth's admin list could not be read for an admin's device add",
+            extra={"action": "owner_role_unavailable", "reason": failure_label(exc)},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    if resp.status_code != 200:
+        logger.warning(
+            "auth's admin list answered %s for an admin's device add",
+            resp.status_code,
+            extra={"action": "owner_role_unavailable", "reason": "status"},
+        )
+        raise OwnerVisibilityUnavailable()
+    try:
+        data = read_json_body(resp, expect=list)
+        admin_ids = {uuid.UUID(str(item)) for item in data}
+    except (UpstreamBodyUnusable, ValueError, TypeError):
+        logger.warning(
+            "auth's admin list answered a body that could not be read",
+            extra={"action": "owner_role_unavailable", "reason": "body"},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    return uuid.UUID(str(owner_id)) in admin_ids
+
+
+async def _judge_added_devices_for_owner(
+    reservation: Reservation,
+    user_id: uuid.UUID,
+    device_ids: list[uuid.UUID] | None,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None,
+) -> None:
+    """Refuse an admin's add to another user's reservation of a device its owner
+    cannot see (RES-PATCH-7, issue #2164).
+
+    Runs only when the caller is not the owner (the loader admits that caller only
+    when they are an admin or superadmin) and the body adds at least one device.
+    The owner's role is read first (`_owner_is_admin`): an owner who is an active
+    admin or superadmin sees every device by role, so nothing is judged and their
+    visibility is not read. For any other owner only the ADDED ids are judged: a
+    device already on the reservation is not judged again. The owner's visibility is
+    read through `owner_visible_device_ids`. A role or visibility read that cannot be
+    answered, or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
+    The PATCH (`update_reservation`) and the fork canvas PUT
+    (`judge_fork_canvas_devices_for_owner`) both judge through this function.
+    """
+    if device_ids is None or reservation.user_id == user_id:
+        return
+    stored = {str(d) for d in reservation.device_ids}
+    added = {str(d) for d in device_ids} - stored
+    if not added:
+        return
+    if await _owner_is_admin(reservation.user_id):
+        return
+    if owner_visible_device_ids is None:
+        raise OwnerVisibilityUnavailable()
+    try:
+        visible = await owner_visible_device_ids(reservation.user_id)
+    except Exception as exc:
+        logger.warning(
+            "Owner device visibility could not be read for an admin's device add",
+            extra={"action": "owner_visibility_unavailable", "reason": failure_label(exc)},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    if not added <= visible:
+        raise AddedDevicesNotVisibleToOwner()
+
+
+def fork_canvas_device_ids(canvas_data: object) -> list[uuid.UUID]:
+    """The device ids a fork canvas names: each node's `data.device.id` that parses as
+    a UUID, in node order, duplicates kept, the field cabling's `node_to_device_map`
+    reads a node's device from. A canvas that is not an object, a `nodes` that is not
+    a list, a node or `data` or `data.device` that is not an object, and an id that is
+    absent, not text, or not a UUID name no device.
+    """
+    if not isinstance(canvas_data, dict):
+        return []
+    nodes = canvas_data.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    ids: list[uuid.UUID] = []
+    for node in nodes:
+        data = node.get("data") if isinstance(node, dict) else None
+        device = data.get("device") if isinstance(data, dict) else None
+        raw = device.get("id") if isinstance(device, dict) else None
+        if not isinstance(raw, str):
+            continue
+        try:
+            ids.append(uuid.UUID(raw))
+        except ValueError:
+            continue
+    return ids
+
+
+async def judge_fork_canvas_devices_for_owner(
+    reservation: Reservation,
+    user_id: uuid.UUID,
+    canvas_data: object,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None,
+) -> None:
+    """Refuse an admin's fork canvas draft for another user's reservation that names a
+    device, not already on the reservation, the owner cannot see (RES-FORK-4, issue
+    #2164): the device ids of `fork_canvas_device_ids` judged by
+    `_judge_added_devices_for_owner`, the PATCH's rule. The owner's own draft, an
+    admin's draft of their own reservation, and a draft whose devices are all on the
+    reservation read nothing."""
+    await _judge_added_devices_for_owner(
+        reservation,
+        user_id,
+        fork_canvas_device_ids(canvas_data),
+        owner_visible_device_ids,
+    )
 
 
 class ReservationChangedDuringEdit(LookupError):
@@ -4345,8 +4546,19 @@ async def update_reservation(
     user_id: uuid.UUID,
     data: ReservationUpdate,
     token: str = "",
+    *,
+    is_admin: bool = False,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None = None,
 ) -> Reservation | None:
     """Update an ACTIVE or PENDING reservation (end_time, purpose, device_ids).
+
+    Caller rule (issue #2164, RES-PATCH-2): the owner, or an admin or superadmin on
+    any owner's reservation, through `get_reservation_owned_or_admin`; anyone else
+    gets None (404). `modified_by` names the caller who acted; the
+    `reservation.updated` event names the owner, who is the one notified. An admin
+    who adds devices to another user's reservation adds only devices the owner can
+    see, read through `owner_visible_device_ids` right after the status check and
+    before any other call (`_judge_added_devices_for_owner`, RES-PATCH-7).
 
     Hold rule (issues #897, #994): a PENDING row holds nothing, so an edit of it
     writes no inventory status. On an ACTIVE row the device-set change commits
@@ -4367,12 +4579,17 @@ async def update_reservation(
     lock; a purpose-only edit also skips the re-read (its status compare-and-swap
     still takes the row lock).
     """
-    reservation = await get_reservation(db, reservation_id, user_id)
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
 
     if reservation.status not in (ReservationStatus.ACTIVE, ReservationStatus.PENDING):
         raise ValueError(f"Cannot update a {reservation.status.value} reservation")
+    await _judge_added_devices_for_owner(
+        reservation, user_id, data.device_ids, owner_visible_device_ids
+    )
     observed_status = reservation.status
     observed_end = to_utc_instant(reservation.end_time)
     observed_device_ids = {uuid.UUID(str(d)) for d in reservation.device_ids}
@@ -4590,7 +4807,10 @@ async def update_reservation(
         {
             "event": "reservation.updated",
             "reservation_id": str(reservation.id),
-            "user_id": str(user_id),
+            # The OWNER, not the acting caller, so notification fan-out reaches the
+            # owner when an admin edits their reservation (issue #2164), as the
+            # cancel event does; on the owner's own edit the two are the same.
+            "user_id": str(reservation.user_id),
             "device_ids": [str(d) for d in reservation.device_ids],
             "added_device_ids": [str(d) for d in added_ids],
             "removed_device_ids": [str(d) for d in removed_ids],
@@ -4876,14 +5096,13 @@ async def cancel_reservation(
     # misses AND the caller is an admin do we fall back to an id-only load, which
     # is the admin-cancel-any override (issue #340). A non-admin cancelling a
     # reservation they do not own still misses here and returns None -> 404.
-    reservation = await get_reservation(db, reservation_id, user_id)
-    admin_override = False
-    if reservation is None and is_admin:
-        result = await db.execute(select(Reservation).where(Reservation.id == reservation_id))
-        reservation = result.scalar_one_or_none()
-        admin_override = reservation is not None
+    # The load is the ONE owner-or-admin loader (issue #2164).
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
+    admin_override = reservation.user_id != user_id
     # FAILED is terminal here too: a FAILED reservation already released its
     # devices, and those devices may now be held by a newer ACTIVE reservation.
     # Running the release path would flip that newer reservation's devices to
@@ -5001,8 +5220,19 @@ async def release_reservation(
     reservation_id: uuid.UUID,
     user_id: uuid.UUID,
     token: str = "",
+    *,
+    is_admin: bool = False,
 ) -> Reservation | None:
-    reservation = await get_reservation(db, reservation_id, user_id)
+    """End an ACTIVE reservation early as COMPLETED (RES-RELEASE-1 to RES-RELEASE-4).
+
+    The owner, or an admin or superadmin on any owner's reservation (issue #2164),
+    through `get_reservation_owned_or_admin`; anyone else gets None (404).
+    `modified_by` names the caller who acted; the `reservation.completed` event names
+    the owner, as the sweep's completion does.
+    """
+    reservation = await get_reservation_owned_or_admin(
+        db, reservation_id, user_id, is_admin=is_admin
+    )
     if not reservation:
         return None
     if reservation.status != ReservationStatus.ACTIVE:
@@ -5036,7 +5266,9 @@ async def release_reservation(
         {
             "event": "reservation.completed",
             "reservation_id": str(reservation.id),
-            "user_id": str(user_id),
+            # The owner, as on the sweep's completion and on cancel (issue #2164):
+            # an admin's release notifies the owner, not the admin.
+            "user_id": str(reservation.user_id),
             "device_ids": [str(d) for d in reservation.device_ids],
             "topology_id": str(reservation.topology_id) if reservation.topology_id else None,
             "topology_type": reservation.topology_type.value,

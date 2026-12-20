@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { putForkCanvas } from "@/api/reservations";
+import { errorDetail, responseStatus } from "@/lib/errors";
 import type { ForkCanvasDraftResult } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 
@@ -11,8 +12,16 @@ export const FORK_AUTOSAVE_DELAY_MS = 2000;
 
 export type ForkAutosaveStatus = "idle" | "saving" | "saved" | "error";
 
+// What a draft PUT refused with 403 says when its answer carries no readable detail.
+export const DRAFT_REFUSED_FALLBACK = "The draft was refused";
+
 export interface ForkAutosaveController {
   status: ForkAutosaveStatus;
+  // The server's sentence for a draft PUT it refused with 403 (an admin's draft of
+  // another user's reservation naming a device the owner cannot see, RES-FORK-4),
+  // while the canvas it refused is the one on screen; null otherwise. A refusal is
+  // not retried by the debounce: the next edit sends the next PUT.
+  refusal: string | null;
   // Mark the current canvas as already persisted (call after an explicit save)
   // so the unmount flush does not re-PUT a draft the reconcile already captured.
   markClean: () => void;
@@ -90,6 +99,7 @@ export function useForkAutosave(params: {
   const { reservationId, canvas, enabled, delay = FORK_AUTOSAVE_DELAY_MS, onDraftValidated } =
     params;
   const [status, setStatus] = useState<ForkAutosaveStatus>("idle");
+  const [refused, setRefused] = useState<{ signature: string; text: string } | null>(null);
 
   // The newest PUT's sequence number and the latest callback, both read when
   // a PUT settles (an async moment, outside any render).
@@ -133,6 +143,7 @@ export function useForkAutosave(params: {
       .then((result) => {
         lastSavedRef.current = target.signature;
         setStatus("saved");
+        setRefused(null);
         if (
           mountedRef.current &&
           seq === putSeqRef.current &&
@@ -141,7 +152,14 @@ export function useForkAutosave(params: {
           onDraftValidatedRef.current?.(result);
         }
       })
-      .catch(() => setStatus("error"));
+      .catch((err: unknown) => {
+        setStatus("error");
+        setRefused(
+          responseStatus(err) === 403
+            ? { signature: target.signature, text: errorDetail(err, DRAFT_REFUSED_FALLBACK) }
+            : null,
+        );
+      });
   }, []);
 
   // Seed the baseline when autosave becomes enabled, and clear it when disabled
@@ -167,7 +185,12 @@ export function useForkAutosave(params: {
   useEffect(() => {
     if (!enabled || !reservationId) return;
     if (lastSavedRef.current === null) return; // baseline not seeded yet
-    if (signature === lastSavedRef.current) return; // no unsaved change
+    if (signature === lastSavedRef.current) {
+      // No unsaved change: the canvas is back to the stored draft (say, the refused
+      // device was removed), so a failed PUT no longer stands.
+      setStatus((current) => (current === "error" ? "saved" : current));
+      return;
+    }
 
     const handle = setTimeout(() => {
       timeoutRef.current = null;
@@ -214,5 +237,7 @@ export function useForkAutosave(params: {
     putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
   }, [putDraft]);
 
-  return { status, markClean, flush };
+  const refusal = refused !== null && refused.signature === signature ? refused.text : null;
+
+  return { status, refusal, markClean, flush };
 }

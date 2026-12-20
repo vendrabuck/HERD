@@ -7,7 +7,7 @@ import {
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
 import { wiringSwitchLabel } from "@/lib/deviceLabels";
-import { isAdminRole } from "@/lib/roles";
+import { actsOnReservationAs } from "@/lib/reservationStatus";
 import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
 import { shownWiringRefusal } from "@/lib/wiringRefusal";
@@ -152,7 +152,7 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   const active = reservation.status === "ACTIVE";
   const user = useAuthStore((s) => s.user);
   // The fork read answers the owner or an admin only (RES-FORK-4).
-  const mayReadFork = !!user && (user.id === reservation.user_id || isAdminRole(user.role));
+  const mayReadFork = actsOnReservationAs(reservation, user);
   // Issue #1331: the newest fork version, read once (not polled), tells whether
   // a save is still being applied. Only an ACTIVE reservation with a topology
   // has a fork whose saves are applied; reading it for any other reservation
