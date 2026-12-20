@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useCalendarReservations } from "@/api/reservations";
-import { useAllDevices } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState } from "@/lib/loadState";
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
@@ -13,17 +13,19 @@ import {
   laneRowMinHeightPx,
   type CalendarBlockExtent,
 } from "@/lib/calendarLanes";
+import type { DeviceLabel } from "@/lib/deviceLabels";
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
 
 type ViewMode = "day" | "week" | "month";
 
 /**
- * The longest the timeline waits for the device names before it is drawn with
- * id labels anyway (issue #2137, RES-CAL-6): the bound of the refresh, login,
- * canvas batch, and availability calls. The API client has no timeout of its
- * own, so without this a device list that never answers would hold the
- * calendar on its loading line for as long as the page stays open. Counted
- * from the page's first render.
+ * The longest the timeline waits for the device names before it is drawn
+ * anyway, with words where a name is still out (issues #2137 and #2141,
+ * RES-CAL-6): the bound of the refresh, login, canvas batch, and availability
+ * calls. The API client has no timeout of its own, so without this a name read
+ * that never answers would hold the calendar on its loading line for as long
+ * as the page stays open. Counted from when the calendar was asked for the
+ * window and status filter on screen.
  */
 export const CALENDAR_NAMES_WAIT_MS = 15000;
 
@@ -138,6 +140,18 @@ function getTimeColumns(start: Date, end: Date, mode: ViewMode): Date[] {
   return cols;
 }
 
+/** A device row's label: its name, or words in gray, and the same text as its tooltip. */
+function DeviceRowLabel({ label }: { label: DeviceLabel }) {
+  return (
+    <div
+      className={`w-40 shrink-0 px-3 py-3 text-sm border-r border-gray-200 truncate ${label.named ? "text-gray-700" : "text-gray-500"}`}
+      title={label.text}
+    >
+      {label.text}
+    </div>
+  );
+}
+
 function formatDayHeader(date: Date): string {
   return `${date.getHours().toString().padStart(2, "0")}:00`;
 }
@@ -166,50 +180,53 @@ export function ReservationCalendarPage() {
     return buildRowLayouts(reservations ?? [], range.start.getTime(), range.end.getTime());
   }, [reservations, viewMode, currentDate]);
 
-  const devicesQuery = useAllDevices();
-  const devices = devicesQuery.data;
+  // Every device the answer's rows name, through the shared name source (issue
+  // #2141): the device listing, which for a non-admin holds only DUTs, and one
+  // batch read for the ids it lacks, so a regular user's own instance devices
+  // and a granted switch are named too. RES-CAL-3 kept only rows whose devices
+  // the caller may see, so the batch read names every device that still exists.
+  const rowIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of reservations ?? []) for (const did of r.device_ids) ids.add(did);
+    return [...ids];
+  }, [reservations]);
+  const names = useDeviceNames(rowIds);
 
   // Issue #2137 (RES-CAL-6): the rows are sorted by device name, so they are
-  // drawn only once the device list has answered or failed, never first by id
-  // and then again by name (the same rows moving under the user). Names are a
-  // label, never a gate: a failed read, or none within CALENDAR_NAMES_WAIT_MS,
-  // draws the rows with id labels. The latch is set once per page and never
-  // cleared, so a later refetch of the list (which puts a failed query back
-  // to pending) never takes the drawn timeline away again.
-  const namesSettled = devices !== undefined || devicesQuery.isError;
-  const [namesReady, setNamesReady] = useState(namesSettled);
-  if (namesSettled && !namesReady) setNamesReady(true);
+  // drawn only once the names have settled (the listing and the batch read have
+  // each answered or failed), never first in one order and then again in
+  // another (the same rows moving under the user). Names are a label, never a
+  // gate: a failed read draws words in place of a name, and names not settled
+  // within CALENDAR_NAMES_WAIT_MS draw the rows anyway. The latch is held per
+  // calendar request (window and status filter): a new request shows the
+  // loading line while the calendar itself loads, so waiting for its names
+  // again blanks nothing; a refetch of the same request never takes the drawn
+  // timeline away.
+  const requestKey = `${rangeStartIso}|${rangeEndIso}|${statusFilter.join(",")}`;
+  const namesSettled = reservations !== undefined && names.settled;
+  const [latch, setLatch] = useState(() => ({ key: requestKey, ready: namesSettled }));
+  if (latch.key !== requestKey) setLatch({ key: requestKey, ready: namesSettled });
+  else if (namesSettled && !latch.ready) setLatch({ key: requestKey, ready: true });
+  const namesReady = latch.key === requestKey ? latch.ready || namesSettled : namesSettled;
   useEffect(() => {
     if (namesReady) return;
-    const timer = setTimeout(() => setNamesReady(true), CALENDAR_NAMES_WAIT_MS);
+    const timer = setTimeout(
+      () => setLatch((l) => (l.key === requestKey ? { key: requestKey, ready: true } : l)),
+      CALENDAR_NAMES_WAIT_MS,
+    );
     return () => clearTimeout(timer);
-  }, [namesReady]);
+  }, [namesReady, requestKey]);
 
-  const deviceNames = useMemo(() => {
-    const map = new Map<string, string>();
-    if (devices) {
-      for (const d of devices) {
-        map.set(d.id, d.name);
-      }
-    }
-    return map;
-  }, [devices]);
-
-  // Build device rows from reservations
+  // Named rows first, by name; then the rows with no name, by their words and
+  // then by id, so their order is fixed too.
   const deviceRows = useMemo(() => {
-    if (!reservations) return [];
-    const deviceIdSet = new Set<string>();
-    for (const r of reservations) {
-      for (const did of r.device_ids) {
-        deviceIdSet.add(did);
-      }
-    }
-    return Array.from(deviceIdSet).sort((a, b) => {
-      const na = deviceNames.get(a) || a;
-      const nb = deviceNames.get(b) || b;
-      return na.localeCompare(nb);
+    return [...rowIds].sort((a, b) => {
+      const la = names.label(a);
+      const lb = names.label(b);
+      if (la.named !== lb.named) return la.named ? -1 : 1;
+      return la.text.localeCompare(lb.text) || a.localeCompare(b);
     });
-  }, [reservations, deviceNames]);
+  }, [rowIds, names]);
 
   const columns = getTimeColumns(start, end, viewMode);
   const hasRows = reservations !== undefined && reservations.length > 0;
@@ -342,9 +359,7 @@ export function ReservationCalendarPage() {
                 const laneCount = layout?.laneCount ?? 1;
                 return (
                   <div key={deviceId} className="flex border-b border-gray-100 last:border-b-0">
-                    <div className="w-40 shrink-0 px-3 py-3 text-sm text-gray-700 border-r border-gray-200 truncate" title={deviceNames.get(deviceId) || deviceId}>
-                      {deviceNames.get(deviceId) || deviceId.slice(0, 8)}
-                    </div>
+                    <DeviceRowLabel label={names.label(deviceId)} />
                     <div className="flex-1 relative" style={{ minHeight: `${laneRowMinHeightPx(laneCount)}px` }}>
                       {/* Grid lines */}
                       <div className="absolute inset-0 flex pointer-events-none">
@@ -390,7 +405,7 @@ export function ReservationCalendarPage() {
 
       <ReservationDetailModal
         reservation={selectedReservation}
-        deviceNames={deviceNames}
+        deviceNames={names.known}
         onClose={() => setSelectedReservation(null)}
       />
     </div>

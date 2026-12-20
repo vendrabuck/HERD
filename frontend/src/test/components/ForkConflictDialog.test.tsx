@@ -70,13 +70,15 @@ describe("ForkConflictDialog", () => {
     ).toBeInTheDocument();
 
     // Each conflict row surfaces its port, device, and holding reservation; for an
-    // admin, a device the batch read does not name and a holder the server did
-    // not name keep their short ids.
+    // admin, a device the batch read does not name reads Unknown device (issue
+    // #2141), never its id, and a holder the server did not name keeps its
+    // short id.
     expect(portBadge("port Ethernet1")).toBeInTheDocument();
     expect(portBadge("port Ethernet7")).toBeInTheDocument();
     await waitFor(() => expect(batchBodies).toEqual([["dev-bbbb2222", "dev-dddd4444"]]));
-    expect(await screen.findByText("dev-bbbb")).toBeInTheDocument();
-    expect(screen.getByText("dev-dddd")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByText("Unknown device")).toHaveLength(2));
+    expect(document.body.textContent).not.toContain("dev-bbbb");
+    expect(document.body.textContent).not.toContain("dev-dddd");
     expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
       "held by reservation res-aaaa",
       "held by reservation res-cccc",
@@ -173,20 +175,21 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
     expect(document.body.textContent).not.toContain("5e5e5e5e");
   });
 
-  it("names the owner and window with the short id for an admin, and keeps the short ids where nothing is named", async () => {
+  it("names the owner and window with the short id for an admin, and says Unknown device for a device nothing names", async () => {
     setRole("admin");
     batchNames = { "3f9a1c2e-0000-0000-0000-000000000001": "core-sw-2" };
     renderDialog(<ForkConflictDialog open detail={NAMED} onClose={vi.fn()} />);
     await waitFor(() => expect(within(rows()[0]).getByText("core-sw-2")).toBeInTheDocument());
-    expect(within(rows()[1]).getByText("5e5e5e5e")).toBeInTheDocument();
+    expect(within(rows()[1]).getByText("Unknown device")).toBeInTheDocument();
     expect(screen.queryByText("Hidden device")).toBeNull();
+    expect(document.body.textContent).not.toContain("5e5e5e5e");
     expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
       `held by Pat Lee's reservation 7b20d4aa ${window}`,
       "held by reservation 99990000",
     ]);
   });
 
-  it("keeps the short device id while the batch read is out or after it failed, for a regular user too", async () => {
+  it("says Loading name while the batch read is out and Unknown device after it failed, never the id, for a regular user too", async () => {
     setRole("user");
     server.use(
       http.post("/api/inventory/devices/batch", async ({ request }) => {
@@ -195,11 +198,11 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
       }),
     );
     renderDialog(<ForkConflictDialog open detail={NAMED} onClose={vi.fn()} />);
-    expect(within(rows()[0]).getByText("3f9a1c2e")).toBeInTheDocument();
+    expect(within(rows()[0]).getByText("Loading name")).toBeInTheDocument();
     await waitFor(() => expect(batchBodies).toHaveLength(1));
-    await new Promise((r) => setTimeout(r, 50));
-    expect(within(rows()[0]).getByText("3f9a1c2e")).toBeInTheDocument();
+    await waitFor(() => expect(within(rows()[0]).getByText("Unknown device")).toBeInTheDocument());
     expect(screen.queryByText("Hidden device")).toBeNull();
+    expect(document.body.textContent).not.toContain("3f9a1c2e");
   });
 
   it("renders an owner name or a device name holding markup as text", async () => {

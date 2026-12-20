@@ -139,7 +139,7 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
     const rows = within(table).getAllByRole("row").slice(1);
     expect(rows.map((r) => Array.from(r.querySelectorAll("td")).map((td) => td.textContent))).toEqual([
       ["edge-1", "2", "3", new Date(LAST).toLocaleString()],
-      [DEV_B.slice(0, 8), "1", "3", "-"],
+      ["Unknown device", "1", "3", "-"],
     ]);
     expect(activityReads).toEqual([BASE.id]);
     // How the reserved hours are counted, so "N of R" on a running booking does
@@ -325,24 +325,46 @@ describe("devices the listing does not name (issue #2075)", () => {
     expect(screen.queryByRole("group", { name: "Activity through HERD" })).toBeNull();
   });
 
-  it("keeps the short id for an admin, whose listing already names every device that exists", async () => {
+  it("says Unknown device to an admin for an id the batch read answered without (one that no longer exists)", async () => {
     setCaller(OWNER, "admin");
     renderModal(BASE, {}, [batch(none)]);
     await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
-    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", DEV_B.slice(0, 8)]));
-    expect(devicesList()).toEqual(["edge-1", DEV_B.slice(0, 8)]);
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "Unknown device"]));
+    expect(devicesList()).toEqual(["edge-1", "Unknown device"]);
     expect(screen.queryByText("Hidden device")).toBeNull();
+    expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
   });
 
-  it("keeps the short id, not Hidden device, when the batch read fails", async () => {
+  it("says Unknown device, not Hidden device and never the id, when the batch read fails", async () => {
     setCaller(OWNER, "user");
     renderModal(BASE, {}, [
       batch(() => HttpResponse.json({ detail: "Auth service unavailable" }, { status: 503 })),
     ]);
     await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
-    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", DEV_B.slice(0, 8)]));
-    expect(devicesList()).toEqual(["edge-1", DEV_B.slice(0, 8)]);
+    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "Unknown device"]));
+    expect(devicesList()).toEqual(["edge-1", "Unknown device"]);
     expect(screen.queryByText("Hidden device")).toBeNull();
+    expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
+  });
+
+  it("says Loading name, never the id, while the batch read is out", async () => {
+    setCaller(OWNER, "user");
+    let release: () => void = () => {};
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    renderModal(BASE, {}, [
+      http.post("/api/inventory/devices/batch", async ({ request }) => {
+        batchBodies.push(((await request.json()) as { device_ids: string[] }).device_ids);
+        await held;
+        return named([DEV_B]);
+      }),
+    ]);
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    expect(devicesList()).toEqual(["edge-1", "Loading name"]);
+    expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
+    release();
+    await waitFor(() => expect(devicesList()).toEqual(["edge-1", "client-vm-584e356a-1"]));
   });
 
   it("sends no batch request when the listing names every device", async () => {

@@ -92,15 +92,20 @@ function joinList(items: string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
-/** The sentence naming the reservation's own held ports, or null when none is listed. */
+/**
+ * The sentence naming the reservation's own held ports, or null when none is
+ * listed. Each port's device is the text `deviceText` gives for its id: the
+ * Wiring tab passes the shared name source's label (issue #2141), so a device
+ * with no name to show reads as words, never as its id.
+ */
 export function heldPortsSentence(
   ports: WiringRefusalPort[],
-  deviceNames: Map<string, string> | undefined,
+  deviceText: (deviceId: string) => string,
 ): string | null {
   if (ports.length === 0) return null;
   const named = ports
     .slice(0, WIRING_REFUSAL_PORT_LIST_LIMIT)
-    .map((p) => `${p.port} on ${deviceNames?.get(p.device_id) ?? p.device_id.slice(0, 8)}`);
+    .map((p) => `${p.port} on ${deviceText(p.device_id)}`);
   const rest = ports.length - named.length;
   if (rest > 0) named.push(`${rest} more`);
   return ports.length === 1
@@ -125,7 +130,7 @@ export function otherPortsSentence(otherPorts: number, afterNamed: boolean): str
 /** The sentences saying why wiring was refused. */
 export function refusalCauseSentences(
   details: WiringRefusalDetails,
-  deviceNames: Map<string, string> | undefined,
+  deviceText: (deviceId: string) => string,
 ): string[] {
   if (details.reason === "device_not_in_reservation") {
     return ["The topology uses a device that is not in this reservation."];
@@ -134,7 +139,7 @@ export function refusalCauseSentences(
     return ["The topology could not be wired as drawn."];
   }
   const sentences = [
-    heldPortsSentence(details.ports, deviceNames),
+    heldPortsSentence(details.ports, deviceText),
     otherPortsSentence(details.otherPorts, details.ports.length > 0),
   ].filter((s): s is string => s !== null);
   return sentences.length > 0

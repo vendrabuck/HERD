@@ -164,6 +164,22 @@ NOT_IN_THE_DATA = {
         "ReservationUser's read of a list page's topology names, added by issue #2140 after "
         "every run in the store"
     ),
+    "GET /api/reservations/[id]/devices/[id]/cable-peer-names": (
+        "ACLChecker's read, as a regular user, of the switch names at its held device's "
+        "cable far ends, added by issue #2141 after every run in the store"
+    ),
+    "POST /api/reservations/ [regular user holds one]": (
+        "ACLChecker's booking at start of one of its devices for the cable far-end names "
+        "read, added by issue #2141 after every run in the store"
+    ),
+    "DELETE /api/reservations/[id] [regular user release]": (
+        "ACLChecker's cancel at stop of the booking it made at start, added by issue "
+        "#2141 after every run in the store"
+    ),
+    "POST /api/inventory/devices/batch [names a page lacks]": (
+        "ACLChecker's batch read of the device names a regular user's page lacks, added by "
+        "issue #2141 after every run in the store"
+    ),
 }
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")

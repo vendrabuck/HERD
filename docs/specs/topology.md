@@ -2591,8 +2591,12 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`says a %s reservation with no fork has no as-built record, and offers the way back`, `says a %s reservation has not started, never that it ended, and offers Retry`, `shows a load error with the server's reason and Retry for a 503, and loads the fork when Retry succeeds`, `calls a 404 on an ACTIVE reservation a load error, not a missing as-built record`, `calls a 404 a load error when the reservation itself cannot be read`); `frontend/src/test/lib/forkLoad.test.ts` (`is no-as-built for a 404 on a %s reservation`, `is not-started for a 404 on a %s reservation`, `is failed for a 404 on an ACTIVE reservation`, `waits on a 404 while the reservation read is out, and is failed once it failed`, `is failed for any other failure (%#)`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
-  while it is open (`reservationDeviceLabel`: its name; `Hidden device` for a non-admin
-  once the read answered without it; else its first 8 characters), then the holder: for
+  while it is open, with no listing, so every device is named only as the viewer may
+  see it (`useDeviceNames` and `reservationDeviceLabel`, RES-VIEW-5: its name; `Loading
+  name` while the read is out; `Unnamed device` for a name that is empty or only white
+  space; once the read answered without it, `Hidden device` for a
+  non-admin and `Unknown device` for an admin; `Unknown device` after a failure; never any
+  part of its id, issue #2141), then the holder: for
   a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to
   <end>)` with the times in the viewer's locale, and for an admin the reservation's first
   8 characters after `reservation`; for one it did not, `held by reservation <first 8>`
@@ -2600,8 +2604,8 @@ reservation's fork opens read-only.
   whose `owner_name` is empty or only blank counts as one the server did not name. The port,
   the device, and the owner are each in a `<bdi>` holding `containedText` with
   `BREAK_ANYWHERE_CLASS` (issue #2068). \
-  Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`) \
-  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and keeps the short ids where nothing is named`, `keeps the short device id while the batch read is out or after it failed, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
+  Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
+  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and says Unknown device for a device nothing names`, `says Loading name while the batch read is out and Unknown device after it failed, never the id, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is

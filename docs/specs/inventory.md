@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation), reservations (the names of a reservation device's cable far ends that are switches: name and connection type) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1310,9 +1310,10 @@ reservations) fetches them by id in one request instead of one request per devic
   Pinned by: `services/inventory/tests/test_devices.py` (`test_batch_admin_gets_all_requested_and_unknown_ids_omitted`, `test_batch_non_admin_with_no_visible_ids_returns_empty`); `tests/integration/test_device_batch_fetch.py` (`test_non_admin_batch_omits_devices_outside_visibility`)
 - **INV-BATCH-4.** Unlike the list, the batch does not force `dut_only` for a
   non-admin: a visible non-Management device is returned. By decision; see the
-  `get_devices_batch` docstring. \
+  `get_devices_batch` docstring. The reservation screens' shared name source completes
+  a non-admin's DUT-only list with it (`reservations.md`, RES-VIEW-5). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch`) \
-  Pinned by: none
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_batch_names_a_granted_switch_the_list_leaves_out`)
 - **INV-BATCH-5.** A non-admin batch fails closed: 401 `invalid token subject` for a
   non-UUID subject and 503 when the visibility lookup fails. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch`) \
@@ -3000,7 +3001,6 @@ exist); #1025 tracks the corrections.
 - INV-STATUS-9: an admin status write ignores reservation holds.
 - INV-TPL-6: a key repeated across sections.
 - INV-TPL-24: a template's type cannot change.
-- INV-BATCH-4: the batch does not force `dut_only`.
 - INV-PORT-9: repeated port names on one device.
 - INV-GRP-15: a device left in no group is not returned to `No Pool`.
 - INV-GRP-16: renaming or deleting `No Pool`.

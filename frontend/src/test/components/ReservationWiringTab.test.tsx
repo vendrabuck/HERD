@@ -25,8 +25,20 @@ const ADMIN_NAMES = new Map([
 ]);
 const NON_ADMIN_NAMES = new Map([["dev-aaaaaaaa-1", "fw-01"]]);
 let deviceNameMap: Map<string, string> | undefined = ADMIN_NAMES;
+// What the batch read answers for the ids the listing lacks (the shared name
+// source's second read, issue #2141): the devices of `batchNames` it is asked for.
+let batchNames = new Map<string, string>();
+const batchAsked: string[][] = [];
 vi.mock("@/api/inventory", () => ({
-  useAllDeviceNames: () => ({ data: deviceNameMap }),
+  useAllDeviceNames: () => ({ data: deviceNameMap, isSuccess: deviceNameMap !== undefined, isError: false }),
+  useDevicesByIds: (ids: string[]) => {
+    if (ids.length > 0) batchAsked.push([...ids]);
+    return {
+      isSuccess: ids.length > 0,
+      isError: false,
+      data: ids.filter((id) => batchNames.has(id)).map((id) => ({ id, name: batchNames.get(id) })),
+    };
+  },
 }));
 
 import { ReservationWiringTab } from "@/components/reservations/ReservationWiringTab";
@@ -469,9 +481,25 @@ describe("ReservationWiringTab wiring refusal", () => {
     expect(screen.queryByText(/No per-connection wiring/i)).not.toBeInTheDocument();
   });
 
-  it("falls back to the device's short id when its name is not known", () => {
-    renderRefused(refusal({ ports: [{ device_id: "0123456789abcdef", port: "eth9" }] }));
-    expect(detail()).toContain("Port eth9 on 01234567 is in use by another active booking.");
+  it("names a held port's device the listing lacks through the batch read, and one it answered without in words, never the id (issue #2141)", () => {
+    batchNames = new Map([["0123456789abcdef", "inst-vm-1"]]);
+    batchAsked.length = 0;
+    renderRefused(
+      refusal({
+        ports: [
+          { device_id: "0123456789abcdef", port: "eth9" },
+          { device_id: "fedcba9876543210", port: "eth8" },
+        ],
+      }),
+    );
+    expect(detail()).toContain(
+      "Ports eth9 on inst-vm-1 and eth8 on Hidden device are in use by other active bookings.",
+    );
+    expect(detail()).not.toContain("01234567");
+    expect(detail()).not.toContain("fedcba98");
+    // Only the ids the listing lacks are asked.
+    expect(batchAsked.at(-1)?.sort()).toEqual(["0123456789abcdef", "fedcba9876543210"]);
+    batchNames = new Map();
   });
 
   it.each([
