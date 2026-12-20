@@ -204,15 +204,9 @@ class ReservationUser(HerdUser):
             params={"all": "true", "limit": 50},
             name="/api/reservations/ [all, start]",
         )
-        # One (reservation, device) pair of each of those reservations, for the read
-        # of a device's cable far ends' names (issue #2141).
-        self._reservation_devices = []
         if resp.status_code == 200:
             items = resp.json()["items"]
             self._activity_ids = [r["id"] for r in items]
-            self._reservation_devices = [
-                (r["id"], r["device_ids"][0]) for r in items if r.get("device_ids")
-            ]
             self._page_topology_ids = sorted(
                 {r["topology_id"] for r in items if r.get("topology_id")}
             )
@@ -266,19 +260,6 @@ class ReservationUser(HerdUser):
             },
             # One stats row, not one per time window (issue #1305).
             name="/api/reservations/availability",
-        )
-
-    @task(1)
-    def read_cable_peer_names(self):
-        """The names of one reservation device's cable far ends (issue #2141,
-        RES-VIEW-9), which the Inventory tab asks for a far end the batch read does not
-        name: a connections read in cabling and a batch name read in inventory."""
-        if not self._reservation_devices:
-            return
-        reservation_id, device_id = random.choice(self._reservation_devices)
-        self._auth_get(
-            f"/api/reservations/{reservation_id}/devices/{device_id}/cable-peer-names",
-            name="/api/reservations/[id]/devices/[id]/cable-peer-names",
         )
 
     @task(1)
@@ -722,6 +703,41 @@ class ACLChecker(HerdUser):
         if resp.status_code == 200:
             self._device_ids = [d["id"] for d in resp.json()["items"][:4]]
 
+        # One reservation of its own that holds a device from now (issue #2141), so the
+        # cable far-end names read runs as a regular user, the viewer it is for: the
+        # route answers names only while the reservation is PENDING_PROVISION or
+        # ACTIVE, and for a non-admin cabling resolves the caller's visibility. The
+        # devices are tried in turn; a 409 or 422 is contention with the other users
+        # booking the same devices, not a failure. Cancelled in on_stop.
+        self._held = None
+        now = datetime.now(timezone.utc)
+        for device_id in self._device_ids:
+            with self._auth_post(
+                "/api/reservations/",
+                name="/api/reservations/ [regular user holds one]",
+                catch_response=True,
+                json={
+                    "device_ids": [device_id],
+                    "purpose": f"load-test-names-{uuid.uuid4().hex[:8]}",
+                    "start_time": now.isoformat(),
+                    "end_time": (now + timedelta(minutes=15)).isoformat(),
+                },
+            ) as resp:
+                if resp.status_code in (201, 409, 422):
+                    resp.success()
+                else:
+                    resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+                if resp.status_code == 201:
+                    self._held = (resp.json()["id"], device_id)
+                    break
+
+    def on_stop(self):
+        if self._held:
+            self._auth_delete(
+                f"/api/reservations/{self._held[0]}",
+                name="/api/reservations/[id] [regular user release]",
+            )
+
     @task(3)
     def batch_check(self):
         if not self._user_id or not self._device_ids:
@@ -747,6 +763,20 @@ class ACLChecker(HerdUser):
             "/api/inventory/devices/batch",
             json={"device_ids": self._device_ids},
             name="/api/inventory/devices/batch [names a page lacks]",
+        )
+
+    @task(1)
+    def read_cable_peer_names(self):
+        """The names of the switches at the far ends of the held device's cables (issue
+        #2141, RES-VIEW-9), which the Inventory tab asks for a far end the batch read
+        does not name: the caller's connections read in cabling (which resolves a
+        non-admin's visibility) and a batch read in inventory when a far end exists."""
+        if not self._held:
+            return
+        reservation_id, device_id = self._held
+        self._auth_get(
+            f"/api/reservations/{reservation_id}/devices/{device_id}/cable-peer-names",
+            name="/api/reservations/[id]/devices/[id]/cable-peer-names",
         )
 
     @task(2)

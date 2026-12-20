@@ -1,29 +1,34 @@
 """The reads a regular user's reservation screens name devices from (issue #2141).
 
-Against a running stack: a regular user owns a reservation of a DUT that a device group
+Against a running stack: a regular user owns reservations of a DUT that a device group
 shows them, beside a switch granted to them through the same group, and the DUT is cabled
-to that switch and to a second switch they are not granted. The screens' shared name
-source (`useDeviceNames`, RES-VIEW-5) walks the device list, which for a non-admin holds
-DUTs only (INV-VIS-4), and completes it with one batch read of the ids it lacks, which
-applies the caller's visibility with no DUT filter (INV-BATCH-4). This test drives those
-exact reads as the user: the list names the DUT and not the granted switch; the batch
-names the granted switch and leaves out the switch they may not see; the user's calendar
-holds their reservation (RES-CAL-3); the cable list the Inventory tab's `Connected To`
-column reads hands the user both far ends by id; and the reservation-scoped read of the
-DUT's cable far ends (RES-VIEW-9) names both, the second one a switch no other read of
-theirs names, while that switch stays as hidden from them as before. A second test pins
-that the scoped read tells a user who does not own the reservation nothing.
+to that switch, to a second switch they are not granted, and to a second DUT they are not
+granted. The screens' shared name source (`useDeviceNames`, RES-VIEW-5) walks the device
+list, which for a non-admin holds DUTs only (INV-VIS-4), and completes it with one batch
+read of the ids it lacks, which applies the caller's visibility with no DUT filter
+(INV-BATCH-4). This test drives those exact reads as the user: the list names the DUT and
+not the granted switch; the batch names the granted switch and leaves out the two devices
+they may not see; the user's calendar holds their reservation (RES-CAL-3); the cable list
+the Inventory tab's `Connected To` column reads hands the user every far end by id. The
+reservation-scoped read of the DUT's cable far ends (RES-VIEW-9) names nothing while the
+booking does not hold its devices (PENDING, and CANCELLED once cancelled); on a booking
+that holds them it names both switches, the second one a switch no other read of theirs
+names, and leaves out the second DUT, while every hidden device stays as hidden from
+them as before. A second test pins that the scoped read tells a user who does not own
+the reservation nothing, in a status in which the owner reads names.
 
-Self-seeding: a mock L1 driver and template, the two switches, the DUT (through
+Self-seeding: a mock L1 driver and template, the two switches, the two DUTs (through
 `fresh_devices`), the cables, and then a user group holding the session's non-admin user
-and a device group granting it the DUT and the first switch (cabling refuses a cable
-between devices of different device groups, so the grant comes after the cables).
-Teardown follows the contract: the reservation is cancelled first, and every device goes
+and a device group granting it the first DUT and the first switch (cabling refuses a
+cable between devices of different device groups, so the grant comes after the cables).
+Teardown follows the contract: each reservation is cancelled first, and every device goes
 through `delete_device_checked`, which removes its cables first.
 """
 
+import asyncio
 import io
 import tarfile
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +38,9 @@ import pytest
 from ._device_teardown import delete_device_checked
 
 _MOCK_L1_DIR = Path(__file__).resolve().parents[2] / "drivers" / "mock_l1"
+
+# How long a reservation that starts now may take to leave PENDING_PROVISION.
+ACTIVE_POLL_SECONDS = 30
 
 
 def _mock_l1_tarball() -> bytes:
@@ -181,38 +189,64 @@ async def _batch_names(client, ids: list[str]) -> dict[str, str]:
     return {d["id"]: d["name"] for d in resp.json()["items"]}
 
 
-@pytest.mark.timeout(90)
+async def _book(client, device_id: str, start: datetime, purpose: str) -> str:
+    resp = await client.post(
+        "/reservations/",
+        json={
+            "device_ids": [device_id],
+            "purpose": purpose,
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _wait_held(client, reservation_id: str) -> str:
+    """The owner's read of a booking that starts now, once it has left
+    PENDING_PROVISION (or the last status seen when the time ran out)."""
+    deadline = time.monotonic() + ACTIVE_POLL_SECONDS
+    status = None
+    while time.monotonic() < deadline:
+        resp = await client.get(f"/reservations/{reservation_id}")
+        resp.raise_for_status()
+        status = resp.json()["status"]
+        if status != "PENDING_PROVISION":
+            return status
+        await asyncio.sleep(0.5)
+    return status
+
+
+async def _cancel(client, reservation_id: str) -> None:
+    resp = await client.delete(f"/reservations/{reservation_id}")
+    assert resp.status_code in (200, 204, 409), resp.text
+
+
+@pytest.mark.timeout(120)
 async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see(
     admin_client, user_client, fresh_devices, two_switches, grant_to_user
 ):
-    (dut,) = await fresh_devices(1)
+    dut, other_dut = await fresh_devices(2)
     granted, ungranted = two_switches
     await _cable(admin_client, dut["id"], "eth0", granted["id"], "p1")
     await _cable(admin_client, dut["id"], "eth1", ungranted["id"], "p1")
+    await _cable(admin_client, dut["id"], "eth2", other_dut["id"], "eth2")
     await grant_to_user([dut["id"], granted["id"]])
 
-    reservation_id = None
+    future_id = held_id = None
     try:
-        # Scheduled two days ahead: created PENDING, nothing provisioned.
+        # Scheduled two days ahead: created PENDING, nothing held.
         start = datetime.now(timezone.utc) + timedelta(days=2)
         end = start + timedelta(hours=1)
-        resp = await user_client.post(
-            "/reservations/",
-            json={
-                "device_ids": [dut["id"]],
-                "purpose": "device names integration",
-                "start_time": start.isoformat(),
-                "end_time": end.isoformat(),
-            },
-        )
-        assert resp.status_code == 201, resp.text
-        reservation_id = resp.json()["id"]
+        future_id = await _book(user_client, dut["id"], start, "device names integration")
 
         # The list: the DUT only, never a switch, granted or not (INV-VIS-4).
         walked = await _walk_names(user_client)
         assert walked.get(dut["id"]) == dut["name"]
         assert granted["id"] not in walked
         assert ungranted["id"] not in walked
+        assert other_dut["id"] not in walked
 
         # The user's calendar holds their reservation, and the two reads name its device.
         resp = await user_client.get(
@@ -223,7 +257,7 @@ async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_ma
             },
         )
         resp.raise_for_status()
-        mine = [r for r in resp.json() if r["id"] == reservation_id]
+        mine = [r for r in resp.json() if r["id"] == future_id]
         assert len(mine) == 1
         assert mine[0]["device_ids"] == [dut["id"]]
 
@@ -237,34 +271,54 @@ async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_ma
             c["device_b_id"] if c["device_a_id"] == dut["id"] else c["device_a_id"]
             for c in resp.json()["items"]
         }
-        assert far_ends == {granted["id"], ungranted["id"]}
+        assert far_ends == {granted["id"], ungranted["id"], other_dut["id"]}
 
         # The shared source asks the batch read for exactly what the list lacks: it
-        # names the granted switch and leaves out the switch the user may not see.
+        # names the granted switch and leaves out the two devices the user may not see.
         lacking = sorted(far_ends - walked.keys())
-        assert lacking == sorted([granted["id"], ungranted["id"]])
+        assert lacking == sorted([granted["id"], ungranted["id"], other_dut["id"]])
         named = await _batch_names(user_client, lacking)
         assert named == {granted["id"]: granted["name"]}
 
         # The same switch, read one by one, is visible and hidden the same way: the
         # batch names nothing the user could not read alone.
         assert (await user_client.get(f"/inventory/devices/{granted['id']}")).status_code == 200
-        hidden = await user_client.get(f"/inventory/devices/{ungranted['id']}")
-        assert hidden.status_code == 404, hidden.text
+        for hidden_id in (ungranted["id"], other_dut["id"]):
+            hidden = await user_client.get(f"/inventory/devices/{hidden_id}")
+            assert hidden.status_code == 404, hidden.text
 
-        # An admin's batch names both, so an admin's screens name every device that exists.
+        # An admin's batch names all three, so an admin's screens name every device that
+        # exists.
         assert await _batch_names(admin_client, lacking) == {
             granted["id"]: granted["name"],
             ungranted["id"]: ungranted["name"],
+            other_dut["id"]: other_dut["name"],
         }
 
-        # The reservation-scoped read the Inventory tab asks for the far ends the batch
-        # did not name (RES-VIEW-9): both far ends of the DUT's cables, by name only.
-        scoped_path = f"/reservations/{reservation_id}/devices/{dut['id']}/cable-peer-names"
-        resp = await user_client.get(scoped_path)
+        # The reservation-scoped read (RES-VIEW-9) on the booking that does not yet hold
+        # its devices: no names, and the same once it is cancelled.
+        future_path = f"/reservations/{future_id}/devices/{dut['id']}/cable-peer-names"
+        resp = await user_client.get(future_path)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"reservation_id": future_id, "device_id": dut["id"], "peers": []}
+        await _cancel(user_client, future_id)
+        resp = await user_client.get(future_path)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["peers"] == []
+        future_id = None
+
+        # A booking that starts now holds its devices: the scoped read names the two
+        # switches at the far ends of the DUT's cables, by name only, and leaves out the
+        # far end that is a DUT.
+        held_id = await _book(
+            user_client, dut["id"], datetime.now(timezone.utc), "device names, held"
+        )
+        assert await _wait_held(user_client, held_id) == "ACTIVE"
+        held_path = f"/reservations/{held_id}/devices/{dut['id']}/cable-peer-names"
+        resp = await user_client.get(held_path)
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
-            "reservation_id": reservation_id,
+            "reservation_id": held_id,
             "device_id": dut["id"],
             "peers": sorted(
                 [
@@ -274,31 +328,40 @@ async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_ma
                 key=lambda p: p["device_id"],
             ),
         }
+        assert other_dut["name"] not in resp.text
 
-        # Visibility did not widen: the switch they may not see is still a 404 one by
-        # one, still out of the batch, and still out of the list.
-        assert (await user_client.get(f"/inventory/devices/{ungranted['id']}")).status_code == 404
-        assert ungranted["id"] not in await _batch_names(user_client, [ungranted["id"]])
-        assert ungranted["id"] not in await _walk_names(user_client)
+        # Visibility did not widen: each hidden device is still a 404 one by one, still
+        # out of the batch, and still out of the list.
+        for hidden_id in (ungranted["id"], other_dut["id"]):
+            assert (await user_client.get(f"/inventory/devices/{hidden_id}")).status_code == 404
+            assert hidden_id not in await _batch_names(user_client, [hidden_id])
+            assert hidden_id not in await _walk_names(user_client)
 
         # A device the reservation does not hold is refused, and names nothing.
         resp = await user_client.get(
-            f"/reservations/{reservation_id}/devices/{ungranted['id']}/cable-peer-names"
+            f"/reservations/{held_id}/devices/{ungranted['id']}/cable-peer-names"
         )
         assert resp.status_code == 404
         assert resp.json() == {"detail": "Device not in this reservation"}
+
+        # Once cancelled, the booking no longer holds its devices: no names.
+        await _cancel(user_client, held_id)
+        resp = await user_client.get(held_path)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["peers"] == []
+        held_id = None
     finally:
-        if reservation_id:
-            resp = await user_client.delete(f"/reservations/{reservation_id}")
-            assert resp.status_code in (200, 204, 409), resp.text
+        for reservation_id in (future_id, held_id):
+            if reservation_id:
+                await _cancel(user_client, reservation_id)
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(120)
 async def test_the_cable_peer_names_read_tells_anyone_else_nothing(
     admin_client, user_client, fresh_devices, two_switches
 ):
-    """RES-VIEW-9: the scoped read answers the reservation's owner or an admin. The
-    session's regular user asking about the admin's reservation gets the 404 an
+    """RES-VIEW-9: the scoped read answers the reservation's owner or an admin. On an
+    admin's booking that holds its devices, the session's regular user gets the 404 an
     unknown reservation gets, the same body, and no name; the admin owner reads it."""
     (dut,) = await fresh_devices(1)
     switch, _ = two_switches
@@ -306,18 +369,10 @@ async def test_the_cable_peer_names_read_tells_anyone_else_nothing(
 
     reservation_id = None
     try:
-        start = datetime.now(timezone.utc) + timedelta(days=2)
-        resp = await admin_client.post(
-            "/reservations/",
-            json={
-                "device_ids": [dut["id"]],
-                "purpose": "device names integration, admin owner",
-                "start_time": start.isoformat(),
-                "end_time": (start + timedelta(hours=1)).isoformat(),
-            },
+        reservation_id = await _book(
+            admin_client, dut["id"], datetime.now(timezone.utc), "device names, admin owner"
         )
-        assert resp.status_code == 201, resp.text
-        reservation_id = resp.json()["id"]
+        assert await _wait_held(admin_client, reservation_id) == "ACTIVE"
         path = f"/reservations/{reservation_id}/devices/{dut['id']}/cable-peer-names"
 
         foreign = await user_client.get(path)
@@ -334,5 +389,4 @@ async def test_the_cable_peer_names_read_tells_anyone_else_nothing(
         assert owner.json()["peers"] == [{"device_id": switch["id"], "name": switch["name"]}]
     finally:
         if reservation_id:
-            resp = await admin_client.delete(f"/reservations/{reservation_id}")
-            assert resp.status_code in (200, 204, 409), resp.text
+            await _cancel(admin_client, reservation_id)
