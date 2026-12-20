@@ -35,9 +35,10 @@ import { describe, expect, it } from "vitest";
  * dev.uuid; x.slice(0, 8)`, `peers[i].slice(0, 8)`), an id whose last name ends
  * in `_id` but does not hold `device` (`user_id`, `job_id`), a call nested in
  * the call before the cut (`f(g(x)).slice`), an id printed whole, and a screen
- * outside the listed places. What it wrongly reports: a cut of a name that is
- * not an id but ends in `Id` or holds `device` (none today beyond
- * `HONEST_CUTS`). The render tests of each place (`ReservationInventoryTab`,
+ * outside the listed places. What it wrongly reports: a cut of an id that is
+ * not a device's but ends in `Id` (`reservationId`, `templateId`), or of a
+ * name that holds `device` but is not an id (`deviceName.slice(0, 40)`); none
+ * today beyond `HONEST_CUTS`. The render tests of each place (`ReservationInventoryTab`,
  * `ReservationRoutesTab`, `ReservationCalendarPage`, `EditDevicesModal`,
  * `ReservationStatusTab`, `CreateReservationModal`, `ActivitySection`,
  * `ForkConflictDialog`, `ReservationWiringTab`) are what prove the words; this
@@ -91,11 +92,11 @@ const RAW_READ = /\b(useAllDeviceNames|useDevicesByIds)\s*\(/g;
 const CUT_METHOD = String.raw`\.(?:slice|substring|substr|split)\s*\(`;
 // A chain of names, `?.`, `.`, `!`, and bracketed keys ending right before a cut.
 const CHAIN = String.raw`[A-Za-z_$][\w$]*(?:(?:\?\.|\.|!\.?)[A-Za-z_$][\w$]*|\[[^\]]*\])*`;
-const CHAIN_CUT = new RegExp(String.raw`(${CHAIN})!?\s*${CUT_METHOD}`, "g");
+const CHAIN_CUT = new RegExp(String.raw`(${CHAIN})!?\??\s*${CUT_METHOD}`, "g");
 // A call result right before a cut: the call's arguments, with no call nested in them.
-const CALL_CUT = new RegExp(String.raw`\(([^()]*)\)!?\s*${CUT_METHOD}`, "g");
+const CALL_CUT = new RegExp(String.raw`\(([^()]*)\)!?\??\s*${CUT_METHOD}`, "g");
 // A template literal right before a cut.
-const TEMPLATE_CUT = new RegExp(String.raw`\x60([^\x60]*)\x60\s*${CUT_METHOD}`, "g");
+const TEMPLATE_CUT = new RegExp(String.raw`\x60([^\x60]*)\x60\??\s*${CUT_METHOD}`, "g");
 const WHOLE_CHAIN = new RegExp(String.raw`^${CHAIN}!?$`);
 
 /**
@@ -210,6 +211,8 @@ describe("the scan itself", () => {
     "conn.deviceId.split('-')[0]",
     "peerIds[i].slice(0, 8)",
     "peer.slice(0, 8)",
+    "hop.device_id?.slice(0, 8)",
+    "String(conn.deviceId)?.slice(0, 8)",
   ])("reports a cut of a device id: %s", (code) => {
     expect(deviceCuts(code)).toHaveLength(1);
   });
@@ -217,6 +220,7 @@ describe("the scan itself", () => {
   it.each([
     "reservation.user_id.slice(0, 8)",
     "items.slice(0, -1)",
+    "items?.slice(0, -1)",
     "ports.slice(0, LIMIT)",
     "// hop.device_id.slice(0, 8)",
     "selectedDeviceIds.slice(0, 10)",

@@ -902,9 +902,10 @@ export async function fetchCablePeerNames(
 
 /**
  * The names of one reservation device's cable far ends; asks nothing while
- * `enabled` is false. A failed read is not retried (`retry: false`): the tab
- * then shows its words for a name it does not have, so each expanded row sends
- * the read at most once.
+ * `enabled` is false. A failed read is not retried (`retry: false`) and the
+ * read is not sent again when the window regains focus
+ * (`refetchOnWindowFocus: false`): the tab then shows its words for a name it
+ * does not have, so each expanded row sends the read at most once.
  */
 export function useCablePeerNames(reservationId: string, deviceId: string, enabled: boolean) {
   return useQuery({
@@ -912,6 +913,7 @@ export function useCablePeerNames(reservationId: string, deviceId: string, enabl
     queryFn: () => fetchCablePeerNames(reservationId, deviceId),
     enabled,
     retry: false,
+    refetchOnWindowFocus: false,
   });
 }
 
