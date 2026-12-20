@@ -16,8 +16,15 @@ What it requires:
   `schedule` is one daily cron entry (`M H * * *`, both plain numbers) whose minute is
   not a multiple of 5 and whose time is at least 60 minutes, around the clock, from
   every cron time in nightly.yml.
-- Concurrency: the group is exactly `issue-triage-${{ github.event_name }}`, so an
-  issue or label event never cancels a scheduled or hand-started run.
+- Concurrency: the top-level `concurrency` is exactly two keys, the group
+  `issue-triage-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}`
+  and `cancel-in-progress: true`, so an `issues` run is cancelled only by a newer
+  `issues` run for the same issue, and an issue or label event never cancels a
+  scheduled or hand-started run.
+- The wait: exactly one `sleep` step, of at least 60 seconds, whose `if:` is exactly
+  `github.event_name == 'issues' || github.event_name == 'label'`, before the listing;
+  with the concurrency above it is what lets a burst of label changes on one issue be
+  judged once.
 - Permissions: the top-level `permissions` is `{}`, and every job's is exactly
   `contents: read` and `issues: read`.
 - Nothing can turn the check off or green on failure: no `continue-on-error`,
@@ -25,10 +32,16 @@ What it requires:
   the listing step, or on the check step; no workflow-level `env`; the job's `env` is
   exactly `ISSUE_LIMIT`, a whole number of at least 500; the listing step's `env` is
   exactly `GH_TOKEN: ${{ github.token }}` and no other step has an `env`.
-- Untrusted event text never reaches the job: in the whole text and in every parsed
-  key and value, `github.event` followed by anything but `_name`, and `github[`, are
-  refused; every `${{ }}` expression in a parsed key or value is exactly
-  `github.event_name` or `github.token`; `secrets.` and `secrets[` appear nowhere.
+- Untrusted event text never reaches the job. The one exception is the issue's
+  number, in the concurrency group only: with the top-level concurrency group set
+  aside once it equals the pinned value, `github.event` followed by anything but
+  `_name`, and `github[`, in any letter case, are refused in every parsed key and
+  value; every `${{ }}` expression in a parsed key or value is exactly
+  `github.event_name` or `github.token`; no step's `run` holds `${{` at all. In the
+  text, comments included, a line that matches the same `github.event` pattern is
+  refused unless it holds no `#` and, read alone as YAML, is exactly the mapping
+  `group: <the pinned group>`, and at most one line may be that. `secrets.` and
+  `secrets[` appear nowhere, in any letter case.
 - The steps: each `uses` step is `actions/checkout` with `with` exactly
   `persist-credentials: false`; each `run` step holds exactly ONE simple command (no
   `;`, `&&`, `||`, `|`, `&`, and no second line once backslash continuations are
@@ -55,14 +68,18 @@ Limits:
   variable that holds a command or an option is not resolved, so a value set outside
   the step (the runner's environment, an action's output) is not seen.
 - The expression allowlist reads `${{ }}` in parsed strings; a bare `if:` condition is
-  read only by the `github.event` and `secrets` scans and by the rule that the listing
-  and check steps carry none.
+  read only by the `github.event` and `secrets` scans, by the rule that the listing
+  and check steps carry none, and by the wait's pinned condition.
 - What `actions/checkout` and gh do is trusted, and a later change to ci.yml's pin is
   what this file must follow.
 - The repository's ruleset is not read: that no required check names this job is a
   setting outside the tree (the triggers make it never report on a pull request).
-- The wait before reading and `cancel-in-progress` are not pinned; the script's
-  behavior is tests/unit/test_check_bug_priority_labels.py's.
+- The group is compared as a string, spacing included: how GitHub evaluates it (the
+  issue's number on an `issues` event, an empty string and so `all` on the other
+  three) is GitHub's documented behavior, not tested here. The group must sit on one
+  line of the text (a folded or continued scalar is refused), and a mapping that
+  repeats a key is read as PyYAML reads it, the last value winning.
+- The script's behavior is tests/unit/test_check_bug_priority_labels.py's.
 """
 
 from __future__ import annotations
@@ -85,7 +102,12 @@ SCRIPT = "scripts/check_bug_priority_labels.py"
 TRIGGERS = {"schedule", "issues", "label", "workflow_dispatch"}
 ISSUE_TYPES = {"labeled", "unlabeled", "reopened"}
 LABEL_TYPES = {"edited", "deleted"}
-CONCURRENCY_GROUP = "issue-triage-${{ github.event_name }}"
+CONCURRENCY_GROUP = (
+    "issue-triage-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}"
+)
+CONCURRENCY = {"group": CONCURRENCY_GROUP, "cancel-in-progress": True}
+WAIT_IF = "github.event_name == 'issues' || github.event_name == 'label'"
+MIN_WAIT_SECONDS = 60
 JOB_PERMISSIONS = {"contents": "read", "issues": "read"}
 LISTING_ENV = {"GH_TOKEN": "${{ github.token }}"}
 CHECKOUT_WITH = {"persist-credentials": False}
@@ -104,8 +126,8 @@ LISTING_OPTIONS = (
 
 _USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+?)@(\S+)(?:\s+#\s*(\S.*))?$")
 _SHA = re.compile(r"[0-9a-f]{40}")
-_EVENT = re.compile(r"github\s*\.\s*event(?!_name\b)|github\s*\[")
-_SECRET = re.compile(r"secrets\s*[.\[]")
+_EVENT = re.compile(r"github\s*\.\s*event(?!_name\b)|github\s*\[", re.I)
+_SECRET = re.compile(r"secrets\s*[.\[]", re.I)
 _EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 
 
@@ -213,6 +235,17 @@ def _redirect_targets(words: list[str]) -> list[str]:
     return targets
 
 
+def _is_group_line(line: str) -> bool:
+    """Whether a line of the text, read alone as YAML, is exactly the pinned group and
+    holds no `#` (so no comment can ride on it)."""
+    if "#" in line:
+        return False
+    try:
+        return yaml.safe_load(line.strip()) == {"group": CONCURRENCY_GROUP}
+    except yaml.YAMLError:
+        return False
+
+
 def _forbidden_keys(where: str, mapping) -> list[str]:
     if not isinstance(mapping, dict):
         return []
@@ -253,9 +286,17 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
             if gap < MIN_GAP_MINUTES:
                 problems.append(f"cron {cron!r} runs {gap} minutes from the nightly's")
 
-    group = (workflow.get("concurrency") or {}).get("group")
+    concurrency = workflow.get("concurrency")
+    concurrency = concurrency if isinstance(concurrency, dict) else {}
+    group = concurrency.get("group")
     if group != CONCURRENCY_GROUP:
         problems.append(f"the concurrency group is {group!r}, expected {CONCURRENCY_GROUP!r}")
+    if concurrency.get("cancel-in-progress") is not True:
+        problems.append(
+            f"cancel-in-progress is {concurrency.get('cancel-in-progress')!r}, expected true"
+        )
+    if set(concurrency) - set(CONCURRENCY):
+        problems.append(f"the concurrency keys are {sorted(concurrency)}, expected {CONCURRENCY}")
 
     # Permissions, and the keys that could turn the check off.
     if workflow.get("permissions") != {}:
@@ -288,10 +329,31 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
                 f"to a whole number of at least {MIN_LIMIT}"
             )
 
-    # Untrusted event text, expressions, and secrets.
-    strings = list(_strings(workflow))
-    if any(_EVENT.search(item) for item in [text, *strings]):
-        problems.append("the workflow reads a github.event field (only github.event_name may)")
+    # Untrusted event text, expressions, and secrets. The pinned group, and only it,
+    # may read the issue's number: it is set aside from the parsed scan once it is
+    # exactly the pinned value, and its one line is the only line the text scan lets
+    # through.
+    scanned = copy.deepcopy(workflow)
+    if isinstance(scanned.get("concurrency"), dict) and group == CONCURRENCY_GROUP:
+        del scanned["concurrency"]["group"]
+    strings = list(_strings(scanned))
+    if any(_EVENT.search(item) for item in strings):
+        problems.append(
+            "the workflow reads a github.event field (only github.event_name may, and "
+            "the issue's number only in the concurrency group)"
+        )
+    group_lines = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not _EVENT.search(line):
+            continue
+        if _is_group_line(line):
+            group_lines.append(number)
+        else:
+            problems.append(
+                f"line {number} reads a github.event field outside the concurrency group"
+            )
+    if len(group_lines) > 1:
+        problems.append(f"lines {group_lines} each read a github.event field, expected one")
     for item in strings:
         for expression in _EXPRESSION.findall(item):
             if expression.strip() not in ALLOWED_EXPRESSIONS:
@@ -302,8 +364,12 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
     # The steps.
     listings: list[tuple[str, list[str]]] = []
     checks: list[tuple[str, list[str]]] = []
+    waits: list[tuple[str, int, int, object]] = []
+    listing_steps_at: list[int] = []
+    step_at = -1
     for job_name, job in jobs.items():
         for index, step in enumerate(job.get("steps") or []):
+            step_at += 1
             label = f"job {job_name} step {index} ({step.get('name', '')})"
             problems += _forbidden_keys(label, step)
             if "uses" in step:
@@ -318,6 +384,8 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
                 problems.append(f"{label}: has neither uses nor run")
                 continue
             run = str(step["run"])
+            if "${{" in run:
+                problems.append(f"{label}: run holds a `${{{{ }}}}` expression")
             for token in SUBSTITUTIONS:
                 if token in run:
                     problems.append(f"{label}: run holds {token!r}")
@@ -338,10 +406,13 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
             if words[:3] == ["gh", "issue", "list"]:
                 kind = "listing"
                 listings.append((label, words))
+                listing_steps_at.append(step_at)
             elif words[:3] == ["python3", "-I", SCRIPT]:
                 kind = "check"
                 checks.append((label, words))
-            elif not (len(words) == 2 and words[0] == "sleep" and words[1].isdigit()):
+            elif len(words) == 2 and words[0] == "sleep" and words[1].isdigit():
+                waits.append((label, step_at, int(words[1]), step.get("if")))
+            else:
                 problems.append(f"{label}: runs {words}, not sleep, the listing, or the check")
             if kind is not None and "if" in step:
                 problems.append(f"{label}: the {kind} step has an `if:`")
@@ -351,6 +422,15 @@ def workflow_problems(workflow: dict, text: str, nightly: dict, ci_text: str) ->
             if kind != "listing" and env is not None:
                 problems.append(f"{label}: sets an env")
 
+    if len(waits) != 1:
+        problems.append(f"{len(waits)} wait steps run `sleep`, expected 1")
+    for label, at, seconds, condition in waits:
+        if seconds < MIN_WAIT_SECONDS:
+            problems.append(f"{label}: the wait is {seconds} seconds, at least {MIN_WAIT_SECONDS}")
+        if condition != WAIT_IF:
+            problems.append(f"{label}: the wait's `if:` is {condition!r}, expected {WAIT_IF!r}")
+        if any(at > listing_at for listing_at in listing_steps_at):
+            problems.append(f"{label}: the wait comes after the listing")
     if len(listings) != 1:
         problems.append(f"{len(listings)} steps run `gh issue list`, expected 1")
     if len(checks) != 1:
@@ -456,6 +536,7 @@ CHECK_RUN = (
 )
 CHECK_NAME = "      - name: Check the bug priority labels\n"
 LISTING_NAME = "      - name: List the open issues\n"
+GROUP_LINE = f"  group: {CONCURRENCY_GROUP}\n"
 
 
 def _job(workflow: dict) -> dict:
@@ -724,6 +805,119 @@ BROKEN = {
     "no timeout": (lambda w, t: _job(w).pop("timeout-minutes"), "timeout-minutes"),
     "other runner": (lambda w, t: _job(w).__setitem__("runs-on", "self-hosted"), "runs on"),
     "no concurrency": (lambda w, t: w.pop("concurrency"), "concurrency group"),
+    "the old group, one per event name": (
+        _text(GROUP_LINE, "  group: issue-triage-${{ github.event_name }}\n"),
+        "concurrency group is",
+    ),
+    "a group by issue alone, events mixed": (
+        _text(GROUP_LINE, "  group: issue-triage-${{ github.event.issue.number || 'all' }}\n"),
+        "concurrency group is",
+    ),
+    "a group with no fallback": (
+        _text(" || 'all' }}", " }}"),
+        "concurrency group is",
+    ),
+    "the issue title in the group": (
+        _text("github.event.issue.number", "github.event.issue.title"),
+        "concurrency group is",
+    ),
+    "a comment riding on the group line": (
+        _text(GROUP_LINE, GROUP_LINE.rstrip("\n") + " # github.event.issue.title\n"),
+        "outside the concurrency group",
+    ),
+    "cancel-in-progress false": (
+        _text("cancel-in-progress: true", "cancel-in-progress: false"),
+        "cancel-in-progress is",
+    ),
+    "no cancel-in-progress": (_text("  cancel-in-progress: true\n", ""), "cancel-in-progress is"),
+    "cancel-in-progress as an expression": (
+        _text(
+            "cancel-in-progress: true",
+            "cancel-in-progress: ${{ github.event_name == 'issues' }}",
+        ),
+        "cancel-in-progress is",
+    ),
+    "the issue title in a comment": (
+        _text("# Triggers:", "# Triggers: github.event.issue.title"),
+        "outside the concurrency group",
+    ),
+    "the issue number in a run line": (
+        _text(CHECK_NAME, '      - run: echo "${{ github.event.issue.number }}"\n\n' + CHECK_NAME),
+        "github.event field",
+    ),
+    "the issue number in the wait": (
+        _text("run: sleep 60", "run: sleep ${{ github.event.issue.number }}"),
+        "run holds a `${{ }}` expression",
+    ),
+    "the event name in a run line": (
+        _text("run: sleep 60", "run: sleep ${{ github.event_name }}"),
+        "run holds a `${{ }}` expression",
+    ),
+    "the token in a run line": (
+        _text(LISTING_RUN, LISTING_RUN + " ${{ github.token }}"),
+        "run holds a `${{ }}` expression",
+    ),
+    "the issue number in a step env": (
+        _text(
+            "          GH_TOKEN: ${{ github.token }}\n",
+            "          GH_TOKEN: ${{ github.token }}\n"
+            "          ISSUE: ${{ github.event.issue.number }}\n",
+        ),
+        "github.event field",
+    ),
+    "the issue number in a job concurrency": (
+        _text(
+            "    timeout-minutes: 5\n",
+            "    timeout-minutes: 5\n    concurrency:\n"
+            "      group: ${{ github.event.issue.number }}\n",
+        ),
+        "github.event field",
+    ),
+    "the issue number in the wait's if": (
+        _text(f"if: {WAIT_IF}", "if: github.event.issue.number > 0"),
+        "github.event field",
+    ),
+    "the pinned group repeated in a block scalar": (
+        _text("permissions: {}\n", "permissions: {}\n\nnote: |\n" + GROUP_LINE),
+        "each read a github.event field",
+    ),
+    "the group lent to a step env through an alias": (
+        lambda w, t: t.replace("  group: ", "  group: &g ", 1).replace(
+            "          GH_TOKEN: ${{ github.token }}\n",
+            "          GH_TOKEN: ${{ github.token }}\n          ISSUE: *g\n",
+        ),
+        "github.event field",
+    ),
+    "the issue user in the group's place": (
+        _text(GROUP_LINE, "  group: ${{ github.event.issue.user.login }}\n"),
+        "github.event field",
+    ),
+    "an event field in capitals in the checkout's if": (
+        _text(
+            "          persist-credentials: false\n",
+            "          persist-credentials: false\n        if: GITHUB.EVENT.issue.title == 'x'\n",
+        ),
+        "github.event field",
+    ),
+    "a secret in capitals in a comment": (
+        _text("# Triggers:", "# Triggers: SECRETS.HERD_PAT"),
+        "names a secret",
+    ),
+    "no wait": (lambda w, t: _job(w)["steps"].pop(1), "0 wait steps"),
+    "a short wait": (_text("run: sleep 60", "run: sleep 10"), "the wait is 10 seconds"),
+    "a wait on every event": (_text(f"        if: {WAIT_IF}\n", ""), "the wait's `if:`"),
+    "a wait on issue events only": (
+        _text(f"if: {WAIT_IF}", "if: github.event_name == 'issues'"),
+        "the wait's `if:`",
+    ),
+    "two waits": (
+        _text(CHECK_NAME, f"      - if: {WAIT_IF}\n        run: sleep 60\n\n" + CHECK_NAME),
+        "2 wait steps",
+    ),
+    "the wait after the listing": (
+        lambda w, t: _job(w)["steps"].append(_job(w)["steps"].pop(1)),
+        "the wait comes after the listing",
+    ),
     "checkout by tag": (
         lambda w, t: re.sub(r"actions/checkout@[0-9a-f]{40} # v\S+", "actions/checkout@v7", t),
         "not pinned by a commit SHA",
@@ -760,6 +954,14 @@ HONEST = {
     "a comment edited": _text("# Triggers:", "# Triggers (reviewed):"),
     "cron hour moved": _text('"37 15 * * *"', '"37 17 * * *"'),
     "a longer wait": _text("run: sleep 60", "run: sleep 90"),
+    "the group in double quotes": _text(GROUP_LINE, f'  group: "{CONCURRENCY_GROUP}"\n'),
+    "cancel-in-progress before the group": _text(
+        GROUP_LINE + "  cancel-in-progress: true\n",
+        "  cancel-in-progress: true\n" + GROUP_LINE,
+    ),
+    "the concurrency comment reworded": _text(
+        "# One group per event name,", "# A group per event name,"
+    ),
 }
 
 

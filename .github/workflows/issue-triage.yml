@@ -18,12 +18,22 @@
 # often labelled a moment after it is opened, and a run on `opened` would read it
 # half labelled and go red for nothing. An issue opened with no label at all breaks
 # no rule, and the daily run catches anything the events miss.
-# A run on an issue or label event first waits a minute, and a newer run of the same
-# event cancels one still in progress, so a burst of label changes (adding `bug` and
-# then a P label, or swapping one P label for another) whose second change follows
-# the first within about a minute is judged once, after both, rather than red between
-# the two clicks. A second change later than that can leave a red run behind it,
-# which the run the second change starts follows with a green one.
+# A run on an issue or label event first waits a minute. A newer run started by an
+# issue event cancels one for the same issue still in progress (a newer run started
+# by a label event cancels an older label event run), so a burst of label changes on
+# one issue (adding `bug` and then a P label, or swapping one P label for another)
+# whose second change follows the first within about a minute is judged once, after
+# both, rather than red between the two clicks. A second change later than that can
+# leave a red run behind it, which the run the second change starts follows with a
+# green one. An issue filed with two labels at once reports two `labeled` events, so
+# it shows one cancelled run beside the run that judges it. A reopen carries the
+# issue's number too, so it shares that issue's group with its label changes.
+# Runs for different issues never cancel each other: a burst that labels N issues,
+# each issue's changes within about a minute, ends in N finished runs, one per issue.
+# Every run lists the whole tracker, and its minute of waiting follows only its own
+# issue's last change, so a run can go red on another issue that is half labelled at
+# the moment it lists (`bug` set, its P label not yet); that issue's own run, which
+# waits a minute after that issue's last change, judges it again.
 #
 # Never a pull request check: no pull_request, pull_request_target, or push
 # trigger, so it never runs or reports on a pull request and a red run blocks no
@@ -34,8 +44,9 @@
 #
 # The listing must be complete: gh stops at --limit, so the script is given the same
 # limit and refuses (exit 2) a list that reached it. An issue event's title and body
-# are untrusted text: the file reads no event field anywhere (only the event's name),
-# no `run:` line uses a `${{ }}` expression, and the job reads the tracker again.
+# are untrusted text: besides the event's name the file reads one event field, the
+# issue's number (an integer GitHub assigns), and only in the concurrency group; no
+# `run:` line uses a `${{ }}` expression, and the job reads the tracker again.
 #
 # tests/unit/test_issue_triage_wiring.py pins this file; the script's own tests are
 # tests/unit/test_check_bug_priority_labels.py.
@@ -52,13 +63,19 @@ on:
 
 permissions: {}
 
-# One group per event name: the newest run of an event reads the whole tracker again,
-# so an older run of the same event still in progress has nothing left to say and is
-# cancelled (a cancelled run is not a failure). Grouping by event name, not by ref
-# (every trigger here runs on the default branch), keeps an issue or label event from
-# cancelling a scheduled or hand-started run and the red result it may be reporting.
+# One group per event name, and for an `issues` event one per issue: the payload of
+# an `issues` event carries the issue, so the group ends in its number, while a
+# `label`, `schedule`, or `workflow_dispatch` payload carries none, the missing
+# number reads as an empty string, and the group ends in `all`. The newest run in a
+# group reads the whole tracker again, so an older run in the same group still in
+# progress has nothing left to say and is cancelled (a cancelled run is not a
+# failure); runs for different issues are in different groups and never cancel each
+# other. Grouping by event name,
+# not by ref (every trigger here runs on the default branch), keeps an issue or label
+# event from cancelling a scheduled or hand-started run and the red result it may be
+# reporting.
 concurrency:
-  group: issue-triage-${{ github.event_name }}
+  group: issue-triage-${{ github.event_name }}-${{ github.event.issue.number || 'all' }}
   cancel-in-progress: true
 
 jobs:
