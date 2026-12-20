@@ -2068,7 +2068,7 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/{id}/fork/versions/{vid}` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/fork/versions/{vid}/restore` | POST | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
 | `/api/reservations/{id}/wiring-status` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
-| `/api/reservations/{id}/devices/{device_id}/cable-peer-names` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
+| `/api/reservations/{id}/devices/{device_id}/cable-peer-names` | GET | owner only; names only while PENDING_PROVISION or ACTIVE | owner or admin; names only while PENDING_PROVISION or ACTIVE | owner or admin; names only while PENDING_PROVISION or ACTIVE |
 | `/api/reservations/{id}/wiring/retry` | POST | owner only, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION |
 | `/api/reservations/internal/{id}/provision-result` | POST | internal | internal | internal |
 | `/api/reservations/purpose-categories` | GET | yes | yes | yes |
@@ -2190,12 +2190,15 @@ device-hours through HERD to the owner or any admin, the fork routes' rule; anyo
 gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
 the calendar carries the figures.
 `GET /api/reservations/{id}/devices/{device_id}/cable-peer-names` (issue #2141,
-RES-VIEW-9) answers the owner or any admin the NAMES of the devices at the far ends of one
-of the reservation's devices' cables, the far ends the caller's own connections read shows
-them by id. A regular owner so reads the name of a switch they may not otherwise read, and
-nothing else about it, the decision #2139 made for the Wiring tab; their device
-visibility does not change. Anyone else, and a device the reservation does not hold, gets
-a 404.
+RES-VIEW-9) answers the owner or any admin the NAMES of the switches at the far ends of
+one of the reservation's devices' cables, among the far ends the caller's own connections
+read shows them by id, and only while the reservation holds its devices
+(PENDING_PROVISION or ACTIVE); in any other status it answers no names. A far end that is
+not a switch (a DUT, a hypervisor, a device with no driver) is never named by it. A
+regular owner so reads the name of a switch they may not otherwise read, and nothing
+else about it, the decision #2139 made for the Wiring tab; their device visibility does
+not change. Anyone else, and a device the reservation does not hold, gets a 404 in every
+status.
 A reservation's `wiring_refusal` (why an `ACTIVE` reservation has no wiring, RES-FORK-21)
 is answered with the reservation to whoever that route answers. Its owner reads it on
 the detail (`GET /{reservation_id}` answers no one else, not even an admin) and on
