@@ -77,8 +77,12 @@ from app.services.reporting_service import (
 from app.services.reservation_service import (
     _DEVICE_HOLDING_STATUSES,
     _FORK_SAVE_TIMEOUT_SECONDS,
+    OWNER_CANNOT_SEE_ADDED_DEVICES,
+    OWNER_VISIBILITY_UNAVAILABLE,
     PURPOSE_CATEGORY_NONE,
+    AddedDevicesNotVisibleToOwner,
     LongRunningStatusRefused,
+    OwnerVisibilityUnavailable,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -211,6 +215,11 @@ async def create_new_reservation(
     return reservation
 
 
+# The most reservation ids one list read may name (issue #2164, RES-LIST-16), as
+# cabling's topology list caps its `id` filter (TOPO-LIST-7).
+RESERVATION_LIST_MAX_IDS = 100
+
+
 @router.get("/", response_model=PaginatedReservationResponse)
 async def get_my_reservations(
     skip: int = Query(0, ge=0),
@@ -263,6 +272,16 @@ async def get_my_reservations(
     ends_before: AwareDatetime | None = Query(
         None, description="Only reservations whose end_time is before this instant."
     ),
+    ids: list[uuid.UUID] | None = Query(
+        None,
+        alias="id",
+        max_length=RESERVATION_LIST_MAX_IDS,
+        description=(
+            "Only reservations with one of these exact ids, given as repeated id "
+            "parameters (at most 100). An id with no reservation the caller may list "
+            "is left out of the answer."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
 ):
@@ -284,6 +303,7 @@ async def get_my_reservations(
         starts_before=_as_utc(starts_before, "starts_before"),
         ends_after=_as_utc(ends_after, "ends_after"),
         ends_before=_as_utc(ends_before, "ends_before"),
+        ids=tuple(ids or ()),
     )
     # Visibility is resolved before ordering: the `all` gate below decides which
     # ROW SET the caller can see at all, and each branch's own query (the owner
@@ -975,7 +995,9 @@ async def update_reservation_by_id(
 ):
     """Update a reservation (end_time, purpose, device_ids). The owner, or an admin
     or superadmin on any owner's reservation (issue #2164, RES-PATCH-2); ACTIVE or
-    PENDING only."""
+    PENDING only. An admin's add to another user's reservation is judged against
+    the owner's visibility: 403 for a device the owner cannot see, 503 when that
+    cannot be read (RES-PATCH-7)."""
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
 
@@ -990,15 +1012,29 @@ async def update_reservation_by_id(
                     detail="You do not have access to one or more requested devices",
                 )
 
+    token = credentials.credentials
+
+    async def owner_visible_device_ids(owner_id: uuid.UUID) -> set[str]:
+        # An admin's add to another user's reservation is judged by the OWNER's
+        # visibility, asked of inventory with the admin's token (inventory lets an
+        # admin ask about any user); a lookup that cannot be answered raises, and
+        # the service then refuses the add (RES-PATCH-7, issue #2164).
+        return await _fetch_visible_device_ids_strict(owner_id, token)
+
     try:
         reservation = await update_reservation(
             db,
             reservation_id,
             user_id,
             body,
-            token=credentials.credentials,
+            token=token,
             is_admin=_is_admin_role(role),
+            owner_visible_device_ids=owner_visible_device_ids,
         )
+    except AddedDevicesNotVisibleToOwner:
+        raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
+    except OwnerVisibilityUnavailable:
+        raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
     except TopologyDeviceNotMember as exc:
         raise HTTPException(
             status_code=400,

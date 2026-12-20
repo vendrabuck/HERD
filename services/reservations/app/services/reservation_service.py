@@ -3892,6 +3892,8 @@ class ReservationListFilters:
     starts_before: datetime | None = None
     ends_after: datetime | None = None
     ends_before: datetime | None = None
+    # Exact ids (issue #2164, RES-LIST-16): only rows whose id is one of these.
+    ids: tuple[uuid.UUID, ...] = ()
 
 
 def _id_prefix_term(term: str) -> str | None:
@@ -3920,6 +3922,10 @@ def _apply_list_filters(stmt, filters: ReservationListFilters | None):
             id_text = func.replace(cast(Reservation.id, String), "-", "")
             clause = or_(clause, id_text.like(prefix + "%"))
         stmt = stmt.where(clause)
+    if filters.ids:
+        # Equality on the id column, never a text match: a row is kept only when its
+        # id is exactly one named (RES-LIST-16).
+        stmt = stmt.where(Reservation.id.in_(set(filters.ids)))
     if filters.statuses:
         stmt = stmt.where(Reservation.status.in_(filters.statuses))
     if filters.purpose_category == PURPOSE_CATEGORY_NONE:
@@ -4063,6 +4069,11 @@ async def get_reservation_owned_or_admin(
     row loaded by id alone. A caller who is neither misses and gets None, which every
     route answers with the 404 an unknown id gets, never a 403 that would tell them
     the reservation exists.
+
+    The one route an admin may use on another user's reservation that does not load
+    through here is `PATCH /{id}/purpose-category` (`set_purpose_category`): it loads
+    by id alone and answers anyone who is neither the owner nor an admin with its own
+    403, by RES-PURPOSE-2.
     """
     reservation = await get_reservation(db, reservation_id, user_id)
     if reservation is None and is_admin:
@@ -4107,6 +4118,72 @@ class ReservationStatusChanged(LookupError):
 RESERVATION_CHANGED_DURING_EDIT = (
     "Reservation was changed by another edit during the update; nothing was changed"
 )
+
+# RES-PATCH-7's owner rule (issue #2164): an admin's PATCH of another user's
+# reservation adds only devices that reservation's owner can see.
+OWNER_CANNOT_SEE_ADDED_DEVICES = (
+    "The reservation's owner does not have access to one or more of the devices being added"
+)
+OWNER_VISIBILITY_UNAVAILABLE = (
+    "Could not verify the reservation owner's device access; the reservation was not "
+    "changed. Retry the request."
+)
+
+# Reads the device ids a user can see (`_fetch_visible_device_ids_strict` in the
+# router), raising when inventory cannot answer.
+OwnerVisibleDeviceIds = Callable[[uuid.UUID], Awaitable[set[str]]]
+
+
+class AddedDevicesNotVisibleToOwner(Exception):
+    """An admin's PATCH of another user's reservation names an added device the
+    owner cannot see (RES-PATCH-7, issue #2164); the router answers 403."""
+
+    def __init__(self) -> None:
+        super().__init__(OWNER_CANNOT_SEE_ADDED_DEVICES)
+
+
+class OwnerVisibilityUnavailable(Exception):
+    """The owner's device visibility could not be read for an admin's add to their
+    reservation, so the add is refused (RES-PATCH-7, issue #2164); the router answers
+    503."""
+
+    def __init__(self) -> None:
+        super().__init__(OWNER_VISIBILITY_UNAVAILABLE)
+
+
+async def _judge_added_devices_for_owner(
+    reservation: Reservation,
+    user_id: uuid.UUID,
+    device_ids: list[uuid.UUID] | None,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None,
+) -> None:
+    """Refuse an admin's add to another user's reservation of a device its owner
+    cannot see (RES-PATCH-7, issue #2164).
+
+    Runs only when the caller is not the owner (the loader admits that caller only
+    when they are an admin or superadmin) and the body adds at least one device.
+    Only the ADDED ids are judged: a device already on the reservation is not judged
+    again. The owner's visibility is read through `owner_visible_device_ids`; a read
+    that raises, or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
+    """
+    if device_ids is None or reservation.user_id == user_id:
+        return
+    stored = {str(d) for d in reservation.device_ids}
+    added = {str(d) for d in device_ids} - stored
+    if not added:
+        return
+    if owner_visible_device_ids is None:
+        raise OwnerVisibilityUnavailable()
+    try:
+        visible = await owner_visible_device_ids(reservation.user_id)
+    except Exception as exc:
+        logger.warning(
+            "Owner device visibility could not be read for an admin's device add",
+            extra={"action": "owner_visibility_unavailable", "reason": failure_label(exc)},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    if not added <= visible:
+        raise AddedDevicesNotVisibleToOwner()
 
 
 class ReservationChangedDuringEdit(LookupError):
@@ -4368,13 +4445,17 @@ async def update_reservation(
     token: str = "",
     *,
     is_admin: bool = False,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None = None,
 ) -> Reservation | None:
     """Update an ACTIVE or PENDING reservation (end_time, purpose, device_ids).
 
     Caller rule (issue #2164, RES-PATCH-2): the owner, or an admin or superadmin on
     any owner's reservation, through `get_reservation_owned_or_admin`; anyone else
     gets None (404). `modified_by` names the caller who acted; the
-    `reservation.updated` event names the owner, who is the one notified.
+    `reservation.updated` event names the owner, who is the one notified. An admin
+    who adds devices to another user's reservation adds only devices the owner can
+    see, read through `owner_visible_device_ids` right after the status check and
+    before any other call (`_judge_added_devices_for_owner`, RES-PATCH-7).
 
     Hold rule (issues #897, #994): a PENDING row holds nothing, so an edit of it
     writes no inventory status. On an ACTIVE row the device-set change commits
@@ -4403,6 +4484,9 @@ async def update_reservation(
 
     if reservation.status not in (ReservationStatus.ACTIVE, ReservationStatus.PENDING):
         raise ValueError(f"Cannot update a {reservation.status.value} reservation")
+    await _judge_added_devices_for_owner(
+        reservation, user_id, data.device_ids, owner_visible_device_ids
+    )
     observed_status = reservation.status
     observed_end = to_utc_instant(reservation.end_time)
     observed_device_ids = {uuid.UUID(str(d)) for d in reservation.device_ids}

@@ -165,6 +165,105 @@ async def test_search_by_id_never_reveals_another_users_row(make_client):
         assert _ids(resp) == set()
 
 
+# --- id: exact ids (issue #2164, RES-LIST-16) ---
+
+# Two ids that share their first 31 hex digits and differ only in the last.
+NEAR_A = uuid.UUID("5eed0000-0000-4000-8000-00000000000a")
+NEAR_B = uuid.UUID("5eed0000-0000-4000-8000-00000000000b")
+
+
+async def test_id_filter_returns_only_that_row_for_an_admin_whoever_owns_it(make_client):
+    target = await _seed(USER_B, rid=NEAR_A)
+    await _seed(USER_B, rid=NEAR_B)
+    await _seed(USER_A)
+    async with make_client(A_ADMIN) as c:
+        resp = await c.get("/", params={"all": "true", "id": target.id})
+    assert _ids(resp) == {target.id}
+    assert resp.json()["total"] == 1
+
+
+async def test_id_filter_is_equality_never_a_prefix(make_client):
+    """An id that is a prefix of another row's id, or shares all but its last digit,
+    names only itself; an id with no row is left out."""
+    await _seed(USER_B, rid=NEAR_A)
+    near_b = await _seed(USER_B, rid=NEAR_B)
+    async with make_client(A_ADMIN) as c:
+        assert _ids(await c.get("/", params={"all": "true", "id": near_b.id})) == {near_b.id}
+        missing = uuid.UUID("5eed0000-0000-4000-8000-000000000000")
+        resp = await c.get("/", params={"all": "true", "id": str(missing)})
+    assert _ids(resp) == set()
+    assert resp.json()["total"] == 0
+
+
+async def test_id_filter_takes_repeated_ids_and_counts_a_repeat_once(make_client):
+    a = await _seed(USER_B, rid=NEAR_A)
+    b = await _seed(USER_A, rid=NEAR_B)
+    await _seed(USER_B)
+    async with make_client(A_ADMIN) as c:
+        resp = await c.get("/", params=[("all", "true"), ("id", a.id), ("id", b.id), ("id", a.id)])
+    assert _ids(resp) == {a.id, b.id}
+    assert resp.json()["total"] == 2
+
+
+async def test_many_rows_whose_purpose_holds_the_id_never_hide_the_row(make_client):
+    """Rows whose purpose text holds the id, starting later than the real one and so
+    ahead of it in a latest-start-first order, fill a small page under `search`; the
+    `id` filter answers the real row alone in the same order and page size."""
+    target = await _seed(USER_B, purpose="the real one", start=NOW)
+    for i in range(8):
+        await _seed(USER_A, purpose=f"copy of {target.id}", start=NOW + timedelta(hours=i + 1))
+    page = {"all": "true", "limit": 5, "sort_by": "start_time", "sort_dir": "desc"}
+    async with make_client(A_ADMIN) as c:
+        crowded = await c.get("/", params={**page, "search": target.id})
+        assert target.id not in _ids(crowded)
+        assert crowded.json()["total"] == 9
+        resp = await c.get("/", params={**page, "id": target.id})
+    assert _ids(resp) == {target.id}
+
+
+async def test_id_filter_with_all_is_refused_for_a_regular_user(make_client):
+    foreign = await _seed(USER_B)
+    async with make_client(A_USER) as c:
+        resp = await c.get("/", params={"all": "true", "id": foreign.id})
+    assert resp.status_code == 403
+    assert resp.json()["detail"] == "Only admins can list all reservations"
+
+
+async def test_id_filter_never_shows_a_regular_user_another_users_row(make_client):
+    """Without `all` the filter narrows the caller's own list (RES-LIST-2)."""
+    foreign = await _seed(USER_B)
+    own = await _seed(USER_A)
+    async with make_client(A_USER) as c:
+        resp = await c.get("/", params=[("id", foreign.id), ("id", own.id)])
+    assert _ids(resp) == {own.id}
+    assert resp.json()["total"] == 1
+
+
+@pytest.mark.parametrize("bad", ["not-a-uuid", "5eed0000", "5eed0000-0000-4000-8000-00000000000"])
+async def test_id_filter_refuses_an_id_that_is_not_a_uuid(make_client, bad):
+    async with make_client(A_ADMIN) as c:
+        resp = await c.get("/", params={"all": "true", "id": bad})
+    assert resp.status_code == 422
+
+
+async def test_id_filter_takes_100_ids_and_refuses_101(make_client):
+    ids = [str(uuid.uuid4()) for _ in range(101)]
+    async with make_client(A_ADMIN) as c:
+        ok = await c.get("/", params=[("all", "true")] + [("id", i) for i in ids[:100]])
+        over = await c.get("/", params=[("all", "true")] + [("id", i) for i in ids])
+    assert ok.status_code == 200, ok.text
+    assert over.status_code == 422
+
+
+async def test_id_filter_narrows_with_the_other_filters(make_client):
+    target = await _seed(USER_B, status=ReservationStatus.ACTIVE)
+    async with make_client(A_ADMIN) as c:
+        hit = await c.get("/", params={"all": "true", "id": target.id, "status": "ACTIVE"})
+        miss = await c.get("/", params={"all": "true", "id": target.id, "status": "PENDING"})
+    assert _ids(hit) == {target.id}
+    assert _ids(miss) == set()
+
+
 # --- status ---
 
 

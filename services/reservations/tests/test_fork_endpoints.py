@@ -340,6 +340,38 @@ async def test_put_canvas_active_forwards():
 
 
 @pytest.mark.asyncio
+async def test_put_canvas_other_user_404_and_no_cabling_call():
+    """A regular user who does not own the reservation gets the 404 an unknown id
+    gets, and nothing reaches cabling (RES-FORK-4, issue #2164)."""
+    rid = await _insert_reservation(owner=OWNER_ID)
+    with patch("app.routers.reservations._cabling_fork_call", new=AsyncMock()) as call:
+        async with _client_as(OTHER_ID) as ac:
+            resp = await ac.put(f"/{rid}/fork/canvas", json={"canvas_data": {"nodes": []}})
+            unknown = await ac.put(
+                f"/{uuid.uuid4()}/fork/canvas", json={"canvas_data": {"nodes": []}}
+            )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "Reservation not found"}
+    assert (unknown.status_code, unknown.json()) == (resp.status_code, resp.json())
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["admin", "superadmin"])
+async def test_put_canvas_admin_allowed_for_other_owner(role):
+    rid = await _insert_reservation(owner=OWNER_ID)
+    ok = {"id": str(uuid.uuid4()), "valid": True, "invalid_edges": []}
+    with patch(
+        "app.routers.reservations._cabling_fork_call",
+        new=AsyncMock(return_value=_resp(200, ok)),
+    ) as call:
+        async with _client_as(ADMIN_ID, role=role) as ac:
+            resp = await ac.put(f"/{rid}/fork/canvas", json={"canvas_data": {"nodes": []}})
+    assert resp.status_code == 200
+    call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_put_canvas_non_active_409_pinned_wording():
     rid = await _insert_reservation(status=ReservationStatus.COMPLETED)
     with patch("app.routers.reservations._cabling_fork_call", new=AsyncMock()) as call:
@@ -404,6 +436,44 @@ async def test_save_active_forwards_and_stamps_created_by():
         },
         timeout=reservation_service._FORK_SAVE_TIMEOUT_SECONDS,
     )
+
+
+@pytest.mark.asyncio
+async def test_save_other_user_404_and_no_cabling_call():
+    """A regular user who does not own the reservation gets the 404 an unknown id
+    gets, nothing reaches cabling, and no event is written (RES-FORK-4, issue
+    #2164)."""
+    from app.models.outbox import OutboxEvent
+    from sqlalchemy import func, select
+
+    rid = await _insert_reservation(owner=OWNER_ID)
+    with patch("app.routers.reservations._cabling_fork_call", new=AsyncMock()) as call:
+        async with _client_as(OTHER_ID) as ac:
+            resp = await ac.post(f"/{rid}/fork/save", json={"canvas_data": {"nodes": []}})
+            unknown = await ac.post(
+                f"/{uuid.uuid4()}/fork/save", json={"canvas_data": {"nodes": []}}
+            )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "Reservation not found"}
+    assert (unknown.status_code, unknown.json()) == (resp.status_code, resp.json())
+    call.assert_not_awaited()
+    async with TestSessionLocal() as db:
+        assert (await db.execute(select(func.count()).select_from(OutboxEvent))).scalar() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["admin", "superadmin"])
+async def test_save_admin_allowed_for_other_owner_and_stamps_the_admin(role):
+    rid = await _insert_reservation(owner=OWNER_ID)
+    result = {"fork_id": str(uuid.uuid4()), "version_number": 2, "released": [], "built": []}
+    with patch(
+        "app.routers.reservations._cabling_fork_call",
+        new=AsyncMock(return_value=_resp(200, result)),
+    ) as call:
+        async with _client_as(ADMIN_ID, role=role) as ac:
+            resp = await ac.post(f"/{rid}/fork/save", json={"canvas_data": {"nodes": []}})
+    assert resp.status_code == 200
+    assert call.await_args.kwargs["json_body"]["created_by"] == ADMIN_ID
 
 
 @pytest.mark.asyncio
