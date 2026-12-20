@@ -2428,8 +2428,9 @@ creating them in one batch, or one pair at a time.
 
 ### 8.20 Editing a live reservation's fork in the editor
 
-**What it does.** The owner of a live reservation opens its fork in the editor, edits the
-drawing (saved as a draft as they go), and commits it to rewire the reservation. The
+**What it does.** The owner of a live reservation, or an admin whoever owns it (issue
+#2164), opens its fork in the editor, edits the drawing (saved as a draft as they go),
+and commits it to rewire the reservation. The
 history panel lets them preview, compare, and restore earlier versions. An ended
 reservation's fork opens read-only.
 
@@ -2556,7 +2557,11 @@ reservation's fork opens read-only.
   Enforced in: `frontend/src/lib/edgeProblems.ts` (`serverEdgeProblemsFrom`, `applySkippedConstrainedEdges`, `withServerEdgeProblems`, `stripServerEdgeProblem`); `frontend/src/hooks/useForkAutosave.ts` (`onDraftValidated`); `frontend/src/pages/TopologyEditorPage.tsx` (`loadCanvasAndClearRouteProblems`, `handleDraftValidated`, `serverOnlyInvalidEdgeCount`); `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveEdgeStroke`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`serverInvalidEdgeCount`) \
   Pinned by: `frontend/src/test/lib/edgeProblems.test.ts` (`maps each reported edge id to its reason`, `replaces every no_port_path verdict with the save's skipped list and keeps other reasons`, `overlays the reason on copies of the matched edges only, never mutating the input`); `frontend/src/test/hooks/useForkAutosave.test.tsx` (`drops an older PUT's answer that settles after a newer PUT was sent`, `drops an answer for a canvas that changed while the PUT was in flight`, `never calls back after unmount`); `frontend/src/test/pages/TopologyEditorForkServerEdges.test.tsx` (`paints a line the draft PUT reported, inside its bundle, without touching the store`, `stays red until the next PUT answer says otherwise`, `clears the verdicts when a fork-history preview replaces the canvas, and they do not return on exit`, `a fork save refreshes the no_port_path verdicts from its skipped list and keeps the others`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a replace on a real edge strips the render-only server reason before the store sees it (issue #1066)`); `frontend/src/test/components/LayerEdge.test.tsx` (`renders red with the server's reason, above a reachable device pair`); `frontend/src/test/components/LiveEditBar.test.tsx` (`states server-reported lines without blocking commit`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`)
 - **TOPO-UIFORK-11.** Live edit reads its reservation by id (`GET /reservations/{id}`,
-  owner only, RES-VIEW-1), never by scanning a page of the owner's list; that read
+  owner only, RES-VIEW-1), never by scanning a page of the owner's list; for an admin or
+  superadmin a 404 from it is followed by the admin lookup (`GET /reservations/?all=true`
+  searched by the id, RES-VIEW-4), so an admin edits another user's reservation here as
+  its owner does (issue #2164), and a lookup with no row of that id is a failed read;
+  that read
   supplies the header's purpose (`Editing reservation (<purpose>)`, or
   `As-built (read-only) (<purpose>)` for an archived fork, the purpose in a `<bdi>`
   holding `containedText` of it and carrying `BREAK_ANYWHERE_CLASS`, CONVENTIONS, Toasts,
@@ -2564,16 +2569,16 @@ reservation's fork opens read-only.
   `ACTIVE` status that shows Restore, and the current device set the pre-save add unions
   with the canvas (TOPO-UIFORK-2). Commit stays disabled, reading
   `Loading reservation...`, until the read lands. A failed read keeps it disabled under a
-  red line: the 404 anyone but the owner gets reads
-  `Only the reservation's owner can commit from this editor`, and any other failure says
+  red line: the 404 a regular user who is not the owner gets reads
+  `Only the reservation's owner or an admin can commit from this editor`, and any other failure says
   the reservation could not be loaded and to reload the page. A commit triggered anyway
   sends neither the device-set PATCH nor the fork save, so the union is never computed
   without the reservation's own set (issue #1319). A copy already read stays in force when
   a later background refetch fails: Commit stays enabled and unions with that copy, and
   the server still refuses a save or PATCH for a reservation that has left `ACTIVE`
   (RES-FORK-6). \
-  Enforced in: `frontend/src/api/reservations.ts` (`useReservation`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for anyone but the owner) fails closed and says only the owner can commit`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
+  Enforced in: `frontend/src/api/reservations.ts` (`useReservation`, `fetchReservationAsAdmin`); `frontend/src/lib/reservationStatus.ts` (`reservationReadAs`, `NOT_OWNER_COMMIT_TEXT`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `reservationStatus`, `ChipPurpose`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`LiveEditReservationStatus`, `reservationStatus`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkReservationLookup.test.tsx` (`a reservation past the owner's first 500 still drives the header, Restore, and the device-set union`, `a failed read keeps Commit closed and sends neither the PATCH nor the fork save`, `a reservation the caller may not read (404 for a regular user who is not the owner) fails closed and says only the owner or an admin can commit`, `an %s reads the reservation through the admin lookup, sees Restore, and commits the union`, `a regular user who is not the owner makes no lookup and cannot commit`, `an admin's lookup that finds no such reservation fails closed with the reload advice`, `a cached reservation stays loaded when a background refetch fails, and Commit unions with the cached set`, `while the read is in flight Commit waits for it, then commits with the full set`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Loading reservation...' while the reservation is loading`, `a failed reservation read disables commit and says so`, `a read refused as not the owner's says only the owner or an admin can commit, with no reload advice`); `frontend/src/test/api/reservations.test.tsx` (`useReservation reads exactly the reservation named and never the list`, `useReservation is an error, not empty data, when the read is refused`, `a mutation that invalidates ['reservations'] refetches useReservation`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`holds a purpose with a stray U+2069, an open U+2067, and a separator in its <bdi>, the words around it in order`, `reads a plain purpose unchanged, the text the Playwright smoke test matches`, `adds no parenthesis for a reservation with no purpose`, `the as-built chip holds the purpose the same way, and adds nothing for no purpose`, `the as-built chip adds no parenthesis for a reservation with no purpose`)
 - **TOPO-UIFORK-12.** A failed fork read in live edit, with no fork already read, renders
   no canvas, no live edit bar, and no `Editing reservation` chip, only the reason and a
   `Back to reservations` button that opens the Reservations page (issue #2067). A 404 on

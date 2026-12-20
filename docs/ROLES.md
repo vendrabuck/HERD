@@ -29,6 +29,7 @@ is issued with the lower role.
 | Create and cancel reservations | yes | yes | yes |
 | List every user's reservations (`GET /reservations/?all=true`) | | yes | yes |
 | Cancel any user's reservation | | yes | yes |
+| Edit (devices, end time, purpose, topology) or release any user's reservation | | yes | yes |
 | View reservation calendar | yes | yes | yes |
 | Ask whether devices are free over a window (`POST /reservations/availability`) | yes | yes | yes |
 | View backend connections | yes | yes | yes |
@@ -117,6 +118,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Manually execute driver actions (`POST /api/execution/execute`)
 - Retry failed execution runs (`POST /api/execution/runs/{id}/retry`)
 - Re-drive the pinned release wiring rows of an ended reservation (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`, issue #1199)
+- Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list.
 - List all registered user accounts (`GET /api/auth/users`)
 
 Backend connections represent physical cables or virtual links between devices.
@@ -2056,9 +2058,9 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/` | GET | yes (own only) | own, or all with `all=true` | own, or all with `all=true` |
 | `/api/reservations/calendar` | GET | yes | yes | yes |
 | `/api/reservations/{id}` | GET | yes (owner only) | yes (owner only) | yes (owner only) |
-| `/api/reservations/{id}` | PATCH | yes (owner only) | yes (owner only) | yes (owner only) |
+| `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE | any reservation, PENDING or ACTIVE |
 | `/api/reservations/{id}` | DELETE | yes (owner only) | any reservation | any reservation |
-| `/api/reservations/{id}/release` | PUT | yes (owner only) | yes (owner only) | yes (owner only) |
+| `/api/reservations/{id}/release` | PUT | yes (owner only) | any reservation | any reservation |
 | `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/long-running` | DELETE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
 | `/api/reservations/{id}/activity` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |

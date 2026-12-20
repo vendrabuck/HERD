@@ -31,7 +31,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Actor | May | May not |
 |---|---|---|
 | User | Create reservations on devices they can see; list, read, edit, cancel, and release their own; set the purpose category on their own; declare and clear a long-running test on their own `PENDING` or `ACTIVE` reservation; read the calendar (filtered to reservations whose every device they can see); read and edit the fork of their own ACTIVE reservation; read the activity through HERD of their own reservation | See, edit, cancel, or release another user's reservation; list all reservations; use the purpose review surface |
-| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); cancel any reservation; set any reservation's purpose category; read and edit any reservation's fork and wiring through the API; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation by id, edit it, release it, or declare or clear its long-running test (all answer 404; see RES-VIEW-2, RES-PATCH-2, RES-RELEASE-2, RES-LONGRUN-1) |
+| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); edit, cancel, and release any reservation (issue #2164); set any reservation's purpose category; read and edit any reservation's fork and wiring, through the API and the user interface; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation through `GET /{id}` (404, RES-VIEW-2; the user interface reads it through the list instead, RES-VIEW-4), declare or clear its long-running test (404, RES-LONGRUN-1), or use the AI Assistant on it (AI-CONV-1) |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Read a reservation's status, list reservations by device or topology, ask whether a user holds a device now, list a device's current holders, post a provision result (section 7) | Anything through the user-facing routes |
 
@@ -90,7 +90,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-6, RES-SWEEP-8, RES-STATUS-4 |
 | `PENDING_PROVISION` | `PENDING` | expiration sweep (restart backstop) | no dynamic request; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | nothing (the row's exclusive devices are released, holder-aware) | RES-SWEEP-7, RES-SWEEP-8 |
 | `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed`; `ended_at` is the cycle's `now` | RES-SWEEP-4, RES-STATUS-4 |
-| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner only | `reservation.completed`; `ended_at` is the request's clock | RES-RELEASE-3, RES-RELEASE-4, RES-STATUS-4 |
+| `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner or admin | `reservation.completed`; `ended_at` is the request's clock | RES-RELEASE-3, RES-RELEASE-4, RES-STATUS-4 |
 | `PENDING`, `PENDING_PROVISION`, `ACTIVE` | `CANCELLED` | `DELETE /{id}` | owner or admin | `reservation.cancelled`; `ended_at` is the request's clock | RES-CANCEL-3, RES-CANCEL-4, RES-CANCEL-5, RES-STATUS-4 |
 
 These seven rows are every transition into a terminal status, and the only writers of
@@ -344,9 +344,9 @@ as confirmed under its lock (RES-PATCH-15).
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
 | GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-PURPOSE-17 |
-| PATCH | `/{id}` | owner only, every role | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
+| PATCH | `/{id}` | owner, or any admin | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
 | DELETE | `/{id}` | owner, or any admin | 204 | RES-CANCEL-1 to RES-CANCEL-5 |
-| PUT | `/{id}/release` | owner only, every role | 200 | RES-RELEASE-1 to RES-RELEASE-4, RES-PURPOSE-17 |
+| PUT | `/{id}/release` | owner, or any admin | 200 | RES-RELEASE-1 to RES-RELEASE-4, RES-PURPOSE-17 |
 | PUT | `/{id}/long-running` | owner only, every role; `PENDING` or `ACTIVE` only | 200 | RES-LONGRUN-1 to RES-LONGRUN-4, RES-LONGRUN-6, RES-LONGRUN-8 |
 | DELETE | `/{id}/long-running` | owner only, every role; `PENDING` or `ACTIVE` only | 200 | RES-LONGRUN-1, RES-LONGRUN-2, RES-LONGRUN-4 to RES-LONGRUN-6, RES-LONGRUN-8 |
 | PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3, RES-PURPOSE-17 |
@@ -387,8 +387,8 @@ Every event goes to the NATS JetStream stream `HERD_RESERVATIONS` through the ou
 | `herd.reservations.provision_requested` | reservations | a dynamic-carrying row is ready for its instances | execution | `event`, `reservation_id`, `user_id`, `device_ids`, `topology_id`, `topology_type`, `dynamic_requests` (`id`, `template_id`), `purpose_category` | RES-DYN-4, RES-DYN-5 |
 | `herd.reservations.failed` | reservations | any transition into `FAILED` | execution, notifications (since #1077), integration | `event`, `reservation_id`, `user_id`, `device_ids`, `topology_id`, `topology_type`, `purpose_category` | RES-CREATE-15, RES-DYN-8, RES-SWEEP-3, RES-SWEEP-6 |
 | `herd.reservations.cancelled` | reservations | a winning cancel | execution, notifications, integration | as `failed`; `user_id` is the owner | RES-CANCEL-5 |
-| `herd.reservations.completed` | reservations | a winning release or auto-complete | execution, notifications, integration | as `failed` | RES-RELEASE-4, RES-SWEEP-4 |
-| `herd.reservations.updated` | reservations | a successful PATCH | execution, notifications, integration | `event`, `reservation_id`, `user_id`, `device_ids`, `added_device_ids`, `removed_device_ids`, `end_time_changed`, `end_time`, `purpose_category` | RES-PATCH-13 |
+| `herd.reservations.completed` | reservations | a winning release or auto-complete | execution, notifications, integration | as `failed`; `user_id` is the owner (also on an admin's release) | RES-RELEASE-4, RES-SWEEP-4 |
+| `herd.reservations.updated` | reservations | a successful PATCH | execution, notifications, integration | `event`, `reservation_id`, `user_id` (the owner, also on an admin's edit), `device_ids`, `added_device_ids`, `removed_device_ids`, `end_time_changed`, `end_time`, `purpose_category` | RES-PATCH-13 |
 | `herd.reservations.expiring_soon` | reservations | the reminder cycle | notifications, integration | `event`, `reservation_id`, `user_id`, `device_ids`, `end_time`, `purpose_category` | RES-SWEEP-9 |
 | `herd.reservations.wiring_refused` | reservations | a refusal record whose reason differs from the stored one | notifications | `event`, `reservation_id`, `user_id`, `reason`, `retrying` | RES-FORK-23 |
 | `herd.reservations.wiring_unblocked` | reservations | a stored refusal cleared because cabling's fork now exists | notifications | `event`, `reservation_id`, `user_id` | RES-FORK-25 |
@@ -984,8 +984,8 @@ runs after the commit.
 ### 8.6 Cancel and release
 
 **What it does.** The owner, or an admin, can cancel a reservation that has not finished;
-its devices are freed. The owner can release an active reservation early, which ends it
-as completed.
+its devices are freed. The owner, or an admin, can release an active reservation early,
+which ends it as completed.
 
 **Surfaces.** User interface `frontend/src/pages/ReservationsPage.tsx` (row buttons) and
 `frontend/src/components/reservations/ReservationDetailModal.tsx`, gated by
@@ -996,18 +996,20 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
 **Rules.**
 
 - **RES-CANCEL-1.** The owner may cancel; an admin may cancel any reservation; anyone
-  else gets 404, never 403. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_non_admin_cannot_cancel_other_users_reservation`, `test_admin_cancel_any_records_canceller`)
+  else gets 404, never 403. The caller is judged by the one owner-or-admin loader that
+  the edit and the release use too. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`, `get_reservation_owned_or_admin`) \
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_non_admin_cannot_cancel_other_users_reservation`, `test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_cancel_of_another_users_reservation_records_the_admin`, `test_non_owner_user_cancel_is_404_and_changes_nothing`)
 - **RES-CANCEL-2.** `cancelled_by` is set to the admin only when an admin cancels a
   reservation they do not own; an owner's cancel leaves it null. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`, `test_cancel_reservation_self_cancel_leaves_cancelled_by_null`)
-- **RES-CANCEL-6.** The UI offers Cancel on `PENDING`, `PENDING_PROVISION`, and `ACTIVE`
-  to the owner or an admin, and Release on `ACTIVE` to the owner only; the row buttons,
-  the detail modal, and the bulk actions share these two functions. \
-  Enforced in: `frontend/src/lib/reservationStatus.ts` (`canCancelAs`, `canReleaseAs`) \
-  Pinned by: `frontend/src/test/lib/reservationStatus.test.ts` (`canCancel`, `canRelease`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`an admin sees Cancel but not Release on another user's row`)
+- **RES-CANCEL-6.** The UI offers Cancel on `PENDING`, `PENDING_PROVISION`, and `ACTIVE`,
+  and Release on `ACTIVE`, to the owner or an admin (issue #2164); the row buttons, the
+  detail modal, and the bulk actions share these two functions, which ask the one caller
+  rule, `actsOnReservationAs`. \
+  Enforced in: `frontend/src/lib/reservationStatus.ts` (`canCancelAs`, `canReleaseAs`, `actsOnReservationAs`) \
+  Pinned by: `frontend/src/test/lib/reservationStatus.test.ts` (`canCancel`, `canRelease`, `the edit helpers by caller and status (issue #2164)`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`an %s sees Cancel and Release on another user's row`, `a non-admin non-owner sees neither`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`offers an admin Cancel and Release on another user's reservation`, `hides Release and Cancel for a non-admin non-owner`)
 - **RES-CANCEL-7.** In a list row and in the detail modal, Cancel renders before
   Release. A list row's actions cell starts with a `Details` button on every row (named
   `Details of reservation <short id>`), which opens the detail dialog as the row's short
@@ -1056,13 +1058,16 @@ The transitions are RES-CANCEL-3 to RES-CANCEL-5 and RES-RELEASE-3 to RES-RELEAS
   closes on a success. \
   Enforced in: `frontend/src/api/reservations.ts` (`useCancelReservation`, `useReleaseReservation`, `CANCEL_ANSWER_LOST_TEXT`, `RELEASE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationRow`, `runBulk`); `frontend/src/hooks/useReservationLocks.ts` (`useReservationLocks`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`sendAndClose`) \
   Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/api/reservations.test.tsx` (`useCancelReservation toasts the server detail on error`, `useReleaseReservation falls back to a generic error message`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/removalPages.test.tsx` (`%s: after %s the row is unlocked and the action can be sent again`); `frontend/src/test/removal/refetchWait.test.tsx` (`a failure reaches the caller while the read it starts is still held`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a Release sent from the detail modal holds the row's Release until the reads land, and its click sends nothing`, `a Release sent from the row holds the modal's Cancel and Release, opened on the old row`, `a Cancel confirmed in the modal holds the row's Cancel and Release`, `a Release that failed in the modal unlocks the row at once, so the row sends it again`, `a Release that failed on the row unlocks the modal at once, so the modal sends it again`, `a list read that lands while the Release is out, showing the row changed for another reason, does not unlock it`, `while a row is locked its checkbox is disabled and select-all passes it over`, `a Release sent from the calendar's modal holds the modal's Release when it is opened again on the old block`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a Cancel that failed in the modal leaves the modal open and unlocks the row at once`, `the list left while the Release is out and entered again while its read is out: the old row's Release is held, and no second PUT is sent`, `two clicks on a row's Release in one task send one PUT`); `frontend/src/test/hooks/useReservationLocks.test.tsx` (`Free to Sent: the action is sent once; a second send, from any control, sends nothing`, `Sent: a read that lands while the action is out does not unlock it; a failure unlocks at once`, `Waiting until the read started after the success lands, then Free`, `Waiting until the read started after the success fails, then Free`, `the answer arrives with no view open: Waiting until the list, shown again, lands a read`, `an unmount and remount of every control keeps the lock (it is kept per QueryClient)`, `a cached read that shows the reservation and no view reads again keeps it locked until it is read again`, `a cached read that shows the reservation keeps it locked until it leaves the cache`, `a cached read that does not show the reservation never holds it`, `a read that started before the success and lands after it does not count`, `a read paused offline keeps the lock until it lands once back online`)
-- **RES-RELEASE-1.** Only the owner may release; any other caller gets 404. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_release_user_a_reservation`)
-- **RES-RELEASE-2.** An admin who does not own the reservation gets 404 on release too.
-  By decision ([ROLES.md](../ROLES.md); issue #843 aligned the UI to it). \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`release_reservation_early`) \
-  Pinned by: `services/reservations/tests/test_owner_scoped_access.py` (`test_non_owner_admin_release_is_404_and_changes_nothing`)
+- **RES-RELEASE-1.** The owner may release; a regular user who does not own the
+  reservation gets 404, the answer an unknown id gets, and nothing changes. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation_owned_or_admin`) \
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_release_user_a_reservation`); `services/reservations/tests/test_owner_scoped_access.py` (`test_non_owner_user_release_is_404_and_changes_nothing`, `test_owner_release_still_succeeds`)
+- **RES-RELEASE-2.** An admin or superadmin may release any user's reservation, in the
+  status the owner may (`ACTIVE`), by decision of the owner on 2026-12-20 (issue #2164;
+  until then an admin got 404, issue #998). The row's `modified_by` names the admin, and
+  the `reservation.completed` event names the owner, who is the one notified. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`release_reservation_early`); `services/reservations/app/services/reservation_service.py` (`release_reservation`, `get_reservation_owned_or_admin`) \
+  Pinned by: `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_release_of_another_users_reservation_completes_it_and_tells_the_owner`)
 
 **Out of scope.** Hardware teardown triggered by the terminal events is execution's
 (`provisioning-and-wiring.md`, `dynamic-resources.md`).
@@ -1113,8 +1118,8 @@ pending-prune reconcile.
 
 ### 8.8 Live editing (PATCH)
 
-**What it does.** The owner can change the end time, the purpose text, and the device
-list of a pending or active reservation. Removing a device frees it and releases its
+**What it does.** The owner, or an admin, can change the end time, the purpose text, and
+the device list of a pending or active reservation. Removing a device frees it and releases its
 wiring; adding a device books it but wires nothing until the fork is committed.
 
 **Surfaces.** User interface `frontend/src/components/reservations/EditDevicesModal.tsx`
@@ -1124,18 +1129,23 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
 
 **Rules.**
 
-- **RES-PATCH-1.** Only `ACTIVE` and `PENDING` reservations can be edited; after the
-  visibility check of RES-PATCH-7 and the owner check of RES-PATCH-2, any other status
+- **RES-PATCH-1.** Only `ACTIVE` and `PENDING` reservations can be edited, by the owner
+  and by an admin alike; after the visibility check of RES-PATCH-7 and the caller check of
+  RES-PATCH-2, any other status
   answers 400 with no side effect. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_completed_reservation_rejected`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_reservation_hold_invariant.py` (`test_patch_on_pending_provision_is_refused_with_zero_inventory_calls`)
-- **RES-PATCH-2.** Only the owner can edit; after the visibility check of RES-PATCH-7,
-  every other caller, an admin included, gets 404. By decision ([ROLES.md](../ROLES.md):
-  owner-scoped, no admin bypass). The owner check comes before the status check of
-  RES-PATCH-1, so the 404 a non-owner gets is the same as for an id that does not
-  exist, whatever the row's status: they learn neither its status nor that it exists. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `get_reservation`) \
-  Pinned by: `services/reservations/tests/test_owner_scoped_access.py` (`test_non_owner_admin_patch_is_404_and_changes_nothing`, `test_non_owner_user_patch_is_404_and_changes_nothing`, `test_owner_patch_still_succeeds`); `services/reservations/tests/test_reservations.py` (`test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`)
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_completed_reservation_rejected`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_reservation_hold_invariant.py` (`test_patch_on_pending_provision_is_refused_with_zero_inventory_calls`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_patch_keeps_the_owners_status_rule`)
+- **RES-PATCH-2.** The owner may edit, and so may an admin or superadmin on any user's
+  reservation, by decision of the owner on 2026-12-20 (issue #2164; until then an admin
+  got 404, issue #998). After the visibility check of RES-PATCH-7, a regular user who
+  does not own the reservation gets 404. The caller check comes before the status check
+  of RES-PATCH-1, so the 404 such a caller gets is the same as for an id that does not
+  exist, whatever the row's status: they learn neither its status nor that it exists.
+  The caller is judged by the one owner-or-admin loader the release, the cancel, and the
+  fork routes use. An admin's edit keeps the reservation the owner's: `modified_by`
+  names the admin, and the `reservation.updated` event names the owner (RES-PATCH-13). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `get_reservation_owned_or_admin`); `services/reservations/app/routers/reservations.py` (`update_reservation_by_id`) \
+  Pinned by: `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_patch_of_another_users_reservation_applies_and_tells_the_owner`, `test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device`, `test_admin_patch_of_another_users_pending_reservation_applies`, `test_non_owner_user_patch_is_404_and_changes_nothing`, `test_owner_patch_still_succeeds`); `services/reservations/tests/test_reservations.py` (`test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`)
 - **RES-PATCH-3.** A new `end_time` is taken as the instant it names: a value with an
   offset is converted to UTC and a value without one is taken as UTC, and that UTC value
   is what every check below compares and what is stored. It must be after `start_time`
@@ -1176,12 +1186,13 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Enforced in: `services/reservations/app/schemas/reservation.py` (`device_ids_not_empty`); `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_held_instance_device_ids`, `_read_device_batch`) \
   Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_patch_devices_answers_503_for_a_device_batch_it_cannot_use`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_empty_device_ids_rejected`, `test_update_reservation_topology_mismatch_rejected`); `services/reservations/tests/test_schema_bounds.py` (`test_update_device_ids_over_cap_rejected`); `services/reservations/tests/test_dynamic_gating.py` (`test_mixed_reservation_adds_a_device_and_keeps_its_instance`, `test_mixed_reservation_can_drop_a_physical_device_and_keep_its_instance`, `test_a_cloud_device_the_reservation_does_not_hold_is_still_refused`, `test_a_held_cloud_device_of_another_template_is_still_refused`, `test_without_dynamic_requests_the_whole_set_is_judged`, `test_mixed_patch_through_the_route_is_200`)
 - **RES-PATCH-7.** A non-admin's new `device_ids` must all be visible to them (403
-  otherwise). When the lookup answers, this check runs before the owner and status
+  otherwise). When the lookup answers, this check runs before the caller and status
   checks, so a non-admin naming an invisible device gets 403 whatever the reservation's
   owner or status, including an id that does not exist; it depends only on the body and
   the caller's visibility. It never runs for an admin or a superadmin, or for a body
-  whose `device_ids` is absent or null; for those requests the owner check and then the
-  status check come first. When the visibility lookup cannot be answered the router
+  whose `device_ids` is absent or null; for those requests the caller check and then the
+  status check come first. An admin adding a device to another user's reservation is
+  judged by the admin's own visibility, which has no filter. When the visibility lookup cannot be answered the router
   skips this pre-check, as on create (RES-CREATE-8), and the device fetch of RES-PATCH-6
   still refuses an invisible device as not found (400). The calendar, which returns
   rows, fails closed instead (RES-CAL-3). \
@@ -1244,9 +1255,10 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`)
 - **RES-PATCH-13.** Every successful edit stages `reservation.updated` in its
   transaction, with `end_time_changed` true and `end_time` set (the new end in UTC, ISO
-  8601) only when the end's instant changed. \
+  8601) only when the end's instant changed. Its `user_id` is the owner, also when an
+  admin made the edit (issue #2164), so notifications tells the owner. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_update_reservation_metadata_only_omits_end_time`, `test_update_reservation_changed_end_time_is_flagged_and_carried`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_patch_end_time_is_judged_by_its_instant`, `test_patch_end_time_is_judged_against_now_by_its_instant`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_free_extension_stores_the_instant_in_every_offset_form`)
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_update_reservation_metadata_only_omits_end_time`, `test_update_reservation_changed_end_time_is_flagged_and_carried`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_patch_of_another_users_reservation_applies_and_tells_the_owner`); `services/reservations/tests/test_reservation_patch_end_time_utc.py` (`test_patch_end_time_is_judged_by_its_instant`, `test_patch_end_time_is_judged_against_now_by_its_instant`); `services/reservations/tests/test_reservation_patch_end_time_live_pg.py` (`test_free_extension_stores_the_instant_in_every_offset_form`)
 - **RES-PATCH-14.** The Edit devices dialog's Add list asks for one page of 50 candidates
   for its search text and hides the devices already selected; when the server's `total`
   is larger than the page it returned, the dialog says `Matching devices not listed: <total minus page
@@ -1418,7 +1430,11 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Enforced in: `services/reservations/app/services/reservation_service.py` (`get_reservation`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_user_b_cannot_get_user_a_reservation`)
 - **RES-VIEW-2.** That includes an admin who does not own the reservation. By decision
-  ([ROLES.md](../ROLES.md): owner only for every role). \
+  ([ROLES.md](../ROLES.md): owner only for every role); other services read this answer
+  as an ownership check (execution's `_user_owns_reservation`, the assistant's first
+  read, AI-CONV-1), so it stays owner only now that an admin may edit any reservation
+  (issue #2164). The user interface reads another user's reservation for an admin
+  through the list instead (RES-VIEW-4). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_by_id`) \
   Pinned by: `services/reservations/tests/test_owner_scoped_access.py` (`test_non_owner_admin_get_by_id_is_404`)
 - **RES-VIEW-3.** The detail modal's Inventory tab lists the booked devices; expanding
@@ -1435,20 +1451,24 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   alert (issue #1590). \
   Enforced in: `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`DevicePortsDetail`); `frontend/src/api/connections.ts` (`useDeviceConnections`) \
   Pinned by: `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`expanding a row loads its ports and shows the no-ports state`, `expanding a row renders ports and links connected peers`, `a device with no ports shows No ports even when its connections read fails`, `a failed connections refresh keeps the peers under a refresh notice, with no alert`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`, `shows the port as unconnected only after the connections read answered`, `while the connections read is on its way, no port reads as unconnected`)
-- **RES-VIEW-4.** When the caller owns the reservation, the detail modal reads it by id
-  and shows that answer once it arrives, re-read while it is in flight (RES-LIST-13),
-  every 4 seconds and every 30 seconds once in flight for more than 15 minutes, as
-  RES-LIST-14 says, and not after a failed read; until it answers, or when it fails, the
-  modal shows the list row it was opened from. The by-id read is made only for the owner,
-  since it answers no one else (RES-VIEW-1, RES-VIEW-2): anyone else, an admin opening
-  another user's reservation from the all-reservations list or a block on the calendar
-  included, sees the clicked row unchanged, and it does not refresh in the modal. Their
-  Wiring tab then never counts the reservation in flight; it polls only on its own rows
-  and the fork version (`provisioning-and-wiring.md`, WIRE-STATUS-9). A new answer keeps
-  the open tab. The topology editor's read of the same reservation never polls (issue
-  #1331). \
-  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a viewer (%s) who does not own the reservation sends no by-id read`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
+- **RES-VIEW-4.** When the caller owns the reservation, or is an admin or superadmin,
+  the detail modal reads it and shows that answer once it arrives, re-read while it is
+  in flight (RES-LIST-13), every 4 seconds and every 30 seconds once in flight for more
+  than 15 minutes, as RES-LIST-14 says, and not after a failed read; until it answers,
+  or when it fails, the modal shows the list row it was opened from. The owner's read is
+  `GET /{id}`. An admin's read is `GET /{id}` too, and when that answers 404 (another
+  user's reservation, RES-VIEW-2) the admin lookup the page already uses for refusals,
+  `GET /?all=true` searched by the id, whose row with that id is the answer; a lookup
+  with no such row is a failed read (issue #2164: an admin's edit starts from the
+  stored row, as the owner's does). A regular user who does not own the reservation (a
+  block on the calendar) sends no read, sees the clicked row unchanged, and it does not
+  refresh in the modal; their Wiring tab then never counts the reservation in flight,
+  since it polls only on its own rows and the fork version (`provisioning-and-wiring.md`,
+  WIRE-STATUS-9). A new answer keeps the open tab. The topology editor's read of the
+  same reservation, made the same way for each caller, never polls (issue #1331,
+  TOPO-UIFORK-11). \
+  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`, `fetchReservationAsAdmin`); `frontend/src/lib/reservationStatus.ts` (`reservationReadAs`) \
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a regular user who does not own the reservation sends no read`, `an %s who does not own the reservation reads it through the admin lookup and shows it`, `the owner's modal does send the by-id read (the twin of the case above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
 - **RES-VIEW-5.** The detail modal names each of the reservation's devices, in its
   Devices list and in its Activity table, by the device's name, through THE shared name
   source `useDeviceNames` (issue #2141), which every reservation screen uses: the
@@ -1827,8 +1847,8 @@ Reporting by category is `operations-and-observability.md`.
 ### 8.12 The reservation's side of the topology fork
 
 **What it does.** When a reservation goes live, HERD gives it a private, editable copy of
-its topology. The API lets the owner or an admin read and edit it through the
-reservation; the user interface offers it to the owner only. When cabling refuses to
+its topology. The API and the user interface let the owner or an admin read and edit it
+through the reservation (issue #2164). When cabling refuses to
 make the copy, the reservation says why and its owner is notified, and notified again
 once the copy is made after all. When the reservation
 ends, the copy is frozen as the as-built record.
@@ -2066,11 +2086,11 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_wiring_status`, `retry_reservation_wiring`, `_relay_execution_response`, `_relay_success_body`, `EXECUTION_REQUEST_FAILED`) \
   Pinned by: `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_allowed_for_completed_reservation`, `test_retry_pre_provision_409_pinned_wording`, `test_retry_execution_frozen_409_passthrough`, `test_retry_execution_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`)
 - **RES-FORK-19.** The detail modal offers Edit topology (an `ACTIVE` reservation) and
-  View as-built (an ended one) only to the owner, and only when the reservation has a
-  `topology_id`; an admin who does not own the reservation sees neither, although the
-  API would serve them (RES-FORK-4). \
-  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`canEditFork`, `canViewAsBuilt`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModalEditTopology.test.tsx` (`shows Edit topology for the owner of an ACTIVE reservation with a topology_id`, `hides both affordances for a non-owner even with a topology_id`, `hides both affordances when topology_id is null`)
+  View as-built (an ended one) to the owner and to an admin or superadmin whoever owns
+  the reservation, as the API serves them (RES-FORK-4, issue #2164), and only when the
+  reservation has a `topology_id`; a regular user who does not own it sees neither. \
+  Enforced in: `frontend/src/lib/reservationStatus.ts` (`canEditForkAs`, `canViewAsBuiltAs`, `actsOnReservationAs`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`canEditFork`, `canViewAsBuilt`) \
+  Pinned by: `frontend/src/test/components/ReservationDetailModalEditTopology.test.tsx` (`shows Edit topology for the owner of an ACTIVE reservation with a topology_id`, `hides both affordances for a non-owner even with a topology_id`, `hides both affordances when topology_id is null`, `%s on a %s reservation of a regular user`, `an %s's Edit topology on another user's reservation opens the same fork view`); `frontend/src/test/lib/reservationStatus.test.ts` (`the edit helpers by caller and status (issue #2164)`)
 
 - **RES-FORK-21.** A refused fork create (RES-FORK-2), at activation, by the sweep, or
   lazily on read, is stored on the reservation. `wiring_refusal` holds the reason,
@@ -2212,8 +2232,9 @@ answers.
 **Rules.**
 
 - **RES-BULK-1.** A row is eligible by the same `canCancelAs` and `canReleaseAs` used
-  by the single-row buttons; ineligible rows are skipped with the reason `finished`,
-  `not_active`, or `not_yours`, and a locked row (RES-CANCEL-9) with `sent` (`already
+  by the single-row buttons, so an admin's rows of other users are eligible for both
+  (issue #2164); ineligible rows are skipped with the reason `finished`, `not_active`,
+  or `not_yours` (a regular user's row of another user), and a locked row (RES-CANCEL-9) with `sent` (`already
   sent`) whatever its status, and none of them is sent; the confirmation counts only the
   rows it will send, and its Confirm is disabled while that count is 0 (a row locked by
   another control while it is open). A row locked in the same task as the Confirm
@@ -2221,7 +2242,7 @@ answers.
   `Nothing was sent: every selected reservation was already sent and the list has not
   been read again yet.` when no row is left to send. \
   Enforced in: `frontend/src/lib/reservationBulk.ts` (`partitionSelection`) \
-  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`agrees with the single-row gates for every status, owner and caller kind`, `lets an admin cancel across owners but release only their own`); `frontend/src/test/lib/reservationBulk.test.ts` (`skips a locked row as already sent, whatever its status or owner, and names it first (issue #1799)`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a selected row that is locked is skipped as already sent, and the confirmation counts only what is sent`, `when every selected row is locked, the bulk action says so and sends nothing`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a row locked while the confirmation is open leaves nothing eligible: Confirm is disabled and sends nothing`, `a row locked in the same task as the Confirm click: nothing is sent and the toast says why`)
+  Pinned by: `frontend/src/test/lib/reservationBulk.test.ts` (`agrees with the single-row gates for every status, owner and caller kind`, `lets an admin cancel and release across owners (issue #2164)`, `still skips another user's rows as not yours for a regular user, for both actions`); `frontend/src/test/lib/reservationBulk.test.ts` (`skips a locked row as already sent, whatever its status or owner, and names it first (issue #1799)`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a selected row that is locked is skipped as already sent, and the confirmation counts only what is sent`, `when every selected row is locked, the bulk action says so and sends nothing`); `frontend/src/test/removal/reservationLocks.test.tsx` (`a row locked while the confirmation is open leaves nothing eligible: Confirm is disabled and sends nothing`, `a row locked in the same task as the Confirm click: nothing is sent and the toast says why`)
 - **RES-BULK-2.** The eligible calls run in parallel with `Promise.allSettled`; every
   fulfilled id leaves the selection and every rejected id stays, a refused one (a 4xx or
   a 503, RES-CANCEL-9) with its reason, any other as one with no usable answer
