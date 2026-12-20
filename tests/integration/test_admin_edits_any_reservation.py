@@ -15,6 +15,10 @@ that a regular user who does not own it still can make none of them.
   `GET /reservations/{id}` still answers the admin 404 (RES-VIEW-2), and the admin
   lookup the page uses instead (the list with `all=true` and the exact `id` filter,
   RES-VIEW-4, RES-LIST-16) answers that row alone.
+- The seed superadmin's fork canvas draft (the editor's autosave) of the regular user's
+  reservation naming a device the owner cannot see is refused (403) and not stored, and
+  the owner's later Commit lands; a draft naming a device the owner can see is stored
+  (RES-FORK-4).
 - A plain admin adds to the seed superadmin's reservation a device in no device group:
   the owner is an admin, so the add is not judged against device groups (RES-PATCH-7).
 - A second regular user, made for the test, gets the 404 an unknown id gets on the edit,
@@ -308,6 +312,45 @@ async def _admin_edits(acting_admin, admin_client, user_client, owner_devices):
         # Cancelled by its owner, so the cleanup does not rest on the rule under test.
         if not ended:
             await user_client.delete(f"/reservations/{rid}")
+
+
+@pytest.mark.timeout(90)
+async def test_an_admins_fork_draft_is_judged_for_the_owner(
+    admin_client, user_client, owner_devices
+):
+    (v1, v2, v3), hidden = owner_devices
+    assert (await _me(admin_client))["role"] == "superadmin"
+    reservation = await _book_as(user_client, v1)
+    rid = reservation["id"]
+    try:
+        fork = await admin_client.get(f"/reservations/{rid}/fork")
+        assert fork.status_code == 200, fork.text
+
+        # A draft naming a device the owner cannot see is refused and not stored.
+        refused = await admin_client.put(
+            f"/reservations/{rid}/fork/canvas", json={"canvas_data": _canvas(v1, hidden)}
+        )
+        assert (refused.status_code, refused.json()) == (403, {"detail": OWNER_CANNOT_SEE})
+        draft = await user_client.get(f"/reservations/{rid}/fork")
+        assert draft.status_code == 200, draft.text
+        assert hidden not in draft.text
+
+        # The owner's Commit (a PATCH of the union, then the save) lands.
+        patched = await user_client.patch(f"/reservations/{rid}", json={"device_ids": [v1, v2]})
+        assert patched.status_code == 200, patched.text
+        await _save_fork(user_client, rid, v1, v2)
+
+        # A draft naming a device the owner can see, not yet on the reservation, is stored.
+        stored = await admin_client.put(
+            f"/reservations/{rid}/fork/canvas", json={"canvas_data": _canvas(v1, v2, v3)}
+        )
+        assert stored.status_code == 200, stored.text
+        draft = await user_client.get(f"/reservations/{rid}/fork")
+        assert draft.status_code == 200, draft.text
+        assert v3 in draft.text
+        assert set((await _owner_read(user_client, rid))["device_ids"]) == {v1, v2}
+    finally:
+        await user_client.delete(f"/reservations/{rid}")
 
 
 @pytest.mark.timeout(60)
