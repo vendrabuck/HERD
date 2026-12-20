@@ -643,7 +643,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ),
     (
         "services/reservations/app/services/cable_peer_names.py",
-        "_names",
+        "_switch_names",
         "call_service POST /internal/devices/batch",
     ): ("bounded", (20000, "INVENTORY_BATCH_MAX_IDS (500) device ids")),
     (
