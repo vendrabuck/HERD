@@ -4,8 +4,9 @@
 
 ## [0.9.1] - 2026-12-20
 
-- 0.9.1 is a patch release of fixes on 0.9.0. It adds no setting and moves no dependency;
-  its one migration, in execution, applies when the service starts.
+- 0.9.1 is a patch release on 0.9.0: fixes, one new notification, and one new filter on
+  the cabling topologies list. It adds no setting and moves no dependency; its one
+  migration, in execution, applies when the service starts.
 - Names where ids were shown (#2139, #2140). The Wiring tab heads every row with the name
   of the switch it is on, for a regular user as for an admin, where a regular user read 8
   characters of the switch's id; a name that cannot be read shows as
@@ -17,11 +18,13 @@
   device list answers, for at most 15 seconds, and then draws its rows once, sorted by
   device name, where the rows used to move to their places after a user had started to
   scroll.
-- The wiring set-up notice (#2135). A reservation whose wiring was refused says on its
-  Wiring tab that HERD sets the wiring up by itself once the ports it needs are free, and
-  its owner gets one **Wiring no longer blocked** notification when the refusal clears and
-  HERD starts setting the wiring up. The **Wiring not set up** toggle on the Settings page
-  turns that notification off too.
+- The wiring set-up notice (#2135). A reservation whose refused wiring HERD keeps retrying
+  says on its Wiring tab that HERD starts setting the wiring up by itself once the ports
+  it needs are free; for a refusal it does not retry, the tab says HERD does not keep
+  trying by itself. When any refusal clears
+  and HERD starts setting the wiring up, the owner gets one **Wiring no longer blocked**
+  notification. The **Wiring not set up** toggle on the Settings page turns that
+  notification off too.
 - One live L1 and L2 wiring row per key (#2029). Two partial unique indexes hold each L1
   key (reservation, switch, and port pair) and each L2 key (reservation, switch, port, and
   VLAN allocation) to one live row, and a write that loses a race to another execution
@@ -47,20 +50,27 @@ their version lines.
    the two indexes. A deployment that has only ever run one execution replica has no such
    key; a stack started from the compose files runs one. While 0030 runs it holds an
    EXCLUSIVE lock on `l1_connection_assignments` and `l2_port_assignments`, so writes to
-   them wait and plain reads go on. Do not use `make restart`: it swaps no image, so no
-   service runs the new code.
+   them wait and plain reads go on. Do not use `make restart`: it rebuilds no image, so
+   execution keeps the 0.9.0 migration files and never reaches 0030, and the services
+   without a development mount keep their 0.9.0 code.
 2. With `DB_MIGRATE_ON_START=false` only: run `make migrate` (or `make migrate-execution`)
    right after the recreate. Until it runs, execution works without the two indexes, and
    two replicas can still leave two live rows on one key.
 3. Rolling or split upgrades only (services recreated one at a time; `make prod` needs
    none of this). Upgrade every execution replica together: a replica still on 0.9.0
-   does not go round when one of the new indexes refuses its write, so its wiring pass
-   fails and the consumer redelivers the event. Upgrade notifications before or with
+   does not go round when one of the new indexes refuses its write. A failure record, a
+   frozen park, or an L2 write that moves a row onto an allocation then fails its wiring
+   pass, and the consumer redelivers the event; an L2 join on a key whose live row is
+   FAILED is not recorded. Each needs a race with another writer of the same port; the
+   Upgrade entry for #2029 under Delivery detail has the cases. Upgrade notifications
+   before or with
    reservations: notifications 0.9.0 skips the new `reservation.wiring_unblocked` event,
    so a refusal that clears before notifications is upgraded tells no one. Until cabling
    is upgraded, the Reservations list's Topology column can read Name not available,
    since cabling 0.9.0 ignores the list's `id` filter; until execution is upgraded, a
-   regular user's Wiring tab rows read `Switch name unavailable`.
+   regular user's Wiring tab rows read `Switch name unavailable`; until ai-orchestrator
+   is upgraded, a refused AI commit still shows the server's sentence, which lists the
+   devices by id.
 
 #### Downgrading to 0.9.0
 
@@ -68,8 +78,9 @@ A downgrade to 0.9.0 has not been tested end to end. A 0.9.0 execution service r
 to start on a schema stamped at 0030, a revision its chain does not hold (with
 `DB_MIGRATE_ON_START` true, the default), so downgrade execution's schema with the 0.9.1
 image before the services are recreated on 0.9.0:
-`docker compose -f docker-compose.yml run --rm execution alembic downgrade 0029`. It drops
-the two indexes and nothing else; the rows 0030 released stay released.
+`docker compose -f docker-compose.yml run --rm execution alembic downgrade 0029` (on a
+stack started with `make up`, leave out `-f docker-compose.yml`). It drops the two indexes
+and nothing else; the rows 0030 released stay released.
 
 ### Delivery detail
 
