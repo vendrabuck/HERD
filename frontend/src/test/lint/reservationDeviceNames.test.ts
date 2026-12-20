@@ -17,21 +17,31 @@ import { describe, expect, it } from "vitest";
  * - a reservation screen (`RESERVATION_SCREENS`: every file under
  *   `src/components/reservations/`, the calendar and reservations pages, and the
  *   port conflict dialog), or the label helpers it names devices with, holds a
- *   cut of an expression that names a device: `.slice(`, `.substring(`, or
- *   `.substr(` on a receiver whose text holds `device` or `Device` (`device_id`,
- *   `deviceId`, `otherDeviceId`, `hop.device_id`) or is a bare `id`, `peer`,
- *   `hop`, `sourceId`, or `targetId`. A new screen added under
- *   `src/components/reservations/` is scanned without being listed.
+ *   cut of an id: `.slice(`, `.substring(`, `.substr(`, or `.split(` on a
+ *   receiver that is one id, and the line is not in `HONEST_CUTS` below with its
+ *   reason. The receiver is the chain of names, `.`, `?.`, `!`, and bracketed
+ *   keys right before the cut; for a call result (`String(conn.deviceId)`) each
+ *   comma-separated argument of the call, and for a template literal each
+ *   `${...}` in it. A receiver is one id when its last name holds `device` or
+ *   `Device` (`device_id`, `deviceId`, `otherDeviceId`), is `id`, `peer`, or
+ *   `hop`, or ends in `Id` (`d.id`, `sourceId`, `conn.deviceId`); or when it
+ *   indexes a list whose name holds `device` or `Device` or ends in `Ids`
+ *   (`r.device_ids[0]`, `peerIds[i]`). A list itself is not one id: a last name
+ *   ending in `Ids`, `_ids`, `Names`, `_names`, or `devices` (unindexed) is a
+ *   list slice (`selectedDeviceIds.slice(0, 10)`) and passes. A new screen added
+ *   under `src/components/reservations/` is scanned without being listed.
  *
  * What it misses: a cut through a variable of another name (`const x =
- * dev.uuid; x.slice(0, 8)`), a template literal or `split` that keeps part of
- * an id, an id printed whole, and a screen outside the listed places. What it
- * wrongly reports: a cut of an expression that merely mentions a device but is
- * not its id (none today). The render tests of each place
- * (`ReservationInventoryTab`, `ReservationRoutesTab`, `ReservationCalendarPage`,
- * `EditDevicesModal`, `ReservationStatusTab`, `CreateReservationModal`,
- * `ActivitySection`, `ForkConflictDialog`, `ReservationWiringTab`) are what
- * prove the words; this scan only keeps the next screen from slipping past them.
+ * dev.uuid; x.slice(0, 8)`, `peers[i].slice(0, 8)`), an id whose last name ends
+ * in `_id` but does not hold `device` (`user_id`, `job_id`), a call nested in
+ * the call before the cut (`f(g(x)).slice`), an id printed whole, and a screen
+ * outside the listed places. What it wrongly reports: a cut of a name that is
+ * not an id but ends in `Id` or holds `device` (none today beyond
+ * `HONEST_CUTS`). The render tests of each place (`ReservationInventoryTab`,
+ * `ReservationRoutesTab`, `ReservationCalendarPage`, `EditDevicesModal`,
+ * `ReservationStatusTab`, `CreateReservationModal`, `ActivitySection`,
+ * `ForkConflictDialog`, `ReservationWiringTab`) are what prove the words; this
+ * scan only keeps the next screen from slipping past them.
  */
 
 const sources = import.meta.glob<string>(["/src/**/*.ts", "/src/**/*.tsx", "!/src/test/**"], {
@@ -78,20 +88,62 @@ function withoutComments(text: string): string {
 }
 
 const RAW_READ = /\b(useAllDeviceNames|useDevicesByIds)\s*\(/g;
-// A receiver that names a device, then a cut. The receiver is a chain of
-// names, `?.`, `.`, `!`, and bracketed keys ending right before the cut.
-const DEVICE_CUT =
-  /([A-Za-z_$][\w$]*(?:(?:\?\.|\.|!\.?)[A-Za-z_$][\w$]*|\[[^\]]*\])*)!?\s*\.(slice|substring|substr)\s*\(/g;
-const DEVICE_RECEIVER = /device|Device|^(id|peer|hop|sourceId|targetId)$/;
+const CUT_METHOD = String.raw`\.(?:slice|substring|substr|split)\s*\(`;
+// A chain of names, `?.`, `.`, `!`, and bracketed keys ending right before a cut.
+const CHAIN = String.raw`[A-Za-z_$][\w$]*(?:(?:\?\.|\.|!\.?)[A-Za-z_$][\w$]*|\[[^\]]*\])*`;
+const CHAIN_CUT = new RegExp(String.raw`(${CHAIN})!?\s*${CUT_METHOD}`, "g");
+// A call result right before a cut: the call's arguments, with no call nested in them.
+const CALL_CUT = new RegExp(String.raw`\(([^()]*)\)!?\s*${CUT_METHOD}`, "g");
+// A template literal right before a cut.
+const TEMPLATE_CUT = new RegExp(String.raw`\x60([^\x60]*)\x60\s*${CUT_METHOD}`, "g");
+const WHOLE_CHAIN = new RegExp(String.raw`^${CHAIN}!?$`);
+
+/**
+ * Lines that cut an id the scan reads as a device's but that are not one, each
+ * with its reason, keyed `path: receiver`. Each still matches (the stale check
+ * below), so an entry never outlives its line.
+ */
+const HONEST_CUTS: Record<string, string> = {
+  "/src/pages/ReservationsPage.tsx: reservation.id":
+    "the reservation's own short id, the list's label for the reservation, not a device",
+  "/src/components/topology-editor/ForkConflictDialog.tsx: reservationId":
+    "the reservation's own short id, not a device",
+  "/src/components/reservations/AIAssistantTab.tsx: nextConversationId":
+    "an assistant conversation's id, shown as such, not a device",
+  "/src/components/reservations/ReservationDetailModal.tsx: g.templateId":
+    "a dynamic template's id where its name is not known, outside issue #2141 (devices only)",
+};
 
 function rawReads(text: string): string[] {
   return [...withoutComments(text).matchAll(RAW_READ)].map((m) => m[1]);
 }
 
+/** Whether a receiver chain is one id (see the module comment). */
+function isOneId(receiver: string): boolean {
+  const m = /([A-Za-z_$][\w$]*)((?:\[[^\]]*\])*)!?$/.exec(receiver);
+  if (!m) return false;
+  const [, last, index] = m;
+  if (index) return /device|Device|Ids$/.test(last);
+  if (/(Ids|_ids|Names|_names|[Dd]evices)$|^(ids|names)$/.test(last)) return false;
+  return /device|Device/.test(last) || /^(id|peer|hop)$/.test(last) || /Id$/.test(last);
+}
+
+/** The receivers of every cut in the text that are one id. */
 function deviceCuts(text: string): string[] {
-  return [...withoutComments(text).matchAll(DEVICE_CUT)]
-    .map((m) => m[1])
-    .filter((receiver) => DEVICE_RECEIVER.test(receiver));
+  const code = withoutComments(text);
+  const chains = [...code.matchAll(CHAIN_CUT)].map((m) => m[1]);
+  const callArgs = [...code.matchAll(CALL_CUT)].flatMap((m) => m[1].split(","));
+  const templateParts = [...code.matchAll(TEMPLATE_CUT)].flatMap((m) =>
+    [...m[1].matchAll(/\$\{([^}]*)\}/g)].map((p) => p[1]),
+  );
+  const inner = [...callArgs, ...templateParts].map((t) => t.trim()).filter((t) => WHOLE_CHAIN.test(t));
+  return [...chains, ...inner].filter(isOneId);
+}
+
+function cutOffenders(path: string, text: string): string[] {
+  return deviceCuts(text)
+    .map((receiver) => `${path}: ${receiver}`)
+    .filter((key) => !(key in HONEST_CUTS));
 }
 
 describe("reservation screens name devices through one source, never by id (issue #2141)", () => {
@@ -120,8 +172,17 @@ describe("reservation screens name devices through one source, never by id (issu
   it("no reservation screen cuts a device's id", () => {
     const offenders = Object.entries(sources)
       .filter(([path]) => isReservationScreen(path))
-      .flatMap(([path, text]) => deviceCuts(text).map((receiver) => `${path}: ${receiver}`));
+      .flatMap(([path, text]) => cutOffenders(path, text));
     expect(offenders).toEqual([]);
+  });
+
+  it("every honest cut still matches its line, so the list never outlives its reason", () => {
+    const found = new Set(
+      Object.entries(sources)
+        .filter(([path]) => isReservationScreen(path))
+        .flatMap(([path, text]) => deviceCuts(text).map((receiver) => `${path}: ${receiver}`)),
+    );
+    expect(Object.keys(HONEST_CUTS).filter((key) => !found.has(key))).toEqual([]);
   });
 });
 
@@ -142,17 +203,44 @@ describe("the scan itself", () => {
     "r.device_ids[0].slice(0, 8)",
     "id.slice(0, 8)",
     "sourceId.substr(0, 8)",
+    "devices.map((d) => d.id.slice(0, 8))",
+    "dev.id.slice(0,8)",
+    "String(conn.deviceId).slice(0, 8)",
+    "`${hop.device_id}`.slice(0,8)",
+    "conn.deviceId.split('-')[0]",
+    "peerIds[i].slice(0, 8)",
+    "peer.slice(0, 8)",
   ])("reports a cut of a device id: %s", (code) => {
     expect(deviceCuts(code)).toHaveLength(1);
   });
 
   it.each([
     "reservation.user_id.slice(0, 8)",
-    "g.templateId.slice(0, 8)",
     "items.slice(0, -1)",
     "ports.slice(0, LIMIT)",
     "// hop.device_id.slice(0, 8)",
-  ])("passes what is not a device id: %s", (code) => {
+    "selectedDeviceIds.slice(0, 10)",
+    "deviceNames.slice(0, 5)",
+    "devices.slice(0, 3)",
+    "idsKey.split(\"\\n\")",
+    "Math.random().toString(36).slice(2, 8)",
+    "local.toISOString().slice(0, 16)",
+    "e.target.value.slice(0, MAX)",
+  ])("passes what is not one device id: %s", (code) => {
     expect(deviceCuts(code)).toEqual([]);
+  });
+
+  it("reports a cut of another id it cannot tell from a device's, unless the line is listed", () => {
+    expect(deviceCuts("g.templateId.slice(0, 8)")).toEqual(["g.templateId"]);
+    expect(cutOffenders("/src/components/reservations/X.tsx", "g.templateId.slice(0, 8)")).toEqual([
+      "/src/components/reservations/X.tsx: g.templateId",
+    ]);
+    expect(
+      cutOffenders("/src/components/reservations/ReservationDetailModal.tsx", "g.templateId.slice(0, 8)"),
+    ).toEqual([]);
+    // A listed line passes only in its own file and only for its own receiver.
+    expect(
+      cutOffenders("/src/components/reservations/ReservationDetailModal.tsx", "d.id.slice(0, 8)"),
+    ).toEqual(["/src/components/reservations/ReservationDetailModal.tsx: d.id"]);
   });
 });
