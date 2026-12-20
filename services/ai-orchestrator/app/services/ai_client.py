@@ -576,12 +576,12 @@ def _sections_for_identity_prompt(sections: list[Any]) -> list[dict[str, Any]]:
         fields = copy.get("fields")
         if fields is not None:
             kept: list[dict[str, Any]] = []
-            for field in fields if isinstance(fields, list) else []:
-                if not isinstance(field, dict):
+            for entry in fields if isinstance(fields, list) else []:
+                if not isinstance(entry, dict):
                     continue
-                if str(field.get("type", "")).lower() == "password":
-                    field = {k: v for k, v in field.items() if k != "default"}
-                kept.append(field)
+                if str(entry.get("type", "")).lower() == "password":
+                    entry = {k: v for k, v in entry.items() if k != "default"}
+                kept.append(entry)
             copy["fields"] = kept
         cleaned.append(copy)
     return cleaned
