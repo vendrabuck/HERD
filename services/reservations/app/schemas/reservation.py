@@ -885,7 +885,8 @@ class ReservationActivity(BaseModel):
 
 
 class CablePeerName(BaseModel):
-    """The far end of one of a reservation device's cables, by id and name only."""
+    """A switch at the far end of one of a reservation device's cables, by id and name
+    only."""
 
     device_id: uuid.UUID
     name: str
@@ -893,8 +894,9 @@ class CablePeerName(BaseModel):
 
 class CablePeerNamesResponse(BaseModel):
     """`GET /{id}/devices/{device_id}/cable-peer-names` (issue #2141, RES-VIEW-9): the
-    names of the devices at the far ends of the device's cables, sorted by id. Nothing
-    else about those devices is answered."""
+    names of the switches at the far ends of the device's cables, sorted by id, while
+    the reservation holds its devices; no peers in any other status. Nothing else about
+    those devices is answered."""
 
     reservation_id: uuid.UUID
     device_id: uuid.UUID

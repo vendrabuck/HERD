@@ -1,4 +1,4 @@
-"""The names of the devices at the far end of a reservation device's cables (issue #2141).
+"""The names of the switches at the far end of a reservation device's cables (issue #2141).
 
 The reservation dialog's Inventory tab lists the reservation's devices and, for an
 expanded one, the device at the far end of each of its cables. A regular user's name
@@ -6,8 +6,9 @@ sources (inventory's device list and batch read) name only devices they may read
 (INV-VIS-4, INV-BATCH-4), and the far end of a DUT's cable is usually a switch they may
 not read, so the tab would have no name for it. The decision issue #2139 made for the
 Wiring tab's switches holds here too: the reservation's owner (or an admin) reads that
-device's NAME, and nothing else about it, through an answer scoped to one device of
-their reservation (RES-VIEW-9). Device visibility itself does not change.
+switch's NAME, and nothing else about it, through an answer scoped to one device of
+their reservation while the reservation holds its devices (RES-VIEW-9; the route
+checks the status). Device visibility itself does not change.
 
 The answer is built from two reads, in this order:
 
@@ -15,10 +16,13 @@ The answer is built from two reads, in this order:
    every page of `CONNECTIONS_PAGE_SIZE`: the cables the tab's own read shows the caller,
    with the far ends it already shows them by id (for a non-admin, cabling returns a
    cable only when at least one end is visible to them, and fails closed when it
-   cannot tell, issue #719). So no device is named that the caller does not already
-   see on the tab by id.
+   cannot tell, issue #719).
 2. inventory's `POST /internal/devices/batch` with the internal token, for those far
-   ends, at most `INVENTORY_BATCH_MAX_IDS` a request; only `id` and `name` are read.
+   ends, at most `INVENTORY_BATCH_MAX_IDS` a request; only `id`, `name`, and
+   `connection_type` are read. Only a far end whose connection type is a switch's
+   (`herd_common.connection_types.connection_type_is_switch`) is named; any other far
+   end, one whose `connection_type` is null (no driver), and one whose
+   `connection_type` is missing or not a string are left out.
 
 Fails CLOSED: a missing internal token, a transport error, a status other than 200, a
 body that is not the shape named below, or both reads not done within
@@ -34,6 +38,7 @@ import asyncio
 import uuid
 
 import httpx
+from herd_common.connection_types import connection_type_is_switch
 from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 
@@ -130,9 +135,11 @@ async def _far_ends(device_id: uuid.UUID, authorization: str) -> list[uuid.UUID]
             return list(far)
 
 
-def _names_from_body(resp: httpx.Response) -> dict[uuid.UUID, str]:
-    """Each returned device's name by id. The body must be a list of objects, each
-    with a UUID `id` and a string `name`."""
+def _switch_names_from_body(resp: httpx.Response) -> dict[uuid.UUID, str]:
+    """Each returned switch's name by id. The body must be a list of objects, each
+    with a UUID `id` and a string `name`. An entry is kept only when its
+    `connection_type` is a switch's; one that is null, missing, or not a string is left
+    out, never named."""
     try:
         items = read_json_body(resp, expect=list)
     except UpstreamBodyUnusable:
@@ -145,11 +152,12 @@ def _names_from_body(resp: httpx.Response) -> dict[uuid.UUID, str]:
         name = item.get("name")
         if device_id is None or not isinstance(name, str):
             raise _unusable(NAMES_CALL)
-        names[device_id] = name
+        if connection_type_is_switch(item.get("connection_type")):
+            names[device_id] = name
     return names
 
 
-async def _names(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+async def _switch_names(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
     names: dict[uuid.UUID, str] = {}
     for start in range(0, len(device_ids), INVENTORY_BATCH_MAX_IDS):
         batch = device_ids[start : start + INVENTORY_BATCH_MAX_IDS]
@@ -168,15 +176,16 @@ async def _names(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
             raise unreachable("inventory", exc) from exc
         if resp.status_code != 200:
             raise answered(NAMES_CALL, resp.status_code)
-        names.update(_names_from_body(resp))
+        names.update(_switch_names_from_body(resp))
     return names
 
 
 async def fetch_cable_peer_names(
     device_id: uuid.UUID, authorization: str
 ) -> list[tuple[uuid.UUID, str]]:
-    """The far ends of `device_id`'s cables the caller sees, each with its name, sorted
-    by id. Raises `UpstreamUnavailable` for any failure (see the module docstring).
+    """The far ends of `device_id`'s cables the caller sees that are switches, each with
+    its name, sorted by id. Raises `UpstreamUnavailable` for any failure (see the module
+    docstring).
 
     `authorization` is the caller's own `Authorization` value (`Bearer <token>`).
     """
@@ -186,7 +195,7 @@ async def fetch_cable_peer_names(
     try:
         async with asyncio.timeout(PEER_NAMES_DEADLINE_SECONDS):
             far = await _far_ends(device_id, authorization)
-            names = await _names(far) if far else {}
+            names = await _switch_names(far) if far else {}
     except TimeoutError:
         raise UpstreamUnavailable(PEER_NAMES_DEADLINE_PASSED) from None
     asked = set(far)

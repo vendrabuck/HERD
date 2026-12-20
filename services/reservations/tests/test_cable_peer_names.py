@@ -1,10 +1,10 @@
 """`GET /{id}/devices/{device_id}/cable-peer-names` and its reads (issue #2141, RES-VIEW-9).
 
-The route names the far ends of one reservation device's cables for the reservation's
-owner or an admin, the far ends of the cables the caller's own connections read shows
-them, and only their names. The two upstream reads are stubbed at the one transport the
-module uses (`call_service`), so the tests see exactly what is sent where, and with
-which credentials.
+The route names the switches at the far ends of one reservation device's cables for the
+reservation's owner or an admin, while the reservation holds its devices, the far ends
+of the cables the caller's own connections read shows them, and only their names. The
+two upstream reads are stubbed at the one transport the module uses (`call_service`), so
+the tests see exactly what is sent where, and with which credentials.
 """
 
 import uuid
@@ -72,13 +72,20 @@ def _cable(a: str, b: str) -> dict:
     return {"id": str(uuid.uuid4()), "device_a_id": a, "port_a": "p", "device_b_id": b}
 
 
+# Inventory's batch entry for a device with this kind carries no `connection_type` key.
+NO_KIND_KEY = object()
+
+
 class Upstream:
     """A stand-in for `call_service`: answers cabling's connections read from `cables`
-    (paged as cabling pages them) and inventory's batch from `names`; records each call."""
+    (paged as cabling pages them) and inventory's batch from `names`, each device's
+    `connection_type` from `kinds` (a `Layer 1 Switch` when not listed); records each
+    call."""
 
     def __init__(self, cables: list[dict], names: dict[str, str]):
         self.cables = cables
         self.names = names
+        self.kinds: dict[str, object] = {}
         self.calls: list[dict] = []
         self.connections_answer = None
         self.names_answer = None
@@ -105,16 +112,15 @@ class Upstream:
         assert path == "/internal/devices/batch"
         if self.names_answer is not None:
             return self.names_answer
-        items = [
-            {
-                "id": i,
-                "name": self.names[i],
-                "connection_type": "Layer 1 Switch",
-                "status": "AVAILABLE",
-            }
-            for i in json_body["device_ids"]
-            if i in self.names
-        ]
+        items = []
+        for i in json_body["device_ids"]:
+            if i not in self.names:
+                continue
+            item = {"id": i, "name": self.names[i], "status": "AVAILABLE"}
+            kind = self.kinds.get(i, "Layer 1 Switch")
+            if kind is not NO_KIND_KEY:
+                item["connection_type"] = kind
+            items.append(item)
         return httpx.Response(200, json=items)
 
     def paths(self) -> list[str]:
@@ -168,16 +174,62 @@ async def test_the_owner_reads_the_names_of_the_far_ends_and_nothing_else(upstre
     assert sorted(names_call["json"]["device_ids"]) == sorted([switch, other])
 
 
+# Whether the route answers names in each reservation status: only while the
+# reservation holds its devices. Every status is listed, so a new one fails
+# `test_every_status_is_classified` until it is placed.
+NAMES_ANSWERED_IN = {
+    ReservationStatus.PENDING: False,
+    ReservationStatus.PENDING_PROVISION: True,
+    ReservationStatus.ACTIVE: True,
+    ReservationStatus.COMPLETED: False,
+    ReservationStatus.CANCELLED: False,
+    ReservationStatus.FAILED: False,
+}
+
+
+def test_every_status_is_classified():
+    assert set(NAMES_ANSWERED_IN) == set(ReservationStatus)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", list(ReservationStatus))
-async def test_answers_for_every_status(upstream, status):
+@pytest.mark.parametrize(("sub", "role"), [(OWNER_ID, "user"), (ADMIN_ID, "admin")])
+async def test_names_are_answered_only_while_the_reservation_holds_its_devices(
+    upstream, status, sub, role
+):
     dut, switch = str(uuid.uuid4()), str(uuid.uuid4())
-    upstream([_cable(dut, switch)], {switch: "sw"})
+    fake = upstream([_cable(dut, switch)], {switch: "sw"})
     rid = await _insert_reservation([dut], status=status)
-    async with _client_as(OWNER_ID) as c:
+    async with _client_as(sub, role) as c:
         r = await c.get(f"/{rid}/devices/{dut}/cable-peer-names")
     assert r.status_code == 200, r.text
-    assert r.json()["peers"] == [{"device_id": switch, "name": "sw"}]
+    body = r.json()
+    assert body["reservation_id"] == str(rid)
+    assert body["device_id"] == dut
+    if NAMES_ANSWERED_IN[status]:
+        assert body["peers"] == [{"device_id": switch, "name": "sw"}]
+        assert fake.paths() == ["/connections", "/internal/devices/batch"]
+    else:
+        # No names, and no other service is asked at all.
+        assert body["peers"] == []
+        assert fake.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [s for s, answered in NAMES_ANSWERED_IN.items() if not answered])
+async def test_in_a_status_with_no_names_the_404s_are_unchanged(upstream, status):
+    dut, outsider, switch = (str(uuid.uuid4()) for _ in range(3))
+    fake = upstream([_cable(dut, switch)], {switch: "sw"})
+    rid = await _insert_reservation([dut], status=status)
+    async with _client_as(OTHER_ID) as c:
+        foreign = await c.get(f"/{rid}/devices/{dut}/cable-peer-names")
+    async with _client_as(OWNER_ID) as c:
+        not_held = await c.get(f"/{rid}/devices/{outsider}/cable-peer-names")
+    assert foreign.status_code == 404
+    assert foreign.json() == {"detail": "Reservation not found"}
+    assert not_held.status_code == 404
+    assert not_held.json() == {"detail": DEVICE_NOT_IN_RESERVATION}
+    assert fake.calls == []
 
 
 @pytest.mark.asyncio
@@ -241,6 +293,47 @@ async def test_a_far_end_inventory_does_not_return_is_left_out_and_a_blank_name_
     upstream([_cable(dut, deleted), _cable(dut, blank)], {blank: "   "})
     peers = await fetch_cable_peer_names(uuid.UUID(dut), "Bearer t")
     assert peers == [(uuid.UUID(blank), "   ")]
+
+
+# Every kind inventory's batch entry can carry, and whether a far end of that kind is
+# named: only a switch. A null kind (a template with no driver), a missing or
+# unreadable kind, and an unknown string are left out, never named.
+FAR_END_KINDS = [
+    ("Management", False),
+    ("Layer 1 Switch", True),
+    ("Layer 2 Switch", True),
+    ("Layer 3 Switch", True),
+    ("Hypervisor", False),
+    (None, False),
+    (NO_KIND_KEY, False),
+    (7, False),
+    (["Layer 2 Switch"], False),
+    ("layer 2 switch", False),
+]
+
+
+@pytest.mark.asyncio
+async def test_only_a_far_end_that_is_a_switch_is_named(upstream):
+    dut = str(uuid.uuid4())
+    far = [str(uuid.uuid4()) for _ in FAR_END_KINDS]
+    fake = upstream([_cable(dut, f) for f in far], {f: f"n{i}" for i, f in enumerate(far)})
+    fake.kinds = {f: kind for f, (kind, _) in zip(far, FAR_END_KINDS, strict=True)}
+    rid = await _insert_reservation([dut])
+    async with _client_as(OWNER_ID) as c:
+        r = await c.get(f"/{rid}/devices/{dut}/cable-peer-names")
+    assert r.status_code == 200, r.text
+    expected = sorted(
+        (
+            {"device_id": f, "name": f"n{i}"}
+            for i, (f, (_, switch)) in enumerate(zip(far, FAR_END_KINDS, strict=True))
+            if switch
+        ),
+        key=lambda p: p["device_id"],
+    )
+    assert r.json()["peers"] == expected
+    assert len(expected) == 3
+    # Every far end was asked about; the kind decides, not what was asked.
+    assert sorted(fake.calls[-1]["json"]["device_ids"]) == sorted(far)
 
 
 @pytest.mark.asyncio
