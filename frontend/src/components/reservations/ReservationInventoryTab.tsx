@@ -23,6 +23,13 @@ import { ownValue } from "@/lib/ownValue";
 interface Props {
   reservationId: string;
   deviceIds: string[];
+  /**
+   * Whether the viewer may ask the reservation-scoped cable far-end names
+   * (RES-VIEW-9): the owner or an admin, while the reservation holds its
+   * devices (`canReadCablePeerNamesAs`). Otherwise the read is never sent and a
+   * far end the shared source cannot name keeps that source's words.
+   */
+  canReadCablePeerNames: boolean;
 }
 
 function ChevronIcon({ expanded }: { expanded: boolean }) {
@@ -40,7 +47,15 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function DevicePortsDetail({ reservationId, deviceId }: { reservationId: string; deviceId: string }) {
+function DevicePortsDetail({
+  reservationId,
+  deviceId,
+  canReadCablePeerNames,
+}: {
+  reservationId: string;
+  deviceId: string;
+  canReadCablePeerNames: boolean;
+}) {
   const portsQuery = usePorts(deviceId);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
@@ -67,11 +82,14 @@ function DevicePortsDetail({ reservationId, deviceId }: { reservationId: string;
   }, [connections, deviceId]);
   // The far end of a cable is named through the shared name source (issue
   // #2141): a switch granted to the viewer's group or another device they may
-  // read is named, as a link to its page. A far end that source has no name
-  // for, usually a switch a regular user may not read, is named by the
+  // read is named, as a link to its page. A far end that source answered
+  // without, or could not name because its read failed, is named by the
   // reservation-scoped read of this device's cable far ends (RES-VIEW-9),
-  // asked only then, so an admin and a viewer whose far ends are all named
-  // never send it. Never the id.
+  // which names switches only. It is asked only then, and only when
+  // `canReadCablePeerNames` holds (the owner or an admin, while the
+  // reservation holds its devices), so a viewer whose far ends are all named
+  // never sends it; an admin sends it only for a far end the batch read
+  // answered without (deleted since) or after that read failed. Never the id.
   const peerIds = useMemo(
     () => [...connectionMap.values()].map((c) => c.deviceId),
     [connectionMap],
@@ -79,6 +97,7 @@ function DevicePortsDetail({ reservationId, deviceId }: { reservationId: string;
   const names = useDeviceNames(peerIds);
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   const needsScoped =
+    canReadCablePeerNames &&
     names.settled &&
     peerIds.some((id) => {
       const kind = names.state(id).kind;
@@ -218,7 +237,15 @@ function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
   return { kind: "failed" };
 }
 
-function DeviceRow({ reservationId, deviceId }: { reservationId: string; deviceId: string }) {
+function DeviceRow({
+  reservationId,
+  deviceId,
+  canReadCablePeerNames,
+}: {
+  reservationId: string;
+  deviceId: string;
+  canReadCablePeerNames: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const deviceQuery = useDevice(deviceId);
@@ -259,13 +286,19 @@ function DeviceRow({ reservationId, deviceId }: { reservationId: string; deviceI
         </span>
       </button>
       <div id={panelId} className={expanded ? "pl-7 pb-2" : undefined}>
-        {expanded && <DevicePortsDetail reservationId={reservationId} deviceId={deviceId} />}
+        {expanded && (
+          <DevicePortsDetail
+            reservationId={reservationId}
+            deviceId={deviceId}
+            canReadCablePeerNames={canReadCablePeerNames}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-export function ReservationInventoryTab({ reservationId, deviceIds }: Props) {
+export function ReservationInventoryTab({ reservationId, deviceIds, canReadCablePeerNames }: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -279,7 +312,12 @@ export function ReservationInventoryTab({ reservationId, deviceIds }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} reservationId={reservationId} deviceId={id} />
+            <DeviceRow
+              key={id}
+              reservationId={reservationId}
+              deviceId={id}
+              canReadCablePeerNames={canReadCablePeerNames}
+            />
           ))}
         </div>
       </div>

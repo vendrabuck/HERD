@@ -13,9 +13,9 @@ import { ReservationInventoryTab } from "@/components/reservations/ReservationIn
 import { useAuthStore } from "@/stores/authStore";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
 
-function renderWithProviders(node: ReactNode) {
+function renderWithProviders(node: ReactNode, retry: false | number = false) {
   const client = createQueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: { queries: { retry }, mutations: { retry: false } },
   });
   const utils = render(
     <QueryClientProvider client={client}>
@@ -75,7 +75,7 @@ beforeEach(() => {
 
 describe("ReservationInventoryTab", () => {
   it("renders the empty state when there are no devices", () => {
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[]} />);
     expect(
       screen.getByText("No devices in this reservation."),
     ).toBeInTheDocument();
@@ -85,7 +85,7 @@ describe("ReservationInventoryTab", () => {
 
   it("renders a row per device with name, template, and status", async () => {
     renderWithProviders(
-      <ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
+      <ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
     );
 
     expect(screen.getByText("Devices (2)")).toBeInTheDocument();
@@ -97,7 +97,7 @@ describe("ReservationInventoryTab", () => {
   });
 
   it("expanding a row loads its ports and shows the no-ports state", async () => {
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
 
     const row = await screen.findByText("fw-edge-1");
     // The ports detail (and its no-ports message) only mounts once expanded.
@@ -135,7 +135,7 @@ describe("ReservationInventoryTab", () => {
       ),
     );
 
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
     const row = await screen.findByText("fw-edge-1");
     fireEvent.click(row);
 
@@ -154,7 +154,7 @@ describe("ReservationInventoryTab", () => {
         HttpResponse.json({ detail: "cabling is restarting" }, { status: 503 }),
       ),
     );
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
     fireEvent.click(await screen.findByText("fw-edge-1"));
     expect(await screen.findByText("No ports")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -176,7 +176,7 @@ describe("ReservationInventoryTab", () => {
         }),
       ),
     );
-    const { client } = renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    const { client } = renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
     fireEvent.click(await screen.findByText("fw-edge-1"));
     expect(await screen.findByRole("link", { name: "sw-core-1, eth5/5" })).toBeInTheDocument();
 
@@ -202,7 +202,7 @@ describe("ReservationInventoryTab", () => {
       ["Space", " "],
     ])("Tab reaches the device header and %s toggles it, aria-expanded following", async (_label, key) => {
       const user = userEvent.setup();
-      renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+      renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
       await screen.findByText("fw-edge-1");
       const header = screen.getByRole("button", { name: /^fw-edge-1/ });
       expect(header).toHaveAttribute("aria-expanded", "false");
@@ -224,7 +224,7 @@ describe("ReservationInventoryTab", () => {
 
     it("gives each device its own header with its own panel", async () => {
       renderWithProviders(
-        <ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
+        <ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
       );
       await screen.findByText("sw-core-1");
       const a = screen.getByRole("button", { name: /^fw-edge-1/ });
@@ -251,7 +251,7 @@ describe("ReservationInventoryTab", () => {
           HttpResponse.json({ detail: "x" }, { status }),
         ),
       );
-      renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[orphanId]} />);
+      renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[orphanId]} />);
       await waitFor(() => expect(screen.getByText(words)).toBeInTheDocument());
       expect(screen.getByText(words)).toHaveClass("text-gray-500");
       expect(document.body.textContent).not.toContain(orphanId.slice(0, 8));
@@ -269,7 +269,7 @@ describe("ReservationInventoryTab", () => {
         return HttpResponse.json(DEVICE_A);
       }),
     );
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
     expect(screen.getByText("Loading name")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(DEVICE_A.id.slice(0, 8));
     release();
@@ -280,7 +280,7 @@ describe("ReservationInventoryTab", () => {
     server.use(
       http.get("/api/inventory/devices/:id", () => HttpResponse.json({ ...DEVICE_A, name: " \t" })),
     );
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEVICE_A.id]} />);
     expect(await screen.findByText("Unnamed device")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(DEVICE_A.id.slice(0, 8));
   });
@@ -379,8 +379,15 @@ describe("ReservationInventoryTab names the far end of each cable (issue #2141)"
     );
   });
 
-  async function expand() {
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={[DUT.id]} />);
+  async function expand(canReadCablePeerNames = true, retry: false | number = false) {
+    renderWithProviders(
+      <ReservationInventoryTab
+        canReadCablePeerNames={canReadCablePeerNames}
+        reservationId={RID}
+        deviceIds={[DUT.id]}
+      />,
+      retry,
+    );
     fireEvent.click(await screen.findByText("dut-1"));
   }
 
@@ -411,9 +418,10 @@ describe("ReservationInventoryTab names the far end of each cable (issue #2141)"
     expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Loading name, Ethernet9"]);
     expectNoIdShown();
     release();
-    // It answered without that far end: gone since, so Unknown device.
+    // It answered without that far end (not a switch, or gone since): the shared
+    // source's own words for a device a regular user may not see.
     await waitFor(() =>
-      expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Unknown device, Ethernet9"]),
+      expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Hidden device, Ethernet9"]),
     );
   });
 
@@ -503,6 +511,43 @@ describe("ReservationInventoryTab names the far end of each cable (issue #2141)"
     expect(scopedCalls).toBe(0);
   });
 
+  // A viewer the scoped read does not answer (a regular user who does not own
+  // the reservation), or a status in which it names nothing: the read is never
+  // sent and the far end keeps the shared source's words.
+  it.each([
+    ["user", "Hidden device"],
+    ["admin", "Unknown device"],
+  ])("sends no scoped read when the viewer may not ask it (%s), and says %s, never the id", async (role, words) => {
+    setRole(role);
+    server.use(batch({ [GRANTED]: "core-sw-2" }));
+    await expand(false);
+    await waitFor(() => expect(peerCells()).toEqual(["core-sw-2, Ethernet1", `${words}, Ethernet9`]));
+    expect(batchBodies).toEqual([[GRANTED, UNGRANTED].sort()]);
+    expect(scopedCalls).toBe(0);
+    expectNoIdShown();
+  });
+
+  it("sends no scoped read when the viewer may not ask it, even when the batch read fails", async () => {
+    server.use(batch("fail"));
+    await expand(false);
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["Unknown device, Ethernet1", "Unknown device, Ethernet9"]),
+    );
+    expect(scopedCalls).toBe(0);
+  });
+
+  it("asks a failing scoped read once, not again, under the app's default of one retry", async () => {
+    server.use(batch({ [GRANTED]: "core-sw-2" }), scoped("fail"));
+    await expand(true, 1);
+    await waitFor(() =>
+      expect(peerCells()).toEqual(["core-sw-2, Ethernet1", "Hidden device, Ethernet9"]),
+    );
+    expect(scopedCalls).toBe(1);
+    // Past the default retry delay (1 s), still one request.
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(scopedCalls).toBe(1);
+  });
+
   it("asks no scoped read when the batch read names every peer", async () => {
     server.use(batch({ [GRANTED]: "core-sw-2", [UNGRANTED]: "edge-sw-9" }));
     await expand();
@@ -527,7 +572,7 @@ describe("ReservationInventoryTab status pill for a status named like an inherit
         HttpResponse.json(devices.find((d) => d.id === params.id)),
       ),
     );
-    renderWithProviders(<ReservationInventoryTab reservationId={RID} deviceIds={devices.map((d) => d.id)} />);
+    renderWithProviders(<ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={devices.map((d) => d.id)} />);
     const pill = async (text: string) => (await screen.findByText(text, { exact: true })).className;
     const expected = await pill("UNLISTED_STATUS");
     expect(expected).toContain("bg-gray-100 text-gray-600");

@@ -866,8 +866,9 @@ export function useRestoreForkVersion(reservationId: string) {
 // --- The names of a reservation device's cable far ends (issue #2141) ------
 // The far end of a cable on the reservation dialog's Inventory tab is usually a
 // switch a regular user may not read, so no read of theirs names it. This
-// owner-or-admin read, scoped to one device of the reservation, answers each
-// far end's name and nothing else (RES-VIEW-9); device visibility is unchanged.
+// owner-or-admin read, scoped to one device of the reservation, answers the
+// name of each far end that is a switch and nothing else, while the
+// reservation holds its devices (RES-VIEW-9); device visibility is unchanged.
 
 export function cablePeerNamesKey(reservationId: string, deviceId: string): string[] {
   return ["reservations", reservationId, "cable-peer-names", deviceId];
@@ -899,12 +900,18 @@ export async function fetchCablePeerNames(
   return names;
 }
 
-/** The names of one reservation device's cable far ends; asks nothing while `enabled` is false. */
+/**
+ * The names of one reservation device's cable far ends; asks nothing while
+ * `enabled` is false. A failed read is not retried (`retry: false`): the tab
+ * then shows its words for a name it does not have, so each expanded row sends
+ * the read at most once.
+ */
 export function useCablePeerNames(reservationId: string, deviceId: string, enabled: boolean) {
   return useQuery({
     queryKey: cablePeerNamesKey(reservationId, deviceId),
     queryFn: () => fetchCablePeerNames(reservationId, deviceId),
     enabled,
+    retry: false,
   });
 }
 

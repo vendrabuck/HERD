@@ -160,16 +160,25 @@ describe("cablePeerLabel", () => {
         named: false,
         link: false,
       });
-      expect(cablePeerLabel(state, { kind: "answered", name: undefined }, false)).toEqual({
-        text: UNKNOWN_DEVICE_LABEL,
-        named: false,
-        link: false,
-      });
       expect(cablePeerLabel(state, { kind: "pending" }, false).text).toBe(LOADING_NAME_LABEL);
-      expect(cablePeerLabel(state, { kind: "failed" }, false).text).toBe(
-        kind === "withheld" ? HIDDEN_DEVICE_LABEL : UNKNOWN_DEVICE_LABEL,
-      );
-      expect(cablePeerLabel(state, { kind: "failed" }, true).text).toBe(UNKNOWN_DEVICE_LABEL);
+      // Answered without it (not a switch, or gone since), failed, or not asked:
+      // the shared source's own words.
+      for (const scoped of [
+        { kind: "answered", name: undefined },
+        { kind: "failed" },
+        { kind: "not-asked" },
+      ] as CablePeerAnswer[]) {
+        expect(cablePeerLabel(state, scoped, false)).toEqual({
+          text: kind === "withheld" ? HIDDEN_DEVICE_LABEL : UNKNOWN_DEVICE_LABEL,
+          named: false,
+          link: false,
+        });
+        expect(cablePeerLabel(state, scoped, true)).toEqual({
+          text: UNKNOWN_DEVICE_LABEL,
+          named: false,
+          link: false,
+        });
+      }
     },
   );
 

@@ -119,10 +119,12 @@ export interface CablePeerLabel extends DeviceLabel {
  * has no name for (the batch read answered without it, or failed) is named
  * from the reservation-scoped read when that holds a name: the name, with no
  * link (the viewer cannot open that device's page); `Unnamed device` when that
- * name is empty or only white space; `Loading name` while that read is out;
- * `Unknown device` when it answered without it (gone since); and the shared
- * source's own words (`Hidden device`, `Unknown device`) when it failed.
- * Never any part of the id.
+ * name is empty or only white space; `Loading name` while that read is out.
+ * When that read answered without it (the read names switches only, so a far
+ * end that is not a switch, or one gone since), failed, or was not asked, the
+ * shared source's own words: `Hidden device` for a non-admin the batch read
+ * answered without, `Unknown device` for an admin then or after the batch read
+ * failed. Never any part of the id.
  */
 export function cablePeerLabel(
   state: DeviceNameState,
@@ -135,7 +137,7 @@ export function cablePeerLabel(
       case "pending":
         return { text: LOADING_NAME_LABEL, named: false, link: false };
       case "answered": {
-        if (scoped.name === undefined) return { text: UNKNOWN_DEVICE_LABEL, named: false, link: false };
+        if (scoped.name === undefined) break;
         const name = usableName(scoped.name);
         return name === undefined
           ? { text: UNNAMED_DEVICE_LABEL, named: false, link: false }

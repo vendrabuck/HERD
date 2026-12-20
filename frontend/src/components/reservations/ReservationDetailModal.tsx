@@ -21,6 +21,7 @@ import {
   canCancelAs,
   canClassifyPurpose,
   canDeclareLongRunningAs,
+  canReadCablePeerNamesAs,
   canReleaseAs,
 } from "@/lib/reservationStatus";
 import {
@@ -508,7 +509,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* Inventory tab */}
         {shownTab === "inventory" && (
-          <ReservationInventoryTab reservationId={reservation.id} deviceIds={reservation.device_ids} />
+          <ReservationInventoryTab
+            reservationId={reservation.id}
+            deviceIds={reservation.device_ids}
+            canReadCablePeerNames={canReadCablePeerNamesAs(reservation, user)}
+          />
         )}
 
         {/* Routes tab */}

@@ -42,8 +42,16 @@ vi.mock("@/api/ai", () => ({
 // their own test files. Stub them so this test stays focused on the modal's own
 // tab routing, owner gating, and cancel/release wiring.
 vi.mock("@/components/reservations/ReservationInventoryTab", () => ({
-  ReservationInventoryTab: ({ deviceIds }: { deviceIds: string[] }) => (
-    <div data-testid="inventory-tab">inventory {deviceIds.length}</div>
+  ReservationInventoryTab: ({
+    deviceIds,
+    canReadCablePeerNames,
+  }: {
+    deviceIds: string[];
+    canReadCablePeerNames: boolean;
+  }) => (
+    <div data-testid="inventory-tab" data-can-read-cable-peer-names={String(canReadCablePeerNames)}>
+      inventory {deviceIds.length}
+    </div>
   ),
 }));
 vi.mock("@/components/reservations/ReservationRoutesTab", () => ({
@@ -226,6 +234,36 @@ describe("ReservationDetailModal", () => {
     expect(screen.getByTestId("inventory-tab")).toHaveTextContent("inventory 2");
     expect(screen.queryByText("Owner")).not.toBeInTheDocument();
   });
+
+  // Issue #2141, RES-VIEW-9: the Inventory tab may ask the reservation-scoped
+  // far-end names only for the owner or an admin, and only while the
+  // reservation holds its devices; a regular user who does not own it never.
+  it.each([
+    ["PENDING", false, false],
+    ["PENDING_PROVISION", true, true],
+    ["ACTIVE", true, true],
+    ["COMPLETED", false, false],
+    ["CANCELLED", false, false],
+    ["FAILED", false, false],
+  ] as const)(
+    "lets the Inventory tab ask the far-end names on a %s reservation: owner %s, admin %s, anyone else never",
+    (status, owner, admin) => {
+      const flag = () => {
+        fireEvent.click(screen.getByRole("button", { name: "Inventory", hidden: true }));
+        return screen.getByTestId("inventory-tab").getAttribute("data-can-read-cable-peer-names");
+      };
+      setCallerRole("user");
+      const asOwner = renderModal({ status });
+      expect(flag()).toBe(String(owner));
+      asOwner.unmount();
+      const asStranger = renderModal({ status, user_id: "someone-else" });
+      expect(flag()).toBe("false");
+      asStranger.unmount();
+      setCallerRole("admin");
+      renderModal({ status, user_id: "someone-else" });
+      expect(flag()).toBe(String(admin));
+    },
+  );
 
   it("opens the edit devices modal from the Edit Resources button", () => {
     renderModal();

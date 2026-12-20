@@ -183,7 +183,7 @@ const APPLY_JOB = {
 const SPECS: Spec[] = [
   {
     name: "ReservationInventoryTab ports",
-    element: () => <ReservationInventoryTab reservationId={RID} deviceIds={[DEV_ID]} />,
+    element: () => <ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEV_ID]} />,
     handlers: () => [
       http.get("/api/inventory/devices", () => HttpResponse.json({ items: [DEVICE, PEER], total: 2, skip: 0, limit: 500 })),
       http.get(`/api/inventory/devices/${DEV_ID}`, () => HttpResponse.json(DEVICE)),
@@ -199,7 +199,7 @@ const SPECS: Spec[] = [
   },
   {
     name: "ReservationInventoryTab connections",
-    element: () => <ReservationInventoryTab reservationId={RID} deviceIds={[DEV_ID]} />,
+    element: () => <ReservationInventoryTab canReadCablePeerNames reservationId={RID} deviceIds={[DEV_ID]} />,
     handlers: () => [
       http.get("/api/inventory/devices", () => HttpResponse.json({ items: [DEVICE, PEER], total: 2, skip: 0, limit: 500 })),
       http.get(`/api/inventory/devices/${DEV_ID}`, () => HttpResponse.json(DEVICE)),
