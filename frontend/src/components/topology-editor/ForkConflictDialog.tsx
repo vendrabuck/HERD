@@ -26,8 +26,9 @@ interface ForkConflictDialogProps {
   onClose: () => void;
 }
 
-function shortId(id: string): string {
-  return id.length > 8 ? id.slice(0, 8) : id;
+/** A holder reservation's short id, as the Reservations list shows it (never a device's). */
+function shortReservationId(reservationId: string): string {
+  return reservationId.length > 8 ? reservationId.slice(0, 8) : reservationId;
 }
 
 /**
@@ -41,7 +42,7 @@ function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin
   const id = isAdmin ? (
     <>
       {" "}
-      <span className="font-mono">{shortId(conflict.reservation_id)}</span>
+      <span className="font-mono">{shortReservationId(conflict.reservation_id)}</span>
     </>
   ) : null;
   if (conflict.owner_name?.trim() && conflict.start_time && conflict.end_time) {

@@ -3,10 +3,13 @@ import {
   HIDDEN_DEVICE_LABEL,
   LOADING_NAME_LABEL,
   SWITCH_NAME_UNAVAILABLE_LABEL,
+  cablePeerLabel,
   reservationDeviceLabel,
   wiringSwitchLabel,
+  type CablePeerAnswer,
+  type DeviceNameState,
 } from "@/lib/deviceLabels";
-import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
+import { UNKNOWN_DEVICE_LABEL, UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 
 // Issue #2139, WIRE-STATUS-13: the Wiring tab names a row's switch from the row,
 // then the viewer's name map, then a fixed label; never from its id.
@@ -102,9 +105,94 @@ describe("reservationDeviceLabel", () => {
     });
   });
 
+  it.each([true, false])("says Unnamed device for a device returned with no name (admin %s)", (isAdmin) => {
+    expect(reservationDeviceLabel({ kind: "unnamed" }, isAdmin)).toEqual({
+      text: UNNAMED_DEVICE_LABEL,
+      named: false,
+    });
+  });
+
   it("the words are fixed", () => {
+    expect(UNNAMED_DEVICE_LABEL).toBe("Unnamed device");
     expect(LOADING_NAME_LABEL).toBe("Loading name");
     expect(HIDDEN_DEVICE_LABEL).toBe("Hidden device");
     expect(UNKNOWN_DEVICE_LABEL).toBe("Unknown device");
+  });
+});
+
+// Issue #2141, RES-VIEW-8 and RES-VIEW-9: the far end of a cable on the
+// Inventory tab. Every pair of a shared-source state and a scoped answer is
+// enumerated, for both roles, so no combination can print an id.
+describe("cablePeerLabel", () => {
+  const STATES: DeviceNameState[] = [
+    { kind: "named", name: "core-sw" },
+    { kind: "pending" },
+    { kind: "unnamed" },
+    { kind: "withheld" },
+    { kind: "failed" },
+  ];
+  const ANSWERS: CablePeerAnswer[] = [
+    { kind: "not-asked" },
+    { kind: "pending" },
+    { kind: "failed" },
+    { kind: "answered", name: "edge-sw" },
+    { kind: "answered", name: "  " },
+    { kind: "answered", name: undefined },
+  ];
+
+  it("a name the shared source holds wins and links, whatever the scoped read says", () => {
+    for (const scoped of ANSWERS) {
+      expect(cablePeerLabel(STATES[0], scoped, false)).toEqual({ text: "core-sw", named: true, link: true });
+    }
+  });
+
+  it.each(["withheld", "failed"] as const)(
+    "for a far end the shared source %s, the scoped read decides",
+    (kind) => {
+      const state = { kind } as DeviceNameState;
+      expect(cablePeerLabel(state, { kind: "answered", name: "edge-sw" }, false)).toEqual({
+        text: "edge-sw",
+        named: true,
+        link: false,
+      });
+      expect(cablePeerLabel(state, { kind: "answered", name: "  " }, false)).toEqual({
+        text: UNNAMED_DEVICE_LABEL,
+        named: false,
+        link: false,
+      });
+      expect(cablePeerLabel(state, { kind: "answered", name: undefined }, false)).toEqual({
+        text: UNKNOWN_DEVICE_LABEL,
+        named: false,
+        link: false,
+      });
+      expect(cablePeerLabel(state, { kind: "pending" }, false).text).toBe(LOADING_NAME_LABEL);
+      expect(cablePeerLabel(state, { kind: "failed" }, false).text).toBe(
+        kind === "withheld" ? HIDDEN_DEVICE_LABEL : UNKNOWN_DEVICE_LABEL,
+      );
+      expect(cablePeerLabel(state, { kind: "failed" }, true).text).toBe(UNKNOWN_DEVICE_LABEL);
+    },
+  );
+
+  it("a far end still loading or returned with no name keeps the shared source's words", () => {
+    for (const scoped of ANSWERS) {
+      expect(cablePeerLabel({ kind: "pending" }, scoped, false).text).toBe(LOADING_NAME_LABEL);
+      expect(cablePeerLabel({ kind: "unnamed" }, scoped, false).text).toBe(UNNAMED_DEVICE_LABEL);
+    }
+  });
+
+  it("only a name the viewer may read links to its page", () => {
+    for (const state of STATES) {
+      for (const scoped of ANSWERS) {
+        for (const isAdmin of [true, false]) {
+          const label = cablePeerLabel(state, scoped, isAdmin);
+          expect(label.link).toBe(state.kind === "named");
+          if (!label.named) {
+            expect([LOADING_NAME_LABEL, HIDDEN_DEVICE_LABEL, UNKNOWN_DEVICE_LABEL, UNNAMED_DEVICE_LABEL]).toContain(
+              label.text,
+            );
+          }
+        }
+      }
+    }
   });
 });

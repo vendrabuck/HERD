@@ -27,10 +27,13 @@ function refusal(overrides: Record<string, unknown> = {}) {
   };
 }
 
-const NAMES = new Map([
+const NAME_MAP = new Map([
   ["dev-aaaaaaaa-1", "fw-01"],
   ["dev-bbbbbbbb-2", "fw-02"],
 ]);
+// The Wiring tab passes the shared name source's label text; words stand for a
+// device it has no name for (issue #2141).
+const NAMES = (id: string) => NAME_MAP.get(id) ?? "Unknown device";
 
 describe("readWiringRefusal", () => {
   it.each([
@@ -139,13 +142,10 @@ describe("the refusal's sentences", () => {
     ).toBe("Ports eth1 on fw-01 and eth2 on fw-02 are in use by other active bookings.");
   });
 
-  it("falls back to the device's short id when its name is not known", () => {
-    expect(heldPortsSentence([{ device_id: "0123456789abcdef", port: "eth1" }], undefined)).toBe(
-      "Port eth1 on 01234567 is in use by another active booking.",
-    );
-    expect(heldPortsSentence([{ device_id: "0123456789abcdef", port: "eth1" }], NAMES)).toBe(
-      "Port eth1 on 01234567 is in use by another active booking.",
-    );
+  it("writes the words the lookup gives for a device it cannot name, never the id (issue #2141)", () => {
+    const sentence = heldPortsSentence([{ device_id: "0123456789abcdef", port: "eth1" }], NAMES);
+    expect(sentence).toBe("Port eth1 on Unknown device is in use by another active booking.");
+    expect(sentence).not.toContain("01234567");
   });
 
   it("names at most the limit and counts the rest", () => {

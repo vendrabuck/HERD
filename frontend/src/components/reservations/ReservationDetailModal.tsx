@@ -508,7 +508,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* Inventory tab */}
         {shownTab === "inventory" && (
-          <ReservationInventoryTab deviceIds={reservation.device_ids} />
+          <ReservationInventoryTab reservationId={reservation.id} deviceIds={reservation.device_ids} />
         )}
 
         {/* Routes tab */}

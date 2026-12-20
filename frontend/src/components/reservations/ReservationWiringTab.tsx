@@ -1,4 +1,5 @@
 import { useAllDeviceNames } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import {
   useReservationFork,
   useReservationWiringStatus,
@@ -178,6 +179,12 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   });
   const { data, isLoading, isError } = wiringQuery;
   const { data: deviceNames } = useAllDeviceNames();
+  // The refusal's held ports are on the reservation's own devices: named
+  // through the shared name source (issue #2141), so an instance device or a
+  // granted switch is named too, and words stand where no name can be had.
+  // (The hook keys on the sorted ids, so a new array each render asks nothing again.)
+  const refusalDeviceIds = (refusal?.details?.ports ?? []).map((p) => p.device_id);
+  const refusalNames = useDeviceNames(refusalDeviceIds, { enabled: refusalDeviceIds.length > 0 });
   const retry = useRetryReservationWiring();
 
   if (isLoading) {
@@ -193,7 +200,7 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   // An ACTIVE reservation whose wiring was refused says why, in place of the
   // empty line (and above any rows an earlier wiring left).
   const refusalNotice = refusal && (
-    <WiringRefusalNotice refusal={refusal} deviceNames={deviceNames} />
+    <WiringRefusalNotice refusal={refusal} deviceText={refusalNames.text} />
   );
 
   const connections = data?.connections ?? [];

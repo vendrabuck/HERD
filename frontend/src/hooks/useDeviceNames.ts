@@ -76,14 +76,21 @@ export function useDeviceNames(
   return useMemo(() => {
     const missingSet = new Set(missing);
     const known = new Map<string, string>();
+    // A device a read returned with a name that is empty or only white space:
+    // the caller may read it, it just has no name to show.
+    const returnedUnnamed = new Set<string>();
     for (const [id, name] of base) if (usableName(name) !== undefined) known.set(id, name);
-    for (const d of batchData ?? []) if (usableName(d.name) !== undefined) known.set(d.id, d.name);
+    for (const d of batchData ?? []) {
+      if (usableName(d.name) !== undefined) known.set(d.id, d.name);
+      else returnedUnnamed.add(d.id);
+    }
 
     const state = (id: string): DeviceNameState => {
       const name = known.get(id);
       if (name !== undefined) return { kind: "named", name };
       if (!baseSettled) return { kind: "pending" };
       if (!missingSet.has(id)) return { kind: "failed" };
+      if (returnedUnnamed.has(id)) return { kind: "unnamed" };
       if (batchData) return { kind: "withheld" };
       if (batchFailed) return { kind: "failed" };
       return { kind: "pending" };

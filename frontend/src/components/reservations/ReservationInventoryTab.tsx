@@ -3,7 +3,15 @@ import { Link } from "react-router-dom";
 import { isAxiosError } from "axios";
 import { useDevice } from "@/api/inventory";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
-import { reservationDeviceLabel, type DeviceLabel, type DeviceNameState } from "@/lib/deviceLabels";
+import {
+  cablePeerLabel,
+  reservationDeviceLabel,
+  usableName,
+  type CablePeerAnswer,
+  type CablePeerLabel,
+  type DeviceNameState,
+} from "@/lib/deviceLabels";
+import { useCablePeerNames } from "@/api/reservations";
 import { isAdminRole } from "@/lib/roles";
 import { useAuthStore } from "@/stores/authStore";
 import { usePorts } from "@/api/ports";
@@ -13,6 +21,7 @@ import { loadState, noEntries } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
 
 interface Props {
+  reservationId: string;
   deviceIds: string[];
 }
 
@@ -31,7 +40,7 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function DevicePortsDetail({ deviceId }: { deviceId: string }) {
+function DevicePortsDetail({ reservationId, deviceId }: { reservationId: string; deviceId: string }) {
   const portsQuery = usePorts(deviceId);
   const { data: ports } = portsQuery;
   const portsState = loadState(portsQuery, noEntries);
@@ -58,12 +67,31 @@ function DevicePortsDetail({ deviceId }: { deviceId: string }) {
   }, [connections, deviceId]);
   // The far end of a cable is named through the shared name source (issue
   // #2141): a switch granted to the viewer's group or another device they may
-  // read is named; one they may not see reads `Hidden device`; never its id.
+  // read is named, as a link to its page. A far end that source has no name
+  // for, usually a switch a regular user may not read, is named by the
+  // reservation-scoped read of this device's cable far ends (RES-VIEW-9),
+  // asked only then, so an admin and a viewer whose far ends are all named
+  // never send it. Never the id.
   const peerIds = useMemo(
     () => [...connectionMap.values()].map((c) => c.deviceId),
     [connectionMap],
   );
   const names = useDeviceNames(peerIds);
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
+  const needsScoped =
+    names.settled &&
+    peerIds.some((id) => {
+      const kind = names.state(id).kind;
+      return kind === "withheld" || kind === "failed";
+    });
+  const scopedQuery = useCablePeerNames(reservationId, deviceId, needsScoped);
+  const scopedAnswer = (id: string): CablePeerAnswer => {
+    if (!needsScoped) return { kind: "not-asked" };
+    if (scopedQuery.isSuccess) return { kind: "answered", name: scopedQuery.data.get(id) };
+    if (scopedQuery.isError) return { kind: "failed" };
+    return { kind: "pending" };
+  };
+  const peerLabel = (id: string) => cablePeerLabel(names.state(id), scopedAnswer(id), isAdmin);
 
   if (portsState === "error") {
     return (
@@ -124,7 +152,7 @@ function DevicePortsDetail({ deviceId }: { deviceId: string }) {
                 <td className="px-4 py-1.5 text-gray-700">{port.name}</td>
                 <td className="px-4 py-1.5">
                   {conn ? (
-                    <PeerCell label={names.label(conn.deviceId)} deviceId={conn.deviceId} portName={conn.portName} />
+                    <PeerCell label={peerLabel(conn.deviceId)} deviceId={conn.deviceId} portName={conn.portName} />
                   ) : (
                     <span className="text-gray-300">-</span>
                   )}
@@ -139,21 +167,30 @@ function DevicePortsDetail({ deviceId }: { deviceId: string }) {
 }
 
 /**
- * The far end of a cable: its name as a link to the device, or, where no name
- * can be had, the words in gray and no link (a page the viewer cannot open).
+ * The far end of a cable: the name of a device the viewer may read as a link
+ * to its page; the name from the reservation-scoped read as plain text (a page
+ * the viewer cannot open); where no name can be had, the words in gray and no
+ * link.
  */
 function PeerCell({
   label,
   deviceId,
   portName,
 }: {
-  label: DeviceLabel;
+  label: CablePeerLabel;
   deviceId: string;
   portName: string;
 }) {
   if (!label.named) {
     return (
       <span className="text-gray-500">
+        {label.text}, {portName}
+      </span>
+    );
+  }
+  if (!label.link) {
+    return (
+      <span className="text-gray-700">
         {label.text}, {portName}
       </span>
     );
@@ -167,17 +204,21 @@ function PeerCell({
 
 /**
  * What the row's own device read says of its name (issue #2141): the read
- * answers every device the viewer may read, their instance devices included;
- * a 404 is one they may not see or one deleted since (INV-VIS-6).
+ * answers every device the viewer may read, their instance devices included
+ * (a name that is empty or only white space is `Unnamed device`); a 404 is one
+ * they may not see or one deleted since (INV-VIS-6).
  */
 function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
-  if (query.data) return { kind: "named", name: query.data.name };
+  if (query.data) {
+    const name = usableName(query.data.name);
+    return name === undefined ? { kind: "unnamed" } : { kind: "named", name };
+  }
   if (query.isPending) return { kind: "pending" };
   if (isAxiosError(query.error) && query.error.response?.status === 404) return { kind: "withheld" };
   return { kind: "failed" };
 }
 
-function DeviceRow({ deviceId }: { deviceId: string }) {
+function DeviceRow({ reservationId, deviceId }: { reservationId: string; deviceId: string }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const deviceQuery = useDevice(deviceId);
@@ -218,13 +259,13 @@ function DeviceRow({ deviceId }: { deviceId: string }) {
         </span>
       </button>
       <div id={panelId} className={expanded ? "pl-7 pb-2" : undefined}>
-        {expanded && <DevicePortsDetail deviceId={deviceId} />}
+        {expanded && <DevicePortsDetail reservationId={reservationId} deviceId={deviceId} />}
       </div>
     </div>
   );
 }
 
-export function ReservationInventoryTab({ deviceIds }: Props) {
+export function ReservationInventoryTab({ reservationId, deviceIds }: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -238,7 +279,7 @@ export function ReservationInventoryTab({ deviceIds }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} deviceId={id} />
+            <DeviceRow key={id} reservationId={reservationId} deviceId={id} />
           ))}
         </div>
       </div>

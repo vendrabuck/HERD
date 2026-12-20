@@ -202,6 +202,19 @@ describe("useDeviceNames", () => {
     expect(result.current.text(DUT)).toBe("dut-1");
   });
 
+  it.each(["user", "admin"])(
+    "a %s reads Unnamed device for a device the batch read returns with a name of only white space, never Hidden device",
+    async (role) => {
+      setRole(role);
+      server.use(listing([{ id: DUT, name: "" }]), batch({ [DUT]: " \t " }));
+      const { result } = renderHook(() => useDeviceNames([DUT]), { wrapper: wrapper() });
+      await waitFor(() => expect(result.current.settled).toBe(true));
+      expect(result.current.state(DUT)).toEqual({ kind: "unnamed" });
+      expect(result.current.label(DUT)).toEqual({ text: "Unnamed device", named: false });
+      expect(result.current.nameOf(DUT)).toBeUndefined();
+    },
+  );
+
   it("an id it was not asked for has no name to be had", async () => {
     server.use(listing([]), batch({}));
     const { result } = renderHook(() => useDeviceNames([DUT]), { wrapper: wrapper() });

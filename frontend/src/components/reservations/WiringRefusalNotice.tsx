@@ -1,3 +1,4 @@
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import {
   WIRING_REFUSED_SHORT_TEXT,
   WIRING_REFUSED_TEXT,
@@ -12,19 +13,20 @@ const NOTICE_CLASS =
 /**
  * The notice for an ACTIVE reservation whose wiring was refused when it
  * started (`shownWiringRefusal`). The Wiring tab shows the full text: the
- * cause, with the held ports named by device name (the short id when the name
- * is not known), and whether HERD tries again or what to do. With
+ * cause, with each held port's device as `deviceText` names it (the shared
+ * name source's label, issue #2141: a name, or words, never the id), and
+ * whether HERD tries again or what to do. With
  * `onShowDetails`, the reservation modal's other tabs show one line and a
  * button that opens the Wiring tab, so the full text never shows twice.
  * `role="status"`: the modal still works, so it is announced politely.
  */
 export function WiringRefusalNotice({
   refusal,
-  deviceNames,
+  deviceText = () => UNKNOWN_DEVICE_LABEL,
   onShowDetails,
 }: {
   refusal: ShownWiringRefusal;
-  deviceNames?: Map<string, string>;
+  deviceText?: (deviceId: string) => string;
   onShowDetails?: () => void;
 }) {
   if (onShowDetails) {
@@ -47,7 +49,7 @@ export function WiringRefusalNotice({
   }
   // Without readable details the notice says only that wiring was refused.
   const body = refusal.details
-    ? [...refusalCauseSentences(refusal.details, deviceNames), ...refusalNextSentences(refusal)]
+    ? [...refusalCauseSentences(refusal.details, deviceText), ...refusalNextSentences(refusal)]
     : [];
   return (
     <div role="status" data-testid="wiring-refusal-notice" className={`space-y-1 ${NOTICE_CLASS}`}>
