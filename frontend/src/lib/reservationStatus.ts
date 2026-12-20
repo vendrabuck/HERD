@@ -56,30 +56,132 @@ export function canClassifyPurpose(
  * Who may cancel or release, in one place (issue #843): the detail modal, the
  * per-row buttons on the Reservations page, and the bulk Cancel and Release all
  * ask here, and each rule matches the backend exactly, never stricter and never
- * looser. Both combine the status gate above with the backend's caller rule:
+ * looser. Both combine the status gate above with the backend's caller rule,
+ * `actsOnReservationAs` below:
  *
  * Cancel: `cancel_reservation_by_id` (services/reservations/app/routers/
- * reservations.py) passes `is_admin=role in ("admin", "superadmin")`, so the
- * owner OR an admin may cancel any reservation (issue #340).
+ * reservations.py) lets the owner OR an admin cancel any reservation (issue #340).
  *
- * Release: `release_reservation_early` (same file) passes only the caller's id,
- * so the OWNER alone may release; an admin who does not own it gets a 404.
+ * Release: `release_reservation_early` (same file) lets the owner OR an admin
+ * release any ACTIVE reservation (issue #2164); anyone else gets a 404.
  */
 type Caller = { id: string; role?: string | null } | null | undefined;
+
+/**
+ * The ONE caller rule for changing a reservation (issue #2164): its owner, or an
+ * admin or superadmin whoever owns it. It matches the backend's one loader,
+ * `get_reservation_owned_or_admin` (services/reservations/app/services/
+ * reservation_service.py), which the edit, release, cancel, fork, wiring, and
+ * activity routes all load through; the purpose category PATCH applies the same
+ * rule (`set_purpose_category`). Every "may this caller change or open this
+ * reservation's edit surfaces" question on the page asks here and adds its own
+ * status gate; nothing else compares `user.id` with `reservation.user_id` for an
+ * edit. The long-running declaration (`canDeclareLongRunningAs`) and the AI
+ * Assistant tab are the holder's own and stay owner only (RES-LONGRUN-1, AI-UI-8).
+ */
+export function actsOnReservationAs(
+  reservation: Pick<Reservation, "user_id">,
+  user: Caller,
+): boolean {
+  if (!user) return false;
+  return user.id === reservation.user_id || isAdminRole(user.role);
+}
 
 export function canCancelAs(
   reservation: Pick<Reservation, "status" | "user_id">,
   user: Caller,
 ): boolean {
-  if (!user || !canCancel(reservation.status)) return false;
-  return user.id === reservation.user_id || isAdminRole(user.role);
+  return canCancel(reservation.status) && actsOnReservationAs(reservation, user);
 }
 
 export function canReleaseAs(
   reservation: Pick<Reservation, "status" | "user_id">,
   user: Caller,
 ): boolean {
-  return !!user && user.id === reservation.user_id && canRelease(reservation.status);
+  return canRelease(reservation.status) && actsOnReservationAs(reservation, user);
+}
+
+/**
+ * Whether the caller may edit the reservation's devices, end time, and purpose
+ * text (Edit Resources and the Schedule tab's Edit), matching `PATCH /{id}`
+ * (`update_reservation`): the caller rule above, and only while it is PENDING or
+ * ACTIVE (any other status is a 400), RES-PATCH-1 and RES-PATCH-2.
+ */
+export function canEditAs(
+  reservation: Pick<Reservation, "status" | "user_id">,
+  user: Caller,
+): boolean {
+  return (
+    (reservation.status === "PENDING" || reservation.status === "ACTIVE") &&
+    actsOnReservationAs(reservation, user)
+  );
+}
+
+/**
+ * Whether the dialog offers Edit topology, the live-edit editor on the
+ * reservation's fork: the caller rule above, an ACTIVE reservation (the fork
+ * routes that write answer 409 otherwise, RES-FORK-6), and a topology to fork.
+ */
+export function canEditForkAs(
+  reservation: Pick<Reservation, "status" | "user_id" | "topology_id">,
+  user: Caller,
+): boolean {
+  return (
+    reservation.status === "ACTIVE" &&
+    !!reservation.topology_id &&
+    actsOnReservationAs(reservation, user)
+  );
+}
+
+/**
+ * Whether the dialog offers View as-built, the same editor read only on the
+ * frozen fork of an ended reservation (COMPLETED, CANCELLED, or FAILED) that had a
+ * topology. The fork read answers the owner or an admin (RES-FORK-4).
+ */
+export function canViewAsBuiltAs(
+  reservation: Pick<Reservation, "status" | "user_id" | "topology_id">,
+  user: Caller,
+): boolean {
+  const ended =
+    reservation.status === "COMPLETED" ||
+    reservation.status === "CANCELLED" ||
+    reservation.status === "FAILED";
+  return ended && !!reservation.topology_id && actsOnReservationAs(reservation, user);
+}
+
+/**
+ * How the page reads one reservation by id for this caller (issue #2164), so an
+ * admin's edit starts from the stored row as the owner's does. `GET
+ * /reservations/{id}` answers only the owner, every role included (RES-VIEW-1,
+ * RES-VIEW-2), and other services rely on that as an ownership check, so it is
+ * not widened. `"owner"`: the by-id read alone. `"admin"`: the by-id read, and on
+ * its 404 the existing admin lookup (`GET /reservations/?all=true` searched by
+ * the id, `fetchAnyReservation` in `@/api/reservations`), which answers an admin
+ * whoever owns the reservation. `null`: no read, since none would answer this
+ * caller (signed out, or a regular user whose `reservation` is known to be
+ * another user's).
+ */
+export type ReservationReadMode = "owner" | "admin";
+
+/**
+ * The live-edit editor's red line, and its refused Commit's toast, when its read
+ * of the reservation answers 404: only a regular user who does not own it gets
+ * that, since an admin reads through the admin lookup (TOPO-UIFORK-11).
+ */
+export const NOT_OWNER_COMMIT_TEXT =
+  "Only the reservation's owner or an admin can commit from this editor";
+
+export function reservationReadAs(
+  user: Caller,
+  reservation?: Pick<Reservation, "user_id">,
+): ReservationReadMode | null {
+  if (!user) return null;
+  if (isAdminRole(user.role)) return "admin";
+  // A regular user's read answers only their own reservation: when the row is
+  // known to be someone else's, nothing is asked. The editor, which knows only
+  // the id, asks and shows the 404 it gets (TOPO-UIFORK-11).
+  if (reservation && reservation.user_id !== user.id) return null;
+  return "owner";
 }
 
 /**
@@ -114,7 +216,6 @@ export function canReadCablePeerNamesAs(
   reservation: Pick<Reservation, "status" | "user_id">,
   user: Caller,
 ): boolean {
-  if (!user) return false;
   if (reservation.status !== "PENDING_PROVISION" && reservation.status !== "ACTIVE") return false;
-  return user.id === reservation.user_id || isAdminRole(user.role);
+  return actsOnReservationAs(reservation, user);
 }

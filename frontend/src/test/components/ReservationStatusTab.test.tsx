@@ -10,11 +10,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // client reads tokens via `useAuthStore.getState()` in its request/refresh
 // interceptors, so the mock must support both call shapes.
 let currentUserId = "owner-1";
+let currentRole = "user";
 vi.mock("@/stores/authStore", () => {
   const state = () => ({
     user: {
       id: currentUserId,
-      role: "user",
+      role: currentRole,
       username: "alice",
       email: "alice@example.com",
     },
@@ -66,6 +67,7 @@ function renderWithProviders(node: ReactNode) {
 
 beforeEach(() => {
   currentUserId = "owner-1";
+  currentRole = "user";
   toastSuccess.mockReset();
   toastError.mockReset();
 });
@@ -85,6 +87,51 @@ describe("ReservationStatusTab", () => {
       <ReservationStatusTab reservation={{ ...BASE, purpose: null }} onUpdated={vi.fn()} />,
     );
     expect(screen.getByText("-")).toBeInTheDocument();
+  });
+
+  // Issue #2164: an admin or superadmin edits the end time and purpose of
+  // another user's reservation as its owner does, in the same statuses; a
+  // regular user who is not the owner sees no Edit.
+  it.each([
+    ["admin", "PENDING", true],
+    ["admin", "ACTIVE", true],
+    ["admin", "PENDING_PROVISION", false],
+    ["admin", "COMPLETED", false],
+    ["superadmin", "PENDING", true],
+    ["superadmin", "ACTIVE", true],
+    ["superadmin", "CANCELLED", false],
+    ["user", "ACTIVE", false],
+    ["user", "PENDING", false],
+  ] as const)("a %s who does not own a %s reservation sees Edit Schedule: %s", (role, status, shown) => {
+    currentUserId = "someone-else";
+    currentRole = role;
+    renderWithProviders(
+      <ReservationStatusTab reservation={{ ...BASE, status }} onUpdated={vi.fn()} />,
+    );
+    if (shown) {
+      expect(screen.getByText("Edit Schedule")).toBeInTheDocument();
+    } else {
+      expect(screen.queryByText("Edit Schedule")).not.toBeInTheDocument();
+    }
+  });
+
+  it("an admin's end-time save on another user's reservation sends the PATCH and notifies the parent", async () => {
+    currentUserId = "admin-9";
+    currentRole = "admin";
+    let received: unknown = null;
+    server.use(
+      http.patch("/api/reservations/:id", async ({ request }) => {
+        received = await request.json();
+        return HttpResponse.json(BASE);
+      }),
+    );
+    const onUpdated = vi.fn();
+    renderWithProviders(<ReservationStatusTab reservation={BASE} onUpdated={onUpdated} />);
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: "2026-06-03T10:00" } });
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() => expect(onUpdated).toHaveBeenCalledTimes(1));
+    expect(received).toEqual({ end_time: new Date("2026-06-03T10:00").toISOString() });
   });
 
   it("hides the edit button when the viewer is not the owner", () => {

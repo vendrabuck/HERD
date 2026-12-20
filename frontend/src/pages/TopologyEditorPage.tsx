@@ -107,6 +107,7 @@ import {
 } from "@/lib/edgeProblems";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
+import { NOT_OWNER_COMMIT_TEXT, reservationReadAs } from "@/lib/reservationStatus";
 import { isAdminRole } from "@/lib/roles";
 import { aiUnavailableReason } from "@/lib/aiUnavailable";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
@@ -313,7 +314,14 @@ function TopologyEditorInner() {
   // cases (handleCommitToReservation, LiveEditBar). A cached copy counts as
   // loaded even when a later background refetch failed: Commit unions with
   // that set, and the server still refuses a reservation that left ACTIVE.
-  const { data: reservationData, error: reservationError } = useReservation(reservationId);
+  // An admin or superadmin reads it through the admin lookup, which answers them
+  // whoever owns the reservation, so they commit and restore from this editor as
+  // the owner does (issue #2164, `reservationReadAs`); anyone else reads it by id,
+  // which answers only the owner.
+  const editorUser = useAuthStore((s) => s.user);
+  const { data: reservationData, error: reservationError } = useReservation(reservationId, {
+    readMode: reservationReadAs(editorUser) ?? undefined,
+  });
   const liveReservation = reservationData ?? null;
   const reservationStatus: LiveEditReservationStatus = liveReservation
     ? "loaded"
@@ -1717,7 +1725,7 @@ function TopologyEditorInner() {
     if (!liveReservation) {
       toast.error(
         reservationStatus === "not-owner"
-          ? "Only the reservation's owner can commit from this editor"
+          ? NOT_OWNER_COMMIT_TEXT
           : reservationStatus === "failed"
             ? "Could not load this reservation, so nothing was committed; reload the page to try again"
             : "The reservation is still loading; try again in a moment",

@@ -982,12 +982,16 @@ describe("ReservationsPage", () => {
       );
     }
 
-    it("an admin sees Cancel but not Release on another user's row", async () => {
+    // Issue #2164: Release is open to an admin on any owner's row, as Cancel is.
+    it.each([
+      ["admin", "admin-id"],
+      ["superadmin", "super-id"],
+    ])("an %s sees Cancel and Release on another user's row", async (role, id) => {
       serveOne();
-      setRole("admin", "admin-id");
+      setRole(role, id);
       renderWithProviders(<ReservationsPage />);
       await screen.findByRole("button", cancelBtn);
-      expect(screen.queryByRole("button", releaseBtn)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", releaseBtn)).toBeInTheDocument();
     });
 
     it("a non-admin non-owner sees neither", async () => {
@@ -1007,17 +1011,14 @@ describe("ReservationsPage", () => {
       expect(screen.getByRole("button", cancelBtn)).toBeInTheDocument();
     });
 
-    it("bulk: an admin's cross-owner rows are eligible for Cancel and skipped for Release", async () => {
+    it("bulk: an admin's cross-owner rows are eligible for Cancel and for Release (issue #2164)", async () => {
       serveOne();
       setRole("admin", "admin-id");
       renderWithProviders(<ReservationsPage />);
       fireEvent.click(await screen.findByRole("checkbox", { name: /Select reservation/ }));
 
       expect(screen.getByRole("button", { name: "Cancel selected" })).toBeEnabled();
-      expect(screen.getByRole("button", { name: "Release selected" })).toBeDisabled();
-      expect(screen.getByRole("status", { name: "Selection" })).toHaveTextContent(
-        "None of the selected reservations can be released: 1 not yours.",
-      );
+      expect(screen.getByRole("button", { name: "Release selected" })).toBeEnabled();
       fireEvent.click(screen.getByRole("button", { name: "Cancel selected" }));
       expect(await screen.findByText(/^Cancel 1 reservation\?/)).toBeInTheDocument();
     });

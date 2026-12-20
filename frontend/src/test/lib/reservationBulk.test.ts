@@ -33,10 +33,11 @@ const STATUSES: ReservationStatus[] = [
 
 // Reservations here are owned by ME. Three caller kinds by every status: the
 // owner, an admin who does not own it, and a non-admin who does not own it.
-// Cancel follows the backend rule (owner or admin), Release is owner only.
+// Cancel and Release both follow the backend rule: the owner or an admin
+// (issue #2164 opened Release to an admin).
 const NOT_YOURS_FOR_CALLER: Record<string, { cancel: boolean; release: boolean }> = {
   owner: { cancel: false, release: false },
-  admin: { cancel: false, release: true },
+  admin: { cancel: false, release: false },
   stranger: { cancel: true, release: true },
 };
 const CALLERS = { owner: OWNER, admin: ADMIN, stranger: STRANGER };
@@ -135,12 +136,21 @@ describe("partitionSelection eligibility matrix", () => {
     expect(partitionSelection("cancel", [rows[1]], OWNER).eligible.map((r) => r.id)).toEqual(["2"]);
   });
 
-  it("lets an admin cancel across owners but release only their own", () => {
+  it("lets an admin cancel and release across owners (issue #2164)", () => {
     const rows = [res("1", "ACTIVE", OTHER), res("2", "ACTIVE", ADMIN.id)];
     expect(partitionSelection("cancel", rows, ADMIN).eligible.map((r) => r.id)).toEqual(["1", "2"]);
     const release = partitionSelection("release", rows, ADMIN);
-    expect(release.eligible.map((r) => r.id)).toEqual(["2"]);
-    expect(release.skipped.map((s) => s.reason)).toEqual(["not_yours"]);
+    expect(release.eligible.map((r) => r.id)).toEqual(["1", "2"]);
+    expect(release.skipped).toEqual([]);
+  });
+
+  it("still skips another user's rows as not yours for a regular user, for both actions", () => {
+    const rows = [res("1", "ACTIVE", OTHER), res("2", "ACTIVE", STRANGER.id)];
+    for (const action of ["cancel", "release"] as const) {
+      const p = partitionSelection(action, rows, STRANGER);
+      expect(p.eligible.map((r) => r.id)).toEqual(["2"]);
+      expect(p.skipped.map((s) => s.reason)).toEqual(["not_yours"]);
+    }
   });
 });
 

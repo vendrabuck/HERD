@@ -102,10 +102,10 @@ describe("LiveEditBar", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
   });
 
-  it("a read refused as not the owner's says only the owner can commit, with no reload advice", () => {
+  it("a read refused as not the owner's says only the owner or an admin can commit, with no reload advice", () => {
     const { onCommit } = makeBar({ reservationStatus: "not-owner" });
     expect((screen.getByRole("alert")).textContent).toBe(
-      "Only the reservation's owner can commit from this editor",
+      "Only the reservation's owner or an admin can commit from this editor",
     );
     expect(screen.queryByText(/Reload the page/)).not.toBeInTheDocument();
     const commit = screen.getByRole("button", { name: "Commit to reservation" });
