@@ -13,7 +13,8 @@ import {
   editDevicesAvailabilityRequest,
   nextAvailabilityRecheck,
 } from "@/lib/availability";
-import { freeFromText } from "@/lib/errors";
+import { freeFromText, type DeviceNameLookup } from "@/lib/errors";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
 import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
 
@@ -113,16 +114,10 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     return answer && !answer.free ? answer : null;
   };
 
-  // Merge available devices with currently selected ones for display
-  const currentDeviceNames = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const id of selectedIds) {
-      map.set(id, deviceNames?.get(id) ?? id.slice(0, 8) + "...");
-    }
-    return map;
-  }, [selectedIds, deviceNames]);
-
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  // A selected device's name, or nothing when the name map does not hold it:
+  // the selected list (with its busy marks) then reads `Unknown device` and the
+  // refusal toast writes the same words, never the id (issue #2140).
+  const nameOf: DeviceNameLookup = (id) => deviceNames?.get(id);
 
   const handleToggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -188,6 +183,8 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     } catch (err: unknown) {
       // A window conflict names each refused device and when it is free
       // again (issue #1939); any other refusal is the server's sentence.
+      // A device the name map does not hold reads as words in the toast, never
+      // its id (issue #2140, `windowConflictLines`).
       toastReservationSaveFailure(err, "Failed to update devices", nameOf);
     }
   };
@@ -224,7 +221,7 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                 >
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="text-sm text-gray-700">
-                      {currentDeviceNames.get(id) ?? id.slice(0, 8) + "..."}
+                      {nameOf(id) ?? UNKNOWN_DEVICE_LABEL}
                     </span>
                     {busyAnswer(id) && (
                       <>

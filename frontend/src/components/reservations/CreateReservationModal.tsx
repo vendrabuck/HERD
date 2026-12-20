@@ -10,8 +10,14 @@ import { useAllDeviceNames } from "@/api/inventory";
 import { useAIStatus } from "@/api/ai";
 import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
-import { errorDetail, windowConflictDetail, type WindowConflictDetail } from "@/lib/errors";
+import {
+  bookedInWindowText,
+  errorDetail,
+  windowConflictDetail,
+  type WindowConflictDetail,
+} from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
@@ -148,7 +154,7 @@ export function CreateReservationModal({
   // window (a booking made meanwhile) shows the refused devices instead, until
   // the window or the devices change.
   const { data: deviceNames } = useAllDeviceNames({ enabled: open && deviceIds.length > 0 });
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, deviceIds, startTime, endTime),
     [open, deviceIds, startTime, endTime],
@@ -245,10 +251,7 @@ export function CreateReservationModal({
       const conflict = windowConflictDetail(err);
       if (conflict) {
         setRefused({ key: requestKey, conflict });
-        const count = conflict.conflicts.length;
-        toast.error(
-          `Reservation refused: ${count} device${count === 1 ? " is" : "s are"} booked in this window`,
-        );
+        toast.error(`Reservation refused: ${bookedInWindowText(conflict.conflicts.length)}`);
         return;
       }
       // Review fix F8 (issue #34): the old hand-extraction here passed an

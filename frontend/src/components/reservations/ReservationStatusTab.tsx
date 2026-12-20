@@ -4,6 +4,7 @@ import { useAllDeviceNames } from "@/api/inventory";
 import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { extensionAvailabilityRequest } from "@/lib/availability";
 import type { Reservation } from "@/types/reservation.types";
 import { WindowAvailability } from "./WindowAvailability";
@@ -31,7 +32,10 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
   // holds in the added span and when each is free again. Advice only: Save
   // stays enabled, the server judges the extension.
   const { data: deviceNames } = useAllDeviceNames({ enabled: editing });
-  const nameOf = (id: string) => deviceNames?.get(id) ?? id.slice(0, 8) + "...";
+  // A device the name map does not hold reads as words, never its id, in the
+  // busy list (`nameOf`) and in the refusal toast (`windowConflictLines`)
+  // (issue #2140).
+  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const extensionRequest = useMemo(
     () => (editing ? extensionAvailabilityRequest(reservation, endTime) : null),
     [editing, reservation, endTime],
@@ -62,7 +66,7 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
       // The server's own refusal text, e.g. the duration cap (issue #995); a
       // window conflict also names each refused device and when it is free
       // again (issue #1939).
-      toastReservationSaveFailure(err, "Update failed", nameOf);
+      toastReservationSaveFailure(err, "Update failed", (id) => deviceNames?.get(id));
     }
   };
 

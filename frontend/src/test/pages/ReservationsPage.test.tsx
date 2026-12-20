@@ -1356,3 +1356,141 @@ describe("ReservationsPage status polling (issue #1331)", () => {
     expect(screen.getByTestId("reservation-detail-modal")).toBeInTheDocument();
   });
 });
+
+// Issue #2140: the Topology column shows the topology's NAME, read for the whole
+// page in one request; the Type column holds PHYSICAL or CLOUD. An id never stands
+// where the name belongs: a topology the read leaves out is deleted, a failed read
+// says the name is not available.
+describe("ReservationsPage Topology column (issue #2140)", () => {
+  const TOPO_A = "aaaaaaaa-0000-4000-8000-000000000001";
+  const TOPO_B = "bbbbbbbb-0000-4000-8000-000000000002";
+  const rowA = { ...RESERVATION, id: "11111111-0000-4000-8000-00000000000a", topology_id: TOPO_A, purpose: "row a" };
+  const rowA2 = { ...RESERVATION, id: "11111111-0000-4000-8000-00000000000b", topology_id: TOPO_A, purpose: "row a2" };
+  const rowB = { ...RESERVATION, id: "11111111-0000-4000-8000-00000000000c", topology_id: TOPO_B, purpose: "row b", topology_type: "CLOUD" };
+  const rowNone = { ...RESERVATION, id: "11111111-0000-4000-8000-00000000000d", topology_id: null, purpose: "row none" };
+
+  function listOf(...rows: object[]) {
+    return http.get("/api/reservations/", () =>
+      HttpResponse.json({ items: rows, total: rows.length, skip: 0, limit: 50 }),
+    );
+  }
+
+  /** The text of the given column's cell in the row whose purpose is `purpose`. */
+  function cellOf(purpose: string, heading: string): HTMLElement {
+    const headers = screen.getAllByRole("columnheader").map((h) => h.textContent?.trim());
+    const column = headers.indexOf(heading);
+    expect(column).toBeGreaterThanOrEqual(0);
+    const row = screen.getByText(purpose, ROW_PURPOSE).closest("tr") as HTMLElement;
+    return within(row).getAllByRole("cell")[column];
+  }
+
+  it("heads the name column Topology and the type column Type, and has no Topo ID heading", async () => {
+    server.use(listOf(rowA), http.get("/api/cabling/topologies", () => HttpResponse.json({ items: [] })));
+    renderWithProviders(<ReservationsPage />);
+    await screen.findByText("row a", ROW_PURPOSE);
+    const headers = screen.getAllByRole("columnheader").map((h) => h.textContent?.trim());
+    expect(headers).not.toContain("Topo ID");
+    expect(headers.indexOf("Type")).toBe(headers.indexOf("Topology") + 1);
+    expect(cellOf("row a", "Type")).toHaveTextContent("PHYSICAL");
+  });
+
+  it("names each row's topology from one read of the page's distinct ids, never the id", async () => {
+    const asked: URLSearchParams[] = [];
+    server.use(
+      listOf(rowA, rowA2, rowB, rowNone),
+      http.get("/api/cabling/topologies", ({ request }) => {
+        asked.push(new URL(request.url).searchParams);
+        return HttpResponse.json({
+          items: [
+            { id: TOPO_A, name: "HA pair lab" },
+            { id: TOPO_B, name: "cloud edge" },
+          ],
+          total: 2,
+          skip: 0,
+          limit: 2,
+        });
+      }),
+    );
+    renderWithProviders(<ReservationsPage />);
+    await waitFor(() => expect(cellOf("row a", "Topology")).toHaveTextContent("HA pair lab"));
+    expect(cellOf("row a2", "Topology")).toHaveTextContent("HA pair lab");
+    expect(cellOf("row b", "Topology")).toHaveTextContent("cloud edge");
+    expect(cellOf("row b", "Type")).toHaveTextContent("CLOUD");
+    expect(cellOf("row none", "Topology").textContent).toBe("-");
+    expect(asked).toHaveLength(1);
+    expect(asked[0].getAll("id").sort()).toEqual([TOPO_A, TOPO_B]);
+    expect(asked[0].get("limit")).toBe("2");
+    expect(screen.getByRole("table").textContent).not.toMatch(/aaaaaaaa|bbbbbbbb/);
+  });
+
+  it("holds the name in a <bdi> as contained text, with the whole name in the cell's title", async () => {
+    server.use(
+      listOf(rowA),
+      http.get("/api/cabling/topologies", () =>
+        HttpResponse.json({ items: [{ id: TOPO_A, name: "lab\u2069\u202Eone" }] }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+    await waitFor(() => expect(cellOf("row a", "Topology").querySelector("bdi")).not.toBeNull());
+    const cell = cellOf("row a", "Topology");
+    expect(cell.querySelector("bdi")?.textContent).toBe("lab\u202Eone");
+    expect(cell).toHaveAttribute("title", "lab\u2069\u202Eone");
+  });
+
+  it("says Deleted topology for an id the read leaves out", async () => {
+    server.use(
+      listOf(rowA, rowB),
+      http.get("/api/cabling/topologies", () =>
+        HttpResponse.json({ items: [{ id: TOPO_A, name: "HA pair lab" }] }),
+      ),
+    );
+    renderWithProviders(<ReservationsPage />);
+    await waitFor(() => expect(cellOf("row b", "Topology")).toHaveTextContent("Deleted topology"));
+    expect(cellOf("row a", "Topology")).toHaveTextContent("HA pair lab");
+  });
+
+  it.each([
+    ["a failed read", () => HttpResponse.json({ detail: "boom" }, { status: 500 })],
+    ["an answer whose items are not a list", () => HttpResponse.json({ items: {} })],
+    ["an answer whose item has no name", () => HttpResponse.json({ items: [{ id: TOPO_A }] })],
+    [
+      "an answer that holds a topology it did not ask for",
+      () => HttpResponse.json({ items: [{ id: "99999999-0000-4000-8000-000000000099", name: "not asked" }] }),
+    ],
+  ])("says Name not available after %s, never Deleted topology", async (_case, answer) => {
+    server.use(listOf(rowA), http.get("/api/cabling/topologies", answer));
+    renderWithProviders(<ReservationsPage />);
+    await waitFor(
+      () => expect(cellOf("row a", "Topology")).toHaveTextContent("Name not available"),
+      { timeout: 5000 },
+    );
+  });
+
+  it("says Loading while the read is out", async () => {
+    server.use(
+      listOf(rowA),
+      http.get("/api/cabling/topologies", async () => {
+        await new Promise(() => {});
+        return HttpResponse.json({});
+      }),
+    );
+    renderWithProviders(<ReservationsPage />);
+    await screen.findByText("row a", ROW_PURPOSE);
+    expect(cellOf("row a", "Topology")).toHaveTextContent("Loading");
+  });
+
+  it("asks nothing when no row on the page has a topology", async () => {
+    let asked = 0;
+    server.use(
+      listOf(rowNone),
+      http.get("/api/cabling/topologies", () => {
+        asked += 1;
+        return HttpResponse.json({ items: [] });
+      }),
+    );
+    renderWithProviders(<ReservationsPage />);
+    await screen.findByText("row none", ROW_PURPOSE);
+    expect(cellOf("row none", "Topology").textContent).toBe("-");
+    expect(asked).toBe(0);
+  });
+});

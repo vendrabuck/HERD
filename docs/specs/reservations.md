@@ -620,8 +620,9 @@ check ahead of a booking (section 8.18).
   adds a device (RES-PATCH-9), or on a PATCH extension (RES-PATCH-4) answers 409
   `{"detail": "<sentence>", "conflicts": [...]}`. `detail` is the sentence of section 9,
   a string, unchanged, naming the refused devices in the order the request listed them,
-  because the frontend's `detailText`, the v1 facade (`integration.md`), and the AI
-  commit read it as text and still read only it. `conflicts` holds one
+  because the frontend's `detailText` and the v1 facade (`integration.md`) read it as
+  text and still read only it, and the AI commit relays it as its `message`
+  (AI-COMMIT-11). `conflicts` holds one
   `{device_id, free_at, free_at_is_lower_bound, busy}` per refused device in the same
   order: `busy` its runs as `{start_time, end_time}`, `free_at` the end of the last run
   (not the first, when a gap splits the window), and `free_at_is_lower_bound` as
@@ -687,15 +688,27 @@ check ahead of a booking (section 8.18).
   can meet the conflict names each refused device and when it is free again, never who
   holds it: the create dialog lists the refused devices in an alert inside the dialog
   (`Not created: booked in this window`) and toasts `Reservation refused: <n> devices are
-  booked in this window` (`1 device is` for one); the Edit devices save, the end-time edit, and the topology
-  editor's device add before a live commit toast the sentence followed by one
-  `<device>: busy in this window, free from <time>` line per device, the time in the
-  viewer's zone, `at the earliest` appended when `free_at_is_lower_bound` is true. The AI
-  commit's refusal reaches its dialog as ai-orchestrator's relayed text, the sentence
-  alone (`ai-features.md`), so that dialog shows only the sentence; it asks availability
-  before the commit instead (RES-AVAIL-8). \
-  Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
-  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `is the sentence, then one line per refused device, in the server's order, by name`, `names no holder: nothing but the sentence, names, and times reaches the text`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`)
+  booked in this window` (`1 device is` for one; `bookedInWindowText`); the Edit devices
+  save, the end-time edit, and the topology editor's device add before a live commit toast
+  `Update refused: <n> devices are booked in this window`, never the server's sentence,
+  which names devices by id and is left to the machine readers of RES-CONFLICT-6 (issue
+  #2140), followed by one `<device>: busy in this window, free from <time>` line per
+  device (`windowConflictLines`), the time in the viewer's zone, `at the earliest`
+  appended when `free_at_is_lower_bound` is true. A device the caller's name map does
+  not hold is named `Unknown device` on such a line and in the dialogs' busy lists, never
+  by its id (issue #2140): the create dialog's window check and refused list, the
+  end-time edit's window check, and Edit devices' selected list, which carries the busy
+  marks (a busy candidate there is named from the candidate read); the AI commit dialog
+  asks availability only for devices the proposal names, and an answer must hold exactly
+  the devices asked (`answersEachAskedDevice`), so its busy list always has a name. On a line a name goes through `isolated` and `Unknown device`,
+  fixed words, takes no isolate, so the caller passes a lookup that answers no name
+  (`DeviceNameLookup`) and `windowConflictLines` writes the words. The AI
+  commit's refusal reaches its dialog as ai-orchestrator's structured relay of the same
+  list (AI-COMMIT-11), and the dialog toasts `Commit refused: <n> devices are booked in
+  this window` and the same per-device lines, each device named as the proposal names it
+  (AI-UI-7, issue #2140); it also asks availability before the commit (RES-AVAIL-8). \
+  Enforced in: `frontend/src/lib/errors.ts` (`windowConflictDetail`, `windowConflictErrorText`, `windowConflictLines`, `DeviceNameLookup`, `bookedInWindowText`, `freeFromText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`refusedAsBusy`, `nameOf`, `UNKNOWN_DEVICE_LABEL`); `frontend/src/components/reservations/EditDevicesModal.tsx` (`toastReservationSaveFailure`, `nameOf`, `UNKNOWN_DEVICE_LABEL`); `frontend/src/components/reservations/ReservationStatusTab.tsx` (`toastReservationSaveFailure`, `nameOf`, `UNKNOWN_DEVICE_LABEL`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`windowConflictLines`, `nameOf`); `frontend/src/api/reservations.ts` (`answersEachAskedDevice`); `frontend/src/lib/canvasValues.ts` (`UNKNOWN_DEVICE_LABEL`); `frontend/src/pages/TopologyEditorPage.tsx` (`toastReservationSaveFailure`) \
+  Pinned by: `frontend/src/test/lib/windowConflict.test.ts` (`windowConflictDetail (issue #1939)`, `reads a well-formed window conflict`, `leads with its own words, then one line per refused device, in the server's order, by name (issue #2140)`, `names no holder and no id: nothing but its own words, names, and times reaches the text (issue #2140)`, `says one device in the singular`, `a device the lookup cannot name reads Unknown device, outside any isolate, never its id`, `isolates a device that is named Unknown device, since a name is operator text`, `counts in the singular and the plural`, `is one line per device, in order, each name isolated`, `keeps an older server's plain 409 sentence`, `toasts the per-device text, breakable anywhere, for a window conflict`, `toasts the server's sentence alone for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`a create refused for the window lists the refused devices in the dialog`, `names a busy device the names read lacks Unknown device, never by its id`, `an older server's plain 409 keeps the sentence toast and lists nothing`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`a save refused for the window names each busy device and when it is free, a device it cannot name in words (issue #2140)`, `the selected list names a device the names read lacks Unknown device, busy or not, never by its id (issue #2140)`, `an older server's plain 409 still shows its sentence`); `frontend/src/test/components/ReservationStatusTab.test.tsx` (`a refused extension's toast names each busy device and when it is free, a device it cannot name in words (issue #2140)`, `lists a busy device the names read lacks as Unknown device, never by its id (issue #2140)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device-set PATCH refused for the window names each busy device by its canvas name and when it frees (issue #1939)`, `a device-set PATCH refused for a device the canvas no longer holds names it Unknown device, never by its id (issue #2140)`); `tests/e2e/test_reservations_topology_name_playwright.py` (`test_a_regular_users_refused_extension_names_the_busy_device`)
 
 - **RES-CONFLICT-9.** An instance device is held by the booking that requested it from
   the moment it exists (issue #1964). Inventory answers an instance device with the
@@ -1279,8 +1292,9 @@ by status, category, and period. Choices are remembered per user.
 
 **Surfaces.** User interface `frontend/src/pages/ReservationsPage.tsx`, saved filter in
 `frontend/src/lib/reservationFilters.ts`, status polling in
-`frontend/src/lib/statusPolling.ts`; route `GET /` (its parameters are listed under
-section 5).
+`frontend/src/lib/statusPolling.ts`, the Topology column's names in
+`frontend/src/lib/topologyNames.ts`; route `GET /` (its parameters are listed under
+section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-LIST-7).
 
 **Rules.**
 
@@ -1363,6 +1377,21 @@ section 5).
   them are past 15 minutes (issue #1331). \
   Enforced in: `frontend/src/api/reservations.ts` (`usePaginatedReservations`); `frontend/src/lib/statusPolling.ts` (`pollWhileInFlight`, `statusPollInterval`, `newestInFlightSince`, `STATUS_POLL_INTERVAL_MS`, `STATUS_POLL_SLOW_INTERVAL_MS`, `STATUS_POLL_STALE_THRESHOLD_MS`) \
   Pinned by: `frontend/src/test/api/reservationPolling.test.tsx` (`refetches the same page while a listed row is in flight, and stops once none is`, `stops polling the list when a fetch fails, instead of looping on the error`, `does not poll a page whose rows are all at rest`, `keeps the list at 4 seconds while any in-flight row is recent, and slows it once none is`); `frontend/src/test/lib/statusPolling.test.ts` (`polls every 4 seconds while the last answer is in flight`, `polls every 30 seconds once the work has been in flight past the threshold`, `does not poll in the error state, even over an earlier answer in flight`, `polls every 30 seconds past 15 minutes in flight`, `picks the interval for work in flight since %s`, `takes the most recent start of several, null for none, and NaN over any number`); `frontend/src/test/pages/ReservationsPage.test.tsx` (`refreshes the list while a row provisions, keeping the open dialog and the selection, then stops`)
+- **RES-LIST-15.** The list's Topology column shows each row's topology by its NAME,
+  read for the page shown in one request per 100 distinct topology ids through cabling's
+  `GET /topologies` `id` filter (TOPO-LIST-7), never one per row; the read follows a
+  rename, since it is keyed under the topologies the app reads again after any topology
+  change. The name sits in a `<bdi>` holding `containedText` of it, cut to the cell, with
+  the whole name in the cell's `title` (issue #1854). Where the name cannot be had the
+  cell says so in words, never with the id: `Loading` while the read is out, `Deleted
+  topology` for an id the answer leaves out, `Name not available` when the read failed,
+  answered a shape it cannot read, or answered a topology it did not ask for (a cabling
+  that ignores the `id` filter answers its first page, which says nothing about the ids it
+  leaves out), and `Unnamed topology` for an empty name; a row with no topology shows `-`. An answer that arrived is kept over a later failed re-read. The
+  column beside it, headed `Type`, holds the row's `topology_type`. Neither column sorts
+  (RES-LIST-3) (issue #2140). \
+  Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`TopologyCell`, `ReservationRow`, `ReservationsPage`); `frontend/src/api/topologies.ts` (`fetchTopologyNames`, `useTopologyNames`, `TOPOLOGY_NAMES_CHUNK`); `frontend/src/lib/topologyNames.ts` (`topologyNameText`, `TOPOLOGY_NAME_LOADING`, `TOPOLOGY_DELETED`, `TOPOLOGY_NAME_UNAVAILABLE`, `UNNAMED_TOPOLOGY`) \
+  Pinned by: `frontend/src/test/pages/ReservationsPage.test.tsx` (`heads the name column Topology and the type column Type, and has no Topo ID heading`, `names each row's topology from one read of the page's distinct ids, never the id`, `holds the name in a <bdi> as contained text, with the whole name in the cell's title`, `says Deleted topology for an id the read leaves out`, `says Name not available after %s, never Deleted topology`, `says Loading while the read is out`, `asks nothing when no row on the page has a topology`); `frontend/src/test/lib/topologyNames.test.ts` (`is null for a row with no topology, whatever the read`, `answers the name the read holds`, `says Deleted topology for an id the read answered without`, `says Unnamed topology for an empty name`, `says Loading with no answer yet, and Name not available after a failure`, `keeps an answer that arrived over a later failed re-read`, `never answers the id, for any id and read`, `asks 100 distinct ids per read and joins the answers`, `fails on an answer it cannot read rather than reading it as no topologies`, `fails on an answer that holds a topology it did not ask for, rather than calling the rest deleted`); `tests/e2e/test_reservations_topology_name_playwright.py` (`test_a_regular_user_reads_the_topology_name_and_a_deleted_one_in_words`)
 
 **Out of scope.** The `/api/v1` facade forwards only `skip` and `limit` by decision
 (`integration.md`).

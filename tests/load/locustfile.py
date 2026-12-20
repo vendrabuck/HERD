@@ -196,17 +196,37 @@ class ReservationUser(HerdUser):
         # Reservations whose activity the read task asks for (issue #1944), from one
         # admin list at start; the seed's reservations are among them.
         self._activity_ids = []
+        # The topologies of that page, whose names the list reads in one request
+        # (issue #2140).
+        self._page_topology_ids = []
         resp = self._auth_get(
             "/api/reservations/",
             params={"all": "true", "limit": 50},
             name="/api/reservations/ [all, start]",
         )
         if resp.status_code == 200:
-            self._activity_ids = [r["id"] for r in resp.json()["items"]]
+            items = resp.json()["items"]
+            self._activity_ids = [r["id"] for r in items]
+            self._page_topology_ids = sorted(
+                {r["topology_id"] for r in items if r.get("topology_id")}
+            )
 
     @task(3)
     def list_reservations(self):
         self._auth_get("/api/reservations/")
+
+    @task(3)
+    def read_topology_names_of_a_page(self):
+        # The Reservations list's Topology column (issue #2140): the names of a
+        # page's topologies, by the repeated id filter, in one request.
+        if not self._page_topology_ids:
+            return
+        self._auth_get(
+            "/api/cabling/topologies",
+            params=[("id", i) for i in self._page_topology_ids]
+            + [("limit", len(self._page_topology_ids))],
+            name="/api/cabling/topologies [ids of a page]",
+        )
 
     @task(2)
     def query_calendar(self):

@@ -18,9 +18,10 @@ Shared behavior for every virtual user:
 
 Exercises the reservation flow as an admin.
 
-- `on_start`: logs in, caches IDs of devices that are `AVAILABLE` and `exclusive=True`, the IDs of every listed device (at most 200), and the ids of up to 50 reservations from one `GET /api/reservations/?all=true` (row `/api/reservations/ [all, start]`).
+- `on_start`: logs in, caches IDs of devices that are `AVAILABLE` and `exclusive=True`, the IDs of every listed device (at most 200), and the ids of up to 50 reservations from one `GET /api/reservations/?all=true` (row `/api/reservations/ [all, start]`), and the distinct topology ids of those rows.
 - Tasks:
   - `list_reservations` (weight 3): `GET /api/reservations/`
+  - `read_topology_names_of_a_page` (weight 3): `GET /api/cabling/topologies` with one `id` per cached topology id, the read the Reservations list makes for its Topology column (issue #2140; row `/api/cabling/topologies [ids of a page]`, unbudgeted until the data are refreshed); it sends nothing when the start's page held no topology
   - `query_calendar` (weight 2): `GET /api/reservations/calendar` with a 24-hour window
   - `check_availability` (weight 2, issue #1939): `POST /api/reservations/availability` for every listed device over the coming week
   - `read_activity` (weight 1): `GET /api/reservations/{id}/activity` for one of the cached reservations (issue #1944; row `/api/reservations/[id]/activity`, unbudgeted until the data are refreshed)
