@@ -4212,12 +4212,14 @@ async def _judge_added_devices_for_owner(
 
     Runs only when the caller is not the owner (the loader admits that caller only
     when they are an admin or superadmin) and the body adds at least one device.
-    The owner's role is read first (`_owner_is_admin`): an owner who is an admin or
-    superadmin sees every device by role, so nothing is judged and their visibility
-    is not read. For any other owner only the ADDED ids are judged: a device already
-    on the reservation is not judged again. The owner's visibility is read through
-    `owner_visible_device_ids`. A role or visibility read that cannot be answered,
-    or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
+    The owner's role is read first (`_owner_is_admin`): an owner who is an active
+    admin or superadmin sees every device by role, so nothing is judged and their
+    visibility is not read. For any other owner only the ADDED ids are judged: a
+    device already on the reservation is not judged again. The owner's visibility is
+    read through `owner_visible_device_ids`. A role or visibility read that cannot be
+    answered, or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
+    The PATCH (`update_reservation`) and the fork canvas PUT
+    (`judge_fork_canvas_devices_for_owner`) both judge through this function.
     """
     if device_ids is None or reservation.user_id == user_id:
         return
@@ -4239,6 +4241,52 @@ async def _judge_added_devices_for_owner(
         raise OwnerVisibilityUnavailable() from None
     if not added <= visible:
         raise AddedDevicesNotVisibleToOwner()
+
+
+def fork_canvas_device_ids(canvas_data: object) -> list[uuid.UUID]:
+    """The device ids a fork canvas names: each node's `data.device.id` that parses as
+    a UUID, in node order, duplicates kept, the field cabling's `node_to_device_map`
+    reads a node's device from. A canvas that is not an object, a `nodes` that is not
+    a list, a node or `data` or `data.device` that is not an object, and an id that is
+    absent, not text, or not a UUID name no device.
+    """
+    if not isinstance(canvas_data, dict):
+        return []
+    nodes = canvas_data.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    ids: list[uuid.UUID] = []
+    for node in nodes:
+        data = node.get("data") if isinstance(node, dict) else None
+        device = data.get("device") if isinstance(data, dict) else None
+        raw = device.get("id") if isinstance(device, dict) else None
+        if not isinstance(raw, str):
+            continue
+        try:
+            ids.append(uuid.UUID(raw))
+        except ValueError:
+            continue
+    return ids
+
+
+async def judge_fork_canvas_devices_for_owner(
+    reservation: Reservation,
+    user_id: uuid.UUID,
+    canvas_data: object,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None,
+) -> None:
+    """Refuse an admin's fork canvas draft for another user's reservation that names a
+    device, not already on the reservation, the owner cannot see (RES-FORK-4, issue
+    #2164): the device ids of `fork_canvas_device_ids` judged by
+    `_judge_added_devices_for_owner`, the PATCH's rule. The owner's own draft, an
+    admin's draft of their own reservation, and a draft whose devices are all on the
+    reservation read nothing."""
+    await _judge_added_devices_for_owner(
+        reservation,
+        user_id,
+        fork_canvas_device_ids(canvas_data),
+        owner_visible_device_ids,
+    )
 
 
 class ReservationChangedDuringEdit(LookupError):

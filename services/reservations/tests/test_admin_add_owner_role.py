@@ -1,12 +1,11 @@
 """An admin's add to another user's reservation reads the OWNER's role first (RES-PATCH-7,
 issue #2164).
 
-An owner who is an admin or superadmin sees every device by role, so a device another
-admin adds to their reservation is not judged against device groups and their
-visibility is not read. Only an owner who is a regular user is judged by their
-device-group visibility. The role is read from auth's `GET /internal/admins` (active
-admins and superadmins) with the internal token; a read that cannot be answered refuses
-the add with RES-PATCH-7's 503 and changes nothing.
+An owner who is an active admin or superadmin sees every device by role, so a device
+another admin adds to their reservation is not judged and their visibility is not
+read. Any other owner is judged by their visibility. The role is read from auth's
+`GET /internal/admins` (active admins and superadmins) with the internal token; a read
+that cannot be answered refuses the add with RES-PATCH-7's 503 and changes nothing.
 
 The auth answer is faked under httpx (respx), so the real `_owner_is_admin` runs; the
 visibility lookup and the device reads are patched.
@@ -149,6 +148,7 @@ async def test_a_plain_admin_adds_to_an_admin_owners_reservation_a_device_outsid
     }
     assert admins.call_count == 1
     assert admins.calls[0].request.headers["X-Internal-Token"] == TOKEN
+    assert "authorization" not in admins.calls[0].request.headers
     visibility.assert_not_called()
     statuses.assert_awaited()
 

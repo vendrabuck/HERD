@@ -83,6 +83,7 @@ from app.services.reservation_service import (
     AddedDevicesNotVisibleToOwner,
     LongRunningStatusRefused,
     OwnerVisibilityUnavailable,
+    OwnerVisibleDeviceIds,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -99,6 +100,7 @@ from app.services.reservation_service import (
     device_holds,
     get_reservation,
     get_reservation_owned_or_admin,
+    judge_fork_canvas_devices_for_owner,
     judged_devices_or_all_exclusive,
     list_all_reservations,
     list_calendar_reservations,
@@ -1014,13 +1016,6 @@ async def update_reservation_by_id(
 
     token = credentials.credentials
 
-    async def owner_visible_device_ids(owner_id: uuid.UUID) -> set[str]:
-        # An admin's add to another user's reservation is judged by the OWNER's
-        # visibility, asked of inventory with the admin's token (inventory lets an
-        # admin ask about any user); a lookup that cannot be answered raises, and
-        # the service then refuses the add (RES-PATCH-7, issue #2164).
-        return await _fetch_visible_device_ids_strict(owner_id, token)
-
     try:
         reservation = await update_reservation(
             db,
@@ -1029,7 +1024,7 @@ async def update_reservation_by_id(
             body,
             token=token,
             is_admin=_is_admin_role(role),
-            owner_visible_device_ids=owner_visible_device_ids,
+            owner_visible_device_ids=_owner_visible_device_ids_reader(token),
         )
     except AddedDevicesNotVisibleToOwner:
         raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
@@ -1457,12 +1452,17 @@ async def update_reservation_fork_canvas(
     body: ForkCanvasBody,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     """Loose-draft edit of the reservation's fork canvas (ADR 0006 Decision 2).
 
     Owner-or-admin gated and ACTIVE-only: a fork is editable only while its
-    reservation is live (409 otherwise). Forwards the canvas to cabling's loose PUT,
-    which stores without reconcile. A cabling 409 (ARCHIVED fork) relays verbatim.
+    reservation is live (409 otherwise). An admin's draft of another user's
+    reservation that names a device not already on it is judged for the OWNER, the
+    PATCH's rule (`judge_fork_canvas_devices_for_owner`, RES-FORK-4): 403 for a
+    device the owner cannot see, 503 when that cannot be read, and cabling is not
+    called. Forwards the canvas to cabling's loose PUT, which stores without
+    reconcile. A cabling 409 (ARCHIVED fork) relays verbatim.
     """
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
@@ -1471,6 +1471,17 @@ async def update_reservation_fork_canvas(
         raise HTTPException(status_code=404, detail="Reservation not found")
     if reservation.status != ReservationStatus.ACTIVE:
         raise HTTPException(status_code=409, detail=FORK_EDIT_REQUIRES_ACTIVE)
+    try:
+        await judge_fork_canvas_devices_for_owner(
+            reservation,
+            user_id,
+            body.canvas_data,
+            _owner_visible_device_ids_reader(credentials.credentials),
+        )
+    except AddedDevicesNotVisibleToOwner:
+        raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
+    except OwnerVisibilityUnavailable:
+        raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
 
     try:
         resp = await _cabling_fork_call(
@@ -1997,6 +2008,19 @@ async def _fetch_visible_device_ids_strict(user_id: uuid.UUID, token: str) -> se
         logger.warning("visible-devices returned a misshapen body for user %s", user_id)
         raise VisibleDevicesUnavailable("misshapen body")
     return set(ids)
+
+
+def _owner_visible_device_ids_reader(token: str) -> OwnerVisibleDeviceIds:
+    """The reader of a reservation owner's visible device ids for an admin's add to
+    their reservation (RES-PATCH-7) or an admin's fork canvas draft of it
+    (RES-FORK-4): inventory is asked with the admin's token (inventory lets an admin
+    ask about any user), and a lookup that cannot be answered raises, so the service
+    refuses (issue #2164)."""
+
+    async def owner_visible_device_ids(owner_id: uuid.UUID) -> set[str]:
+        return await _fetch_visible_device_ids_strict(owner_id, token)
+
+    return owner_visible_device_ids
 
 
 async def _fetch_visible_device_ids(user_id: uuid.UUID, token: str) -> set[str] | None:
