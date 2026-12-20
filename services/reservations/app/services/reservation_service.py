@@ -4151,6 +4151,56 @@ class OwnerVisibilityUnavailable(Exception):
         super().__init__(OWNER_VISIBILITY_UNAVAILABLE)
 
 
+# The bound on auth's admin list read of an admin's add (RES-PATCH-7).
+OWNER_ROLE_READ_TIMEOUT_SECONDS = 5.0
+
+
+async def _owner_is_admin(owner_id: uuid.UUID) -> bool:
+    """Whether the reservation's owner is an active admin or superadmin, read from
+    auth's `GET /internal/admins` with the internal token (the one cross-service
+    answer to "which users are admins", which notifications' admin fan-out reads
+    too), raising `OwnerVisibilityUnavailable` when that cannot be answered (no
+    token, a transport error, a non-200, or a body that is not a list of ids).
+    """
+    if not settings.internal_api_token:
+        logger.warning(
+            "No internal token configured; the owner's role cannot be read",
+            extra={"action": "owner_role_unavailable", "reason": "no_token"},
+        )
+        raise OwnerVisibilityUnavailable()
+    try:
+        resp = await call_service(
+            settings.auth_service_url,
+            "GET",
+            "/internal/admins",
+            timeout=OWNER_ROLE_READ_TIMEOUT_SECONDS,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "auth's admin list could not be read for an admin's device add",
+            extra={"action": "owner_role_unavailable", "reason": failure_label(exc)},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    if resp.status_code != 200:
+        logger.warning(
+            "auth's admin list answered %s for an admin's device add",
+            resp.status_code,
+            extra={"action": "owner_role_unavailable", "reason": "status"},
+        )
+        raise OwnerVisibilityUnavailable()
+    try:
+        data = read_json_body(resp, expect=list)
+        admin_ids = {uuid.UUID(str(item)) for item in data}
+    except (UpstreamBodyUnusable, ValueError, TypeError):
+        logger.warning(
+            "auth's admin list answered a body that could not be read",
+            extra={"action": "owner_role_unavailable", "reason": "body"},
+        )
+        raise OwnerVisibilityUnavailable() from None
+    return uuid.UUID(str(owner_id)) in admin_ids
+
+
 async def _judge_added_devices_for_owner(
     reservation: Reservation,
     user_id: uuid.UUID,
@@ -4162,15 +4212,20 @@ async def _judge_added_devices_for_owner(
 
     Runs only when the caller is not the owner (the loader admits that caller only
     when they are an admin or superadmin) and the body adds at least one device.
-    Only the ADDED ids are judged: a device already on the reservation is not judged
-    again. The owner's visibility is read through `owner_visible_device_ids`; a read
-    that raises, or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
+    The owner's role is read first (`_owner_is_admin`): an owner who is an admin or
+    superadmin sees every device by role, so nothing is judged and their visibility
+    is not read. For any other owner only the ADDED ids are judged: a device already
+    on the reservation is not judged again. The owner's visibility is read through
+    `owner_visible_device_ids`. A role or visibility read that cannot be answered,
+    or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
     """
     if device_ids is None or reservation.user_id == user_id:
         return
     stored = {str(d) for d in reservation.device_ids}
     added = {str(d) for d in device_ids} - stored
     if not added:
+        return
+    if await _owner_is_admin(reservation.user_id):
         return
     if owner_visible_device_ids is None:
         raise OwnerVisibilityUnavailable()

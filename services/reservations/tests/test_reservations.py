@@ -4537,9 +4537,13 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
             end_offset=timedelta(hours=5) if future else timedelta(hours=3),
         )
     visible_mock, fetch, validate, statuses = _patch_mocks(visible={DEVICE_A})
+    # The other user is a regular user (RES-PATCH-7 reads the owner's role first).
+    role_read = patch(
+        "app.services.reservation_service._owner_is_admin", new=AsyncMock(return_value=False)
+    )
     try:
         async with _client_as(CALLER_ID, role) as ac:
-            with visible_mock as lookup, fetch as fetch_mock, validate, statuses:
+            with visible_mock as lookup, fetch as fetch_mock, validate, statuses, role_read as rr:
                 resp = await ac.patch(f"/{rid}", json={"device_ids": _ORDER_BODIES[body_case]})
     finally:
         app.dependency_overrides.clear()
@@ -4547,10 +4551,13 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
     code, detail = _expected_order_answer(role, body_case, owner, status)
     assert resp.status_code == code, resp.text
     if _admin_add_is_judged_for_the_owner(role, body_case, owner, status):
+        rr.assert_awaited_once_with(uuid.UUID(OTHER_USER_ID))
         lookup.assert_awaited_once_with(uuid.UUID(OTHER_USER_ID), CALLER_TOKEN)
     elif role in _ADMIN_ROLES:
+        rr.assert_not_awaited()
         lookup.assert_not_awaited()
     else:
+        rr.assert_not_awaited()
         lookup.assert_awaited_once_with(uuid.UUID(CALLER_ID), CALLER_TOKEN)
     stored = None if owner == "missing" else {str(d) for d in (await _stored(rid)).device_ids}
     if code != 200:

@@ -15,6 +15,8 @@ that a regular user who does not own it still can make none of them.
   `GET /reservations/{id}` still answers the admin 404 (RES-VIEW-2), and the admin
   lookup the page uses instead (the list with `all=true` and the exact `id` filter,
   RES-VIEW-4, RES-LIST-16) answers that row alone.
+- A plain admin adds to the seed superadmin's reservation a device in no device group:
+  the owner is an admin, so the add is not judged against device groups (RES-PATCH-7).
 - A second regular user, made for the test, gets the 404 an unknown id gets on the edit,
   the release, the cancel, the fork canvas, and the fork save of the same reservation,
   and nothing changes.
@@ -306,6 +308,35 @@ async def _admin_edits(acting_admin, admin_client, user_client, owner_devices):
         # Cancelled by its owner, so the cleanup does not rest on the rule under test.
         if not ended:
             await user_client.delete(f"/reservations/{rid}")
+
+
+@pytest.mark.timeout(60)
+async def test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outside_every_group(
+    admin_client, base_url, fresh_devices
+):
+    """An owner who is a superadmin sees every device by role, so the device a plain
+    admin adds is not judged against device groups (RES-PATCH-7): both devices here
+    are in no group that grants anyone a view."""
+    booked, added = await fresh_devices(2)
+    superadmin = await _me(admin_client)
+    assert superadmin["role"] == "superadmin"
+    reservation = await _book_as(admin_client, booked["id"])
+    rid = reservation["id"]
+    try:
+        async with _plain_admin(admin_client, base_url) as plain_admin:
+            admin = await _me(plain_admin)
+            patched = await plain_admin.patch(
+                f"/reservations/{rid}", json={"device_ids": [booked["id"], added["id"]]}
+            )
+            assert patched.status_code == 200, patched.text
+        row = await _owner_read(admin_client, rid)
+        assert set(row["device_ids"]) == {booked["id"], added["id"]}
+        assert row["user_id"] == superadmin["id"]
+        assert row["modified_by"] == admin["id"]
+        held = await admin_client.get(f"/inventory/devices/{added['id']}")
+        assert held.json()["status"] == "RESERVED", held.text
+    finally:
+        await admin_client.delete(f"/reservations/{rid}")
 
 
 @pytest.mark.timeout(60)

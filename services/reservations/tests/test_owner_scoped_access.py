@@ -87,6 +87,14 @@ def _device(device_id: uuid.UUID) -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def owner_role():
+    """auth's answer to "is the owner an admin" (RES-PATCH-7): OWNER is a regular
+    user here. test_admin_add_owner_role.py reads the real lookup over HTTP."""
+    with patch(f"{SVC}._owner_is_admin", new=AsyncMock(return_value=False)) as read:
+        yield read
+
+
 @pytest.fixture
 def inventory():
     update = AsyncMock()
@@ -171,7 +179,7 @@ def _owner_sees(*device_ids: uuid.UUID) -> AsyncMock:
 
 @pytest.mark.parametrize("role", ADMIN_ROLES)
 async def test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device(
-    make_client, inventory, role
+    make_client, inventory, owner_role, role
 ):
     """The admin adds a device the OWNER can see: the add lands. The owner's
     visibility is asked of inventory for the owner, with the admin's token; the
@@ -188,6 +196,7 @@ async def test_admin_device_patch_of_another_users_active_reservation_holds_the_
             resp = await client.patch(f"/{rid}", json={"device_ids": [str(DEVICE), str(ADDED)]})
     assert resp.status_code == 200, resp.text
     owner_sees.assert_awaited_once_with(OWNER, "fake-token")
+    owner_role.assert_awaited_once_with(OWNER)
     assert {str(d) for d in (await _row(rid)).device_ids} == {str(DEVICE), str(ADDED)}
     # The added device is held for the owner's reservation, as on the owner's edit.
     assert [(list(map(str, c.args[0])), c.args[1]) for c in inventory.call_args_list] == [
@@ -294,7 +303,7 @@ async def test_admin_add_when_the_owners_visibility_cannot_be_read_is_503_and_ch
     ],
 )
 async def test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility(
-    make_client, inventory, role, body
+    make_client, inventory, owner_role, role, body
 ):
     """Nothing added, nothing judged: the lookup is not asked, so an outage of it
     cannot refuse the edit."""
@@ -307,11 +316,12 @@ async def test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility
             resp = await client.patch(f"/{rid}", json=body)
     assert resp.status_code == 200, resp.text
     lookup.assert_not_called()
+    owner_role.assert_not_called()
 
 
 @pytest.mark.parametrize("role", ADMIN_ROLES)
 async def test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_lookup(
-    make_client, inventory, role
+    make_client, inventory, owner_role, role
 ):
     """An admin's or superadmin's own reservation behaves as before: their add is not
     sent to the owner lookup, which here could not answer."""
@@ -331,6 +341,7 @@ async def test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_l
     assert resp.status_code == 200, resp.text
     assert {str(d) for d in (await _row(rid)).device_ids} == {str(DEVICE), str(ADDED)}
     lookup.assert_not_called()
+    owner_role.assert_not_called()
 
 
 async def test_update_reservation_with_no_owner_reader_refuses_an_admins_add():
