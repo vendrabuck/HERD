@@ -1,0 +1,1 @@
+- Build: The service images take uv from the `ghcr.io/astral-sh/uv` image 0.14.0 (0.13.15 before) and the workflows install the same uv; the frontend image builds on node 22.24.0 (22.23.5 before) and serves from nginx 1.30.9 (1.30.8 before). (#2148)
