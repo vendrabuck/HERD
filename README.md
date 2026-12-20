@@ -1,5 +1,9 @@
 # HERD: Hardware Environment Replication and Deployment
 
+HERD is a booking system for a company's shared test equipment. It shows what exists, who has it, and when it is free.
+
+Companies keep rooms full of expensive test equipment that their engineers share. Most of the time nobody can say what is in the room, who is using it, or when it will be free. HERD answers those questions, and lets an engineer book the equipment and have it connected from their desk.
+
 A lab reservation and topology management platform, built lab-first rather than adapted from a ticketing or asset-management tool.
 
 ## New here? Start with the [User Manual](https://vendrabuck.github.io/HERD/manual/)
