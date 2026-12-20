@@ -1,6 +1,19 @@
 import { useState, useMemo, useId } from "react";
 import { Link } from "react-router-dom";
-import { useDevice, useAllDeviceNames } from "@/api/inventory";
+import { isAxiosError } from "axios";
+import { useDevice } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
+import {
+  cablePeerLabel,
+  reservationDeviceLabel,
+  usableName,
+  type CablePeerAnswer,
+  type CablePeerLabel,
+  type DeviceNameState,
+} from "@/lib/deviceLabels";
+import { useCablePeerNames } from "@/api/reservations";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -8,7 +21,15 @@ import { loadState, noEntries } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
 
 interface Props {
+  reservationId: string;
   deviceIds: string[];
+  /**
+   * Whether the viewer may ask the reservation-scoped cable far-end names
+   * (RES-VIEW-9): the owner or an admin, while the reservation holds its
+   * devices (`canReadCablePeerNamesAs`). Otherwise the read is never sent and a
+   * far end the shared source cannot name keeps that source's words.
+   */
+  canReadCablePeerNames: boolean;
 }
 
 function ChevronIcon({ expanded }: { expanded: boolean }) {
@@ -27,11 +48,13 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
 }
 
 function DevicePortsDetail({
+  reservationId,
   deviceId,
-  deviceNameMap,
+  canReadCablePeerNames,
 }: {
+  reservationId: string;
   deviceId: string;
-  deviceNameMap: Map<string, string> | undefined;
+  canReadCablePeerNames: boolean;
 }) {
   const portsQuery = usePorts(deviceId);
   const { data: ports } = portsQuery;
@@ -46,18 +69,48 @@ function DevicePortsDetail({
   const connectionsState = loadState(connectionsQuery, noEntries);
 
   const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
+    const map = new Map<string, { deviceId: string; portName: string }>();
     if (!connections) return map;
     for (const conn of connections) {
       const isA = conn.device_a_id === deviceId;
       const thisPort = isA ? conn.port_a : conn.port_b;
       const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
       const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
+      map.set(thisPort, { deviceId: otherDeviceId, portName: otherPort });
     }
     return map;
-  }, [connections, deviceId, deviceNameMap]);
+  }, [connections, deviceId]);
+  // The far end of a cable is named through the shared name source (issue
+  // #2141): a switch granted to the viewer's group or another device they may
+  // read is named, as a link to its page. A far end that source answered
+  // without, or could not name because its read failed, is named by the
+  // reservation-scoped read of this device's cable far ends (RES-VIEW-9),
+  // which names switches only. It is asked only then, and only when
+  // `canReadCablePeerNames` holds (the owner or an admin, while the
+  // reservation holds its devices), so a viewer whose far ends are all named
+  // never sends it; an admin sends it only for a far end the batch read
+  // answered without (deleted since) or after that read failed. Never the id.
+  const peerIds = useMemo(
+    () => [...connectionMap.values()].map((c) => c.deviceId),
+    [connectionMap],
+  );
+  const names = useDeviceNames(peerIds);
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
+  const needsScoped =
+    canReadCablePeerNames &&
+    names.settled &&
+    peerIds.some((id) => {
+      const kind = names.state(id).kind;
+      return kind === "withheld" || kind === "failed";
+    });
+  const scopedQuery = useCablePeerNames(reservationId, deviceId, needsScoped);
+  const scopedAnswer = (id: string): CablePeerAnswer => {
+    if (!needsScoped) return { kind: "not-asked" };
+    if (scopedQuery.isSuccess) return { kind: "answered", name: scopedQuery.data.get(id) };
+    if (scopedQuery.isError) return { kind: "failed" };
+    return { kind: "pending" };
+  };
+  const peerLabel = (id: string) => cablePeerLabel(names.state(id), scopedAnswer(id), isAdmin);
 
   if (portsState === "error") {
     return (
@@ -118,12 +171,7 @@ function DevicePortsDetail({
                 <td className="px-4 py-1.5 text-gray-700">{port.name}</td>
                 <td className="px-4 py-1.5">
                   {conn ? (
-                    <Link
-                      to={`/inventory/${conn.deviceId}`}
-                      className="text-blue-600 hover:underline"
-                    >
-                      {conn.deviceName}, {conn.portName}
-                    </Link>
+                    <PeerCell label={peerLabel(conn.deviceId)} deviceId={conn.deviceId} portName={conn.portName} />
                   ) : (
                     <span className="text-gray-300">-</span>
                   )}
@@ -137,18 +185,73 @@ function DevicePortsDetail({
   );
 }
 
-function DeviceRow({
+/**
+ * The far end of a cable: the name of a device the viewer may read as a link
+ * to its page; the name from the reservation-scoped read as plain text (a page
+ * the viewer cannot open); where no name can be had, the words in gray and no
+ * link.
+ */
+function PeerCell({
+  label,
   deviceId,
-  deviceNameMap,
+  portName,
 }: {
+  label: CablePeerLabel;
   deviceId: string;
-  deviceNameMap: Map<string, string> | undefined;
+  portName: string;
+}) {
+  if (!label.named) {
+    return (
+      <span className="text-gray-500">
+        {label.text}, {portName}
+      </span>
+    );
+  }
+  if (!label.link) {
+    return (
+      <span className="text-gray-700">
+        {label.text}, {portName}
+      </span>
+    );
+  }
+  return (
+    <Link to={`/inventory/${deviceId}`} className="text-blue-600 hover:underline">
+      {label.text}, {portName}
+    </Link>
+  );
+}
+
+/**
+ * What the row's own device read says of its name (issue #2141): the read
+ * answers every device the viewer may read, their instance devices included
+ * (a name that is empty or only white space is `Unnamed device`); a 404 is one
+ * they may not see or one deleted since (INV-VIS-6).
+ */
+function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
+  if (query.data) {
+    const name = usableName(query.data.name);
+    return name === undefined ? { kind: "unnamed" } : { kind: "named", name };
+  }
+  if (query.isPending) return { kind: "pending" };
+  if (isAxiosError(query.error) && query.error.response?.status === 404) return { kind: "withheld" };
+  return { kind: "failed" };
+}
+
+function DeviceRow({
+  reservationId,
+  deviceId,
+  canReadCablePeerNames,
+}: {
+  reservationId: string;
+  deviceId: string;
+  canReadCablePeerNames: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
-  const { data: device } = useDevice(deviceId);
-
-  const name = device?.name ?? deviceNameMap?.get(deviceId) ?? deviceId.slice(0, 8) + "...";
+  const deviceQuery = useDevice(deviceId);
+  const device = deviceQuery.data;
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
+  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin);
   const templateName = device?.template_name ?? "-";
   const status = device?.status ?? "-";
 
@@ -172,22 +275,30 @@ function DeviceRow({
         onClick={() => setExpanded((open) => !open)}
       >
         <ChevronIcon expanded={expanded} />
-        <span className="text-sm font-medium text-gray-800 flex-1">{name}</span>
+        <span
+          className={`text-sm font-medium flex-1 ${nameLabel.named ? "text-gray-800" : "text-gray-500"}`}
+        >
+          {nameLabel.text}
+        </span>
         <span className="text-xs text-gray-400">{templateName}</span>
         <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${ownValue(statusColor, status) ?? "bg-gray-100 text-gray-600"}`}>
           {status}
         </span>
       </button>
       <div id={panelId} className={expanded ? "pl-7 pb-2" : undefined}>
-        {expanded && <DevicePortsDetail deviceId={deviceId} deviceNameMap={deviceNameMap} />}
+        {expanded && (
+          <DevicePortsDetail
+            reservationId={reservationId}
+            deviceId={deviceId}
+            canReadCablePeerNames={canReadCablePeerNames}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-export function ReservationInventoryTab({ deviceIds }: Props) {
-  const { data: deviceNameMap } = useAllDeviceNames();
-
+export function ReservationInventoryTab({ reservationId, deviceIds, canReadCablePeerNames }: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -201,7 +312,12 @@ export function ReservationInventoryTab({ deviceIds }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} deviceId={id} deviceNameMap={deviceNameMap} />
+            <DeviceRow
+              key={id}
+              reservationId={reservationId}
+              deviceId={id}
+              canReadCablePeerNames={canReadCablePeerNames}
+            />
           ))}
         </div>
       </div>

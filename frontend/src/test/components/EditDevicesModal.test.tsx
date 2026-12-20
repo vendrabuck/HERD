@@ -948,6 +948,62 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     expect(selected.textContent).not.toContain(ADDED.slice(0, 8));
   });
 
+  // Issue #2141: a device the listing lacks (for a regular user, their own
+  // instance device or a granted switch) is named through one batch read.
+  it("the selected list and the refusal toast name a device the listing lacks through the batch read (issue #2141)", async () => {
+    const INSTANCE = "5d1c7d62-0000-4000-8000-0000000000c1";
+    const batchBodies: string[][] = [];
+    server.use(
+      devices(),
+      availability({}),
+      http.post("/api/inventory/devices/batch", async ({ request }) => {
+        const { device_ids } = (await request.json()) as { device_ids: string[] };
+        batchBodies.push([...device_ids].sort());
+        const named: Record<string, string> = { [INSTANCE]: "client-vm-1" };
+        return HttpResponse.json({
+          items: device_ids
+            .filter((id) => id in named)
+            .map((id) => ({ id, name: named[id], template_name: "t" })),
+        });
+      }),
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          {
+            detail: "Time conflict",
+            conflicts: [
+              {
+                device_id: INSTANCE,
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2029-12-31T00:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderModal({ reservation: { ...FUTURE, device_ids: ["d-1", INSTANCE] } });
+    const selected = screen.getByText(/Selected Devices/).closest("h4")!.nextElementSibling as HTMLElement;
+    await waitFor(() =>
+      expect(
+        within(selected)
+          .getAllByRole("button", { name: "Remove" })
+          .map((button) => button.parentElement!.textContent),
+      ).toEqual(["router-alphaRemove", "client-vm-1Remove"]),
+    );
+    expect(batchBodies).toEqual([[INSTANCE]]);
+    // A change to save: add a candidate; the conflict answer names the instance.
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(String(toastError.mock.calls.at(-1)?.[0])).toContain(
+        `client-vm-1\u2069: busy in this window, ${FREE_FROM}`,
+      ),
+    );
+    expect(selected.textContent).not.toContain(INSTANCE.slice(0, 8));
+  });
+
   it("a save refused for the window names each busy device and when it is free, a device it cannot name in words (issue #2140)", async () => {
     const sentence = "Time conflict: devices ['d-3', 'dddddddd-unlisted'] already reserved in the requested window";
     const busyEntry = (device_id: string) => ({

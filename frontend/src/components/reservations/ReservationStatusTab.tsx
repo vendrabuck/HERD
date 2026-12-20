@@ -1,10 +1,9 @@
 import { useMemo, useState } from "react";
 import { useUpdateReservation } from "@/api/reservations";
-import { useAllDeviceNames } from "@/api/inventory";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
-import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 import { extensionAvailabilityRequest } from "@/lib/availability";
 import type { Reservation } from "@/types/reservation.types";
 import { WindowAvailability } from "./WindowAvailability";
@@ -31,11 +30,11 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
   // Issue #1939: while a later end is typed, say which devices another booking
   // holds in the added span and when each is free again. Advice only: Save
   // stays enabled, the server judges the extension.
-  const { data: deviceNames } = useAllDeviceNames({ enabled: editing });
-  // A device the name map does not hold reads as words, never its id, in the
-  // busy list (`nameOf`) and in the refusal toast (`windowConflictLines`)
-  // (issue #2140).
-  const nameOf = (id: string) => deviceNames?.get(id) ?? UNKNOWN_DEVICE_LABEL;
+  // The reservation's devices are named through the shared name source (issue
+  // #2141), so one outside the DUT listing is named too; where no name can be
+  // had, words, never its id, in the busy list (`names.text`) and in the
+  // refusal toast (`windowConflictLines`, issue #2140).
+  const names = useDeviceNames(reservation.device_ids, { enabled: editing });
   const extensionRequest = useMemo(
     () => (editing ? extensionAvailabilityRequest(reservation, endTime) : null),
     [editing, reservation, endTime],
@@ -66,7 +65,7 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
       // The server's own refusal text, e.g. the duration cap (issue #995); a
       // window conflict also names each refused device and when it is free
       // again (issue #1939).
-      toastReservationSaveFailure(err, "Update failed", (id) => deviceNames?.get(id));
+      toastReservationSaveFailure(err, "Update failed", names.nameOf);
     }
   };
 
@@ -104,7 +103,7 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
             )}
           </div>
         </div>
-        <WindowAvailability request={extensionRequest} nameOf={nameOf} className="mt-2" />
+        <WindowAvailability request={extensionRequest} nameOf={names.text} className="mt-2" />
       </div>
 
       <div className="border-t border-gray-200 pt-3">

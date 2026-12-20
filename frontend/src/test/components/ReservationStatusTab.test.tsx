@@ -330,6 +330,50 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     expect(list.textContent).not.toContain(UNLISTED.slice(0, 8));
   });
 
+  it("names a busy device the listing lacks through the batch read (issue #2141)", async () => {
+    const INSTANCE = "9c8b7a6f-0000-4000-8000-0000000000c1";
+    const batchBodies: string[][] = [];
+    server.use(
+      names(),
+      http.post("/api/inventory/devices/batch", async ({ request }) => {
+        const { device_ids } = (await request.json()) as { device_ids: string[] };
+        batchBodies.push([...device_ids].sort());
+        const named: Record<string, string> = { [INSTANCE]: "client-vm-1" };
+        return HttpResponse.json({
+          items: device_ids
+            .filter((id) => id in named)
+            .map((id) => ({ id, name: named[id], template_name: "t" })),
+        });
+      }),
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as Body;
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: id !== INSTANCE,
+            free_at: id === INSTANCE ? FREE_AT : null,
+            free_at_is_lower_bound: false,
+            busy: id === INSTANCE ? [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }] : [],
+          })),
+        });
+      }),
+    );
+    renderWithProviders(
+      <ReservationStatusTab reservation={{ ...BASE, device_ids: ["d-1", INSTANCE] }} onUpdated={vi.fn()} />,
+    );
+    // Nothing is asked until the schedule is edited.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(batchBodies).toEqual([]);
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: laterLocal } });
+    const list = await screen.findByRole("list", { name: "Busy in this window" });
+    await waitFor(() => expect(list.textContent).toBe(`client-vm-1Busy${FREE_FROM}`));
+    expect(batchBodies).toEqual([[INSTANCE]]);
+  });
+
   // Issue #1968: the end's day typed digit by digit (1, then 12) passes through
   // a later end the user never meant; only the settled end is asked about.
   it("asks about a typed end once it has settled, never about the value a digit passed through", async () => {

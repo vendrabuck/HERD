@@ -660,6 +660,60 @@ async def test_non_admin_forced_dut_only(mock_up, client):
         assert r.json()["total"] == 1
 
 
+@pytest.mark.asyncio
+@patch("app.services.driver_service.upload_object", side_effect=mock_upload_object)
+async def test_non_admin_batch_names_a_granted_switch_the_list_leaves_out(mock_up, client):
+    """The batch read does not force dut_only (INV-BATCH-4, issue #2141).
+
+    A switch granted to the caller's group is left out of their device list
+    (INV-VIS-4) but named by the batch read, which every reservation screen
+    uses to complete its names; a switch outside their visibility is left out
+    of the batch too, so the batch names nothing the caller could not read one
+    by one.
+    """
+    dut_driver = await create_driver_package(client, "Batch DUT", connection_type="Management")
+    sw_driver = await create_driver_package(client, "Batch Sw", connection_type="Layer 2 Switch")
+    dut_tmpl = await client.post(
+        "/templates",
+        json={**TEMPLATE_PAYLOAD, "name": "Batch DUT Tmpl", "driver_id": dut_driver.json()["id"]},
+    )
+    sw_tmpl = await client.post(
+        "/templates",
+        json={**TEMPLATE_PAYLOAD, "name": "Batch Sw Tmpl", "driver_id": sw_driver.json()["id"]},
+    )
+
+    async def make(name: str, template_id: str) -> str:
+        resp = await client.post(
+            "/devices",
+            json={
+                "name": name,
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "field_data": {"model": "X"},
+            },
+        )
+        assert resp.status_code == 201
+        return resp.json()["id"]
+
+    dut = await make("dut-1", dut_tmpl.json()["id"])
+    granted = await make("core-sw-2", sw_tmpl.json()["id"])
+    ungranted = await make("edge-sw-9", sw_tmpl.json()["id"])
+    visible = {uuid.UUID(dut), uuid.UUID(granted)}
+
+    app.dependency_overrides[get_current_user_payload] = override_auth_user
+    with patch(
+        "app.routers.devices._resolve_visible_device_ids",
+        new=AsyncMock(return_value=visible),
+    ):
+        listed = await client.get("/devices")
+        batch = await client.post("/devices/batch", json={"device_ids": [dut, granted, ungranted]})
+    assert [d["name"] for d in listed.json()["items"]] == ["dut-1"]
+    assert batch.status_code == 200
+    assert sorted((d["id"], d["name"]) for d in batch.json()["items"]) == sorted(
+        [(dut, "dut-1"), (granted, "core-sw-2")]
+    )
+
+
 # --- config-schema proxy route (issue #23, slice 3) ---
 
 

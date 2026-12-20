@@ -74,6 +74,7 @@ vi.mock("@/api/templates", () => ({
 // #2075); these tests name every device, so the read never answers.
 vi.mock("@/api/inventory", () => ({
   useDevicesByIds: () => ({ isSuccess: false, data: undefined }),
+  useAllDeviceNames: () => ({ isSuccess: false, isError: false, data: undefined }),
 }));
 
 // The tab bodies and side modals are exercised in their own tests. Stub them so

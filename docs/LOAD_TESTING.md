@@ -47,9 +47,11 @@ Simulates read-heavy inventory and topology-list browsing.
 
 Hits the permission-check endpoints as a non-admin user.
 
-- `on_start`: logs in with `SEED_USER_EMAIL` / `SEED_USER_PASSWORD`, pulls its own user id from `/api/auth/me`, caches the first four device ids.
+- `on_start`: logs in with `SEED_USER_EMAIL` / `SEED_USER_PASSWORD`, pulls its own user id from `/api/auth/me`, caches the first four device ids, then books the first of them it can for the next 15 minutes, starting now (`POST /api/reservations/`, row `/api/reservations/ [regular user holds one]`; a 409 or 422 is contention with the other users and moves on to the next device), so the cable far-end names read runs as a regular user (issue #2141). `on_stop` cancels that booking (row `/api/reservations/[id] [regular user release]`). Both rows are unbudgeted until the data are refreshed.
 - Tasks:
   - `batch_check` (weight 3): `POST /api/acl/check/batch` for all cached devices
+  - `read_device_names` (weight 2): `POST /api/inventory/devices/batch` for all cached devices, the one batch read a regular user's reservation screen sends for the names its device list lacks (issue #2141; row `/api/inventory/devices/batch [names a page lacks]`, unbudgeted until the data are refreshed)
+  - `read_cable_peer_names` (weight 1): `GET /api/reservations/{id}/devices/{device_id}/cable-peer-names` for the booked device, the read the Inventory tab sends for the far end of a cable the batch read does not name: the caller's connections read in cabling, which resolves a regular user's visibility, and one name read in inventory when the device has a cable (issue #2141; row `/api/reservations/[id]/devices/[id]/cable-peer-names`, unbudgeted until the data are refreshed); it sends nothing when no booking was made at start
   - `single_check` (weight 2): `POST /api/acl/check` for one device
 - Think time: 1 to 3 seconds.
 
