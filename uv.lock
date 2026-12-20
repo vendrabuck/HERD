@@ -1109,7 +1109,7 @@ wheels = [
 
 [[package]]
 name = "herd-acl"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/acl" }
 dependencies = [
     { name = "alembic" },
@@ -1145,13 +1145,13 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-ai-orchestrator"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/ai-orchestrator" }
 dependencies = [
     { name = "aiosqlite" },
@@ -1203,13 +1203,13 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-auth"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/auth" }
 dependencies = [
     { name = "alembic" },
@@ -1257,13 +1257,13 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-cabling"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/cabling" }
 dependencies = [
     { name = "alembic" },
@@ -1303,13 +1303,13 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-common"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/common" }
 dependencies = [
     { name = "alembic" },
@@ -1367,7 +1367,7 @@ provides-extras = ["nats", "crypto", "dev"]
 
 [[package]]
 name = "herd-config"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/config" }
 dependencies = [
     { name = "anyio" },
@@ -1397,13 +1397,13 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.2.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "starlette", specifier = ">=1.6.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-execution"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/execution" }
 dependencies = [
     { name = "alembic" },
@@ -1443,13 +1443,13 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-integration"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/integration" }
 dependencies = [
     { name = "alembic" },
@@ -1489,13 +1489,13 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-inventory"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/inventory" }
 dependencies = [
     { name = "alembic" },
@@ -1539,13 +1539,13 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
     { name = "urllib3", specifier = ">=2.8.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-notifications"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/notifications" }
 dependencies = [
     { name = "alembic" },
@@ -1585,13 +1585,13 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-reservations"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/reservations" }
 dependencies = [
     { name = "alembic" },
@@ -1631,13 +1631,13 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-secrets"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/secrets" }
 dependencies = [
     { name = "alembic" },
@@ -1677,13 +1677,13 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
 [[package]]
 name = "herd-user-profile"
-version = "0.9.1"
+version = "0.10.0.dev0"
 source = { editable = "services/user-profile" }
 dependencies = [
     { name = "alembic" },
@@ -1719,7 +1719,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.56.0" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.58.0" },
 ]
 provides-extras = ["dev"]
 
@@ -3618,15 +3618,15 @@ socks = [
 
 [[package]]
 name = "uvicorn"
-version = "0.56.0"
+version = "0.58.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "h11" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/ed/e5edf642fd8ce51f4695d71ce6ac8a3396bf04ddc0c58fa1e88979096117/uvicorn-0.56.0.tar.gz", hash = "sha256:060a22a20146effda0dc29a84b500504a5645f357b796f2e53c075b39c3ca440", size = 116944, upload-time = "2026-12-07T13:56:52.882Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/8f/89bff6f7703a2663a234374ee3ae9ec6b99815cb4cfbec2b9f78f781b749/uvicorn-0.58.0.tar.gz", hash = "sha256:fa388b2da85283ab6fe2d656cff2c5e067c510b10db907ef71b5903deca4c62f", size = 119380, upload-time = "2026-12-16T10:15:27.532Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/89/03/e02c59c64b5e225d7a277e10586ac3e60ddb3c9ee839ce201313520d914a/uvicorn-0.56.0-py3-none-any.whl", hash = "sha256:978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d", size = 88595, upload-time = "2026-12-07T13:56:51.747Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/91/6f86d2781c752382f77f9b7f1dbbbaafd5172e9cc7b36a9804f99a0d9007/uvicorn-0.58.0-py3-none-any.whl", hash = "sha256:438461e63406d4d7688c70cfe5b83ac9bbb3dae0554e653fe4d154c64665603e", size = 89603, upload-time = "2026-12-16T10:15:26.102Z" },
 ]
 
 [package.optional-dependencies]
