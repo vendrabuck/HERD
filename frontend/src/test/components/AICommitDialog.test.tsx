@@ -251,6 +251,71 @@ describe("AICommitDialog", () => {
     );
   });
 
+  // Issue #2140: a device lost to another booking is named as the proposal
+  // names it; the reservations sentence, which names it by id, is not shown.
+  const windowConflict = (deviceIds: string[]) =>
+    HttpResponse.json(
+      {
+        detail: {
+          error: "reservation_window_conflict",
+          message: `Failed to create reservation: Time conflict: devices ['${deviceIds.join("', '")}'] already reserved in the requested window`,
+          conflicts: deviceIds.map((device_id, i) => ({
+            device_id,
+            free_at: "2030-01-07T12:00:00Z",
+            free_at_is_lower_bound: i > 0,
+            busy: [{ start_time: "2030-01-07T10:00:00Z", end_time: "2030-01-07T12:00:00Z" }],
+          })),
+        },
+      },
+      { status: 409 },
+    );
+  const FREE = new Date("2030-01-07T12:00:00Z").toLocaleString();
+
+  it("names a device lost to another booking by its proposed name, never its id (issue #2140)", async () => {
+    server.use(http.post("/api/ai/commit", () => windowConflict(["d1"])));
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Commit refused: 1 device is booked in this window\n\u2068fw1\u2069: busy in this window, free from ${FREE}`,
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    const text = String(toastError.mock.calls.at(-1)?.[0]);
+    expect(text).not.toContain("Time conflict");
+    expect(text).not.toContain("d1");
+  });
+
+  it("names a refused device the proposal does not hold in words (issue #2140)", async () => {
+    server.use(http.post("/api/ai/commit", () => windowConflict(["d1", "ffffffff-not-proposed"])));
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "Commit refused: 2 devices are booked in this window\n" +
+          `\u2068fw1\u2069: busy in this window, free from ${FREE}\n` +
+          `Unknown device: busy in this window, free from ${FREE} at the earliest`,
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    expect(String(toastError.mock.calls.at(-1)?.[0])).not.toContain("ffffffff");
+  });
+
+  it("keeps the generic text for a 409 whose conflicts it cannot read (issue #2140)", async () => {
+    server.use(
+      http.post("/api/ai/commit", () =>
+        HttpResponse.json(
+          { detail: { error: "reservation_window_conflict", message: "Failed to create reservation: busy", conflicts: [] } },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(String(toastError.mock.calls.at(-1)?.[0])).toMatch(/^Commit failed/);
+  });
+
   it("renders nothing inside the modal when proposal is null", () => {
     renderDialog(null);
     expect(screen.queryByLabelText("Topology name")).not.toBeInTheDocument();

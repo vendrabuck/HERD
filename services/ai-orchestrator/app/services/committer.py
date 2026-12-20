@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -162,6 +163,89 @@ def _structured_detail(resp: httpx.Response) -> dict[str, Any] | None:
     if isinstance(body, dict) and isinstance(body.get("detail"), dict):
         return body["detail"]
     return None
+
+
+# Issue #2140: the `error` of the structured 409 the commit answers when the
+# reservation create lost a device to another booking in the window.
+RESERVATION_WINDOW_CONFLICT_ERROR = "reservation_window_conflict"
+
+
+def _is_instant(value: Any) -> bool:
+    """True for a string `datetime.fromisoformat` reads, the form reservations writes."""
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _as_uuid(value: str) -> uuid.UUID | None:
+    """The UUID a device id spells, or None for text that is not one."""
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
+
+
+def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[str, Any]] | None:
+    """Return reservations' window-conflict list, rebuilt field by field, or None.
+
+    Reservations' window-conflict 409 (RES-CONFLICT-6) carries `conflicts` beside
+    its string `detail`: one `{device_id, free_at, free_at_is_lower_bound, busy}`
+    per refused device, `busy` a list of `{start_time, end_time}`. The list is
+    taken only when it is non-empty and every entry has exactly the shape: a string
+    `device_id` that is a UUID naming one of this commit's own devices, times that
+    are strings naming an instant, and a boolean flag. Ids are compared as UUIDs, so
+    another spelling of the same id (upper case) still matches; the entry keeps
+    reservations' spelling. Each entry is rebuilt from those fields alone, so no
+    other key of the upstream body is relayed. Anything else is None, and the caller
+    keeps the plain text relay (AI-COMMIT-11).
+    """
+    own = {parsed for parsed in map(_as_uuid, device_ids) if parsed is not None}
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("detail"), str):
+        return None
+    conflicts = body.get("conflicts")
+    if not isinstance(conflicts, list) or not conflicts:
+        return None
+    rebuilt: list[dict[str, Any]] = []
+    for entry in conflicts:
+        if not isinstance(entry, dict):
+            return None
+        device_id = entry.get("device_id")
+        free_at = entry.get("free_at")
+        lower_bound = entry.get("free_at_is_lower_bound")
+        busy = entry.get("busy")
+        if (
+            not isinstance(device_id, str)
+            or _as_uuid(device_id) not in own
+            or not _is_instant(free_at)
+            or not isinstance(lower_bound, bool)
+            or not isinstance(busy, list)
+        ):
+            return None
+        runs: list[dict[str, str]] = []
+        for run in busy:
+            if not isinstance(run, dict):
+                return None
+            start, end = run.get("start_time"), run.get("end_time")
+            if not _is_instant(start) or not _is_instant(end):
+                return None
+            runs.append({"start_time": start, "end_time": end})
+        rebuilt.append(
+            {
+                "device_id": device_id,
+                "free_at": free_at,
+                "free_at_is_lower_bound": lower_bound,
+                "busy": runs,
+            }
+        )
+    return rebuilt
 
 
 # Splits a port name into alternating non-digit/digit runs so "eth2" sorts
@@ -566,7 +650,25 @@ async def _create_reservation(
     }
     resp = await client.post(url, json=body, headers=headers)
     if resp.status_code >= 400:
-        raise CommitError(resp.status_code, f"Failed to create reservation: {_detail(resp)}")
+        message = f"Failed to create reservation: {_detail(resp)}"
+        # Issue #2140: a device lost to another booking is relayed with its
+        # structured list, so the dialog can name each device it proposed; the
+        # sentence stays in `message` for a reader of text.
+        conflicts = (
+            _window_conflicts(resp, {d.device_id for d in req.devices})
+            if resp.status_code == 409
+            else None
+        )
+        if conflicts is not None:
+            raise CommitError(
+                409,
+                {
+                    "error": RESERVATION_WINDOW_CONFLICT_ERROR,
+                    "message": message,
+                    "conflicts": conflicts,
+                },
+            )
+        raise CommitError(resp.status_code, message)
     return resp.json()["id"]
 
 

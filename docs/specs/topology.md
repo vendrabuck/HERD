@@ -190,7 +190,7 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 | DELETE | `/connections/{id}` | admin | 204 | TOPO-CONN-10, TOPO-CONN-11 |
 | POST | `/pathfind` | any signed-in user; a non-admin only between visible devices | 200 | TOPO-PATH-1 to TOPO-PATH-5, TOPO-PATH-8, TOPO-PATH-9, TOPO-PATH-11 |
 | POST | `/pathfind/batch` | any signed-in user; a non-admin's hidden pairs are refused per pair | 200 | TOPO-PATH-7, TOPO-PATH-10, TOPO-PATH-11 |
-| GET | `/topologies` | any signed-in user | 200 | TOPO-LIST-1 to TOPO-LIST-6 |
+| GET | `/topologies` | any signed-in user | 200 | TOPO-LIST-1 to TOPO-LIST-7 |
 | POST | `/topologies` | any signed-in user | 201 | TOPO-CRUD-1, TOPO-TVER-2 |
 | GET | `/topologies/{id}` | any signed-in user | 200 | TOPO-CRUD-2, TOPO-STRIP-3, TOPO-SHAPE-6 |
 | PUT | `/topologies/{id}` | creator, or any admin | 200 | TOPO-EDIT-1 to TOPO-EDIT-8, TOPO-TVER-1, TOPO-STRIP-2, TOPO-STRIP-4, TOPO-SHAPE-5, TOPO-SHAPE-6 |
@@ -505,6 +505,14 @@ routes `GET /topologies`, `POST /topologies`, `GET /topologies/{id}`.
 - **TOPO-LIST-6.** `total` counts the filtered set; `limit` is 1 to 500 (default 50). \
   Enforced in: `services/cabling/app/routes/topologies.py` (`list_topologies`) \
   Pinned by: `services/cabling/tests/test_topology_list_controls.py` (`test_total_is_filtered_not_the_page_size`, `test_search_owner_sort_and_page_combined`)
+- **TOPO-LIST-7.** `id`, repeated, at most 100 (`TOPOLOGY_LIST_MAX_IDS`), keeps only the
+  topologies with one of those ids, for any role (TOPO-LIST-1), and narrows with the
+  other filters; an id with no topology is left out of the answer and a repeated id
+  counts once. More than 100, or an id that is not a UUID, is 422; no `id` is no filter.
+  The Reservations list reads the names of a page's topologies through it in one request
+  (RES-LIST-15, issue #2140). \
+  Enforced in: `services/cabling/app/routes/topologies.py` (`list_topologies`, `TOPOLOGY_LIST_MAX_IDS`) \
+  Pinned by: `services/cabling/tests/test_topology_list_controls.py` (`test_id_filter_returns_only_the_named_topologies`, `test_id_filter_reads_another_users_topologies`, `test_id_filter_leaves_out_an_id_with_no_topology`, `test_id_filter_counts_a_repeated_id_once`, `test_id_filter_narrows_with_the_other_filters`, `test_id_filter_with_no_id_is_no_filter`, `test_id_filter_takes_100_ids_and_refuses_101`, `test_id_filter_refuses_an_id_that_is_not_a_uuid`); `tests/integration/test_topology_names_by_id.py` (`test_a_regular_user_reads_names_by_id_and_a_deleted_topology_is_left_out`)
 - **TOPO-CRUD-1.** Any signed-in user creates a topology from a name of 1 to 100
   characters; `created_by` is the JWT `sub`, `owner_name` the `username` claim (empty
   when absent), and the canvas starts null. The body carries no canvas. \
@@ -2517,16 +2525,22 @@ reservation's fork opens read-only.
   `Routes released N, built M` line from `l3_routes_released` and `l3_routes_built`
   when either is above zero (a missing field reads as 0, issue #1321). When the
   save lists `constrained_edges_skipped` (TOPO-FORK-18), the toast names each such line
-  as device name and port to device name and port (short id when the canvas has no
-  name or an empty one, "any port" for an unconstrained side, whose port is null or
-  empty) outside the expandable detail, and the
-  toast stays until dismissed (issue #1007). In a skipped line a device's name and a
-  port's name each go through `isolated` (`containedText` of it between U+2068 and U+2069;
-  a short id and "any port" do not), and in the expandable detail each port's name sits
-  in a `<bdi>` holding `containedText` of it and broken anywhere
-  (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts) (issue #1854). \
-  Enforced in: `frontend/src/components/topology-editor/ForkSaveResultToast.tsx` (`ForkSaveResultToast`); `frontend/src/lib/forkSaveResult.ts` (`skippedEdgeText`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`shows the version and released/built/unchanged counts`, `omits the element attachments clause when the count is undefined or zero`, `shows the element attachments clause when the count is greater than zero`, `names each line the save could not wire on its chosen ports (issue #1007)`, `omits the not-wired block when the list is absent or empty`, `L3 routes only: a routing-only commit reports the routes it built and released`, `mixed: wires on every layer plus routes are all reported`, `all zero: only the connection line, no route line`, `an older response without the route fields reads as zero routes`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`); `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`skippedEdgeText uses the label map and defaults to an empty one`, `skippedEdgeText holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `skippedEdgeText reads an empty port name as 'any port' and an empty label as the short id, never an empty isolate (issue #1854)`, `holds a port name with a stray U+2069, an open isolate, or a separator in its <bdi>, the line around it exact (issue #1854)`)
+  as device name and port to device name and port ("any port" for an unconstrained
+  side, whose port is null or empty) outside the expandable detail, and the toast stays
+  until dismissed (issue #1007). The expandable released and built lists name each end
+  the same way, `<device> <port> to <device> <port>` (issue #2140). Every device is
+  named from one map (`forkSaveDeviceLabels`): each device of the saved canvas as the
+  canvas draws it, and under it each device of the fork as it was stored before the
+  save, so a line released with a device the save took off the canvas keeps its name;
+  a saved label wins. A device the map does not hold reads `Unknown device` and one it
+  labels with an empty name `Unnamed device` (`forkDeviceText`); a device's id is never
+  shown. In a skipped line a device's name and a port's name each go through `isolated`
+  (`containedText` of it between U+2068 and U+2069; the words and "any port" do not),
+  and in the expandable detail each device's name and each port's name sit in a `<bdi>`
+  holding `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`;
+  CONVENTIONS, Toasts), the words outside any `<bdi>` (issue #1854). \
+  Enforced in: `frontend/src/components/topology-editor/ForkSaveResultToast.tsx` (`ForkSaveResultToast`, `DeltaRow`, `DeltaEnd`); `frontend/src/lib/forkSaveResult.ts` (`skippedEdgeText`, `forkDeviceText`, `forkSaveDeviceLabels`); `frontend/src/lib/canvasValues.ts` (`UNKNOWN_DEVICE_LABEL`, `UNNAMED_DEVICE_LABEL`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/operatorText.ts` (`isolated`, `containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`shows the version and released/built/unchanged counts`, `omits the element attachments clause when the count is undefined or zero`, `shows the element attachments clause when the count is greater than zero`, `names each line the save could not wire on its chosen ports (issue #1007)`, `pluralizes and falls back to 'Unknown device' and 'any port', never an id (issue #2140)`, `omits the not-wired block when the list is absent or empty`, `L3 routes only: a routing-only commit reports the routes it built and released`, `mixed: wires on every layer plus routes are all reported`, `all zero: only the connection line, no route line`, `an older response without the route fields reads as zero routes`, `names each end of a released and a built line by its device's name, each name in its own <bdi>`, `a device %s reads as words outside any <bdi>, never its id`, `names one end and words the other when the map holds only one`, `forkDeviceText answers a name, or words for a missing, empty, or non-own label`, `forkSaveDeviceLabels keeps a stored device the save took off, and a saved label wins`, `forkSaveDeviceLabels reads stored nodes by shape: no element, no node without a device id, a name only as text`, `forkSaveDeviceLabels with no stored canvas is the saved labels`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`the save toast names each device as the canvas draws it, one stored with no name included (issue #1784)`, `the save toast names a device the save took off the canvas by its stored name (issue #2140)`); `tests/e2e/test_fork_save_skipped_edge_playwright.py` (`test_fork_save_toast_names_a_line_on_unjoined_ports`); `frontend/src/test/components/ForkSaveResultToast.test.tsx` (`skippedEdgeText uses the label map and defaults to an empty one`, `skippedEdgeText holds a name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `skippedEdgeText reads an empty port name as 'any port' and an empty label as 'Unnamed device', never an empty isolate (issues #1854, #2140)`, `holds a port name with a stray U+2069, an open isolate, or a separator in its <bdi>, the line around it exact (issue #1854)`)
 
 - **TOPO-UIFORK-10.** The `invalid_edges` of the newest draft PUT, when the canvas on
   screen is still the one that PUT carried, mark each named line red with its reason in

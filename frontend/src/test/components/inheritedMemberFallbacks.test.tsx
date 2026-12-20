@@ -32,7 +32,7 @@ import { TopoBadge } from "@/components/ui/TopoBadge";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 import { routeProblemField } from "@/lib/l3";
-import { shortId, skippedEdgeText } from "@/lib/forkSaveResult";
+import { forkSaveDeviceLabels, skippedEdgeText } from "@/lib/forkSaveResult";
 import { reservationInFlightSince } from "@/lib/statusPolling";
 import { profileSaveErrorText } from "@/lib/errors";
 import { purposeClassifySuccessMessage } from "@/lib/purposeClassify";
@@ -164,9 +164,15 @@ describe("lookup tables give their fallback for a key named like an inherited me
     // routeProblemField names no field for an unlisted reason.
     expect(routeProblemField(UNLISTED)).toBeNull();
     expect(routeProblemField(name)).toBeNull();
-    // A device missing from the label map reads as its short id.
+    // A device missing from the label map reads as words, never its id (issue #2140).
     const edge = { source_device_id: name, source_port_name: "p1", target_device_id: UNLISTED, target_port_name: null };
-    expect(skippedEdgeText(edge as never, {})).toBe(`${shortId(name)} \u2068p1\u2069 to ${shortId(UNLISTED)} any port`);
+    expect(skippedEdgeText(edge as never, {})).toBe("Unknown device \u2068p1\u2069 to Unknown device any port");
+    // A stored fork device whose id is named like an inherited member is an own key of the map.
+    const labels = forkSaveDeviceLabels({}, [
+      { id: "n1", position: { x: 0, y: 0 }, data: { device: { id: name, name: "kept" } } } as never,
+    ]);
+    expect(Object.prototype.hasOwnProperty.call(labels, name)).toBe(true);
+    expect(skippedEdgeText(edge as never, labels)).toBe("\u2068kept\u2069 \u2068p1\u2069 to Unknown device any port");
     // A profile 422 naming a field the form does not label falls back.
     const refusal = (field: string) => ({
       response: { status: 422, data: { detail: [{ type: "value_error", loc: ["body", field], msg: "bad" }] } },

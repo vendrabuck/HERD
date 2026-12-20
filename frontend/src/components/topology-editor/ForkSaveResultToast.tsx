@@ -1,27 +1,60 @@
 import { useState } from "react";
 
-import { shortId, skippedEdgeText } from "@/lib/forkSaveResult";
+import { forkDeviceText, skippedEdgeText } from "@/lib/forkSaveResult";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { ForkConnectionDelta, ForkSaveResult } from "@/types/reservation.types";
 
 interface ForkSaveResultToastProps {
   result: ForkSaveResult;
   onDismiss: () => void;
-  // Device id to display name, from the canvas that was just saved. A device
-  // missing from the map falls back to its short id.
+  // Device id to display name (`forkSaveDeviceLabels`). A device missing from
+  // the map reads "Unknown device", one labelled "" reads "Unnamed device";
+  // its id is never shown (issue #2140).
   deviceLabels?: Record<string, string>;
 }
 
-function DeltaRow({ delta, tone }: { delta: ForkConnectionDelta; tone: "release" | "build" }) {
+// One end of a released or built line, "<device> <port>" (issue #2140): the
+// device's name and the port's name are operator text, each in its own <bdi>
+// (issue #1854); the words for a device with no name are not.
+function DeltaEnd({
+  deviceId,
+  port,
+  deviceLabels,
+}: {
+  deviceId: string;
+  port: string;
+  deviceLabels: Record<string, string> | undefined;
+}) {
+  const device = forkDeviceText(deviceId, deviceLabels);
+  return (
+    <>
+      {"name" in device ? (
+        <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(device.name)}</bdi>
+      ) : (
+        device.words
+      )}{" "}
+      <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port)}</bdi>
+    </>
+  );
+}
+
+function DeltaRow({
+  delta,
+  tone,
+  deviceLabels,
+}: {
+  delta: ForkConnectionDelta;
+  tone: "release" | "build";
+  deviceLabels: Record<string, string> | undefined;
+}) {
   const badge =
     tone === "release" ? "bg-amber-100 text-amber-800" : "bg-green-100 text-green-800";
   return (
     <li className="flex items-center gap-2 py-0.5">
       <span className={`text-[10px] font-semibold px-1 rounded ${badge}`}>{delta.layer}</span>
-      {/* A port's name is operator text, held in its own <bdi> (issue #1854). */}
       <span className="font-mono text-[11px] text-gray-700 break-all">
-        {shortId(delta.device_a_id)}/<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(delta.port_a)}</bdi> to{" "}
-        {shortId(delta.device_b_id)}/<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(delta.port_b)}</bdi>
+        <DeltaEnd deviceId={delta.device_a_id} port={delta.port_a} deviceLabels={deviceLabels} /> to{" "}
+        <DeltaEnd deviceId={delta.device_b_id} port={delta.port_b} deviceLabels={deviceLabels} />
       </span>
     </li>
   );
@@ -30,7 +63,8 @@ function DeltaRow({ delta, tone }: { delta: ForkConnectionDelta; tone: "release"
 // Custom react-hot-toast body for a successful fork reconcile (ADR 0006
 // Decision 6). Shows the released/built/unchanged counts (plus the L3 routes
 // released and built when either is non-zero, issue #1321), expandable to the
-// per-connection release and build lists. Lines the save could not wire on
+// per-connection release and build lists, each end named by its device's
+// name and its port (issue #2140). Lines the save could not wire on
 // their chosen ports (issue #1007) are always listed, never behind the toggle.
 export function ForkSaveResultToast({ result, onDismiss, deviceLabels }: ForkSaveResultToastProps) {
   const [expanded, setExpanded] = useState(false);
@@ -95,7 +129,7 @@ export function ForkSaveResultToast({ result, onDismiss, deviceLabels }: ForkSav
                   <p className="text-[11px] font-semibold uppercase text-amber-700">Released</p>
                   <ul>
                     {result.released.map((d, i) => (
-                      <DeltaRow key={`rel-${i}`} delta={d} tone="release" />
+                      <DeltaRow key={`rel-${i}`} delta={d} tone="release" deviceLabels={deviceLabels} />
                     ))}
                   </ul>
                 </div>
@@ -105,7 +139,7 @@ export function ForkSaveResultToast({ result, onDismiss, deviceLabels }: ForkSav
                   <p className="text-[11px] font-semibold uppercase text-green-700">Built</p>
                   <ul>
                     {result.built.map((d, i) => (
-                      <DeltaRow key={`build-${i}`} delta={d} tone="build" />
+                      <DeltaRow key={`build-${i}`} delta={d} tone="build" deviceLabels={deviceLabels} />
                     ))}
                   </ul>
                 </div>

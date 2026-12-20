@@ -415,3 +415,74 @@ async def test_direct_call_with_only_skip_and_limit_keeps_defaults():
         "Bravo LAB",
     ]
     assert result.total == 5
+
+
+# The id filter (issue #2140): the Reservations list reads the names of its rows'
+# topologies in one request.
+
+
+async def _get_ids(client: AsyncClient, ids: list, **params) -> dict:
+    resp = await client.get("/topologies", params={"id": [str(i) for i in ids], **params})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def test_id_filter_returns_only_the_named_topologies(me_client):
+    await _seed(STANDARD)
+    body = await _get_ids(me_client, [_uuid(2), _uuid(4)])
+    assert sorted(_names(body)) == ["Bravo LAB", "Delta lab"]
+    assert body["total"] == 2
+
+
+async def test_id_filter_reads_another_users_topologies(me_client):
+    """Every role reads every topology (TOPO-LIST-1): ids of topologies others own
+    answer for a regular user too."""
+    await _seed(STANDARD)
+    body = await _get_ids(me_client, [_uuid(5)])
+    assert _names(body) == ["echo"]
+
+
+async def test_id_filter_leaves_out_an_id_with_no_topology(me_client):
+    await _seed(STANDARD)
+    gone = uuid.uuid4()
+    body = await _get_ids(me_client, [_uuid(1), gone])
+    assert [t["id"] for t in body["items"]] == [str(_uuid(1))]
+    assert body["total"] == 1
+    assert (await _get_ids(me_client, [gone]))["items"] == []
+
+
+async def test_id_filter_counts_a_repeated_id_once(me_client):
+    await _seed(STANDARD)
+    body = await _get_ids(me_client, [_uuid(3), _uuid(3), _uuid(3)])
+    assert _names(body) == ["charlie"]
+    assert body["total"] == 1
+
+
+async def test_id_filter_narrows_with_the_other_filters(me_client):
+    await _seed(STANDARD)
+    ids = [_uuid(n) for n in range(1, 6)]
+    body = await _get_ids(me_client, ids, search="lab", owner="mine", sort_by="name")
+    assert _names(body) == ["alpha lab"]
+    assert body["total"] == 1
+
+
+async def test_id_filter_with_no_id_is_no_filter(me_client):
+    await _seed(STANDARD)
+    resp = await me_client.get("/topologies")
+    assert resp.json()["total"] == 5
+
+
+async def test_id_filter_takes_100_ids_and_refuses_101(me_client):
+    await _seed(STANDARD)
+    hundred = [_uuid(1)] + [uuid.uuid4() for _ in range(99)]
+    body = await _get_ids(me_client, hundred)
+    assert _names(body) == ["alpha lab"]
+    resp = await me_client.get(
+        "/topologies", params={"id": [str(i) for i in hundred + [uuid.uuid4()]]}
+    )
+    assert resp.status_code == 422, resp.text
+
+
+async def test_id_filter_refuses_an_id_that_is_not_a_uuid(me_client):
+    resp = await me_client.get("/topologies", params={"id": ["not-a-uuid"]})
+    assert resp.status_code == 422, resp.text

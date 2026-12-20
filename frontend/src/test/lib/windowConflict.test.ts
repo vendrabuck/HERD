@@ -4,9 +4,12 @@ const { toastError } = vi.hoisted(() => ({ toastError: vi.fn() }));
 vi.mock("react-hot-toast", () => ({ default: { error: toastError } }));
 
 import {
+  aiCommitWindowConflictDetail,
+  bookedInWindowText,
   freeFromText,
   windowConflictDetail,
   windowConflictErrorText,
+  windowConflictLines,
 } from "@/lib/errors";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import {
@@ -60,7 +63,7 @@ const WELL_FORMED = {
 };
 
 const NAMES: Record<string, string> = { [DEV_A]: "router-alpha", [DEV_B]: "switch-beta" };
-const nameOf = (id: string) => NAMES[id] ?? "unknown";
+const nameOf = (id: string): string | undefined => NAMES[id];
 
 describe("windowConflictDetail (issue #1939)", () => {
   it("reads a well-formed window conflict", () => {
@@ -147,11 +150,11 @@ describe("freeFromText (issue #1939)", () => {
 });
 
 describe("windowConflictErrorText (issue #1939)", () => {
-  it("is the sentence, then one line per refused device, in the server's order, by name", () => {
+  it("leads with its own words, then one line per refused device, in the server's order, by name (issue #2140)", () => {
     const a = new Date("2030-01-07T12:00:00Z").toLocaleString();
     const b = new Date("2030-01-09T08:30:00Z").toLocaleString();
     expect(windowConflictErrorText(conflictError(WELL_FORMED), "Fallback", nameOf)).toBe(
-      `${SENTENCE}\n` +
+      "Update refused: 2 devices are booked in this window\n" +
         `⁨router-alpha⁩: busy in this window, free from ${a}\n` +
         `⁨switch-beta⁩: busy in this window, free from ${b} at the earliest`,
     );
@@ -162,7 +165,7 @@ describe("windowConflictErrorText (issue #1939)", () => {
     expect(text.split("\n")).toHaveLength(3);
   });
 
-  it("names no holder: nothing but the sentence, names, and times reaches the text", () => {
+  it("names no holder and no id: nothing but its own words, names, and times reaches the text (issue #2140)", () => {
     const body = {
       ...WELL_FORMED,
       conflicts: [conflictEntry({ reservation_ids: ["r-secret"], owner_name: "mallory" })],
@@ -170,6 +173,37 @@ describe("windowConflictErrorText (issue #1939)", () => {
     const text = windowConflictErrorText(conflictError(body), "Fallback", nameOf);
     expect(text).not.toContain("r-secret");
     expect(text).not.toContain("mallory");
+    expect(text).not.toContain(DEV_A);
+    expect(text).not.toContain("5d1c7d62");
+    expect(text).not.toContain(SENTENCE);
+  });
+
+  it("says one device in the singular", () => {
+    const one = { ...WELL_FORMED, conflicts: [conflictEntry()] };
+    expect(windowConflictErrorText(conflictError(one), "Fallback", nameOf).split("\n")[0]).toBe(
+      "Update refused: 1 device is booked in this window",
+    );
+  });
+
+  // Fixed words are not operator text, so they take no isolate (the
+  // `isolated` rule), as in the fork save toast; a name always does.
+  it("a device the lookup cannot name reads Unknown device, outside any isolate, never its id", () => {
+    const text = windowConflictErrorText(conflictError(WELL_FORMED), "Fallback", (id) =>
+      id === DEV_A ? "router-alpha" : undefined,
+    );
+    expect(text.split("\n").slice(1).map((line) => line.split(":")[0])).toEqual([
+      "\u2068router-alpha\u2069",
+      "Unknown device",
+    ]);
+    expect(text).not.toContain("a1b2c3d4");
+  });
+
+  it("isolates a device that is named Unknown device, since a name is operator text", () => {
+    const text = windowConflictErrorText(conflictError(WELL_FORMED), "Fallback", () => "Unknown device");
+    expect(text.split("\n").slice(1).map((line) => line.split(":")[0])).toEqual([
+      "\u2068Unknown device\u2069",
+      "\u2068Unknown device\u2069",
+    ]);
   });
 
   it("keeps an older server's plain 409 sentence", () => {
@@ -193,6 +227,55 @@ describe("toastReservationSaveFailure (issue #1939)", () => {
     expect(toastError).toHaveBeenCalledWith("Reservation not found");
     toastReservationSaveFailure(new Error("Network Error"), "Fallback", nameOf);
     expect(toastError).toHaveBeenLastCalledWith("Fallback");
+  });
+});
+
+describe("bookedInWindowText and windowConflictLines (issues #1939, #2140)", () => {
+  it("counts in the singular and the plural", () => {
+    expect(bookedInWindowText(1)).toBe("1 device is booked in this window");
+    expect(bookedInWindowText(2)).toBe("2 devices are booked in this window");
+    expect(bookedInWindowText(12)).toBe("12 devices are booked in this window");
+  });
+
+  it("is one line per device, in order, each name isolated", () => {
+    const a = new Date("2030-01-07T12:00:00Z").toLocaleString();
+    expect(windowConflictLines([conflictEntry()], nameOf)).toEqual([
+      `\u2068router-alpha\u2069: busy in this window, free from ${a}`,
+    ]);
+    expect(windowConflictLines([], nameOf)).toEqual([]);
+  });
+});
+
+describe("aiCommitWindowConflictDetail (issue #2140)", () => {
+  const relay = (detail: unknown, status = 409) => ({ response: { status, data: { detail } } });
+  const BODY = {
+    error: "reservation_window_conflict",
+    message: `Failed to create reservation: ${SENTENCE}`,
+    conflicts: WELL_FORMED.conflicts,
+  };
+
+  it("reads the AI commit's structured relay", () => {
+    expect(aiCommitWindowConflictDetail(relay(BODY))).toEqual(BODY);
+  });
+
+  const NOT_A_RELAY: [string, unknown][] = [
+    ["another status", relay(BODY, 422)],
+    ["a plain string detail", relay(`Failed to create reservation: ${SENTENCE}`)],
+    ["another error code", relay({ ...BODY, error: "topology_unwireable" })],
+    ["no message", relay({ ...BODY, message: undefined })],
+    ["a message that is not text", relay({ ...BODY, message: 7 })],
+    ["an empty conflicts list", relay({ ...BODY, conflicts: [] })],
+    ["no conflicts list", relay({ ...BODY, conflicts: undefined })],
+    ["an entry with no device_id", relay({ ...BODY, conflicts: [conflictEntry({ device_id: undefined })] })],
+    ["an entry whose free_at is no instant", relay({ ...BODY, conflicts: [conflictEntry({ free_at: "soon" })] })],
+    ["an entry whose flag is not a boolean", relay({ ...BODY, conflicts: [conflictEntry({ free_at_is_lower_bound: "no" })] })],
+    ["a run whose time is no instant", relay({ ...BODY, conflicts: [conflictEntry({ busy: [{ start_time: "x", end_time: "y" }] })] })],
+    ["the conflicts beside the detail, not inside it", { response: { status: 409, data: WELL_FORMED } }],
+    ["no response", new Error("Network Error")],
+  ];
+
+  it.each(NOT_A_RELAY)("is null for %s", (_case, err) => {
+    expect(aiCommitWindowConflictDetail(err)).toBeNull();
   });
 });
 

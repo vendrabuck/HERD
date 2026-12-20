@@ -50,6 +50,13 @@ export function canvasText(value: unknown, fallback: string): string {
 /** The name a device node shows when its stored device holds no name to draw. */
 export const UNNAMED_DEVICE_LABEL = "Unnamed device";
 
+/**
+ * The words that stand where a device's name belongs when no name for it can
+ * be had: a canvas node with no device, or a device id the text's name source
+ * does not hold (issue #2140). An id never stands in a name's place.
+ */
+export const UNKNOWN_DEVICE_LABEL = "Unknown device";
+
 /** The name a network element shows when its stored element holds no label to draw. */
 export const UNNAMED_ELEMENT_LABEL = "Unnamed element";
 

@@ -5,7 +5,14 @@ import { Modal } from "@/components/ui/Modal";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { WindowAvailability } from "@/components/reservations/WindowAvailability";
 import { useAICommit } from "@/api/ai";
-import { aiCommitTopologyUnwireableDetail, errorDetail } from "@/lib/errors";
+import {
+  aiCommitTopologyUnwireableDetail,
+  aiCommitWindowConflictDetail,
+  bookedInWindowText,
+  errorDetail,
+  windowConflictLines,
+} from "@/lib/errors";
+import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
 // Plain-words rendering of cabling's InvalidEdge.reason vocabulary, shared
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
@@ -114,6 +121,10 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
     () => new Map(proposal.devices.filter((d) => d.device).map((d) => [d.device!.id, d.device!.name])),
     [proposal.devices],
   );
+  // A device is named as the proposal names it; one it does not hold reads as
+  // words, never its id, in the busy list (`nameOf`) and in the refusal toast
+  // (`windowConflictLines`) (issue #2140).
+  const nameOf = (id: string) => proposedNames.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, proposedIds, bookedStart, bookedEnd),
     [open, proposedIds, bookedStart, bookedEnd],
@@ -186,6 +197,18 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
         toast.error(`Commit failed: cannot wire this topology\n${lines.join("\n")}`, {
           className: BREAK_ANYWHERE_CLASS,
         });
+        return;
+      }
+      // Issue #2140: a device lost to another booking since the proposal was
+      // made is named as the proposal names it, with when it is free again;
+      // the reservations sentence, which names devices by id, is not shown.
+      const conflict = aiCommitWindowConflictDetail(err);
+      if (conflict) {
+        const lines = windowConflictLines(conflict.conflicts, (id) => proposedNames.get(id));
+        toast.error(
+          [`Commit refused: ${bookedInWindowText(conflict.conflicts.length)}`, ...lines].join("\n"),
+          { className: BREAK_ANYWHERE_CLASS },
+        );
       } else {
         const detail = errorDetail(err, "");
         toast.error(detail ? `Commit failed: ${detail}` : "Commit failed");
@@ -261,7 +284,7 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
       <WindowAvailability
         key={open ? "open" : "closed"}
         request={availabilityRequest}
-        nameOf={(id) => proposedNames.get(id) ?? id.slice(0, 8) + "..."}
+        nameOf={nameOf}
       />
 
       <div>

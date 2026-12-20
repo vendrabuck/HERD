@@ -89,6 +89,9 @@ async def _unreadable_topology_answer(topology: Topology) -> JSONResponse | None
 TopologySortField = Literal["name", "owner_name", "created_at", "updated_at"]
 TopologySortDir = Literal["asc", "desc"]
 TopologyOwnerFilter = Literal["mine", "all"]
+# The most topology ids one list read may name (issue #2140): a page of the
+# Reservations list asks for the names of its rows' topologies in one read.
+TOPOLOGY_LIST_MAX_IDS = 100
 
 _SORTABLE_COLUMNS = {
     "name": Topology.name,
@@ -154,6 +157,17 @@ async def list_topologies(
         TopologySortDir,
         Query(description="Sort direction. Defaults to desc (most recently updated first)."),
     ] = "desc",
+    ids: Annotated[
+        list[uuid.UUID] | None,
+        Query(
+            alias="id",
+            max_length=TOPOLOGY_LIST_MAX_IDS,
+            description=(
+                "Only topologies with one of these ids, given as repeated id parameters "
+                "(at most 100). An id with no topology is left out of the answer."
+            ),
+        ),
+    ] = None,
     payload: dict = Depends(get_current_user_payload),
     db: AsyncSession = Depends(get_db),
 ):
@@ -165,6 +179,8 @@ async def list_topologies(
         conditions.append(Topology.name.icontains(term, autoescape=True))
     if owner == "mine":
         conditions.append(Topology.created_by == uuid.UUID(payload["sub"]))
+    if ids:
+        conditions.append(Topology.id.in_(set(ids)))
 
     count_query = select(func.count()).select_from(Topology).where(*conditions)
     total = (await db.execute(count_query)).scalar() or 0

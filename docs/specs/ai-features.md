@@ -1177,9 +1177,18 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_unwireable_topology_with_structured_detail`)
 - **AI-COMMIT-11.** When the canvas save, the check, or the reservation create fails, the
   new topology is deleted and the failure re-raised; a refused reservation is relayed with
-  reservations' status as `Failed to create reservation: <detail>`. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`)
+  reservations' status as `Failed to create reservation: <detail>`. A window-conflict 409
+  (RES-CONFLICT-6) whose `conflicts` is a non-empty list of entries that each have a
+  string `device_id` that is a UUID naming one of the commit's own devices (the two are
+  compared as UUIDs, so another spelling of the same id, upper case, still matches, and
+  the entry keeps reservations' spelling; text that is not a UUID never matches), a
+  `free_at` string naming an instant, a boolean `free_at_is_lower_bound`, and a `busy` list of runs whose
+  `start_time` and `end_time` are strings naming instants is relayed instead as 409 `{"error": "reservation_window_conflict",
+  "message": "Failed to create reservation: <detail>", "conflicts": [...]}`, each entry
+  rebuilt from those four fields alone, so no other key of the upstream body is relayed;
+  any other 409 keeps the text relay (issue #2140). \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
@@ -2275,11 +2284,19 @@ plain sentences.
   `error: topology_unwireable`, a string `message`, and an `invalid_edges` array whose
   every entry is an object with string `edge_id`, `source_role`, `target_role`, and
   `reason` (issue #1406); the dialog then lists each
-  edge as `<role> to <role>: <reason in plain words>`, and otherwise shows
-  `Commit failed: <detail>`. Each role in a listed edge goes through `isolated`, and the
-  toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
-  Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`)
+  edge as `<role> to <role>: <reason in plain words>`. `aiCommitWindowConflictDetail`
+  narrows only a 409 with `error: reservation_window_conflict`, a string `message`, and a
+  `conflicts` list checked entry by entry as `windowConflictDetail` checks it
+  (RES-CONFLICT-8); the dialog then toasts `Commit refused: <n> devices are booked in this
+  window` followed by one `<device>: busy in this window, free from <time>` line per
+  device, each named as the proposal names it and `Unknown device` when the proposal holds
+  no such device, never by its id; the reservations sentence is not shown (issue #2140).
+  Otherwise the dialog shows `Commit failed: <detail>`. Each role in a listed edge and each
+  device name goes through `isolated`; `Unknown device` is fixed words and takes no
+  isolate, as in the fork save toast (TOPO-UIFORK-9); both toasts take
+  `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  Enforced in: `frontend/src/lib/errors.ts` (`aiCommitTopologyUnwireableDetail`, `aiCommitWindowConflictDetail`, `windowConflictLines`, `bookedInWindowText`); `frontend/src/components/topology-editor/AICommitDialog.tsx` (`invalidEdgeReasonText`, `aiCommitWindowConflictDetail`); `frontend/src/lib/edgeProblems.ts` (`invalidEdgeReasonText`, `INVALID_EDGE_REASON_TEXT`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AICommitDialog.test.tsx` (`toasts a plain-words per-edge list for a structured topology_unwireable 422`, `falls back to the generic detail toast for a non-topology_unwireable 422`, `toasts the backend detail when commit fails`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `names a device lost to another booking by its proposed name, never its id (issue #2140)`, `names a refused device the proposal does not hold in words (issue #2140)`, `keeps the generic text for a 409 whose conflicts it cannot read (issue #2140)`); `frontend/src/test/lib/errors.test.ts` (`the AI narrowers check every entry they format (issue #1406)`); `frontend/src/test/lib/windowConflict.test.ts` (`reads the AI commit's structured relay`, `is null for %s`)
 - **AI-UI-8.** The reservation detail modal shows the AI Assistant tab only when the status
   reports `enabled` and the caller owns the reservation, whatever the caller's role: the
   assistant's first turn reads the reservation with the caller's token and that read is
@@ -2546,6 +2563,7 @@ stream opens are `error` frames, listed at the end.
 | 409 | `No device templates with available devices that you can see. ...` (with a window, the second sentence starts `Try another window`) | generate with nothing available | AI-GEN-4 |
 | 409 | `Inventory shifted: ...` or `Inventory shifted during generation: ...` | candidates vanished between summary and resolution | AI-RESOLVE-2 |
 | relayed 4xx | `Failed to create topology: <detail>`, `Failed to save canvas: <detail>`, `Failed to validate topology: <detail>`, `Failed to create reservation: <detail>` | cabling or reservations refused a commit step | AI-COMMIT-8, AI-COMMIT-9, AI-COMMIT-11 |
+| 409 | `{"error": "reservation_window_conflict", "message": "Failed to create reservation: <detail>", "conflicts": [...]}` | reservations refused the create with a window conflict whose list is in shape | AI-COMMIT-11 |
 | 422 | validation list | a body or form outside its schema (prompt, a window time that is not a date and time, commit body, question, purpose bounds) | AI-GEN-1, AI-COMMIT-2, AI-CONV-11, AI-PURPOSE-4 |
 | 422 | `start_time and end_time must be given together`, `end_time must be after start_time`, or `<field> must fall between ... once converted to UTC` | a generate window with one time, an empty window, or a time with no UTC equivalent | AI-GEN-1 |
 | 422 | `start_time is too far in the past (more than <grace>s before now)`, `start_time is too far in the future (more than <bound> after now)`, or `reservation duration exceeds the maximum of <cap>s` | a generate window a reservation create would refuse | AI-GEN-1 |

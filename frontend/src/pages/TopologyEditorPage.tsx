@@ -129,6 +129,7 @@ import {
 } from "@/components/topology-editor/LiveEditBar";
 import { AsBuiltBar } from "@/components/topology-editor/AsBuiltBar";
 import { ForkSaveResultToast } from "@/components/topology-editor/ForkSaveResultToast";
+import { forkSaveDeviceLabels } from "@/lib/forkSaveResult";
 import { TemplateSavedToast } from "@/components/topology-editor/TemplateSavedToast";
 import { TEMPLATE_SAVED_TOAST_MS } from "@/lib/topologyTemplateLinks";
 import { ForkConflictDialog } from "@/components/topology-editor/ForkConflictDialog";
@@ -1741,7 +1742,9 @@ function TopologyEditorInner() {
           });
         } catch (err) {
           // A window conflict names each refused device, as the canvas draws
-          // it, and when it is free again (issue #1939).
+          // it, and when it is free again (issue #1939); for one the canvas does
+          // not hold the lookup answers nothing and the toast says so in words,
+          // never with its id (issue #2140, `windowConflictLines`).
           const canvasLabels = new Map(
             persistableCanvas.nodes
               .filter(isDeviceNode)
@@ -1750,7 +1753,7 @@ function TopologyEditorInner() {
           toastReservationSaveFailure(
             err,
             "Failed to update the reservation's device set",
-            (deviceId) => canvasLabels.get(deviceId) ?? deviceId.slice(0, 8) + "...",
+            (deviceId) => canvasLabels.get(deviceId),
           );
           return;
         }
@@ -1838,10 +1841,16 @@ function TopologyEditorInner() {
       // (nodeDisplayName), so one stored with no name reads "Unnamed device".
       // Built with Object.fromEntries, which defines each entry, so a device
       // id named like an inherited member is an own key (issue #1772).
-      const deviceLabels: Record<string, string> = Object.fromEntries(
-        persistableCanvas.nodes
-          .filter(isDeviceNode)
-          .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
+      // Issue #2140: the released and built lists name devices from the same
+      // map, which also holds the fork's devices as stored before this save,
+      // so a line released with a device the save took off still has a name.
+      const deviceLabels = forkSaveDeviceLabels(
+        Object.fromEntries(
+          persistableCanvas.nodes
+            .filter(isDeviceNode)
+            .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
+        ),
+        fork?.canvas_data?.nodes,
       );
       const hasSkippedLines = (result.constrained_edges_skipped?.length ?? 0) > 0;
       toast.custom(
@@ -1885,6 +1894,7 @@ function TopologyEditorInner() {
     persistableCanvas,
     updateReservation,
     allDeviceIds,
+    fork,
   ]);
 
   const handleCancelLiveEdit = useCallback(() => {

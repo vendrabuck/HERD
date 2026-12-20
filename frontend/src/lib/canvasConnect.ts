@@ -2,6 +2,7 @@ import type { Node } from "@xyflow/react";
 import type { CanvasNodeData, DeviceNodeData } from "@/types/topology.types";
 import { isDeviceNode, isDynamicPlaceholder, isNetworkElement } from "@/lib/canvasNodes";
 import {
+  UNKNOWN_DEVICE_LABEL,
   UNKNOWN_TEMPLATE_LABEL,
   UNNAMED_DEVICE_LABEL,
   UNNAMED_ELEMENT_LABEL,
@@ -171,7 +172,7 @@ export function nodeDisplayName(node: Node<CanvasNodeData>): string {
   if (isDeviceNode(node)) return canvasText(canvasRecord(data.device).name, UNNAMED_DEVICE_LABEL);
   if (isDynamicPlaceholder(node)) return canvasText(data.templateName, UNKNOWN_TEMPLATE_LABEL);
   if (isNetworkElement(node)) return canvasText(canvasRecord(data.element).label, UNNAMED_ELEMENT_LABEL);
-  return "Unknown device";
+  return UNKNOWN_DEVICE_LABEL;
 }
 
 /**

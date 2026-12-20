@@ -194,7 +194,7 @@
       <li><b>Apply device configs.</b> This purple box only appears if the proposal carried suggested configs (VLAN / IP / hostname / description). The checkbox starts off; tick it only if you want them pushed.</li>
       <li><b>Commit.</b> Creates the topology and the reservation in one go, then drops you on the new topology's page.</li>
     </ol>
-    <p>While it is open the commit dialog checks the proposed devices against other bookings for the window it holds, the same check the reservation form runs: each busy device is listed under <b>Busy in this window</b> with when it is free again, and a check that cannot be made says so with a <b>Retry</b> button and does not block the commit.</p>
+    <p>While it is open the commit dialog checks the proposed devices against other bookings for the window it holds, the same check the reservation form runs: each busy device is listed under <b>Busy in this window</b> with when it is free again, and a check that cannot be made says so with a <b>Retry</b> button and does not block the commit. If someone books a proposed device before you commit, the commit is refused, nothing is created, and the toast reads <b>Commit refused: 1 device is booked in this window</b>, then one line per device with its name from the proposal and when it is free again.</p>
 
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>

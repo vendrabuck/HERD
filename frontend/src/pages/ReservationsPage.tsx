@@ -12,6 +12,8 @@ import {
 } from "@/api/reservations";
 import type { ReservationSort } from "@/api/reservations";
 import { useAllDeviceNames } from "@/api/inventory";
+import { useTopologyNames } from "@/api/topologies";
+import { topologyNameText, type TopologyNameText } from "@/lib/topologyNames";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import type { SortState } from "@/stores/preferencesStore";
@@ -79,8 +81,8 @@ import type {
 // heading to one backend-allowlisted field. Period shows both start and end
 // time in one column; it sorts by start_time; there is no separate heading
 // for end_time so that field has no UI control here (still reachable through
-// the API directly). ID, Topo ID, Topology, and Devices are not in the
-// backend allowlist and stay plain headings.
+// the API directly). ID, Topology (the topology's name, issue #2140), Type,
+// and Devices are not in the backend allowlist and stay plain headings.
 const SORTABLE_COLUMN_FIELDS: ReservationSortField[] = [
   "user_id",
   "status",
@@ -175,13 +177,35 @@ function ActivityCell({ reservation }: { reservation: Reservation }) {
   );
 }
 
+/**
+ * The Topology cell (issue #2140, RES-LIST-15): the topology's name, operator
+ * text in its own <bdi> (issue #1854) cut to the cell with the whole name in
+ * the title; words in quiet gray where the name cannot be had; `-` for a row
+ * with no topology. Never the topology's id.
+ */
+function TopologyCell({ text }: { text: TopologyNameText | null }) {
+  if (text === null) {
+    return <td className="px-2.5 py-3 text-sm text-gray-500">-</td>;
+  }
+  if ("words" in text) {
+    return <td className="px-2.5 py-3 text-sm text-gray-400">{text.words}</td>;
+  }
+  return (
+    <td className="px-2.5 py-3 text-sm text-gray-700 max-w-32 truncate" title={text.name}>
+      <bdi>{containedText(text.name)}</bdi>
+    </td>
+  );
+}
+
 function ReservationRow({
   reservation,
+  topologyName,
   selected,
   onToggleSelected,
   onClick,
 }: {
   reservation: Reservation;
+  topologyName: TopologyNameText | null;
   selected: boolean;
   onToggleSelected: () => void;
   onClick: () => void;
@@ -239,9 +263,7 @@ function ReservationRow({
       <td className="px-2.5 py-3 text-sm">
         <StatusBadge status={reservation.status} />
       </td>
-      <td className="px-2.5 py-3 text-sm font-mono text-gray-500 tabular-nums">
-        {reservation.topology_id ? reservation.topology_id.slice(0, 8) : "-"}
-      </td>
+      <TopologyCell text={topologyName} />
       <td className="px-2.5 py-3 text-sm">
         <span className="text-xs px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
           {reservation.topology_type}
@@ -511,6 +533,15 @@ export function ReservationsPage() {
   const { data: deviceNames } = useAllDeviceNames();
   const reservations = data?.items;
   const total = data?.total ?? 0;
+  // Issue #2140: the names of this page's topologies, in one read.
+  const pageTopologyIds = useMemo(
+    () =>
+      Array.isArray(reservations)
+        ? reservations.flatMap((r) => (r.topology_id ? [r.topology_id] : []))
+        : [],
+    [reservations],
+  );
+  const topologyNames = useTopologyNames(pageTopologyIds);
   const listLoading = isLoading || (categoryPending && !data);
 
   // Multi-select (issue #843). The selection is tagged with the view it was
@@ -770,8 +801,8 @@ export function ReservationsPage() {
                     direction={sortState.sortDir}
                     onSort={handleSort}
                   />
-                  <th className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">Topo ID</th>
                   <th className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">Topology</th>
+                  <th className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">Type</th>
                   <th className="sticky top-0 z-10 bg-gray-50 px-2.5 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide">Devices</th>
                   <SortableHeader
                     label="Period"
@@ -797,6 +828,7 @@ export function ReservationsPage() {
                   <ReservationRow
                     key={res.id}
                     reservation={res}
+                    topologyName={topologyNameText(res.topology_id, topologyNames)}
                     selected={selectedIds.has(res.id)}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}

@@ -127,6 +127,70 @@ export function usePaginatedTopologies(
   });
 }
 
+// The most ids one list read may name (cabling's TOPOLOGY_LIST_MAX_IDS,
+// TOPO-LIST-7); a longer id set is asked in chunks of this size.
+export const TOPOLOGY_NAMES_CHUNK = 100;
+
+/**
+ * The names of the topologies behind `ids` (issue #2140), through the list
+ * route's repeated `id` filter (TOPO-LIST-7): one read per 100 distinct ids,
+ * never one per row. An id the answer leaves out has no topology (deleted),
+ * so the map does not hold it. An answer whose `items` is not a list of
+ * objects with a string `id` and `name`, or that holds an id that was not
+ * asked for, fails the read, so a misread never reads as "deleted".
+ */
+export async function fetchTopologyNames(ids: readonly string[]): Promise<Map<string, string>> {
+  const distinct = [...new Set(ids)];
+  const chunks: string[][] = [];
+  for (let i = 0; i < distinct.length; i += TOPOLOGY_NAMES_CHUNK) {
+    chunks.push(distinct.slice(i, i + TOPOLOGY_NAMES_CHUNK));
+  }
+  const answers = await Promise.all(
+    chunks.map(async (chunk) => {
+      const params = new URLSearchParams({ limit: String(chunk.length) });
+      for (const id of chunk) params.append("id", id);
+      const resp = await apiClient.get<{ items?: unknown }>("/cabling/topologies", { params });
+      const items = resp.data?.items;
+      if (
+        !Array.isArray(items) ||
+        !items.every(
+          (t) =>
+            typeof t === "object" &&
+            t !== null &&
+            typeof (t as { id?: unknown }).id === "string" &&
+            typeof (t as { name?: unknown }).name === "string",
+        )
+      ) {
+        throw new Error("The topology names answer could not be read");
+      }
+      const answered = items as { id: string; name: string }[];
+      // A cabling that ignores the `id` filter (one older than TOPO-LIST-7, in
+      // a mixed-version deploy) answers its first page of topologies; reading
+      // that as the answer would call every asked id it left out deleted.
+      const asked = new Set(chunk);
+      if (!answered.every((t) => asked.has(t.id))) {
+        throw new Error("The topology names answer holds a topology that was not asked for");
+      }
+      return answered;
+    }),
+  );
+  return new Map(answers.flat().map((t) => [t.id, t.name]));
+}
+
+/**
+ * The names of the topologies behind `ids`, one read per page of ids (issue
+ * #2140). Keyed under "topologies", so a rename, delete, or create anywhere in
+ * the app reads them again. Asks nothing while `ids` is empty.
+ */
+export function useTopologyNames(ids: readonly string[]) {
+  const key = [...new Set(ids)].sort();
+  return useQuery({
+    queryKey: ["topologies", "names", key],
+    queryFn: () => fetchTopologyNames(key),
+    enabled: key.length > 0,
+  });
+}
+
 export function useTopology(id: string | undefined) {
   return useQuery({
     queryKey: ["topologies", id],
