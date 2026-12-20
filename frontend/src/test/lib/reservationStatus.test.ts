@@ -190,17 +190,21 @@ describe("the edit helpers by caller and status (issue #2164)", () => {
 });
 
 // Issue #2164: how the page reads one reservation. An admin or superadmin reads
-// through the by-id read and then the admin lookup; a regular user reads by id,
-// and not at all when the row is known to be someone else's.
+// another user's known row through the admin lookup alone, and their own row, or a
+// row known only by id (the editor), by id and then the lookup; a regular user
+// reads by id, and not at all when the row is known to be someone else's.
 describe("reservationReadAs", () => {
   const mine = { user_id: "user-1" };
   const theirs = { user_id: "someone-else" };
-  it.each(["admin", "superadmin"])("an %s reads in admin mode, own row or not", (role) => {
-    const user = { id: "user-1", role };
-    expect(reservationReadAs(user, mine)).toBe("admin");
-    expect(reservationReadAs(user, theirs)).toBe("admin");
-    expect(reservationReadAs(user)).toBe("admin");
-  });
+  it.each(["admin", "superadmin"])(
+    "an %s reads another user's known row through the lookup alone, and by id otherwise",
+    (role) => {
+      const user = { id: "user-1", role };
+      expect(reservationReadAs(user, mine)).toBe("admin");
+      expect(reservationReadAs(user, theirs)).toBe("admin-lookup");
+      expect(reservationReadAs(user)).toBe("admin");
+    },
+  );
   it("a regular user reads their own by id and another user's not at all", () => {
     const user = { id: "user-1", role: "user" };
     expect(reservationReadAs(user, mine)).toBe("owner");

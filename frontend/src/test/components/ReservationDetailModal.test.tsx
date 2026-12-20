@@ -494,46 +494,87 @@ describe("ReservationDetailModal live status (issue #1331)", () => {
   });
 
   // Issue #2164: an admin's edit starts from the stored row. The by-id read
-  // answers only the owner, so its 404 is followed by the admin lookup (the
-  // list with all=true, searched by the id), whose answer the modal shows.
+  // answers only the owner, so for a row the dialog knows to be another user's
+  // an admin sends the admin lookup alone (the list with all=true and the exact
+  // id filter, RES-VIEW-4), and never the by-id read that would answer 404.
+  function countReads(stored: Reservation, byIdStatus = 404) {
+    const asked = { byId: 0, lookup: [] as string[] };
+    server.use(
+      http.get("/api/reservations/res-1", () => {
+        asked.byId += 1;
+        return byIdStatus === 200
+          ? HttpResponse.json(stored)
+          : HttpResponse.json({ detail: "Reservation not found" }, { status: byIdStatus });
+      }),
+      http.get("/api/reservations/", ({ request }) => {
+        asked.lookup.push(new URL(request.url).search);
+        return HttpResponse.json({ items: [stored], total: 1, skip: 0, limit: 1 });
+      }),
+    );
+    return asked;
+  }
+
+  async function settle() {
+    // Long enough for every mounted query to have sent its request.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+  }
+
   it.each(["admin", "superadmin"])(
-    "an %s who does not own the reservation reads it through the admin lookup and shows it",
+    "an %s who does not own the reservation reads it through the admin lookup alone and shows it",
     async (role) => {
       setCallerRole(role);
-      const asked = { byId: 0, lookup: [] as string[] };
       const stored = { ...RESERVATION, user_id: "someone-else", status: "ACTIVE" as const };
-      server.use(
-        http.get("/api/reservations/res-1", () => {
-          asked.byId += 1;
-          return HttpResponse.json({ detail: "Reservation not found" }, { status: 404 });
-        }),
-        http.get("/api/reservations/", ({ request }) => {
-          asked.lookup.push(new URL(request.url).search);
-          return HttpResponse.json({ items: [stored], total: 1, skip: 0, limit: 5 });
-        }),
-      );
+      const asked = countReads(stored);
       renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
       expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
-      expect(asked.byId).toBe(1);
+      await settle();
+      expect(asked.byId).toBe(0);
       expect(asked.lookup).toHaveLength(1);
       const params = new URLSearchParams(asked.lookup[0]);
       expect(params.get("all")).toBe("true");
-      expect(params.get("search")).toBe("res-1");
+      expect(params.getAll("id")).toEqual(["res-1"]);
+      expect(params.get("search")).toBeNull();
       // The status the read answered gates the actions: Release opens up.
       expect(screen.getByRole("button", { name: "Release", hidden: true })).toBeInTheDocument();
     },
   );
 
-  it("the owner's modal does send the by-id read (the twin of the case above)", async () => {
-    let asked = 0;
-    server.use(
-      http.get("/api/reservations/res-1", () => {
-        asked += 1;
-        return HttpResponse.json({ ...RESERVATION, status: "ACTIVE" });
-      }),
-    );
+  it.each(["admin", "superadmin"])(
+    "an %s's lookup that answers another reservation is a failed read: the snapshot stays",
+    async (role) => {
+      setCallerRole(role);
+      // A server that ignored the id filter would answer its first row.
+      const asked = countReads({ ...RESERVATION, id: "res-other", status: "ACTIVE" });
+      renderModal({ user_id: "someone-else", status: "PENDING_PROVISION" });
+      await settle();
+      expect(asked.lookup).toHaveLength(1);
+      expect(screen.getByText("PENDING_PROVISION")).toBeInTheDocument();
+      expect(screen.queryByText("ACTIVE")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["admin", "superadmin"])(
+    "an %s's own reservation is read by id alone, with no lookup",
+    async (role) => {
+      setCallerRole(role);
+      const asked = countReads({ ...RESERVATION, status: "ACTIVE" }, 200);
+      renderModal({ status: "PENDING_PROVISION" });
+      expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+      await settle();
+      expect(asked.byId).toBe(1);
+      expect(asked.lookup).toHaveLength(0);
+    },
+  );
+
+  it("the owner's modal sends the by-id read alone (the twin of the cases above)", async () => {
+    const asked = countReads({ ...RESERVATION, status: "ACTIVE" }, 200);
     renderModal({ status: "PENDING_PROVISION" });
-    await waitFor(() => expect(asked).toBe(1));
+    expect(await screen.findByText("ACTIVE")).toBeInTheDocument();
+    await settle();
+    expect(asked.byId).toBe(1);
+    expect(asked.lookup).toHaveLength(0);
   });
 
   it("shows the reservation read by id over the clicked row's snapshot", async () => {

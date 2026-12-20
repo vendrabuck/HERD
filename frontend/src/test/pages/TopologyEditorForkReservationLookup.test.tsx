@@ -370,7 +370,7 @@ describe("live edit reads its reservation by id (issue #1319)", () => {
 
 // Issue #2164: an admin or superadmin edits another user's reservation from this
 // editor as its owner does. The by-id read answers only the owner, so its 404
-// is followed by the admin lookup (the list with all=true, searched by the id);
+// is followed by the admin lookup (the list with all=true and the exact id filter);
 // a regular user who is not the owner gets the 404 alone and no lookup.
 describe("live edit for an admin on another user's reservation (issue #2164)", () => {
   afterEach(() => {
@@ -410,7 +410,8 @@ describe("live edit for an admin on another user's reservation (issue #2164)", (
       expect(lookups).toHaveLength(1);
       const params = new URLSearchParams(lookups[0]);
       expect(params.get("all")).toBe("true");
-      expect(params.get("search")).toBe(RES_ID);
+      expect(params.getAll("id")).toEqual([RES_ID]);
+      expect(params.get("search")).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: "History" }));
       expect(screen.getByRole("button", { name: "Restore" })).toBeInTheDocument();

@@ -135,9 +135,10 @@ function serve(chains: Record<string, unknown> = { "c-a": CHAIN_AB, "c-b": CHAIN
       return found ? HttpResponse.json(found) : HttpResponse.json({ detail: "Connection not found" }, { status: 404 });
     }),
     http.get("/api/reservations/", ({ request }) => {
-      const search = new URL(request.url).searchParams.get("search") ?? "";
-      const found = RESERVATIONS[search];
-      return HttpResponse.json({ items: found ? [found] : [], total: found ? 1 : 0, skip: 0, limit: 5 });
+      // The admin lookup names one reservation by the exact id filter (RES-LIST-16).
+      const id = new URL(request.url).searchParams.get("id") ?? "";
+      const found = RESERVATIONS[id];
+      return HttpResponse.json({ items: found ? [found] : [], total: found ? 1 : 0, skip: 0, limit: 1 });
     }),
   );
 }
@@ -641,16 +642,16 @@ describe("Connections page sharing: the confirmation waits for the whole chain",
 describe("Connections page sharing: reservation names", () => {
   it("looks up only the reservations it shows, each by its own id", async () => {
     const ids = Array.from({ length: 7 }, (_, i) => `dddddddd-0000-0000-0000-00000000000${i}`);
-    const searches: string[] = [];
+    const asked: string[] = [];
     server.use(
       http.get("/api/reservations/", ({ request }) => {
-        const search = new URL(request.url).searchParams.get("search") ?? "";
-        searches.push(search);
-        // A text search can answer another reservation first, one whose
-        // purpose quotes the id; the lookup must take the one with the id.
-        const decoy = { id: "eeeeeeee-0000-0000-0000-000000000000", purpose: `about ${search}`, owner_name: "mallory" };
-        const real = { id: search, purpose: `run ${search.slice(-1)}`, owner_name: "carol" };
-        return HttpResponse.json({ items: [decoy, real], total: 2, skip: 0, limit: 5 });
+        const id = new URL(request.url).searchParams.get("id") ?? "";
+        asked.push(id);
+        // A server that ignored the id filter could answer another reservation
+        // first; the lookup must take the one with the id.
+        const decoy = { id: "eeeeeeee-0000-0000-0000-000000000000", purpose: `about ${id}`, owner_name: "mallory" };
+        const real = { id, purpose: `run ${id.slice(-1)}`, owner_name: "carol" };
+        return HttpResponse.json({ items: [decoy, real], total: 2, skip: 0, limit: 1 });
       }),
     );
     answerPatch(409, { error: "sharing_ports_claimed", message: "x", reservation_ids: ids });
@@ -663,7 +664,7 @@ describe("Connections page sharing: reservation names", () => {
         `Active reservations wire a port of this chain: ${named}, and 2 more. Share the chain once they end.`,
       ),
     );
-    expect([...new Set(searches)].sort()).toEqual(ids.slice(0, 5));
+    expect([...new Set(asked)].sort()).toEqual(ids.slice(0, 5));
   });
 
   it("a refusal that comes after the dialog was closed is told in a toast", async () => {

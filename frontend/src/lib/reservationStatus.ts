@@ -155,13 +155,16 @@ export function canViewAsBuiltAs(
  * /reservations/{id}` answers only the owner, every role included (RES-VIEW-1,
  * RES-VIEW-2), and other services rely on that as an ownership check, so it is
  * not widened. `"owner"`: the by-id read alone. `"admin"`: the by-id read, and on
- * its 404 the existing admin lookup (`GET /reservations/?all=true` searched by
- * the id, `fetchAnyReservation` in `@/api/reservations`), which answers an admin
- * whoever owns the reservation. `null`: no read, since none would answer this
- * caller (signed out, or a regular user whose `reservation` is known to be
- * another user's).
+ * its 404 the admin lookup (`GET /reservations/?all=true` with the exact `id`
+ * filter, `fetchAnyReservation` in `@/api/reservations`), which answers an admin
+ * whoever owns the reservation; the topology editor, which knows only the id,
+ * reads this way. `"admin-lookup"`: the admin lookup alone, for an admin or
+ * superadmin whose `reservation` is known to be another user's (the detail
+ * dialog), so no by-id read is sent that would answer 404. `null`: no read, since
+ * none would answer this caller (signed out, or a regular user whose
+ * `reservation` is known to be another user's).
  */
-export type ReservationReadMode = "owner" | "admin";
+export type ReservationReadMode = "owner" | "admin" | "admin-lookup";
 
 /**
  * The live-edit editor's red line, and its refused Commit's toast, when its read
@@ -176,7 +179,11 @@ export function reservationReadAs(
   reservation?: Pick<Reservation, "user_id">,
 ): ReservationReadMode | null {
   if (!user) return null;
-  if (isAdminRole(user.role)) return "admin";
+  if (isAdminRole(user.role)) {
+    // Known to be another user's: straight to the admin lookup. Their own, or
+    // not known (the editor): the by-id read first.
+    return reservation && reservation.user_id !== user.id ? "admin-lookup" : "admin";
+  }
   // A regular user's read answers only their own reservation: when the row is
   // known to be someone else's, nothing is asked. The editor, which knows only
   // the id, asks and shows the 404 it gets (TOPO-UIFORK-11).
