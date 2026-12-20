@@ -2531,6 +2531,7 @@ function TopologyEditorInner() {
               forkLoaded={forkLoaded}
               reservationStatus={reservationStatus}
               autosaveStatus={autosave.status}
+              autosaveRefusal={autosave.refusal}
               onCommit={handleCommitToReservation}
               onCancel={handleCancelLiveEdit}
             />

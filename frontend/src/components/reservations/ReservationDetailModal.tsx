@@ -97,10 +97,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // it arrives, refreshed every few seconds while a transition is in flight
   // (PENDING_PROVISION, or a window boundary the expiration sweep has yet to
   // act on), so the status badge and the actions it gates follow provisioning.
-  // Until the read answers, or when it fails, the snapshot shows. The owner
-  // reads it by id; an admin or superadmin reads it through the admin lookup,
-  // since the by-id read answers only the owner (RES-VIEW-1, RES-VIEW-2), so an
-  // admin's edit starts from the stored row too (issue #2164). A regular user
+  // Until the read answers, or when it fails, the snapshot shows. The owner,
+  // an admin or superadmin included, reads it by id; an admin or superadmin
+  // reads another user's reservation through the admin lookup, since the by-id
+  // read answers only the owner (RES-VIEW-1, RES-VIEW-2), so an admin's edit
+  // starts from the stored row too (issue #2164). A regular user
   // who does not own the clicked row (a calendar block) sends no read and sees
   // the snapshot, which does not refresh (`reservationReadAs`).
   const user = useAuthStore((s) => s.user);

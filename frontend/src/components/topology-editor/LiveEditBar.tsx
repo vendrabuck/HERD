@@ -30,6 +30,8 @@ interface LiveEditBarProps {
   // disabled until it is "loaded", and a failed read says why in red.
   reservationStatus: LiveEditReservationStatus;
   autosaveStatus?: ForkAutosaveStatus;
+  // The server's sentence for a refused draft (useForkAutosave's `refusal`).
+  autosaveRefusal?: string | null;
   onCommit: () => void;
   onCancel: () => void;
 }
@@ -57,6 +59,7 @@ export function LiveEditBar({
   forkLoaded,
   reservationStatus,
   autosaveStatus,
+  autosaveRefusal = null,
   onCommit,
   onCancel,
 }: LiveEditBarProps) {
@@ -96,6 +99,12 @@ export function LiveEditBar({
             Edits autosave as drafts; committing saves a fork version and
             leaves the master topology untouched.
           </p>
+          {autosaveRefusal && (
+            <p className="text-xs text-red-600 mt-1" role="alert">
+              Draft not saved: {autosaveRefusal.replace(/\.$/, "")}. Remove the devices the
+              owner cannot see from the canvas to save the draft.
+            </p>
+          )}
           {blocked && (
             <p className="text-xs text-red-600 mt-1">
               {invalidEdgeCount} edge{invalidEdgeCount !== 1 ? "s" : ""} have no

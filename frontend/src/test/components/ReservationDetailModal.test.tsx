@@ -542,7 +542,7 @@ describe("ReservationDetailModal live status (issue #1331)", () => {
   );
 
   it.each(["admin", "superadmin"])(
-    "an %s's lookup that answers another reservation is a failed read: the snapshot stays",
+    "an %s's lookup that answers another reservation is not shown: the snapshot stays",
     async (role) => {
       setCallerRole(role);
       // A server that ignored the id filter would answer its first row.

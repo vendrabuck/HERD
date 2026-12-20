@@ -147,4 +147,22 @@ describe("LiveEditBar", () => {
     makeBar();
     expect(screen.queryByText(/last draft check/)).not.toBeInTheDocument();
   });
+
+  it("states a refused draft in the server's words with what to do, and leaves commit enabled", () => {
+    makeBar({
+      autosaveStatus: "error",
+      autosaveRefusal:
+        "The reservation's owner does not have access to one or more of the devices being added",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Draft not saved: The reservation's owner does not have access to one or more of the devices being added. Remove the devices the owner cannot see from the canvas to save the draft.",
+    );
+    expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled();
+  });
+
+  it("says nothing of a refusal when there is none", () => {
+    makeBar({ autosaveStatus: "error", autosaveRefusal: null });
+    expect(screen.queryByText(/Draft not saved/)).not.toBeInTheDocument();
+    expect(screen.getByText("Draft save failed")).toBeInTheDocument();
+  });
 });
