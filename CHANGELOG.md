@@ -2,6 +2,109 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-20
+
+- 0.9.1 is a patch release on 0.9.0: fixes, one new notification, and one new filter on
+  the cabling topologies list. It adds no setting and moves no dependency; its one
+  migration, in execution, applies when the service starts.
+- Names where ids were shown (#2139, #2140). The Wiring tab heads every row with the name
+  of the switch it is on, for a regular user as for an admin, where a regular user read 8
+  characters of the switch's id; a name that cannot be read shows as
+  `Switch name unavailable`. The fork save toast, a refused extension, Edit devices save,
+  or editor device-set update, and a refused AI commit name each device by its name; a
+  device the page cannot name reads Unknown device. The Reservations list's Topology
+  column shows the topology's name, and the PHYSICAL or CLOUD column is headed Type.
+- The calendar (#2137). The reservation calendar shows `Loading calendar...` until the
+  device list answers, for at most 15 seconds, and then draws its rows once, sorted by
+  device name, where the rows used to move to their places after a user had started to
+  scroll.
+- The wiring set-up notice (#2135). A reservation whose refused wiring HERD keeps retrying
+  says on its Wiring tab that HERD starts setting the wiring up by itself once the ports
+  it needs are free; for a refusal it does not retry, the tab says HERD does not keep
+  trying by itself. When any refusal clears
+  and HERD starts setting the wiring up, the owner gets one **Wiring no longer blocked**
+  notification. The **Wiring not set up** toggle on the Settings page turns that
+  notification off too.
+- One live L1 and L2 wiring row per key (#2029). Two partial unique indexes hold each L1
+  key (reservation, switch, and port pair) and each L2 key (reservation, switch, port, and
+  VLAN allocation) to one live row, and a write that loses a race to another execution
+  replica writes on the winner's row. This closes the #2029 known boundary of 0.9.0; the
+  #2115 and #2122 boundaries still hold.
+- Documents for 0.9.0. The 0.9.0 manual page, the documents sweep after 0.9.0, and two
+  corrected known-boundary sentences in the 0.9.0 section landed after the 0.9.0 tag and
+  describe 0.9.0 (#2129, #2130). 0.9.1 has no manual page of its own; the manual's header
+  still names Release 0.9.0.
+
+### Upgrading from 0.9.0
+
+Upgrade with `git pull`, then `make prod` (`make up` on a development stack). Each service
+applies its own migrations when it starts, so there is no `make migrate` step unless
+`DB_MIGRATE_ON_START` is false (step 2). `.env.example` and the compose files are as in
+0.9.0, and the Python lock and the web app's package lock differ from 0.9.0's only in
+their version lines.
+
+1. Run `git pull`, then `make prod`. It rebuilds the images, recreates the containers
+   whose image changed, and execution migrates its schema to 0030 as it starts. 0030
+   first settles every L1 or L2 wiring key that holds more than one live row: it keeps
+   one row and releases the others with a reason that names the kept row. Then it builds
+   the two indexes. A deployment that has only ever run one execution replica has no such
+   key; a stack started from the compose files runs one. While 0030 runs it holds an
+   EXCLUSIVE lock on `l1_connection_assignments` and `l2_port_assignments`, so writes to
+   them wait and plain reads go on. Do not use `make restart`: it rebuilds no image, so
+   execution keeps the 0.9.0 migration files and never reaches 0030, and the services
+   without a development mount keep their 0.9.0 code.
+2. With `DB_MIGRATE_ON_START=false` only: run `make migrate` (or `make migrate-execution`)
+   right after the recreate. Until it runs, execution works without the two indexes, and
+   two replicas can still leave two live rows on one key.
+3. Rolling or split upgrades only (services recreated one at a time; `make prod` needs
+   none of this). Upgrade every execution replica together: a replica still on 0.9.0
+   does not go round when one of the new indexes refuses its write. A failure record, a
+   frozen park, or an L2 write that moves a row onto an allocation then fails its wiring
+   pass, and the consumer redelivers the event; an L2 join on a key whose live row is
+   FAILED is not recorded. Each needs a race with another writer of the same port; the
+   Upgrade entry for #2029 under Delivery detail has the cases. Upgrade notifications
+   before or with
+   reservations: notifications 0.9.0 skips the new `reservation.wiring_unblocked` event,
+   so a refusal that clears before notifications is upgraded tells no one. Until cabling
+   is upgraded, the Reservations list's Topology column can read Name not available,
+   since cabling 0.9.0 ignores the list's `id` filter; until execution is upgraded, a
+   regular user's Wiring tab rows read `Switch name unavailable`; until ai-orchestrator
+   is upgraded, a refused AI commit still shows the server's sentence, which lists the
+   devices by id.
+
+#### Downgrading to 0.9.0
+
+A downgrade to 0.9.0 has not been tested end to end. A 0.9.0 execution service refuses
+to start on a schema stamped at 0030, a revision its chain does not hold (with
+`DB_MIGRATE_ON_START` true, the default), so downgrade execution's schema with the 0.9.1
+image before the services are recreated on 0.9.0:
+`docker compose -f docker-compose.yml run --rm execution alembic downgrade 0029` (on a
+stack started with `make up`, leave out `-f docker-compose.yml`). It drops the two indexes
+and nothing else; the rows 0030 released stay released.
+
+### Delivery detail
+
+- Fixed: The fork save toast's released and built lists name each end by its device's name and port, as a skipped line does, instead of the first 8 characters of the device id; a device the toast has no name for reads Unknown device, and a device the save took off the canvas keeps the name it was stored with (TOPO-UIFORK-9, issue #2140).
+- Fixed: A refused extension, Edit devices save, or editor device-set update leads with `Update refused: <n> devices are booked in this window` instead of the server's sentence of device ids, then names each device; a device the page cannot name reads Unknown device, never part of its id. The server's sentence is unchanged for API readers (RES-CONFLICT-8, issue #2140).
+- Fixed: A refused AI commit names each device another booking took as the proposal names it, with when it is free again. ai-orchestrator now relays reservations' window conflict as 409 `{"error": "reservation_window_conflict", "message", "conflicts"}`, each entry rebuilt from its four fields alone, and only when every entry names one of the commit's own devices (compared as UUIDs); one entry for any other device, or any entry it cannot read, sends the whole refusal back to the text relay, as does any other refusal (AI-COMMIT-11, AI-UI-7, issue #2140).
+- Fixed: The Reservations list's Topology column shows the topology's name, read for the whole page in one request, under a heading that says so, and the PHYSICAL or CLOUD column is headed Type. A deleted topology reads Deleted topology and a failed read Name not available (RES-LIST-15, issue #2140).
+- Added: `GET /api/cabling/topologies` takes a repeated `id` filter, at most 100 ids, for reading the names of known topologies in one request (TOPO-LIST-7, issue #2140).
+- Manual: The Reservations page names the Topology and Type columns and the refusal wording; the live-edit and AI pages describe the named lines; the troubleshooting entry for a booked window quotes the new messages (issue #2140).
+- Fixed: the Wiring tab of a reservation heads every row with the name of the switch the row is on, for a regular user as for an admin; before, a regular user read the first 8 characters of the switch's id on every row, because the only name source the page had lists no switch for a non-admin. The wiring status answer now carries each row's `switch_name`, read from inventory in one batched request per status read (WIRE-STATUS-11). When the name cannot be read (inventory down, the switch deleted), the status still answers, the name is null, and the row says `Switch name unavailable`, with the full id only in its tooltip (WIRE-STATUS-12, WIRE-STATUS-13). The row no longer shows `cable` and 8 characters of the cable's id, which no screen lets a reader look up (issue #2139).
+- Tests: the switch name on every layer's row, for a regular owner and an admin, through execution's route, reservations' relay, a running stack, and the browser, and every way the name read fails open.
+- Fixed: The reservation calendar no longer reorders its device rows after they appear. The rows are sorted by device name, but the timeline was drawn as soon as the calendar answered, sorted by device id until the separate device list arrived, and then every named row moved to its place by name, under a user who had started to scroll. The page now shows its "Loading calendar..." line until the device list has answered or failed, for at most 15 seconds, and draws the rows once; a device list that fails or does not answer in time draws them with id labels as before, so bookings are never held back by a missing name, and a refresh of either list never blanks a drawn timeline (RES-CAL-6, issue #2137).
+- Tests: The calendar's overlapping-blocks browser test waits until the block's row is labelled with the device's name before it measures, reads both blocks' places in one script, and scrolls each block and probes its centre in one script, so a render between two browser calls can no longer move the row away; it had failed one release gate when the device list answered between the scroll and the probe (issue #2137).
+- Added: The owner of an ACTIVE reservation whose wiring was refused now gets one notification titled "Wiring no longer blocked" when the refusal clears because HERD could create the reservation's wiring after all, at activation, by the sweep, or on a read: "Reservation <id> is no longer blocked: HERD is now setting up its wiring. Its Wiring tab shows the progress." It says the wiring is being set up, not that it is finished. Reservations stages `reservation.wiring_unblocked` on `herd.reservations.wiring_unblocked` through the outbox in the same transaction as the clear, so a clear that rolls back tells nobody and two clears racing tell the owner once; the payload is the reservation and its owner only. The "Wiring not set up" toggle in Settings governs it, with no toggle of its own, and integration's webhooks cannot subscribe to it (RES-FORK-25, INTEG-ROUTE-9, INTEG-PREFS-11, issue #2135).
+- Changed: Where a refused reservation's Wiring tab says "HERD keeps trying in the background.", it now also says "When the ports this wiring needs are free, HERD starts setting it up by itself and this notice goes away. You have nothing to do."; the "Wiring not set up" notification for such a refusal says the same in its own words and that HERD tells the owner when it starts (RES-FORK-22, INTEG-ROUTE-8, issue #2135).
+- Manual: The live-editing page's "When wiring was not set up" section, its figure's alt text, and its legend say what happens once the ports are free and describe the "Wiring no longer blocked" notification; the notifications page says the "Wiring not set up" checkbox covers it too. The figure is a new screenshot of the longer notice, taken from a stack built with this change, and its capture spec waits for the new sentence.
+- Fixed: The missing-fork backstop reads a stored wiring refusal's reason only from a JSON object, so a stored value of another shape (a string, list, or number, which no writer produces today) no longer raises and stops the backstop for every other reservation in that tick; such a row is asked like one with nothing stored (RES-FORK-14, issue #2135).
+- Fixed: An L1 key (reservation, switch, and port pair) and an L2 key (reservation, switch, port, and VLAN allocation) now hold at most one live wiring row, held by two partial unique indexes (`uq_l1_live_per_res_switch_pair`, `uq_l2_live_per_res_switch_port_vlan`). Two execution replicas handling one reservation's wiring at once could leave an ACTIVE row beside a FAILED one, or two FAILED rows, of one key; now the write that loses the race rolls back and writes on the winner's row through its own update branch, so the key ends as the serial order leaves it. An L2 port may still hold one live row per allocation (WIRE-LEDGER-3, WIRE-LEDGER-19, issue #2029).
+- Upgrade: Execution migration 0030 runs at service start (by `make migrate` where `DB_MIGRATE_ON_START` is false) and settles every L1 or L2 key that already holds more than one live row before it builds the two indexes: it keeps the row that owes a removal when there is one (on L2 an owed undo of a lost join first), else the ACTIVE row, else the oldest, and releases the others with a reason that names the kept row. It holds an EXCLUSIVE lock on both ledger tables, `l1_connection_assignments` and `l2_port_assignments`, for its whole run and sets no lock timeout: it first waits for every transaction that holds a row of either table, and until it commits every write to them, and every `SELECT ... FOR UPDATE` of them, waits; plain reads go on. One measured run on 1.5 million ledger rows with 5,000 duplicated keys took about 6.5 seconds; the time grows with the rows and the duplicated keys. Upgrade every execution replica together: a replica still on the earlier code does not go round when one of the new indexes refuses its write, so a failure record or a frozen park of either ledger, or an L2 write that moves a row onto an allocation, fails its pass (the consumer redelivers the event), and its L2 join answers no row when the key's live row is FAILED; each needs it to race another writer of the same port, or to meet a port that a past race left with live rows on two allocations. Its downgrade drops only the two indexes (WIRE-LEDGER-21).
+- Docs: the reader documents match v0.9.0. README.md restates the release gate (66,680 test executions across 83 pytest sessions and 2 vitest runs on `4b72dac1`), the count of numbered specification rules (2,187), the repo-root test modules (132), and the live-PostgreSQL suites (57); docs/GAPS.md restates the measured frontend and backend coverage and the end-to-end gate results for v0.9.0; SECURITY.md names v0.9.0 as the latest release and counts eight published advisories; docs/OPERATIONS.md's upgrade path points to each release's Upgrading block in CHANGELOG.md.
+- Manual: the 0.9.0 release page, `docs/manual/release-0-9-0.html`, says what shipped, how to upgrade from 0.8.0, what the release gate ran on the tagged commit, and the known boundaries; the header of every manual page now names 0.9.0, every release page's sidebar lists it, the home page's card and the glossary's version entry point at it, and the 0.8.0 page is kept as the record of 0.8.0 and points forward to 0.9.0.
+- Docs: `process/MANUAL_UPDATE_BRIEF_0.9.0.md`, the brief for the 0.9.0 manual page, written from the brief template.
+- Docs: two known-boundary sentences in the 0.9.0 section of CHANGELOG.md were corrected after the tag: a patch panel's limit is that its port pairs are not recorded, and the lost-lock case of #2115 needs more than one execution replica.
+
 ## [0.9.0] - 2026-12-18
 
 - 0.9.0 adds features as well as fixes. Most steps in the Upgrading block below apply only
