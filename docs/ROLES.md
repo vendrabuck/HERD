@@ -2166,11 +2166,15 @@ one-time cookie the previous step set. `PATCH /api/reservations/{id}`
 applies to a reservation the caller owns, and for an admin or superadmin to any user's
 reservation (issue #2164); a regular user who does not own it gets 404. An admin or
 superadmin who adds devices to another user's reservation may add only devices that
-user can see. An owner who is an admin or superadmin sees every device by role, so
-nothing is judged. For an owner who is a regular user, an added device outside their
-device-group visibility is refused with 403 `The reservation's owner does not have
-access to one or more of the devices being added`. When the owner's role or visibility
-cannot be read the edit is refused with 503 and nothing changes (RES-PATCH-7).
+user can see. An owner who is an active admin or superadmin sees every device by role,
+so nothing is judged. For any other owner, an added device outside their visibility is
+refused with 403 `The reservation's owner does not have access to one or more of the
+devices being added`. When the owner's role or visibility cannot be read the edit is
+refused with 503 and nothing changes (RES-PATCH-7). The same rule covers an admin's or
+superadmin's `PUT /api/reservations/{id}/fork/canvas` (the editor's autosave of the
+draft) on another user's reservation: a device the draft names that is not already on
+the reservation is judged for the owner, with the same 403 and 503, and a refused draft
+is not stored (RES-FORK-4).
 
 `GET /api/reservations/` defaults to the caller's own reservations. Admins and
 superadmins may pass `all=true` to list every user's reservations; a non-admin who

@@ -31,7 +31,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Actor | May | May not |
 |---|---|---|
 | User | Create reservations on devices they can see; list, read, edit, cancel, and release their own; set the purpose category on their own; declare and clear a long-running test on their own `PENDING` or `ACTIVE` reservation; read the calendar (filtered to reservations whose every device they can see); read and edit the fork of their own ACTIVE reservation; read the activity through HERD of their own reservation | See, edit, cancel, or release another user's reservation; list all reservations; use the purpose review surface |
-| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); edit, cancel, and release any reservation (issue #2164), adding to a regular user's only devices that user can see (RES-PATCH-7); set any reservation's purpose category; read and edit any reservation's fork and wiring, through the API and the user interface; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation through `GET /{id}` (404, RES-VIEW-2; the user interface reads it through the list instead, RES-VIEW-4), declare or clear its long-running test (404, RES-LONGRUN-1), or use the AI Assistant on it (AI-CONV-1) |
+| Admin | Everything a user may, on devices without the visibility filter; list every reservation (`all=true`); edit, cancel, and release any reservation (issue #2164), adding to another user's only devices that user can see unless they are an active admin or superadmin (RES-PATCH-7); set any reservation's purpose category; read and edit any reservation's fork and wiring, through the API and the user interface; read any reservation's activity through HERD; review, accept, dismiss, backfill, and trigger purpose suggestions; read utilization reports | Read one other user's reservation through `GET /{id}` (404, RES-VIEW-2; the user interface reads it through the list instead, RES-VIEW-4), declare or clear its long-running test (404, RES-LONGRUN-1), or use the AI Assistant on it (AI-CONV-1) |
 | Superadmin | Same as admin | Same as admin |
 | Another service (internal token) | Read a reservation's status, list reservations by device or topology, ask whether a user holds a device now, list a device's current holders, post a provision result (section 7) | Anything through the user-facing routes |
 
@@ -352,7 +352,7 @@ as confirmed under its lock (RES-PATCH-15).
 | PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3, RES-PURPOSE-17 |
 | GET | `/{id}/activity` | owner, or any admin | 200 | RES-ACTIVITY-7, RES-ACTIVITY-8, RES-ACTIVITY-9 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
-| PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
+| PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only; an admin's draft of another user's reservation names only devices the owner can see | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
 | POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-FORK-24, RES-ACTIVITY-10 |
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
 | POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
@@ -1205,14 +1205,17 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   added ids (a device already on the reservation is not judged again) are judged
   against the owner's visibility, read from inventory's
   `GET /device-groups/visible-devices` for the owner with the admin's token, the same
-  lookup as above, which answers by device-group membership. An added device outside
-  it is 403 `The reservation's owner does not have access to one or more of the devices
-  being added`, and nothing changes. The check fails closed: when the owner's role or
+  lookup as above, which answers by device-group membership plus the instance devices
+  the owner's live reservations hold (issue #1030). An added device outside it is 403
+  `The reservation's owner does not have access to one or more of the devices being
+  added`, and nothing changes. The check fails closed: when the owner's role or
   visibility cannot be read (no internal token, a transport error, a non-200, or a body
   that is not the declared shape) the PATCH is 503 `Could not verify the reservation
   owner's device access; the reservation was not changed. Retry the request.` and
   nothing changes. A PATCH that adds no device, and an admin's or superadmin's PATCH of
-  their own reservation, reads neither the owner's role nor their visibility. \
+  their own reservation, reads neither the owner's role nor their visibility. An admin's
+  fork canvas draft of another user's reservation is judged by this rule too
+  (RES-FORK-4). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`update_reservation_by_id`, `_fetch_visible_device_ids`, `_fetch_visible_device_ids_strict`); `services/reservations/app/services/reservation_service.py` (`_fetch_devices`, `update_reservation`, `_judge_added_devices_for_owner`, `AddedDevicesNotVisibleToOwner`, `OwnerVisibilityUnavailable`, `OWNER_CANNOT_SEE_ADDED_DEVICES`, `OWNER_VISIBILITY_UNAVAILABLE`, `_owner_is_admin`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_non_admin_invisible_device_rejected`, `test_patch_device_ids_precheck_runs_for_a_non_admin_only`, `test_patch_without_device_ids_never_runs_the_visibility_precheck`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device`, `test_admin_add_of_a_device_the_owner_cannot_see_is_403_and_changes_nothing`, `test_admin_add_is_refused_when_any_added_device_is_outside_the_owners_set`, `test_admin_add_when_the_owners_visibility_cannot_be_read_is_503_and_changes_nothing`, `test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility`, `test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_lookup`, `test_update_reservation_with_no_owner_reader_refuses_an_admins_add`); `services/reservations/tests/test_admin_add_owner_role.py` (`test_a_plain_admin_adds_to_an_admin_owners_reservation_a_device_outside_every_group`, `test_a_regular_owner_is_judged_by_their_groups_after_the_role_read`, `test_an_unreadable_role_refuses_the_add_with_503_and_changes_nothing`, `test_no_internal_token_refuses_the_add_with_503_and_asks_nothing`, `test_no_role_read_when_nothing_is_added_or_the_reservation_is_the_callers`, `test_owner_is_admin_reads_the_list_and_raises_when_it_cannot`, `test_an_admin_owner_is_not_judged_even_when_the_visibility_lookup_is_down`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`, `test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outside_every_group`)
 - **RES-PATCH-8.** On a topology-backed reservation, a device-set change re-runs
@@ -1499,7 +1502,7 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   admin or superadmin, on a 404 through the same admin lookup; it never polls (issue
   #1331, TOPO-UIFORK-11). \
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/api/reservations.ts` (`useReservation`, `fetchReservationAsAdmin`, `fetchOtherUsersReservationAsAdmin`, `fetchAnyReservation`); `frontend/src/lib/reservationStatus.ts` (`reservationReadAs`, `ReservationReadMode`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a regular user who does not own the reservation sends no read`, `an %s who does not own the reservation reads it through the admin lookup alone and shows it`, `an %s's lookup that answers another reservation is a failed read: the snapshot stays`, `an %s's own reservation is read by id alone, with no lookup`, `the owner's modal sends the by-id read alone (the twin of the cases above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/lib/reservationStatus.test.ts` (`an %s reads another user's known row through the lookup alone, and by id otherwise`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a regular user who does not own the reservation sends no read`, `an %s who does not own the reservation reads it through the admin lookup alone and shows it`, `an %s's lookup that answers another reservation is not shown: the snapshot stays`, `an %s's own reservation is read by id alone, with no lookup`, `the owner's modal sends the by-id read alone (the twin of the cases above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/lib/reservationStatus.test.ts` (`an %s reads another user's known row through the lookup alone, and by id otherwise`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
 - **RES-VIEW-5.** The detail modal names each of the reservation's devices, in its
   Devices list and in its Activity table, by the device's name, through THE shared name
   source `useDeviceNames` (issue #2141), which every reservation screen uses: the
@@ -1936,9 +1939,22 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork_best_effort`, `stage_wiring_changed`) \
   Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_activation_stages_initial_wiring_heal_after_fork_create`, `test_activation_staging_is_ledger_guarded`, `test_activation_stages_nothing_when_fork_create_fails`)
 - **RES-FORK-4.** Every fork and wiring route is owner-or-admin; any other caller gets
-  404 and no upstream call is made. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`_load_owned_or_admin`) \
-  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_get_fork_other_user_404_and_no_cabling_call`, `test_get_fork_admin_allowed_for_other_owner`, `test_lazy_create_posts_the_reservations_own_parent_topology_and_rereads`, `test_put_canvas_other_user_404_and_no_cabling_call`, `test_put_canvas_admin_allowed_for_other_owner`, `test_save_other_user_404_and_no_cabling_call`, `test_save_admin_allowed_for_other_owner_and_stamps_the_admin`); `services/reservations/tests/test_fork_version_endpoints.py` (`test_restore_other_user_404_and_no_cabling_call`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_a_caller_who_is_neither_owner_nor_admin_gets_404_and_no_upstream_call`, `test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_named`)
+  404 and no upstream call is made. An admin's or superadmin's `PUT /{id}/fork/canvas`
+  (the editor's autosave of the draft) on another user's reservation is judged by
+  RES-PATCH-7's rule before cabling is called (issue #2164): each device the canvas names
+  (a node's `data.device.id` that parses as a UUID) that is not already on the
+  reservation is judged for the OWNER. An owner who is an active admin or superadmin is
+  not judged; for any other owner a device outside their visibility is 403 `The
+  reservation's owner does not have access to one or more of the devices being added`,
+  and a role or visibility read that cannot be answered is RES-PATCH-7's 503; either way
+  cabling is not called and nothing is stored. The owner's own draft, an admin's or
+  superadmin's draft of their own reservation, and a draft naming only devices already on
+  the reservation read neither the owner's role nor their visibility. Save and restore
+  are not judged: a save is refused by cabling for a device not on the reservation
+  (RES-FORK-7's `member_device_ids`), and a restore takes no canvas from the caller: it
+  brings back one of the fork's own stored versions. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_load_owned_or_admin`, `update_reservation_fork_canvas`, `_owner_visible_device_ids_reader`); `services/reservations/app/services/reservation_service.py` (`judge_fork_canvas_devices_for_owner`, `fork_canvas_device_ids`, `_judge_added_devices_for_owner`) \
+  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_get_fork_other_user_404_and_no_cabling_call`, `test_get_fork_admin_allowed_for_other_owner`, `test_lazy_create_posts_the_reservations_own_parent_topology_and_rereads`, `test_put_canvas_other_user_404_and_no_cabling_call`, `test_put_canvas_admin_allowed_for_other_owner`, `test_save_other_user_404_and_no_cabling_call`, `test_save_admin_allowed_for_other_owner_and_stamps_the_admin`); `services/reservations/tests/test_fork_version_endpoints.py` (`test_restore_other_user_404_and_no_cabling_call`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_a_caller_who_is_neither_owner_nor_admin_gets_404_and_no_upstream_call`, `test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_named`); `services/reservations/tests/test_admin_fork_canvas_owner_rule.py` (`test_canvas_device_ids_reads_each_device_nodes_id_in_order_with_duplicates`, `test_canvas_device_ids_names_no_device_for_a_malformed_canvas_or_node`, `test_an_admins_draft_naming_a_device_the_owner_cannot_see_is_403_and_stores_nothing`, `test_an_admins_draft_naming_only_devices_the_owner_can_see_is_stored`, `test_an_admin_owners_draft_is_stored_whatever_its_devices_without_a_visibility_read`, `test_an_unreadable_owner_role_refuses_the_draft_with_503`, `test_an_unreadable_owner_visibility_refuses_the_draft_with_503`, `test_an_admins_draft_naming_only_devices_on_the_reservation_reads_nothing`, `test_the_owners_own_draft_reads_nothing_whatever_its_devices`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admins_fork_draft_is_judged_for_the_owner`)
 - **RES-FORK-5.** Reading the fork works in any status; on a cabling 404 an `ACTIVE`
   reservation lazily creates the fork (also with no parent topology) and re-reads, while
   any other status answers 404 `Fork not found`. A failed or refused lazy create,
@@ -2998,7 +3014,7 @@ sweep, and event delivery never return an error to a caller.
 | 400 | the plain-string detail create uses for the same condition | PATCH: missing device, mixed types, unavailable device, unreachable edges | RES-PATCH-6, RES-PATCH-7, RES-PATCH-8, RES-PATCH-9 |
 | 400 | `{"error": "topology_device_not_member", "device_ids": [...]}` | PATCH device set leaves a canvas device unbooked | RES-PATCH-8 |
 | 403 | `You do not have access to one or more requested devices` | a non-admin names an invisible device on create or PATCH; on PATCH before the owner and status checks, so whatever the reservation's owner or status, an unknown id included | RES-CREATE-7, RES-PATCH-7 |
-| 403 | `The reservation's owner does not have access to one or more of the devices being added` | an admin's or superadmin's PATCH of another user's `ACTIVE` or `PENDING` reservation, whose owner is a regular user, adds a device outside the owner's visibility | RES-PATCH-7 |
+| 403 | `The reservation's owner does not have access to one or more of the devices being added` | an admin's or superadmin's PATCH of another user's `ACTIVE` or `PENDING` reservation, whose owner is not an active admin or superadmin, adds a device outside the owner's visibility, an id no device has included; an admin's or superadmin's `PUT /{id}/fork/canvas` on such a reservation whose draft names a device not on the reservation and outside the owner's visibility | RES-PATCH-7, RES-FORK-4 |
 | 403 | `You do not have access to one or more requested devices` | `POST /availability` by a non-admin naming a device outside their visibility or an id no device has | RES-AVAIL-4 |
 | 403 | `Only admins can list all reservations` | `GET /?all=true` as a non-admin | RES-LIST-1 |
 | 403 | `Only the reservation owner or an admin may set its purpose category` | purpose-category PATCH by a third user | RES-PURPOSE-2 |
@@ -3056,7 +3072,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Failed to contact inventory service while checking the hypervisor of a dynamic template` | the hypervisor check of a dynamic request cannot be answered | RES-DYN-10 |
 | 503 | `Could not verify device visibility; reservations were not returned. Retry the request.` | non-admin calendar while the visibility lookup cannot be answered | RES-CAL-3 |
 | 503 | `Could not verify device visibility; availability was not checked. Retry the request.` | non-admin `POST /availability` while the visibility lookup cannot be answered | RES-AVAIL-4 |
-| 503 | `Could not verify the reservation owner's device access; the reservation was not changed. Retry the request.` | an admin's or superadmin's PATCH that adds a device to another user's reservation while the owner's role or visibility cannot be read | RES-PATCH-7 |
+| 503 | `Could not verify the reservation owner's device access; the reservation was not changed. Retry the request.` | an admin's or superadmin's PATCH that adds a device to another user's reservation, or `PUT /{id}/fork/canvas` whose draft names a device not on it, while the owner's role or visibility cannot be read | RES-PATCH-7, RES-FORK-4 |
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
@@ -3089,8 +3105,8 @@ the row's other failures unless the row says otherwise.
 
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
-| Out | auth | `GET /internal/admins` (internal token, 5 s) | on an admin's PATCH that adds devices to another user's reservation, whether the owner is an admin or superadmin (RES-PATCH-7) | Fail closed: 503 and nothing changed, a 200 that cannot be read and a missing internal token included (RES-PATCH-7) |
-| Out | inventory | `GET /device-groups/visible-devices` (caller's JWT) | non-admin visibility on create, PATCH, calendar; on an admin's PATCH that adds devices to another user's reservation whose owner is a regular user, the OWNER's visibility | Create and PATCH: the pre-check is skipped, and an invisible device is still refused through the batch fetch below (RES-CREATE-8, RES-PATCH-7). An admin's add for another owner: fail closed, 503 and nothing changed (RES-PATCH-7). Calendar: fail closed, 503 and no rows (RES-CAL-3) |
+| Out | auth | `GET /internal/admins` (internal token, 5 s) | on an admin's PATCH that adds devices to another user's reservation, or fork canvas PUT naming a device not on it, whether the owner is an active admin or superadmin (RES-PATCH-7, RES-FORK-4) | Fail closed: 503 and nothing changed, a 200 that cannot be read and a missing internal token included (RES-PATCH-7, RES-FORK-4) |
+| Out | inventory | `GET /device-groups/visible-devices` (caller's JWT) | non-admin visibility on create, PATCH, calendar; on an admin's PATCH that adds devices to another user's reservation, or fork canvas PUT naming a device not on it, whose owner is not an active admin or superadmin, the OWNER's visibility | Create and PATCH: the pre-check is skipped, and an invisible device is still refused through the batch fetch below (RES-CREATE-8, RES-PATCH-7). An admin's add or draft for another owner: fail closed, 503 and nothing changed (RES-PATCH-7, RES-FORK-4). Calendar: fail closed, 503 and no rows (RES-CAL-3) |
 | Out | inventory | `POST /devices/batch` (caller's JWT) | device existence, visibility, type, exclusivity, status on create and PATCH | Fail closed: 503 on create and on PATCH device changes, a 200 that cannot be read included (RES-CREATE-9, RES-PATCH-6); on a PATCH end-time extension every device is treated as exclusive |
 | Out | inventory | `GET /templates/{id}` (caller's JWT) | dynamic template check | Fail closed: 503, a 200 that cannot be read included (RES-DYN-1) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token) | the hypervisor of a dynamic template | 404: the booking is refused with 422. Anything else that is not a usable 200, a 200 that cannot be read included: fail closed, 503 (RES-DYN-10) |
@@ -3212,9 +3228,10 @@ than an integration test's bound.
 
 - An admin or superadmin may edit, release, and cancel any user's reservation (RES-PATCH-2,
   RES-RELEASE-2, RES-CANCEL-6, issue #2164) but may not read one they do not own by id
-  (RES-VIEW-2), and adds to a regular user's reservation only devices that user can see;
-  an owner who is an admin or superadmin sees every device (RES-PATCH-7). Recorded in [ROLES.md](../ROLES.md) (the reservations rows of the
-  endpoint matrix and the notes under it).
+  (RES-VIEW-2), and adds to another user's reservation, or to its fork's draft, only
+  devices that user can see; an owner who is an active admin or superadmin sees every
+  device (RES-PATCH-7, RES-FORK-4). Recorded in [ROLES.md](../ROLES.md) (the reservations
+  rows of the endpoint matrix and the notes under it).
 - The same refusal answers 422 on create and 400 on PATCH (missing device, mixed types,
   unavailable device, unreachable edges, canvas device not booked). ROLES.md records the
   split for the canvas membership refusal (section "Reservation Topology Fork"); the
