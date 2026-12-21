@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HERD — Self-Service Hardware Lab Automation</title>
+  <meta name="description" content="HERD turns chaotic physical hardware labs into self-service cloud environments—eliminating rack hoarding, cutting setup from days to minutes, and proving lab ROI." />
+
+  <!-- Favicon (place herd-logo.svg in the same folder or update path) -->
+  <link rel="icon" type="image/svg+xml" href="herd-logo.svg" />
+
+  <!-- Open Graph / Social Preview Tags (for LinkedIn, Slack, etc.) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="HERD — Stop Buying Hardware You Already Own" />
+  <meta property="og:description" content="Open-source hardware lab reservation and AI-assisted topology management. Cut setup from days to minutes and get hard data on lab ROI." />
+  <meta property="og:image" content="assets/og-image.png" />
+
+  <style>
+    /* =========================================
+       0. CUSTOM DISPLAY FONT (XIROD)
+       Place the extracted font in assets/fonts/
+       ========================================= */
+    @font-face {
+      font-family: "Xirod";
+      src: url("assets/fonts/Xirod.otf") format("opentype"),
+           url("assets/fonts/Xirod.ttf") format("truetype");
+      font-weight: normal;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    /* =========================================
+       1. THEME VARIABLES (FOREST DARK + LIGHT)
+       ========================================= */
+    :root {
+      --bg: #0c100d;             /* Deep forest night */
+      --bg-elevated: #141914;    /* Dark pine surface */
+      --bg-card: #191d17;        /* Subtle bark-tinted card */
+      --border: #332c24;         /* Warm umber / bark border */
+      --text: #eceae4;           /* Warm birch white */
+      --text-muted: #9e9c90;     /* Lichen gray-sage */
+      --accent: #68b865;         /* Crisp forest-signal green */
+      --accent-hover: #529c4f;
+      --accent-soft: rgba(104, 184, 101, 0.14);
+      --success: #c89b6e;        /* Antler tan / ochre */
+      --grid-line: rgba(200, 155, 110, 0.06);
+      --watermark-opacity: 0.035;
+      --radius: 4px;             /* Sharp industrial corners */
+      --font-display: "Xirod", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f5f2eb;             /* Warm parchment / birch */
+      --bg-elevated: #ffffff;
+      --bg-card: #ffffff;
+      --border: #d8cfc2;         /* Light bark border */
+      --text: #1c1915;           /* Deep espresso ink */
+      --text-muted: #5c554b;     /* Muted walnut */
+      --accent: #276738;         /* Deep pine green */
+      --accent-hover: #1d4f2a;
+      --accent-soft: rgba(39, 103, 56, 0.1);
+      --success: #8c5a2b;        /* Warm cedar brown */
+      --grid-line: rgba(92, 85, 75, 0.07);
+      --watermark-opacity: 0.04;
+    }
+
+    /* =========================================
+       2. BASE & LAYOUT
+       ========================================= */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      transition: background-color 0.2s ease, color 0.2s ease;
+      overflow-x: hidden;
+      position: relative;
+    }
+
+    /* Subtle fixed background watermark */
+    .bg-watermark {
+      position: fixed;
+      right: -8vw;
+      bottom: -10vh;
+      width: min(65vw, 760px);
+      height: auto;
+      color: var(--accent);
+      opacity: var(--watermark-opacity);
+      pointer-events: none;
+      user-select: none;
+      z-index: 0;
+    }
+
+    header, main, footer {
+      position: relative;
+      z-index: 1;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      letter-spacing: 0.05em;
+    }
+
+    /* Keep paragraphs readable at any screen width */
+    .hero p, .section-header p, .card p {
+      max-width: 62ch;
+    }
+
+    /* =========================================
+       3. NAVIGATION
+       ========================================= */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 68px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-display);
+      font-size: 1.15rem;
+      letter-spacing: 0.06em;
+    }
+
+    .brand svg {
+      width: 34px;
+      height: 34px;
+      color: var(--accent);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      font-size: 0.92rem;
+      color: var(--text-muted);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .theme-btn {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 10px;
+      border-radius: var(--radius);
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    .theme-btn:hover { border-color: var(--accent); }
+
+    /* =========================================
+       4. BUTTONS
+       ========================================= */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: var(--radius);
+      font-weight: 600;
+      font-size: 0.92rem;
+      transition: all 0.15s ease;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #09120a;
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      color: #ffffff;
+    }
+
+    [data-theme="light"] .btn-primary {
+      color: #ffffff;
+    }
+
+    .btn-secondary {
+      background: var(--bg-elevated);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .btn-secondary:hover { border-color: var(--accent); }
+
+    /* =========================================
+       5. HERO SECTION
+       ========================================= */
+    .hero {
+      padding: 84px 0 64px;
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 40px 40px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .hero-content {
+      max-width: 780px;
+      margin: 0 auto;
+      text-align: center;
+    }
+
+    .hero-content p {
+      margin-left: auto;
+      margin-right: auto;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: var(--radius);
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+      margin-bottom: 20px;
+    }
+
+    .hero h1 {
+      font-family: var(--font-display);
+      font-size: clamp(1.7rem, 3.6vw, 2.75rem);
+      line-height: 1.22;
+      letter-spacing: 0.02em;
+      margin-bottom: 22px;
+    }
+
+    .hero p {
+      font-size: 1.12rem;
+      color: var(--text-muted);
+      margin-bottom: 32px;
+    }
+
+    .hero-cta {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 52px;
+    }
+
+    .media-frame {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    }
+
+    .media-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      background: var(--border);
+    }
+
+    .media-placeholder {
+      aspect-ratio: 16 / 9;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 32px;
+      text-align: center;
+      color: var(--text-muted);
+      background: radial-gradient(circle at center, var(--accent-soft), transparent 70%);
+    }
+
+    .media-frame img, .media-frame video {
+      width: 100%;
+      display: block;
+    }
+
+    /* =========================================
+       6. SECTIONS & CARDS
+       ========================================= */
+    section { padding: 80px 0; }
+
+    .section-header {
+      max-width: 660px;
+      margin-bottom: 48px;
+    }
+
+    .section-header h2 {
+      font-size: clamp(1.75rem, 3vw, 2.3rem);
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+
+    .section-header p { color: var(--text-muted); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 24px;
+    }
+
+    .card {
+      background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+    }
+
+    .card-tag {
+      color: var(--accent);
+      margin-bottom: 12px;
+      display: block;
+    }
+
+    .card h3 {
+      font-size: 1.15rem;
+      margin-bottom: 10px;
+    }
+
+    .card p {
+      color: var(--text-muted);
+      font-size: 0.95rem;
+    }
+
+    /* =========================================
+       7. DEMO WORKFLOW STEPS
+       ========================================= */
+    .demo-section {
+      background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .steps-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 16px;
+      margin-top: 28px;
+    }
+
+    .step-pill {
+      padding: 16px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .step-pill strong {
+      display: block;
+      margin-top: 6px;
+      font-size: 0.95rem;
+    }
+
+    /* =========================================
+       8. TRUST / SPECS BAR
+       ========================================= */
+    .trust-bar {
+      padding: 40px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .trust-grid {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 20px;
+      color: var(--text-muted);
+    }
+
+    .trust-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .trust-item span {
+      color: var(--success);
+      font-weight: 700;
+    }
+
+    /* =========================================
+       9. PRICING / COMMERCIAL TIERS
+       ========================================= */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 24px;
+    }
+
+    .tier-card {
+      background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 36px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .tier-card.featured {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent-soft);
+    }
+
+    .tier-price {
+      font-size: 2rem;
+      font-weight: 700;
+      margin: 12px 0 20px;
+    }
+
+    .tier-list {
+      list-style: none;
+      margin-bottom: 32px;
+      color: var(--text-muted);
+    }
+
+    .tier-list li {
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.95rem;
+    }
+    .tier-list li:last-child { border-bottom: none; }
+
+    /* =========================================
+       10. CONTACT SECTION
+       ========================================= */
+    .contact-section {
+      background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+      border-top: 1px solid var(--border);
+    }
+
+    .contact-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+      background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .contact-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-2px);
+    }
+
+    .contact-value {
+      font-size: 1.15rem;
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    .contact-arrow {
+      color: var(--accent);
+      margin-top: 4px;
+    }
+
+    /* =========================================
+       11. FOOTER
+       ========================================= */
+    footer {
+      padding: 48px 0;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a:hover {
+      color: var(--text);
+    }
+
+    .footer-brand {
+      font-family: var(--font-display);
+      letter-spacing: 0.05em;
+      color: var(--text);
+    }
+
+    /* =========================================
+       12. RESPONSIVE: PHONES -> ULTRAWIDE
+       ========================================= */
+    @media (max-width: 768px) {
+      .nav-links { display: none; }
+    }
+
+    /* Phones (< 640px) */
+    @media (max-width: 640px) {
+      .container { padding: 0 16px; }
+      section { padding: 52px 0; }
+      .hero { padding: 48px 0 40px; }
+      .hero-cta { flex-direction: column; }
+      .hero-cta .btn { width: 100%; }
+      .nav-actions .btn-primary { display: none; }
+      .trust-grid { flex-direction: column; gap: 12px; }
+      .tier-card { padding: 24px; }
+      .bg-watermark { width: 110vw; right: -25vw; bottom: -5vh; }
+    }
+
+    /* Large Desktop & Ultrawide (1440px+) */
+    @media (min-width: 1440px) {
+      .container {
+        max-width: 1400px;
+      }
+
+      .hero-grid {
+        display: grid;
+        grid-template-columns: 1fr 1.35fr;
+        align-items: center;
+        gap: 56px;
+      }
+
+      .hero-content {
+        text-align: left;
+        margin: 0;
+      }
+
+      .hero-content p {
+        margin-left: 0;
+      }
+
+      .hero-cta {
+        justify-content: flex-start;
+        margin-bottom: 0;
+      }
+
+      .demo-grid {
+        display: grid;
+        grid-template-columns: 1.6fr 1fr;
+        align-items: start;
+        gap: 32px;
+      }
+
+      .steps-row {
+        grid-template-columns: 1fr;
+        margin-top: 0;
+      }
+    }
+
+    /* Super-Ultrawide (21:9 & 32:9, 2100px+) */
+    @media (min-width: 2100px) {
+      .container {
+        max-width: 1720px;
+        border-left: 1px solid var(--border);
+        border-right: 1px solid var(--border);
+        padding: 0 56px;
+      }
+
+      header .container,
+      footer .container {
+        border: none;
+      }
+
+      .hero-grid {
+        grid-template-columns: 1fr 1.55fr;
+        gap: 72px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- SUBTLE BACKGROUND STAG WATERMARK -->
+  <svg class="bg-watermark" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">
+    <path d="M25 25 L15 15 L15 4 L20 4 L20 13 L28 21 L28 25 Z" />
+    <path d="M13 17 L5 9 L5 4 L9 4 L9 7 L13 11 Z" />
+    <path d="M39 25 L49 15 L49 4 L44 4 L44 13 L36 21 L36 25 Z" />
+    <path d="M51 17 L59 9 L59 4 L55 4 L55 7 L51 11 Z" />
+    <path d="M18 28 L8 24 L8 30 L15 33 Z" />
+    <path d="M46 28 L56 24 L56 30 L49 33 Z" />
+    <path d="M30 28 L20 28 L16 34 L26 54 L30 54 Z" />
+    <path d="M34 28 L44 28 L48 34 L38 54 L34 54 Z" />
+    <polygon points="32,51 35,56 32,61 29,56" />
+  </svg>
+
+  <!-- ================= HEADER ================= -->
+  <header>
+    <div class="container nav-inner">
+      <a href="#" class="brand">
+        <!-- BRUTALIST tDR-STYLE STAG SVG LOGO -->
+        <svg viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">
+          <path d="M25 25 L15 15 L15 4 L20 4 L20 13 L28 21 L28 25 Z" />
+          <path d="M13 17 L5 9 L5 4 L9 4 L9 7 L13 11 Z" />
+          <path d="M39 25 L49 15 L49 4 L44 4 L44 13 L36 21 L36 25 Z" />
+          <path d="M51 17 L59 9 L59 4 L55 4 L55 7 L51 11 Z" />
+          <path d="M18 28 L8 24 L8 30 L15 33 Z" />
+          <path d="M46 28 L56 24 L56 30 L49 33 Z" />
+          <path d="M30 28 L20 28 L16 34 L26 54 L30 54 Z" />
+          <path d="M34 28 L44 28 L48 34 L38 54 L34 54 Z" />
+          <polygon points="32,51 35,56 32,61 29,56" />
+        </svg>
+        <span>HERD</span>
+      </a>
+
+      <nav class="nav-links">
+        <a href="#features">Why HERD</a>
+        <a href="#demo">60s Demo</a>
+        <a href="#pricing">Pilot / POC</a>
+        <a href="#contact">Contact</a>
+        <a href="https://github.com/vendrabuck/HERD" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="theme-btn" id="themeToggle" aria-label="Toggle dark or light mode">☀ / ☾</button>
+        <a href="mailto:vendrabuck@gmail.com?subject=HERD%2030-Min%20POC%20Call" class="btn btn-primary">Book 30-Min Call</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= 1. HERO ================= -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-content">
+            <span class="eyebrow mono">OPEN-SOURCE HARDWARE LAB AUTOMATION</span>
+            <h1>Stop buying hardware you already own.</h1>
+            <p>
+              HERD turns chaotic physical hardware labs into self-service cloud environments—eliminating
+              rack hoarding, cutting bug-reproduction setup from days to minutes, and giving Finance hard data on lab ROI.
+            </p>
+            <div class="hero-cta">
+              <a href="mailto:vendrabuck@gmail.com?subject=HERD%2030-Min%20POC%20Call" class="btn btn-primary">Book a 30-Min POC Call</a>
+              <a href="https://github.com/vendrabuck/HERD" target="_blank" rel="noopener" class="btn btn-secondary">View on GitHub</a>
+            </div>
+          </div>
+
+          <!-- HERO VISUAL: TOPOLOGY EDITOR SCREENSHOT -->
+          <div class="media-frame">
+            <div class="media-bar mono">
+              <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+              <span style="margin-left: 8px;">herd.local / topologies / spine-leaf-lab</span>
+            </div>
+            <!-- REPLACE: Swap this placeholder div for: <img src="assets/editor.png" alt="HERD Topology Editor" /> -->
+            <div class="media-placeholder">
+              <p class="mono" style="color: var(--accent); margin-bottom: 8px;">[ HERO SCREENSHOT PLACEHOLDER ]</p>
+              <p>Drop in <code>docs/manual/assets/shots/user-topology/editor.png</code> from the HERD repo.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 2. PROBLEM VS SOLUTION ================= -->
+    <section id="features">
+      <div class="container">
+        <div class="section-header">
+          <h2>Built lab-first, not bolted onto a ticketing queue.</h2>
+          <p>Spreadsheets and calendars only record who asked first. HERD models your live inventory, physical cabling, and reservations in one place.</p>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-tag mono">01 // ZERO HOARDING</span>
+            <h3>Self-Service Without Tribal Knowledge</h3>
+            <p>Engineers see real-time device availability and exact release times for busy gear—ending the habit of holding idle racks "just in case."</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag mono">02 // AI-TO-CABLING</span>
+            <h3>Plain-English to Wired Topology</h3>
+            <p>Describe a test setup or upload a customer support PDF. HERD maps it against live inventory and your physical cabling graph, then books and configures it in one click.</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag mono">03 // CAPEX PROOF</span>
+            <h3>Defensible Lab Budgets</h3>
+            <p>Export utilization reports by user, team, device, and topology type as CSV. Know what is actually being used before approving the next $500k hardware order.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 3. 60-SECOND DEMO ================= -->
+    <section id="demo" class="demo-section">
+      <div class="container">
+        <div class="section-header">
+          <h2>From support ticket to booked lab in 60 seconds.</h2>
+          <p>No walking into the server room with patch cables. No chasing down rack owners on Slack.</p>
+        </div>
+
+        <div class="demo-grid">
+          <div class="media-frame">
+            <!-- REPLACE: Swap this placeholder div for: <video controls autoplay muted loop playsinline src="assets/demo.mp4"></video> -->
+            <div class="media-placeholder">
+              <p class="mono" style="color: var(--accent); margin-bottom: 8px;">[ 60-SECOND WORKFLOW VIDEO PLACEHOLDER ]</p>
+              <p>Embed a silent looping MP4 or narrated clip: Upload PDF &rarr; Ghost Nodes &rarr; Accept &amp; Book &rarr; Export CSV.</p>
+            </div>
+          </div>
+
+          <div class="steps-row">
+            <div class="step-pill">
+              <span class="mono" style="color: var(--accent);">STEP 01</span>
+              <strong>Describe or upload spec</strong>
+            </div>
+            <div class="step-pill">
+              <span class="mono" style="color: var(--accent);">STEP 02</span>
+              <strong>Review AI ghost nodes</strong>
+            </div>
+            <div class="step-pill">
+              <span class="mono" style="color: var(--accent);">STEP 03</span>
+              <strong>Atomic book &amp; L1–L3 push</strong>
+            </div>
+            <div class="step-pill">
+              <span class="mono" style="color: var(--accent);">STEP 04</span>
+              <strong>Track &amp; export ROI</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 4. TRUST BAR ================= -->
+    <div class="trust-bar">
+      <div class="container trust-grid mono">
+        <div class="trust-item"><span>✓</span> Self-Hosted (Docker Compose)</div>
+        <div class="trust-item"><span>✓</span> LDAP / Active Directory / OIDC</div>
+        <div class="trust-item"><span>✓</span> Apache 2.0 Open Source</div>
+        <div class="trust-item"><span>✓</span> Local LLMs (Ollama) or Anthropic</div>
+        <div class="trust-item"><span>✓</span> 66,000+ Automated Tests</div>
+      </div>
+    </div>
+
+    <!-- ================= 5. COMMERCIAL TIERS ================= -->
+    <section id="pricing">
+      <div class="container">
+        <div class="section-header">
+          <h2>Start free. Prove it in a 6-month POC.</h2>
+          <p>Run the full open-source platform yourself, or scope a 6-month pilot to migrate your lab and keep drivers aligned with your OS releases.</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="tier-card">
+            <div>
+              <span class="mono" style="color: var(--text-muted);">COMMUNITY</span>
+              <div class="tier-price">Free <span class="mono" style="font-size: 0.9rem; color: var(--text-muted);">/ Apache 2.0</span></div>
+              <ul class="tier-list">
+                <li>Full 12-service stack via Docker Compose</li>
+                <li>AI topology planning (Anthropic or local Ollama)</li>
+                <li>Conflict-aware booking &amp; CSV utilization reporting</li>
+                <li>LDAP, Active Directory, and OIDC authentication</li>
+              </ul>
+            </div>
+            <a href="https://github.com/vendrabuck/HERD" target="_blank" rel="noopener" class="btn btn-secondary">Deploy from GitHub</a>
+          </div>
+
+          <div class="tier-card featured">
+            <div>
+              <span class="mono" style="color: var(--accent);">ENTERPRISE &amp; 6-MONTH POC</span>
+              <div class="tier-price">Custom <span class="mono" style="font-size: 0.9rem; color: var(--text-muted);">/ 6-Month Pilot (POC)</span></div>
+              <ul class="tier-list">
+                <li>Guided on-prem deployment &amp; security review</li>
+                <li>Legacy spreadsheet &amp; cabling graph migration</li>
+                <li>Custom driver development for your lab gear</li>
+                <li>Dedicated support for drivers and OS releases</li>
+              </ul>
+            </div>
+            <a href="mailto:vendrabuck@gmail.com?subject=HERD%206-Month%20POC%20Call" class="btn btn-primary">Book a 30-Min POC Call</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 6. CONTACT ================= -->
+    <section id="contact" class="contact-section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Get in touch.</h2>
+          <p>Questions about deploying HERD, custom hardware drivers, or scoping a 6-month lab POC? Reach out directly.</p>
+        </div>
+
+        <div class="grid-2">
+          <a href="mailto:vendrabuck@gmail.com?subject=HERD%20Inquiry" class="contact-card">
+            <div>
+              <span class="card-tag mono">01 // EMAIL</span>
+              <div class="contact-value">vendrabuck@gmail.com</div>
+            </div>
+            <span class="mono contact-arrow">SEND EMAIL &rarr;</span>
+          </a>
+
+          <a href="https://www.linkedin.com/in/lane-nelms/" target="_blank" rel="noopener" class="contact-card">
+            <div>
+              <span class="card-tag mono">02 // LINKEDIN</span>
+              <div class="contact-value">Lane Nelms</div>
+            </div>
+            <span class="mono contact-arrow">VIEW PROFILE &rarr;</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ================= FOOTER ================= -->
+  <footer>
+    <div class="container footer-inner">
+      <div>
+        <strong class="footer-brand">HERD</strong> — Hardware Environment Replication and Deployment. Apache 2.0 License.
+      </div>
+      <div class="footer-links">
+        <a href="mailto:vendrabuck@gmail.com">Email</a>
+        <a href="https://www.linkedin.com/in/lane-nelms/" target="_blank" rel="noopener">LinkedIn</a>
+        <a href="https://github.com/vendrabuck/HERD" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- TINY THEME TOGGLE SCRIPT -->
+  <script>
+    const btn = document.getElementById('themeToggle');
+    const root = document.documentElement;
+    btn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+    });
+  </script>
+
+</body>
+</html>

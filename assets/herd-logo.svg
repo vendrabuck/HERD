@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="#68b865">
+  <path d="M25 25 L15 15 L15 4 L20 4 L20 13 L28 21 L28 25 Z" />
+  <path d="M13 17 L5 9 L5 4 L9 4 L9 7 L13 11 Z" />
+  <path d="M39 25 L49 15 L49 4 L44 4 L44 13 L36 21 L36 25 Z" />
+  <path d="M51 17 L59 9 L59 4 L55 4 L55 7 L51 11 Z" />
+  <path d="M18 28 L8 24 L8 30 L15 33 Z" />
+  <path d="M46 28 L56 24 L56 30 L49 33 Z" />
+  <path d="M30 28 L20 28 L16 34 L26 54 L30 54 Z" />
+  <path d="M34 28 L44 28 L48 34 L38 54 L34 54 Z" />
+  <polygon points="32,51 35,56 32,61 29,56" />
+</svg>
