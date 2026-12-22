@@ -18,11 +18,12 @@ What this pins:
 - A deep fixture is reported in the setup phase, deep code run when a test module is
   imported in the collection phase, and deep code run when the suite's conftest.py is
   imported at the session's start, before pytest is configured.
-- Deep recursion of a coroutine, of a generator, through a C function that calls back
-  (`sorted`'s key), in a finalizer, in a thread the `threading` module did not start,
-  and after a `gc.enable()` inside a `collector_off()` block is reported; a test 700
-  frames deep, one deeper than the default limit under a raised one, and one deep in C
-  only (`json.dumps`) are not.
+- Deep recursion of a coroutine, of a generator, of generators only resumed there
+  (started inside a `collector_off()` block, resumed outside it), through a C function
+  that calls back (`sorted`'s key), in a finalizer, in a thread the `threading` module
+  did not start, and after a `gc.enable()` inside a `collector_off()` block is
+  reported; a test 700 frames deep, one deeper than the default limit under a raised
+  one, and one deep in C only (`json.dumps`) are not.
 - A shallow suite exits 0 and reports nothing.
 - The margin: a test that stops 200 frames under the limit is not reported at the
   default margin of 150 and is reported with `--recursion-census-margin 250`.
@@ -247,6 +248,21 @@ def test_generator():
     list(generator_down())
 
 
+def chain(length):
+    if length:
+        yield from chain(length - 1)
+    else:
+        yield
+        yield
+
+
+def test_only_resumed():
+    generators = chain(sys.getrecursionlimit() - _frames() - 50)
+    with collector_off():
+        next(generators)
+    next(generators)
+
+
 def key_down(_):
     try:
         sorted([1], key=key_down)
@@ -310,12 +326,13 @@ def test_honest_deep_in_c_only():
 """
     result = _census(tmp_path, {"test_kinds.py": _HELPERS + body})
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "9 passed" in result.stdout
+    assert "10 passed" in result.stdout
     assert sorted(line.split(" ", 1)[0] for line in _counted(result)) == [
         "test_kinds.py::test_coroutine",
         "test_kinds.py::test_enabled_inside_the_block",
         "test_kinds.py::test_finalizer",
         "test_kinds.py::test_generator",
+        "test_kinds.py::test_only_resumed",
         "test_kinds.py::test_raw_thread",
         "test_kinds.py::test_through_a_c_function",
     ]
