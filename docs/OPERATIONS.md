@@ -218,8 +218,76 @@ tab lists for that port; remove the port from any VLAN that no listed row names,
 the switch's own CLI. The `execution_runs` history narrows the search: a
 `remove_from_vlan` run that ended `FAILED` for a port that later has a successful
 `add_to_vlan` run is such a case. From this release on, a failed removal keeps its own
-row on its VLAN allocation beside the port's new row until the retry removes it, and
-the Wiring tab then shows both rows for the port.
+row on its VLAN allocation until the retry removes it. A later join of the port on
+another allocation records a row of its own beside it, and the Wiring tab then shows
+both rows for the port; a join on the same allocation, which stays assigned while the
+removal is owed (next section), takes the row back.
+
+### VLAN numbers held by a removal that is still owed
+
+A VLAN allocation stays assigned while a membership row still owes the removal of its
+port from the allocation's number: a row that is `FAILED` and intended `RELEASED` (a
+failed leave, a failed teardown removal, a lost join's undo that failed). The release of
+the allocation waits for that removal to succeed or be settled, and allocation does not
+assign the number to another reservation in the same cabling component meanwhile. What
+an operator sees while a number is held:
+
+- The reservation's Wiring tab (and `GET /api/reservations/{id}/wiring-status`) lists
+  the row under "L2 VLAN memberships": `FAILED`, intended `RELEASED`, with its VLAN
+  number, attempts, and last error.
+- The execution log has one INFO line with action `vlan_release_held_for_owed_removal`
+  and the `vlan_assignment_id` each time a pass reaches the allocation and keeps it
+  (the retry tick logs it again on each tick that drives the row and fails).
+- From an hour after the reservation ended, the retry tick's `wiring_frozen_unsettled`
+  WARNING line counts it, the row in `l2_rows` and the allocation in
+  `l2_allocation_rows`, and repeats at most once an hour while nothing changes
+  (`docs/TROUBLESHOOTING.md`).
+
+What frees the number: the retry tick's or a manual retry's removal succeeding (the row
+is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it); a
+settlement with no driver call when another reservation's membership holds the port; on
+an ended reservation, the admin re-drive for a row pinned by a broken driver package or
+a missing template
+(`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`); and, on a live
+reservation, a fork save that puts the port back, whose join takes the same row back on
+the same allocation. What does not: a row whose attempts reached
+`WIRING_RETRY_MAX_ATTEMPTS`, which the tick no longer drives, and a row with a pinned
+reason. The number stays held for those until someone acts. When the switch answers
+again, run the manual retry: "Retry failed" in the Wiring tab of an active reservation,
+or `POST /api/reservations/{id}/wiring/retry` as the owner or an admin for an active or
+ended one. For a broken driver package or a missing template, fix it and, once the
+reservation has ended, run the admin re-drive. For a switch that no longer exists,
+nothing in HERD frees the number yet (tracked as issue #2177).
+
+Allocation refuses only when every number from 2 to 4094 in the component is in use or
+held, so a few held numbers do not stop new reservations. When it does refuse, the fork
+save itself is answered as usual, its event is dead-lettered with
+`No free VLAN IDs in fabric ...`, and the Wiring tab's applied fork version stays at the
+earlier save.
+
+After upgrading past this change, numbers released by an earlier release while a row
+still owed a removal from them are held from the first start: the allocation step counts
+them as in use. Nothing is changed in the stored rows and the upgrade itself drives no
+removal; the retry tick goes on driving the rows below the attempts cap, as before. A
+number that was already assigned again before the upgrade stays assigned. To list those
+rows, run against the stack's database (for example
+`docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`):
+
+```sql
+SELECT p.reservation_id, p.switch_device_id, p.port, v.vlan_id, p.attempts, p.last_error
+FROM execution.l2_port_assignments AS p
+JOIN execution.vlan_assignments AS v ON v.id = p.vlan_assignment_id
+WHERE p.status = 'FAILED'
+  AND p.intended = 'RELEASED'
+  AND v.status = 'RELEASED'
+ORDER BY p.reservation_id, p.switch_device_id, p.port;
+```
+
+For each reservation it lists, run the manual retry once the switch answers, as above.
+The retry removes the port from the number and settles the row, and the row then no
+longer holds the number. Run the query again to confirm: a settled row is not listed. Do
+not set an allocation back to `ACTIVE` by hand: allocation status moves only from
+`ACTIVE` to `RELEASED`, and the number may already be assigned to another allocation.
 
 ## Remote access to NATS and Postgres
 
