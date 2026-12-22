@@ -305,13 +305,13 @@ def named_by_a_failed_membership():
       (record_l2_failed, one live row per key), so when the join fails, the pending join
       is the only record of the removal that was owed.
 
-    What ends the hold is the row leaving FAILED or leaving this allocation: the removal
-    succeeds or is settled (RELEASED), a join of the port is recorded ACTIVE (the
-    allocation then has a member), or, for a pending join, the port's next join resolves
-    another allocation of the reservation and takes the row there. A pending join that
-    the retry or a fork save finds no longer intended, or that the terminal teardown
-    meets, becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6), and that
-    removal then ends the hold.
+    What ends the hold is the row leaving FAILED: the removal succeeds or is settled
+    (RELEASED), or a join of the port is recorded ACTIVE (the allocation then has a
+    member). A pending join that the retry or a fork save finds no longer intended, that
+    the terminal teardown meets, or whose port joins on another allocation of the
+    reservation becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6,
+    WIRE-LEDGER-3), and that removal then ends the hold. No writer moves a FAILED row off
+    an ACTIVE allocation.
 
     The retry tick drives no row at the attempts cap or with a pinned reason, and no
     pending join of an ended reservation. The allocation is then kept until something
