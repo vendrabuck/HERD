@@ -410,13 +410,14 @@ async def test_start_background_run_reaps_inside_the_slot_and_survives_a_failure
         calls["lock_held"].append(ldap_sync_service._sync_lock.locked())
         raise RuntimeError("reaper exploded")
 
-    async def fake_background(run_id, lock_conn):
+    async def fake_background(run_id, slot):
         # Stands in for the real reconcile pass, which is not what this test
         # is about, but keeps its ONE side effect that matters here: the
-        # background half owns both locks from the moment it is scheduled
-        # and must release them, or every later test sees a busy slot.
+        # background half takes the slot over and must release it, or every
+        # later test sees a busy slot.
+        slot.hand_off()
         scheduled.append(run_id)
-        await ldap_sync_service._release_sync_locks(lock_conn)
+        await slot.release()
 
     monkeypatch.setattr(ldap_sync_service, "reap_stale_running_runs", boom)
     monkeypatch.setattr(ldap_sync_service, "_run_in_background", fake_background)
