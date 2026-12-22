@@ -40,8 +40,10 @@ What it pins:
   path whose service name is a variable (a `for svc in $(SERVICES)` loop, the
   generated `test-<svc>` and `coverage-<svc>` targets) stands for every service in
   the Makefile's `SERVICES` list, and fails when those services' decisions differ.
-  The Makefile's own `test` and `coverage` loops are not seen (since issue #1742 each
-  runs as the quoted script of a shell under scripts/run_bounded.py; see Limits):
+  The Makefile's own `test`, `coverage`, and `recursion-census` loops are not seen
+  (each runs as the quoted script of a shell under scripts/run_bounded.py, issue #1742;
+  see Limits): tests/unit/test_suite_bound_wiring.py pins that the census runs the unit
+  suites in file order (`-p no:randomly`, issue #2036), so its report repeats;
   tests/unit/test_suite_bound_wiring.py pins that the `test` loop runs each
   `test-<svc>` target's command, and tests/unit/test_gate_summary.py that `make
   coverage` starts every suite `coverage-parallel` starts with the same arguments.

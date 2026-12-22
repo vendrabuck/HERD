@@ -60,6 +60,7 @@ from app.services.extractor import (
     render_file_context,
 )
 from herd_common.bounded_tar import MAX_TAR_READ_BYTES
+from herd_common.collector_off import collector_off
 
 from tests._tgz_helpers import read_both_ways as _extract_tgz
 from tests._tgz_helpers import read_in_child, run
@@ -921,7 +922,9 @@ def test_tgz_flood_of_pax_headers_is_refused_at_the_byte_ceiling(stream_reached)
 # itself for the header that follows it, three frames a header on CPython 3.12. With
 # the default limit of 1000 frames the smallest run that raised RecursionError was 328
 # from a script and 327 from a worker thread. RecursionError is not a tarfile.TarError:
-# before it was caught, a 1.8 KB upload of 400 such headers was an unhandled 500.
+# before it was caught, a 1.8 KB upload of 400 such headers was an unhandled 500. The
+# in-process walk of such a run reaches the limit in the pytest process, so it runs
+# inside `collector_off()` (issue #2036).
 
 UNREADABLE_BY_RECURSION = "Failed to read tgz archive (RecursionError)"
 
@@ -973,7 +976,7 @@ def test_tgz_run_of_consecutive_headers_that_recurses_is_an_extraction_error(
     data = gzip.compress(lead + record * run + _NOTES_MEMBER_AND_END)
     assert len(data) < 8 * 1024
 
-    with pytest.raises(ExtractionError) as exc:
+    with collector_off(), pytest.raises(ExtractionError) as exc:
         _walk(data, _default_budget())
 
     assert str(exc.value) == UNREADABLE_BY_RECURSION

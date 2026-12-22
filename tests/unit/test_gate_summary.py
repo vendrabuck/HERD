@@ -5660,6 +5660,7 @@ def log(line):
 log("start " + suite + " " + " ".join(sys.argv[1:]))
 with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
     log("parent " + suite + " " + f.read().replace(b"\0", b" ").decode(errors="replace"))
+log("pythonpath " + suite + " " + os.environ.get("PYTHONPATH", ""))
 print("=" * 20 + " test session starts " + "=" * 20, flush=True)
 for n in range(3):
     print(f"{suite} line {n}", flush=True)
@@ -6080,6 +6081,32 @@ def test_a_failing_suite_ends_the_loop_with_its_status(processes, target, shell)
 
 
 @_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+@pytest.mark.parametrize("failing", ["services/acl", "infra/ai-mock", ""])
+def test_the_recursion_census_goes_on_past_a_failing_suite_and_fails(processes, shell, failing):
+    # `make recursion-census` (issue #2036) is a check only if it fails when a suite
+    # does: unlike the loops above it goes on to the last suite, names the failing one
+    # with its status, and then fails, whether that suite was the last or not. With no
+    # failing suite it exits 0.
+    run = _GatePhase(
+        processes,
+        shell,
+        target="recursion-census",
+        fail=failing,
+        env={"SUITE_FAIL_STATUS": "5"},
+    )
+    status, text = run.run.wait(), run.run.text()
+    assert sorted(run.suites("end")) == sorted(_SUITES), run.steps()
+    shown = {s: "passed" for s in {*_SUITES, "tests/unit"} - {"."}}
+    if failing:
+        shown[failing] = "FAILED (exit 5)"
+    summed = text.split("recursion census covered these suites:\n", 1)[1]
+    assert dict(re.findall(r"^  (\S+): (.+), \d+ s$", summed, re.M)) == shown, text
+    ended = re.findall(r"^make: \*\*\* \[Makefile:\d+: recursion-census\] (.+)$", text, re.M)
+    assert (status, ended) == ((2, ["Error 1"]) if failing else (0, [])), text
+
+
+@_needs_make
 @pytest.mark.parametrize("target", ["test", "coverage"])
 def test_ctrl_c_stops_the_loop_s_suite_and_leaves_nothing(processes, target):
     # A SIGINT to make's whole process group, as Ctrl-C in a terminal sends: the loop's
@@ -6134,3 +6161,18 @@ def test_a_checkout_path_with_a_space_and_a_quote_runs_every_suite(processes, ta
     parents = [s for s in run.steps() if s.startswith("parent ")]
     script = f"python3 -I {copy}/scripts/run_bounded.py "
     assert len(parents) == len(expected) and all(script in s for s in parents), parents
+
+
+@_needs_make
+@pytest.mark.parametrize("shell", _SHELLS)
+def test_the_recursion_census_finds_its_plugin_in_any_checkout_path(processes, shell):
+    # The census's suites load the plugin from the checkout's scripts/ on PYTHONPATH,
+    # ahead of what the caller has there: a space, a quote, or a `$` in the checkout's
+    # path must reach them as written.
+    copy = _checkout_copy(processes, "it's a $HOME checkout")
+    run = _GatePhase(
+        processes, shell, target="recursion-census", repo=copy, env={"PYTHONPATH": "/callers/own"}
+    )
+    assert run.run.wait() == 0, run.run.text()
+    paths = [s.split(" ", 2)[2] for s in run.steps() if s.startswith("pythonpath ")]
+    assert paths == [f"{copy}/scripts:/callers/own"] * len(_SUITES), run.steps()
