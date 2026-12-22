@@ -642,10 +642,16 @@ async def test_two_stamp_writers_leave_the_higher_version(sessions, row, first, 
 
 # --- a lost lock, a small pool, the lock session's end (issue #2115) -------------------
 
+# The backends holding the session lock on :key: session_lock_held's predicate
+# (herd_common.advisory_lock), for any backend rather than this one.
 _LOCK_HOLDER = """
-    SELECT l.pid FROM pg_locks l
-    WHERE l.locktype = 'advisory' AND l.granted
-      AND l.objid = (hashtext(:key)::bigint & 4294967295)::oid
+    SELECT l.pid
+    FROM pg_locks AS l, (SELECT hashtext(:key)::bigint AS k) AS h
+    WHERE l.locktype = 'advisory'
+      AND l.granted
+      AND l.objsubid = 1
+      AND l.classid::bigint = ((h.k >> 32) & 4294967295)
+      AND l.objid::bigint = (h.k & 4294967295)
 """
 
 

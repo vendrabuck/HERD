@@ -5932,6 +5932,11 @@ _WIRING_PASS_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.W
 # herd_common.advisory_lock), shared by every replica.
 WIRING_PASS_LOCK_PREFIX = "herd-execution-wiring-pass:"
 
+# The bound on one held read of `WiringPassSlot.ensure_held` (issue #2115): a read with
+# no answer within it is cut off and counted as a lost lock, like a read that raises, so
+# a pass whose database stopped answering stops instead of waiting on the network.
+WIRING_PASS_HELD_READ_DEADLINE_SECONDS = 5
+
 
 def _pass_slot_key(reservation_id) -> str:
     """The canonical text of `reservation_id` (lower case, hyphenated) that both locks
@@ -5981,15 +5986,19 @@ class WiringPassSlot:
 
     async def ensure_held(self, reservation_id, step: str) -> None:
         """Raise WiringPassLockLost unless this pass still holds its slot: the lock
-        connection's backend still holds the advisory lock (`session_lock_held`; a read
-        that raises, a gone backend, counts as lost). No SQL when no lock connection
-        was needed (a database that is not Postgres)."""
+        connection's backend still holds the advisory lock (`session_lock_held`). A read
+        that raises (a gone backend) counts as lost, and so does one with no answer
+        within WIRING_PASS_HELD_READ_DEADLINE_SECONDS (logged as TimeoutError); a
+        cancellation from outside passes through unchanged, since `asyncio.timeout`
+        turns into TimeoutError only the cancellation its own deadline made. No SQL
+        when no lock connection was needed (a database that is not Postgres)."""
         if not self.held:
             raise WiringPassLockLost(step)
         if self._conn is None:
             return
         try:
-            held = await session_lock_held(self._conn, self._key)
+            async with asyncio.timeout(WIRING_PASS_HELD_READ_DEADLINE_SECONDS):
+                held = await session_lock_held(self._conn, self._key)
             error_class = None
         except Exception as exc:
             held, error_class = False, type(exc).__name__

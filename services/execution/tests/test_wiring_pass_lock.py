@@ -15,7 +15,9 @@ form its id arrives in; the lock takes no connection of the service's pool.
   right before its stamp, in that order, on both the full-reconcile and the carried-
   delta path; a loss found at any of them stops the pass there, with no later layer
   run and no stamp. `ensure_held` itself: held, not held, a read that raises (a gone
-  backend), a slot that was never held.
+  backend), a read with no answer within its bound (counted lost, and inside the pass
+  nothing is driven or stamped after it), a cancellation from outside during the read
+  (still a cancellation), a slot that was never held.
 - What a loss does upstream: the consumer naks the event; the sweep counts it failed.
 
 The live-Postgres half (a terminated lock backend, a 2 + 0 pool, the close and the
@@ -24,6 +26,7 @@ invalidate) is in `test_wiring_lag_sweep_live_pg.py`.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -295,6 +298,115 @@ async def test_ensure_held_counts_a_read_that_raises_as_lost_and_logs_its_class_
     [record] = caplog.records
     assert (record.step, record.error_class) == ("stamp", "ConnectionError")
     assert "secret" not in caplog.text
+
+
+def _read_that_never_answers(started: asyncio.Event):
+    """A held read that waits forever (a database that stopped answering)."""
+
+    async def _read(conn, key):
+        started.set()
+        await asyncio.Event().wait()
+
+    return _read
+
+
+async def test_ensure_held_counts_a_read_with_no_answer_within_its_bound_as_lost(caplog):
+    """The bound is 5 seconds; here it is shortened so no test waits for it. The outer
+    10 second timeout only stops a hang: without the bound the read never ends."""
+    assert nats_consumer.WIRING_PASS_HELD_READ_DEADLINE_SECONDS == 5
+    started = asyncio.Event()
+    with (
+        patch.object(nats_consumer, "WIRING_PASS_HELD_READ_DEADLINE_SECONDS", 0.05),
+        patch.object(nats_consumer, "session_lock_held", new=_read_that_never_answers(started)),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+        pytest.raises(WiringPassLockLost, match="^l3$"),
+    ):
+        async with asyncio.timeout(10):
+            await WiringPassSlot(True, "conn", "key").ensure_held(CANONICAL, "l3")
+    assert started.is_set()
+    [record] = caplog.records
+    assert (record.action, record.step, record.error_class) == (
+        "wiring_pass_lock_lost",
+        "l3",
+        "TimeoutError",
+    )
+
+
+async def test_a_cancellation_from_outside_during_the_held_read_stays_a_cancellation(caplog):
+    """The bound turns only its own deadline into a loss: a pass cancelled while its
+    read waits (a shutdown) is cancelled, not counted lost, and logs nothing."""
+    started = asyncio.Event()
+    with (
+        patch.object(nats_consumer, "session_lock_held", new=_read_that_never_answers(started)),
+        caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"),
+    ):
+        task = asyncio.create_task(WiringPassSlot(True, "conn", "key").ensure_held(CANONICAL, "l1"))
+        async with asyncio.timeout(10):
+            await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert task.cancelled()
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("carried", [False, True], ids=["full-reconcile", "carried-delta"])
+@pytest.mark.parametrize("hang_at", ["l1", "l2", "l3", "stamp"])
+async def test_a_pass_whose_held_read_never_answers_drives_and_stamps_nothing_after_it(
+    hang_at, carried
+):
+    """The real `ensure_held` inside the pass: every check before `hang_at` answers held,
+    the one at `hang_at` never answers; the pass stops there after the bound, with no
+    later layer driven and no stamp."""
+    if carried:
+        async with TestSessionLocal() as s:
+            s.add(
+                ReservationWiringState(
+                    reservation_id=uuid.UUID(CANONICAL), last_applied_fork_version=1
+                )
+            )
+            await s.commit()
+    order: list = []
+    started = asyncio.Event()
+    hang = _read_that_never_answers(started)
+
+    class _Slot(WiringPassSlot):
+        async def ensure_held(self, reservation_id, step):
+            order.append(("check", step))
+            self._step = step
+            await super().ensure_held(reservation_id, step)
+
+    slot = _Slot(True, "conn", "key")
+
+    async def _read(conn, key):
+        if slot._step == hang_at:
+            await hang(conn, key)
+        return True
+
+    reader = StubUpstreamReader(
+        devices=always(None),
+        templates=always(None),
+        fork_intents=always([]),
+        protected_ports=always(()),
+    )
+    released, built = ([], []) if carried else (None, None)
+    with (
+        _layers(order),
+        patch.object(nats_consumer, "WIRING_PASS_HELD_READ_DEADLINE_SECONDS", 0.05),
+        patch.object(nats_consumer, "session_lock_held", new=_read),
+        pytest.raises(WiringPassLockLost, match=f"^{hang_at}$"),
+    ):
+        async with asyncio.timeout(10):
+            await nats_consumer._apply_wiring_changed(
+                CANONICAL, 2, released, built, _sessions, reader, slot=slot
+            )
+    assert started.is_set()
+    stop = FULL.index(f"check {hang_at}")
+    assert _flat(order) == FULL[: stop + 1], "nothing after the read that did not answer"
+    assert "stamp" not in order
+    async with TestSessionLocal() as s:
+        state = await s.get(ReservationWiringState, uuid.UUID(CANONICAL))
+    assert (state.last_applied_fork_version if state else None) == (1 if carried else None)
 
 
 async def test_ensure_held_reads_nothing_without_a_lock_connection():
