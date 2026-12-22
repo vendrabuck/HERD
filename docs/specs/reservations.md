@@ -411,7 +411,7 @@ area.
 | GET | `/internal/held-devices?user_id` | `X-Internal-Token` | inventory (instance-device visibility grant) | `{device_ids}` | RES-INTERNAL-1, RES-INTERNAL-8 |
 | GET | `/internal/by-topology/{topology_id}` | `X-Internal-Token` | cabling (topology edit lock and delete guard) | list of `{id, user_id, topology_id, status, end_time}` | RES-INTERNAL-1, RES-INTERNAL-5 |
 | GET | `/internal/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard, config restore, a schedule's `reservation_id`), execution (`POST /execute`'s `reservation_id`) | list of `{id, user_id, device_id, status, end_time}` | RES-INTERNAL-1, RES-INTERNAL-5 |
-| POST | `/internal/names` | `X-Internal-Token` | notifications (a text that names a reservation), inventory (device delete guard, config restore), cabling (topology restore) | list of `{id, user_id, owner_name, purpose, device_ids}` | RES-INTERNAL-1, RES-INTERNAL-9 |
+| POST | `/internal/names` | `X-Internal-Token` | notifications (a text that names a reservation), inventory (device delete guard, config restore), cabling (topology restore and save) | list of `{id, user_id, owner_name, purpose, device_ids}` | RES-INTERNAL-1, RES-INTERNAL-9 |
 | POST | `/internal/{id}/provision-result` | `X-Internal-Token` | execution | `{reservation_id, status, applied}` | RES-INTERNAL-1, RES-DYN-6, RES-DYN-7, RES-DYN-8 |
 
 ## 8. Features
@@ -2218,7 +2218,7 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   holding reservation's, the times as UTC instants) to each conflict whose `reservation_id` names a
   reservation the caller may see under the calendar's rule (RES-CAL-1, RES-CAL-3),
   widened to the caller's own reservations (`may_see_reservation`, the one rule the
-  restore refusals share): every one for an admin, and for a non-admin
+  restore and topology save refusals share): every one for an admin, and for a non-admin
   one they own or one all of whose devices are in their visible set, read through `_fetch_visible_device_ids_strict`, asked only when a
   holder is another user's; an empty visible set names no other user's holder, a holder
   with no devices included. When that lookup cannot be answered a non-admin gets no other

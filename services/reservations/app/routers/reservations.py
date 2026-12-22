@@ -909,9 +909,9 @@ async def list_reservation_names(
 
     Internal-token-guarded service-to-service endpoint, unfiltered: notifications names
     a reservation to its own owner, and inventory and cabling name the reservations
-    that block a refused delete or restore, each only where the caller may see it
-    (`herd_common.reservation_names.may_see_reservation`), which is what `user_id` and
-    `device_ids` are for. The purpose is one line of at most PURPOSE_NAME_MAX_LENGTH
+    that block a refused delete, restore, or topology save, each only where the caller
+    may see it (`herd_common.reservation_names.may_see_reservation`), which is what
+    `user_id` and `device_ids` are for. The purpose is one line of at most PURPOSE_NAME_MAX_LENGTH
     characters. An id with no reservation is left out.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):

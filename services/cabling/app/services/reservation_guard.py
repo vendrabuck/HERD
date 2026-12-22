@@ -3,9 +3,12 @@ import uuid
 
 import httpx
 from fastapi import HTTPException
+from herd_common.auth import ADMIN_ROLES
+from herd_common.reservation_names import name_blocking_reservations
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
+from app.services.visible_devices import fetch_visible_device_ids
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,34 @@ async def find_blocking_reservations(topology_id: uuid.UUID) -> list[dict]:
         )
         return []
     return blocking
+
+
+async def blocking_reservations_for_caller(
+    blocking: list[dict], payload: dict, authorization: str
+) -> list[dict]:
+    """The blocking reservations as a refused topology restore or save lists them (issue
+    #2153): `id`, `status`, `end_time`, `purpose`, and `owner_name` for each one the
+    caller may see (`herd_common.reservation_names.may_see_reservation`), and its
+    `status` only for one they may not. The caller's own carries their name even when
+    the names could not be read, so it is never taken for another user's."""
+    user_id = uuid.UUID(payload["sub"])
+    rows = []
+    own_ids = set()
+    for b in blocking:
+        row = {"id": str(b.get("id")), "status": b.get("status"), "end_time": b.get("end_time")}
+        if str(b.get("user_id") or "") == str(user_id):
+            row |= {"purpose": None, "owner_name": payload.get("username", "")}
+            own_ids.add(row["id"])
+        rows.append(row)
+    return await name_blocking_reservations(
+        rows,
+        base_url=settings.reservations_service_url,
+        token=settings.internal_api_token,
+        caller_id=user_id,
+        own_ids=own_ids,
+        is_admin=payload.get("role") in ADMIN_ROLES,
+        visible_device_ids=lambda: fetch_visible_device_ids(user_id, authorization),
+    )
 
 
 # --- Topology DELETE guard (issue #977) ------------------------------------

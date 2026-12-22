@@ -1,14 +1,14 @@
-"""A refused restore names a blocking reservation only to a reader who may see it
-(issue #2153, CFG-VER-12, TOPO-VER-5).
+"""A refused restore or topology save names a blocking reservation only to a reader who
+may see it (issue #2153, CFG-VER-12, TOPO-VER-5, TOPO-EDIT-4).
 
 Against a running stack: the session's non-admin user sees one device, through a device
 group, and holds a `manage` grant on it. The admin books that device alone, and books it
 again, in a later window, together with a second device the user may not see. The user
-restores an older configuration of the device, and an older version of their own topology
-that both bookings reference. Each refusal names the first booking by its purpose and
-owner and describes the second by its status only; the user's own calendar shows the first
-and not the second. Once the second device is shown to them too, both are named, and the
-admin reads both by name throughout.
+restores an older configuration of the device, restores an older version of their own
+topology that both bookings reference, and saves a changed canvas over it. Each refusal
+names the first booking by its purpose and owner and describes the second by its status
+only; the user's own calendar shows the first and not the second. Once the second device
+is shown to them too, both are named, and the admin reads both by name throughout.
 """
 
 import uuid
@@ -51,7 +51,7 @@ async def _calendar_ids(client) -> set[str]:
     return {r["id"] for r in resp.json()}
 
 
-async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
+async def test_a_refusal_names_only_the_bookings_the_reader_may_see(
     admin_client, user_client, visible_fresh_device, fresh_devices
 ):
     suffix = uuid.uuid4().hex[:8]
@@ -107,7 +107,13 @@ async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
 
         async def refused(client, restore: str) -> list[dict]:
             """The whole answer is the message and these entries, here in a fixed order."""
-            resp = await client.post(restore, json={})
+            if restore == topology:
+                changed = {"nodes": [{"id": "n1"}, {"id": "n2"}], "edges": []}
+                resp = await client.put(
+                    topology, json={"canvas_data": changed, "expected_revision": revision}
+                )
+            else:
+                resp = await client.post(restore, json={})
             assert resp.status_code == 409, resp.text
             (detail,) = resp.json().values()
             assert set(detail) == {"message", "reservations"}, resp.text
@@ -125,7 +131,8 @@ async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
         calendar = await _calendar_ids(user_client)
         assert seen["id"] in calendar and hidden["id"] not in calendar
         both = [named(hidden), named(seen)]
-        for restore in (config_restore, topology_restore):
+        revision = (await user_client.get(topology)).json()["revision"]
+        for restore in (config_restore, topology_restore, topology):
             assert await refused(user_client, restore) == [
                 named(seen),
                 {"status": hidden["status"]},
@@ -147,7 +154,7 @@ async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
             resp = await admin_client.post(f"{device_group}/{path}", json=body)
             assert resp.status_code in (200, 201), resp.text
         assert hidden["id"] in await _calendar_ids(user_client)
-        for restore in (config_restore, topology_restore):
+        for restore in (config_restore, topology_restore, topology):
             assert await refused(user_client, restore) == both
     finally:
         for booking in bookings:

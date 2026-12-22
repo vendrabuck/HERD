@@ -364,7 +364,14 @@ async def test_update_topology_canvas_blocked_by_other_users_reservation(user_cl
             headers={"Authorization": "Bearer faketoken"},
         )
     assert resp.status_code == 409
-    assert resp.json()["detail"]["reservations"][0]["id"] == "r1"
+    assert resp.json() == {
+        "detail": {
+            "message": "Topology is in use by an active reservation owned by another user; "
+            "editing its wiring is blocked",
+            # Nothing says the caller may see r1, so it is described by its status only.
+            "reservations": [{"status": "ACTIVE"}],
+        }
+    }
 
 
 @pytest.mark.asyncio
@@ -487,7 +494,7 @@ async def test_a_load_derived_only_save_skips_the_lock_under_another_users_reser
             headers={"Authorization": "Bearer faketoken"},
         )
         assert moved.status_code == 409
-        assert moved.json()["detail"]["reservations"][0]["id"] == "r1"
+        assert moved.json()["detail"]["reservations"] == [{"status": "ACTIVE"}]
         lookup.assert_awaited_once()
     assert await _version_count(topology_id) == 1
     stored = (await user_client.get(f"/topologies/{topology_id}")).json()["canvas_data"]

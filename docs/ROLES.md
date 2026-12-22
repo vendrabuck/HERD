@@ -1256,7 +1256,9 @@ no canvas answers the same. The owner repairs the topology with a PUT that sends
 canvas and names that `current_revision` as `expected_revision`, or deletes it. This
 route answers three 409s, told apart by `detail`: the precondition's is an object with
 `"error": "topology_changed"`, the canvas edit lock's (another user's live reservation
-holds the topology) is an object with `message` and `reservations` and no `error`, and
+holds the topology) is an object with `message` and `reservations` and no `error` (each
+entry `id`, `status`, `end_time`, `purpose`, and `owner_name` for a reservation the caller
+may see, and `status` only for a holder they may not; issue #2153), and
 the unreadable canvas's is a string.
 
 ### Delete a topology
@@ -1730,7 +1732,7 @@ Takes 1 to 100 ids and returns a list of `{id, user_id, owner_name, purpose, dev
 one for each id that names a reservation, whoever owns it and whatever its status; the
 purpose is one line of at most 120 characters, or null (issue #2153). Used by
 notifications to name a reservation to its owner, by inventory in the device delete and
-configuration restore refusals, and by cabling in the topology restore refusal. The
+configuration restore refusals, and by cabling in the topology restore and save refusals. The
 answer is not filtered by anyone's visibility: each of them shows a purpose or an owner
 only to the reservation's owner, an admin, or a user who may see every device of it.
 Internal-token only (403 `Invalid internal token` otherwise).
