@@ -1792,17 +1792,23 @@ copy of the auth service.
 - **IAM-SERIAL-3.** The slot never outlives the run: whether the run succeeds, raises, or
   is cancelled at any await from the lock connection's opening to its close, the
   connection's Postgres session ends, and the advisory lock with it, and the in-process
-  lock is freed. A failed unlock is logged (`ldap_sync_advisory_unlock_failed`), the
-  connection is invalidated, which ends its session, and the run's own outcome stands; a
-  cancellation during the unlock does the same and is raised again. \
+  lock is freed. A failed unlock is logged (`ldap_sync_advisory_unlock_failed`), and so
+  is a close that fails after a good unlock (`ldap_sync_lock_connection_close_failed`);
+  in both cases the connection is invalidated, which ends its session, and the run's own
+  outcome stands. A cancellation during either is logged the same way and is raised
+  again. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `_run_in_background`); `services/common/herd_common/advisory_lock.py` (`dedicated_connection`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_failed_unlock_is_logged_and_unwinds_the_connection`, `test_a_cancellation_during_the_unlock_is_not_swallowed`, `test_a_connection_that_cannot_be_opened_frees_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_that_raises_leaves_no_lock_and_no_session`, `test_a_failed_unlock_ends_the_lock_with_its_session`, `test_a_run_cancelled_at_any_await_leaves_no_lock_and_no_session`, `test_sync_now_cancelled_at_any_await_before_the_hand_off_leaves_nothing`, `test_a_background_run_cancelled_at_any_await_leaves_nothing`)
+  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_failed_unlock_is_logged_and_unwinds_the_connection`, `test_a_cancellation_during_the_unlock_is_not_swallowed`, `test_a_failed_close_is_logged_as_the_close_and_not_as_the_unlock`, `test_a_connection_that_cannot_be_opened_frees_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_that_raises_leaves_no_lock_and_no_session`, `test_a_failed_unlock_ends_the_lock_with_its_session`, `test_a_run_cancelled_at_any_await_leaves_no_lock_and_no_session`, `test_sync_now_cancelled_at_any_await_before_the_hand_off_leaves_nothing`, `test_a_background_run_cancelled_at_any_await_leaves_nothing`)
 - **IAM-SERIAL-4.** A run uses one pooled connection at a time, so it completes on the
   smallest pool the settings accept (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=0`): its reap, its
   run row, and its reconcile use their sessions one after another, and sync-now closes
   the request's session, which the role check read the user on, before it starts the run.
-  While the reconcile works it holds that one connection, so on a pool of one every other
-  request that needs the database waits for it. \
+  The reconcile keeps that connection from one commit to the next, directory calls
+  included, so on a pool of one every other request that needs the database waits for the
+  next commit or the end of the run, and answers 500 when that takes longer than the
+  pool's timeout of 30 seconds. A second sync-now is one of those requests: its role
+  check reads the user before the slot is asked, so its 409 of IAM-SERIAL-1 comes late
+  or not at all. \
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`start_sync_run`); `services/auth/app/services/ldap_sync_service.py` (`run_sync`, `start_background_run`, `_run_in_background`); `services/auth/app/tasks/ldap_sync_loop.py` (`_run_interval_tick`) \
   Pinned by: `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_an_interval_run_completes_on_a_pool_of_one`, `test_sync_now_completes_on_a_pool_of_one`); `services/auth/tests/test_routers_direct_ldap_admin.py` (`test_start_sync_run_direct_accepted`)
 - **IAM-REAP-1.** The stale-run reaper runs at the start of every run, inside the slot,

@@ -39,6 +39,7 @@ class _FakeLock:
         self.engines: list[object] = []
         self.acquired = True
         self.unlock_error: BaseException | None = None
+        self.close_error: BaseException | None = None
         self.open = False
         self.conn = types.SimpleNamespace(commit=AsyncMock())
         monkeypatch.setattr(database, "engine", self.engine)
@@ -57,6 +58,9 @@ class _FakeLock:
             self.events.append(f"invalidated: {type(exc).__name__}")
             raise
         else:
+            if self.close_error is not None:
+                self.events.append(f"close failed: {type(self.close_error).__name__}")
+                raise self.close_error
             self.events.append("closed")
         finally:
             self.open = False
@@ -82,6 +86,10 @@ def _own_in_process_lock(monkeypatch):
 @pytest.fixture
 def lock(monkeypatch):
     return _FakeLock(monkeypatch)
+
+
+def _actions(caplog) -> list[str]:
+    return [r.action for r in caplog.records if hasattr(r, "action")]
 
 
 async def _drain() -> None:
@@ -177,16 +185,29 @@ async def test_a_failed_unlock_is_logged_and_unwinds_the_connection(lock, caplog
     async with ldap_sync_service._SyncSlot():
         pass
     assert lock.events == ["try-lock", "unlock", "invalidated: RuntimeError"]
-    assert [r.action for r in caplog.records if hasattr(r, "action")] == [
-        "ldap_sync_advisory_unlock_failed"
-    ]
+    assert _actions(caplog) == ["ldap_sync_advisory_unlock_failed"]
     assert not ldap_sync_service._sync_lock.locked()
 
 
-async def test_a_cancellation_during_the_unlock_is_not_swallowed(lock):
+async def test_a_cancellation_during_the_unlock_is_not_swallowed(lock, caplog):
     lock.unlock_error = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
         async with ldap_sync_service._SyncSlot():
             pass
     assert lock.events == ["try-lock", "unlock", "invalidated: CancelledError"]
+    assert _actions(caplog) == ["ldap_sync_advisory_unlock_failed"]
+    assert not ldap_sync_service._sync_lock.locked()
+
+
+@pytest.mark.parametrize("error", [OSError("close failed"), asyncio.CancelledError()])
+async def test_a_failed_close_is_logged_as_the_close_and_not_as_the_unlock(lock, caplog, error):
+    """The unlock went through, so the log says which step failed. A cancellation is
+    raised again; any other failure is not."""
+    lock.close_error = error
+    cancelled = isinstance(error, asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError) if cancelled else contextlib.nullcontext():
+        async with ldap_sync_service._SyncSlot():
+            pass
+    assert lock.events == ["try-lock", "unlock", f"close failed: {type(error).__name__}"]
+    assert _actions(caplog) == ["ldap_sync_lock_connection_close_failed"]
     assert not ldap_sync_service._sync_lock.locked()

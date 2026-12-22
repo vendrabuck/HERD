@@ -1577,23 +1577,33 @@ class _SyncSlot:
 
         C2: when the unlock raises, the exception unwinds dedicated_connection,
         which invalidates the connection instead of politely closing it: a hard
-        close that ends the Postgres session, and the lock with it. The except
-        is BaseException, not Exception, so a task cancellation arriving
-        mid-unlock is logged the same way; anything that is not a plain
-        Exception (cancellation, SystemExit, ...) is re-raised so it is never
-        swallowed. The asyncio lock release always happens in the outermost
-        finally, regardless of how this method exits.
+        close that ends the Postgres session, and the lock with it. When the
+        close after a good unlock raises, the helper does the same, and the log
+        line names the close, not the unlock. The except is BaseException, not
+        Exception, so a task cancellation arriving in either is logged the same
+        way; anything that is not a plain Exception (cancellation, SystemExit,
+        ...) is re-raised so it is never swallowed. The asyncio lock release
+        always happens in the outermost finally, regardless of how this method
+        exits.
         """
         lock_conn, self.lock_conn = self.lock_conn, None
+        unlocked = False
         try:
             async with self._lock_context:
                 if lock_conn is not None:
                     await advisory_lock.session_unlock(lock_conn, _ADVISORY_LOCK_KEY)
+                unlocked = True
         except BaseException as exc:
-            logger.exception(
-                "advisory unlock failed; connection invalidated to drop the session lock",
-                extra={"action": "ldap_sync_advisory_unlock_failed"},
-            )
+            if unlocked:
+                logger.exception(
+                    "closing the lock connection failed after the unlock; connection invalidated",
+                    extra={"action": "ldap_sync_lock_connection_close_failed"},
+                )
+            else:
+                logger.exception(
+                    "advisory unlock failed; connection invalidated to drop the session lock",
+                    extra={"action": "ldap_sync_advisory_unlock_failed"},
+                )
             if not isinstance(exc, Exception):
                 raise
         finally:

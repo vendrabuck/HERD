@@ -293,9 +293,9 @@ async def own_database(monkeypatch):
     monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False)
     name = f"herd_ldap_sync_{uuid.uuid4().hex[:12]}"
     admin = create_async_engine(PG_DSN, isolation_level="AUTOCOMMIT")
-    async with admin.connect() as conn:
-        await conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
     try:
+        async with admin.connect() as conn:
+            await conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
         url = make_url(PG_DSN).set(database=name)
         setup = _Replica(url)
         async with setup.engine.begin() as conn:
