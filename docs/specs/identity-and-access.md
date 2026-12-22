@@ -1775,18 +1775,36 @@ copy of the auth service.
 - **IAM-SERIAL-1.** A run holds a slot made of an in-process lock and, on Postgres, a
   session advisory lock on the fixed key `herd_ldap_group_sync`; a second run in the same
   process is refused as busy `in_process` and one on another replica as busy `replica`,
-  each mapped by sync-now to its own 409. \
+  each mapped by sync-now to its own 409. The advisory lock is taken on a connection of
+  its own, opened outside auth's pool in AUTOCOMMIT mode
+  (`herd_common.advisory_lock.dedicated_connection`), idle outside any transaction while
+  the run lasts, and closed when the run ends; it costs one Postgres connection beyond
+  the pool, at most one per auth replica, since the in-process lock comes first. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `SyncBusyError`, `_ADVISORY_LOCK_KEY`); `services/auth/app/routers/ldap_sync.py` (`start_sync_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_sync_run_409_while_in_progress_and_lock_released_after`); `services/auth/tests/test_routers_direct_ldap_admin.py` (`test_start_sync_run_direct_in_process_busy_409`, `test_start_sync_run_direct_replica_busy_409`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_sync_slot_replica_busy_when_another_connection_holds_the_lock`, `test_sync_slot_acquires_cleanly_once_the_other_replica_releases`); `tests/integration/test_ldap_sync_admin.py` (`test_concurrent_sync_now_runs_never_overlap`)
+  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_sync_run_409_while_in_progress_and_lock_released_after`); `services/auth/tests/test_routers_direct_ldap_admin.py` (`test_start_sync_run_direct_in_process_busy_409`, `test_start_sync_run_direct_replica_busy_409`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_the_lock_connection_is_a_dedicated_one_on_the_engine_of_the_moment`, `test_a_busy_replica_closes_the_connection_without_an_unlock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_sync_slot_replica_busy_when_another_connection_holds_the_lock`, `test_sync_slot_acquires_cleanly_once_the_other_replica_releases`, `test_another_replica_stays_out_while_a_run_holds_the_lock`, `test_an_interval_run_completes_on_a_pool_of_one`); `tests/integration/test_ldap_sync_admin.py` (`test_concurrent_sync_now_runs_never_overlap`)
 - **IAM-SERIAL-2.** Sync-now is refused 409 outside LDAP mode without taking the slot;
-  otherwise it creates the run row, hands the slot to a background task, and answers 202
-  with `run_id` at once. \
+  otherwise it creates the run row, hands the slot, its lock connection still open, to a
+  background task, and answers 202 with `run_id` at once. The task owns the slot from its
+  first step, which runs before the hand-off returns, so a task cancelled at any point
+  releases it; if the task cannot be created, the request releases it. \
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`start_sync_run`); `services/auth/app/services/ldap_sync_service.py` (`start_background_run`, `_run_in_background`) \
-  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_sync_run_202_then_run_visible_and_finalized`, `test_sync_run_refused_outside_ldap_mode_without_leaking_lock`); `tests/integration/test_ldap_sync_admin.py` (`test_concurrent_sync_now_runs_never_overlap`)
-- **IAM-SERIAL-3.** A failed advisory unlock invalidates the lock's connection so the
-  session lock cannot outlive the run on a pooled connection. \
-  Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_release_sync_locks`) \
-  Pinned by: none
+  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_sync_run_202_then_run_visible_and_finalized`, `test_sync_run_refused_outside_ldap_mode_without_leaking_lock`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_the_connection_stays_open_across_the_hand_off_and_ends_with_the_task`, `test_a_task_cancelled_as_soon_as_it_exists_still_releases_the_slot`, `test_a_task_that_cannot_be_created_leaves_the_slot_to_the_caller`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_hand_off_that_fails_releases_the_slot`, `test_a_task_cancelled_before_the_loop_runs_it_again_releases_the_slot`); `tests/integration/test_ldap_sync_admin.py` (`test_concurrent_sync_now_runs_never_overlap`)
+- **IAM-SERIAL-3.** The slot never outlives the run: whether the run succeeds, raises, or
+  is cancelled at any await from the lock connection's opening to its close, the
+  connection's Postgres session ends, and the advisory lock with it, and the in-process
+  lock is freed. A failed unlock is logged (`ldap_sync_advisory_unlock_failed`), the
+  connection is invalidated, which ends its session, and the run's own outcome stands; a
+  cancellation during the unlock does the same and is raised again. \
+  Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `_run_in_background`); `services/common/herd_common/advisory_lock.py` (`dedicated_connection`) \
+  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_failed_unlock_is_logged_and_unwinds_the_connection`, `test_a_cancellation_during_the_unlock_is_not_swallowed`, `test_a_connection_that_cannot_be_opened_frees_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_that_raises_leaves_no_lock_and_no_session`, `test_a_failed_unlock_ends_the_lock_with_its_session`, `test_a_run_cancelled_at_any_await_leaves_no_lock_and_no_session`, `test_sync_now_cancelled_at_any_await_before_the_hand_off_leaves_nothing`, `test_a_background_run_cancelled_at_any_await_leaves_nothing`)
+- **IAM-SERIAL-4.** A run uses one pooled connection at a time, so it completes on the
+  smallest pool the settings accept (`DB_POOL_SIZE=1`, `DB_MAX_OVERFLOW=0`): its reap, its
+  run row, and its reconcile use their sessions one after another, and sync-now closes
+  the request's session, which the role check read the user on, before it starts the run.
+  While the reconcile works it holds that one connection, so on a pool of one every other
+  request that needs the database waits for it. \
+  Enforced in: `services/auth/app/routers/ldap_sync.py` (`start_sync_run`); `services/auth/app/services/ldap_sync_service.py` (`run_sync`, `start_background_run`, `_run_in_background`); `services/auth/app/tasks/ldap_sync_loop.py` (`_run_interval_tick`) \
+  Pinned by: `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_an_interval_run_completes_on_a_pool_of_one`, `test_sync_now_completes_on_a_pool_of_one`); `services/auth/tests/test_routers_direct_ldap_admin.py` (`test_start_sync_run_direct_accepted`)
 - **IAM-REAP-1.** The stale-run reaper runs at the start of every run, inside the slot,
   on its own session; a busy slot reaps nothing, and a reaper failure is logged and
   never fails the run. \
@@ -3186,7 +3204,7 @@ cap 20 per category; prune cadence 24 hours; bulk and batch caps 500.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/auth/tests/` (in-memory SQLite, `test_profile_schema.py`, `test_user_profile_migration.py`, `test_effective_role_unit.py`, `test_api_tokens.py`, `test_ldap_service.py`, `test_ldap_sync_service.py`, `test_ldap_sync_service_scaling.py`, `test_ldap_sync_stale_run_reaper.py`, `test_ldap_sync_loop.py`, `test_oidc_flow_service.py`, `test_oidc_provisioning.py`, `test_oidc_sso_migration.py`, `test_relink_candidates_migration.py`, `test_federated_identity_service.py`, `test_password_hashing.py` (the 802 recorded passlib decisions), `test_validation_errors.py`); `services/acl/tests/test_grant_service_unit.py`, `test_auth_client.py`, `test_schema_validators.py`; `services/common/tests/test_auth.py`, `test_auth_settings.py`, `test_internal_auth.py`, `test_acl.py`; `services/notifications/tests/test_router.py` (its token decode); `tests/unit/test_jwt_settings_wiring.py`; `services/config/tests/test_oidc_settings.py` (the config page's OIDC group and its rules against auth's own Settings, IAM-OIDC-41, OPS-CONFIG-35); `frontend/src/test/` (`api/client.test.ts`, `stores/authStore.test.ts`, `lib/roles.test.ts`, `components/guards.test.tsx`, `components/AdminGuard.test.tsx`, `routes.test.tsx`, the admin page tests; single sign-on in the browser: `lib/sso.test.ts`, `api/sso.test.tsx`, `pages/LoginPageSso.test.tsx`, `pages/OidcCompletePage.test.tsx`, msw standing in for auth) | SQLite has no advisory locks, so only the in-process half of the run slot is exercised here |
+| Unit | `services/auth/tests/` (in-memory SQLite, `test_profile_schema.py`, `test_user_profile_migration.py`, `test_effective_role_unit.py`, `test_api_tokens.py`, `test_ldap_service.py`, `test_ldap_sync_service.py`, `test_ldap_sync_service_scaling.py`, `test_ldap_sync_stale_run_reaper.py`, `test_ldap_sync_loop.py`, `test_ldap_sync_slot_lock.py`, `test_oidc_flow_service.py`, `test_oidc_provisioning.py`, `test_oidc_sso_migration.py`, `test_relink_candidates_migration.py`, `test_federated_identity_service.py`, `test_password_hashing.py` (the 802 recorded passlib decisions), `test_validation_errors.py`); `services/acl/tests/test_grant_service_unit.py`, `test_auth_client.py`, `test_schema_validators.py`; `services/common/tests/test_auth.py`, `test_auth_settings.py`, `test_internal_auth.py`, `test_acl.py`; `services/notifications/tests/test_router.py` (its token decode); `tests/unit/test_jwt_settings_wiring.py`; `services/config/tests/test_oidc_settings.py` (the config page's OIDC group and its rules against auth's own Settings, IAM-OIDC-41, OPS-CONFIG-35); `frontend/src/test/` (`api/client.test.ts`, `stores/authStore.test.ts`, `lib/roles.test.ts`, `components/guards.test.tsx`, `components/AdminGuard.test.tsx`, `routes.test.tsx`, the admin page tests; single sign-on in the browser: `lib/sso.test.ts`, `api/sso.test.tsx`, `pages/LoginPageSso.test.tsx`, `pages/OidcCompletePage.test.tsx`, msw standing in for auth) | SQLite has no advisory locks, so only the in-process half of the run slot is exercised here |
 | Functional (through the service API) | `services/auth/tests/test_auth.py`, `test_user_profile_routes.py`, `test_groups.py`, `test_internal.py`, `test_ldap_sync.py`, `test_effective_role_http.py`, `test_auth_ldap.py`, `test_ldap_login_ambiguous.py` (LDAP logins through a real ldap3 `MOCK_SYNC` directory), `test_ldap_referrals.py` (the real ldap3 client, its referral handling included, over an in-memory wire, `services/auth/tests/_wire_directory.py`), `test_ldap_member_ranges.py` (the group member read in ranges, on the same wire), `test_oidc_routes.py` (the single sign-on routes against a fake identity provider), `test_federated_identity_routes.py` (the recovery routes with real tokens, and the recovery stories through the single sign-on routes), `test_login_options.py`, `test_oidc_break_glass.py`, `services/config/tests/test_oidc_settings_routes.py` (the OIDC group through the config service's routes), `test_password_hashing.py` (logins against stored legacy hashes), `test_password_input_validation.py` (the password rule and the 422 body at the real routes), `test_login_limits.py` (the per-source attempt limit, its bucket and source key as units, and its 429 at the real routes), `test_password_hashing_off_loop.py` (the hashing pool, the event loop kept free under concurrent logins, and the 503 at capacity); `services/acl/tests/test_grants.py`, `test_internal.py`, `test_grant_query_predicates.py` (each grant query against rows that differ from the request in one of the columns its answer depends on, through the service and the routes), `test_grants_route_contract.py`, `test_grant_columns.py`, `test_schema_start_as_deployed.py` and `test_service_wiring_as_deployed.py` (the app's lifespan, logging, CORS, and pool as compose wires them, each in a subprocess of its own); the live suites `services/auth/tests/test_ldap_service_live.py` (real directory) and the real-Postgres suites `services/auth/tests/test_ldap_sync_service_live_pg.py` and `services/auth/tests/test_oidc_flow_service_live_pg.py` (the OIDC flow store and provisioning races) and `services/auth/tests/test_federated_identity_live_pg.py` (the recovery routes' races) | The live-LDAP suite runs in the gates' live-LDAP phase; the Postgres suites in `_gate-pg-live-tests`. The single sign-on routes have unit and functional (fake provider, in-memory SQLite) tests only; the flow store and provisioning beneath them have Postgres-live tests, but no route is driven against a real Postgres yet, a gap open until ADR 0016 phases 5a and 5b add the live-provider, integration (running stack), load, and browser levels |
 | Integration (running stack) | `tests/integration/test_auth_flow.py`, `test_user_profile_flow.py`, `test_acl_flow.py`, `test_ldap_auth.py`, `test_ldap_sync_admin.py`, `test_login_limits_flow.py` | The LDAP ones run only in the gates' LDAP-mode phase. `test_login_limits_flow.py` spends the test host's whole attempt allowance and then waits one whole `AUTH_LOGIN_WINDOW_SECONDS` plus 3 s (63 s by default) for it to refill, since every suite signs in from that one address |
 | Stress and load | `tests/load/locustfile.py` (every user logs in, waiting out a 429 from the attempt limit; `LoginLimitProbe` floods the login from the same host until the limit answers 429 and fails the run on any other answer; `ACLChecker` exercises the check route; `NotificationUser` edits its own profile name) | No load test covers refresh, the token exchange, or a sync run; nor a flood from many addresses, which one load host cannot produce through the gateway |
@@ -3220,6 +3238,16 @@ IAM-LDAP-16.)
 
 ### Limits by decision
 
+- A sync run does not check that it still holds its advisory lock. If the lock's
+  connection is lost mid-run (a Postgres restart or failover, a terminated backend, a
+  network drop, an `idle_session_timeout`), Postgres releases the lock, the run goes on
+  to its end and keeps its own outcome, and a run on another replica can start beside it;
+  the release then logs `ldap_sync_advisory_unlock_failed`. A run in the same process
+  stays refused, since the in-process lock is held (IAM-SERIAL-1, IAM-SERIAL-3). Pinned
+  as it is by `services/auth/tests/test_ldap_sync_service_live_pg.py`
+  (`test_a_lock_connection_lost_mid_run_lets_the_run_finish_and_the_slot_go`). Execution's
+  wiring pass does check (WIRE-LAG-4). Recorded in
+  [OPERATIONS.md](../OPERATIONS.md) (the session-lock note on poolers).
 - A first single sign-on login's email must be ASCII (IAM-OIDC-9, owner option (a) on
   issue #1400, 2026-11-25), so an internationalized mailbox cannot be provisioned.
   Option (a) was chosen over a Unicode TR39 confusable skeleton, so an all-ASCII
@@ -3330,7 +3358,6 @@ IAM-LDAP-16.)
 - IAM-GROUP-11: "Not Grouped" found by name.
 - IAM-SYNC-3: the display-name refresh during a sync.
 - IAM-SYNC-18: sync never changes a role.
-- IAM-SERIAL-3: the connection invalidation after a failed unlock.
 - IAM-LOOP-6: sync-now never prunes.
 - IAM-BOOT-5: the seed in LDAP mode.
 - IAM-USER-9: a superadmin session in LDAP mode only from an earlier refresh token or an API token.

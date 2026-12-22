@@ -14,6 +14,9 @@ Two settings that `make prod` used to leave at defaults:
   set explicitly from `DB_POOL_SIZE` and `DB_MAX_OVERFLOW` (defaults 5 and 10,
   SQLAlchemy's own) and Postgres runs with `-c max_connections=200`, so the defaults
   need 11 x 15 = 165.
+- Lock connections. Execution and auth each open connections outside their pool, to
+  hold a session-level advisory lock while a wiring pass (issue #2115) or an LDAP sync
+  run (issue #2175) works: `LOCK_CONNECTIONS_PER_REPLICA`, 2 and 1, so 168 in all.
 
 What is checked, without a stack or Docker (YAML and Python ASTs only):
 
@@ -24,12 +27,17 @@ What is checked, without a stack or Docker (YAML and Python ASTs only):
   the base file's block, since compose merges the two;
 - in `docker-compose.yml`, every service whose environment sets `DATABASE_URL` sets
   `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, and `DB_POOL_PRE_PING` as `${VAR:-default}`, and
-  the sum over those services of the two size defaults is at most the
+  the sum over those services of the two size defaults, plus the lock connections of
+  one replica of each service, is at most the
   `max_connections` the postgres service's `command` passes; and, computed from
-  those compose defaults (never from literals here), docs/ENV_VARS.md states
-  `<services> x (<size> + <overflow>) = <total>` and `<max_connections> - <total> =
-  <headroom>`, and docs/OPERATIONS.md states the first, so a changed default fails
-  until the docs follow;
+  those compose defaults and `LOCK_CONNECTIONS_PER_REPLICA`, docs/ENV_VARS.md states
+  `<services> x (<size> + <overflow>) = <total>`, `<max_connections> - <total> =
+  <headroom>`, and the total with the lock connections, and docs/OPERATIONS.md states
+  the first, the last, and the sums with one and two extra execution or auth replicas,
+  so a changed default fails until the docs follow;
+- the services whose `app` code names `dedicated_connection` (an import, a name, or an
+  attribute) are exactly the keys of `LOCK_CONNECTIONS_PER_REPLICA`, so a new holder
+  of a lock connection fails until it is counted here and in the docs;
 - every `services/*/app/database.py` calls `make_database` with
   `pool_size=settings.db_pool_size`, `max_overflow=settings.db_max_overflow`, and
   `pool_pre_ping=settings.db_pool_pre_ping`.
@@ -37,10 +45,12 @@ What is checked, without a stack or Docker (YAML and Python ASTs only):
 Limits:
 
 - not seen: a value an operator sets in `.env` (the budget is computed from the
-  compose defaults only), extra execution replicas (`EXECUTION_POLLER_ONLY`, each one
-  another full pool), the connections execution opens outside its pool for wiring
-  pass locks (at most 2 per replica, issue #2115), connections from psql,
-  `make migrate`, or test harnesses, a
+  compose defaults only), extra replicas (the compose file runs one of each service;
+  only the documented sums cover more), whether a service opens as many lock
+  connections as `LOCK_CONNECTIONS_PER_REPLICA` says (the numbers are read from the
+  code by a person), the two connections a service holds beyond its pool while it
+  upgrades its schema at start, connections from psql, `make migrate`, or test
+  harnesses, a
   logging block set through `docker compose -f` files outside the repository, and a
   daemon-level `log-opts`;
 - not judged: whether 10 MB times 5 suits a given host's disk, or whether 200 suits its
@@ -61,6 +71,10 @@ EXPECTED_LOGGING = {"driver": "json-file", "options": {"max-size": "10m", "max-f
 BASE = REPO_ROOT / "docker-compose.yml"
 OVERRIDE = REPO_ROOT / "docker-compose.override.yml"
 POOL_VARIABLES = ("DB_POOL_SIZE", "DB_MAX_OVERFLOW", "DB_POOL_PRE_PING")
+# The most connections one replica opens outside its pool at a time, through
+# herd_common.advisory_lock.dedicated_connection: execution's consumer pass and wiring
+# lag sweep pass (issue #2115), auth's LDAP sync run (issue #2175).
+LOCK_CONNECTIONS_PER_REPLICA = {"execution": 2, "auth": 1}
 _DEFAULTED = re.compile(r"\$\{(?P<var>[A-Z_]+):-(?P<default>[^}$]*)\}")
 
 
@@ -98,7 +112,8 @@ def _max_connections(command) -> int | None:
 
 
 def pool_budget(services: dict) -> tuple[list[str], int, int | None, list[str]]:
-    """(database services, summed size defaults, max_connections, problems)."""
+    """(database services, summed size defaults, max_connections, problems). The sum
+    leaves the lock connections out; the comparison with max_connections counts them."""
     problems = []
     names = []
     total = 0
@@ -114,15 +129,48 @@ def pool_budget(services: dict) -> tuple[list[str], int, int | None, list[str]]:
                 continue
             if variable != "DB_POOL_PRE_PING":
                 total += int(m.group("default"))
+    locks = sum(LOCK_CONNECTIONS_PER_REPLICA.get(name, 0) for name in names)
     limit = _max_connections((services.get("postgres") or {}).get("command"))
     if limit is None:
         problems.append("the postgres service's command passes no max_connections")
-    elif total > limit:
+    elif total + locks > limit:
         problems.append(
             f"{len(names)} database services can open {total} connections with the "
-            f"compose defaults, over max_connections={limit}"
+            f"compose defaults, and {locks} outside their pools for locks, over "
+            f"max_connections={limit}"
         )
     return names, total, limit, problems
+
+
+def documented_sums(total: int, pool: int) -> list[str]:
+    """The sums docs/OPERATIONS.md states for one replica of each service and for the
+    five ways of adding one or two execution or auth replicas."""
+    execution, auth = (
+        LOCK_CONNECTIONS_PER_REPLICA["execution"],
+        LOCK_CONNECTIONS_PER_REPLICA["auth"],
+    )
+
+    def written(more_execution: int, more_auth: int) -> str:
+        more = more_execution + more_auth
+        terms = [str(total)] + ([str(more * pool)] if more else [])
+        terms.append(f"{1 + more_execution} x {execution}" if more_execution else str(execution))
+        terms.append(f"{1 + more_auth} x {auth}" if more_auth else str(auth))
+        result = total + more * pool + (1 + more_execution) * execution + (1 + more_auth) * auth
+        return f"{' + '.join(terms)} = {result}"
+
+    return [written(e, a) for e, a in ((0, 0), (1, 0), (0, 1), (0, 2), (1, 1), (2, 0))]
+
+
+def names_dedicated_connection(source: str) -> bool:
+    """Whether Python source names `dedicated_connection` in code (not in a comment or
+    a string)."""
+    name = "dedicated_connection"
+    return any(
+        (isinstance(node, ast.Name) and node.id == name)
+        or (isinstance(node, ast.Attribute) and node.attr == name)
+        or (isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names))
+        for node in ast.walk(ast.parse(source))
+    )
 
 
 def test_every_compose_service_rotates_its_logs():
@@ -166,6 +214,40 @@ def test_docs_state_the_budget_the_compose_defaults_give():
         f"docs/ENV_VARS.md must state {product!r} and {headroom!r}"
     )
     assert product in operations, f"docs/OPERATIONS.md must state {product!r}"
+    sums = documented_sums(total, size + overflow)
+    assert sums[0] in env_vars, f"docs/ENV_VARS.md must state {sums[0]!r}"
+    missing = [s for s in sums if s not in operations]
+    assert not missing, f"docs/OPERATIONS.md must state {missing}"
+
+
+def test_every_service_that_opens_lock_connections_is_counted():
+    holders = {
+        path.relative_to(REPO_ROOT / "services").parts[0]
+        for path in (REPO_ROOT / "services").glob("*/app/**/*.py")
+        if names_dedicated_connection(path.read_text())
+    }
+    assert holders == set(LOCK_CONNECTIONS_PER_REPLICA), (
+        "the services that call herd_common.advisory_lock.dedicated_connection and "
+        "LOCK_CONNECTIONS_PER_REPLICA differ; count each in it, docs/OPERATIONS.md, and "
+        "docs/ENV_VARS.md"
+    )
+
+
+def test_the_lock_connection_scan_reads_code_and_not_text():
+    assert names_dedicated_connection("from herd_common.advisory_lock import dedicated_connection")
+    assert names_dedicated_connection("async def f():\n    advisory_lock.dedicated_connection(e)")
+    assert not names_dedicated_connection('"""dedicated_connection"""  # dedicated_connection')
+
+
+def test_documented_sums_count_each_extra_replica():
+    assert documented_sums(165, 15) == [
+        "165 + 2 + 1 = 168",
+        "165 + 15 + 2 x 2 + 1 = 185",
+        "165 + 15 + 2 + 2 x 1 = 184",
+        "165 + 30 + 2 + 3 x 1 = 200",
+        "165 + 30 + 2 x 2 + 2 x 1 = 201",
+        "165 + 30 + 3 x 2 + 1 = 202",
+    ]
 
 
 def test_every_service_passes_its_pool_settings_to_make_database():
@@ -231,8 +313,19 @@ def test_pool_budget_check_sums_defaults_and_compares_with_max_connections():
     services["postgres"]["command"] = "postgres -c max_connections=20"
     assert pool_budget(services)[3] == [
         "2 database services can open 25 connections with the compose defaults, "
-        "over max_connections=20"
+        "and 0 outside their pools for locks, over max_connections=20"
     ]
+    services["postgres"]["command"] = "postgres -c max_connections=27"
+    assert pool_budget(services)[3] == []
+    services["execution"] = services.pop("a")
+    services["auth"] = services.pop("b")
+    assert pool_budget(services)[3] == [
+        "2 database services can open 25 connections with the compose defaults, "
+        "and 3 outside their pools for locks, over max_connections=27"
+    ]
+    services["postgres"]["command"] = "postgres -c max_connections=28"
+    assert pool_budget(services) == (["execution", "auth"], 25, 28, [])
+    services["a"], services["b"] = services.pop("execution"), services.pop("auth")
     services["postgres"]["command"] = ["postgres"]
     assert pool_budget(services)[3] == ["the postgres service's command passes no max_connections"]
     services["b"]["environment"]["DB_MAX_OVERFLOW"] = "10"

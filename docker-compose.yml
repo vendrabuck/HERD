@@ -292,10 +292,12 @@ services:
   postgres:
     logging: *default-logging
     image: postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
-    # max_connections (issue #1352): the eleven database services hold at most
+    # max_connections (issue #1352): the eleven database services pool at most
     # 11 x (DB_POOL_SIZE + DB_MAX_OVERFLOW) = 11 x (5 + 10) = 165 connections with
-    # the defaults; 200 leaves 35 for psql sessions, `make migrate`, and the
-    # Postgres-live suites. Takes effect when the container is recreated.
+    # the defaults; 200 leaves 35 for the lock connections execution (2) and auth
+    # (1) open outside their pools (docs/OPERATIONS.md), psql sessions, `make
+    # migrate`, and the Postgres-live suites. Takes effect when the container is
+    # recreated.
     command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
