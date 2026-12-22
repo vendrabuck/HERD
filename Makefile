@@ -13,13 +13,14 @@ DB_SERVICES := auth inventory reservations cabling acl execution user-profile no
 # (issue #791), the CI image-vs-lock guard script (issue #593), the manual search
 # index generator (issue #1298), the CI change-scope classifier, the gate summary
 # script (issue #1664), the `make init` script (issue #1310), the gate's purpose
-# drain (issue #2076), all of tests/ (the e2e, integration, contract,
-# load, NOS lab, AI eval, and repo-root unit suites; issue #1557), the driver
+# drain (issue #2076), the recursion census (issue #2036), all of tests/ (the e2e,
+# integration, contract, load, NOS lab, AI eval, and repo-root unit suites; issue
+# #1557), the driver
 # packages under drivers/ (issue #1557), and the restarter with its tests
 # (infra/restarter/, issue #1326), and the AI mock with its tests (infra/ai-mock/,
 # issue #1408). The same list is spelled out in CI's two ruff steps
 # (.github/workflows/ci.yml); keep them identical.
-ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/manual_shots.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/purpose_drain.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
+ROOT_PY := seedtools/ scripts/check_image_matches_lock.py scripts/build_manual_search_index.py scripts/manual_shots.py scripts/change_scope.py scripts/changelog_fragments.py scripts/check_bug_priority_labels.py scripts/gate_summary.py scripts/init_env.py scripts/purpose_drain.py scripts/recursion_census.py scripts/run_bounded.py tests/ drivers/ infra/restarter/ infra/ai-mock/
 
 # The ephemeral master/everything gate stack runs in its OWN compose project so
 # its volumes never collide with the dev stack's: the gate is always born fresh
@@ -311,7 +312,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
-	test-root test-restarter test-ai-mock coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
+	test-root test-restarter test-ai-mock recursion-census coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
 	install frontend-install frontend-dev manual-index manual-screenshots manual-screenshots-check lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos seed-manual \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
@@ -1326,6 +1327,29 @@ test: test-root test-restarter test-ai-mock  ## Run every backend service's unit
 		(cd services/$$svc && $(subst ','\'',$(call suite_bound,test-$$svc))uv run pytest tests/ -v) || exit $$?; \
 	done'
 
+# The recursion census (issue #2036; docs/specs/TESTING.md, the rule on the cyclic
+# garbage collector near the recursion limit): every backend suite the gate's coverage
+# phase runs (each service in SERVICES, tests/unit, the restarter, and the AI mock),
+# each in its own directory as `coverage` runs it, under the pytest plugin
+# scripts/recursion_census.py, in file order (-p no:randomly), without coverage. A
+# suite fails when one of its tests fails or when the census counts a moment within
+# its margin of the recursion limit with the collector on. The loop goes on past a
+# failed suite, then prints each suite with its result and wall time and fails when
+# any suite did. The live-Postgres suites run under it only when HERD_TEST_PG_DSN
+# names a database. No gate and no CI job runs this target.
+RECURSION_CENSUS_PYTEST = env PYTHONPATH='$(subst ','\'',$(CURDIR))/scripts'"$${PYTHONPATH:+:$$PYTHONPATH}" uv run --frozen pytest -p recursion_census -p no:randomly -q
+recursion-census:  ## Run every backend suite under the recursion census (scripts/recursion_census.py); slow, no gate runs it
+	@$(SUITE_LOOP) 'failed=; summary=; \
+	for suite in $(addprefix services/,$(SERVICES)) tests/unit infra/restarter infra/ai-mock; do \
+		case $$suite in tests/unit) dir=.; tests=tests/unit/;; *) dir=$$suite; tests=tests/;; esac; \
+		echo ">>> recursion census $$suite"; start=$$(date +%s); \
+		if (cd $$dir && $(subst ','\'',$(call suite_bound,recursion-census-$$suite)$(RECURSION_CENSUS_PYTEST)) $$tests); \
+		then result=passed; else result="FAILED (exit $$?)"; failed=1; fi; \
+		summary="$$summary  $$suite: $$result, $$(( $$(date +%s) - start )) s\n"; \
+	done; \
+	printf "recursion census covered these suites:\n%b" "$$summary"; \
+	[ -z "$$failed" ]'
+
 # The generated per-service pattern must not emit test-integration: that name
 # belongs to the cross-service suite below, and make would let the later
 # explicit recipe silently shadow the generated one (it did, until 2026-08-10;
@@ -2162,6 +2186,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_ledger_one_live_row_per_key_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_l2_owed_removal_keeps_its_row_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_allocation_held_while_removal_owed_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_health_row_removal_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
