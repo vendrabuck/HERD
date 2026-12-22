@@ -14,6 +14,7 @@ import pytest
 
 DEVICE = "11111111-2222-3333-4444-555555555555"
 VERSION = "99999999-8888-7777-6666-555555555555"
+TARGET = "22222222-3333-4444-5555-666666666666"
 
 
 def _tool(name: str, schema: dict | None = None) -> dict:
@@ -71,6 +72,7 @@ ASSISTANT_TOOLS = [
         "schedule_config_apply",
         "search_docs",
         "read_doc",
+        "find_path",
     )
 ]
 
@@ -1010,6 +1012,10 @@ SCRIPT_RUNS = {
         ("herd-ai-mock:docs ldap", "according to the manual page LDAP sync"),
         (f"herd-ai-mock:deep 4 {DEVICE}", "get_device ran the nested call"),
         (f"herd-ai-mock:end-with-call {DEVICE}", None),
+        (
+            f"herd-ai-mock:path {DEVICE} {TARGET}",
+            "the devices are connected; path 1: dev-1 to dev-2",
+        ),
     ]
 }
 RESULTS = {
@@ -1019,6 +1025,16 @@ RESULTS = {
     "schedule_config_apply": {"job_id": "j"},
     "search_docs": {"hits": [{"source": "herd-manual", "path": "admin/ldap.md"}]},
     "read_doc": {"title": "LDAP sync"},
+    "find_path": {
+        "reachable": True,
+        "hop_count": 2,
+        "paths": [
+            [
+                {"device_id": DEVICE, "device_name": "dev-1"},
+                {"device_id": TARGET, "device_name": "dev-2"},
+            ]
+        ],
+    },
 }
 TOOL_NAMES = [t["name"] for t in ASSISTANT_TOOLS]
 
@@ -1396,3 +1412,72 @@ def test_the_refusal_directive_is_no_assistant_script():
     assert "refuse-forced" not in ai_mock.ASSISTANT_SCRIPTS
     with pytest.raises(ai_mock.Unscripted):
         ai_mock.reply_for(conversation)
+
+
+# --- path (issue #2149) -------------------------------------------------------------
+
+SWITCH = "33333333-4444-5555-6666-777777777777"
+
+
+def test_path_calls_find_path_with_both_devices():
+    reply = _assistant(_user(f"herd-ai-mock:path {DEVICE} {TARGET}"), tools=[_tool("find_path")])[1]
+    assert _calls_of(reply) == [
+        ("find_path", {"source_device_id": DEVICE, "target_device_id": TARGET})
+    ]
+
+
+def test_path_writes_each_hop_as_the_result_gives_it():
+    """A name, then the words for a nameless hop, then an id when that is all the
+    result carries, so a result without names shows as ids in the answer."""
+    result = {
+        "reachable": True,
+        "hop_count": 3,
+        "paths": [
+            [
+                {"device_id": DEVICE, "device_name": "dut-a"},
+                {"device_id": SWITCH, "device_name": "core-sw"},
+                {"device_id": TARGET, "device_name": "dut-b"},
+            ],
+            [
+                {"device_id": DEVICE, "device_name": "dut-a"},
+                {"device_id": None, "device_name": None, "device_description": "hidden words"},
+                {"device_id": TARGET},
+            ],
+        ],
+    }
+    answer = _assistant(
+        _user(f"herd-ai-mock:path {DEVICE} {TARGET}"),
+        _calls("find_path"),
+        _results(result),
+        tools=[_tool("find_path")],
+    )[1]
+    assert answer.text == (
+        "herd-ai-mock answer: the devices are connected; "
+        "path 1: dut-a to core-sw to dut-b; "
+        f"path 2: dut-a to hidden words to id {TARGET}"
+    )
+    assert answer.calls == []
+
+
+@pytest.mark.parametrize(
+    ("result", "errors", "expected"),
+    [
+        ({"reachable": True, "paths": []}, (0,), "find_path failed"),
+        ("not json", (), "find_path failed"),
+        ({"reachable": False, "hop_count": 0, "paths": []}, (), "the devices are not connected"),
+    ],
+    ids=["tool-error", "not-json", "unreachable"],
+)
+def test_path_answers_each_other_result(result, errors, expected):
+    reply = _assistant(
+        _user(f"herd-ai-mock:path {DEVICE} {TARGET}"),
+        _calls("find_path"),
+        _results(result, errors=errors),
+        tools=[_tool("find_path")],
+    )[1]
+    assert reply.text == f"herd-ai-mock answer: {expected}"
+
+
+def test_path_needs_two_device_ids():
+    reply = _assistant(_user(f"herd-ai-mock:path {DEVICE}"), tools=[_tool("find_path")])[1]
+    assert reply.text == "herd-ai-mock answer: path needs two device ids"
