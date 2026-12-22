@@ -55,7 +55,9 @@ Its limits:
   suites the gate's coverage phase runs, and never the stack suites (integration,
   contract, e2e, load, the NOS lab) or the frontend.
 - The live-Postgres suites (`*_live_pg.py`) run under it only when `HERD_TEST_PG_DSN`
-  names a database; otherwise they skip and it sees nothing of them.
+  names a database; otherwise they skip and it sees nothing of them. The same holds
+  for every other test that skips: auth's live LDAP and OIDC tests without a server
+  for them, ai-orchestrator's live vLLM tests without `HERD_VLLM_BASE_URL`.
 - A subprocess a test starts is another interpreter, and it is not seen; nor is what
   runs after the session's end (an `atexit` function, a thread still running then).
 - Its own callback is a Python call, so under it a recursion reaches the limit a
