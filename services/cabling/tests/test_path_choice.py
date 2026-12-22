@@ -8,9 +8,15 @@ paths. Inventory is stood in for by replacing ``fetch_device_types``.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import random
+import sys
+import threading
 import time
 import uuid
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from app.config import settings
@@ -39,6 +45,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 TOKEN = "test-internal-token"
 HDR = {"X-Internal-Token": TOKEN}
+
+# `growth_ratios`, the cost-test rule of `services/common/tests/_cost.py`, loaded by its
+# path: this suite's own `tests` package shadows common's, so it cannot be imported by name.
+_COST_PATH = Path(__file__).resolve().parents[2] / "common" / "tests" / "_cost.py"
+_COST_SPEC = importlib.util.spec_from_file_location("herd_common_tests_cost", _COST_PATH)
+_cost = importlib.util.module_from_spec(_COST_SPEC)
+sys.modules[_COST_SPEC.name] = _cost  # its dataclasses look their module up by name
+_COST_SPEC.loader.exec_module(_cost)
+growth_ratios = _cost.growth_ratios
+call_profile = _cost.call_profile
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
@@ -982,103 +998,342 @@ async def test_resaving_a_fork_wired_before_the_upgrade_never_changes_a_hop(clie
 
 
 # --- M3: a 1,000-link fork ---
+#
+# None of these tests bounds a duration in seconds (issue #2133). The test they replace
+# bounded the event loop's longest stretch at 1.0 s and the "kept" phase at 2.0 s; a
+# stored path is read on the loop by design, so that phase's stretch is nearly the whole
+# phase, and a CI runner on which keeping took between 1.0 and 2.0 s failed the stretch
+# bound with the product unchanged. What runs off the loop is now judged by which thread
+# ran it and by heartbeats of the loop, and linear time by how CPU time, and a count of
+# the work, grow with the number of links.
+
+# The bound per fourfold step of `growth_ratios` (`_cost.py`): linear work measures about
+# 4, a dominant quadratic about 16.
+GROWTH_BOUND = 8.0
+# The same step for the counted work, which no clock enters: 3.97 to 4.01 measured, and it
+# moves only with the order of the random device ids.
+STEPS_BOUND = 4.2
+# Heartbeats of the loop (one per 1 ms sleep) that must land while the choices of 1,000
+# links run, and while the pre-0017 fallback runs on them. 0 means the work ran on the
+# loop thread, or on another thread while the loop waited for it; at most 1 that its
+# thread kept the interpreter. A free loop beats about once each time the interpreter
+# switches threads, which the test makes every 0.5 ms (`SWITCH_INTERVAL`, the default is
+# 5 ms). A slower host runs the work longer, so it beats more often, not less.
+MIN_BEATS = 2
+SWITCH_INTERVAL = 0.0005
 
 
-async def _thousand_links():
-    """1,000 independent links d - s = s' - d', each three cables."""
-    cables, nodes, edges = [], [], []
-    for k in range(1000):
+@dataclass(frozen=True)
+class _Lab:
+    """``size`` independent links d - s = s' - d', each three cables: the rows of
+    ``connections`` as path choice reads them (id, device a, port a, device b, port b),
+    the adjacency graph ``build_adjacency_graph`` makes of them, and a canvas with one
+    edge from each d to its d'."""
+
+    size: int
+    rows: list[tuple]
+    graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]]
+    canvas: dict
+
+
+def _lab(size: int) -> _Lab:
+    rows, nodes, edges = [], [], []
+    graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] = {}
+    for k in range(size):
         d, s, s2, d2 = (uuid.uuid4() for _ in range(4))
-        cables += [(d, "e0", s, "p1"), (s, "t5", s2, "t5"), (s2, "p1", d2, "e0")]
+        for a, pa, b, pb in ((d, "e0", s, "p1"), (s, "t5", s2, "t5"), (s2, "p1", d2, "e0")):
+            rows.append((uuid.uuid4(), a, pa, b, pb))
+            graph.setdefault(a, []).append((b, pa, pb))
+            graph.setdefault(b, []).append((a, pb, pa))
         nodes += [d, d2]
         edges.append((2 * k, 2 * k + 1))
+    return _Lab(size=size, rows=rows, graph=graph, canvas=_canvas(nodes, edges))
+
+
+def _place_context() -> fork_save_service.ForkPathContext:
+    """A fork that places every link: nothing held, nothing wired yet."""
+    return fork_save_service.ForkPathContext(
+        fork_id=uuid.uuid4(), held=frozenset(), old_identities=frozenset()
+    )
+
+
+def _keep_contexts(lab: _Lab, placed) -> dict[str, fork_save_service.ForkPathContext]:
+    """The same fork saved again: ``kept`` keeps its links from the paths ``placed``
+    stored, ``legacy`` by the pre-0017 fallback from the wiring ``placed`` wrote, each
+    row with its edge id."""
+    fork_id = uuid.uuid4()
+    identities = frozenset(fork_save_service._spec_identity(s) for s in placed.specs)
+    return {
+        "kept": fork_save_service.ForkPathContext(
+            fork_id=fork_id,
+            held=frozenset(),
+            old_identities=identities,
+            link_paths=placed.link_paths,
+        ),
+        "legacy": fork_save_service.ForkPathContext(
+            fork_id=fork_id,
+            held=frozenset(),
+            old_identities=identities,
+            link_paths=None,
+            old_rows=tuple(
+                (s.device_a_id, s.port_a, s.device_b_id, s.port_b, s.edge_key) for s in placed.specs
+            ),
+            previous_links={
+                key: frozenset({f"e{k}"}) for k, key in enumerate(_identities(lab.canvas))
+            },
+        ),
+    }
+
+
+class _ConnectionsRead:
+    """The session of a cost run: answers ``resolve_canvas_wiring``'s one read, the
+    connections around the canvas's devices, with the lab's rows, so the run times path
+    choice and not SQLite. ``reads`` counts the reads."""
+
+    def __init__(self, rows: list[tuple]) -> None:
+        self.rows = rows
+        self.reads = 0
+
+    async def execute(self, _statement):
+        self.reads += 1
+        return self
+
+    def all(self) -> list[tuple]:
+        return self.rows
+
+
+async def test_a_1000_link_fork_chooses_and_falls_back_off_the_event_loop(types, monkeypatch):
+    """1,000 independent three-cable links, read from the database. Placing them chooses
+    each link's path once, in a worker thread; keeping them from the stored paths (read
+    on the event loop) chooses nothing; keeping them by the pre-0017 fallback runs the
+    fallback once, in a worker thread. The loop keeps running while the choices are made
+    and while the fallback runs. Judged by which thread ran each computation and by how
+    many heartbeats of the loop landed meanwhile, never by a duration (issue #2133)."""
+    lab = _lab(1000)
     async with TestSessionLocal() as db:
         db.add_all(
-            Connection(device_a_id=a, port_a=pa, device_b_id=b, port_b=pb, created_by="t")
-            for a, pa, b, pb in cables
+            Connection(id=cid, device_a_id=a, port_a=pa, device_b_id=b, port_b=pb, created_by="t")
+            for cid, a, pa, b, pb in lab.rows
         )
         await db.commit()
-    return _canvas(nodes, edges)
+    devices = {uuid.UUID(n["data"]["device"]["id"]) for n in lab.canvas["nodes"]}
 
+    loop_thread = threading.get_ident()
+    beats = 0
+    runs: list[tuple[str, bool, int, int]] = []  # name, on the loop, beats before, after
 
-async def test_a_1000_link_fork_keeps_its_links_in_linear_time(types):
-    """The review's shape: 1,000 independent three-cable links. Placing them, keeping
-    them from stored paths, and keeping them by the pre-0017 fallback each take well
-    under a second, and the event loop is never held for long: a stored path is read in
-    time linear in its cables on the loop, the fallback and every choice run in a
-    worker thread. The ticker measures the longest stretch the loop could not run."""
-    canvas = await _thousand_links()
-    devices = {uuid.UUID(n["data"]["device"]["id"]) for n in canvas["nodes"]}
-    async with TestSessionLocal() as db:
-        graph = await build_adjacency_graph(db, device_ids=devices)
+    def watched(name, compute):
+        def run(*args, **kwargs):
+            before = beats
+            try:
+                return compute(*args, **kwargs)
+            finally:
+                runs.append((name, threading.get_ident() == loop_thread, before, beats))
 
-        async def timed(context):
-            stretch = 0.0
-            done = False
+        return run
 
-            async def ticker():
-                nonlocal stretch
-                while not done:
-                    started = time.perf_counter()
-                    await asyncio.sleep(0.001)
-                    stretch = max(stretch, time.perf_counter() - started - 0.001)
+    monkeypatch.setattr(fork_save_service, "choose_path", watched("choice", choose_path))
+    monkeypatch.setattr(
+        fork_save_service.ForkPathContext,
+        "legacy_kept_paths",
+        watched("fallback", fork_save_service.ForkPathContext.legacy_kept_paths),
+    )
+    stop = asyncio.Event()
 
-            task = asyncio.create_task(ticker())
-            await asyncio.sleep(0)
-            started = time.perf_counter()
-            resolution = await fork_save_service.resolve_canvas_wiring(
-                db, canvas, graph=graph, context=context
-            )
-            elapsed = time.perf_counter() - started
-            done = True
-            await task
-            return resolution, elapsed, stretch
+    async def heartbeat():
+        nonlocal beats
+        while not stop.is_set():
+            await asyncio.sleep(0.001)
+            beats += 1
 
-        fork_id = uuid.uuid4()
-        placed, place_s, place_stretch = await timed(
-            fork_save_service.ForkPathContext(
-                fork_id=fork_id, held=frozenset(), old_identities=frozenset()
-            )
+    async def phase(db, graph, context):
+        runs.clear()
+        resolution = await fork_save_service.resolve_canvas_wiring(
+            db, lab.canvas, graph=graph, context=context
         )
-        assert len(placed.specs) == 3000 and len(placed.link_paths) == 1000
-        identities = frozenset(fork_save_service._spec_identity(s) for s in placed.specs)
-        kept, kept_s, kept_stretch = await timed(
-            fork_save_service.ForkPathContext(
-                fork_id=fork_id,
-                held=frozenset(),
-                old_identities=identities,
-                link_paths=placed.link_paths,
-            )
-        )
-        legacy, legacy_s, legacy_stretch = await timed(
-            fork_save_service.ForkPathContext(
-                fork_id=fork_id,
-                held=frozenset(),
-                old_identities=identities,
-                link_paths=None,
-                old_rows=tuple(
-                    (s.device_a_id, s.port_a, s.device_b_id, s.port_b, s.edge_key)
-                    for s in placed.specs
-                ),
-                previous_links={
-                    key: frozenset({f"e{k}"}) for k, key in enumerate(_identities(canvas))
-                },
-            )
-        )
+        return resolution, list(runs)
+
+    ticker = asyncio.create_task(heartbeat())
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(SWITCH_INTERVAL)
+    try:
+        async with TestSessionLocal() as db:
+            graph = await build_adjacency_graph(db, device_ids=devices)
+            placed, place_runs = await phase(db, graph, _place_context())
+            contexts = _keep_contexts(lab, placed)
+            kept, kept_runs = await phase(db, graph, contexts["kept"])
+            legacy, legacy_runs = await phase(db, graph, contexts["legacy"])
+    finally:
+        sys.setswitchinterval(switch_interval)
+        stop.set()
+        await ticker
+
+    # The cost test below builds the same lab without a database; this is the graph the
+    # database gives for it.
+    assert {d: sorted(n) for d, n in graph.items()} == {d: sorted(n) for d, n in lab.graph.items()}
+    assert len(placed.specs) == 3000 and len(placed.link_paths) == 1000
     assert set(kept.specs) == set(legacy.specs) == set(placed.specs)
-    timings = {
-        "place": (place_s, place_stretch),
-        "kept": (kept_s, kept_stretch),
-        "legacy": (legacy_s, legacy_stretch),
-    }
-    # Measured on the development host pinned to one core (taskset -c 0): place 0.37 s,
-    # kept 0.27 s, fallback 0.31 s, the longest event-loop stretch 0.21 s; unpinned
-    # 0.16, 0.13, 0.16, and 0.07 s. Before this change keeping the links alone took
-    # 6.99 s in one stretch. The bounds leave a slower runner 5 to 13 times the
-    # pinned figures and still fail on that.
-    assert place_s < 5.0, timings
-    assert kept_s < 2.0 and legacy_s < 3.0, timings
-    assert max(kept_stretch, legacy_stretch, place_stretch) < 1.0, timings
+
+    def where(phase_runs):
+        return Counter((name, "loop" if on_loop else "worker") for name, on_loop, *_ in phase_runs)
+
+    def beats_during(phase_runs):
+        """Beats from the start of the first computation to the end of the last."""
+        return phase_runs[-1][3] - phase_runs[0][2]
+
+    assert where(place_runs) == {("choice", "worker"): 1000}, where(place_runs)
+    place_beats, legacy_beats = beats_during(place_runs), beats_during(legacy_runs)
+    assert place_beats >= MIN_BEATS
+    assert kept_runs == [], where(kept_runs)
+    assert where(legacy_runs) == {("fallback", "worker"): 1}, where(legacy_runs)
+    assert legacy_beats >= MIN_BEATS
+
+
+async def _resolve(lab: _Lab, session: _ConnectionsRead, context):
+    return await fork_save_service.resolve_canvas_wiring(
+        session, lab.canvas, graph=lab.graph, context=context
+    )
+
+
+def _phase_context(lab: _Lab, phase: str) -> fork_save_service.ForkPathContext:
+    if phase == "place":
+        return _place_context()
+    placed = asyncio.run(_resolve(lab, _ConnectionsRead(lab.rows), _place_context()))
+    return _keep_contexts(lab, placed)[phase]
+
+
+@pytest.fixture
+def choices(monkeypatch) -> list[int]:
+    """One entry per path choice made. A cost run checks it: all of its links when
+    placing, none when keeping, so a keep that silently chose again is not measured as a
+    keep."""
+    made: list[int] = []
+
+    def counted(*args, **kwargs):
+        made.append(1)
+        return choose_path(*args, **kwargs)
+
+    monkeypatch.setattr(fork_save_service, "choose_path", counted)
+    return made
+
+
+@pytest.mark.parametrize("phase", ["place", "kept", "legacy"])
+def test_a_1000_link_fork_keeps_its_links_in_linear_time(types, choices, phase):
+    """Placing a fork's links, keeping them from the stored paths, and keeping them by
+    the pre-0017 fallback each cost CPU time linear in the number of links: at n, 4n, and
+    16n links (n at least 64, so 16n at least 1,024) the cost grows by at most
+    ``GROWTH_BOUND`` per fourfold step (``growth_ratios``: CPU time, fastest of three
+    rounds, measured again before a bound fails). Before ADR 0019 phase 1's change,
+    keeping 1,000 links took 6.99 s in one stretch. Fails a quadratic once its part at
+    16n costs more than twice the linear part; the two tests below fail a cheaper one
+    where the links are kept: in the stored-path read, or running Python per item."""
+    loop = asyncio.new_event_loop()
+
+    def make(size: int):
+        lab = _lab(size)
+        return lab, _ConnectionsRead(lab.rows), _phase_context(lab, phase)
+
+    def run(value) -> None:
+        lab, session, context = value
+        choices.clear()
+        reads = session.reads
+        resolution = loop.run_until_complete(_resolve(lab, session, context))
+        assert len(resolution.specs) == 3 * lab.size, phase
+        assert len(resolution.link_paths) == lab.size, phase
+        assert len(choices) == (lab.size if phase == "place" else 0), (phase, len(choices))
+        assert session.reads == reads + 1, phase
+
+    try:
+        n, times, ratios = growth_ratios(make, run, bound=GROWTH_BOUND, start=64)
+    finally:
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+    assert max(ratios) <= GROWTH_BOUND, (phase, n, times, ratios)
+
+
+def test_reading_the_stored_paths_takes_linear_time(types, monkeypatch):
+    """The part of keeping that runs on the event loop, timed alone: every
+    ``recorded_path`` call one keep makes, made again. Beside the rest of the keep a
+    lookup that scans strings inside C (each hop's identity in a tuple of the fork's
+    identities) can stay under ``GROWTH_BOUND`` at these sizes, and the count below does
+    not see it."""
+    read = fork_save_service.ForkPathContext.recorded_path
+
+    def make(size: int) -> list[tuple]:
+        lab = _lab(size)
+        context = _phase_context(lab, "kept")
+        calls: list[tuple] = []
+
+        def recorded(*args):
+            calls.append(args)
+            return read(*args)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(fork_save_service.ForkPathContext, "recorded_path", recorded)
+            asyncio.run(_resolve(lab, _ConnectionsRead(lab.rows), context))
+        assert len(calls) == size
+        return calls
+
+    def run(calls: list[tuple]) -> None:
+        paths = [read(*args) for args in calls]
+        assert None not in paths
+
+    n, times, ratios = growth_ratios(
+        make, run, bound=GROWTH_BOUND, start=128, min_base_seconds=0.0005
+    )
+    assert max(ratios) <= GROWTH_BOUND, (n, times, ratios)
+
+
+class _RunToItsEnd:
+    """An async function and its arguments in the shape ``call_profile`` profiles: a call
+    runs the coroutine to its end with one ``send``, so nothing it awaits may suspend."""
+
+    def __init__(self, function, *args, **kwargs) -> None:
+        self.__code__ = function.__code__
+        self.__qualname__ = function.__qualname__
+        self._start = lambda: function(*args, **kwargs)
+
+    def __call__(self) -> None:
+        with pytest.raises(StopIteration):
+            self._start().send(None)
+
+
+@pytest.mark.parametrize("phase", ["place", "kept", "legacy"])
+def test_a_fork_of_four_times_the_links_takes_four_times_the_steps(
+    types, choices, monkeypatch, phase
+):
+    """The same three phases counted, with no clock (``call_profile``): the Python steps
+    and calls of ``app.services`` and every Python function started outside it, a
+    ``UUID.__eq__`` a list membership test runs included. From 256 links to 1,024 the
+    count grows by at most ``STEPS_BOUND``. Fails a quadratic once its part at 256 links
+    is more than about 2 percent of the linear part, which CPU time cannot see; a scan
+    that runs no Python per item is not counted. The worker thread's work runs in this
+    thread here, since ``call_profile`` counts one thread; the first test proves which
+    thread runs it."""
+
+    async def in_this_thread(function, /, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    def steps(size: int) -> int:
+        lab = _lab(size)
+        context = _phase_context(lab, phase)
+        choices.clear()
+        with monkeypatch.context() as patched:
+            patched.setattr(fork_save_service.asyncio, "to_thread", in_this_thread)
+            profile = call_profile(
+                _RunToItsEnd(
+                    fork_save_service.resolve_canvas_wiring,
+                    _ConnectionsRead(lab.rows),
+                    lab.canvas,
+                    graph=lab.graph,
+                    context=context,
+                )
+            )
+        assert len(choices) == (size if phase == "place" else 0), (phase, len(choices))
+        return profile.steps + profile.call_events + len(profile.outside_starts)
+
+    small, large = steps(256), steps(1024)
+    assert large <= STEPS_BOUND * small, (phase, small, large, large / small)
 
 
 def _identities(canvas: dict) -> list[tuple]:
