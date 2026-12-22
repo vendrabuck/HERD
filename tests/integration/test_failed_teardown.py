@@ -41,7 +41,6 @@ happened" into a deterministic check instead of a sleep.
 import asyncio
 import io
 import json
-import os
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -52,12 +51,12 @@ import nats
 import pytest
 
 from ._device_teardown import delete_device_checked, delete_devices_checked
+from ._nats_helpers import NATS_URL_HOST
 from ._topology_teardown import delete_topology_checked
 from ._wiring_retry import retire_failed_rows_from_the_tick
 
 pytestmark = pytest.mark.asyncio
 
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 _DRIVERS_DIR = Path(__file__).resolve().parents[2] / "drivers"
 
 ROUTES = [

@@ -15,7 +15,6 @@ test_health_alerting_flow.py; if the host cannot reach NATS the test skips.
 import asyncio
 import io
 import json
-import os
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,11 +25,11 @@ import nats
 import pytest
 
 from ._device_teardown import delete_device_checked
+from ._nats_helpers import NATS_URL_HOST
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
 
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 _RESERVATIONS_SUBJECT = "herd.reservations.created"
 _EXECUTION_DLQ_SUBJECT = "herd.reservations.dlq.execution"
 _MOCK_L2_DIR = Path(__file__).resolve().parents[2] / "drivers" / "mock_l2"
