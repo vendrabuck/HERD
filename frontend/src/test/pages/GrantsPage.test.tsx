@@ -4,7 +4,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 
 // setup.ts already polyfills HTMLDialogElement.showModal/close to toggle the
 // `open` attribute, so dialogs become queryable by the "dialog" role. Do not
@@ -118,6 +118,24 @@ describe("GrantsPage", () => {
       );
     let requests: string[] = [];
 
+    /** Every request the page sends, whether or not a handler answers it, as `METHOD path`. */
+    const sent: string[] = [];
+    const record = ({ request }: { request: Request }) => {
+      sent.push(`${request.method} ${new URL(request.url).pathname}`);
+    };
+    beforeEach(() => {
+      sent.length = 0;
+      server.events.on("request:start", record);
+    });
+    afterEach(() => server.events.removeListener("request:start", record));
+    const PAGE_READS = ["GET /api/acl/grants", "GET /api/auth/groups"];
+    const NAME_READS = [
+      "POST /api/inventory/devices/batch",
+      "GET /api/cabling/topologies",
+      "GET /api/reservations/",
+      "GET /api/secrets/secrets",
+    ];
+
     /** Answers the four reads; each returns the entries it holds for what was asked. */
     function names(answer: () => Response | null | Promise<Response>, held = true) {
       requests = [];
@@ -210,20 +228,23 @@ describe("GrantsPage", () => {
       },
     );
 
-    it("reads once per type for a full page of grants, and nothing for a type it does not show", async () => {
+    it("sends one read per type for a full page of grants, none for a type it does not show, and no other", async () => {
       names(() => null);
       server.use(grantsHandler(rows(12)));
       const { unmount } = renderWithProviders(<GrantsPage />);
       await waitFor(async () => expect((await namesShown()).slice(0, 36)).not.toContain("Loading name"));
       await waitFor(() => expect([...requests].sort()).toEqual([...TYPES].sort()));
+      await flushPending();
+      expect([...sent].sort()).toEqual([...PAGE_READS, ...NAME_READS].sort());
       unmount();
       for (const [n, name] of ["fw-1", "HA pair", "\u2068soak\u2069 (\u2068ann\u2069)", "pve-login"].entries()) {
         names(() => null);
+        sent.length = 0;
         server.use(grantsHandler(rows().slice(n, n + 1)));
         const one = renderWithProviders(<GrantsPage />);
         await waitFor(async () => expect(await namesShown()).toEqual([name]));
         await flushPending();
-        expect(requests).toEqual([TYPES[n]]);
+        expect([...sent].sort()).toEqual([...PAGE_READS, NAME_READS[n]].sort());
         one.unmount();
       }
     });

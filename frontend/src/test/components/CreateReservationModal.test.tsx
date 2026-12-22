@@ -1259,6 +1259,31 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     for (const [text] of toastError.mock.calls) expect(text).not.toContain(D2);
   });
 
+  it("names a dynamic template the server did not find, from the list it was picked in (issue #2152)", async () => {
+    mockDynamicTemplates();
+    server.use(
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          {
+            detail: `Template ${DYNAMIC_TEMPLATE.id} not found in inventory`,
+            missing_template_ids: [DYNAMIC_TEMPLATE.id],
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[]} onClose={() => {}} />);
+    await addDynamicEntry();
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Reservation refused: 1 template was not found. It was deleted, or you cannot see it.\n\u2068${DYNAMIC_TEMPLATE.name}\u2069`,
+        { className: BREAK_ANYWHERE_CLASS },
+      ),
+    );
+  });
+
   it("an older server's plain 409 keeps the sentence toast and lists nothing", async () => {
     const sentence = `Time conflict: devices ['${D2}'] already reserved in the requested window`;
     server.use(

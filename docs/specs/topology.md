@@ -1422,9 +1422,13 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_import_non_admin_hidden_device_matches_nonexistent_device_report`, `test_import_non_admin_hidden_l3_switch_via_smuggled_id_is_redacted`, `test_import_non_admin_non_dry_run_hidden_device_creates_nothing`, `test_import_non_admin_fails_closed_when_visibility_unavailable`, `test_import_admin_never_calls_the_visibility_lookup`, `test_import_csv_hidden_device_matches_json_report`)
 - **TOPO-BULK-12.** Each row is fully validated (both passes) before any write; an
   invalid row is rejected `topology validation failed: ` followed by
-  `<reason>(<edge_id>)` and `<node_id>[<index>] (<reason>)` entries. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_import_route_reasons_included_in_reject_message`)
+  `<reason>(<name> to <name>)` and `<name>[<index>] (<reason>)` entries, each node
+  named from the file, never by its id (issue #2152): its device's name, else its
+  label, else `unnamed device` or `unnamed element`, and `unknown device` for a node
+  the file does not hold. Lines of one row that share an id, or that have none when
+  more than one lacks it, are each `an unnamed line`. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_validation_reasons`, `_node_names`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_an_import_reason_names_lines_and_switches_and_never_an_id`, `test_import_route_reasons_included_in_reject_message`)
 - **TOPO-BULK-13.** A 503 raised while judging a row (`l3_config_unavailable`) stops the
   whole request with that 503; on a committing import rows already processed keep their
   committed writes, and on a dry run the rehearsal is rolled back as always. \

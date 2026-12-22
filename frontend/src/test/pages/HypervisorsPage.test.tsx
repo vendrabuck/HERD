@@ -398,13 +398,17 @@ describe("HypervisorsPage", () => {
     secret_id: "deadbeef-0000-4000-8000-000000000000",
   };
 
-  it("list labels an orphaned secret reference explicitly", () => {
+  it("list labels an orphaned secret reference explicitly, in amber on the words themselves", () => {
     mockUsePaginatedHypervisors.mockReturnValue({
       data: { items: [ORPHANED], total: 1 },
       isLoading: false,
     });
     render(<HypervisorsPage />);
-    expect(screen.getByText("Deleted secret deadbeef")).toBeInTheDocument();
+    const words = screen.getByText("Deleted secret deadbeef");
+    // A colour on the cell around them would lose to the words' own class.
+    expect(words).toHaveClass("text-amber-600");
+    expect(words).not.toHaveClass("text-gray-500");
+    expect(words).toHaveAttribute("title", `Secret id ${ORPHANED.secret_id}`);
   });
 
   it("list says Loading name while secrets are still loading, and Unknown secret when they failed", () => {
@@ -414,7 +418,7 @@ describe("HypervisorsPage", () => {
     });
     mockUseSecrets.mockReturnValue({ data: undefined, isError: false });
     const { rerender } = render(<HypervisorsPage />);
-    expect(screen.getByText("Loading name")).toBeInTheDocument();
+    expect(screen.getByText("Loading name")).toHaveClass("text-gray-500");
     expect(screen.queryByText(/Deleted secret|deadbeef/)).not.toBeInTheDocument();
     mockUseSecrets.mockReturnValue({ data: undefined, isError: true, refetch: vi.fn() });
     rerender(<HypervisorsPage />);

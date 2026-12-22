@@ -431,15 +431,12 @@ export function HypervisorsPage() {
                       <td className="px-4 py-3 font-medium text-gray-900">{h.name}</td>
                       <td className="px-4 py-3 text-gray-600">{h.hypervisor_type}</td>
                       <td className="px-4 py-3 text-gray-600 font-mono text-xs">{h.endpoint}</td>
-                      <td
-                        className={`px-4 py-3 ${
-                          secretIsOrphaned(h.secret_id) ? "text-amber-600" : "text-gray-600"
-                        }`}
-                      >
+                      <td className="px-4 py-3 text-gray-600">
                         <NameOrWords
                           label={secretLabel(h.secret_id, secretsQuery)}
                           kind="Secret"
                           id={h.secret_id}
+                          warning={secretIsOrphaned(h.secret_id)}
                         />
                       </td>
                       <td className="px-4 py-3 text-gray-600">

@@ -205,6 +205,8 @@ export function LdapSyncPage() {
     }
   };
 
+  const deleteGroup = deleteTarget && groupLabel(deleteTarget.herd_group_id, groupsQuery);
+
   return (
     <div className="h-full overflow-y-auto">
       <div className="px-6 xl:px-12 2xl:px-16 py-8">
@@ -514,15 +516,21 @@ export function LdapSyncPage() {
         title="Delete mapping"
         description={
           // The group DN and the HERD group's name are operator text, each in
-          // its own <bdi> (issue #1854).
+          // its own <bdi> (issue #1854). A group without a name to show is not
+          // quoted: `Deleted group` is no group's name (issue #2152).
           <>
             Delete the mapping for &quot;
             {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.group_dn)}</bdi>}
-            &quot;? The HERD group &quot;
-            {deleteTarget && (
-              <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(groupLabel(deleteTarget.herd_group_id, groupsQuery).text)}</bdi>
-            )}
-            &quot; keeps its current members; it simply stops syncing from the directory.
+            &quot;?{" "}
+            {deleteGroup?.named ? (
+              <>
+                The HERD group &quot;
+                <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteGroup.text)}</bdi>&quot;
+              </>
+            ) : (
+              "Its HERD group"
+            )}{" "}
+            keeps its current members; it simply stops syncing from the directory.
           </>
         }
         confirmLabel="Delete"

@@ -1539,7 +1539,58 @@ async def test_import_validation_failure_rejects_row():
         ):
             report = await import_topologies(db, raw, "json", True, USER_ID, "viewer")
     assert report.rejected == 1
-    assert "topology validation failed" in report.rows[0].reason
+    # The line by its two devices, not by its id e1 (issue #2152).
+    assert report.rows[0].reason == "topology validation failed: no_path(a to b)"
+
+
+def test_an_import_reason_names_lines_and_switches_and_never_an_id():
+    """Issue #2152: each refused line and route is named from the file, in words where
+    the file holds no name. Two lines under one id cannot be told apart, so neither
+    one's devices are named."""
+    from app.schemas.topology import InvalidEdge, InvalidRoute, TopologyValidationResponse
+    from app.services.bulk_service import _validation_reasons
+
+    def line(edge_id, source, target):
+        return {"id": edge_id, "source": source, "target": target}
+
+    canvas = {
+        "nodes": [
+            {"id": "n1", "data": {"device": {"name": "core-sw"}, "label": "drawn as"}},
+            {"id": "n2", "data": {"device": {"name": " "}, "label": "lab router"}},
+            {"id": "n3", "data": {"device": {"id": str(uuid.uuid4())}}},
+            {"id": "n4", "type": "networkElementNode", "data": {"element": {"label": "Internet"}}},
+            {"id": "n5", "type": "networkElementNode", "data": None},
+        ],
+        "edges": [
+            line("e1", "n1", "n2"),
+            line("e2", "n3", "gone"),
+            line("e3", "n4", "n5"),
+            line("e4", "n1", "n2"),
+            line("e4", "n2", "n3"),
+            line(None, "n1", "n4"),
+        ],
+    }
+    ids = ["e1", "e2", "e3", "e4", "", "not-in-the-file"]
+    validation = TopologyValidationResponse(
+        valid=False,
+        invalid_edges=[InvalidEdge(edge_id=i, layer="L1", reason="no_path") for i in ids],
+        invalid_routes=[
+            InvalidRoute(node_id="n1", index=2, reason="l3_bad_destination"),
+            InvalidRoute(node_id="n3", index=None, reason="l3_malformed"),
+            InvalidRoute(node_id="gone", index=0, reason="l3_bad_destination"),
+        ],
+    )
+    assert _validation_reasons(canvas, validation) == [
+        "no_path(core-sw to lab router)",
+        "no_path(unnamed device to unknown device)",
+        "no_path(Internet to unnamed element)",
+        "no_path(an unnamed line)",
+        "no_path(core-sw to Internet)",
+        "no_path(an unnamed line)",
+        "core-sw[2] (l3_bad_destination)",
+        "unnamed device[-] (l3_malformed)",
+        "unknown device[0] (l3_bad_destination)",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1630,14 +1681,14 @@ async def test_import_l3_config_unavailable_aborts_whole_request():
 @pytest.mark.asyncio
 async def test_import_route_reasons_included_in_reject_message():
     """S9: a routes-only validation failure names the route reason(s) in the
-    per-row reject message, "<node_id>[<index>] (<reason>)", the same shape
-    edges use."""
+    per-row reject message, "<switch name>[<index>] (<reason>)"."""
     import json
 
     from app.schemas.topology import InvalidRoute, TopologyValidationResponse
     from app.services import bulk_service
 
-    raw = json.dumps([{"name": "BadRoute", "canvas": {"nodes": [], "edges": []}}]).encode()
+    nodes = [{"id": "n0", "data": {"label": "core-sw"}}]
+    raw = json.dumps([{"name": "BadRoute", "canvas": {"nodes": nodes, "edges": []}}]).encode()
     bad_validation = TopologyValidationResponse(
         valid=False,
         invalid_edges=[],
@@ -1658,7 +1709,7 @@ async def test_import_route_reasons_included_in_reject_message():
                     db, raw, "json", False, USER_ID, "viewer"
                 )
     assert report.rejected == 1
-    assert "n0[0] (l3_bad_destination)" in report.rows[0].reason
+    assert report.rows[0].reason == ("topology validation failed: core-sw[0] (l3_bad_destination)")
 
 
 @pytest.mark.asyncio

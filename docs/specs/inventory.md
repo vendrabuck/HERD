@@ -2039,7 +2039,7 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors_by_secret`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorSecretRefResponse`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_lists_referencing_hypervisors`, `test_by_secret_internal_unknown_secret_returns_empty`); `tests/integration/test_dynamic_resources.py` (`test_secret_delete_refused_while_hypervisor_references_it`)
 - **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists as
-  `Deleted secret <first 8>` once the secrets list has loaded (`Loading name` before, and
+  `Deleted secret <first 8>`, in amber, once the secrets list has loaded (`Loading name` before, and
   `Unknown secret` when the list failed; issue #2152), and the edit form keeps it selected
   with a warning. A device group reads, in the table and as the form's current choice,
   `Loading name`, `Unknown group` when the list failed, or `Deleted group` when the list
@@ -2049,7 +2049,7 @@ under `/hypervisors`.
   option's label (`<name> (<type>)`, `<name> (managed by <service>)`), and the option's
   value stays the secret's id (issue #1854). \
   Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/nameLabels.ts` (`secretLabel`, `deletedSecretText`, `groupLabel`); `frontend/src/lib/operatorText.ts` (`isolated`) \
-  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list says Loading name while secrets are still loading, and Unknown secret when they failed`, `says %s for a device group it cannot name, in the list and in the form (issue #2152)`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
+  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly, in amber on the words themselves`, `list says Loading name while secrets are still loading, and Unknown secret when they failed`, `says %s for a device group it cannot name, in the list and in the form (issue #2152)`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
 - **INV-HYP-11.** Name, endpoint, and type must not be blank or whitespace, on create
   and on update. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorCreate`, `HypervisorUpdate`) \

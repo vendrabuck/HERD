@@ -1517,13 +1517,14 @@ group so the HERD group's membership follows the directory.
   mappings can be cleaned up; deleting an unknown mapping answers 404. The admin page asks
   before a delete; its confirmation,
   `Delete the mapping for "<group DN>"? The HERD group "<group name>" keeps its current members; it simply stops syncing from the directory.`,
-  holds the DN and the group's name (or the list's words for it) each in a `<bdi>` holding `containedText` of it and
-  carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). The page names each
+  holds the DN and the group's name each in a `<bdi>` holding `containedText` of it and
+  carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854); while the list gives
+  no name, `Its HERD group` stands for `The HERD group "<group name>"`. The page names each
   mapping's HERD group from the group list: `Loading name` while it is out, `Unknown
   group` when it failed, and `Deleted group` when it does not hold the group, never any
   part of the id, which is the words' tooltip (issue #2152). \
   Enforced in: `frontend/src/lib/nameLabels.ts` (`groupLabel`); `services/auth/app/routers/ldap_sync.py` (`list_mappings`, `delete_mapping`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`LdapSyncPage`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`); `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`); `frontend/src/test/pages/LdapSyncPage.test.tsx` (`delete shows a confirm dialog and, on confirm, deletes and toasts`, `the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)`)
+  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`); `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`); `frontend/src/test/pages/LdapSyncPage.test.tsx` (`delete shows a confirm dialog and, on confirm, deletes and toasts`, `the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)`, `the delete confirmation quotes no name for a HERD group that %s (issue #2152)`)
 - **IAM-MAP-9.** Every mapping and run route is admin and superadmin only, and 401 to an
   unauthenticated caller. \
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`_admin_or_superadmin`) \
@@ -1998,7 +1999,7 @@ in section 5 (`services/acl/app/routers/grants.py`).
   reservation`, or `Deleted secret <first 8>` for a resource that does not exist; `Unnamed
   reservation` for one with neither purpose nor owner. The id is never the name. \
   Enforced in: `frontend/src/pages/admin/GrantsPage.tsx` (`GrantsPage`); `frontend/src/hooks/useGrantResourceNames.ts` (`useGrantResourceNames`); `frontend/src/api/reservations.ts` (`fetchAdminReservationNames`, `useAdminReservationNames`); `frontend/src/api/secrets.ts` (`useSecrets`); `frontend/src/lib/nameLabels.ts` (`adminReservationLabel`, `topologyLabel`, `secretLabel`, `groupLabel`) \
-  Pinned by: `frontend/src/test/pages/GrantsPage.test.tsx` (`names each resource by its type, and keeps the id under the name`, `shows words %s, never the id as the name`, `reads once per type for a full page of grants, and nothing for a type it does not show`, `fails the reservations read on an answer it did not ask for or cannot read, never a name`); `frontend/src/test/lib/nameLabels.test.ts` (`a reservation by purpose and owner`); `tests/e2e/test_acl_grants_playwright.py` (`test_the_grants_page_names_each_resource_and_says_words_for_a_deleted_one`)
+  Pinned by: `frontend/src/test/pages/GrantsPage.test.tsx` (`names each resource by its type, and keeps the id under the name`, `shows words %s, never the id as the name`, `sends one read per type for a full page of grants, none for a type it does not show, and no other`, `fails the reservations read on an answer it did not ask for or cannot read, never a name`); `frontend/src/test/lib/nameLabels.test.ts` (`a reservation by purpose and owner`); `tests/e2e/test_acl_grants_playwright.py` (`test_the_grants_page_names_each_resource_and_says_words_for_a_deleted_one`)
 
 **Out of scope.** What each resource's owning service does with a grant is in that
 service's area; secrets are in `operations-and-observability.md`.

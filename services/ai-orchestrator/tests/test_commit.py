@@ -327,7 +327,7 @@ def _conflict_entry(**overrides):
     return entry
 
 
-async def _commit_against_reservations_answer(async_client, status, body):
+async def _commit_against_reservations_answer(async_client, status, body, commit_body=None):
     with respx.mock(assert_all_called=True) as mock:
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
@@ -336,7 +336,7 @@ async def _commit_against_reservations_answer(async_client, status, body):
         rollback = mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
         headers = {"Authorization": f"Bearer {_user_token()}"}
         async with async_client as client:
-            resp = await client.post("/commit", json=_commit_body(), headers=headers)
+            resp = await client.post("/commit", json=commit_body or _commit_body(), headers=headers)
     assert rollback.called
     return resp
 
@@ -506,15 +506,23 @@ async def test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_l
 
 async def test_commit_names_a_device_reservations_did_not_find_by_its_role(async_client):
     """Issue #2152: `missing_device_ids` beside the refusal's sentence is read back into
-    the proposal's roles, so no id reaches the dialog; the id may have been sent in
-    another form than the canonical one reservations answers."""
+    the proposal's roles, so no id reaches the dialog. The commit sends the id in upper
+    case here, and reservations answers its canonical form."""
+    commit = _commit_body()
+    lost = commit["devices"][1]
+    lost["device_id"] = DEVICE_B.upper()
+    assert lost["device_id"] != DEVICE_B
     sentence = f"Device {DEVICE_B} not found in inventory"
     resp = await _commit_against_reservations_answer(
-        async_client, 422, {"detail": sentence, "missing_device_ids": [DEVICE_B]}
+        async_client,
+        422,
+        {"detail": sentence, "missing_device_ids": [DEVICE_B]},
+        commit_body=commit,
     )
     assert resp.status_code == 422
-    role = next(d["role"] for d in _commit_body()["devices"] if d["device_id"] == DEVICE_B)
-    assert resp.json() == {"detail": f"Failed to create reservation: {role} not found in inventory"}
+    assert resp.json() == {
+        "detail": f"Failed to create reservation: {lost['role']} not found in inventory"
+    }
 
 
 @pytest.mark.parametrize("missing", [None, "x", [], ["not-a-device-of-the-commit"], [{}]])
