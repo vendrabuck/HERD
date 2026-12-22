@@ -285,9 +285,11 @@ ORDER BY p.reservation_id, p.switch_device_id, p.port;
 
 For each reservation it lists, run the manual retry once the switch answers, as above.
 The retry removes the port from the number and settles the row, and the row then no
-longer holds the number. Run the query again to confirm: a settled row is not listed. Do
-not set an allocation back to `ACTIVE` by hand: allocation status moves only from
-`ACTIVE` to `RELEASED`, and the number may already be assigned to another allocation.
+longer holds the number. Run the query again to confirm: a settled row is not listed. A
+row whose `last_error` says its switch was not found stays listed and keeps holding the
+number (issue #2177). Do not set an allocation back to `ACTIVE` by hand: allocation
+status moves only from `ACTIVE` to `RELEASED`, and the number may already be assigned to
+another allocation.
 
 ## Remote access to NATS and Postgres
 
