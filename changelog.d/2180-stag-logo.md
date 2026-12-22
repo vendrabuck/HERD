@@ -1,0 +1,1 @@
+- Changed: The HERD logo is a green stag, in place of the blue H on a dark square: the browser tab icon, the login, register, and single sign-on pages, and the tab icon and header mark of every manual page, release pages included. The drawing has no background of its own, so it is dark green on a light background and light green on a dark one.

@@ -22,6 +22,7 @@ from __future__ import annotations
 import http.server
 import re
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -1035,6 +1036,45 @@ def test_the_gateway_policy_admits_what_the_web_app_loads(pw_page):
         "line": "underline",
         "images": [True, True],
     }, seen
+
+
+DARK_GREEN = [39, 103, 56]
+LIGHT_GREEN = [104, 184, 101]
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_shipped_logo_paints_the_green_its_background_needs(pw_page, scheme):
+    """The logo file's own <style> works in an image under the policy (issue #2180):
+    alone, as the tab icon, its green follows the reader's colour scheme; a page that
+    names a background gets that green whatever the scheme; outside the drawing the
+    file is transparent. (40, 34) is inside the head."""
+    logo = (Path(__file__).resolve().parents[2] / "frontend/public/herd.svg").read_text()
+    uses = ["/herd.svg", "/herd.svg#on-light", "/herd.svg#on-dark"]
+    tail = "".join(f"<img alt='logo' width='64' height='64' src='{use}'>" for use in uses)
+    pw_page.emulate_media(color_scheme=scheme)
+    _serve_files(
+        pw_page,
+        _settings(SCROLLS, tail=tail),
+        {"/herd.svg": ("image/svg+xml", logo)},
+        csp=POLICY,
+    )
+    assert _check(pw_page, policy=POLICY) == []
+    painted = pw_page.evaluate(
+        "() => [...document.images].map((image) => {"
+        " const canvas = document.createElement('canvas');"
+        " canvas.width = canvas.height = 64;"
+        " const context = canvas.getContext('2d');"
+        " context.drawImage(image, 0, 0, 64, 64);"
+        " const at = (x, y) => [...context.getImageData(x, y, 1, 1).data];"
+        " return { head: at(40, 34), corner: at(1, 1) }; })"
+    )
+    followed = LIGHT_GREEN if scheme == "dark" else DARK_GREEN
+    assert [p["head"] for p in painted] == [
+        [*followed, 255],
+        [*DARK_GREEN, 255],
+        [*LIGHT_GREEN, 255],
+    ]
+    assert [p["corner"][3] for p in painted] == [0, 0, 0]
 
 
 # Each case: (page tail, module script or None, the problem the check reports).
