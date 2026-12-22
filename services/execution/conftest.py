@@ -154,14 +154,13 @@ def _judgments_run_with_the_collector_off(monkeypatch):
     both of `herd_common.device_config`'s judgments make (the published schema's and
     the registry's), so the fixture wraps that name with `collector_off()`, the one
     helper for this (`herd_common.collector_off`, issue #2036): the collector is turned
-    off when the walk starts and put back as it was when the walk ends, however it
-    ends. Some
-    tests here judge to the interpreter's recursion limit (CFG-SCHEMA-5); no automatic
-    collection runs there, so no finalizer of garbage an earlier test left is called
-    where it gets no frame. A finalizer the walk itself sets off still runs, and its
-    exception still reaches `sys.unraisablehook`; garbage waits for the next
-    collection after the walk. Every test gets it, so a judgment of any shape needs
-    nothing of its own."""
+    off when the walk starts and, unless another block is open, put back as it was when
+    the walk ends, however it ends. Some tests here judge to the interpreter's recursion
+    limit (CFG-SCHEMA-5); no automatic collection runs there, so no finalizer of garbage
+    an earlier test left is called where it gets no frame. A finalizer the walk itself
+    sets off still runs, and its exception still reaches `sys.unraisablehook`; garbage
+    waits for the next collection after the walk. Every test gets it, so a judgment of
+    any shape needs nothing of its own."""
     library_best_match = jsonschema.exceptions.best_match
 
     def best_match(*args, **kwargs):

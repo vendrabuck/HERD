@@ -378,10 +378,9 @@ def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch)
     interpreter allows, the youngest generation's threshold is set to 1 and new objects
     the collector counts are made (instances of a plain class: an empty list can come
     from CPython's free list, which the count does not see), which runs a collection at
-    that frame when the collector is on. The
-    collector is off there and the loop is still waiting; the finalizer's ValueError
-    reached `sys.unraisablehook` during the walk; and each judgment leaves the
-    collector as it found it, on or off."""
+    that frame when the collector is on. The collector is off there and the loop is
+    still waiting; the finalizer's ValueError reached `sys.unraisablehook` during the
+    walk; and each judgment leaves the collector as it found it, on or off."""
     import asyncio
     import gc
     import sys
