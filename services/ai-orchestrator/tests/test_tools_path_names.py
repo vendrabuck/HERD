@@ -301,9 +301,10 @@ NAME_SENTENCE = "Call every device by its name"
 ID_RULE = (
     "- Call every device by its name: the name the <devices> list gives it, or the name "
     "or device_name a tool result gives it. Call the topology by the topology_name in "
-    "<reservation>, and a run's driver and people by the driver_name, user_name, and "
-    "retried_by_name of the run. When the data gives no name for something, call it by "
-    "the words it gives instead (its device_description, "
+    "<reservation>, where a < or > of the name is written as &lt; or &gt; (write the "
+    "plain character when you use the name), and a run's driver and people by the "
+    "driver_name, user_name, and retried_by_name of the run. When the data gives no name "
+    "for something, call it by the words it gives instead (its device_description, "
     'such as "a device you cannot see", or its topology_description, '
     "driver_description, user_description, or retried_by_description). Do not write an "
     "id (of a device, a driver, the reservation, a topology, a user, a configuration "

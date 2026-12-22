@@ -182,6 +182,7 @@ async def test_a_failed_name_read_costs_its_own_names_only(read, failure, caplog
     assert "secret detail" not in result["content"]
     (record,) = [r for r in caplog.records if r.getMessage() == EVENT]
     assert record.error_class == error_class
+    assert record.status_code == {"503": 503, "401": 401}.get(failure)
     assert record.names_of == {"batch": "devices", "driver": "drivers"}.get(read, "hypervisors")
     if read == "driver":
         assert record.failed == 4
@@ -267,6 +268,33 @@ async def test_who_retried_a_run_is_the_asker_or_an_administrator(retried_by, ex
     rows = [run("configure", DUT, MGMT_DRIVER, ME, "retry", retried_by)]
     (item,) = _items(await list_runs(RunWorld(rows=rows), GRANTED_USER))
     assert (item["retried_by_name"], item.get("retried_by_description")) == expected
+
+
+async def test_an_id_is_matched_in_any_spelling_a_uuid_has():
+    """Upper case, braces, or a urn in a run's ids, and upper case in the records' own ids,
+    cost no name and no second read, and the row keeps each id as execution wrote it."""
+    device, driver = "abcdefab-0000-0000-0000-00000000000a", "fedcbafe-0000-0000-0000-00000000000b"
+    spellings = [
+        (device, driver),
+        (device.upper(), driver.upper()),
+        (f"{{{device}}}", f"urn:uuid:{driver}"),
+    ]
+
+    def devices(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [{"id": device.upper(), "name": "dut-x"}]})
+
+    world = RunWorld(
+        rows=[run("configure", *ids, ME, "user") for ids in spellings],
+        batch=devices,
+        driver=_answer(json={"id": driver.upper(), "name": "drv-x"}),
+    )
+    items = _items(await list_runs(world, GRANTED_USER))
+    assert [(i["device_name"], i["driver_name"]) for i in items] == [("dut-x", "drv-x")] * 3
+    assert [(i["device_id"], i["driver_id"]) for i in items] == spellings
+    (batch,) = world.to(BATCH_URL)
+    assert json.loads(batch.content) == {"device_ids": [device]}
+    (read,) = world.to(DRIVERS_URL)
+    assert read.url.path.endswith(f"/{driver}")
 
 
 @pytest.mark.parametrize("name", [None, "", "  ", 7])
@@ -359,6 +387,7 @@ async def test_the_tool_description_asks_for_names_not_ids():
     for thing in ("device", "driver", "user", "retried_by"):
         assert f"{thing}_name" in text and f"{thing}_description" in text
     assert "not the id unless the person asks for that id" in text
+    assert "A user_name or retried_by_name is always the person asking." in text
 
 
 def test_the_world_covers_every_kind_of_run_the_words_tell_apart():

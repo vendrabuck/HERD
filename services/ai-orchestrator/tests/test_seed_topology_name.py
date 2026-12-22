@@ -10,6 +10,7 @@ import httpx
 import pytest
 from app.config import settings
 from app.services import reservation_context as ctx_module
+from app.services.ai_client import RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT
 from app.services.reservation_context import (
     TOPOLOGY_NAME_TIMEOUT_SECONDS,
     UNNAMED_TOPOLOGY_DESCRIPTION,
@@ -29,11 +30,15 @@ NAMED = {"items": [{"id": TOPOLOGY_ID, "name": "edge-lab"}], "total": 1}
 
 class _World:
     """Reservations, inventory, and cabling for one gather; every request is kept.
-    `topology` is cabling's answer, a response or a (possibly async) function."""
+    `topology` is cabling's answer, a response or an async function; `before_device` is
+    awaited before inventory answers."""
 
-    def __init__(self, monkeypatch, topology, *, topology_id=TOPOLOGY_ID, extra=None) -> None:
+    def __init__(
+        self, monkeypatch, topology, *, topology_id=TOPOLOGY_ID, extra=None, before_device=None
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self._topology = topology
+        self._before_device = before_device
         self._reservation = {
             "id": str(RESERVATION_ID),
             "status": "ACTIVE",
@@ -58,6 +63,8 @@ class _World:
                 return self._topology
             return await self._topology(request)
         if request.url.path.endswith(f"/devices/{DEVICE}"):
+            if self._before_device is not None:
+                await self._before_device()
             return httpx.Response(200, json={"id": DEVICE, "name": "dut-a"})
         return httpx.Response(200, json=self._reservation)
 
@@ -76,6 +83,39 @@ async def test_the_seed_names_the_topology_with_the_callers_own_token(monkeypatc
     assert "X-Internal-Token" not in read.headers
     assert read.extensions["timeout"] == httpx.Timeout(TOPOLOGY_NAME_TIMEOUT_SECONDS).as_dict()
     assert TOPOLOGY_NAME_TIMEOUT_SECONDS == 5.0
+
+
+@pytest.mark.parametrize("spelling", ["{}", "{{{}}}", "urn:uuid:{}"])
+async def test_the_topologys_id_is_matched_in_any_spelling(monkeypatch, spelling):
+    """An upper-case id in cabling's answer, and any spelling of a UUID on the reservation,
+    name the topology; the read asks for the id in its one lower-case spelling."""
+    topology_id = "abcdefab-0000-0000-0000-00000000000a"
+    answer = {"items": [{"id": topology_id.upper(), "name": "edge-lab"}]}
+    written = spelling.format(topology_id.upper())
+    world = _World(monkeypatch, httpx.Response(200, json=answer), topology_id=written)
+    seed = await gather_reservation_seed("t", RESERVATION_ID)
+    assert seed.reservation["topology_name"] == "edge-lab"
+    assert seed.reservation["topology_id"] == written
+    (read,) = world.topology_reads()
+    assert read.url.params["id"] == topology_id
+
+
+async def test_the_topology_is_read_beside_the_devices(monkeypatch):
+    """Neither read waits for the other: each answers only once both have arrived."""
+    both = asyncio.Barrier(2)
+
+    async def arrive() -> None:
+        async with asyncio.timeout(3):
+            await both.wait()
+
+    async def topology(request: httpx.Request) -> httpx.Response:
+        await arrive()
+        return httpx.Response(200, json=NAMED)
+
+    _World(monkeypatch, topology, before_device=arrive)
+    seed = await gather_reservation_seed("t", RESERVATION_ID)
+    assert seed.reservation["topology_name"] == "edge-lab"
+    assert seed.devices == [{"id": DEVICE, "name": "dut-a"}]
 
 
 async def test_a_reservation_without_a_topology_reads_and_says_nothing(monkeypatch):
@@ -118,8 +158,22 @@ async def test_a_failed_name_read_never_fails_the_seed(monkeypatch, caplog, topo
     assert seed.devices == [{"id": DEVICE, "name": "dut-a"}]
     (record,) = [r for r in caplog.records if r.getMessage() == EVENT]
     assert record.error_class == error_class
+    refused = topology.status_code if error_class == "HTTPStatusError" else None
+    assert record.status_code == refused
     logged = json.dumps({k: str(v) for k, v in record.__dict__.items()})
     assert "secret detail" not in logged and "http://" not in logged
+
+
+async def test_a_topology_id_that_is_not_a_uuid_costs_only_the_name(monkeypatch, caplog):
+    world = _World(monkeypatch, httpx.Response(200, json=NAMED), topology_id="not-a-uuid")
+    with caplog.at_level(logging.WARNING, logger="app.services.reservation_context"):
+        seed = await gather_reservation_seed("t", RESERVATION_ID)
+    assert seed.reservation["topology_description"] == UNNAMED_TOPOLOGY_DESCRIPTION
+    assert "topology_name" not in seed.reservation
+    assert seed.devices == [{"id": DEVICE, "name": "dut-a"}]
+    assert world.topology_reads() == []
+    (record,) = [r for r in caplog.records if r.getMessage() == EVENT]
+    assert (record.error_class, record.status_code) == ("ValueError", None)
 
 
 @pytest.mark.parametrize(
@@ -164,6 +218,17 @@ async def test_the_seeds_topology_keys_are_never_the_reservations_own(monkeypatc
     _World(monkeypatch, httpx.Response(503), extra=planted)
     rendered = render_seed_block(await gather_reservation_seed("t", RESERVATION_ID))
     assert "planted" not in rendered
+
+
+def test_the_prompt_says_how_the_seed_writes_a_names_angle_brackets():
+    """A harmless name reaches the model with its angle brackets as entities, so the base
+    prompt says what they stand for and that a reply uses the plain characters."""
+    seed = ReservationSeed(reservation={"topology_id": TOPOLOGY_ID, "topology_name": "a<->b"})
+    assert "  topology_name: a&lt;-&gt;b\n" in render_seed_block(seed)
+    assert (
+        "topology_name in <reservation>, where a < or > of the name is written as &lt; or "
+        "&gt; (write the plain character when you use the name)"
+    ) in " ".join(RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT.split())
 
 
 def test_a_topology_name_cannot_leave_its_line_or_its_block():

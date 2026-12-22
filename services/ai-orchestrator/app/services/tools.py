@@ -126,9 +126,11 @@ UNNAMED_HOP_DESCRIPTION = "a device HERD could not name"
 
 # Run row words (issue #2178, AI-TOOL-17), on the same rule: fixed text for whatever a
 # run row cannot name. A dynamic-instance run stores its hypervisor's id in `device_id`
-# (CFG-RUN-10), so its row says what the id is, named or not. No route lets a person
-# read another user's name by id, so another user is only ever these words; only an
-# admin can retry a run (CFG-RUN-5), so another person who retried is an administrator.
+# (CFG-RUN-10), so its row says what the id is, named or not. A run names only the person
+# asking, from their own token: anybody else is these words by decision (AI-TOOL-17),
+# since naming them would take a read of that person by id, which this service does not
+# make. Only an admin can retry a run (CFG-RUN-5), so another person who retried is an
+# administrator.
 HYPERVISOR_DESCRIPTION = "the hypervisor HERD runs the dynamic instance on"
 UNNAMED_DRIVER_DESCRIPTION = "a driver HERD could not name"
 WIRING_USER_DESCRIPTION = "HERD's wiring system"
@@ -295,7 +297,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "filters: device_id (limit to runs on one device), status "
             "(PENDING, RUNNING, SUCCESS, FAILED). Each run carries device_name, "
             "driver_name, and user_name beside device_id, driver_id, and user_id, "
-            "and retried_by_name beside retried_by when somebody retried it. When a "
+            "and retried_by_name beside retried_by when somebody retried it. A "
+            "user_name or retried_by_name is always the person asking. When a "
             "name is null the run carries device_description, driver_description, "
             "user_description, or retried_by_description instead: the words to call "
             "it by. A device_description beside a device_name says what that thing "

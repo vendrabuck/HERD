@@ -237,7 +237,8 @@ def _seed_line_text(name: str) -> str:
     """A topology's name as one line of the seed that cannot close its block. Any
     signed-in user can name a topology, not only the reservation's owner, so a line break
     in it must not start a line of its own and a tag in it must not read as the seed's:
-    runs of whitespace become one space, and angle brackets their HTML entities."""
+    runs of whitespace become one space, and angle brackets their HTML entities. The base
+    system prompt tells the model to write the plain characters when it uses the name."""
     return " ".join(name.split()).replace("<", "&lt;").replace(">", "&gt;")
 
 
