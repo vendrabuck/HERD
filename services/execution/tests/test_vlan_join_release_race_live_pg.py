@@ -705,12 +705,18 @@ async def test_a_release_holding_its_lock_makes_the_join_wait_and_lose(
 ):
     """The release first: it has run its guarded UPDATE and holds the row, uncommitted;
     the join arrives, waits on the row lock, then finds the row RELEASED and fails its
-    row for the build retry instead of committing an ACTIVE membership."""
+    row for the build retry instead of committing an ACTIVE membership. The port's
+    FAILED row still names an older, RELEASED allocation (a retried join the retry
+    re-resolved, WIRE-RETRY-8), so it does not hold the allocation under test
+    (WIRE-VLAN-4), and the failure write moves it there."""
     h = _Harness()
-    (vlan_id,) = await _free_vlan_numbers(session_factory, 1)
+    vlan_id, older_vlan = await _free_vlan_numbers(session_factory, 2)
     try:
         alloc = await _seed(session_factory, h, vlan_id, scope=h.switches, defined=h.switches)
-        prior = await _seed_failed_join(session_factory, h, alloc, "0/0/1", "boom")
+        older = await _seed(
+            session_factory, h, older_vlan, scope=h.switches, defined=[], status="RELEASED"
+        )
+        prior = await _seed_failed_join(session_factory, h, older, "0/0/1", "boom")
         before = await _foreign_snapshot(session_factory, h)
         gate = pending.gate()
         join_engine, join_app = tagged("join")
@@ -1161,7 +1167,9 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
 ):
     """End to end on a real race: the release holds its guarded UPDATE uncommitted while
     a retry pass's join waits on the row lock, so the join loses after its add_to_vlan
-    landed on the number N. Its undo fails: the row owes the removal and keeps naming N.
+    landed on the number N. The retried row named an older, RELEASED allocation until
+    then, and the pass resolved N's for it, so it did not hold N's (WIRE-VLAN-4). Its
+    undo fails: the row owes the removal, and names N from that write on.
     The next retry removes the port from N and turns the row into a pending join, still
     on N; the one after re-allocates and adds on the fresh number. At every step a row
     names N until the removal succeeded, and no ACTIVE membership sits on an allocation
@@ -1176,7 +1184,9 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
     h = _Harness(n_switches=1)
     switch = h.switches[0]
     preferred = _derive_vlan_id(str(h.reservation))
-    vlan_id = next(n for n in await _free_vlan_numbers(session_factory, 2) if n != preferred)
+    vlan_id, older_vlan = [
+        n for n in await _free_vlan_numbers(session_factory, 3) if n != preferred
+    ][:2]
     wires = [
         {
             "device_a_id": h.dut,
@@ -1196,7 +1206,10 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
 
     try:
         alloc = await _seed(session_factory, h, vlan_id, scope=[switch], defined=[switch])
-        rid = await _seed_failed_join(session_factory, h, alloc, "0/0/1", "boom")
+        older = await _seed(
+            session_factory, h, older_vlan, scope=[switch], defined=[], status="RELEASED"
+        )
+        rid = await _seed_failed_join(session_factory, h, older, "0/0/1", "boom")
         before = await _foreign_snapshot(session_factory, h)
         gate = pending.gate()
         release_engine, _ = tagged("release")
