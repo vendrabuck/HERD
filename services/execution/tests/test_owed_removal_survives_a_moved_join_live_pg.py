@@ -90,7 +90,7 @@ class LiveStage(MovedJoinStage):
     def __init__(self, engine, schema: str):
         super().__init__(async_sessionmaker(engine, expire_on_commit=False), VLAN)
         self.engine = engine
-        self.schema = schema
+        self.schema_name = schema
         self.c = uuid.uuid4()
         # Set by a test: S1's add_to_vlan blocks until `release`, then answers a failure.
         self.gate: tuple[threading.Event, threading.Event] | None = None
@@ -219,7 +219,7 @@ async def test_two_passes_writing_the_moved_join_leave_one_owed_row_and_one_join
     p1 = await pending_join_over_an_owed_removal(stage)
     stage.join_components()
     app_name = f"moved-join-{uuid.uuid4().hex[:8]}"
-    engine = _engine(stage.schema, app_name)
+    engine = _engine(stage.schema_name, app_name)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async def run(write):

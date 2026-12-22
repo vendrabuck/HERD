@@ -170,7 +170,7 @@ PENDING_JOINS = {
     "claimed": {
         "attempts": 3,
         "last_error": "add_to_vlan failed: boom",
-        "claimed_until": datetime.now(timezone.utc) + timedelta(hours=1),
+        "claimed_until": timedelta(hours=1),  # from the time the test runs
     },
 }
 
@@ -183,7 +183,10 @@ async def test_no_writer_moves_a_pending_join_off_an_active_allocation(stage, wr
     parks it as an owed removal the tick drives (retryable reason, no attempts, no claim),
     a release failure changes nothing on it."""
     write, frozen, on_n0, on_n1 = WRITERS[writer]
-    p1 = await stage.seed_row(P1, status="FAILED", intended="ACTIVE", **PENDING_JOINS[kind])
+    values = dict(PENDING_JOINS[kind])
+    if "claimed_until" in values:
+        values["claimed_until"] += datetime.now(timezone.utc)
+    p1 = await stage.seed_row(P1, status="FAILED", intended="ACTIVE", **values)
     before = (await stage.rows_of())[stage.n1]
     if frozen:
         await stage.freeze()

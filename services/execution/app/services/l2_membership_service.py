@@ -254,7 +254,11 @@ async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: u
     attempts 0 (the release direction has not failed yet), JOIN_MOVED_PENDING_REMOVAL in
     place of any reason (a pinned one was a join's failure, not a removal's), its claim
     cleared as every park of a build row clears it (WIRE-CLAIM-2). The caller commits it
-    with the insert of the join's own row, so no commit holds one without the other."""
+    with the insert of the join's own row, so no commit holds one without the other.
+
+    The retry drives the removal, so after a join that landed. A retry's add that was in
+    flight on this allocation when the claim was cleared, and that then succeeds, flips
+    the row ACTIVE here again (the FAILED flip compares no direction, #1481)."""
     result = await db.execute(
         update(L2PortAssignment)
         .where(

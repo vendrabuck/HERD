@@ -3769,7 +3769,7 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     the `ACTIVE` row, so it is not released directly), is left as it is. While it stays
     on a live reservation the reservation-wide check keeps every memberless allocation
     of that reservation (WIRE-VLAN-4), and a removal such a pending join carries stays
-    recorded on it, undriven, until the port leaves or the reservation ends. No writer
+    recorded on it, undriven, until the row's intent is gone or the reservation ends. No writer
     leaves that on purpose: a join-direction writer moves the pending join it takes onto
     its allocation or parks it (WIRE-LEDGER-3), and a lost join's owed undo whose
     removal succeeds beside a tracked join is released rather than turned into a pending
@@ -3859,18 +3859,19 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   `vlan_service.py` (a cable added later).
 - When a cable change put two allocations of one reservation in one component, a port's
   next join resolves the older one (WIRE-VLAN-1), and its pending join on the other is
-  parked there as an owed removal (WIRE-LEDGER-3). The retry drives that removal after
-  the join, not before it, as for every owed removal beside a join (Open defects, the
-  two device models): on a one-access-VLAN device it may reset the port's access VLAN
-  under the `ACTIVE` membership when the two numbers differ; when they are equal it is
-  settled with no driver call once the join is `ACTIVE`. A pending join on a `RELEASED`
+  parked there as an owed removal (WIRE-LEDGER-3). The retry drives that removal, not
+  the save, so after a join that landed, as for every owed removal beside a join (Open
+  defects, the two device models): on a one-access-VLAN device it may reset the port's
+  access VLAN under the `ACTIVE` membership when the two numbers differ; when they are
+  equal it is settled with no driver call once the join is `ACTIVE`. A pending join on a `RELEASED`
   allocation is moved with no removal. On code that keeps an allocation while a `FAILED`
   row names it, such a row owes none; one an earlier release left may have owed one, and
   the ledger does not show it (`docs/OPERATIONS.md`, "L2 memberships left by an earlier
   release"). A retry's add that was in flight on the parked row's allocation when the
   row was parked and then succeeds records the row `ACTIVE` there again, so the port has
-  an `ACTIVE` row on each allocation until it leaves or the reservation ends (the #1481
-  limit). Recorded in the docstrings of `_pending_join_elsewhere` and
+  an `ACTIVE` row on each allocation, which no pass changes while the port stays wired;
+  saves without the port, one row each, or the end of the reservation remove it from both
+  (the #1481 limit). Recorded in the docstrings of `_pending_join_elsewhere` and
   `_park_moved_join`.
 - An empty fork answer (cabling 404) converges a reservation's wiring to nothing
   (WIRE-ORDER-6), while every other unreadable answer defers. Recorded in the docstring
