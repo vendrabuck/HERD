@@ -197,8 +197,10 @@ def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch)
     `{"$ref": "#"}`, which walks to the interpreter's recursion limit. Deep in the walk
     a closed event loop is left waiting in a reference cycle and an object whose
     finalizer raises is dropped; then, one frame above the deepest frame the
-    interpreter allows, the youngest generation's threshold is set to 1 and new lists
-    are made, which runs a collection at that frame when the collector is on. The
+    interpreter allows, the youngest generation's threshold is set to 1 and new objects
+    the collector counts are made (instances of a plain class: an empty list can come
+    from CPython's free list, which the count does not see), which runs a collection at
+    that frame when the collector is on. The
     collector is off there and the loop is still waiting; the finalizer's ValueError
     reached `sys.unraisablehook` during the walk; and each judgment leaves the
     collector as it found it, on or off."""
@@ -213,6 +215,9 @@ def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch)
     class RaisesWhenFinalized:
         def __del__(self):
             raise ValueError("raised on purpose")
+
+    class Counted:
+        pass
 
     seen_there: list[bool] = []
     waiting: list[weakref.ref] = []
@@ -233,9 +238,9 @@ def test_a_judgment_at_the_recursion_limit_runs_no_collection_there(monkeypatch)
             seen_there.append(gc.isenabled())
             thresholds = gc.get_threshold()
             gc.set_threshold(1)
-            made: list[list] = []
+            made: list[Counted] = []
             while len(made) < 8:
-                made.append([])
+                made.append(Counted())
             gc.set_threshold(*thresholds)
             seen_there.append(waiting[0]() is not None)
 
