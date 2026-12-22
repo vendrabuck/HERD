@@ -49,9 +49,20 @@ pytestmark = pytest.mark.asyncio
 _MOCK_L1_DIR = Path(__file__).resolve().parents[2] / "drivers" / "mock_l1"
 _UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 _PREFIX = "herd-ai-mock answer: "
-# One run's row is about a thousand characters, and the tool result is cut at the
+# One run's row is about 1,250 characters with its names, and the tool result is cut at the
 # stack's ASSISTANT_TOOL_RESULT_CHAR_CAP (8000), so a few runs are asked for.
 _RUNS_ASKED = 3
+
+
+async def _delete_each(admin_client, *paths: str | None) -> None:
+    """Delete each path that is not None, in order, then fail if any was refused."""
+    refused = []
+    for path in paths:
+        if path is not None:
+            resp = await admin_client.delete(path)
+            if resp.status_code != 204:
+                refused.append(f"{path}: {resp.status_code} {resp.text}")
+    assert not refused, refused
 
 
 @pytest.fixture
@@ -105,10 +116,11 @@ async def l1_switch(admin_client):
     finally:
         if switch:
             await delete_device_checked(admin_client, switch["id"])
-        if template:
-            await admin_client.delete(f"/inventory/templates/{template['id']}")
-        if driver:
-            await admin_client.delete(f"/inventory/drivers/{driver['id']}")
+        await _delete_each(
+            admin_client,
+            f"/inventory/templates/{template['id']}" if template else None,
+            f"/inventory/drivers/{driver['id']}" if driver else None,
+        )
 
 
 @pytest.fixture
@@ -143,10 +155,11 @@ async def user_device_group(admin_client, user_client):
         resp.raise_for_status()
         yield device_group
     finally:
-        if device_group:
-            await admin_client.delete(f"/inventory/device-groups/{device_group}")
-        if user_group:
-            await admin_client.delete(f"/auth/groups/{user_group}")
+        await _delete_each(
+            admin_client,
+            f"/inventory/device-groups/{device_group}" if device_group else None,
+            f"/auth/groups/{user_group}" if user_group else None,
+        )
 
 
 async def _cable(admin_client, dut_id: str, switch_id: str, switch_port: str) -> None:
