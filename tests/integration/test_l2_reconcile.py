@@ -20,10 +20,14 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
 - Release-direction retry: a fork-save leave forced to fail via
   HERD_mock_fail_actions=remove_from_vlan lands a FAILED row intended RELEASED; clearing
   the knob and retrying converges it RELEASED ("released").
-- An owed removal keeps its row (issue #2132): a leave that failed, then a save that
-  puts the port back, leaves the failed row on its own allocation beside the join's
-  new ACTIVE row; clearing the knob converges the failed row RELEASED and the join's
-  row stays ACTIVE.
+- An owed removal keeps its row (issue #2132) and its allocation (WIRE-VLAN-4): a leave
+  that failed keeps its row on its allocation, which stays assigned, so a save that
+  puts the port back joins on that allocation and records the same row ACTIVE again.
+- A number stays assigned while a removal is owed (WIRE-VLAN-4), with two reservations
+  in one cabling component: reservation A's failed leave keeps its allocation (no
+  delete_vlan of its number) while reservation B joins on a switch cabled to A's, and
+  once the knob is cleared the manual retry removes A's port, releases its row, and
+  the release then deletes A's VLAN.
 
 Requires a running stack with NATS reachable from the host; without either it skips or
 errors at connect time, which is expected. Live-gated at review.
@@ -468,18 +472,19 @@ async def _poll_l2_rows(client, reservation_id, port, predicate, what, *, timeou
     pytest.fail(f"{what} within {timeout:.0f} s; last L2 rows of port {port}: {rows}")
 
 
-# Three fork saves, each polled to its row state, then a retry poll: past the suite's
-# 30 s default on a loaded host.
+# Three fork saves, each polled to its row state: past the suite's 30 s default on a
+# loaded host.
 @pytest.mark.timeout(180)
-async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
+async def test_l2_failed_leave_keeps_its_row_and_allocation_when_the_port_joins_again(
     base_url, admin_token, admin_client, fresh_devices, l2_switch_template
 ):
-    """Issue #2132 on a running stack. Save 1 drops the ports and their removal fails
-    (the switch's knob refuses remove_from_vlan); save 2 puts them back and the join
-    lands. The row of port 1 that owes the removal keeps its id and its allocation,
-    the join is a separate ACTIVE row of the port on its own allocation, and the
-    wiring status lists both. Once the knob is cleared the owed row converges RELEASED
-    (the tick or the manual retry) and the join's row stays ACTIVE."""
+    """Issue #2132 with the allocation held while a removal is owed (WIRE-VLAN-4), on a
+    running stack. Save 1 drops the ports and their removal fails (the switch's knob
+    refuses remove_from_vlan): port 1's row keeps its id and its allocation, FAILED
+    intended RELEASED, and the allocation stays assigned, since a row still owes a
+    removal from its number. Save 2 puts the ports back: the reservation's allocation is
+    that same one, so the join lands on it and records port 1's own row ACTIVE again,
+    with no second row for the port."""
     nats_err = await probe_nats()
     if nats_err:
         pytest.skip(nats_err)
@@ -524,48 +529,28 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
         )
         (owed_row,) = [r for r in owed if r["id"] == first["id"]]
         assert owed_row["intended"] == "RELEASED", owed_row
+        assert owed_row["vlan_assignment_id"] == first["vlan_assignment_id"], owed_row
 
         again = await _save_fork(admin_client, rid, wired)
         assert again.status_code == 200, again.text
-        both = await _poll_l2_rows(
+        back = await _poll_l2_rows(
             admin_client,
             rid,
             "1",
-            lambda rows: any(r["status"] == "ACTIVE" and r["id"] != first["id"] for r in rows),
-            "the second save never recorded port 1's join on a row of its own",
+            lambda rows: any(r["id"] == first["id"] and r["status"] == "ACTIVE" for r in rows),
+            "the second save never recorded port 1's own row ACTIVE again",
         )
-        (new_row,) = [r for r in both if r["status"] == "ACTIVE"]
-        assert new_row["id"] != first["id"], "the join moved the owed row instead of its own"
-        (kept,) = [r for r in both if r["id"] == first["id"]]
-        assert kept["vlan_assignment_id"] == first["vlan_assignment_id"], kept
-        assert new_row["vlan_assignment_id"] != first["vlan_assignment_id"], new_row
-        assert kept["status"] in ("FAILED", "RELEASED"), kept
+        live = [r for r in back if r["status"] != "RELEASED"]
+        assert [r["id"] for r in live] == [first["id"]], f"port 1 holds a second row: {back}"
+        assert live[0]["vlan_assignment_id"] == first["vlan_assignment_id"], live[0]
+        assert live[0]["vlan"] == first["vlan"], live[0]
 
+        # Clear the knob, so the teardown below can remove the ports and release them.
         cleared = await admin_client.put(
             f"/inventory/devices/{switch['id']}",
             json={"field_data": {"model": "test", "mock_fail_actions": ""}},
         )
         assert cleared.status_code == 200, cleared.text
-        # The manual retry drives it at once unless the background tick (or the retry's
-        # supersession, when the join took the old number) settled it first; either way
-        # the row reads RELEASED by its own id.
-        deadline = asyncio.get_event_loop().time() + 40.0
-        final: list[dict] = []
-        while asyncio.get_event_loop().time() < deadline:
-            await admin_client.post(f"/reservations/{rid}/wiring/retry")
-            final = await _l2_rows(admin_client, rid, "1")
-            if any(r["id"] == first["id"] and r["status"] == "RELEASED" for r in final):
-                break
-            await asyncio.sleep(1.0)
-        by_id = {r["id"]: r for r in final}
-        assert first["id"] in by_id, f"the owed row of port 1 is gone from the status: {final}"
-        assert by_id[first["id"]]["status"] == "RELEASED", (
-            f"the owed removal of port 1 never converged RELEASED: {final}"
-        )
-        assert by_id[first["id"]]["vlan_assignment_id"] == first["vlan_assignment_id"]
-        assert by_id.get(new_row["id"], {}).get("status") == "ACTIVE", (
-            f"the join's row of port 1 is not ACTIVE: {final}"
-        )
     finally:
         if rid:
             await admin_client.delete(f"/reservations/{rid}")
@@ -574,3 +559,144 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
         for conn in connections:
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
         await delete_device_checked(admin_client, switch["id"])
+
+
+async def _poll_applied(client, reservation_id: str, version: int, *, timeout=30.0) -> None:
+    """Wait until execution applied fork `version`. handle_wiring_changed stamps
+    last_applied_fork_version only after the whole pass, its allocation checks included,
+    so what that save's reconcile did, or did not do, is decided once this returns."""
+    deadline = asyncio.get_event_loop().time() + timeout
+    applied = None
+    while asyncio.get_event_loop().time() < deadline:
+        resp = await client.get(f"/reservations/{reservation_id}/wiring-status")
+        if resp.status_code == 200:
+            applied = resp.json().get("last_applied_fork_version")
+            if applied is not None and applied >= version:
+                return
+        await asyncio.sleep(0.5)
+    pytest.fail(f"execution never applied fork version {version} (last applied {applied})")
+
+
+def _vlan_of(run: dict):
+    return ((run.get("input_params") or {}).get("method_kwargs") or {}).get("vlan_id")
+
+
+async def _delete_vlan_runs(client, reservation_id: str) -> list[dict]:
+    runs = []
+    for status in ("SUCCESS", "FAILED"):
+        runs.extend(await _runs(client, reservation_id, "delete_vlan", status))
+    return runs
+
+
+# Two reservations, three saves, a retry poll: past the suite's 30 s default.
+@pytest.mark.timeout(240)
+async def test_l2_failed_leave_holds_its_number_until_the_retry_removes_it(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """Reservation A's ports leave and the removal fails: A's row of port 1 is listed
+    FAILED intended RELEASED on its allocation, and the allocation stays assigned (no
+    delete_vlan of its number, after the reconcile's checks have run). Reservation B,
+    on a second switch cabled to A's (one component), joins on a number of its own
+    meanwhile. With the knob cleared, the manual retry removes A's port, releases the
+    row, and the release then deletes A's VLAN, its allocation no longer held."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    a1, a2, b1, b2 = await fresh_devices(4)
+    sw_a = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    sw_b = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    connections = []
+    reservations: list[str] = []
+    topologies: list[str] = []
+    try:
+        connections.append(await _connect(admin_client, a1["id"], "eth0", sw_a["id"], "1"))
+        connections.append(await _connect(admin_client, a2["id"], "eth0", sw_a["id"], "2"))
+        connections.append(await _connect(admin_client, b1["id"], "eth0", sw_b["id"], "1"))
+        connections.append(await _connect(admin_client, b2["id"], "eth0", sw_b["id"], "2"))
+        # The inter-switch cable puts both switches in one cabling component.
+        connections.append(await _connect(admin_client, sw_a["id"], "48", sw_b["id"], "48"))
+        for _ in range(2):
+            topologies.append(await _create_topology(admin_client, {"nodes": [], "edges": []}))
+        res_a = await _reserve(admin_client, [a1["id"], a2["id"], sw_a["id"]], topologies[0])
+        reservations.append(res_a["id"])
+        res_b = await _reserve(admin_client, [b1["id"], b2["id"], sw_b["id"]], topologies[1])
+        reservations.append(res_b["id"])
+        rid_a, rid_b = res_a["id"], res_b["id"]
+        assert await _poll_active(admin_client, rid_a), "reservation A never activated"
+        assert await _poll_active(admin_client, rid_b), "reservation B never activated"
+
+        saved = await _save_fork(admin_client, rid_a, _canvas_edge(a1["id"], a2["id"]))
+        assert saved.status_code == 200, saved.text
+        joined = await _poll_l2_rows(
+            admin_client,
+            rid_a,
+            "1",
+            lambda rows: any(r["status"] == "ACTIVE" for r in rows),
+            "A's port 1 never joined",
+        )
+        (first,) = [r for r in joined if r["status"] == "ACTIVE"]
+        held_vlan = first["vlan"]
+        assert held_vlan is not None, first
+
+        armed = await admin_client.put(
+            f"/inventory/devices/{sw_a['id']}",
+            json={"field_data": {"model": "test", "mock_fail_actions": "remove_from_vlan"}},
+        )
+        assert armed.status_code == 200, armed.text
+        emptied = await _save_fork(admin_client, rid_a, {"nodes": [], "edges": []})
+        assert emptied.status_code == 200, emptied.text
+        await _poll_applied(admin_client, rid_a, emptied.json()["version_number"])
+        owed = await _l2_rows(admin_client, rid_a, "1")
+        (owed_row,) = [r for r in owed if r["id"] == first["id"]]
+        assert (owed_row["status"], owed_row["intended"]) == ("FAILED", "RELEASED"), owed_row
+        assert owed_row["vlan_assignment_id"] == first["vlan_assignment_id"], owed_row
+        assert owed_row["vlan"] == held_vlan, owed_row
+        assert await _delete_vlan_runs(admin_client, rid_a) == [], (
+            "A's allocation was released while its row still owes a removal"
+        )
+
+        saved_b = await _save_fork(admin_client, rid_b, _canvas_edge(b1["id"], b2["id"]))
+        assert saved_b.status_code == 200, saved_b.text
+        b_join = await _poll_l2_rows(
+            admin_client,
+            rid_b,
+            "1",
+            lambda rows: any(r["status"] == "ACTIVE" for r in rows),
+            "B's port 1 never joined",
+        )
+        (b_row,) = [r for r in b_join if r["status"] == "ACTIVE"]
+        assert b_row["vlan"] not in (None, held_vlan), (b_row, held_vlan)
+        assert await _delete_vlan_runs(admin_client, rid_a) == []
+
+        cleared = await admin_client.put(
+            f"/inventory/devices/{sw_a['id']}",
+            json={"field_data": {"model": "test", "mock_fail_actions": ""}},
+        )
+        assert cleared.status_code == 200, cleared.text
+        released = await _poll_retry_l2(
+            admin_client, rid_a, "1", "released", failed_row_id=first["id"]
+        )
+        assert released is not None and released["status"] == "RELEASED", released
+        deadline = asyncio.get_event_loop().time() + 30.0
+        deleted: list[dict] = []
+        while asyncio.get_event_loop().time() < deadline:
+            deleted = [
+                r
+                for r in await _runs(admin_client, rid_a, "delete_vlan")
+                if _vlan_of(r) == held_vlan
+            ]
+            if deleted:
+                break
+            await admin_client.post(f"/reservations/{rid_a}/wiring/retry")
+            await asyncio.sleep(1.0)
+        assert deleted, f"A's VLAN {held_vlan} was never deleted after its removal succeeded"
+        assert (await _l2_rows(admin_client, rid_b, "1"))[0]["status"] == "ACTIVE"
+    finally:
+        for rid in reservations:
+            await admin_client.delete(f"/reservations/{rid}")
+        for topology_id in topologies:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, sw_a["id"])
+        await delete_device_checked(admin_client, sw_b["id"])
