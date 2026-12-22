@@ -19,7 +19,6 @@ proving the gate does not break the legitimate path it sits in front of.
 import asyncio
 import io
 import json
-import os
 import tarfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -29,11 +28,11 @@ import nats
 import pytest
 
 from ._device_teardown import delete_device_checked
+from ._nats_helpers import NATS_URL_HOST
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
 
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 _DRIVERS_DIR = Path(__file__).resolve().parents[2] / "drivers"
 
 

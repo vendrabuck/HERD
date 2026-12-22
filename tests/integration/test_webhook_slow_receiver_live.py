@@ -29,18 +29,16 @@ ack_wait (a stack started before this change).
 
 import asyncio
 import json
-import os
 import socket
 
 import nats
 import pytest
 
-from ._nats_helpers import _nats_host_port, fetch_reservation_event
+from ._nats_helpers import NATS_URL_HOST, _nats_host_port, fetch_reservation_event
 from .test_webhooks_flow import _poll_for_status, _register_webhook, _reservation_body
 
 pytestmark = pytest.mark.asyncio
 
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 INTEGRATION_DURABLE = "integration-webhooks-consumer"
 # Must equal integration's NATS_ACK_WAIT_SECONDS in docker-compose.override.yml.
 PINNED_ACK_WAIT_SECONDS = 4

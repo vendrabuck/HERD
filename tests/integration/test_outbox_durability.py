@@ -23,7 +23,6 @@ fail.
 """
 
 import asyncio
-import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,12 +31,13 @@ import httpx
 import nats
 import pytest
 
+from ._nats_helpers import NATS_URL_HOST
+
 pytestmark = pytest.mark.asyncio
 
 # The ephemeral stack is booted from the repo root with `docker compose up` (no
 # -f), so the override applies and the compose project resolves from this dir.
 REPO_ROOT = Path(__file__).resolve().parents[2]
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 
 _EVENT_TYPE = "reservation.created"
 
