@@ -469,9 +469,12 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "bounded",
         (
             20100,
-            "at most DEVICE_BATCH_MAX_IDS (500) device ids, refused before sending above"
-            " it: 500 quoted canonical UUIDs of 38 bytes and a comma each, plus the"
-            " envelope (issue #2149; the purpose preview's ids and find_path's hop ids)",
+            "at most DEVICE_BATCH_MAX_IDS (500) device ids, each sent in its canonical"
+            " form; more ids, or an id that is not a UUID, is refused before sending: 500"
+            " quoted canonical UUIDs of 38 bytes and a comma each, plus the envelope"
+            " (issue #2149; true of both callers, the purpose preview's canvas and listed"
+            " ids and find_path's hop ids, whatever they pass; services/ai-orchestrator/"
+            "tests/test_fetch_devices_batch.py measures the 500-id body)",
         ),
     ),
     (

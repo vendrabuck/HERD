@@ -64,6 +64,10 @@ logger = logging.getLogger(__name__)
 
 DEVICE_FETCH_CONCURRENCY = 8
 HTTP_TIMEOUT_SECONDS = 15.0
+# find_path's name read has its own, shorter timeout (issue #2149): the names only
+# decorate an answer cabling already gave, and the read fails open, so a slow
+# inventory costs the names, not up to HTTP_TIMEOUT_SECONDS more per call.
+PATH_NAMES_TIMEOUT_SECONDS = 5.0
 DEFAULT_TOOL_RESULT_CHAR_CAP = 8000
 # Fraction of the result cap a read_doc window may occupy. The rest is
 # headroom for the surrounding JSON and for the escaping a text body picks up
@@ -226,7 +230,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "device_name (the device's name, or null), port_in, port_out, and "
             "hidden. When device_name is null the hop carries device_description "
             "instead: the words to call that device by. Call every hop by its "
-            "device_name or device_description, never by its device_id. Both "
+            "device_name or device_description, not by its device_id unless the "
+            "person asks for that id; a hidden hop has no id. Both "
             "device IDs must be in this reservation's <devices> list."
         ),
         "input_schema": {
@@ -1289,10 +1294,11 @@ class ToolDispatcher:
         read of the distinct ids under the caller's own token
         (`inventory_client.fetch_devices_batch`), so inventory names only devices the
         caller could read themselves. A hop cabling redacted (`hidden` true, no id,
-        TOPO-PATH-9) is never asked about and gets HIDDEN_HOP_DESCRIPTION. A hop the
-        read does not name, or every hop when the read fails, gets
-        UNNAMED_HOP_DESCRIPTION; a failed read is logged by class and status and the
-        call still answers. A body of another shape is answered as cabling sent it.
+        TOPO-PATH-9) is never asked about, gets HIDDEN_HOP_DESCRIPTION, and goes back
+        with its id and ports null. A hop the read does not name, or every hop when the
+        read fails, gets UNNAMED_HOP_DESCRIPTION; the read has its own timeout,
+        PATH_NAMES_TIMEOUT_SECONDS, and a failed read is logged by class and status and
+        the call still answers. A body of another shape is answered as cabling sent it.
         """
         paths = body.get("paths") if isinstance(body, dict) else None
         if not isinstance(paths, list) or not all(isinstance(p, list) for p in paths):
@@ -1311,8 +1317,13 @@ class ToolDispatcher:
         names: dict[str, str] = {}
         if wanted:
             try:
-                items = await fetch_devices_batch(self._http, self._auth_headers, wanted)
-            except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
+                items = await fetch_devices_batch(
+                    self._http,
+                    self._auth_headers,
+                    wanted,
+                    timeout=PATH_NAMES_TIMEOUT_SECONDS,
+                )
+            except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
                 _log_name_lookup_failure(exc)
                 items = []
             asked = set(wanted)
@@ -1643,22 +1654,29 @@ class ToolDispatcher:
 
 def _named_hop(hop: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
     """A pathfind hop with `device_name` beside its id, and `device_description`
-    when it has no name (AI-TOOL-16). A hidden hop is described, never named."""
+    when it has no name (AI-TOOL-16). A hidden hop is described, never named, and
+    carries nothing of the device: its `device_id`, `port_in`, and `port_out` are null
+    whatever cabling sent (TOPO-PATH-9 already sends them null)."""
     hidden = bool(hop.get("hidden"))
-    device_id = hop.get("device_id")
-    key = None if hidden else _uuid_key(device_id)
+    key = None if hidden else _uuid_key(hop.get("device_id"))
     name = names.get(key) if key is not None else None
     # The tool's own keys come first and replace any of the same name cabling sent.
-    named: dict[str, Any] = {"device_id": device_id, "device_name": name}
+    named: dict[str, Any] = {
+        "device_id": None if hidden else hop.get("device_id"),
+        "device_name": name,
+    }
     if name is None:
         named["device_description"] = HIDDEN_HOP_DESCRIPTION if hidden else UNNAMED_HOP_DESCRIPTION
     for field, value in hop.items():
         if field not in _HOP_NAME_KEYS:
             named[field] = value
+    if hidden:
+        named.update(dict.fromkeys(_HIDDEN_HOP_PORT_KEYS))
     return named
 
 
 _HOP_NAME_KEYS = frozenset({"device_id", "device_name", "device_description"})
+_HIDDEN_HOP_PORT_KEYS = ("port_in", "port_out")
 
 
 def _uuid_key(value: Any) -> str | None:

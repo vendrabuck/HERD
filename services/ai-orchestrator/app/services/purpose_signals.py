@@ -98,8 +98,11 @@ UNNAMED_DEVICE = "unknown"
 
 def _device_name(device: dict[str, Any] | None) -> str:
     """The name the prompt calls a device by: its `name`, or UNNAMED_DEVICE when the
-    read gave no device or no name. Never the device's id (issue #2149)."""
-    return (device or {}).get("name") or UNNAMED_DEVICE
+    read gave no device or no name (a name that is not a string, or is empty or only
+    whitespace, as find_path's hop names judge it). Never the device's id (issue
+    #2149)."""
+    name = (device or {}).get("name")
+    return name if isinstance(name, str) and name.strip() else UNNAMED_DEVICE
 
 
 def _device_line(device: dict[str, Any]) -> str:

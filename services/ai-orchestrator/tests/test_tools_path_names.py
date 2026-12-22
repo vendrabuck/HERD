@@ -1,15 +1,11 @@
 """find_path names every hop the caller may read (issue #2149, AI-TOOL-16).
 
-The world below: a reservation of two DUTs, DUT_A and DUT_B, cabled to each other
-through two switches, so cabling answers two shortest paths, A to SWITCH_GRANTED to B
-and A to SWITCH_HIDDEN to B. Three callers, told apart by their bearer token: an
-admin sees every device; a regular user whose device group grants the DUTs and
-SWITCH_GRANTED; and a regular user granted the DUTs only. The stand-in for cabling
-redacts a hop through a device its caller may not see (TOPO-PATH-9), and the stand-in
-for inventory's `POST /devices/batch` answers only the requested devices that caller
-may see (INV-BATCH-3), both keyed on the token the request carries, as the real
-services key on the caller's JWT. The dispatcher's own reads go through the real
-ToolDispatcher over an httpx.MockTransport.
+The world is `tests/_path_world.py`: a reservation of two DUTs cabled to each other
+through two switches, three callers told apart by their bearer token (an admin, a
+regular user granted one switch, and one granted neither), and stand-ins for cabling's
+redaction (TOPO-PATH-9) and inventory's `POST /devices/batch` (INV-BATCH-3) keyed on
+that token. The dispatcher's own reads go through the real ToolDispatcher over an
+httpx.MockTransport.
 """
 
 import json
@@ -26,131 +22,26 @@ from app.services.ai_client import (
 )
 from app.services.tools import (
     HIDDEN_HOP_DESCRIPTION,
+    HTTP_TIMEOUT_SECONDS,
+    PATH_NAMES_TIMEOUT_SECONDS,
     TOOL_DEFINITIONS,
     UNNAMED_HOP_DESCRIPTION,
-    ToolDispatcher,
 )
 
-RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
-DUT_A = "33333333-3333-3333-3333-333333333333"
-DUT_B = "44444444-4444-4444-4444-444444444444"
-SWITCH_GRANTED = "55555555-5555-5555-5555-555555555555"
-SWITCH_HIDDEN = "66666666-6666-6666-6666-666666666666"
-NAMES = {
-    DUT_A: "dut-a",
-    DUT_B: "dut-b",
-    SWITCH_GRANTED: "granted-sw",
-    SWITCH_HIDDEN: "hidden-sw",
-}
-PATHS = [[DUT_A, SWITCH_GRANTED, DUT_B], [DUT_A, SWITCH_HIDDEN, DUT_B]]
-
-ADMIN = "admin-token"
-GRANTED_USER = "granted-user-token"
-PLAIN_USER = "plain-user-token"
-VISIBLE = {
-    ADMIN: set(NAMES),
-    GRANTED_USER: {DUT_A, DUT_B, SWITCH_GRANTED},
-    PLAIN_USER: {DUT_A, DUT_B},
-}
-
-RESERVATION_URL = f"{settings.reservations_service_url.rstrip('/')}/{RESERVATION_ID}"
-PATHFIND_URL = f"{settings.cabling_service_url.rstrip('/')}/pathfind"
-BATCH_URL = f"{settings.inventory_service_url.rstrip('/')}/devices/batch"
-
-
-def _caller(request: httpx.Request) -> str:
-    return request.headers["Authorization"].removeprefix("Bearer ")
-
-
-def _pathfind_answer(token: str, paths=PATHS) -> dict:
-    """Cabling's answer for this caller: a hop outside their visibility redacted in
-    place (TOPO-PATH-9)."""
-    visible = VISIBLE[token]
-    return {
-        "reachable": True,
-        "hop_count": len(paths[0]),
-        "paths": [
-            [
-                (
-                    {"device_id": hop, "port_in": "p1", "port_out": "p2", "hidden": False}
-                    if hop in visible
-                    else {"device_id": None, "port_in": None, "port_out": None, "hidden": True}
-                )
-                for hop in path
-            ]
-            for path in paths
-        ],
-    }
-
-
-class _World:
-    """MockTransport handler for the reservation read, pathfind, and the batch read.
-    `batch` replaces the batch answer for the failure cases; every request is kept."""
-
-    def __init__(self, *, batch=None, paths=PATHS, pathfind_body=None) -> None:
-        self.requests: list[httpx.Request] = []
-        self._batch = batch
-        self._paths = paths
-        self._pathfind_body = pathfind_body
-
-    def batch_requests(self) -> list[httpx.Request]:
-        return [r for r in self.requests if str(r.url) == BATCH_URL]
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        token = _caller(request)
-        url = str(request.url)
-        if request.method == "GET" and url == RESERVATION_URL:
-            return httpx.Response(200, json={"device_ids": [DUT_A, DUT_B]})
-        if request.method == "POST" and url == PATHFIND_URL:
-            if self._pathfind_body is not None:
-                return httpx.Response(200, json=self._pathfind_body)
-            return httpx.Response(200, json=_pathfind_answer(token, self._paths))
-        if request.method == "POST" and url == BATCH_URL:
-            if self._batch is not None:
-                return self._batch(request)
-            asked = json.loads(request.content)["device_ids"]
-            items = [
-                {"id": i, "name": NAMES[i], "template_name": "t"}
-                for i in asked
-                if i in VISIBLE[token] and i in NAMES
-            ]
-            return httpx.Response(200, json={"items": items})
-        return httpx.Response(599, json={"detail": f"unexpected {request.method} {url}"})
-
-
-async def _find_path(world: _World, token: str) -> dict:
-    client = httpx.AsyncClient(transport=httpx.MockTransport(world))
-    async with ToolDispatcher(token=token, reservation_id=RESERVATION_ID, http_client=client) as d:
-        result = await d.dispatch(
-            "find_path", {"source_device_id": DUT_A, "target_device_id": DUT_B}
-        )
-    await client.aclose()
-    return result
-
-
-# Per caller: the words each hop of each path is called by, and the hop ids the
-# caller's one batch read asks about, in path order.
-CALLERS = {
-    "admin": (
-        ADMIN,
-        [["dut-a", "granted-sw", "dut-b"], ["dut-a", "hidden-sw", "dut-b"]],
-        [DUT_A, SWITCH_GRANTED, DUT_B, SWITCH_HIDDEN],
-    ),
-    "user-granted-the-switch": (
-        GRANTED_USER,
-        [["dut-a", "granted-sw", "dut-b"], ["dut-a", HIDDEN_HOP_DESCRIPTION, "dut-b"]],
-        [DUT_A, SWITCH_GRANTED, DUT_B],
-    ),
-    "user-not-granted-a-switch": (
-        PLAIN_USER,
-        [
-            ["dut-a", HIDDEN_HOP_DESCRIPTION, "dut-b"],
-            ["dut-a", HIDDEN_HOP_DESCRIPTION, "dut-b"],
-        ],
-        [DUT_A, DUT_B],
-    ),
-}
+from tests._path_world import (
+    ADMIN,
+    CALLERS,
+    DUT_A,
+    DUT_B,
+    GRANTED_USER,
+    NAMES,
+    PLAIN_USER,
+    SWITCH_GRANTED,
+    SWITCH_HIDDEN,
+    VISIBLE,
+    PathWorld,
+    find_path,
+)
 
 
 def _words(hop: dict) -> str:
@@ -160,9 +51,9 @@ def _words(hop: dict) -> str:
 @pytest.mark.parametrize("caller", list(CALLERS))
 async def test_each_hop_is_named_for_exactly_the_callers_reach(caller):
     token, expected_words, asked = CALLERS[caller]
-    world = _World()
+    world = PathWorld()
 
-    result = await _find_path(world, token)
+    result = await find_path(world, token)
 
     assert result["is_error"] is False
     body = json.loads(result["content"])
@@ -183,7 +74,7 @@ async def test_each_hop_is_named_for_exactly_the_callers_reach(caller):
 @pytest.mark.parametrize("caller", list(CALLERS))
 async def test_a_named_hop_keeps_its_id_and_ports_and_a_hidden_hop_stays_redacted(caller):
     token, _words_expected, _asked = CALLERS[caller]
-    body = json.loads((await _find_path(_World(), token))["content"])
+    body = json.loads((await find_path(PathWorld(), token))["content"])
     for path in body["paths"]:
         for hop in path:
             if hop["hidden"]:
@@ -228,9 +119,9 @@ FAILED_READS = {
 
 @pytest.mark.parametrize("case", list(FAILED_READS))
 async def test_a_failed_name_read_answers_the_path_without_names(case, caplog):
-    world = _World(batch=FAILED_READS[case])
+    world = PathWorld(batch=FAILED_READS[case])
     with caplog.at_level(logging.WARNING, logger="app.services.tools"):
-        result = await _find_path(world, GRANTED_USER)
+        result = await find_path(world, GRANTED_USER)
 
     assert result["is_error"] is False
     body = json.loads(result["content"])
@@ -266,8 +157,8 @@ async def test_a_failed_name_read_answers_the_path_without_names(case, caplog):
 async def test_an_item_without_a_usable_name_names_nothing(items):
     """A name that is not a non-blank string names no hop, and an item for an id the
     read did not ask about names nothing, even when its name is usable."""
-    world = _World(batch=_unusable(json={"items": items}))
-    result = await _find_path(world, PLAIN_USER)
+    world = PathWorld(batch=_unusable(json={"items": items}))
+    result = await find_path(world, PLAIN_USER)
     body = json.loads(result["content"])
     first_path = body["paths"][0]
     assert first_path[0]["device_name"] is None
@@ -275,26 +166,75 @@ async def test_an_item_without_a_usable_name_names_nothing(items):
     assert "hidden-sw" not in result["content"]
 
 
+HIDDEN_HOP = {
+    "device_id": None,
+    "device_name": None,
+    "device_description": HIDDEN_HOP_DESCRIPTION,
+    "port_in": None,
+    "port_out": None,
+    "hidden": True,
+}
+
+
 async def test_a_hop_marked_hidden_is_never_asked_about_even_with_an_id():
-    """Defense in depth: a hop with `hidden` true is described as hidden and its id is
-    not sent to inventory, whatever else it carries."""
+    """Defense in depth: a hop with `hidden` true is described as hidden, its id is
+    not sent to inventory, and it goes back carrying nothing of the device (no id, no
+    ports), whatever cabling sent with it."""
     pathfind = {
         "reachable": True,
         "hop_count": 3,
         "paths": [
             [
                 {"device_id": DUT_A, "hidden": False},
-                {"device_id": SWITCH_HIDDEN, "hidden": True},
+                {"device_id": SWITCH_HIDDEN, "port_in": "e1", "port_out": "e2", "hidden": True},
                 {"device_id": DUT_B, "hidden": False},
             ]
         ],
     }
-    world = _World(pathfind_body=pathfind)
-    body = json.loads((await _find_path(world, ADMIN))["content"])
+    world = PathWorld(pathfind_body=pathfind)
+    result = await find_path(world, ADMIN)
+    body = json.loads(result["content"])
     (batch,) = world.batch_requests()
     assert json.loads(batch.content) == {"device_ids": [DUT_A, DUT_B]}
-    assert body["paths"][0][1]["device_name"] is None
-    assert body["paths"][0][1]["device_description"] == HIDDEN_HOP_DESCRIPTION
+    assert body["paths"][0][1] == HIDDEN_HOP
+    assert SWITCH_HIDDEN not in result["content"]
+    assert '"e1"' not in result["content"] and '"e2"' not in result["content"]
+
+
+async def test_a_device_visible_on_one_path_and_hidden_on_another_is_named_only_where_visible():
+    """The same switch on two paths, whole on one and marked hidden on the other: the
+    read names it (it is asked about for the visible hop), and still the hidden hop
+    stays nameless and id-less, so a name is never carried onto a hidden hop by its
+    id."""
+    pathfind = {
+        "reachable": True,
+        "hop_count": 3,
+        "paths": [
+            [
+                {"device_id": DUT_A, "port_in": None, "port_out": "e0", "hidden": False},
+                {"device_id": SWITCH_GRANTED, "port_in": "p1", "port_out": "p2", "hidden": False},
+                {"device_id": DUT_B, "port_in": "e0", "port_out": None, "hidden": False},
+            ],
+            [
+                {"device_id": DUT_A, "port_in": None, "port_out": "e1", "hidden": False},
+                {"device_id": SWITCH_GRANTED, "port_in": "p3", "port_out": "p4", "hidden": True},
+                {"device_id": DUT_B, "port_in": "e1", "port_out": None, "hidden": False},
+            ],
+        ],
+    }
+    world = PathWorld(pathfind_body=pathfind)
+    body = json.loads((await find_path(world, ADMIN))["content"])
+    (batch,) = world.batch_requests()
+    assert json.loads(batch.content) == {"device_ids": [DUT_A, SWITCH_GRANTED, DUT_B]}
+    visible, hidden = body["paths"][0][1], body["paths"][1][1]
+    assert visible == {
+        "device_id": SWITCH_GRANTED,
+        "device_name": "granted-sw",
+        "port_in": "p1",
+        "port_out": "p2",
+        "hidden": False,
+    }
+    assert hidden == HIDDEN_HOP
 
 
 async def test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about():
@@ -303,8 +243,8 @@ async def test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about():
         "hop_count": 2,
         "paths": [[{"device_id": "dut-a", "hidden": False}, {"device_id": DUT_B}]],
     }
-    world = _World(pathfind_body=pathfind)
-    body = json.loads((await _find_path(world, ADMIN))["content"])
+    world = PathWorld(pathfind_body=pathfind)
+    body = json.loads((await find_path(world, ADMIN))["content"])
     (batch,) = world.batch_requests()
     assert json.loads(batch.content) == {"device_ids": [DUT_B]}
     assert body["paths"][0][0]["device_name"] is None
@@ -323,8 +263,8 @@ async def test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about():
     ids=["unreachable", "empty-path", "paths-not-a-list", "a-path-not-a-list"],
 )
 async def test_nothing_to_name_reads_nothing_and_answers_as_cabling_sent(pathfind):
-    world = _World(pathfind_body=pathfind)
-    result = await _find_path(world, ADMIN)
+    world = PathWorld(pathfind_body=pathfind)
+    result = await find_path(world, ADMIN)
     assert result["is_error"] is False
     assert world.batch_requests() == []
     assert json.loads(result["content"]) == pathfind
@@ -339,8 +279,8 @@ async def test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_c
         "hop_count": 620,
         "paths": [[{"device_id": i, "hidden": False} for i in ids + ids[:10]]],
     }
-    world = _World(pathfind_body=pathfind, batch=_unusable(json={"items": []}))
-    await _find_path(world, ADMIN)
+    world = PathWorld(pathfind_body=pathfind, batch=_unusable(json={"items": []}))
+    await find_path(world, ADMIN)
     (batch,) = world.batch_requests()
     assert json.loads(batch.content) == {"device_ids": ids[:500]}
 
@@ -349,22 +289,74 @@ async def test_the_tool_description_asks_for_names_not_ids():
     (definition,) = [t for t in TOOL_DEFINITIONS if t["name"] == "find_path"]
     text = definition["description"]
     assert "device_name" in text and "device_description" in text
-    assert "never by its device_id" in text
+    # Names by default, an id only when the person asks for it; a hidden hop has none.
+    assert "not by its device_id unless the person asks for that id" in text
+    assert "a hidden hop has no id" in text
+    assert "never" not in text
 
 
 NAME_SENTENCE = "Call every device by its name"
-NO_ID_SENTENCE = "Never write a device\n  id, or any other id"
+# The base prompt's id rule, whole, with its line breaks read as spaces: names by
+# default, an id only when the person asks for that id.
+ID_RULE = (
+    "- Call every device by its name: the name the <devices> list gives it, or the name "
+    "or device_name a tool result gives it. When a tool result gives no name for a "
+    "device, call it by the words the result gives instead (its device_description, "
+    'such as "a device you cannot see"). Do not write an id (of a device, the '
+    "reservation, a topology, a user, a configuration version, a run, or a port's id; "
+    "port names are names) in a reply unless the person asks for that id; then give "
+    "only the id they asked for, beside the thing's name."
+)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 @pytest.mark.parametrize("write_tools", [False, True])
-async def test_every_assistant_prompt_asks_for_names_and_no_ids(monkeypatch, write_tools):
+async def test_every_assistant_prompt_asks_for_names_and_an_id_only_when_asked(
+    monkeypatch, write_tools
+):
     monkeypatch.setattr(settings, "ai_write_tools_enabled", write_tools)
     prompt = reservation_assistant_system_prompt()
-    assert NAME_SENTENCE in RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT
-    assert NO_ID_SENTENCE in RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT
-    assert HIDDEN_HOP_DESCRIPTION in RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT
     assert prompt.startswith(RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT)
+    assert ID_RULE in _one_line(prompt)
+    assert HIDDEN_HOP_DESCRIPTION in RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT
+    # No other sentence forbids every id outright.
+    assert "Never write a device" not in prompt
+    assert "ids are for tool calls only" not in prompt
     assert NAME_SENTENCE not in RESERVATION_ASSISTANT_DOCS_TOOLS_PROMPT
+
+
+async def test_the_name_read_has_its_own_timeout():
+    """The name read is sent with PATH_NAMES_TIMEOUT_SECONDS, not the client's default
+    (the world's client defaults to the dispatcher's HTTP_TIMEOUT_SECONDS, which the
+    pathfind call keeps), so a slow inventory costs the names after 5 seconds."""
+    assert PATH_NAMES_TIMEOUT_SECONDS == 5.0 < HTTP_TIMEOUT_SECONDS
+    world = PathWorld()
+    await find_path(world, ADMIN)
+    (batch,) = world.batch_requests()
+    (pathfind,) = world.pathfind_requests()
+    assert batch.extensions["timeout"] == httpx.Timeout(PATH_NAMES_TIMEOUT_SECONDS).as_dict()
+    assert pathfind.extensions["timeout"] == httpx.Timeout(HTTP_TIMEOUT_SECONDS).as_dict()
+
+
+async def test_a_name_read_past_its_timeout_answers_the_path_without_names(caplog):
+    """A read that times out is a failed read (AI-TOOL-16): the path still answers."""
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("inventory too slow", request=request)
+
+    world = PathWorld(batch=slow)
+    with caplog.at_level(logging.WARNING, logger="app.services.tools"):
+        result = await find_path(world, ADMIN)
+    assert result["is_error"] is False
+    body = json.loads(result["content"])
+    assert {hop["device_description"] for path in body["paths"] for hop in path} == {
+        UNNAMED_HOP_DESCRIPTION
+    }
+    (record,) = [r for r in caplog.records if r.getMessage() == "ai_tool_path_names_unavailable"]
+    assert record.error_class == "ReadTimeout"
 
 
 async def test_the_tools_own_name_keys_replace_any_cabling_sent():
@@ -386,8 +378,8 @@ async def test_the_tools_own_name_keys_replace_any_cabling_sent():
             ]
         ],
     }
-    world = _World(pathfind_body=pathfind)
-    result = await _find_path(world, PLAIN_USER)
+    world = PathWorld(pathfind_body=pathfind)
+    result = await find_path(world, PLAIN_USER)
     (batch,) = world.batch_requests()
     assert json.loads(batch.content) == {"device_ids": [DUT_A, SWITCH_HIDDEN]}
     first, second = json.loads(result["content"])["paths"][0]
@@ -407,16 +399,29 @@ async def test_an_answer_naming_an_id_the_read_did_not_ask_about_names_no_hop():
         "paths": [[{"device_id": i, "hidden": False} for i in ids]],
     }
     items = [{"id": ids[0], "name": "first"}, {"id": ids[500], "name": "not asked"}]
-    world = _World(pathfind_body=pathfind, batch=_unusable(json={"items": items}))
-    client = httpx.AsyncClient(transport=httpx.MockTransport(world))
-    async with ToolDispatcher(
-        token=ADMIN, reservation_id=RESERVATION_ID, http_client=client, char_cap=10**7
-    ) as d:
-        result = await d.dispatch(
-            "find_path", {"source_device_id": DUT_A, "target_device_id": DUT_B}
-        )
-    await client.aclose()
+    world = PathWorld(pathfind_body=pathfind, batch=_unusable(json={"items": items}))
+    result = await find_path(world, ADMIN, char_cap=10**7)
     hops = json.loads(result["content"])["paths"][0]
     assert hops[0]["device_name"] == "first"
     assert hops[500]["device_name"] is None
     assert hops[500]["device_description"] == UNNAMED_HOP_DESCRIPTION
+
+
+async def test_a_name_read_the_helper_refuses_answers_the_path_without_names(monkeypatch):
+    """find_path asks about canonical ids only and at most the cap, so the helper's
+    ValueError never fires from here today; if it does, the read fails open like any
+    other failed read (AI-TOOL-16)."""
+    from app.services import tools as tools_module
+    from app.services.inventory_client import TOO_MANY_DEVICE_IDS
+
+    async def refuse(*args, **kwargs):
+        raise ValueError(TOO_MANY_DEVICE_IDS)
+
+    monkeypatch.setattr(tools_module, "fetch_devices_batch", refuse)
+    result = await find_path(PathWorld(), ADMIN)
+    assert result["is_error"] is False
+    body = json.loads(result["content"])
+    assert [[hop["device_name"] for hop in path] for path in body["paths"]] == [
+        [None, None, None],
+        [None, None, None],
+    ]

@@ -32,7 +32,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import httpx
 import jwt
 import pytest
 import yaml
@@ -60,7 +59,7 @@ from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
 from app.services.tools import ToolDispatcher
 
-from tests import test_tools_path_names as path_names
+from tests import _path_world as path_world
 from tests._pdf_builders import pages_pdf, text_page
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -558,23 +557,23 @@ async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, m
     assert result.iteration == 3
 
 
-@pytest.mark.parametrize("caller", sorted(path_names.CALLERS))
+@pytest.mark.parametrize("caller", sorted(path_world.CALLERS))
 async def test_stack_twin_the_path_script_names_each_hop_the_caller_may_read(
     ai, stack_settings, caller
 ):
     """tests/integration/test_ai_assistant_path_names.py, with the real ToolDispatcher
-    over the stand-ins of tests/test_tools_path_names.py (issue #2149): find_path's
+    over the stand-ins of tests/_path_world.py (issue #2149): find_path's
     result reaches the mock, which writes each hop as the result names it, so the
     answer is what the service handed the model; a hop the caller may not see is the
     hidden words, and no answer holds an id."""
-    token, expected_words, _asked = path_names.CALLERS[caller]
-    client = httpx.AsyncClient(transport=httpx.MockTransport(path_names._World()))
+    token, expected_words, _asked = path_world.CALLERS[caller]
+    client = path_world.world_client(path_world.PathWorld())
     dispatcher = ToolDispatcher(
-        token=token, reservation_id=path_names.RESERVATION_ID, http_client=client
+        token=token, reservation_id=path_world.RESERVATION_ID, http_client=client
     )
     try:
         result = await ai.answer_reservation_question_with_tools(
-            messages=_seed_question(f"herd-ai-mock:path {path_names.DUT_A} {path_names.DUT_B}"),
+            messages=_seed_question(f"herd-ai-mock:path {path_world.DUT_A} {path_world.DUT_B}"),
             dispatcher=dispatcher,
             max_iterations=stack_settings.assistant_max_tool_iterations,
         )

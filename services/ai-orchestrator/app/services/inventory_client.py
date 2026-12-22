@@ -7,6 +7,7 @@ create path so the AI cannot propose something the user is not allowed to use.
 
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -383,27 +384,47 @@ async def fetch_free_devices(
 DEVICE_BATCH_MAX_IDS = 500
 
 
+NOT_A_DEVICE_ID = "a device id of a batch read is not a UUID"
+TOO_MANY_DEVICE_IDS = f"at most {DEVICE_BATCH_MAX_IDS} device ids per batch read"
+
+
 async def fetch_devices_batch(
-    client: httpx.AsyncClient, headers: dict[str, str], device_ids: list[str]
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    device_ids: list[Any],
+    *,
+    timeout: Any = httpx.USE_CLIENT_DEFAULT,
 ) -> list[dict[str, Any]]:
     """THE one read of several devices by id in this service (issue #2149): inventory's
     `POST /devices/batch`, sent with the headers the caller gives, which carry the
     acting person's own bearer token, so inventory applies that person's visibility
     (INV-BATCH-3, INV-BATCH-4) and answers nothing they could not read one by one.
 
-    Takes at most DEVICE_BATCH_MAX_IDS ids (inventory refuses more with a 422) and
-    sends no request for none. Returns the answer's `items` that are objects; raises
-    `httpx.HTTPError` for a transport failure or a non-2xx answer, and
-    `UpstreamBodyUnusable` for a body that is not an object holding a list under
-    `items` (never the body's text). The caller decides what a failure means.
+    Sends each id in its canonical form (`str(uuid.UUID(...))`: lower case, 36
+    characters), so the body is never larger than DEVICE_BATCH_MAX_IDS canonical ids.
+    Before any request it raises ValueError, with fixed text and never the id, for an
+    id that is not a UUID (NOT_A_DEVICE_ID) and for more than DEVICE_BATCH_MAX_IDS ids
+    (TOO_MANY_DEVICE_IDS; inventory refuses more with a 422); it sends no request for
+    none. `timeout` is the request's own, the client's default when not given. Returns
+    the answer's `items` that are objects; raises `httpx.HTTPError` for a transport
+    failure or a non-2xx answer, and `UpstreamBodyUnusable` for a body that is not an
+    object holding a list under `items` (never the body's text). The caller decides
+    what a failure means.
     """
     if not device_ids:
         return []
     if len(device_ids) > DEVICE_BATCH_MAX_IDS:
-        raise ValueError(f"at most {DEVICE_BATCH_MAX_IDS} device ids per batch read")
+        raise ValueError(TOO_MANY_DEVICE_IDS)
+    try:
+        canonical = [str(uuid.UUID(str(device_id))) for device_id in device_ids]
+    except ValueError:
+        raise ValueError(NOT_A_DEVICE_ID) from None
     base = settings.inventory_service_url.rstrip("/")
     resp = await client.post(
-        f"{base}/devices/batch", json={"device_ids": device_ids}, headers=headers
+        f"{base}/devices/batch",
+        json={"device_ids": canonical},
+        headers=headers,
+        timeout=timeout,
     )
     resp.raise_for_status()
     body = read_json_body(resp, expect=dict)
