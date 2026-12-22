@@ -1459,7 +1459,7 @@ async def test_l2_success_flip_returns_the_winner_when_its_cas_loses(db):
         row.intended = "RELEASED"
         await s.commit()
 
-    with patch.object(l2svc, "_find_reusable_failed", AsyncMock(return_value=stale)):
+    with patch.object(l2svc, "_find_reusable_failed", AsyncMock(return_value=(stale, None))):
         returned = await record_l2_membership_active(db, RES_ID, va, SWITCH_ID, "0/0/1")
 
     assert returned is not None

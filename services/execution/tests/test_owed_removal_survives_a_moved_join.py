@@ -22,6 +22,7 @@ import pytest
 from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_membership_service as l2
 from app.services.l2_membership_service import (
     FROZEN_JOIN_PENDING_REMOVAL,
@@ -34,17 +35,20 @@ from app.services.l2_membership_service import (
 from app.services.nats_consumer import WIRING_PACKAGE_UNLOADABLE_PREFIX, WIRING_UNRESOLVABLE_REASON
 from app.services.wiring_claim import WiringRowClaims
 from app.services.wiring_retry_service import is_retryable_failure
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._held_allocation_stage import P1
 from tests._moved_join_stage import (
     ACTIVE,
+    CHANGES,
     OWED,
     PENDING,
     SEQUENCES,
     MovedJoinStage,
+    a_join_whose_pending_join_changed_records_its_own_row,
+    after_the_join_reads_the_row,
+    change_the_pending_join,
     pending_join_over_an_owed_removal,
 )
 
@@ -107,12 +111,7 @@ async def _removal_failure(s, st):
 
 async def _lost_join(s, st, undone):
     """The join on N0 loses to N0's release, and its add is undone or not."""
-    from app.models.vlan_assignment import VlanAssignment
-
-    await s.execute(
-        update(VlanAssignment).where(VlanAssignment.id == st.n0).values(status="RELEASED")
-    )
-    await s.commit()
+    await st.release_allocation(st.n0)
     await record_l2_membership_active(
         s, st.a, st.n0, st.s1, P1, undo_lost_join=AsyncMock(return_value=undone)
     )
@@ -175,6 +174,10 @@ PENDING_JOINS = {
 }
 
 
+def _parked_lines(caplog) -> list:
+    return [r for r in caplog.records if getattr(r, "action", None) == "l2_moved_join_parked"]
+
+
 @pytest.mark.parametrize("kind", list(PENDING_JOINS))
 @pytest.mark.parametrize("writer", list(WRITERS))
 async def test_no_writer_moves_a_pending_join_off_an_active_allocation(stage, writer, kind, caplog):
@@ -199,7 +202,7 @@ async def test_no_writer_moves_a_pending_join_off_an_active_allocation(stage, wr
     assert (n0.status, n0.intended, n0.attempts, n0.last_error) == on_n0
     assert n1.id == p1
     assert (n1.status, n1.intended) == on_n1
-    parked = [r for r in caplog.records if getattr(r, "action", None) == "l2_moved_join_parked"]
+    parked = _parked_lines(caplog)
     if on_n1 == OWED:
         assert (n1.attempts, n1.last_error, n1.claimed_until) == (
             0,
@@ -299,46 +302,52 @@ async def test_a_retry_failure_moves_a_row_only_off_an_allocation_that_is_not_ac
 # --- a row that changes between a writer's read and its write ---
 
 
-def _after_the_judgement(change, answer=None):
-    """Run `change` once, right after the first `_pending_join_elsewhere`."""
-    real, ran = l2._pending_join_elsewhere, []
+@pytest.mark.parametrize("frozen", [False, True], ids=["join", "frozen_join"])
+@pytest.mark.parametrize("change", CHANGES)
+async def test_a_join_whose_pending_join_changed_since_it_was_read_records_its_own_row(
+    unseeded, change, frozen, caplog
+):
+    """Another pass records the pending join ACTIVE on N1, or releases it, right after the
+    join read it. The join is recorded on N0 all the same, and no line says that a row
+    was parked, since none was."""
+    with caplog.at_level(logging.WARNING, logger=l2.__name__):
+        await a_join_whose_pending_join_changed_records_its_own_row(unseeded, change, frozen=frozen)
+    assert _parked_lines(caplog) == []
 
-    async def judged(db, row_id, vlan_uuid):
+
+@pytest.mark.parametrize("change", CHANGES)
+async def test_a_build_failure_whose_pending_join_changed_since_it_was_judged_goes_round(
+    stage, change, caplog
+):
+    """The failure by key judges the row under its lock; SQLite takes none, so here the row
+    changes before the park, which matches nothing. The next round finds an ACTIVE row of
+    the port and writes nothing (WIRE-LEDGER-7), or no row and records its own on N0."""
+    p1 = await stage.seed_row(P1, status="FAILED", intended="ACTIVE", attempts=3)
+    real, judged = l2._pending_join_elsewhere, []
+
+    async def judge_then_change(db, row_id, vlan_uuid):
         found = await real(db, row_id, vlan_uuid)
-        if not ran:
-            ran.append(found)
-            await change()
+        if not judged:
+            judged.append(found)
+            await change_the_pending_join(stage, p1, change)
         return found
 
-    return patch.object(l2, "_pending_join_elsewhere", new=judged), ran
-
-
-@pytest.mark.parametrize("writer", ["join", "frozen_join", "join_failure"])
-async def test_a_pending_join_another_pass_joined_before_the_park_is_not_parked(stage, writer):
-    """Another pass records the pending join ACTIVE on N1 between the writer's read and its
-    park. The park matches nothing, the round is lost, and the next one records the
-    writer's row on N0 beside the ACTIVE row, which keeps N1. A build failure then finds
-    an ACTIVE row of the port and writes nothing (WIRE-LEDGER-7)."""
-    write, frozen, _on_n0, _on_n1 = WRITERS[writer]
-    p1 = await stage.seed_row(P1, status="FAILED", intended="ACTIVE", attempts=3)
-    if frozen:
-        await stage.freeze()
-    patched, ran = _after_the_judgement(lambda: stage.set_row(p1, status="ACTIVE", last_error=None))
-    with patched:
+    with (
+        patch.object(l2, "_pending_join_elsewhere", new=judge_then_change),
+        caplog.at_level(logging.WARNING, logger=l2.__name__),
+    ):
         async with TestSessionLocal() as s:
-            await write(s, stage)
-    assert ran == [stage.n1]
-    expect = {stage.n1: ACTIVE}
-    if writer != "join_failure":
-        expect[stage.n0] = OWED if frozen else ACTIVE
-    assert await stage.state() == expect
+            await _join_failure(s, stage)
+    assert judged == [stage.n1]
+    assert await stage.state() == (
+        {stage.n1: ACTIVE} if change == "joined" else {stage.n0: PENDING}
+    )
+    assert _parked_lines(caplog) == []
 
 
 @pytest.mark.parametrize("frozen", [False, True], ids=["join", "frozen_join"])
-async def test_a_row_moved_onto_an_active_allocation_after_it_was_judged_is_not_taken(
-    stage, frozen
-):
-    """The row is judged movable, on a RELEASED allocation; before the write another pass's
+async def test_a_row_moved_onto_an_active_allocation_after_it_was_read_is_not_taken(stage, frozen):
+    """The row is read as movable, on a RELEASED allocation; before the write another pass's
     failed join moves it onto N1. The write matches nothing, and the next round parks the
     row on N1 and records the join on its own row."""
     old = await stage.allocation(VLAN + 5, stage.fabric, [stage.s1], status="RELEASED")
@@ -347,13 +356,32 @@ async def test_a_row_moved_onto_an_active_allocation_after_it_was_judged_is_not_
     )
     if frozen:
         await stage.freeze()
-    patched, ran = _after_the_judgement(lambda: stage.set_row(p1, vlan_assignment_id=stage.n1))
+    patched, judged = after_the_join_reads_the_row(
+        lambda: stage.set_row(p1, vlan_assignment_id=stage.n1)
+    )
     with patched:
         async with TestSessionLocal() as s:
             await _join(s, stage)
-    assert ran == [None]
+    assert judged == [None]
     assert await stage.row(p1) == (*OWED, stage.n1)
     assert await stage.state() == {stage.n1: OWED, stage.n0: OWED if frozen else ACTIVE}
+
+
+async def test_a_copy_the_session_loaded_earlier_costs_the_join_no_round(stage):
+    """The join's session still holds the row as it was, on a RELEASED allocation, when the
+    join reads it on N1. The read refreshes the copy, so the first round parks the row on
+    N1: with one round allowed, the join is recorded."""
+    old = await stage.allocation(VLAN + 5, stage.fabric, [stage.s1], status="RELEASED")
+    p1 = await stage.seed_row(
+        P1, status="FAILED", intended="ACTIVE", attempts=1, vlan_assignment_id=old
+    )
+    async with TestSessionLocal() as s:
+        copy = await s.get(L2PortAssignment, p1)
+        await stage.set_row(p1, vlan_assignment_id=stage.n1)
+        assert copy.vlan_assignment_id == old
+        with patch.object(l2, "LIVE_ROW_ROUNDS", 1):
+            await _join(s, stage)
+    assert await stage.state() == {stage.n1: OWED, stage.n0: ACTIVE}
 
 
 @pytest.mark.parametrize("writer", ["join", "frozen_join", "join_failure"])
@@ -518,3 +546,46 @@ async def test_an_owed_removal_of_the_number_the_join_took_is_settled_with_no_dr
     assert stage.removals() == 0
     assert await stage.state() == {stage.n0: ACTIVE}
     assert await stage.n1_status() == "RELEASED"
+
+
+async def test_a_parked_row_follows_the_ordinary_supersession_rule(unseeded):
+    """WIRE-LEDGER-16 has two rules for a row owing a removal, and the parked row takes the
+    ordinary one, as a failed leave does: the ACTIVE row below, on an allocation of a third
+    number, settles it with no driver call and N1 is released. The rule of a row parked for
+    a landed add compares the numbers and would drive the removal."""
+    stage = unseeded
+    p1 = await pending_join_over_an_owed_removal(stage)
+    stage.join_components()
+    stage.refuse = set()
+    await stage.save(P1, stage.far)
+    await stage.freeze()
+    await stage.teardown()
+    assert await stage.state() == {stage.n1: OWED}
+    assert await stage.last_error(p1) == JOIN_MOVED_PENDING_REMOVAL
+    newer = uuid.uuid4()
+    async with TestSessionLocal() as s:
+        va = VlanAssignment(
+            reservation_id=newer,
+            fabric_id=stage.older_fabric,
+            vlan_id=VLAN + 7,
+            switch_device_ids=[stage.s1],
+            status="ACTIVE",
+        )
+        s.add(va)
+        await s.flush()
+        s.add(
+            L2PortAssignment(
+                reservation_id=newer,
+                switch_device_id=uuid.UUID(stage.s1),
+                port=P1,
+                vlan_assignment_id=va.id,
+                status="ACTIVE",
+                intended="ACTIVE",
+                attempts=0,
+            )
+        )
+        await s.commit()
+    await stage.tick()
+    assert stage.removals() == 0
+    assert (await stage.row(p1))[0] == "RELEASED"
+    await stage.check(held=False)

@@ -3,8 +3,8 @@ stays owed when the port's join moves to another allocation of the reservation
 (WIRE-LEDGER-3, WIRE-LEDGER-6).
 
 Invariant: while the removal of P1 from N1's number has neither succeeded nor been settled,
-a FAILED row names N1, so N1 stays ACTIVE and its number is assigned to no other
-reservation. Proven with the real functions on PostgreSQL 16, on a ledger that already
+a FAILED row names N1, so N1 stays ACTIVE and its number stays assigned.
+Proven with the real functions on PostgreSQL 16, on a ledger that already
 holds another reservation's rows (an ACTIVE member on P1's own switch and a row owing a
 removal at the attempts cap), asserted unchanged:
 
@@ -14,6 +14,8 @@ removal at the attempts cap), asserted unchanged:
     or one of each, both seen waiting in pg_stat_activity on the pending join's row lock.
     Whichever commits first parks the pending join on N1, and the other finds it parked:
     one row on each allocation, and the next tick drives the removal once.
+  - Another connection records the pending join ACTIVE on N1, or releases it, right after
+    the join on N0 read it: the join is still recorded, on a row of its own.
   - The consumer's save against the retry tick, in both orders. The tick holds the pending
     join's claim and is inside its add on N1 when the save parks the row: the tick's
     failure is refused and the row still owes the removal. The save commits first, after
@@ -53,10 +55,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests._held_allocation_stage import P1
 from tests._moved_join_stage import (
     ACTIVE,
+    CHANGES,
     OWED,
     PENDING,
     SEQUENCES,
     MovedJoinStage,
+    a_join_whose_pending_join_changed_records_its_own_row,
     pending_join_over_an_owed_removal,
 )
 
@@ -267,6 +271,16 @@ async def test_an_uncommitted_park_is_seen_by_no_other_connection(stage):
     assert seen == [{stage.n1: PENDING}]
     assert await stage.state() == {stage.n1: OWED, stage.n0: ACTIVE}
     assert await stage.row(p1) == (*OWED, stage.n1)
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["join", "frozen_join"])
+@pytest.mark.parametrize("change", CHANGES)
+async def test_a_join_whose_pending_join_changed_since_it_was_read_records_its_own_row(
+    stage, change, frozen
+):
+    """The change commits on a second connection, inside the join's own transaction, between
+    the statement that reads the row and the next one."""
+    await a_join_whose_pending_join_changed_records_its_own_row(stage, change, frozen=frozen)
 
 
 # --- the consumer's save against the retry tick ---

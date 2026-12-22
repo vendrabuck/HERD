@@ -214,6 +214,17 @@ def _names_an_active_allocation():
     )
 
 
+def _is_pending_join_elsewhere(vlan_uuid: uuid.UUID):
+    """SQL: the row is a pending join (FAILED intended ACTIVE) on an ACTIVE allocation
+    other than `vlan_uuid`, the row `_pending_join_elsewhere` describes."""
+    return (
+        (L2PortAssignment.status == "FAILED")
+        & (L2PortAssignment.intended == "ACTIVE")
+        & (L2PortAssignment.vlan_assignment_id != vlan_uuid)
+        & _names_an_active_allocation()
+    )
+
+
 async def _pending_join_elsewhere(
     db: AsyncSession, row_id: uuid.UUID, vlan_uuid: uuid.UUID
 ) -> uuid.UUID | None:
@@ -229,18 +240,19 @@ async def _pending_join_elsewhere(
 
     A pending join on a RELEASED allocation carries none, so it is moved as before: an
     allocation is not released while a FAILED row names it (WIRE-VLAN-4), and a lost
-    join whose undo succeeded is exactly such a row. (One an earlier release left may have
-    owed a removal, and nothing on the row says so.) Nor does one on the nil placeholder
+    join whose undo succeeded is exactly such a row. (For one an earlier release left, the
+    row does not record whether it owed a removal.) Nor does one on the nil placeholder
     or on an allocation that no longer exists, which name no number.
 
-    One statement on the ledger as it stands, never on the session's loaded copy."""
+    One statement on the ledger as it stands, never on the session's loaded copy. The
+    failure writer asks it of a row whose lock it holds (nothing on SQLite), so the row
+    does not change before the write. The two join paths hold no lock on the row, so
+    `_find_reusable_failed` answers it in the statement that reads the row: a second read
+    could find the row already joined or released, and the join would then be recorded on
+    no row."""
     result = await db.execute(
         select(L2PortAssignment.vlan_assignment_id).where(
-            L2PortAssignment.id == row_id,
-            L2PortAssignment.status == "FAILED",
-            L2PortAssignment.intended == "ACTIVE",
-            L2PortAssignment.vlan_assignment_id != vlan_uuid,
-            _names_an_active_allocation(),
+            L2PortAssignment.id == row_id, _is_pending_join_elsewhere(vlan_uuid)
         )
     )
     return result.scalar_one_or_none()
@@ -256,9 +268,10 @@ async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: u
     cleared as every park of a build row clears it (WIRE-CLAIM-2). The caller commits it
     with the insert of the join's own row, so no commit holds one without the other.
 
-    The retry drives the removal, so after a join that landed. A retry's add that was in
-    flight on this allocation when the claim was cleared, and that then succeeds, flips
-    the row ACTIVE here again (the FAILED flip compares no direction, #1481)."""
+    The retry drives the removal, so after a join that landed; by decision the save does
+    not drive it before the join. A retry's add that was in flight on this allocation when
+    the claim was cleared, and that then succeeds, flips the row ACTIVE here again (the
+    FAILED flip compares no direction, #1481)."""
     result = await db.execute(
         update(L2PortAssignment)
         .where(
@@ -453,9 +466,13 @@ async def _find_reusable_failed(
     reservation_id: uuid.UUID,
     switch_uuid: uuid.UUID,
     port: str,
-    prefer_allocation: uuid.UUID | None = None,
-) -> L2PortAssignment | None:
-    """This reservation's non-RELEASED (FAILED) membership row for a port, if any.
+    prefer_allocation: uuid.UUID,
+) -> tuple[L2PortAssignment | None, uuid.UUID | None]:
+    """This reservation's non-RELEASED (FAILED) membership row for a port, if any, and the
+    allocation it names when it is a pending join the caller must park instead of moving
+    (`_pending_join_elsewhere`), else None. Both come from one statement, so a row that
+    another pass joins, releases, or moves after it is no longer the one judged, and the
+    caller's park or flip, which compares the values read here, matches nothing.
 
     The candidate a successful (re)join flips ACTIVE in place. RELEASED rows are
     excluded so a torn-down membership is never resurrected. Keyed on (reservation,
@@ -463,31 +480,32 @@ async def _find_reusable_failed(
     number, so the failed row's stored allocation may differ from the current one; the
     membership identity a reservation owns is the physical (switch, port). Of two
     FAILED rows the first in `KEY_ROW_ORDER`, the oldest (issue #2009). Issue #2029:
-    given `prefer_allocation`, a FAILED row on that allocation comes first
-    (`_allocation_first`), so the flip or park that names it writes that row in place
-    instead of moving another row of the port onto it. Issue #2132: given
-    `prefer_allocation`, a row on another allocation that owes a removal from its own
-    (`_owes_removal`) is never offered (`_may_serve_allocation`): the flip or park then
-    writes a row of its own, and the owed removal keeps its row. A pending join on
-    another ACTIVE allocation is offered, and the writer parks it instead of moving it
-    (`_pending_join_elsewhere`).
+    a FAILED row on `prefer_allocation` comes first (`_allocation_first`), so the flip
+    or park that names it writes that row in place instead of moving another row of the
+    port onto it. Issue #2132: a row on another allocation that owes a removal from its
+    own (`_owes_removal`) is never offered (`_may_serve_allocation`): the flip or park
+    then writes a row of its own, and the owed removal keeps its row. A pending join on
+    another ACTIVE allocation is offered, and the writer parks it instead of moving it.
     """
-    stmt = select(L2PortAssignment).where(
-        L2PortAssignment.reservation_id == reservation_id,
-        L2PortAssignment.switch_device_id == switch_uuid,
-        L2PortAssignment.port == port,
-        L2PortAssignment.status == "FAILED",
-    )
-    if prefer_allocation is not None:
-        stmt = stmt.where(_may_serve_allocation(prefer_allocation))
     # Refreshed, not the copy an earlier step of the switch walk left in the session: the
     # writers compare the allocation read here.
     result = await db.execute(
-        stmt.order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER).execution_options(
-            populate_existing=True
+        select(L2PortAssignment, _is_pending_join_elsewhere(prefer_allocation))
+        .where(
+            L2PortAssignment.reservation_id == reservation_id,
+            L2PortAssignment.switch_device_id == switch_uuid,
+            L2PortAssignment.port == port,
+            L2PortAssignment.status == "FAILED",
+            _may_serve_allocation(prefer_allocation),
         )
+        .order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER)
+        .execution_options(populate_existing=True)
     )
-    return result.scalars().first()
+    found = result.first()
+    if found is None:
+        return None, None
+    row, joins_elsewhere = found
+    return row, row.vlan_assignment_id if joins_elsewhere else None
 
 
 def _log_frozen_join_undo_failed(
@@ -581,8 +599,11 @@ async def record_l2_membership_active(
     Neither moves a pending join off another ACTIVE allocation (`_pending_join_elsewhere`):
     a failed re-add may have written it over an owed removal. It is parked there as an
     owed removal (`_park_moved_join`), in the one transaction that inserts this join's own
-    row. A row that is no longer that pending join at the park, or that names another
-    allocation at the flip than the one read, is a lost round.
+    row. The statement that reads the row also judges it (`_find_reusable_failed`), so a
+    row that is no longer that pending join at the park (joined, released, parked, or
+    moved since) is a lost round, and so is a row still FAILED that names another
+    allocation at the flip than the one read. A flip that finds its row ACTIVE or RELEASED
+    answers that row as it stands (WIRE-LEDGER-2).
 
     The FAILED flip never takes a row that owes a lost join's undo
     (JOIN_UNDO_PENDING_REMOVAL): moving it to this join's allocation would leave the old
@@ -734,12 +755,9 @@ async def _record_l2_membership_active_once(
     if state is not None and state.frozen:
         # Issue #1413: why this join's allocation is not recorded, when it is not.
         left_action = None
-        row = await _find_reusable_failed(
+        row, parked_on = await _find_reusable_failed(
             db, res_uuid, switch_uuid, port, prefer_allocation=vlan_uuid
         )
-        parked_on = None
-        if row is not None:
-            parked_on = await _pending_join_elsewhere(db, row.id, vlan_uuid)
         if parked_on is not None:
             # The pending join keeps its allocation as an owed removal; the fresh row
             # below records this join, and both commit together.
@@ -765,7 +783,7 @@ async def _record_l2_membership_active_once(
                         # Issue #2132: never a row that owes a removal from another
                         # allocation, which keeps its row.
                         _may_serve_allocation(vlan_uuid),
-                        # Nor a row moved since it was judged above.
+                        # Nor a row moved since it was read above.
                         L2PortAssignment.vlan_assignment_id.in_((vlan_uuid, read_allocation)),
                     )
                     .values(
@@ -949,12 +967,9 @@ async def _record_l2_membership_active_once(
             raise
         return await _fail(undone)
 
-    reusable = await _find_reusable_failed(
+    reusable, parked_on = await _find_reusable_failed(
         db, res_uuid, switch_uuid, port, prefer_allocation=vlan_uuid
     )
-    parked_on = None
-    if reusable is not None:
-        parked_on = await _pending_join_elsewhere(db, reusable.id, vlan_uuid)
     if parked_on is not None:
         # The pending join keeps its allocation as an owed removal; the insert below
         # records this join on a row of its own, and both commit together.
@@ -976,7 +991,7 @@ async def _record_l2_membership_active_once(
                     # Issue #2132: nor any row that owes a removal from another
                     # allocation (read again here: it may have become one since).
                     _may_serve_allocation(vlan_uuid),
-                    # Nor a row moved since it was judged above.
+                    # Nor a row moved since it was read above.
                     L2PortAssignment.vlan_assignment_id.in_((vlan_uuid, read_allocation)),
                 )
                 .values(
@@ -1011,7 +1026,7 @@ async def _record_l2_membership_active_once(
                 and winner.vlan_assignment_id != vlan_uuid
             ):
                 # Issue #2132: the row now owes a removal from its own allocation, or was
-                # moved since it was judged, so it is not this join's row; the next round
+                # moved since it was read, so it is not this join's row; the next round
                 # records the join on a row of its own (or flips another row that may
                 # serve it). This rollback ends the re-read's transaction, so the round is
                 # lost with the session rolled back, as on every other lost round.
@@ -1782,7 +1797,8 @@ async def supersede_l2_release_if_reclaimed(
     (their add sends `switchport mode tagged`, not a real IOS mode), not a model of
     either device. So the rule depends on the row:
 
-    - An ordinary release row (a failed leave, a parked stale or teardown build):
+    - An ordinary release row (a failed leave, a parked stale or teardown build, or a
+      pending join parked when its port joined on another allocation):
       another reservation's ACTIVE membership on the same (switch, port), in any
       number, supersedes it. On a one-access-VLAN device the holder's add already took
       the port out of this row's number, and re-firing remove_from_vlan could strip the

@@ -16,11 +16,13 @@ a FAILED row naming N1, which keeps N1 ACTIVE and its number assigned.
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services import l2_membership_service as l2
 from app.services.l2_membership_service import JOIN_MOVED_PENDING_REMOVAL
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from tests._held_allocation_stage import P1, P2, HeldStage
 
@@ -118,6 +120,15 @@ class MovedJoinStage(HeldStage):
             row = await s.get(L2PortAssignment, row_id)
             for name, value in values.items():
                 setattr(row, name, value)
+            await s.commit()
+
+    async def release_allocation(self, allocation_id) -> None:
+        async with self.sessions() as s:
+            await s.execute(
+                update(VlanAssignment)
+                .where(VlanAssignment.id == allocation_id)
+                .values(status="RELEASED")
+            )
             await s.commit()
 
     def removals(self, port=P1, switch=None) -> int:
@@ -323,3 +334,59 @@ SEQUENCES = {
     "pinned_then_mended": pinned_pending_join_once_the_package_is_mended,
     "pinned_and_still_broken": pinned_pending_join_while_the_package_stays_broken,
 }
+
+
+# --- a row that changes right after the join read it ---
+
+# What another pass commits on the pending join between the join's read of it and the
+# join's next statement: a retry's add recorded ACTIVE on N1, or a save's release of the
+# row, which may release N1 too.
+CHANGES = ["joined", "released", "released_with_its_allocation"]
+
+
+def after_the_join_reads_the_row(change):
+    """Run `change` once, right after the first `_find_reusable_failed` returns; the list
+    holds the allocation that read answered the pending join must be parked on."""
+    real, judged = l2._find_reusable_failed, []
+
+    async def read_then_change(*args, **kwargs):
+        row, parked_on = await real(*args, **kwargs)
+        if not judged:
+            judged.append(parked_on)
+            await change()
+        return row, parked_on
+
+    return patch.object(l2, "_find_reusable_failed", new=read_then_change), judged
+
+
+async def change_the_pending_join(stage: MovedJoinStage, row_id, change: str) -> None:
+    """One of `CHANGES`, committed on sessions of the stage's own."""
+    status = "ACTIVE" if change == "joined" else "RELEASED"
+    await stage.set_row(row_id, status=status, intended=status, last_error=None)
+    if change == "released_with_its_allocation":
+        await stage.release_allocation(stage.n1)
+
+
+async def a_join_whose_pending_join_changed_records_its_own_row(
+    stage: MovedJoinStage, change: str, *, frozen: bool
+):
+    """The join's park matches nothing, so the join goes round and records its own row on
+    N0: ACTIVE, or owing its removal on a frozen reservation. The changed row is left as
+    the other pass wrote it."""
+    p1 = await pending_join_over_an_owed_removal(stage)
+    stage.join_components()
+    if frozen:
+        await stage.freeze()
+    patched, judged = after_the_join_reads_the_row(
+        lambda: change_the_pending_join(stage, p1, change)
+    )
+    with patched:
+        async with stage.sessions() as s:
+            row = await l2.record_l2_membership_active(s, stage.a, stage.n0, stage.s1, P1)
+    assert judged == [stage.n1]
+    assert row.vlan_assignment_id == stage.n0
+    on_n0 = {stage.n0: OWED if frozen else ACTIVE}
+    on_n1 = {stage.n1: ACTIVE} if change == "joined" else {}
+    assert await stage.state() == on_n0 | on_n1
+    status = "ACTIVE" if change == "joined" else "RELEASED"
+    assert await stage.row(p1) == (status, status, stage.n1)
