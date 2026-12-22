@@ -28,13 +28,14 @@ outbox producer always does and gives every run its own dedupe key.
 
 import asyncio
 import json
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import nats
 import pytest
+
+from ._nats_helpers import NATS_URL_HOST
 
 pytestmark = pytest.mark.asyncio
 
@@ -52,16 +53,14 @@ _EVENT_ID_FIELD = "event_id"
 async def _publish_health_event(payload: dict) -> None:
     """Connect to NATS, publish to herd.health.status_changed, close.
 
-    NATS_URL defaults to the docker-compose-internal hostname; override
-    via env to talk to a host-mapped port (`make up` does not expose 4222
-    by default). Tests that can't reach NATS skip rather than fail.
+    The broker is NATS_URL_HOST (_nats_helpers.py), the port the stack publishes
+    on this host. Tests that can't reach NATS skip rather than fail.
 
     The caller must have stamped payload["event_id"]; the publish sets the
     matching Nats-Msg-Id header so the outbox relay's contract is mirrored
     exactly (see the module docstring and issue #611 for why).
     """
-    nats_url = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
-    nc = await nats.connect(nats_url, connect_timeout=5)
+    nc = await nats.connect(NATS_URL_HOST, connect_timeout=5)
     try:
         js = nc.jetstream()
         # Confirm the stream exists rather than re-declaring it: the stream is

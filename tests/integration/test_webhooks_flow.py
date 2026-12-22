@@ -28,7 +28,6 @@ import asyncio
 import hashlib
 import hmac
 import json
-import os
 import socket
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -36,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import nats
 import pytest
-from _nats_helpers import _nats_host_port, fetch_reservation_event
+from _nats_helpers import NATS_URL_HOST, _nats_host_port, fetch_reservation_event
 from conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -58,9 +57,6 @@ HEALTH_NATS_SUBJECT = "herd.health.status_changed"
 # rather than importing them (same approach as test_health_alerting_flow.py).
 _NATS_MSG_ID_HEADER = "Nats-Msg-Id"
 _EVENT_ID_FIELD = "event_id"
-
-
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 
 
 def _nats_reachable() -> bool:
@@ -134,8 +130,7 @@ async def _publish_health_event(payload: dict) -> None:
     as a redelivery. Same pattern as test_health_alerting_flow.py's
     _publish_health_event and test_failed_teardown.py's _publish_event.
     """
-    nats_url = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
-    nc = await nats.connect(nats_url, connect_timeout=5)
+    nc = await nats.connect(NATS_URL_HOST, connect_timeout=5)
     try:
         js = nc.jetstream()
         # Confirm the stream exists rather than re-declaring it: the stream is

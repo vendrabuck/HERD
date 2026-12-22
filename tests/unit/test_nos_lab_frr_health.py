@@ -53,7 +53,10 @@ fix is pinned here:
    runs on failure when its `if` is `failure()`, bare or as
    `${{ failure() }}`.
 4. The pre-flight's messages are pinned with the `docker exec` faked.
-5. The fixture itself (tests/nos_lab/conftest.py) is run through pytester.
+5. The fixture itself (tests/nos_lab/conftest.py) is run through pytester. This and
+   the runs of 7 set the inner run's own stack addresses (`_aim_inner_run`), and each
+   is made as if tests/unit had been started in four environments: by hand, by make,
+   with an extra stack exported, and with the ports moved.
 6. The FRR tests fail with one message. `zebra_fixture_problems` reads every
    module under tests/nos_lab/. In each file named `test_*.py`, a test is an
    FRR test when its file is named `test_frr_*.py` or its own name starts with
@@ -110,7 +113,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests import _stack_aim
 from tests.nos_lab import _frr_daemons
+from tests.unit.test_stack_aim import EXTRA_DOTENV, MAKE_EXPORTS, MOVED, STACK_FILES, WELL_AIMED
 
 pytest_plugins = ["pytester"]
 
@@ -1136,6 +1141,47 @@ _TWO_TESTS = (
 )
 
 
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+SURROUNDINGS = {
+    "by hand": {},
+    "by make": MAKE_EXPORTS,
+    "an extra stack exported": {**WELL_AIMED, "COMPOSE_FILE": STACK_FILES},
+    "ports moved": MOVED,
+}
+
+
+@pytest.fixture(params=SURROUNDINGS.values(), ids=SURROUNDINGS)
+def surroundings(request, monkeypatch):
+    """The stack variables tests/unit itself was started with, each set in turn, so that
+    a run by hand meets what `make test-root` (CI's backend job) exports."""
+    for name in (*_stack_aim.ADDRESSES, *_stack_aim.COMPOSE_VARIABLES):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in request.param.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(_stack_aim, "EXPORTED", frozenset(os.environ))
+
+
+def _aim_inner_run(monkeypatch) -> None:
+    """Aim an inner run of tests/nos_lab at a closed port and at nothing else.
+
+    What this process inherited aims its own caller at a stack, and make exports four
+    addresses to every recipe. An inner run given the closed port on top of those names
+    two places, which tests/_stack_aim.py refuses. So the other addresses are unset here,
+    and the compose and port variables blank, which hides a `.env`'s as well."""
+    for name in _stack_aim.ADDRESSES:
+        monkeypatch.delenv(name, raising=False)
+    for name in _stack_aim.COMPOSE_VARIABLES:
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("HERD_BASE_URL", f"https://127.0.0.1:{_closed_port()}/api")
+    # An in-process run asks this process's copy of the guard what was exported.
+    monkeypatch.setattr(_stack_aim, "EXPORTED", frozenset(os.environ))
+
+
 def _run_with_conftest(pytester, monkeypatch, reason: str):
     calls: list[int] = []
 
@@ -1144,6 +1190,7 @@ def _run_with_conftest(pytester, monkeypatch, reason: str):
         return reason
 
     monkeypatch.setattr(_frr_daemons, "preflight_failure", fake_preflight)
+    _aim_inner_run(monkeypatch)
     pytester.makeconftest(_read(CONFTEST_PATH))
     pytester.makepyfile(test_frr_fake=_TWO_TESTS)
     result = pytester.runpytest_inprocess(
@@ -1152,7 +1199,9 @@ def _run_with_conftest(pytester, monkeypatch, reason: str):
     return result, calls
 
 
-def test_the_fixture_fails_every_frr_test_with_the_preflight_message(pytester, monkeypatch):
+def test_the_fixture_fails_every_frr_test_with_the_preflight_message(
+    surroundings, pytester, monkeypatch
+):
     message = "lab zebra is down: fake probe exited 1: zebra is not running."
     result, calls = _run_with_conftest(pytester, monkeypatch, message)
     result.assert_outcomes(errors=2)
@@ -1162,10 +1211,18 @@ def test_the_fixture_fails_every_frr_test_with_the_preflight_message(pytester, m
     assert "pytest.fail(" not in result.stdout.str(), "the failure shows no fixture source"
 
 
-def test_the_fixture_lets_the_frr_tests_run_when_zebra_answers(pytester, monkeypatch):
+def test_the_fixture_lets_the_frr_tests_run_when_zebra_answers(surroundings, pytester, monkeypatch):
     result, calls = _run_with_conftest(pytester, monkeypatch, "")
     result.assert_outcomes(passed=2)
     assert calls == [1]
+
+
+def test_an_in_process_inner_run_is_aimed_beside_a_dotenv_for_an_extra_stack(pytester, monkeypatch):
+    lines = [f"{name}={value}\n" for name, value in EXTRA_DOTENV.items()]
+    (pytester.path / ".env").write_text("".join(lines), encoding="utf-8")
+    monkeypatch.setattr(_stack_aim, "REPO_ROOT", pytester.path)
+    result, _ = _run_with_conftest(pytester, monkeypatch, "")
+    result.assert_outcomes(passed=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1467,12 +1524,6 @@ exit 1
 """
 
 
-def _closed_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 def _setup_only(pytester, monkeypatch, module: Path, tests, port: int):
     """Run `tests` of the real `module` with `--setup-only` in a pytest
     subprocess, the FRR node at 127.0.0.1:`port`, the lab required, and the
@@ -1488,7 +1539,7 @@ def _setup_only(pytester, monkeypatch, module: Path, tests, port: int):
     monkeypatch.setenv("HERD_TEST_FRR_HOST", "127.0.0.1")
     monkeypatch.setenv("HERD_TEST_FRR_PORT", str(port))
     monkeypatch.setenv("HERD_TEST_NOS_REQUIRED", "1")
-    monkeypatch.setenv("HERD_BASE_URL", f"https://127.0.0.1:{_closed_port()}/api")
+    _aim_inner_run(monkeypatch)
     result = pytester.runpytest_subprocess(
         *[f"{module}::{name}" for name in tests],
         "--setup-only",
@@ -1503,7 +1554,7 @@ def _setup_only(pytester, monkeypatch, module: Path, tests, port: int):
 
 
 def test_the_dialect_vrf_tests_on_an_unreachable_lab_fail_with_the_gate_message(
-    pytester, monkeypatch
+    surroundings, pytester, monkeypatch
 ):
     result, calls = _setup_only(
         pytester, monkeypatch, DRIVER_LIVE_PATH, VRF_DIALECT_TESTS, _closed_port()
@@ -1515,7 +1566,7 @@ def test_the_dialect_vrf_tests_on_an_unreachable_lab_fail_with_the_gate_message(
     assert calls == [], "neither the zebra nor the VRF probe runs for an unreachable lab"
 
 
-def test_the_dialect_vrf_probe_runs_once_for_all_three_tests(pytester, monkeypatch):
+def test_the_dialect_vrf_probe_runs_once_for_all_three_tests(surroundings, pytester, monkeypatch):
     with socket.socket() as node:
         node.bind(("127.0.0.1", 0))
         node.listen(8)
@@ -1530,7 +1581,7 @@ def test_the_dialect_vrf_probe_runs_once_for_all_three_tests(pytester, monkeypat
 
 
 def test_the_via_stack_vrf_test_on_an_unreachable_lab_fails_with_the_gate_message(
-    pytester, monkeypatch
+    surroundings, pytester, monkeypatch
 ):
     """Before #1837 its VRF probe ran at import, found no fixture on a lab that
     was down, and skipped the test even under HERD_TEST_NOS_REQUIRED=1."""
