@@ -13,14 +13,18 @@ import hashlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from herd_common import advisory_lock
 from herd_common.advisory_lock import (
     advisory_key_from_string,
     is_postgres_dialect,
     session_lock,
+    session_lock_held,
     session_try_lock,
     session_unlock,
     xact_lock,
 )
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 # ---------------------------------------------------------------------------
 # is_postgres_dialect: the shared SQLite no-op gate.
@@ -238,3 +242,48 @@ async def test_session_lock_noop_on_sqlite_no_sql():
     conn.execute = AsyncMock()
     await session_lock(conn, "herd-schema-upgrade:acl")
     conn.execute.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# session_lock_held (issue #2115): whether this backend still holds the key.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [True, False])
+async def test_session_lock_held_reads_pg_locks_for_this_backend_and_the_same_key(answer):
+    conn = _mock_connection(answer)
+    assert await session_lock_held(conn, "herd-execution-wiring-pass:r") is answer
+    conn.execute.assert_awaited_once()
+    (stmt, params), _kwargs = conn.execute.await_args
+    sql = str(stmt)
+    for part in ("pg_locks", "pg_backend_pid()", "hashtext(:key)", "l.granted"):
+        assert part in sql
+    assert params == {"key": "herd-execution-wiring-pass:r"}
+
+
+@pytest.mark.asyncio
+async def test_session_lock_held_noop_on_sqlite_returns_true_no_sql():
+    conn = _mock_connection(False, dialect_name="sqlite")
+    assert await session_lock_held(conn, "k") is True
+    conn.execute.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# dedicated_connection (issue #2115): a NullPool engine on the service engine's URL.
+# ---------------------------------------------------------------------------
+
+
+def test_the_dedicated_engine_is_a_nullpool_autocommit_engine_on_the_same_url():
+    service = create_async_engine(
+        "postgresql+asyncpg://u:pw@db.example:5432/herd?ssl=require", pool_size=2, max_overflow=0
+    )
+    dedicated = advisory_lock._dedicated_engine(service)
+    assert dedicated is not service
+    assert isinstance(dedicated.pool, NullPool)
+    assert dedicated.url == service.url, "same database, credentials, and URL query (TLS)"
+    assert dedicated.url.query == {"ssl": "require"}
+    assert dedicated.sync_engine.hide_parameters is True
+    assert advisory_lock._dedicated_engine(service) is dedicated, "one per service engine"
+    other = create_async_engine("postgresql+asyncpg://u:pw@db.example:5432/herd")
+    assert advisory_lock._dedicated_engine(other) is not dedicated
