@@ -25,14 +25,13 @@ stream (see the issue's PR description / commit messages), not by mutating the
 shared durables from a test.
 """
 
-import os
-
 import nats
 import pytest
 
+from ._nats_helpers import NATS_URL_HOST
+
 pytestmark = pytest.mark.asyncio
 
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 
 # Server-side ack_wait per service on the dev/test stack. Integration is pinned
 # short by docker-compose.override.yml (NATS_ACK_WAIT_SECONDS) for

@@ -29,6 +29,8 @@ from selenium.webdriver.remote.command import Command
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from tests._stack_aim import refuse_half_aimed_run
+
 
 def _load_repo_env() -> None:
     """Populate os.environ from the repo-root .env, matching docker-compose.
@@ -52,6 +54,12 @@ def _load_repo_env() -> None:
 
 
 _load_repo_env()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Refuse a run whose addresses name different stacks (tests/_stack_aim.py)."""
+    refuse_half_aimed_run("e2e")
+
 
 # Base URL as seen by the Selenium container (inside Docker network).
 BASE_URL = os.environ.get("E2E_BASE_URL", "https://traefik")
