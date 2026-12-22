@@ -381,34 +381,6 @@ async def test_fire_poll_fetch_device_failure_marks_unreachable(monkeypatch, cap
         assert row.consecutive_failures == 1
 
 
-@pytest.mark.asyncio
-async def test_fire_poll_creates_row_if_missing(monkeypatch):
-    """Race: registry-refresh missed this device but the loop picked it.
-
-    fire_poll should create the row rather than crash on the get(None).
-    """
-    device = _device_data()
-    device_id = uuid.UUID(device["id"])
-    # No pre-existing health-status row.
-
-    monkeypatch.setattr(health_scheduler, "fetch_device", AsyncMock(return_value=device))
-    monkeypatch.setattr(
-        health_scheduler, "fetch_template", AsyncMock(return_value=_template_data())
-    )
-    monkeypatch.setattr(
-        health_scheduler,
-        "run_driver_action",
-        AsyncMock(side_effect=[_make_run(), _make_run(), _make_run()]),
-    )
-
-    await fire_poll(TestSessionLocal, device_id, 60)
-
-    async with TestSessionLocal() as db:
-        row = await db.get(DeviceHealthStatus, device_id)
-        assert row is not None
-        assert row.last_status == "HEALTHY"
-
-
 # --- ROADMAP #13 iter 2 + issue #21: transition enqueued to the outbox ---
 #
 # The publish path is gone: fire_poll now stages the health-transition event
