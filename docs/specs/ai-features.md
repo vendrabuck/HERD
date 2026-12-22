@@ -71,8 +71,8 @@ to `reservations.md`.
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-20 |
-| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
-| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-15, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-17, AI-WRITE-1 to AI-WRITE-4 |
+| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-17, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
 | GET | `/quota` | any signed-in user (own usage) | 200 | AI-QUOTA-7 |
 | GET | `/usage` | admin or superadmin | 200 | AI-QUOTA-8 |
@@ -1278,8 +1278,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 
 - **AI-CONV-1.** A turn with no `conversation_id` reads the reservation through
   reservations `GET /{id}` and each of its devices through inventory `GET /devices/{id}`
-  with the caller's JWT (8 at a time, 15 seconds per call, 30 seconds in all). Because
-  that read is owner-only for every role (`reservations.md`, RES-VIEW-2), a non-owner,
+  with the caller's JWT (8 at a time, 15 seconds per call, 30 seconds in all), and, beside
+  the devices, its topology's name through cabling (AI-CONV-2). Because
+  the reservation read is owner-only for every role (`reservations.md`, RES-VIEW-2), a non-owner,
   admin or superadmin included, gets 404 `Reservation not found`; a gather past its
   deadline answers 504. \
   Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`gather_reservation_seed`, `_gather_seed_inner`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`get_reservation_seed_dep`) \
@@ -1288,9 +1289,28 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `end_time`, `topology_id`, `topology_type`, `purpose`, and `owner_name`, and each
   device's `id`, `name`, `template_name`, `template_vendor`, `template_model`, and
   `status`; a device inventory answers 404 for is left out. It is stored with the first
-  question as the position-0 user message. \
-  Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`_SEED_RESERVATION_FIELDS`, `_SEED_DEVICE_FIELDS`, `render_seed_block`); `services/ai-orchestrator/app/services/conversation_repo.py` (`create`, `set_seed_with_question`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_context.py` (`test_seed_gather_returns_thin_bundle`, `test_seed_gather_skips_missing_devices`, `test_render_seed_emits_xml_blocks_without_topology`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_create_persists_seed_as_first_user_message`, `test_set_seed_with_question_wraps_question_in_first_message`)
+  question as the position-0 user message. A reservation with a topology also carries
+  `topology_name` right after `topology_id` (issue #2178), read once per conversation, on
+  its first turn, while the devices are read: one `GET /topologies?id=<topology_id>&limit=1`
+  to cabling with the caller's own JWT, never the internal token (`fetch_topology_name`).
+  Any signed-in user may read any topology (TOPO-CRUD-2), so the name is one the asker
+  could already read. The list is asked and not `GET /topologies/{id}` because it answers a
+  topology's metadata without its canvas, so the answer stays small whatever the canvas
+  holds, and because it names a topology whose stored canvas the single read refuses
+  (TOPO-SHAPE-6). The read is not needed to answer, so it fails open: it has 5 seconds in
+  all (`TOPOLOGY_NAME_TIMEOUT_SECONDS`), and a transport error, a timeout, a non-2xx answer,
+  or a body that is not an object holding a list under `items` is logged once as
+  `assistant_seed_topology_name_unavailable` with the error's class, status, and fixed
+  reason only, never turning into the 503 of AI-CONV-3. Then, and when the answer holds no
+  item with that id and a non-blank name, the seed carries `topology_description: a
+  topology HERD could not name` in place of the name. A reservation without a topology
+  reads nothing and carries neither. Both keys are the seed's own, never taken from the
+  reservation's answer. Because any signed-in user can name a topology, the name is
+  written on one line, each run of whitespace one space and `<` and `>` as `&lt;` and
+  `&gt;`, so it can neither start a line of its own nor close the block. A conversation
+  whose seed was stored before issue #2178 keeps the seed it has. \
+  Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`_SEED_RESERVATION_FIELDS`, `_SEED_RENDERED_FIELDS`, `_SEED_DEVICE_FIELDS`, `_name_topology`, `_seed_line_text`, `render_seed_block`, `TOPOLOGY_NAME_TIMEOUT_SECONDS`, `UNNAMED_TOPOLOGY_DESCRIPTION`); `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_topology_name`); `services/ai-orchestrator/app/services/conversation_repo.py` (`create`, `set_seed_with_question`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_context.py` (`test_seed_gather_returns_thin_bundle`, `test_seed_gather_skips_missing_devices`, `test_render_seed_emits_xml_blocks_without_topology`); `services/ai-orchestrator/tests/test_seed_topology_name.py` (`test_the_seed_names_the_topology_with_the_callers_own_token`, `test_a_reservation_without_a_topology_reads_and_says_nothing`, `test_a_failed_name_read_never_fails_the_seed`, `test_an_answer_that_does_not_name_the_topology_is_words`, `test_a_hanging_name_read_ends_at_its_own_bound`, `test_the_seeds_topology_keys_are_never_the_reservations_own`, `test_a_topology_name_cannot_leave_its_line_or_its_block`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_seed_script_reads_the_topologys_name`); `tests/integration/test_ai_assistant_run_names.py` (`test_the_assistant_names_a_wiring_runs_switch_driver_and_the_topology`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_create_persists_seed_as_first_user_message`, `test_set_seed_with_question_wraps_question_in_first_message`)
 - **AI-CONV-3.** A transport error, any other non-2xx, or a body that is not JSON from
   reservations or inventory during the seed read answers 503
   `Could not read the reservation or its devices; retry the request.`, with no upstream
@@ -1633,6 +1653,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   driver returned (for `frr_mgmt`, the command list it applied or attempted and the
   device's echo), masked as a structure by the mask's JSON-in-a-string rule and
   written back as JSON text, or line by line when it is not JSON or is over 256 KiB.
+  The masked rows are then named as AI-TOOL-17 says.
   An answer without a list under `items` is a tool error. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_executions_for_reservation`, `_mask_record`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_executions_schema_has_no_reservation_id_property`, `test_list_executions_injects_reservation_id_ignoring_model_input`, `test_list_executions_forwards_device_id_and_status_filters`, `test_list_executions_translates_403_to_friendly_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_masks_arguments_output_and_error`, `test_run_output_that_is_not_json_is_masked_line_by_line`, `test_run_list_without_credentials_is_returned_whole_and_marked_false`, `test_run_list_refuses_an_answer_of_an_unexpected_shape`)
@@ -1791,18 +1812,53 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   user, a configuration version, a run, or a port's id; port names are names) in a
   reply unless the person asks for that id, and then only the id they asked for,
   beside the thing's name; a hidden hop has no id to give, so even then it is the
-  words. The other tools that hand the model a device id hand it ids of the
-  reservation's own devices, which the seed names (AI-TOOL-11), or carry the name
-  beside the id themselves (`get_device`, `get_device_ports`, a configuration
-  version's `author_name`), with one exception: `list_executions_for_reservation`
-  lists the runs execution recorded under the reservation (AI-TOOL-8), a regular
-  user's only on devices they may see (`device-configuration.md`, CFG-RUN-3), and the
-  wiring reconcile records its runs under the reservation on the switches it programs
-  (`provisioning-and-wiring.md`, WIRE-DRIVER-5), which are not the reservation's own
-  devices, so for an admin, or a regular user who may see such a switch, a run row
-  carries that switch's `device_id` with no name beside it. Section 13 lists the ids still handed over without a name. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_find_path`, `_name_path_hops`, `_named_hop`, `_log_name_lookup_failure`, `HIDDEN_HOP_DESCRIPTION`, `UNNAMED_HOP_DESCRIPTION`, `PATH_NAMES_TIMEOUT_SECONDS`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`, `DEVICE_BATCH_MAX_IDS`, `NOT_A_DEVICE_ID`, `TOO_MANY_DEVICE_IDS`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
+  words. It names the topology, a driver, and a run's people the same way (AI-CONV-2,
+  AI-TOOL-17). The run list names its rows as AI-TOOL-17 says. The other tools that hand
+  the model a device id hand it ids of the reservation's own devices, which the seed
+  names (AI-TOOL-11), or carry the name beside the id themselves (`get_device`'s
+  template, driver, creator, and last editor, `get_device_ports`' template, a
+  configuration version's `author_name`). Section 13 lists the ids still handed over
+  without a name. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_find_path`, `_name_path_hops`, `_named_hop`, `_read_device_names`, `_log_name_lookup_failure`, `HIDDEN_HOP_DESCRIPTION`, `UNNAMED_HOP_DESCRIPTION`, `PATH_NAMES_TIMEOUT_SECONDS`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`, `DEVICE_BATCH_MAX_IDS`, `NOT_A_DEVICE_ID`, `TOO_MANY_DEVICE_IDS`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_path_names.py` (`test_each_hop_is_named_for_exactly_the_callers_reach`, `test_a_named_hop_keeps_its_id_and_ports_and_a_hidden_hop_stays_redacted`, `test_a_failed_name_read_answers_the_path_without_names`, `test_an_item_without_a_usable_name_names_nothing`, `test_a_hop_marked_hidden_is_never_asked_about_even_with_an_id`, `test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about`, `test_the_tools_own_name_keys_replace_any_cabling_sent`, `test_an_answer_naming_an_id_the_read_did_not_ask_about_names_no_hop`, `test_nothing_to_name_reads_nothing_and_answers_as_cabling_sent`, `test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, `test_the_tool_description_asks_for_names_not_ids`, `test_every_assistant_prompt_asks_for_names_and_an_id_only_when_asked`, `test_a_device_visible_on_one_path_and_hidden_on_another_is_named_only_where_visible`, `test_the_name_read_has_its_own_timeout`, `test_a_name_read_past_its_timeout_answers_the_path_without_names`, `test_a_name_read_the_helper_refuses_answers_the_path_without_names`); `services/ai-orchestrator/tests/test_fetch_devices_batch.py` (`test_more_than_the_cap_is_refused_before_any_request`, `test_the_cap_itself_is_one_request_within_the_stated_body_bound`, `test_an_id_that_is_not_a_uuid_is_refused_before_any_request`, `test_each_id_is_sent_in_its_canonical_form`, `test_no_ids_send_no_request`, `test_the_request_takes_the_callers_timeout_or_the_clients_default`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_path_script_names_each_hop_the_caller_may_read`); `tests/integration/test_ai_assistant_path_names.py` (`test_the_assistant_names_each_hop_the_asker_may_read_and_no_other`)
+- **AI-TOOL-17.** Each run `list_executions_for_reservation` answers carries a name, or
+  fixed words, beside every id of a device, a driver, or a person in it (issue #2178).
+  Every id and every other field stays as execution sent it and AI-TOOL-8 masked it; the
+  names are added after the masking, each right after its id, and are the tool's own keys:
+  any of them the row carried is dropped. A `<thing>_name` that is null comes with a
+  `<thing>_description`:
+
+  | Id | Name | Read, with the caller's own JWT | Words when there is no name |
+  |---|---|---|---|
+  | `device_id` | `device_name` | one `POST /devices/batch` of the distinct ids of the answer (`fetch_devices_batch`, INV-BATCH-3), so only devices the caller may see are named | `a device HERD could not name` |
+  | `device_id` of a run whose `initiator` is `dynamic_instance`, which is a hypervisor's id (CFG-RUN-10) | `device_name` | one `GET /hypervisors/{id}` per distinct id, which inventory answers to admins only | `the hypervisor HERD runs the dynamic instance on`, given beside a name too, to say what the id is |
+  | `driver_id` | `driver_name` | one `GET /drivers/{id}` per distinct id, which inventory answers to any signed-in user | `a driver HERD could not name` |
+  | `user_id` | `user_name`, only when it is the asker's own id: the `username` of their token | none | by who it is, below |
+  | `retried_by`, when it is not null | `retried_by_name`, only when it is the asker's own id | none | `an administrator`, since only an admin can retry a run (CFG-RUN-5) |
+
+  No route lets a person read another user's name by id and no page shows who ran a run,
+  so another user is never named, whatever the asker's role: `user_description` says
+  `another user`. The nil id HERD's own runs are written under is `HERD's wiring system`
+  when the run's `initiator` is `wiring`, `HERD's health poll` when it is `health_poll`,
+  and `HERD itself, not a person` otherwise (a retry of such a run keeps its user). An
+  asker whose token carries no username is `the person asking`, and an id that is not a
+  UUID is `a user HERD could not name`. The asker is known from the claims of the token
+  the request carried, which both routes hand the dispatcher. A driver has no batch route,
+  so distinct drivers are read one by one, 8 at a time, and the tool's limit of 100 runs is
+  the most a call can ask for; a list with no runs reads nothing. All name reads of a call
+  run at the same time and have 5 seconds together (`RUN_NAMES_TIMEOUT_SECONDS`). None is
+  needed to answer the runs, so each fails open by itself: a transport error, a timeout, a
+  non-2xx answer other than a 403 or 404 on a driver or hypervisor (the record is not the
+  caller's to read, or is gone), or a body of the wrong shape is logged once per kind of
+  read as `ai_tool_run_names_unavailable` with the first error's class, status, and fixed
+  reason only, its ids are described in words, the other reads still name, and the call is
+  not an error; when the 5 seconds run out, the names that had arrived are kept. A record
+  without a non-blank `name`, or one for an id that was not asked for, names nothing. The
+  names are data inside the tool result, which the system prompt tells the model to treat
+  as untrusted. The tool's description and the base system prompt tell the model to use
+  these names or words, not the ids unless the person asks for one. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_executions_for_reservation`, `_name_run_rows`, `_read_device_names`, `_read_names_by_id`, `_named_run`, `_run_user`, `_on_hypervisor`, `_usable_name`, `_log_name_lookup_failure`, `_RUN_NAME_KEYS`, `_HERD_RUN_USERS`, `RUN_NAMES_TIMEOUT_SECONDS`, `HYPERVISOR_DESCRIPTION`, `UNNAMED_DRIVER_DESCRIPTION`, `OTHER_USER_DESCRIPTION`, `OTHER_ADMIN_DESCRIPTION`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `reservation_assistant_stream`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_run_names.py` (`test_each_run_is_named_for_exactly_the_callers_reach`, `test_a_run_keeps_every_field_and_each_name_follows_its_id`, `test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_no_runs_read_no_names`, `test_a_failed_name_read_costs_its_own_names_only`, `test_one_failed_driver_read_leaves_the_other_drivers_named`, `test_a_record_that_is_not_the_callers_to_read_is_no_failure`, `test_the_name_reads_together_are_bounded_and_keep_what_had_answered`, `test_a_runs_user_is_the_asker_or_words`, `test_who_retried_a_run_is_the_asker_or_an_administrator`, `test_an_asker_whose_token_carries_no_name_is_described`, `test_a_record_without_a_usable_name_of_its_own_names_nothing`, `test_the_tools_own_name_keys_replace_any_execution_sent`, `test_a_name_is_data_inside_the_result_and_never_a_field_of_its_own`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, `test_the_tool_description_asks_for_names_not_ids`); `services/ai-orchestrator/tests/test_assistant_run_names_route.py` (`test_the_askers_own_run_is_named_from_their_token`); `services/ai-orchestrator/tests/test_tools_path_names.py` (`test_every_assistant_prompt_asks_for_names_and_an_id_only_when_asked`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_runs_script_names_each_run_as_the_caller_may_read_it`); `tests/integration/test_ai_assistant_run_names.py` (`test_the_assistant_names_a_wiring_runs_switch_driver_and_the_topology`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are
@@ -2700,6 +2756,8 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | cabling | `POST /pathfind` (JWT) | `find_path` tool | `is_error` tool result |
 | Out | inventory | `POST /devices/batch` (JWT, one per `find_path` call) | `find_path` hop names | Fail open: every hop described in words, the call answers (AI-TOOL-16) |
 | Out | execution | `GET /runs?reservation_id` (JWT) | `list_executions_for_reservation` tool | `is_error` tool result |
+| Out | inventory | `POST /devices/batch` (JWT, at most one per run list), `GET /drivers/{id}` and `GET /hypervisors/{id}` (JWT, one per distinct id) | the run list's names | Fail open: described in words, the call answers (AI-TOOL-17) |
+| Out | cabling | `GET /topologies?id` (JWT, one per conversation) | the assistant seed's topology name | Fail open: described in words, the seed answers (AI-CONV-2) |
 | Out | allowlisted web host | `GET` (no credentials) | `read_doc` web source | `is_error` tool result (AI-DOCS-10 to AI-DOCS-13) |
 | Out | execution | `POST /internal/validate-package` (internal token) | recipe validation | Fail closed: 503, no draft stored (AI-RECIPE-8) |
 | Out | cabling, inventory | `GET /topologies/{id}`, `POST /devices/batch`, `GET /templates/{id}` (JWT) | purpose preview signals | Fail open: the signal is left out (AI-PURPOSE-7) |
@@ -2764,9 +2822,9 @@ availability chunk (200) and timeout (15 s).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
-| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
-| Stress and load | None | No locust task calls an AI route or uploads an archive. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16). A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
+| Stress and load | None | No locust task calls an AI route or uploads an archive. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
@@ -2800,15 +2858,15 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
 
 ### Limits by decision
 
-- The assistant still hands the model some ids with no name beside them (AI-TOOL-16,
-  issue #2149, which named the transit hops of `find_path` and the purpose job lines):
-  the seed's reservation `id` and `topology_id`, which no tool takes (naming the
-  topology would add a cabling read to the seed, AI-CONV-1), and an execution run's
-  `user_id` and `retried_by` (no route lets a regular user read another user's name),
-  `driver_id`, and, for a run the wiring reconcile recorded on a switch that is not
-  one of the reservation's own devices, `device_id` (AI-TOOL-16). The base system
-  prompt tells the model not to write an id in a reply unless the person asks for
-  that id.
+- The assistant never names a person other than the asker in a run (AI-TOOL-17, issue
+  #2178): no route lets a regular user read another user's name by id, and an admin could
+  find one only by paging `GET /users`, so a run another user started or retried says
+  `another user` or `an administrator`, for an admin asker too. The ids it still hands the
+  model with neither a name nor words are of things that have no name: the reservation's
+  own `id`, a run's `id`, and the ids of a configuration version, a scheduled job, and a
+  dynamic request; and the ids inside a run's `input_params`, which repeat the row's own
+  device (with `HERD_device_name` beside it), user, and reservation. The base system prompt tells the model not to write
+  an id in a reply unless the person asks for that id (AI-TOOL-16).
 - A duplicate device-to-device edge in a proposal is refused although the canvas supports
   parallel cables (AI-GEN-12): issue #827 and the comment in `_validate_against_inventory`.
 - An infeasible proposal fails with 422 rather than being returned flagged or with an edge
@@ -2871,7 +2929,7 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
   `propose_config_change` echoes only the new version's id and number, or inventory's
   422 refusal, which quotes no configuration value (CFG-SCHEMA-13); `schedule_config_apply`
   echoes the job's id, mode, time, and status; the documentation tools send
-  operator-approved pages; the seed sends reservation and device names, statuses, and
+  operator-approved pages; the seed sends reservation, topology, and device names, statuses, and
   the purpose text (AI-CONV-2). Generation sends template names, vendors, models, and
   counts, the user's prompt, and the files the user attaches, which are sent as read
   (a configuration file attached by the user is the user's choice); the committer calls
