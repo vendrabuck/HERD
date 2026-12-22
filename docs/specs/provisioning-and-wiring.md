@@ -3427,8 +3427,10 @@ and the Wiring tab's component test of two rows of one port
 test drives it: the state needs a switch that refuses a removal across two fork saves,
 which the integration test stages through the API, and the tab renders one entry per
 row with nothing merged by port, which the component test pins. No load test applies:
-the change adds no query per tick beyond one indexed allocation read for a release row
-that no other reservation reclaimed.
+the change adds no query per tick beyond two indexed reads for an ordinary release row
+that no other reservation reclaimed: its allocation's number by primary key, then
+`port_holds_number_live`'s read of the port's `ACTIVE` rows (the partial index
+`uq_l2_active_per_switch_port_vlan`) joined to their allocations by primary key.
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 
@@ -3558,15 +3560,33 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     are not found from the ledger: the old number is named by no row, so no pass removes
     the port from it. `docs/OPERATIONS.md` ("L2 memberships left by an earlier release")
     says what an operator checks on a switch after the upgrade.
-  - Two rows of one port in the join direction (a pending join beside an `ACTIVE` row,
-    or two pending joins) are not settled by any pass: the apply skips an add for a port
-    already `ACTIVE` (`is_membership_active`), so the pending join stays `FAILED` intended
-    `ACTIVE` until the attempts cap, and while it does the reservation-wide check keeps
-    every memberless allocation of a live reservation (WIRE-VLAN-4). No writer leaves
-    that on purpose: the writers still move a pending join onto their allocation, and a
-    lost join's owed undo whose removal succeeds beside a tracked join is released rather
-    than turned into a pending join (`settle_undone_join`, #2132). Two writers racing on
-    one port that named two allocations can still leave it, as before #2132.
+  - Two rows of one port in the join direction (a pending join beside an `ACTIVE` row;
+    two pending joins come to that once one of them is built), tracked as #2176, are not
+    settled by any pass while the reservation is live. The retry tick selects the
+    pending join, `FAILED` intended `ACTIVE`, on every tick while it is under the
+    attempts cap. On a switch that can be driven the apply logs in, skips the add
+    because the port is already `ACTIVE` (`is_membership_active`, checked before the
+    add's claim and driver call), and logs out: each tick records a login and a logout
+    run on the switch and no membership call, and the row's attempts do not grow (a
+    failure written before that gate, such as a failed `create_vlan` of its allocation
+    or a re-allocation that finds none, still adds to them). On a switch whose driver
+    fails to load or whose login fails, the apply writes that failure on every add of
+    the switch with no such gate, by the row's id: a failed login adds its attempts and
+    a transient load failure adds one, so a lasting failure takes the row to the
+    attempts cap, after which the tick no longer selects it; a broken driver package, or
+    a switch that is not found, has no template, or has its field data withheld, records
+    a pinned reason with no attempt, and the tick stops selecting it too. Either way the
+    row stays until the reservation ends. The terminal teardown then removes its port
+    from its allocation's number (after the own-number check, which may release it with
+    no driver call instead) when that allocation resolves and its reason is not pinned;
+    one with a pinned reason, or on a nil or unresolvable allocation (whose port holds
+    the `ACTIVE` row, so it is not released directly), is left as it is. While it stays
+    on a live reservation the reservation-wide check keeps every memberless allocation
+    of that reservation (WIRE-VLAN-4). No writer leaves that on purpose: the writers
+    still move a pending join onto their allocation, and a lost join's owed undo whose
+    removal succeeds beside a tracked join is released rather than turned into a pending
+    join (`settle_undone_join`, #2132). Two writers racing on one port that named two
+    allocations can still leave it, as before #2132.
   - A replica on code from before this change records a lost join with no undo, so
     during a rolling deploy its lost joins leave the port in the released number as
     before.
