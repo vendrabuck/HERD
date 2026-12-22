@@ -1953,7 +1953,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (fifty-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (sixty today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2074,6 +2074,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # no create could store) needs the migrated secrets schema and writes nothing: it
 # sends only lookups by name, each carrying a random tag, and one select that
 # PostgreSQL refuses.
+# The execution suite added for issue #2134 (the removal of a deleted device's health
+# row) writes nothing to the gate's execution schema: each test creates a scratch schema
+# of its own, builds the tables there from the models, and drops it after.
 # The common suite added for issue #1348 (migration chain versus model parity)
 # writes nothing to the gate's database: for each service with an Alembic chain
 # it creates two databases of its own on the same server
@@ -2161,6 +2164,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_l2_owed_removal_keeps_its_row_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_allocation_held_while_removal_owed_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_health_row_removal_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
