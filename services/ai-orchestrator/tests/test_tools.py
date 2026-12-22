@@ -673,6 +673,26 @@ async def test_get_device_config_schema_caches_per_dispatcher():
 
 
 @pytest.mark.asyncio
+async def test_get_device_config_schema_names_no_template_id_when_the_template_is_missing():
+    """The model is handed no id it has no name for, in an error either (issue #2178)."""
+    template_id = "99999999-9999-9999-9999-999999999999"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(f"/devices/{DEVICE_A}"):
+            return httpx.Response(200, json={"id": str(DEVICE_A), "template_id": template_id})
+        if request.url.path.endswith(f"/{RESERVATION_ID}"):
+            return httpx.Response(200, json={"device_ids": [str(DEVICE_A)]})
+        return httpx.Response(404, json={"detail": "Template not found"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with ToolDispatcher(token=TOKEN, reservation_id=RESERVATION_ID, http_client=client) as d:
+        result = await d.dispatch("get_device_config_schema", {"device_id": str(DEVICE_A)})
+    assert result["is_error"] is True
+    assert json.loads(result["content"])["message"] == "the device's template could not be found"
+    assert template_id not in result["content"]
+
+
+@pytest.mark.asyncio
 async def test_get_device_config_schema_returns_tool_error_when_device_missing():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith(f"/devices/{DEVICE_A}"):
