@@ -3758,7 +3758,6 @@ async def _apply_l2_memberships(
     ctx: UpstreamReader,
     get_db_session,
     define_allocation_ids: set | None = None,
-    retry_row_ids: dict[tuple[str, str], uuid.UUID] | None = None,
     claims: "WiringRowClaims | None" = None,
     parks: "RemovalParks | None" = None,
     holds: "ParkHolds | None" = None,
@@ -3793,10 +3792,14 @@ async def _apply_l2_memberships(
         the same way, under JOIN_LOST_ALLOCATION_RELEASED with no prefix.
       - Undefine: _release_orphaned_allocations drives delete_vlan on last-free.
 
-    `retry_row_ids` (issue #814) is passed ONLY by the retry channels, which call this
-    per reservation: it maps (switch_id, port) to the id of the FAILED membership row
-    that channel loaded, and every failure write for a mapped membership goes through
-    record_l2_failed's row-identity compare-and-swap instead of the key-based upsert.
+    `row_id` in a membership dict (issue #814; per op since issue #2125) is set ONLY by
+    the retry channels, which call this per reservation: the id of the FAILED membership
+    row that channel loaded and built this op from, and every failure write and the
+    per-action claim of that op go through that row (record_l2_failed's row-identity
+    compare-and-swap) instead of the key-based upsert. Each op names its own row, so a
+    port with live rows on two allocations (an owed removal beside a join, issue #2132)
+    has each op's claim and failure written on the row of that op's allocation, never
+    on the port's other row.
     That upsert matches only non-RELEASED rows, so a retry whose rows were flipped
     ACTIVE and then RELEASED while its driver call was in flight used to find nothing
     and INSERT a fresh FAILED intended-ACTIVE zombie row for a membership the
@@ -3804,7 +3807,7 @@ async def _apply_l2_memberships(
     upsert (a join after a release is a legitimate re-add).
 
     `claims` (issue #817) is the retry pass's per-row claim ledger, passed together with
-    `retry_row_ids`: each retried row is claimed by a compare-and-swap on `claimed_until`
+    those row ids: each retried row is claimed by a compare-and-swap on `claimed_until`
     immediately before its own driver call, so the manual channel and the background tick
     can never drive one row at once. The reconcile path passes neither and claims nothing.
 
@@ -3846,10 +3849,10 @@ async def _apply_l2_memberships(
     from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
-    retry_ids = retry_row_ids or {}
 
-    def _retry_id(switch_id, port: str) -> uuid.UUID | None:
-        return retry_ids.get((str(switch_id), port))
+    def _retry_id(op: dict) -> uuid.UUID | None:
+        # Issue #2125: the row this op was built from, never a lookup by (switch, port).
+        return op.get("row_id")
 
     def _park_key(r: dict) -> tuple[str, str, str]:
         return (str(r["switch_device_id"]), r["port"], str(r["vlan_assignment_id"]))
@@ -3911,7 +3914,7 @@ async def _apply_l2_memberships(
                         0,
                         reason,
                         intended="ACTIVE",
-                        row_id=_retry_id(a["switch_device_id"], a["port"]),
+                        row_id=_retry_id(a),
                         claims=claims,
                     )
             refused_ids = {id(a) for a, _reason in refused_adds}
@@ -3943,7 +3946,7 @@ async def _apply_l2_memberships(
                     attempts,
                     park_error,
                     intended="ACTIVE",
-                    row_id=_retry_id(a["switch_device_id"], a["port"]),
+                    row_id=_retry_id(a),
                     claims=claims,
                 )
 
@@ -4006,13 +4009,15 @@ async def _apply_l2_memberships(
                         load_attempts,
                         load_error,
                         intended="ACTIVE",
-                        row_id=_retry_id(switch_id, a["port"]),
+                        row_id=_retry_id(a),
                         claims=claims,
                     )
                 for r in switch_removes:
                     if not await _may_remove(db, r):
                         continue
-                    if await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
+                    if await membership_needs_remove(
+                        db, res_uuid, switch_uuid, r["port"], r["vlan_assignment_id"]
+                    ):
                         await record_l2_failed(
                             db,
                             res_uuid,
@@ -4022,7 +4027,7 @@ async def _apply_l2_memberships(
                             load_attempts,
                             load_error,
                             intended="RELEASED",
-                            row_id=_retry_id(switch_id, r["port"]),
+                            row_id=_retry_id(r),
                             claims=claims,
                         )
             continue
@@ -4068,13 +4073,15 @@ async def _apply_l2_memberships(
                         login_attempts,
                         f"driver login failed: {login_err}",
                         intended="ACTIVE",
-                        row_id=_retry_id(switch_id, a["port"]),
+                        row_id=_retry_id(a),
                         claims=claims,
                     )
                 for r in switch_removes:
                     if not await _may_remove(db, r):
                         continue
-                    if await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
+                    if await membership_needs_remove(
+                        db, res_uuid, switch_uuid, r["port"], r["vlan_assignment_id"]
+                    ):
                         await record_l2_failed(
                             db,
                             res_uuid,
@@ -4084,7 +4091,7 @@ async def _apply_l2_memberships(
                             login_attempts,
                             f"driver login failed: {login_err}",
                             intended="RELEASED",
-                            row_id=_retry_id(switch_id, r["port"]),
+                            row_id=_retry_id(r),
                             claims=claims,
                         )
                 continue
@@ -4095,7 +4102,9 @@ async def _apply_l2_memberships(
                 # here, at its own step, so its hold starts at its own removal.
                 if not await _may_remove(db, r):
                     continue
-                if not await membership_needs_remove(db, res_uuid, switch_uuid, r["port"]):
+                if not await membership_needs_remove(
+                    db, res_uuid, switch_uuid, r["port"], r["vlan_assignment_id"]
+                ):
                     continue
                 await _apply_one_vlan_action(
                     db,
@@ -4110,7 +4119,7 @@ async def _apply_l2_memberships(
                     r["port"],
                     r["vlan_id"],
                     r["vlan_assignment_id"],
-                    retry_row_id=_retry_id(switch_id, r["port"]),
+                    retry_row_id=_retry_id(r),
                     claims=claims,
                     # The gate above found the ledger row this removal undoes.
                     clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
@@ -4131,7 +4140,7 @@ async def _apply_l2_memberships(
                     a["port"],
                     a["vlan_id"],
                     a["vlan_assignment_id"],
-                    retry_row_id=_retry_id(switch_id, a["port"]),
+                    retry_row_id=_retry_id(a),
                     claims=claims,
                     clearance=add_clearances.get((switch_id, a["port"])),
                 )

@@ -59,7 +59,8 @@ tick: unverifiable intent never drives hardware (the issue #460 philosophy).
 
 Row-identity failure writes (issue #814): a retry records its outcome against the ROW
 it loaded, never by key. Both channels pass the loaded row ids into the shared applies
-(retry_row_ids), which hand them to record_l1_failed/record_l2_failed/
+(retry_row_ids on L1 and L3; on L2 each op's own `row_id`, issue #2125), which hand
+them to record_l1_failed/record_l2_failed/
 record_route_failed as `row_id`, turning the key-based upsert into a compare-and-swap
 on (id, status FAILED). A driver call can take seconds, and in that window the manual
 channel can flip the row ACTIVE and a fork save can then release it; the key upsert
@@ -865,13 +866,14 @@ async def _reattempt_l2_rows(
         for va_id, vlan_id in alloc.values():
             vlan_by_va[va_id] = vlan_id
 
-    # reservation -> {"removes": [...], "adds": [...]} of membership op dicts, plus
-    # (issue #814) reservation -> (switch, port) -> the id of the row THIS channel
-    # loaded, so every failure write inside the apply records against that row under
-    # a compare-and-swap instead of upserting by key. Keyed per reservation because
-    # two reservations can hold FAILED membership rows for the same (switch, port).
+    # reservation -> {"removes": [...], "adds": [...]} of membership op dicts. Each op
+    # carries (issue #814) the id of the row THIS channel loaded and built it from, as
+    # `row_id`, so every failure write and the claim inside the apply record against
+    # that row under a compare-and-swap instead of upserting by key. Issue #2125: per
+    # op, not per (switch, port), since one port may hold live rows on two allocations
+    # (an owed removal beside a join, issue #2132), and an add whose allocation is
+    # re-resolved names an allocation its row does not hold yet.
     by_res: dict[str, dict[str, list[dict]]] = {}
-    retry_ids_by_res: dict[str, dict[tuple[str, str], uuid.UUID]] = {}
     unresolved_ids: set[uuid.UUID] = set()
     for row in rows:
         if row.id in superseded_ids or row.id in blocked_build_ids or row.id in claims.lost:
@@ -879,13 +881,13 @@ async def _reattempt_l2_rows(
         res_str = str(row.reservation_id)
         if res_str in upstream_failed:
             continue
-        retry_ids_by_res.setdefault(res_str, {})[(str(row.switch_device_id), row.port)] = row.id
         if row.intended == "RELEASED":
             entry = {
                 "switch_device_id": str(row.switch_device_id),
                 "port": row.port,
                 "vlan_assignment_id": row.vlan_assignment_id,
                 "vlan_id": vlan_by_va.get(row.vlan_assignment_id, 0),
+                "row_id": row.id,
             }
             by_res.setdefault(res_str, {"removes": [], "adds": []})["removes"].append(entry)
             continue
@@ -921,6 +923,7 @@ async def _reattempt_l2_rows(
             "port": row.port,
             "vlan_assignment_id": va_id,
             "vlan_id": vlan_id,
+            "row_id": row.id,
         }
         by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(entry)
 
@@ -933,7 +936,6 @@ async def _reattempt_l2_rows(
                 sets["adds"],
                 ctx,
                 get_db_session,
-                retry_row_ids=retry_ids_by_res.get(res_str),
                 claims=claims,
             )
         except TransientUpstreamError as exc:

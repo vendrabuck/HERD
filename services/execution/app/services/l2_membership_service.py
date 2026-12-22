@@ -1434,6 +1434,7 @@ async def membership_needs_remove(
     reservation_id: uuid.UUID | str,
     switch_device_id: uuid.UUID | str,
     port: str,
+    vlan_assignment_id: uuid.UUID | str | None = None,
 ) -> bool:
     """True when this membership is believed still live and a remove_from_vlan belongs.
 
@@ -1444,10 +1445,16 @@ async def membership_needs_remove(
     there is nothing live to remove.
 
     The row judged is the key's first live row in `KEY_ROW_ORDER` (issue #2009), so a
-    key holding an ACTIVE row answers true whatever FAILED row it also holds.
+    key holding an ACTIVE row answers true whatever FAILED row it also holds. Issue
+    #2132: given the allocation the removal names (`vlan_assignment_id`), the port's
+    row on that allocation is judged first (`_allocation_first`), so a row owing the
+    removal from N1 beside a pending join of the port on N2 is judged itself, not the
+    join; with no row on that allocation the key's first row is judged as before (a
+    removal planned on a number the row has since moved off still drives).
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
+    vlan_uuid = _as_uuid(vlan_assignment_id) if vlan_assignment_id is not None else None
     result = await db.execute(
         select(L2PortAssignment.status, L2PortAssignment.intended)
         .where(
@@ -1456,7 +1463,7 @@ async def membership_needs_remove(
             L2PortAssignment.port == port,
             L2PortAssignment.status != "RELEASED",
         )
-        .order_by(*KEY_ROW_ORDER)
+        .order_by(*_allocation_first(vlan_uuid), *KEY_ROW_ORDER)
     )
     row = result.first()
     if row is None:

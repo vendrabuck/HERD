@@ -1,0 +1,1 @@
+- Fixed: Each L2 retry operation now carries the id of the row it was built from, so with two due rows of one port on two allocations each claim and failure is written on the row of that operation's allocation (#2125).
