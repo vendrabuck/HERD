@@ -6,7 +6,7 @@ import {
   useRetryReservationWiring,
 } from "@/api/reservations";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
-import { wiringSwitchLabel } from "@/lib/deviceLabels";
+import { wiringErrorText, wiringSwitchLabel } from "@/lib/deviceLabels";
 import { actsOnReservationAs } from "@/lib/reservationStatus";
 import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
@@ -135,7 +135,9 @@ function ConnectionRow({
         </span>
       </div>
       {isFailed && conn.last_error && (
-        <p className="px-3 pb-2 text-xs text-red-600 break-words">{conn.last_error}</p>
+        <p className="px-3 pb-2 text-xs text-red-600 break-words">
+          {wiringErrorText(conn.last_error, conn.switch_device_id)}
+        </p>
       )}
       {notRetryable && (
         <p className="px-3 pb-2 text-xs text-amber-700">

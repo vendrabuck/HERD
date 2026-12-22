@@ -84,6 +84,7 @@ from app.services.reservation_service import (
     LongRunningStatusRefused,
     OwnerVisibilityUnavailable,
     OwnerVisibleDeviceIds,
+    RefusalNamingIds,
     ReservationListFilters,
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -207,7 +208,7 @@ async def create_new_reservation(
             },
         )
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        return _refusal_response(exc, 422)
     except WindowConflict as exc:
         return _window_conflict_response(exc)
     except LookupError as exc:
@@ -428,6 +429,13 @@ def _withhold_wiring_refusal(
             if answer.user_id != caller_id:
                 answer.wiring_refusal = None
     return answers
+
+
+def _refusal_response(exc: ValueError, status_code: int) -> JSONResponse:
+    """A refused create or edit: `{"detail": <sentence>}`, plus, for a refusal that
+    names things by id (`RefusalNamingIds`, issue #2152), the ids beside it."""
+    beside = exc.beside if isinstance(exc, RefusalNamingIds) else {}
+    return JSONResponse(status_code=status_code, content={"detail": str(exc), **beside})
 
 
 def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
@@ -1036,7 +1044,7 @@ async def update_reservation_by_id(
             detail={"error": "topology_device_not_member", "device_ids": exc.device_ids},
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        return _refusal_response(exc, 400)
     except WindowConflict as exc:
         return _window_conflict_response(exc)
     except LookupError as exc:

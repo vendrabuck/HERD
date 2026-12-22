@@ -27,6 +27,7 @@ vi.mock("react-hot-toast", () => ({
   default: { success: toastSuccess, error: toastError },
 }));
 
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { server } from "../mocks/server";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 import { AVAILABILITY_TIMEOUT_MS } from "@/api/reservations";
@@ -1232,6 +1233,30 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("names a device the server did not find, not by the id in its sentence (issue #2152)", async () => {
+    server.use(
+      names(),
+      availability({}),
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          { detail: `Device ${D2} not found in inventory`, missing_device_ids: [D2] },
+          { status: 422 },
+        ),
+      ),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    // The names may still be out at the first press; the last toast has them.
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Create" }));
+      expect(toastError).toHaveBeenLastCalledWith(
+        "Reservation refused: 1 device was not found. It was deleted, or you cannot see it.\n\u2068switch-beta\u2069",
+        { className: BREAK_ANYWHERE_CLASS },
+      );
+    });
+    for (const [text] of toastError.mock.calls) expect(text).not.toContain(D2);
   });
 
   it("an older server's plain 409 keeps the sentence toast and lists nothing", async () => {

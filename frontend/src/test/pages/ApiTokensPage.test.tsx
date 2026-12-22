@@ -300,8 +300,12 @@ describe("ApiTokensPage list (IAM-APITOK-12)", () => {
     expect(within(row("expired-token")).getByText("Expired")).toBeInTheDocument();
     expect(within(row("revoked-token")).getByText("Revoked")).toBeInTheDocument();
     expect(within(row("revoked-and-expired")).getByText("Revoked")).toBeInTheDocument();
-    // An account the list does not hold shows its id's first 8 characters.
-    expect(within(row("orphan-token")).getByText("99999999...")).toBeInTheDocument();
+    // An account the list does not hold reads as words, its id in the tooltip (issue #2152).
+    expect(within(row("orphan-token")).getByText("Unknown account")).toHaveAttribute(
+      "title",
+      "Account id 99999999-0000-0000-0000-000000000000",
+    );
+    expect(row("orphan-token")).not.toHaveTextContent(/9999/);
     // No expiry and never used both read "Never".
     expect(within(row("revoked-token")).getAllByText("Never")).toHaveLength(2);
 

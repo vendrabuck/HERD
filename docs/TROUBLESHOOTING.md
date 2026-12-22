@@ -526,6 +526,8 @@ You mixed `PHYSICAL` and `CLOUD` devices in one reservation. Split into two rese
 
 ### `422 Template <id> not found in inventory` for a dynamic template you can see as admin
 
+The web app words it `Reservation refused: 1 template was not found. It was deleted, or you cannot see it.`, with the template's name where it has one.
+
 A non-admin sees and books a dynamic template only when its hypervisor names a device group one of their user groups has a permission on (issue #1053); otherwise the template is hidden and the booking answers exactly like an unknown id. Open the hypervisor under **Admin > Hypervisors** and set **Bookable by device group**. Hypervisors registered before this setting existed are admin-only until an admin sets it.
 
 ### `422 Hypervisor '<name>' is disabled; ...`

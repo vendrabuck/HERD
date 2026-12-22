@@ -102,6 +102,140 @@ describe("GrantsPage", () => {
     expect(screen.getByText(/Loading grants/i)).toBeInTheDocument();
   });
 
+  // Issue #2152: what a grant is about is named, with its id under the name.
+  describe("the Resource column", () => {
+    const id = (n: number) => `5c1fa0d${n}-1111-4222-8333-444455556666`;
+    const TYPES = ["device", "topology", "reservation", "secret"];
+    const rows = (perType = 1) =>
+      TYPES.flatMap((resource_type, t) =>
+        Array.from({ length: perType }, (_, i) => ({
+          ...GRANT,
+          id: `g-${resource_type}-${i}`,
+          resource_type,
+          resource_id: perType === 1 ? id(t) : id(t).slice(0, -2) + String(10 + i),
+        })),
+      );
+    let requests: string[] = [];
+
+    /** Answers the four reads; each returns the entries it holds for what was asked. */
+    function names(answer: () => Response | null | Promise<Response>, held = true) {
+      requests = [];
+      const read =
+        (what: string, body: (url: URL, json: unknown) => unknown) =>
+        async ({ request }: { request: Request }) => {
+          requests.push(what);
+          const other = await answer();
+          if (other) return other;
+          const json = request.method === "POST" ? await request.json() : null;
+          return HttpResponse.json(body(new URL(request.url), json) as Record<string, unknown>);
+        };
+      const list = (items: unknown[]) => ({ items, total: items.length, skip: 0, limit: 100 });
+      server.use(
+        http.post(
+          "/api/inventory/devices/batch",
+          read("device", (_url, json) => ({
+            items: held
+              ? (json as { device_ids: string[] }).device_ids.map((i) => ({ id: i, name: "fw-1" }))
+              : [],
+          })),
+        ),
+        http.get(
+          "/api/cabling/topologies",
+          read("topology", (url) =>
+            list(held ? url.searchParams.getAll("id").map((i) => ({ id: i, name: "HA pair" })) : []),
+          ),
+        ),
+        http.get(
+          "/api/reservations/",
+          read("reservation", (url) => {
+            expect(url.searchParams.get("all")).toBe("true");
+            return list(
+              held
+                ? url.searchParams.getAll("id").map((i) => ({ id: i, purpose: "soak", owner_name: "ann" }))
+                : [],
+            );
+          }),
+        ),
+        http.get(
+          "/api/secrets/secrets",
+          read("secret", () => (held ? [{ id: id(3), name: "pve-login" }] : [])),
+        ),
+      );
+    }
+
+    async function cells() {
+      const table = await screen.findByRole("table");
+      return within(table)
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => {
+          const cell = within(row).getAllByRole("cell")[2];
+          return { name: cell.children[0].textContent, reference: cell.children[1].textContent };
+        });
+    }
+    const namesShown = async () => (await cells()).map((c) => c.name);
+
+    it("names each resource by its type, and keeps the id under the name", async () => {
+      names(() => null);
+      server.use(grantsHandler(rows()));
+      renderWithProviders(<GrantsPage />);
+      await waitFor(async () =>
+        expect(await namesShown()).toEqual([
+          "fw-1",
+          "HA pair",
+          "\u2068soak\u2069 (\u2068ann\u2069)",
+          "pve-login",
+        ]),
+      );
+      expect((await cells()).map((c) => c.reference)).toEqual([0, 1, 2, 3].map(id));
+      expect(screen.getByRole("columnheader", { name: "Resource" })).toBeInTheDocument();
+    });
+
+    const NAMELESS: Array<[string, () => Response | null | Promise<Response>, boolean, string[]]> = [
+      ["while the reads are out", () => new Promise<Response>(() => {}), true,
+        ["Loading name", "Loading", "Loading name", "Loading name"]],
+      ["after the reads failed", () => HttpResponse.json({ detail: "down" }, { status: 503 }), true,
+        ["Unknown device", "Name not available", "Unknown reservation", "Unknown secret"]],
+      ["for resources that no longer exist", () => null, false,
+        ["Unknown device", "Deleted topology", "Unknown reservation", "Deleted secret 5c1fa0d3"]],
+    ];
+    it.each(NAMELESS)(
+      "shows words %s, never the id as the name",
+      async (_state, answer, held, words) => {
+        names(answer, held);
+        server.use(grantsHandler(rows()));
+        renderWithProviders(<GrantsPage />);
+        await waitFor(async () => expect(await namesShown()).toEqual(words));
+      },
+    );
+
+    it("reads once per type for a full page of grants, and nothing for a type it does not show", async () => {
+      names(() => null);
+      server.use(grantsHandler(rows(12)));
+      const { unmount } = renderWithProviders(<GrantsPage />);
+      await waitFor(async () => expect((await namesShown()).slice(0, 36)).not.toContain("Loading name"));
+      await waitFor(() => expect([...requests].sort()).toEqual([...TYPES].sort()));
+      unmount();
+      names(() => null);
+      server.use(grantsHandler(rows().slice(3)));
+      renderWithProviders(<GrantsPage />);
+      await waitFor(async () => expect(await namesShown()).toEqual(["pve-login"]));
+      expect(requests).toEqual(["secret"]);
+    });
+
+    it("reads an answer holding a reservation that was not asked for as failed, never as a name", async () => {
+      names(() => null);
+      server.use(
+        grantsHandler([{ ...GRANT, resource_type: "reservation", resource_id: id(2) }]),
+        http.get("/api/reservations/", () =>
+          HttpResponse.json({ items: [{ id: id(9), purpose: "x", owner_name: "y" }], total: 1, skip: 0, limit: 1 }),
+        ),
+      );
+      renderWithProviders(<GrantsPage />);
+      await waitFor(async () => expect(await namesShown()).toEqual(["Unknown reservation"]));
+    });
+  });
+
   it("renders an empty state when there are no grants", async () => {
     server.use(grantsHandler([]));
     renderWithProviders(<GrantsPage />);

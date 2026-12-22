@@ -407,15 +407,19 @@ describe("HypervisorsPage", () => {
     expect(screen.getByText("Deleted secret deadbeef")).toBeInTheDocument();
   });
 
-  it("list keeps the neutral truncated id while secrets are still loading", () => {
+  it("list says Loading name while secrets are still loading, and Unknown secret when they failed", () => {
     mockUsePaginatedHypervisors.mockReturnValue({
       data: { items: [ORPHANED], total: 1 },
       isLoading: false,
     });
-    mockUseSecrets.mockReturnValue({ data: undefined });
-    render(<HypervisorsPage />);
-    expect(screen.getByText("deadbeef...")).toBeInTheDocument();
-    expect(screen.queryByText(/Deleted secret/)).not.toBeInTheDocument();
+    mockUseSecrets.mockReturnValue({ data: undefined, isError: false });
+    const { rerender } = render(<HypervisorsPage />);
+    expect(screen.getByText("Loading name")).toBeInTheDocument();
+    expect(screen.queryByText(/Deleted secret|deadbeef/)).not.toBeInTheDocument();
+    mockUseSecrets.mockReturnValue({ data: undefined, isError: true, refetch: vi.fn() });
+    rerender(<HypervisorsPage />);
+    expect(screen.getByText("Unknown secret")).toBeInTheDocument();
+    expect(screen.queryByText(/Deleted secret|deadbeef/)).not.toBeInTheDocument();
   });
 
   it("edit form selects the orphaned option and warns", () => {
@@ -617,10 +621,21 @@ describe("HypervisorsPage", () => {
     expect(table.getByText("Admins only")).toBeInTheDocument();
   });
 
-  it("list keeps a neutral truncated id for a device group it cannot name", () => {
-    mockUseDeviceGroups.mockReturnValue({ data: undefined });
+  it.each([
+    ["Loading name", { data: undefined, isError: false }],
+    ["Unknown group", { data: undefined, isError: true }],
+    ["Deleted group", { data: [], isError: false }],
+  ])("says %s for a device group it cannot name, in the list and in the form (issue #2152)", (words, answer) => {
+    mockUseDeviceGroups.mockReturnValue({ ...answer, refetch: vi.fn() });
     render(<HypervisorsPage />);
-    expect(within(screen.getByRole("table")).getByText("g1...")).toBeInTheDocument();
+    const table = screen.getByRole("table");
+    expect(within(table).getByText(words)).toHaveAttribute("title", "Device group id g1");
+    expect(table).not.toHaveTextContent("g1");
+    const row = within(table).getByText(words).closest("tr")!;
+    fireEvent.click(within(row).getByText("Edit"));
+    const select = screen.getByLabelText("Bookable by device group") as HTMLSelectElement;
+    expect(select.value).toBe("g1");
+    expect(select.selectedOptions[0]).toHaveTextContent(words);
   });
 
   const fillRequired = () => {

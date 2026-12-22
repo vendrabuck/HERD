@@ -179,7 +179,8 @@ async def test_rejects_connection_when_device_does_not_exist(monkeypatch):
             with pytest.raises(HTTPException) as exc:
                 await create_connection(db, _cross_device_body(), str(USER_ID), bearer_token="t")
     assert exc.value.status_code == 422
-    assert exc.value.detail == f"Device {DEVICE_B} does not exist"
+    # Issue #2152: the end as the body and the create form name it, never the id.
+    assert exc.value.detail == "Device B does not exist"
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,8 @@ import {
 } from "@/lib/connectionSharing";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { listedDeviceLabel } from "@/lib/nameLabels";
 import { loadState, noEntries, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -53,7 +55,7 @@ export function ConnectionsPage() {
   const total = data?.total ?? 0;
 
   // Fetch all device names for resolution in the table
-  const { data: deviceMap } = useAllDeviceNames();
+  const deviceNamesQuery = useAllDeviceNames();
 
   // Filter device search results
   const [filterSearchInput, setFilterSearchInput] = useState("");
@@ -196,7 +198,8 @@ export function ConnectionsPage() {
     setSkip(0);
   };
 
-  const deviceName = (id: string) => deviceMap?.get(id) ?? id.slice(0, 8) + "...";
+  const deviceLabel = (id: string) => listedDeviceLabel(id, deviceNamesQuery);
+  const deviceName = (id: string) => deviceLabel(id).text;
 
   return (
     <div className="h-full overflow-y-auto">
@@ -323,11 +326,23 @@ export function ConnectionsPage() {
                   {connections.map((conn) => (
                     <tr key={conn.id} className="hover:bg-gray-50">
                       <td className="px-4 py-3">
-                        <div className="font-medium text-gray-900">{deviceName(conn.device_a_id)}</div>
+                        <div className="font-medium text-gray-900">
+                          <NameOrWords
+                            label={deviceLabel(conn.device_a_id)}
+                            kind="Device"
+                            id={conn.device_a_id}
+                          />
+                        </div>
                         <div className="text-gray-600 font-mono text-xs">{conn.port_a}</div>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-medium text-gray-900">{deviceName(conn.device_b_id)}</div>
+                        <div className="font-medium text-gray-900">
+                          <NameOrWords
+                            label={deviceLabel(conn.device_b_id)}
+                            kind="Device"
+                            id={conn.device_b_id}
+                          />
+                        </div>
                         <div className="text-gray-600 font-mono text-xs">{conn.port_b}</div>
                       </td>
                       <td className="px-4 py-3 text-gray-600">{conn.connection_type}</td>

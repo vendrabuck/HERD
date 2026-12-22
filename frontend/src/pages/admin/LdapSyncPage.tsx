@@ -21,6 +21,8 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { groupLabel } from "@/lib/nameLabels";
 import type { LdapGroupMapping, LdapSyncRun } from "@/types/ldapSync.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -62,10 +64,6 @@ export function LdapSyncPage() {
 
   const groupsQuery = useGroups();
   const { data: groups } = groupsQuery;
-  const groupName = (id: string) => {
-    const match = groups?.find((g) => g.id === id);
-    return match ? match.name : id.slice(0, 8) + "...";
-  };
 
   // --- Mappings section ---
   const [mappingsSkip, setMappingsSkip] = useState(0);
@@ -302,7 +300,11 @@ export function LdapSyncPage() {
                       <td className="px-4 py-3 font-mono text-xs text-gray-600">{m.group_dn}</td>
                       <td className="px-4 py-3 text-gray-600">{m.directory_name}</td>
                       <td className="px-4 py-3 font-medium text-gray-900">
-                        {groupName(m.herd_group_id)}
+                        <NameOrWords
+                          label={groupLabel(m.herd_group_id, groupsQuery)}
+                          kind="Group"
+                          id={m.herd_group_id}
+                        />
                       </td>
                       <td className="px-4 py-3 text-gray-500">
                         {new Date(m.created_at).toLocaleDateString()}
@@ -518,7 +520,7 @@ export function LdapSyncPage() {
             {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.group_dn)}</bdi>}
             &quot;? The HERD group &quot;
             {deleteTarget && (
-              <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(groupName(deleteTarget.herd_group_id))}</bdi>
+              <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(groupLabel(deleteTarget.herd_group_id, groupsQuery).text)}</bdi>
             )}
             &quot; keeps its current members; it simply stops syncing from the directory.
           </>

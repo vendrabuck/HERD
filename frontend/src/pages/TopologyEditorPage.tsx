@@ -70,6 +70,7 @@ import {
   isDeviceNode,
   collectCanvasDeviceIds,
   canvasHasL3Intent,
+  canvasNodeLabel,
 } from "@/lib/canvasNodes";
 import { persistableCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
 import {
@@ -82,7 +83,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import { canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
+import { UNKNOWN_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import { revealAfterAdd } from "@/lib/canvasReveal";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
@@ -90,6 +91,7 @@ import {
   isBlockingRouteProblem,
   resolveRouteProblems,
   routeProblemLabel,
+  routingSentence,
   selectRoutingPanelNode,
   type ResolvedRouteProblem,
 } from "@/lib/l3";
@@ -159,7 +161,7 @@ import { V12_FIT_VIEW_OPTIONS } from "@/lib/reactFlowDefaults";
 import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
-import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
 import {
   OPEN_RESERVATION_LABEL,
@@ -1737,6 +1739,13 @@ function TopologyEditorInner() {
     const removedDeviceIds = currentDeviceIds.filter(
       (deviceId) => !allDeviceIds.includes(deviceId),
     );
+    // Each device of this canvas as the canvas draws it: a refusal that names
+    // devices by id is written with these (issues #1939, #2152).
+    const canvasLabels = new Map(
+      persistableCanvas.nodes
+        .filter(isDeviceNode)
+        .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
+    );
     setIsCommitting(true);
     try {
       if (addedDeviceIds.length > 0) {
@@ -1753,11 +1762,6 @@ function TopologyEditorInner() {
           // it, and when it is free again (issue #1939); for one the canvas does
           // not hold the lookup answers nothing and the toast says so in words,
           // never with its id (issue #2140, `windowConflictLines`).
-          const canvasLabels = new Map(
-            persistableCanvas.nodes
-              .filter(isDeviceNode)
-              .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
-          );
           toastReservationSaveFailure(
             err,
             "Failed to update the reservation's device set",
@@ -1795,7 +1799,13 @@ function TopologyEditorInner() {
           setSaveConflict(conflict);
         } else if (notMember) {
           toast.error(
-            `These devices are not part of the reservation: ${notMember.device_ids.join(", ")}`,
+            `These devices are not part of the reservation: ${notMember.device_ids
+              .map((deviceId) => {
+                const name = canvasLabels.get(deviceId);
+                return name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
+              })
+              .join(", ")}`,
+            { className: BREAK_ANYWHERE_CLASS },
           );
         } else if (l3Invalid) {
           // Review fix F4: resolve against persistableCanvas.nodes, the
@@ -1806,7 +1816,11 @@ function TopologyEditorInner() {
           toast.error(`Routing intent refused: ${count} problem${count === 1 ? "" : "s"}`);
         } else if (l3Malformed) {
           toast.error(
-            `Routing intent malformed: ${detailText(l3Malformed.message, "no reason given")}`,
+            `Routing intent malformed: ${routingSentence(
+              detailText(l3Malformed.message, "no reason given"),
+              canvasNodeLabel(persistableCanvas.nodes.find((n) => n.id === l3Malformed.node_id)),
+            )}`,
+            { className: BREAK_ANYWHERE_CLASS },
           );
         } else if (l3Unavailable) {
           toast.error("Could not verify routing intent: inventory unavailable");

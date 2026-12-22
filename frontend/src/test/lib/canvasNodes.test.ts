@@ -267,20 +267,23 @@ describe("canvasNodeLabel reads only text", () => {
     [{ label: "r1", device: { name: "dev" } }, "r1"],
     [{ label: "", device: { name: "dev" } }, "dev"],
     [{ label: { x: 1 }, device: { name: "dev" } }, "dev"],
-    [{ label: ["x"], device: { name: { n: 1 } } }, "node-1"],
+    [{ label: " ", device: { name: "dev" } }, "dev"],
+    [{ label: ["x"], device: { name: { n: 1 } } }, "Unnamed device"],
     [{ label: 7 }, "7"],
-    [{ device: "text" }, "node-1"],
-    [{ device: null, label: null }, "node-1"],
-    [null, "node-1"],
-    ["text", "node-1"],
-    [7, "node-1"],
-    [[{ label: "x" }], "node-1"],
-    [undefined, "node-1"],
+    [{ device: "text" }, "Unnamed device"],
+    [{ device: null, label: null }, "Unnamed device"],
+    [{ element: { label: "Lab LAN" } }, "Lab LAN"],
+    [{ element: { label: "" } }, "Unnamed element"],
+    [null, "Unnamed device"],
+    ["text", "Unnamed device"],
+    [7, "Unnamed device"],
+    [[{ label: "x" }], "Unnamed device"],
+    [undefined, "Unnamed device"],
   ])("data %j is named %j", (data, expected) => {
-    expect(canvasNodeLabel({ data }, "node-1")).toBe(expected);
+    expect(canvasNodeLabel({ data })).toBe(expected);
   });
 
-  it("names an absent node by the id it was asked for", () => {
-    expect(canvasNodeLabel(undefined, "gone")).toBe("gone");
+  it("says Unknown device for a node that is not on the canvas, never an id (issue #2152)", () => {
+    expect(canvasNodeLabel(undefined)).toBe("Unknown device");
   });
 });

@@ -1216,8 +1216,9 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
 - **IAM-APITOK-12.** The API Tokens page sits in the AdminGuard route group, so only an
   admin or superadmin reaches it (any other viewer is sent to `/topology`), and it has
   no role check of its own. It lists every token the list route answers, in its order,
-  with the principal's username (the first 8 characters of its id when the account list
-  does not hold it), role, a status, expiry, last use, and creation date. The
+  with the principal's username (`Loading name` while the account list is out, `Unknown
+  account` when it failed or does not hold the account, never any part of the id, which is
+  the cell's tooltip; issue #2152), role, a status, expiry, last use, and creation date. The
   status is Revoked when `is_active` is false, else Expired when `expires_at` is at or
   before the moment the page renders, else Active. The status is the token's own: the
   exchange also refuses an Active token whose principal is inactive (IAM-APITOK-8), so
@@ -1516,10 +1517,13 @@ group so the HERD group's membership follows the directory.
   mappings can be cleaned up; deleting an unknown mapping answers 404. The admin page asks
   before a delete; its confirmation,
   `Delete the mapping for "<group DN>"? The HERD group "<group name>" keeps its current members; it simply stops syncing from the directory.`,
-  holds the DN and the group's name each in a `<bdi>` holding `containedText` of it and
-  carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). \
-  Enforced in: `services/auth/app/routers/ldap_sync.py` (`list_mappings`, `delete_mapping`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`LdapSyncPage`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`); `frontend/src/test/pages/LdapSyncPage.test.tsx` (`delete shows a confirm dialog and, on confirm, deletes and toasts`, `the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)`)
+  holds the DN and the group's name (or the list's words for it) each in a `<bdi>` holding `containedText` of it and
+  carrying `BREAK_ANYWHERE_CLASS` (CONVENTIONS, Toasts; issue #1854). The page names each
+  mapping's HERD group from the group list: `Loading name` while it is out, `Unknown
+  group` when it failed, and `Deleted group` when it does not hold the group, never any
+  part of the id, which is the words' tooltip (issue #2152). \
+  Enforced in: `frontend/src/lib/nameLabels.ts` (`groupLabel`); `services/auth/app/routers/ldap_sync.py` (`list_mappings`, `delete_mapping`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`LdapSyncPage`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`); `services/auth/tests/test_ldap_sync.py` (`test_list_and_delete_work_outside_ldap_mode`, `test_list_mappings_paginates`, `test_delete_missing_mapping_is_404`); `frontend/src/test/pages/LdapSyncPage.test.tsx` (`delete shows a confirm dialog and, on confirm, deletes and toasts`, `the delete confirmation holds a group DN and a group name with a stray U+2069, an open isolate, and a separator each in its <bdi>, the sentence exact (issue #1854)`)
 - **IAM-MAP-9.** Every mapping and run route is admin and superadmin only, and 401 to an
   unauthenticated caller. \
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`_admin_or_superadmin`) \
@@ -1954,6 +1958,23 @@ in section 5 (`services/acl/app/routers/grants.py`).
   fixed sets and need no such rule. \
   Enforced in: `services/acl/app/routers/grants.py` (`list_grants_endpoint`, `get_resources_endpoint`); `services/common/herd_common/column_text.py` (`ColumnText`) \
   Pinned by: `services/acl/tests/test_request_text_nul.py` (`test_every_request_string_is_classified_and_column_bound_text_refuses_a_nul`, `test_a_filter_holding_a_nul_is_a_422_naming_it`); `services/acl/tests/test_permission_and_type_values.py` (`test_each_query_route_refuses_a_nul_as_text_holds_nul_alone`)
+- **IAM-ACL-16.** The Grants page names each grant's user group (`Loading name`, `Unknown
+  group`, `Deleted group`, as IAM-MAP-8) and, under Resource, what the grant is about,
+  with the resource's id on a line under the name (issue #2152): a device by its name, a
+  topology by its name, a reservation by its purpose and owner, either one alone when the
+  other is blank, and a secret by its name. Each name is read with the admin's own token
+  through a route they may already call, at most one request per resource type for a page
+  of grants (50) and none for a type the page does not show: `POST
+  /inventory/devices/batch` (INV-BATCH-4), the topology list's `id` filter (TOPO-LIST-7),
+  the admin reservation list's `id` filter (RES-LIST-16), and the secrets list, which
+  answers names and never a value (OPS-SECRET-5). Where no name can be had words stand:
+  `Loading name` (`Loading` for a topology) while the read is out; `Unknown device`, `Name
+  not available`, `Unknown reservation`, or `Unknown secret` when it failed, one type's
+  failure leaving the others named; `Unknown device`, `Deleted topology`, `Unknown
+  reservation`, or `Deleted secret <first 8>` for a resource that does not exist; `Unnamed
+  reservation` for one with neither purpose nor owner. The id is never the name. \
+  Enforced in: `frontend/src/pages/admin/GrantsPage.tsx` (`GrantsPage`); `frontend/src/hooks/useGrantResourceNames.ts` (`useGrantResourceNames`); `frontend/src/api/reservations.ts` (`fetchAdminReservationNames`, `useAdminReservationNames`); `frontend/src/api/secrets.ts` (`useSecrets`); `frontend/src/lib/nameLabels.ts` (`adminReservationLabel`, `topologyLabel`, `secretLabel`, `groupLabel`) \
+  Pinned by: `frontend/src/test/pages/GrantsPage.test.tsx` (`names each resource by its type, and keeps the id under the name`, `shows words %s, never the id as the name`, `reads once per type for a full page of grants, and nothing for a type it does not show`, `reads an answer holding a reservation that was not asked for as failed, never as a name`); `frontend/src/test/lib/nameLabels.test.ts` (`a reservation by purpose and owner`); `tests/e2e/test_acl_grants_playwright.py` (`test_the_grants_page_names_each_resource_and_says_words_for_a_deleted_one`)
 
 **Out of scope.** What each resource's owning service does with a grant is in that
 service's area; secrets are in `operations-and-observability.md`.

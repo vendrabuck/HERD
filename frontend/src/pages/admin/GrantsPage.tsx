@@ -10,6 +10,10 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { groupLabel } from "@/lib/nameLabels";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { useGrantResourceNames } from "@/hooks/useGrantResourceNames";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reservation", "secret"];
@@ -54,10 +58,7 @@ export function GrantsPage() {
 
   const groupsQuery = useGroups();
   const { data: groups } = groupsQuery;
-  const groupName = (id: string) => {
-    const match = groups?.find((g) => g.id === id);
-    return match ? match.name : id.slice(0, 8) + "...";
-  };
+  const resourceLabel = useGrantResourceNames(grants);
 
   const createGrant = useCreateGrant();
   const deleteGrant = useDeleteGrant();
@@ -242,7 +243,7 @@ export function GrantsPage() {
                   <tr>
                     <th className="px-4 py-3">Group</th>
                     <th className="px-4 py-3">Resource Type</th>
-                    <th className="px-4 py-3">Resource ID</th>
+                    <th className="px-4 py-3">Resource</th>
                     <th className="px-4 py-3">Permission</th>
                     <th className="px-4 py-3">Granted At</th>
                     <th className="px-4 py-3">Actions</th>
@@ -252,11 +253,24 @@ export function GrantsPage() {
                   {grants.map((grant) => (
                     <tr key={grant.id} className="hover:bg-gray-50">
                       <td className="px-4 py-3 font-medium text-gray-900">
-                        {groupName(grant.group_id)}
+                        <NameOrWords
+                          label={groupLabel(grant.group_id, groupsQuery)}
+                          kind="Group"
+                          id={grant.group_id}
+                        />
                       </td>
                       <td className="px-4 py-3 text-gray-600">{grant.resource_type}</td>
-                      <td className="px-4 py-3 text-gray-600 font-mono text-xs">
-                        {grant.resource_id}
+                      {/* The id stays, under the name: the filter above and
+                          the create form take it, and a name is not unique. */}
+                      <td className="px-4 py-3">
+                        <div className={`text-gray-900 ${BREAK_ANYWHERE_CLASS}`}>
+                          <NameOrWords
+                            label={resourceLabel(grant)}
+                            kind="Resource"
+                            id={grant.resource_id}
+                          />
+                        </div>
+                        <div className="text-gray-500 font-mono text-xs">{grant.resource_id}</div>
                       </td>
                       <td className="px-4 py-3 text-gray-600">{grant.permission}</td>
                       <td className="px-4 py-3 text-gray-500">
