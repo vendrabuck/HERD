@@ -1,0 +1,4 @@
+- Fixed: The reservation assistant's path lookup names every device on the path that the person asking may see, read with their own permissions; a device they may not see stays unnamed and is described as one they cannot see, and the assistant is told to call devices by name and never to write an id in a reply.
+- Fixed: The end-of-reservation purpose classifier names each device in its config-apply job lines, as its device list does, instead of giving the model the device's id; a template with no name is "unknown", never its id.
+- Fixed: The purpose preview no longer fails when inventory answers its device read with a body of the wrong shape; the device signal is left out, as for any other failed read.
+- Tests: Unit, stack-twin, and integration tests (a new `path` script in the AI mock) pin what the assistant hands the model for a path across a transit switch, for an admin, a regular user granted the switch, and one who is not.
