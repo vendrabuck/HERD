@@ -470,13 +470,16 @@ async def test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round
     assert (got_y.vlan_assignment_id, *_values(got_y)) == (va_y, "FAILED", "ACTIVE", 1, "add y")
 
 
-async def test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_goes_round():
-    """A release failure on X finds only the port's row on Y and would move it onto X;
-    another writer's live row on X lands between its read and its write. The move is
-    refused, the round goes again, and the failure is written on the row on X; Y's row
-    is unchanged. Y's row is the older, so `KEY_ROW_ORDER` alone would take it again on
-    every round."""
-    res, sw, va_x, va_y = await _two_allocations()
+@pytest.mark.parametrize("y_status", ["RELEASED", "ACTIVE"])
+async def test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_goes_round(
+    y_status,
+):
+    """A release failure on X finds only the port's row on Y and would move it onto X, or
+    with Y still ACTIVE leave it and insert its own; another writer's live row on X lands
+    between its read and its write. The move or the insert is refused, the round goes
+    again, and the failure is written on the row on X; Y's row is unchanged. Y's row is
+    the older, so `KEY_ROW_ORDER` alone would take it again on every round."""
+    res, sw, va_x, va_y = await _two_allocations(y_status)
     y = await _insert(
         "l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y", created_at=OLDER
     )
@@ -509,9 +512,9 @@ async def test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_
 # --- 4. an L2 writer that names an allocation -------------------------------------------
 
 
-async def _two_allocations(y_status="RELEASED"):
-    """X, ACTIVE, and Y: RELEASED, so a pending join on it is still moved onto X, or
-    ACTIVE, so a join-direction writer parks it there instead (WIRE-LEDGER-3)."""
+async def _two_allocations(y_status="ACTIVE"):
+    """X, ACTIVE, and Y: ACTIVE, so no writer moves a pending join off it, or RELEASED, so
+    a pending join on it is still moved onto X (WIRE-LEDGER-3)."""
     res, sw = uuid.uuid4(), uuid.uuid4()
     return res, sw, await _allocation(res, sw, 100), await _allocation(res, sw, 200, y_status)
 
@@ -580,8 +583,8 @@ async def test_a_retry_failure_whose_move_the_index_refuses_keeps_the_rows_alloc
     """A retry's failure write by row id names allocation X for a row on Y, and the port
     already holds a live row on X: the move is refused by the index, so the failure is
     written on the row with its allocation kept, one WARNING line says so, and the row
-    on X is unchanged."""
-    res, sw, va_x, va_y = await _two_allocations()
+    on X is unchanged. Y is RELEASED: a row on an ACTIVE Y is not moved at all."""
+    res, sw, va_x, va_y = await _two_allocations("RELEASED")
     y = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add")
     x = await _insert("l2", res, sw, "ACTIVE", va=va_x)
     with caplog.at_level(logging.WARNING, logger=l2.__name__):
@@ -599,7 +602,7 @@ async def test_a_retry_failure_whose_move_the_index_refuses_keeps_the_rows_alloc
 
 
 async def test_a_retry_failure_with_a_free_allocation_still_moves_the_row():
-    res, sw, va_x, va_y = await _two_allocations()
+    res, sw, va_x, va_y = await _two_allocations("RELEASED")
     y = await _insert("l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add")
     async with TestSessionLocal() as s:
         await l2.record_l2_failed(
