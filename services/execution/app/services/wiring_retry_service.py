@@ -754,9 +754,9 @@ async def _reattempt_l2_rows(
                 # A superseded row never rides _apply_l2_memberships, whose tail is
                 # the ONLY live allocation-release site, so its allocation must be
                 # freed here or a dead reservation's fabric VLAN number leaks
-                # forever (issue #479). _release_orphaned_allocations re-checks the
-                # zero-ACTIVE-memberships condition itself, so a still-live
-                # allocation is untouched.
+                # forever (issue #479). _release_orphaned_allocations checks itself
+                # that no ACTIVE and no FAILED membership names it (WIRE-VLAN-4), so
+                # an allocation still in use or still held is untouched.
                 if row.vlan_assignment_id and row.vlan_assignment_id != _NIL:
                     superseded_va_ids.add(row.vlan_assignment_id)
 
