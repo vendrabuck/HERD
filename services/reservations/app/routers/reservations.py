@@ -1639,7 +1639,7 @@ async def _name_port_claim_holders(
                 **conflict,
                 **PortClaimHolder(
                     purpose=purpose_as_name(holder.purpose),
-                    owner_name=holder.owner_name,
+                    owner_name=holder.owner_name or "",
                     start_time=holder.start_time,
                     end_time=holder.end_time,
                 ).model_dump(mode="json"),
