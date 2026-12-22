@@ -107,7 +107,7 @@ class _Ledger:
 
     def __init__(self, engine, schema: str):
         self.engine = engine
-        self.schema = schema
+        self.schema_name = schema
         self.sf = async_sessionmaker(engine, expire_on_commit=False)
         self.a = uuid.uuid4()
         self.sw = uuid.uuid4()
@@ -393,7 +393,7 @@ async def test_a_failure_committed_while_the_release_waits_on_the_row_lock_keeps
     n1 = await ledger.alloc(HELD_VLAN)
     await ledger.row(n1, status="FAILED", intended="ACTIVE")
     app_name = f"held-release-{uuid.uuid4().hex[:8]}"
-    engine = _engine(ledger.schema, app_name)
+    engine = _engine(ledger.schema_name, app_name)
 
     async def release() -> bool:
         async with async_sessionmaker(engine, expire_on_commit=False)() as s:
