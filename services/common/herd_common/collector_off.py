@@ -20,14 +20,34 @@ Use it around the call that drives code to the limit, and around nothing more:
     with collector_off():
         problem = ldap_service.user_filter_problem(DEEP_TEMPLATE)
 
-The collector is off for the block and put back exactly as it was when the block
-ends, however it ends: on if it was on, off if it was off, whatever the block did to
-it. The thresholds are not touched. Reference counting still runs, so a finalizer
-the code under test sets off itself still runs where it is dropped, and its exception
-still reaches `sys.unraisablehook`; cyclic garbage waits for the first collection
-after the block, which runs where frames are plentiful. The switch is process-wide,
-so a deep call the block hands to another thread (a route that checks in a worker
-thread) is covered too, as long as it ends before the block does.
+The collector's switch is process-wide, so the helper keeps one process-wide count
+of open blocks, behind a lock, and the rule is stated over all of them, in every
+thread and every asyncio task:
+
+- The entry that opens the first block records whether the collector is on, and
+  every entry turns it off.
+- Every exit that leaves another block open turns it off again.
+- The exit that closes the last open block puts it back as the first entry found
+  it: on if it was on, off if it was off, however that block ends (a return, an
+  exception, a BaseException).
+
+So the collector is off whenever a block is open, except after code calls
+`gc.enable()` itself while one is: it is then on until the next entry or exit of
+any block turns it off. Nothing a block does to the switch survives the last exit,
+and neither does a change made outside the blocks while one is open. With one
+block, that is the block putting the collector back exactly as it was. Blocks may
+nest and may close in any order (two threads, or two tasks each holding a block
+across an `await`); a block held by a suspended generator keeps the collector off
+until the generator is closed. The thresholds are not touched, and an explicit
+`gc.collect()` inside a block still collects: only automatic collections stop.
+
+Reference counting still runs, so a finalizer the code under test sets off itself
+still runs where it is dropped, and its exception still reaches
+`sys.unraisablehook`; cyclic garbage waits for the first collection after the
+block, which runs where frames are plentiful. Because the switch is process-wide, a
+deep call the block hands to another thread (a route that checks in a worker
+thread) is covered too, as long as the thread's deep work ends before the block
+does.
 
 The schema judgments get it from an autouse fixture in each suite that judges
 (`_judgments_run_with_the_collector_off`, which wraps
@@ -39,19 +59,34 @@ and conventions").
 from __future__ import annotations
 
 import gc
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+
+# The open blocks, counted across every thread and task, and whether the collector
+# was on when the first of them opened. Both change only under the lock, together
+# with the switch itself, so an entry or an exit is one step to every other block.
+_lock = threading.Lock()
+_open_blocks = 0
+_on_at_first_entry = False
 
 
 @contextmanager
 def collector_off() -> Iterator[None]:
-    """Run the block with the cyclic garbage collector off; restore it as it was."""
-    was_enabled = gc.isenabled()
-    gc.disable()
+    """Run the block with the cyclic garbage collector off; the last open block to
+    close puts it back as the first one found it."""
+    global _open_blocks, _on_at_first_entry
+    with _lock:
+        if _open_blocks == 0:
+            _on_at_first_entry = gc.isenabled()
+        _open_blocks += 1
+        gc.disable()
     try:
         yield
     finally:
-        if was_enabled:
-            gc.enable()
-        else:
-            gc.disable()
+        with _lock:
+            _open_blocks -= 1
+            if _open_blocks == 0 and _on_at_first_entry:
+                gc.enable()
+            else:
+                gc.disable()

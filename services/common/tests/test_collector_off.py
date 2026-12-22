@@ -17,12 +17,14 @@ the report itself needs no frame either.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gc
 import sys
 import threading
 import weakref
 
+import herd_common.collector_off as collector_off_module
 import pytest
 from herd_common.collector_off import collector_off
 
@@ -159,6 +161,9 @@ def test_a_deep_call_in_another_thread_inside_the_block_runs_no_collection_there
     assert seen == [False, True]
     assert _reports(reported) == [(ValueError, "raised on purpose")]
     assert gc.isenabled()
+    gc.collect()
+    assert left[0]() is None
+    assert _reports(reported) == [(ValueError, "raised on purpose")]
 
 
 class _EndsTheBlock(BaseException):
@@ -187,11 +192,13 @@ def _expect(how: str):
     [None, gc.enable, gc.disable],
     ids=["leaves it", "turns it on", "turns it off"],
 )
-def test_the_collector_is_put_back_exactly_as_it_was(reported, enabled_on_entry, inside, how):
-    """On entry the collector goes off; on exit it is on exactly when it was on at
-    entry, whatever the block did to it and however the block ended (a return, an
-    exception, a BaseException that is not an Exception, which propagates unchanged).
-    The thresholds are never touched."""
+def test_a_lone_block_puts_the_collector_back_exactly_as_it_was(
+    reported, enabled_on_entry, inside, how
+):
+    """With no other block open: on entry the collector goes off; on exit it is on
+    exactly when it was on at entry, whatever the block did to it and however the
+    block ended (a return, an exception, a BaseException that is not an Exception,
+    which propagates unchanged). The thresholds are never touched."""
     thresholds = gc.get_threshold()
     if enabled_on_entry:
         gc.enable()
@@ -211,4 +218,263 @@ def test_the_collector_is_put_back_exactly_as_it_was(reported, enabled_on_entry,
     assert seen_inside == [False]
     assert after is enabled_on_entry
     assert gc.get_threshold() == thresholds
+    assert reported == []
+
+
+# Several blocks open at once. The switch is process-wide, so the helper counts the
+# open blocks: the first entry records the state, every entry and every exit that
+# leaves a block open turns the collector off, and the last exit puts it back as the
+# first entry found it. Every wait below is on an event, never on time; the timeout
+# only stops a hang.
+
+_HANG = 60
+
+
+def _set_collector(enabled: bool) -> None:
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+
+class _HeldBlock:
+    """A block held open in a thread of its own until told to close. `inside` runs in
+    the block before it reports itself open; `raises` makes the block end with an
+    exception, which the thread keeps for the test."""
+
+    def __init__(self, inside=None, raises: bool = False):
+        self._inside = inside
+        self._raises = raises
+        self._open = threading.Event()
+        self._close = threading.Event()
+        self.ended_with: list[BaseException] = []
+        self._thread = threading.Thread(target=self._run)
+
+    def _run(self) -> None:
+        try:
+            with collector_off():
+                if self._inside is not None:
+                    self._inside()
+                self._open.set()
+                if not self._close.wait(_HANG):
+                    return
+                if self._raises:
+                    raise ValueError("the call failed")
+        except ValueError as exc:
+            self.ended_with.append(exc)
+
+    def open(self) -> None:
+        self._thread.start()
+        assert self._open.wait(_HANG), "the block never opened"
+
+    def close(self) -> None:
+        self._close.set()
+        self._thread.join(_HANG)
+        assert not self._thread.is_alive(), "the block never closed"
+
+
+@pytest.mark.parametrize("enabled_before", [True, False], ids=["on before", "off before"])
+@pytest.mark.parametrize(
+    "inside_second",
+    [None, gc.enable, gc.disable],
+    ids=["second leaves it", "second turns it on", "second turns it off"],
+)
+@pytest.mark.parametrize("first_to_close", ["first opened", "last opened"])
+def test_two_threads_keep_it_off_until_the_last_block_closes(
+    reported, enabled_before, inside_second, first_to_close
+):
+    """Two blocks in two threads, closed in either order: the collector is off while
+    either is open (on only right after the second block's own `gc.enable()`, until
+    the next exit), and the last exit puts it back as it was before the first entry."""
+    thresholds = gc.get_threshold()
+    seen: list[bool] = []
+    _set_collector(enabled_before)
+    try:
+        first, second = _HeldBlock(), _HeldBlock(inside=inside_second)
+        first.open()
+        seen.append(gc.isenabled())
+        second.open()
+        seen.append(gc.isenabled())
+        closes = [first, second] if first_to_close == "first opened" else [second, first]
+        closes[0].close()
+        seen.append(gc.isenabled())
+        closes[1].close()
+        seen.append(gc.isenabled())
+    finally:
+        gc.enable()
+    assert seen == [False, inside_second is gc.enable, False, enabled_before]
+    assert gc.get_threshold() == thresholds
+    assert reported == []
+
+
+@pytest.mark.parametrize("enabled_before", [True, False], ids=["on before", "off before"])
+def test_an_exception_in_one_of_two_open_blocks_leaves_it_off_for_the_other(
+    reported, enabled_before
+):
+    """The block opened first ends with an exception while the other is still open:
+    the exception reaches its thread unchanged, the collector stays off for the other
+    block, and the other block's exit puts it back."""
+    seen: list[bool] = []
+    _set_collector(enabled_before)
+    try:
+        failing, other = _HeldBlock(raises=True), _HeldBlock()
+        failing.open()
+        other.open()
+        failing.close()
+        seen.append(gc.isenabled())
+        other.close()
+        seen.append(gc.isenabled())
+    finally:
+        gc.enable()
+    assert [str(exc) for exc in failing.ended_with] == ["the call failed"]
+    assert other.ended_with == []
+    assert seen == [False, enabled_before]
+    assert reported == []
+
+
+@pytest.mark.parametrize("first_to_close", ["first opened", "last opened"])
+@pytest.mark.parametrize("enabled_before", [True, False], ids=["on before", "off before"])
+def test_two_tasks_holding_the_block_across_an_await(reported, enabled_before, first_to_close):
+    """Two asyncio tasks in one thread, each holding a block across an `await`, closed
+    in either order: off while either is open, back as it was after the last."""
+    seen: list[bool] = []
+
+    async def hold(opened: asyncio.Event, close: asyncio.Event) -> None:
+        with collector_off():
+            opened.set()
+            await close.wait()
+
+    async def scenario() -> None:
+        events = [(asyncio.Event(), asyncio.Event()) for _ in range(2)]
+        tasks = []
+        for opened, close in events:
+            tasks.append(asyncio.create_task(hold(opened, close)))
+            await asyncio.wait_for(opened.wait(), _HANG)
+            seen.append(gc.isenabled())
+        order = [0, 1] if first_to_close == "first opened" else [1, 0]
+        for index in order:
+            events[index][1].set()
+            await asyncio.wait_for(tasks[index], _HANG)
+            seen.append(gc.isenabled())
+
+    _set_collector(enabled_before)
+    try:
+        asyncio.run(scenario())
+    finally:
+        after = gc.isenabled()
+        gc.enable()
+    assert seen == [False, False, False, enabled_before]
+    assert after is enabled_before
+    assert reported == []
+
+
+@pytest.mark.parametrize("enabled_before", [True, False], ids=["on before", "off before"])
+def test_nested_blocks_turn_it_off_again_after_an_enable_inside(reported, enabled_before):
+    """Nesting in one thread: a `gc.enable()` in the outer block lasts until the inner
+    entry turns the collector off; one in the inner block lasts until the inner exit
+    turns it off again for the outer block; the outer exit puts it back as it was
+    before the outer entry."""
+    seen: list[bool] = []
+    _set_collector(enabled_before)
+    try:
+        with collector_off():
+            seen.append(gc.isenabled())
+            gc.enable()
+            with collector_off():
+                seen.append(gc.isenabled())
+                gc.enable()
+                seen.append(gc.isenabled())
+            seen.append(gc.isenabled())
+        seen.append(gc.isenabled())
+    finally:
+        gc.enable()
+    assert seen == [False, False, True, False, enabled_before]
+    assert reported == []
+
+
+class _GcWhoseFirstReadWaits:
+    """Stands in for the `gc` module inside the helper: the first `isenabled()` call
+    (the first entry's read of the switch) signals that it started and waits until
+    the test lets it go, so the test can try a second entry in the middle of the
+    first one. Everything else is the real module."""
+
+    def __init__(self):
+        self.read_started = threading.Event()
+        self.let_go = threading.Event()
+        self._reads = 0
+
+    def isenabled(self) -> bool:
+        self._reads += 1
+        if self._reads == 1:
+            self.read_started.set()
+            assert self.let_go.wait(_HANG)
+        return gc.isenabled()
+
+    def __getattr__(self, name):
+        return getattr(gc, name)
+
+
+class _LockThatTellsWhenWaitedFor:
+    """Stands in for the helper's lock and sets `arrived` each time a block asks for
+    it, before it waits; otherwise it is a plain lock."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.arrived: list[str] = []
+        self.someone_arrived = threading.Event()
+
+    def __enter__(self):
+        self.arrived.append(threading.current_thread().name)
+        self.someone_arrived.set()
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+
+def test_a_second_entry_waits_for_the_first_to_finish(reported, monkeypatch):
+    """An entry is one step to every other block: while the first entry is between
+    reading the switch and counting itself, a second block in another thread does
+    not get in; it waits for the lock and enters only after the first entry is done.
+    Without the lock the second block would see no block open, record the switch
+    itself, and run inside before the first entry had counted itself. The first entry
+    holds the lock until the test lets it go, so a second block inside before that is
+    one the lock did not stop."""
+    fake_gc = _GcWhoseFirstReadWaits()
+    lock = _LockThatTellsWhenWaitedFor()
+    monkeypatch.setattr(collector_off_module, "gc", fake_gc)
+    monkeypatch.setattr(collector_off_module, "_lock", lock)
+    inside_during_first_entry: list[bool] = []
+    second_closed = threading.Event()
+
+    def first():
+        with collector_off():
+            assert second_closed.wait(_HANG)
+
+    def second():
+        with collector_off():
+            inside_during_first_entry.append(not fake_gc.let_go.is_set())
+            lock.someone_arrived.set()
+        second_closed.set()
+
+    gc.enable()
+    one, two = threading.Thread(target=first, name="first"), threading.Thread(target=second)
+    try:
+        one.start()
+        assert fake_gc.read_started.wait(_HANG)
+        lock.someone_arrived.clear()
+        two.start()
+        # The second block either asks for the lock (and waits there) or, with no
+        # lock, gets inside; either sets the event, so no outcome waits on time.
+        assert lock.someone_arrived.wait(_HANG)
+        fake_gc.let_go.set()
+        two.join(_HANG)
+        one.join(_HANG)
+        assert not one.is_alive() and not two.is_alive()
+    finally:
+        fake_gc.let_go.set()
+        second_closed.set()
+        gc.enable()
+    assert inside_during_first_entry == [False]
+    assert gc.isenabled()
     assert reported == []
