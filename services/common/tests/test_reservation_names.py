@@ -25,6 +25,10 @@ BASE = "http://reservations:8000"
         ("", None),
         (" \t\r\n\u2028\u3000", None),
         ("\x07\x1b", None),
+        ("\u200b\u200d", None),
+        ("\u200f \u061c\ufeff\u00ad", None),
+        ("\u200b" * 130 + "x", None),
+        ("\u200bx", "\u200bx"),
         ("Core soak", "Core soak"),
         ("  Core \n\n soak\u2029test\x1fend ", "Core soak test end"),
         ("a\x07b\x9bc", "abc"),
@@ -145,6 +149,76 @@ async def test_any_failure_is_no_name_one_warning_and_no_second_try(read, caplog
     assert "secret-text" not in caplog.text and line.exc_info is None
 
 
+class _Clock:
+    now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+NO_ANSWER = [
+    httpx.ConnectError("down"),
+    httpx.ConnectTimeout("slow"),
+    httpx.ReadTimeout("slow"),
+    httpx.PoolTimeout("busy"),
+    httpx.ReadError("reset"),
+    httpx.RemoteProtocolError("closed"),
+    TimeoutError(),
+]
+ANSWERED = [
+    httpx.Response(200, json=[]),
+    httpx.Response(200, text="not json"),
+    httpx.Response(403, json={}),
+    httpx.Response(500, text="x"),
+    httpx.Response(503, text="x"),
+]
+
+
+@pytest.mark.parametrize("outcome", NO_ANSWER, ids=lambda e: type(e).__name__)
+async def test_a_read_with_no_answer_pauses_the_next_ones_then_one_tries_again(
+    read, caplog, outcome
+):
+    clock = _Clock()
+    pause = rn.NamesReadPause(clock=clock)
+
+    async def ask() -> dict:
+        return await rn.fetch_reservation_names(BASE, "tok", [RID], pause=pause)
+
+    read.side_effect = outcome
+    assert await ask() == {}
+    # 29.9 seconds later is still inside the pause: no request, and no second warning.
+    for _ in range(10):
+        clock.now += 2.99
+        assert await ask() == {}
+    assert read.await_count == 1 and len(caplog.records) == 1
+    # At 30 seconds the next one reads, and no answer starts the pause again.
+    clock.now = 1000.0 + rn.NAMES_READ_PAUSE_SECONDS
+    assert await ask() == {} and await ask() == {}
+    assert read.await_count == 2
+    clock.now += rn.NAMES_READ_PAUSE_SECONDS
+    read.side_effect = None
+    read.return_value = _ok([_row(RID)])
+    assert (await ask())[RID].purpose == (await ask())[RID].purpose == "Core soak"
+    assert read.await_count == 4
+    assert rn.NAMES_READ_PAUSE_SECONDS == 30.0
+
+
+@pytest.mark.parametrize("answer", ANSWERED, ids=lambda r: f"{r.status_code} {r.text}")
+async def test_a_read_that_got_an_answer_starts_no_pause(read, answer):
+    pause = rn.NamesReadPause(clock=_Clock())
+    read.return_value = answer
+    for _ in range(3):
+        assert await rn.fetch_reservation_names(BASE, "tok", [RID], pause=pause) == {}
+    assert read.await_count == 3
+
+
+async def test_without_a_pause_every_call_reads(read):
+    read.side_effect = httpx.ConnectError("down")
+    for _ in range(3):
+        await rn.fetch_reservation_names(BASE, "tok", [RID])
+    assert read.await_count == 3
+
+
 async def test_a_missing_token_is_no_name():
     assert await rn.fetch_reservation_names(BASE, "", [RID]) == {}
 
@@ -156,9 +230,11 @@ async def test_the_whole_read_has_one_deadline(read, monkeypatch):
         await asyncio.sleep(30)
 
     read.side_effect = hang
+    pause = rn.NamesReadPause()
     started = time.monotonic()
-    assert await rn.fetch_reservation_names(BASE, "tok", [RID]) == {}
+    assert await rn.fetch_reservation_names(BASE, "tok", [RID], pause=pause) == {}
     assert time.monotonic() - started < 10
+    assert pause.active()
 
 
 async def test_a_cancelled_caller_is_cancelled(read):
@@ -177,10 +253,12 @@ def test_the_request_is_bounded_and_typed(ids):
 
 MINE, SEEN, HIDDEN = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
 CALLER = uuid.uuid4()
-ROWS = [{"id": str(i), "status": "ACTIVE"} for i in (HIDDEN, SEEN, MINE)] + [
-    {"id": "r1", "status": "PENDING"},
+ROWS = [{"id": str(i), "status": "ACTIVE", "end_time": "t"} for i in (HIDDEN, SEEN, MINE)] + [
+    {"id": "r1", "status": "PENDING", "end_time": "t"},
     {"status": "PENDING"},
 ]
+# What a reader who may not see a row is given of it.
+STATUS_ONLY = [{"status": r["status"]} for r in ROWS]
 
 
 def _names() -> httpx.Response:
@@ -200,7 +278,7 @@ def _add(row: dict, purpose: str, owner: str) -> dict:
 ALL = [_add(ROWS[0], "Hidden", "eve"), _add(ROWS[1], "Seen", "bob"), _add(ROWS[2], "Mine", "me")]
 
 
-async def _name(is_admin: bool, visible) -> list[dict]:
+async def _name(is_admin: bool, visible, **more) -> list[dict]:
     return await rn.name_blocking_reservations(
         ROWS,
         base_url=BASE,
@@ -208,6 +286,7 @@ async def _name(is_admin: bool, visible) -> list[dict]:
         caller_id=CALLER,
         is_admin=is_admin,
         visible_device_ids=visible,
+        **more,
     )
 
 
@@ -221,11 +300,11 @@ async def test_an_admin_reads_every_name_and_visibility_is_not_asked(read):
 @pytest.mark.parametrize(
     ("visible", "expected"),
     [
-        (AsyncMock(return_value={D1}), [ROWS[0], ALL[1], ALL[2]]),
+        (AsyncMock(return_value={D1}), [STATUS_ONLY[0], ALL[1], ALL[2]]),
         (AsyncMock(return_value={D1, D2}), ALL),
-        (AsyncMock(return_value=set()), [ROWS[0], ROWS[1], ALL[2]]),
-        (AsyncMock(side_effect=RuntimeError("secret-text")), [ROWS[0], ROWS[1], ALL[2]]),
-        (None, [ROWS[0], ROWS[1], ALL[2]]),
+        (AsyncMock(return_value=set()), [*STATUS_ONLY[:2], ALL[2]]),
+        (AsyncMock(side_effect=RuntimeError("secret-text")), [*STATUS_ONLY[:2], ALL[2]]),
+        (None, [*STATUS_ONLY[:2], ALL[2]]),
     ],
     ids=["sees one", "sees both", "sees nothing", "visibility down", "no visibility given"],
 )
@@ -234,7 +313,7 @@ async def test_a_regular_user_reads_their_own_and_what_they_may_see(
 ):
     read.return_value = _names()
     named = await _name(False, visible)
-    assert named == [*expected, *ROWS[3:]]
+    assert named == [*expected, *STATUS_ONLY[3:]]
     if visible is not None:
         visible.assert_awaited_once()
     assert "secret-text" not in caplog.text
@@ -247,9 +326,16 @@ async def test_only_ones_own_rows_ask_no_visibility(read):
     visible.assert_not_awaited()
 
 
-async def test_unread_names_leave_every_row_as_it_was(read):
+async def test_unread_names_leave_an_admins_rows_and_ones_own_as_they_were(read):
+    """Without the names a non-admin cannot be shown to be allowed to see a row, so it is
+    its status only, unless the route already knows it is theirs."""
     read.side_effect = httpx.ConnectError("down")
     visible = AsyncMock()
     assert await _name(True, visible) == ROWS
-    assert await _name(False, visible) == ROWS
+    assert await _name(False, visible) == STATUS_ONLY
+    assert await _name(False, visible, own_ids={str(MINE)}) == [
+        *STATUS_ONLY[:2],
+        ROWS[2],
+        *STATUS_ONLY[3:],
+    ]
     visible.assert_not_awaited()

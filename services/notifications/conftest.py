@@ -15,8 +15,12 @@ os.environ["NATS_URL"] = "nats://test-nats:4222"
 @pytest.fixture(autouse=True)
 def reservation_names_read(monkeypatch):
     """The read of a reservation's name (issue #2153), unreachable unless a test answers
-    it: no test sends it for real. Returns the stand-in for `call_service`."""
+    it: no test sends it for real. Returns the stand-in for `call_service`. Each test
+    starts with no pause left by another's unanswered read."""
+    from app.services import event_router
     from herd_common import reservation_names
+
+    monkeypatch.setattr(event_router, "_names_read_pause", reservation_names.NamesReadPause())
 
     read = AsyncMock(side_effect=httpx.ConnectError("reservations is down"))
     monkeypatch.setattr(reservation_names, "call_service", read)

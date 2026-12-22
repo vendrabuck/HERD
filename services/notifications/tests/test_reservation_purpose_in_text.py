@@ -118,6 +118,7 @@ async def test_an_event_whose_text_names_no_reservation_reads_nothing(name, rese
         ([], 200),
         ([_row(purpose=None)], 200),
         ([_row(purpose=" \n\t ")], 200),
+        ([_row(purpose="\u200b\u200d")], 200),
         ([_row(user_id=str(uuid.uuid4()))], 200),
         ([_row(id=str(uuid.uuid4()))], 200),
         ([{"id": RID, "purpose": PURPOSE}], 200),
@@ -129,6 +130,7 @@ async def test_an_event_whose_text_names_no_reservation_reads_nothing(name, rese
         "gone",
         "no purpose",
         "blank purpose",
+        "a purpose of zero-width characters",
         "another user's",
         "another reservation",
         "a field missing",
@@ -178,9 +180,49 @@ async def test_an_id_that_is_not_one_is_not_asked_about(raw, reservation_names_r
 
 
 async def test_a_burst_of_failures_reads_once_for_each_and_never_again(reservation_names_read):
+    _answer(reservation_names_read, [])
     for _ in range(50):
         await _one(_event("reservation.failed", reservation_id=str(uuid.uuid4())))
     assert reservation_names_read.await_count == 50
+
+
+async def test_a_burst_while_reservations_does_not_answer_reads_once_until_the_pause_ends(
+    reservation_names_read, monkeypatch
+):
+    """The consumer handles one message at a time: only the first of the burst waits, all
+    are made with the short id alone, and the first after the pause has its purpose."""
+    now = 0.0
+    monkeypatch.setattr(
+        event_router, "_names_read_pause", reservation_names.NamesReadPause(clock=lambda: now)
+    )
+    monkeypatch.setattr(reservation_names, "NAMES_READ_DEADLINE_SECONDS", 0.05)
+
+    async def hang(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    reservation_names_read.side_effect = hang
+    names = sorted(NAMING)
+    started = time.monotonic()
+    for i in range(30):
+        name = names[i % 3]
+        assert (await _one(_event(name))).private_body == f"Reservation 0f1e2d3c {NAMING[name][1]}"
+    assert time.monotonic() - started < 10
+    assert reservation_names_read.await_count == 1
+
+    _answer(reservation_names_read, [_row()])
+    now = 29.9
+    assert PURPOSE not in (await _one(_event("reservation.failed"))).private_body
+    assert reservation_names_read.await_count == 1
+    now = 30.0
+    assert PURPOSE in (await _one(_event("reservation.failed"))).private_body
+    assert reservation_names_read.await_count == 2
+
+
+async def test_an_answer_that_names_nothing_starts_no_pause(reservation_names_read):
+    _answer(reservation_names_read, {"detail": "Internal Server Error"}, 500)
+    assert PURPOSE not in (await _one(_event("reservation.failed"))).private_body
+    _answer(reservation_names_read, [_row()])
+    assert PURPOSE in (await _one(_event("reservation.failed"))).private_body
 
 
 @pytest.mark.parametrize("name", sorted(NAMING))

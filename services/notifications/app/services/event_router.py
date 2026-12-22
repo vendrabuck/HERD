@@ -2,7 +2,7 @@ import logging
 import uuid
 from datetime import datetime
 
-from herd_common.reservation_names import fetch_reservation_names
+from herd_common.reservation_names import NamesReadPause, fetch_reservation_names
 from herd_common.timeutil import to_utc_instant
 
 from app.config import settings
@@ -244,21 +244,30 @@ _NAMES_ITS_RESERVATION = frozenset(
 )
 
 
+# The consumer handles one message at a time, so while reservations does not answer the
+# read is made once and then not again until the pause ends (INTEG-ROUTE-10).
+_names_read_pause = NamesReadPause()
+
+
 async def _purpose_for_owner(event: dict, owner_id: uuid.UUID) -> str | None:
     """The event's reservation's purpose, one bounded line, read from reservations.
 
     It is read when the text is built, never carried in the event, whose other
     consumers (the integration service's webhooks among them) would then receive it.
-    One request, never retried, under a total deadline; any failure, and a reservation
-    whose owner is not the recipient, is None, and the notification goes out with the
-    short id alone.
+    One request, never retried, under a total deadline, and none for a short time after
+    one that got no answer (`_names_read_pause`); no request, any failure, and a
+    reservation whose owner is not the recipient are None, and the notification goes
+    out with the short id alone.
     """
     try:
         reservation_id = uuid.UUID(str(event.get("reservation_id")))
     except ValueError:
         return None
     names = await fetch_reservation_names(
-        settings.reservations_service_url, settings.internal_api_token, [reservation_id]
+        settings.reservations_service_url,
+        settings.internal_api_token,
+        [reservation_id],
+        pause=_names_read_pause,
     )
     name = names.get(reservation_id)
     return name.purpose if name is not None and name.user_id == owner_id else None
