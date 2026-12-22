@@ -392,39 +392,43 @@ def test_nested_blocks_turn_it_off_again_after_an_enable_inside(reported, enable
     assert reported == []
 
 
-class _GcWhoseFirstReadWaits:
-    """Stands in for the `gc` module inside the helper: the first `isenabled()` call
-    (the first entry's read of the switch) signals that it started and waits until
-    the test lets it go, so the test can try a second entry in the middle of the
-    first one. Everything else is the real module."""
+class _GcWhoseFirstCallWaits:
+    """Stands in for the `gc` module inside the helper: the first call of `name`
+    signals that it started and waits until the test lets it go, so the test can try a
+    second entry in the middle of the first block's entry (`isenabled`, its read of the
+    switch) or of its exit (`enable`, its restore). Everything else is the real
+    module."""
 
-    def __init__(self):
-        self.read_started = threading.Event()
+    def __init__(self, name: str):
+        self.started = threading.Event()
         self.let_go = threading.Event()
-        self._reads = 0
-
-    def isenabled(self) -> bool:
-        self._reads += 1
-        if self._reads == 1:
-            self.read_started.set()
-            assert self.let_go.wait(_HANG)
-        return gc.isenabled()
+        self._name = name
+        self._calls = 0
 
     def __getattr__(self, name):
-        return getattr(gc, name)
+        real = getattr(gc, name)
+        if name != self._name:
+            return real
+
+        def call():
+            self._calls += 1
+            if self._calls == 1:
+                self.started.set()
+                assert self.let_go.wait(_HANG)
+            return real()
+
+        return call
 
 
 class _LockThatTellsWhenWaitedFor:
-    """Stands in for the helper's lock and sets `arrived` each time a block asks for
-    it, before it waits; otherwise it is a plain lock."""
+    """Stands in for the helper's lock and sets `someone_arrived` each time a block
+    asks for it, before it waits; otherwise it is a plain lock."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.arrived: list[str] = []
         self.someone_arrived = threading.Event()
 
     def __enter__(self):
-        self.arrived.append(threading.current_thread().name)
         self.someone_arrived.set()
         return self._lock.__enter__()
 
@@ -432,36 +436,37 @@ class _LockThatTellsWhenWaitedFor:
         return self._lock.__exit__(*exc)
 
 
-def test_a_second_entry_waits_for_the_first_to_finish(reported, monkeypatch):
-    """An entry is one step to every other block: while the first entry is between
-    reading the switch and counting itself, a second block in another thread does
-    not get in; it waits for the lock and enters only after the first entry is done.
-    Without the lock the second block would see no block open, record the switch
-    itself, and run inside before the first entry had counted itself. The first entry
-    holds the lock until the test lets it go, so a second block inside before that is
-    one the lock did not stop."""
-    fake_gc = _GcWhoseFirstReadWaits()
+@pytest.mark.parametrize("step", ["isenabled", "enable"], ids=["its entry", "its exit"])
+def test_a_second_entry_waits_for_the_first_block_to_finish(reported, monkeypatch, step):
+    """An entry or an exit is one step to every other block: while the first block is
+    in the middle of its entry (reading the switch) or of its exit (counted out, about
+    to turn the collector on), a second block in another thread does not get in; it
+    waits for the lock. Without the lock on the entry, the second block would see no
+    block open and record the switch itself; without it on the exit, the second would
+    record a collector that is about to be turned on as off, and run with it on. The
+    first block holds the lock until the test lets it go, so a second block inside
+    before that is one the lock did not stop. The collector is off inside the second
+    block and on after both."""
+    fake_gc = _GcWhoseFirstCallWaits(step)
     lock = _LockThatTellsWhenWaitedFor()
     monkeypatch.setattr(collector_off_module, "gc", fake_gc)
     monkeypatch.setattr(collector_off_module, "_lock", lock)
-    inside_during_first_entry: list[bool] = []
-    second_closed = threading.Event()
+    seen: list[tuple[bool, bool]] = []
 
     def first():
         with collector_off():
-            assert second_closed.wait(_HANG)
+            pass
 
     def second():
         with collector_off():
-            inside_during_first_entry.append(not fake_gc.let_go.is_set())
+            seen.append((fake_gc.let_go.is_set(), gc.isenabled()))
             lock.someone_arrived.set()
-        second_closed.set()
 
     gc.enable()
-    one, two = threading.Thread(target=first, name="first"), threading.Thread(target=second)
+    one, two = threading.Thread(target=first), threading.Thread(target=second)
     try:
         one.start()
-        assert fake_gc.read_started.wait(_HANG)
+        assert fake_gc.started.wait(_HANG)
         lock.someone_arrived.clear()
         two.start()
         # The second block either asks for the lock (and waits there) or, with no
@@ -471,10 +476,10 @@ def test_a_second_entry_waits_for_the_first_to_finish(reported, monkeypatch):
         two.join(_HANG)
         one.join(_HANG)
         assert not one.is_alive() and not two.is_alive()
+        after = gc.isenabled()
     finally:
         fake_gc.let_go.set()
-        second_closed.set()
         gc.enable()
-    assert inside_during_first_entry == [False]
-    assert gc.isenabled()
+    assert seen == [(True, False)]
+    assert after is True
     assert reported == []
