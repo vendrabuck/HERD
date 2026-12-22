@@ -771,7 +771,7 @@ There is no built-in Prometheus/Grafana stack; roll your own based on the JSON l
   | reservations, inventory, execution | the outbox relay's `LISTEN` (issue #682) | 1 per replica | as long as the service runs; none with `OUTBOX_WAKE_ON_WRITE=false` |
   | execution | the lock of a running wiring pass (issue #2115): the consumer's pass and the wiring lag sweep's | 2 per replica | while the pass runs |
   | auth | the lock of an LDAP sync run (issue #2175) | 1 per replica | while a sync run starts or runs; none outside `AUTH_METHOD=ldap` |
-  | postgres | the compose health check (`pg_isready`, then `psql`) | 1 | a moment every 10 seconds |
+  | postgres | the compose health check (`pg_isready`, then `psql`) | 1, more if checks time out: a check that does can leave its session open | a moment every 10 seconds |
 
   With one replica of each service that is 7, so 165 + 7 = 172 when every pool is full, and 200 - 172 = 28 are left for psql, `make migrate`, `pg_dump`, and test harnesses. An extra replica of execution adds 15 + 3 = 18, one of auth, inventory, or reservations 15 + 1 = 16, and one of any other database service 15. Only one auth replica at a time runs a sync, but another one that tries opens its connection to find the lock taken, and closes it at once.
 
@@ -784,7 +784,7 @@ There is no built-in Prometheus/Grafana stack; roll your own based on the JSON l
   | one execution and one auth | 172 + 18 + 16 = 206 | over |
   | two execution | 172 + 2 x 18 = 208 | over |
 
-  So at the default pools one extra replica of any service fits, and no two do. For two, set `DB_MAX_OVERFLOW=9`, which covers even two of execution (13 x (5 + 9) + 7 + 2 x 3 = 195), or raise `max_connections` in the postgres `command` of `docker-compose.yml` (220, for example), which takes effect when the postgres container is recreated (`docker compose up -d postgres`). For more replicas, keep the number of database service replicas times (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`), plus the outside connections of every replica, plus 1 for the health check, under `max_connections`.
+  So at the default pools one extra replica of any service fits and no two do. For two, set `DB_MAX_OVERFLOW=9`, which covers even two of execution (13 x (5 + 9) + 7 + 2 x 3 = 195), or raise `max_connections` in the postgres `command` of `docker-compose.yml` (220, for example), which takes effect when the postgres container is recreated (`docker compose up -d postgres`). For more replicas, keep the number of database service replicas times (`DB_POOL_SIZE` + `DB_MAX_OVERFLOW`), plus the outside connections of every replica, plus 1 for the health check, under `max_connections`.
 
   Nothing fails while the pools stay short of full: a stack at rest held 18 connections when measured. When they fill past the limit, a new connection is refused with `sorry, too many clients already`: a request that needs one answers 500, a wiring pass or an interval LDAP sync that cannot open its lock connection fails and is tried again later (`ldap_sync_interval_tick_failed` for the sync, at the next interval), sync-now answers 500, and the health check's `psql` fails, so Postgres is marked unhealthy after five such checks in a row.
 
