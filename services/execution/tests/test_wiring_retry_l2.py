@@ -2748,12 +2748,12 @@ def _row_moves_after_read(change):
 
     real = l2_membership_service._find_reusable_failed
 
-    async def _read_then_move(db, res, sw, port, prefer_allocation=None):
-        row = await real(db, res, sw, port, prefer_allocation)
+    async def _read_then_move(db, res, sw, port, prefer_allocation):
+        row, parked_on = await real(db, res, sw, port, prefer_allocation)
         async with TestSessionLocal() as s:
             await change(s, await s.get(L2PortAssignment, row.id))
             await s.commit()
-        return row
+        return row, parked_on
 
     return patch("app.services.l2_membership_service._find_reusable_failed", new=_read_then_move)
 
