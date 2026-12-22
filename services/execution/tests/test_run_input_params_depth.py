@@ -40,6 +40,7 @@ from app.routers.executions import _require_internal_token, get_current_user_pay
 from app.schemas.execution import ExecutionRunResponse
 from app.services import driver_sandbox
 from app.services import execution_service as ex_service
+from herd_common.collector_off import collector_off
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -352,7 +353,8 @@ async def test_a_retry_of_arguments_past_the_json_writers_limit_fails_the_new_ru
     sandbox's `json.dump` of the arguments can write (about 990 levels), so the real
     sandbox entry raises `RecursionError` before it starts any child, and the retry's
     new run ends FAILED with the class-name-only `execution failed: RecursionError`,
-    answered 200 and whole, never a 500. The original row is not changed."""
+    answered 200 and whole, never a 500. The original row is not changed. The write
+    runs to the recursion limit, so the retry runs with the collector off (#2036)."""
     stored = {"method_kwargs": _nested(2000), "method_kwargs_redacted": False, "dry_run": False}
     run_id = await _seed(stored, status="FAILED")
     _mock_pipeline(monkeypatch)
@@ -361,7 +363,8 @@ async def test_a_retry_of_arguments_past_the_json_writers_limit_fails_the_new_ru
     monkeypatch.setattr(ex_service, "execute_driver_method", driver_sandbox.execute_driver_method)
     caplog.set_level(logging.INFO)
 
-    resp = await client.post(f"/runs/{run_id}/retry")
+    with collector_off():
+        resp = await client.post(f"/runs/{run_id}/retry")
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
