@@ -1161,8 +1161,10 @@ async def test_a_reconcile_add_for_a_port_that_owes_a_removal_is_not_driven():
 
 
 async def test_the_flip_and_the_failure_writes_keep_a_row_on_the_number_it_owes_a_removal_from():
-    """The judges behind the apply's check: the FAILED-to-ACTIVE flip refuses the row,
-    a key-based build failure leaves it, and a release failure keeps its reason."""
+    """The judges behind the apply's check: the FAILED-to-ACTIVE flip never takes the
+    row (since #2132 the join records an ACTIVE row of its own on its allocation), a
+    key-based build failure on that allocation lands on the join's ACTIVE row and
+    changes nothing, and a release failure keeps the owed row's reason."""
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
         record_l2_failed,
@@ -1182,14 +1184,12 @@ async def test_the_flip_and_the_failure_writes_keep_a_row_on_the_number_it_owes_
         await record_l2_failed(
             s, RES_ID, released, SW_L2, "0/0/1", 1, "driver text", intended="RELEASED"
         )
-    (row,) = await _own_rows()
-    assert (row.id, row.status, row.intended, row.vlan_assignment_id) == (
-        rid,
-        "FAILED",
-        "RELEASED",
-        released,
-    )
+    rows = {r.id: r for r in await _own_rows()}
+    row = rows.pop(rid)
+    assert (row.status, row.intended, row.vlan_assignment_id) == ("FAILED", "RELEASED", released)
     assert (row.last_error, row.attempts) == (JOIN_UNDO_PENDING_REMOVAL, 2)
+    (joined,) = rows.values()
+    assert (joined.status, joined.vlan_assignment_id) == ("ACTIVE", fresh)
 
 
 async def test_the_teardown_removes_a_port_that_owes_a_removal():
@@ -2239,15 +2239,14 @@ async def test_a_lost_join_rolls_back_its_park_of_a_frozen_holder_before_the_und
 # --- what one row per (reservation, switch, port) cannot track (issue #1413) ---
 
 
-async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_converges():
-    """Known limit, pinned: pass B recorded this reservation's port ACTIVE on N' while
-    pass A's join on N was in flight; A loses and its undo fails, and its key-based
-    owed write takes B's row onto N (the port is in both numbers, one row names one).
-    No row names N' then. Here, with N' still ACTIVE, the reservation not frozen, and
-    the removal succeeding, the row converges: the retry removes the port from N, the
-    row becomes a pending join, and the next retry re-allocates it onto N' and adds it
-    there again. It does not converge when N' is released meanwhile, when the
-    reservation freezes first, or when the removal fails up to the attempts cap."""
+async def test_a_failed_undo_written_by_key_leaves_a_concurrent_active_row_and_owes_its_own():
+    """Pass B recorded this reservation's port ACTIVE on N' while pass A's join on N was
+    in flight; A loses and its undo fails. Since #2132 A's key-based owed write never
+    takes B's ACTIVE row (a release failure that names N takes only the port's row on N
+    or a pending join): B's row stays ACTIVE on N', and the owed removal is recorded on
+    a fresh row on N. The retry removes the port from N and releases that row (the port's
+    join is tracked by B's row, so it does not become a pending join), and drives
+    nothing for N'. Before, the owed write moved B's row onto N, and no row named N'."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 
     va = await _seed_alloc()
@@ -2255,8 +2254,15 @@ async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_co
     b_row = await _seed_l2_active("0/0/1", fresh)
     execute_fn, _calls = _vlan_recorder_failing("remove_from_vlan")
     await _first_join(va, execute_fn)
-    row = await _l2_row(b_row)
-    assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+    b = await _l2_row(b_row)
+    assert (b.status, b.intended, b.vlan_assignment_id, b.last_error) == (
+        "ACTIVE",
+        "ACTIVE",
+        fresh,
+        None,
+    )
+    (owed,) = [r for r in await _own_rows() if r.id != b_row]
+    assert (owed.status, owed.intended, owed.vlan_assignment_id, owed.last_error) == (
         "FAILED",
         "RELEASED",
         va,
@@ -2267,16 +2273,14 @@ async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_co
     with _patches(execute_fn) as up:
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 100)]
+    assert (await _l2_row(owed.id)).status == "RELEASED"
 
     execute_fn, calls = _vlan_recorder()
-    with (
-        _patches(execute_fn) as up,
-        patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
-    ):
+    with _patches(execute_fn) as up:
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
-    assert _membership_ops(calls) == [("add_to_vlan", "0/0/1", 300)]
-    (row,) = await _own_rows()
-    assert (row.id, row.status, row.vlan_assignment_id) == (b_row, "ACTIVE", fresh)
+    assert _membership_ops(calls) == []
+    live = [r for r in await _own_rows() if r.status != "RELEASED"]
+    assert [(r.id, r.status, r.vlan_assignment_id) for r in live] == [(b_row, "ACTIVE", fresh)]
 
 
 @pytest.mark.parametrize("reason", ["owed_undo", "frozen_join", "plain"])
@@ -2284,10 +2288,13 @@ async def test_a_frozen_join_never_moves_a_row_parked_for_a_landed_add_off_its_n
     reason, caplog
 ):
     """A join on N' recorded after the reservation froze, over this reservation's row
-    on N: the frozen park leaves a row parked for an add known to have landed on N (a
-    lost join's owed removal, or an earlier frozen join; no other row would clean the
-    port out of N) and logs that N' is not recorded; a plain failed leave is parked on
-    N' as before (its own pending removal from N is lost, listed in Open defects)."""
+    on N that owes a removal from N: a row parked for an add known to have landed on N
+    (a lost join's owed removal, or an earlier frozen join) and, since #2132, a plain
+    failed leave are each left as they are, still owing the removal from N, and the
+    join parks a row of its own on N' (FROZEN_JOIN_PENDING_REMOVAL), so nothing is
+    undone and no `l2_frozen_join_left_owed_row` line is logged. Before #2132 a landed
+    add's row was left while N' was undone, and a plain failed leave was moved onto N',
+    its removal from N lost."""
     import logging
 
     from app.services.l2_membership_service import (
@@ -2312,24 +2319,21 @@ async def test_a_frozen_join_never_moves_a_row_parked_for_a_landed_add_off_its_n
     lines = [
         r for r in caplog.records if getattr(r, "action", None) == "l2_frozen_join_left_owed_row"
     ]
-    assert returned.id == rid
-    if reason != "plain":
-        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
-            "FAILED",
-            "RELEASED",
-            released,
-            err,
-        )
-        assert row.attempts == 2
-        assert len(lines) == 1 and lines[0].vlan_assignment_id == str(fresh)
-    else:
-        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
-            "FAILED",
-            "RELEASED",
-            fresh,
-            FROZEN_JOIN_PENDING_REMOVAL,
-        )
-        assert lines == []
+    assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+        "FAILED",
+        "RELEASED",
+        released,
+        err,
+    )
+    assert row.attempts == 2
+    assert lines == []
+    assert returned.id != rid
+    assert (returned.status, returned.intended, returned.vlan_assignment_id) == (
+        "FAILED",
+        "RELEASED",
+        fresh,
+    )
+    assert returned.last_error == FROZEN_JOIN_PENDING_REMOVAL
 
 
 async def test_a_frozen_join_left_off_an_owed_row_still_parks_a_frozen_holder():
@@ -2382,12 +2386,15 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
     planned_from,
 ):
     """A pass plans the removal of the port from N1 (the retry, from the copy it
-    loaded; or the reconcile, from its delta). Before it drives, another writer moves
-    the row to owe a lost join's removal from N2: the key-based owed write over a plain
-    failed leave, or, inside #1413's own flow, the other channel settling the owed row
-    on N1 into a pending join whose re-allocated join then lost on N2. The removal of
-    N1 succeeds; the row is neither settled into a pending join nor released, and still
-    owes N2. The next pass removes the port from N2 and then settles it."""
+    loaded; or the reconcile, from its delta). Before it drives, another writer records
+    a lost join's owed removal from N2. Inside #1413's own flow (the other channel
+    settled the owed row on N1 into a pending join, whose re-allocated join then lost
+    on N2) that write moves the pending join onto N2: the removal of N1 succeeds, the
+    row is neither settled into a pending join nor released, and still owes N2. Over a
+    plain failed leave, since #2132 the owed write records a row of its own on N2 and
+    the leave keeps N1: the removal of N1 releases the leave, and the row on N2 is left
+    owing. Either way the next pass removes the port from N2 and settles the row that
+    owes it into a pending join."""
     from app.services.l2_membership_service import (
         JOIN_LOST_ALLOCATION_RELEASED,
         JOIN_UNDO_PENDING_REMOVAL,
@@ -2436,7 +2443,12 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
                 [loaded], _db_session_factory(), claims=WiringRowClaims(), ctx=up.reader.fresh()
             )
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 1402)]
-    row = await _l2_row(rid)
+    owing = rid
+    if planned_from != "owed_undo":
+        leave = await _l2_row(rid)
+        assert (leave.status, leave.vlan_assignment_id) == ("RELEASED", n1)
+        (owing,) = [r.id for r in await _own_rows() if r.status != "RELEASED"]
+    row = await _l2_row(owing)
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
         "FAILED",
         "RELEASED",
@@ -2446,13 +2458,13 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
 
     # The claim the lost settle left is let lapse; the next pass drives N2.
     async with TestSessionLocal() as s:
-        (await s.get(L2PortAssignment, rid)).claimed_until = None
+        (await s.get(L2PortAssignment, owing)).claimed_until = None
         await s.commit()
     execute_fn, calls = _vlan_recorder()
     with _patches(execute_fn) as up:
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 2222)]
-    row = await _l2_row(rid)
+    row = await _l2_row(owing)
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
         "FAILED",
         "ACTIVE",
@@ -2747,9 +2759,10 @@ def _row_moves_after_read(change):
 
 
 async def test_a_frozen_park_never_rewrites_a_row_released_since_it_was_read():
-    """The row is released after the park read it: the park's UPDATE (which requires
-    FAILED) matches nothing, the RELEASED row is left as it is, and a fresh row records
-    this join's allocation for the release channel."""
+    """The row (a pending join, which the park may take) is released after the park
+    read it: the park's UPDATE (which requires FAILED) matches nothing, the RELEASED row
+    is left as it is, and a fresh row records this join's allocation for the release
+    channel."""
     from datetime import datetime, timezone
 
     from app.services.l2_membership_service import (
@@ -2758,7 +2771,7 @@ async def test_a_frozen_park_never_rewrites_a_row_released_since_it_was_read():
     )
 
     n1 = await _released_alloc_with(1402)
-    rid = await _seed_l2_failed("0/0/1", "RELEASED", n1, attempts=1, err="boom")
+    rid = await _seed_l2_failed("0/0/1", "ACTIVE", n1, attempts=1, err="boom")
     fresh = await _seed_alloc(vlan_id=300)
     await _seed_state(frozen=True)
 
@@ -2782,16 +2795,17 @@ async def test_a_frozen_park_never_rewrites_a_row_released_since_it_was_read():
 
 
 async def test_a_frozen_park_leaves_a_row_recorded_active_since_and_undoes_its_add(caplog):
-    """Another pass recorded the row ACTIVE on another allocation after the park read
-    it: the row is left ACTIVE (never a second live row for the key), the left line is
-    logged, and this join's add is undone at once."""
+    """Another pass recorded the row (a pending join, which the park may take) ACTIVE
+    on another allocation after the park read it: the row is left ACTIVE (never a
+    second live row for the key), the left line is logged, and this join's add is
+    undone at once."""
     import logging
 
     from app.services.l2_membership_service import record_l2_membership_active
 
     n1 = await _released_alloc_with(1402)
     other = await _seed_alloc(vlan_id=500)
-    rid = await _seed_l2_failed("0/0/1", "RELEASED", n1, attempts=1, err="boom")
+    rid = await _seed_l2_failed("0/0/1", "ACTIVE", n1, attempts=1, err="boom")
     fresh = await _seed_alloc(vlan_id=300)
     await _seed_state(frozen=True)
 
@@ -2815,9 +2829,12 @@ async def test_a_frozen_park_leaves_a_row_recorded_active_since_and_undoes_its_a
 @pytest.mark.parametrize("undo", ["removed", "failed", "held_live", "plain_row_parked"])
 async def test_a_frozen_join_left_off_an_owed_row_is_undone_at_once(undo, caplog):
     """Through the apply: a frozen reservation's join on N' lands on a port whose row
-    owes the removal from N. The row stays on N, and N''s add is undone in the same
-    switch session: removed, or, when that removal fails, logged with a fixed action;
-    no removal when a live membership holds N''s number on the port."""
+    on N' itself owes the removal of a lost join's add from N'. The row stays as it is,
+    and N''s add is undone in the same switch session: removed, or, when that removal
+    fails, logged with a fixed action; no removal when a live membership holds N''s
+    number on the port. A plain failed leave on another allocation N is left as it is
+    and the join parks a row of its own on N', with no undo (#2132; such a row on
+    another allocation, of any reason, is never the park's row)."""
     import logging
 
     from app.services.l2_membership_service import (
@@ -2827,11 +2844,11 @@ async def test_a_frozen_join_left_off_an_owed_row_is_undone_at_once(undo, caplog
     from app.services.nats_consumer import _apply_one_vlan_action
 
     released, _ = await _seed_released_alloc()
+    fresh = await _seed_alloc(vlan_id=300)
     if undo == "plain_row_parked":
         rid = await _seed_l2_failed("0/0/1", "RELEASED", released, attempts=1, err="boom")
     else:
-        rid = await _owed_row(released)
-    fresh = await _seed_alloc(vlan_id=300)
+        rid = await _owed_row(fresh)
     await _seed_state(frozen=True)
     if undo == "held_live":
         async with TestSessionLocal() as s:
@@ -2875,18 +2892,25 @@ async def test_a_frozen_join_left_off_an_owed_row_is_undone_at_once(undo, caplog
     assert _membership_ops(calls) == expected
     row = await _l2_row(rid)
     if undo == "plain_row_parked":
-        # A row that owes nothing is parked on N' for the release channel, with no undo.
-        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
-            "FAILED",
-            "RELEASED",
-            fresh,
-            FROZEN_JOIN_PENDING_REMOVAL,
-        )
-    else:
+        # The leave keeps N; the join is parked on N' on its own row, with no undo.
         assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
             "FAILED",
             "RELEASED",
             released,
+            "boom",
+        )
+        (parked,) = [r for r in await _own_rows() if r.id != rid]
+        assert (parked.status, parked.intended, parked.vlan_assignment_id) == (
+            "FAILED",
+            "RELEASED",
+            fresh,
+        )
+        assert parked.last_error == FROZEN_JOIN_PENDING_REMOVAL
+    else:
+        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+            "FAILED",
+            "RELEASED",
+            fresh,
             JOIN_UNDO_PENDING_REMOVAL,
         )
     failed_lines = [
@@ -3089,7 +3113,9 @@ async def test_a_key_based_build_failure_leaves_a_landed_add_or_active_row_as_it
     parked for an add that landed on its number (a lost join's owed removal, or a
     frozen join) or over an ACTIVE row writes nothing: the row keeps its number,
     reason, intent, and attempts. Both returns end the transaction, so the row lock the
-    key read took is not held past the call."""
+    key read took is not held past the call. The parked row is on the failure's own
+    allocation: since #2132 one on another allocation is never the key path's row, and
+    the failure records a row of its own (test_l2_owed_removal_keeps_its_row.py)."""
     from app.services.l2_membership_service import (
         FROZEN_JOIN_PENDING_REMOVAL,
         JOIN_UNDO_PENDING_REMOVAL,
@@ -3102,7 +3128,7 @@ async def test_a_key_based_build_failure_leaves_a_landed_add_or_active_row_as_it
         rid = await _seed_l2_active("0/0/1", fresh)
     else:
         err = JOIN_UNDO_PENDING_REMOVAL if row_kind == "owed_undo" else FROZEN_JOIN_PENDING_REMOVAL
-        rid = await _seed_l2_failed("0/0/1", "RELEASED", released, attempts=2, err=err)
+        rid = await _seed_l2_failed("0/0/1", "RELEASED", fresh, attempts=2, err=err)
     await _seed_state(frozen=frozen)
     before = await _l2_row(rid)
     async with TestSessionLocal() as s:
@@ -3133,9 +3159,10 @@ async def test_a_frozen_joins_undo_ended_by_an_exception_is_logged_and_raised(ex
     exc = {"RuntimeError": RuntimeError("secret text"), "CancelledError": asyncio.CancelledError()}[
         exc_type
     ]
-    released, _ = await _seed_released_alloc()
-    rid = await _owed_row(released)
+    # The owed row is on the join's own allocation: since #2132 one on another
+    # allocation is never the frozen park's row, so nothing would be undone.
     fresh = await _seed_alloc(vlan_id=300)
+    rid = await _owed_row(fresh)
     await _seed_state(frozen=True)
     caplog.set_level(logging.WARNING, logger="app.services.l2_membership_service")
     undo = AsyncMock(side_effect=exc)
@@ -3147,7 +3174,7 @@ async def test_a_frozen_joins_undo_ended_by_an_exception_is_logged_and_raised(ex
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
         "FAILED",
         "RELEASED",
-        released,
+        fresh,
         JOIN_UNDO_PENDING_REMOVAL,
     )
     lines = [
@@ -3159,10 +3186,11 @@ async def test_a_frozen_joins_undo_ended_by_an_exception_is_logged_and_raised(ex
 
 
 async def test_a_frozen_park_labels_a_row_by_its_state_as_re_read_not_as_first_read(caplog):
-    """The frozen park read this reservation's row as a plain failed leave; before its
-    UPDATE, a lost join's owed write moved it to owe a removal. The UPDATE misses, and
-    the re-read refreshes the copy the session already holds, so the line names the
-    row as owing (`l2_frozen_join_left_owed_row`), not as live."""
+    """The frozen park read this reservation's row on the join's own allocation as a
+    plain failed leave; before its UPDATE, a lost join's owed write moved it to owe a
+    removal. The UPDATE misses, and the re-read refreshes the copy the session already
+    holds, so the line names the row as owing (`l2_frozen_join_left_owed_row`), not as
+    live."""
     import logging
 
     from app.services.l2_membership_service import (
@@ -3170,9 +3198,8 @@ async def test_a_frozen_park_labels_a_row_by_its_state_as_re_read_not_as_first_r
         record_l2_membership_active,
     )
 
-    n1 = await _released_alloc_with(1402)
-    rid = await _seed_l2_failed("0/0/1", "RELEASED", n1, attempts=1, err="boom")
     fresh = await _seed_alloc(vlan_id=300)
+    rid = await _seed_l2_failed("0/0/1", "RELEASED", fresh, attempts=1, err="boom")
     await _seed_state(frozen=True)
 
     async def _owe(s, row):
@@ -3188,4 +3215,4 @@ async def test_a_frozen_park_labels_a_row_by_its_state_as_re_read_not_as_first_r
     assert "l2_frozen_join_left_owed_row" in actions
     assert "l2_frozen_join_left_live_row" not in actions
     row = await _l2_row(rid)
-    assert (row.vlan_assignment_id, row.last_error) == (n1, JOIN_UNDO_PENDING_REMOVAL)
+    assert (row.vlan_assignment_id, row.last_error) == (fresh, JOIN_UNDO_PENDING_REMOVAL)
