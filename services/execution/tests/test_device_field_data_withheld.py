@@ -27,6 +27,7 @@ older inventory sends, runs like false.
 import logging
 import uuid
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -236,6 +237,17 @@ async def test_a_route_drives_the_same_device_when_nothing_is_withheld(
     pipeline.run.assert_called()
 
 
+async def _claimed_health_row() -> None:
+    """The row a poll always has: the scheduler claims it before it fires the poll."""
+    async with TestSessionLocal() as session:
+        session.add(
+            DeviceHealthStatus(
+                device_id=uuid.UUID(DEVICE_ID), next_poll_at=datetime.now(timezone.utc)
+            )
+        )
+        await session.commit()
+
+
 async def _health_row() -> DeviceHealthStatus:
     async with TestSessionLocal() as session:
         return await session.get(DeviceHealthStatus, uuid.UUID(DEVICE_ID))
@@ -247,6 +259,7 @@ async def test_the_health_poll_records_a_withheld_device_unreachable_and_drives_
     """A refused device read is a failed poll (OPS-POLL-7's read-failure rule): the
     device is UNREACHABLE with one more consecutive failure and no run, never HEALTHY."""
     pipeline = _Pipeline(monkeypatch, _device(DEVICE_ID, "Management", WITHHELD))
+    await _claimed_health_row()
     await fire_poll(TestSessionLocal, uuid.UUID(DEVICE_ID), 60)
     pipeline.assert_not_reached()
     row = await _health_row()
@@ -257,6 +270,7 @@ async def test_the_health_poll_records_a_withheld_device_unreachable_and_drives_
 @pytest.mark.parametrize("flag", NOT_WITHHELD, ids=["false", "missing"])
 async def test_the_health_poll_drives_the_same_device_when_nothing_is_withheld(monkeypatch, flag):
     pipeline = _Pipeline(monkeypatch, _device(DEVICE_ID, "Management", flag))
+    await _claimed_health_row()
     await fire_poll(TestSessionLocal, uuid.UUID(DEVICE_ID), 60)
     pipeline.load.assert_awaited()
     row = await _health_row()
