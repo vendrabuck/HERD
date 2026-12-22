@@ -465,6 +465,18 @@ def _run_row(**overrides):
     return row
 
 
+# What the run list adds to `_run_row()` here, where no name read is answered and the
+# dispatcher is not told who is asking (AI-TOOL-17).
+_UNNAMED = {
+    "device_name": None,
+    "device_description": tools.UNNAMED_HOP_DESCRIPTION,
+    "driver_name": None,
+    "driver_description": tools.UNNAMED_DRIVER_DESCRIPTION,
+    "user_name": None,
+    "user_description": tools.UNNAMED_USER_DESCRIPTION,
+}
+
+
 async def _runs(body) -> dict:
     async with _listing_dispatcher("/runs", body) as d:
         result = await d.dispatch("list_executions_for_reservation", {})
@@ -534,7 +546,8 @@ async def test_run_list_without_credentials_is_returned_whole_and_marked_false()
     rows = [_run_row(output=json.dumps({"success": True, "applied": ["ip route 0.0.0.0/0 eth1"]}))]
     result = await _runs({"items": rows, "total": 1, "skip": 0, "limit": 20})
     body = json.loads(result["content"])
-    assert body == {"total": 1, "skip": 0, "limit": 20, "items": rows, "redacted": False}
+    items = [{**rows[0], **_UNNAMED}]
+    assert body == {"total": 1, "skip": 0, "limit": 20, "items": items, "redacted": False}
 
 
 async def test_run_list_leaves_out_a_row_it_cannot_mask():
@@ -542,7 +555,7 @@ async def test_run_list_leaves_out_a_row_it_cannot_mask():
     result = await _runs({"items": rows, "total": 2, "skip": 0, "limit": 20})
     assert CANARY not in result["content"]
     body = json.loads(result["content"])
-    assert body["items"] == [_run_row()]
+    assert body["items"] == [{**_run_row(), **_UNNAMED}]
     assert body["withheld"] == 1
     assert body["note"] == ITEMS_WITHHELD_NOTE
 
@@ -642,7 +655,8 @@ async def test_run_list_envelope_cannot_set_a_marker():
     }
     result = await _runs(body)
     answer = json.loads(result["content"])
-    assert answer == {"total": 1, "skip": 0, "limit": 20, "items": [_run_row()], "redacted": False}
+    items = [{**_run_row(), **_UNNAMED}]
+    assert answer == {"total": 1, "skip": 0, "limit": 20, "items": items, "redacted": False}
 
 
 async def test_withheld_version_markers_replace_the_stored_ones():
