@@ -16,6 +16,13 @@ save, and the recorded applied version never goes down.
   is refused the lock; two replicas' sweeps never reconcile one reservation at once.
   The pass holds the lock on a connection that is idle, outside any transaction.
 - Two concurrent stamps leave the higher version whatever their order (race 2).
+- A lost lock (issue #2115): with the pass's lock backend terminated mid-pass, the pass
+  stops at its next check (before L1, or before L2 when the loss lands inside L1's
+  drive) with no later layer and no stamp; a newer pass that entered after the
+  termination applies alone and the stale one undoes none of it. Both passes (the
+  consumer's and the sweep's) complete on a pool of 2 + 0 connections, with no pooled
+  connection held for either lock. The lock's own session ends with the pass, also
+  when its unlock raised on a live connection, so the next pass gets the lock.
 
 The overlap is staged with events (a fork read that waits), never timing.
 
@@ -35,6 +42,7 @@ Env contract identical to the other execution live-pg suites:
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 import weakref
 from contextlib import ExitStack, contextmanager
@@ -46,9 +54,13 @@ import pytest
 from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
-from app.services import nats_consumer
+from app.services import l1_assignment_service, nats_consumer
 from app.services.l1_assignment_service import stamp_last_applied
-from app.services.nats_consumer import WIRING_PASS_LOCK_PREFIX, handle_wiring_changed
+from app.services.nats_consumer import (
+    WIRING_PASS_LOCK_PREFIX,
+    WiringPassLockLost,
+    handle_wiring_changed,
+)
 from app.services.wiring_lag_sweep import LagSweepMemory, run_wiring_lag_sweep
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select, text
@@ -626,3 +638,339 @@ async def test_two_stamp_writers_leave_the_higher_version(sessions, row, first, 
         assert final.frozen is False
     finally:
         await _cleanup(sessions, [str(rid)])
+
+
+# --- a lost lock, a small pool, the lock session's end (issue #2115) -------------------
+
+# The backends holding the session lock on :key: session_lock_held's predicate
+# (herd_common.advisory_lock), for any backend rather than this one.
+_LOCK_HOLDER = """
+    SELECT l.pid
+    FROM pg_locks AS l, (SELECT hashtext(:key)::bigint AS k) AS h
+    WHERE l.locktype = 'advisory'
+      AND l.granted
+      AND l.objsubid = 1
+      AND l.classid::bigint = ((h.k >> 32) & 4294967295)
+      AND l.objid::bigint = (h.k & 4294967295)
+"""
+
+
+async def _lock_holders(maker, lab) -> list[int]:
+    async with maker() as s:
+        rows = await s.execute(text(_LOCK_HOLDER), {"key": f"{WIRING_PASS_LOCK_PREFIX}{lab.res}"})
+        return [pid for (pid,) in rows]
+
+
+async def _until_backend_gone(maker, pid):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + COORDINATION_TIMEOUT
+    while loop.time() < deadline:
+        async with maker() as s:
+            alive = (
+                await s.execute(
+                    text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"), {"pid": pid}
+                )
+            ).scalar_one()
+        if not alive:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"backend {pid} is still alive")
+
+
+async def _terminate_lock_backend(maker, lab) -> None:
+    [pid] = await _lock_holders(maker, lab)
+    async with maker() as s:
+        terminated = (
+            await s.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        ).scalar_one()
+    assert terminated
+    await _until_backend_gone(maker, pid)
+
+
+@contextmanager
+def _layer_spies(entered):
+    """Record entry into the pass's L2 and L3 layers and its stamp, then run them."""
+    real_l2 = nats_consumer._reconcile_l2_memberships
+    real_l3 = nats_consumer._reconcile_l3_adjacency
+    real_stamp = l1_assignment_service.stamp_last_applied
+
+    async def _l2(*args, **kwargs):
+        entered.append("l2")
+        return await real_l2(*args, **kwargs)
+
+    async def _l3(*args, **kwargs):
+        entered.append("l3")
+        return await real_l3(*args, **kwargs)
+
+    async def _stamp_spy(db, reservation_id, version):
+        entered.append(("stamp", str(reservation_id), version))
+        return await real_stamp(db, reservation_id, version)
+
+    with (
+        patch.object(nats_consumer, "_reconcile_l2_memberships", new=_l2),
+        patch.object(nats_consumer, "_reconcile_l3_adjacency", new=_l3),
+        patch.object(l1_assignment_service, "stamp_last_applied", new=_stamp_spy),
+    ):
+        yield
+
+
+def _gated_driver_stack(calls, switch, action, inside, release):
+    """Like _driver_stack, but the first `action` on `switch` signals `inside` and then
+    blocks its worker thread until `release` (bounded)."""
+
+    def _sandbox(driver_path, act, context, **kwargs):
+        device = context.get("HERD_device_id")
+        calls.append((device, act))
+        if device == switch and act == action and not inside.is_set():
+            inside.set()
+            assert release.wait(COORDINATION_TIMEOUT), "the test never released the drive"
+        return SUCCESS
+
+    stack = ExitStack()
+    stack.enter_context(
+        patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/d"))
+    )
+    stack.enter_context(
+        patch("app.services.driver_sandbox.execute_driver_method", side_effect=_sandbox)
+    )
+    return stack
+
+
+async def test_a_pass_whose_lock_backend_is_terminated_before_l1_drives_nothing(sessions):
+    """Replica A's carried pass of version 2 (release e2) reads its fork; while it waits
+    there, its lock backend is terminated. Replica B's heal of version 3 (cabling now
+    keeps e2 and adds e3) enters at once, applies alone, and stamps 3. A then finds its
+    lock gone at the L1 check: it drives nothing, enters no later layer, stamps nothing,
+    so e2 stays live. Without the check, A released e2 under B's newer build."""
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        before_foreign = await _rows(sessions, [lab.res, foreign.res], own=False)
+        held = _HeldRead(lab.kept)
+        layers: list = []
+        calls.clear()
+        with _driver_stack(calls), _layer_spies(layers):
+            stale = asyncio.create_task(
+                handle_wiring_changed(
+                    {
+                        "reservation_id": lab.res,
+                        "fork_version": 2,
+                        "released": lab.removed,
+                        "built": [],
+                    },
+                    _factory(sessions),
+                    reader=lab.reader(held),
+                )
+            )
+            await asyncio.wait_for(held.entered.wait(), COORDINATION_TIMEOUT)
+            await _terminate_lock_backend(sessions, lab)
+            with _as_another_replica():
+                newer = await asyncio.wait_for(
+                    handle_wiring_changed(
+                        {"reservation_id": lab.res, "fork_version": 3},
+                        _factory(sessions),
+                        reader=lab.reader(always([*lab.kept, *lab.removed, *lab.added])),
+                    ),
+                    COORDINATION_TIMEOUT,
+                )
+            assert newer == "applied" and not stale.done(), "B ran while A still waited"
+            newer_calls, newer_layers = list(calls), list(layers)
+            held.release.set()
+            with pytest.raises(WiringPassLockLost, match="^l1$"):
+                await asyncio.wait_for(stale, COORDINATION_TIMEOUT)
+
+        assert newer_layers == ["l2", "l3", ("stamp", lab.res, 3)]
+        assert layers == newer_layers, "A entered no layer and stamped nothing"
+        assert calls == newer_calls, "A made no driver call"
+        assert [d for d, a in calls if a == "disconnect_ports"] == []
+        assert [d for d, a in calls if a == "connect_ports"] == [lab.sw_c]
+        assert await _stamp(sessions, lab) == 3
+        assert await _live_by_switch(sessions, lab) == sorted(
+            [(lab.sw, "ACTIVE"), (lab.sw_b, "ACTIVE"), (lab.sw_c, "ACTIVE")]
+        ), "B's version 3 stands: e2 kept, e3 built"
+        assert await _lock_holders(sessions, lab) == []
+        assert await _rows(sessions, [lab.res, foreign.res], own=False) == before_foreign
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def test_a_pass_whose_lock_backend_is_terminated_inside_l1_stops_before_l2(sessions):
+    """The loss lands while A's L1 drive is in flight (the window no check closes): the
+    L1 layer it is in finishes, then the check before L2 stops the pass, with no L2 or L3
+    entered and no stamp. The redelivery, a pass entering after the termination, then
+    applies alone and stamps 2."""
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        before_foreign = await _rows(sessions, [lab.res, foreign.res], own=False)
+        inside, release = threading.Event(), threading.Event()
+        layers: list = []
+        event = {
+            "reservation_id": lab.res,
+            "fork_version": 2,
+            "released": lab.removed,
+            "built": lab.added,
+        }
+        calls.clear()
+        with (
+            _gated_driver_stack(calls, lab.sw_b, "disconnect_ports", inside, release),
+            _layer_spies(layers),
+        ):
+            stale = asyncio.create_task(
+                handle_wiring_changed(
+                    event,
+                    _factory(sessions),
+                    reader=lab.reader(always([*lab.kept, *lab.added])),
+                )
+            )
+            assert await asyncio.to_thread(inside.wait, COORDINATION_TIMEOUT)
+            await _terminate_lock_backend(sessions, lab)
+            release.set()
+            with pytest.raises(WiringPassLockLost, match="^l2$"):
+                await asyncio.wait_for(stale, COORDINATION_TIMEOUT)
+            assert layers == [], "no L2, no L3, no stamp after the loss"
+            assert await _stamp(sessions, lab) == 1
+            assert await _live_by_switch(sessions, lab) == sorted(
+                [(lab.sw, "ACTIVE"), (lab.sw_b, "RELEASED"), (lab.sw_c, "ACTIVE")]
+            ), "the L1 layer in flight when the lock went finished"
+            assert await _lock_holders(sessions, lab) == []
+            stale_calls = list(calls)
+
+            redelivered = await asyncio.wait_for(
+                handle_wiring_changed(
+                    event,
+                    _factory(sessions),
+                    reader=lab.reader(always([*lab.kept, *lab.added])),
+                ),
+                COORDINATION_TIMEOUT,
+            )
+
+        assert redelivered == "applied"
+        assert layers == ["l2", "l3", ("stamp", lab.res, 2)]
+        assert [d for d, a in stale_calls if a == "disconnect_ports"] == [lab.sw_b]
+        assert [d for d, a in stale_calls if a == "connect_ports"] == [lab.sw_c]
+        assert [a for _d, a in calls[len(stale_calls) :] if a.endswith("_ports")] == [], (
+            "the redelivery found the build and release recorded and drove nothing again"
+        )
+        assert await _stamp(sessions, lab) == 2
+        assert await _rows(sessions, [lab.res, foreign.res], own=False) == before_foreign
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def test_the_consumers_and_the_sweeps_passes_complete_on_a_two_connection_pool(
+    sessions,
+):
+    """DB_POOL_SIZE=2, DB_MAX_OVERFLOW=0: the consumer's pass of one reservation and the
+    sweep's pass of another both hold their pass locks at once, and neither holds a
+    pooled connection for it, so both read, drive, and stamp. With the lock on a pooled
+    connection each held one of the two and waited for the other until the pool timed
+    out."""
+    calls: list[tuple[str, str]] = []
+    lab, other = await _two_labs_wired(sessions, calls)
+    small = create_async_engine(
+        PG_DSN,
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=5,
+        connect_args={"server_settings": {"search_path": EXECUTION_SCHEMA, "lock_timeout": "5s"}},
+    )
+    small_maker = async_sessionmaker(small, expire_on_commit=False)
+    try:
+        consumer_read, sweep_read = _HeldRead(lab.kept), _HeldRead(other.kept)
+        calls.clear()
+        with _driver_stack(calls):
+            consumer = asyncio.create_task(
+                handle_wiring_changed(
+                    {"reservation_id": lab.res, "fork_version": 2},
+                    _factory(small_maker),
+                    reader=lab.reader(consumer_read),
+                )
+            )
+            await asyncio.wait_for(consumer_read.entered.wait(), COORDINATION_TIMEOUT)
+            sweep = asyncio.create_task(
+                run_wiring_lag_sweep(
+                    _factory(small_maker),
+                    client=_upstream([_entry(other, 2)], []),
+                    reader=other.reader(sweep_read),
+                    memory=LagSweepMemory(),
+                )
+            )
+            await asyncio.wait_for(sweep_read.entered.wait(), COORDINATION_TIMEOUT)
+            assert len(await _lock_holders(sessions, lab)) == 1
+            assert len(await _lock_holders(sessions, other)) == 1
+            assert small.pool.checkedout() == 0, "no pooled connection is held for a lock"
+            consumer_read.release.set()
+            sweep_read.release.set()
+            outcome = await asyncio.wait_for(consumer, COORDINATION_TIMEOUT)
+            stats = await asyncio.wait_for(sweep, COORDINATION_TIMEOUT)
+
+        assert (outcome, stats["reconciled"], stats["failed"]) == ("applied", 1, 0)
+        assert await _stamp(sessions, lab) == 2 and await _stamp(sessions, other) == 2
+        assert sorted(d for d, a in calls if a == "disconnect_ports") == sorted(
+            [lab.sw_b, other.sw_b]
+        )
+        assert small.pool.checkedout() == 0
+    finally:
+        await small.dispose()
+        await _cleanup(sessions, [lab.res, other.res])
+
+
+async def test_a_pass_ends_its_lock_session_when_it_ends(sessions):
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        held = _HeldRead(lab.kept)
+        with _driver_stack(calls):
+            task = asyncio.create_task(
+                handle_wiring_changed(
+                    {"reservation_id": lab.res, "fork_version": 2},
+                    _factory(sessions),
+                    reader=lab.reader(held),
+                )
+            )
+            await asyncio.wait_for(held.entered.wait(), COORDINATION_TIMEOUT)
+            [pid] = await _lock_holders(sessions, lab)
+            held.release.set()
+            assert await asyncio.wait_for(task, COORDINATION_TIMEOUT) == "applied"
+        await _until_backend_gone(sessions, pid)
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])
+
+
+async def test_an_unlock_that_raises_on_a_live_connection_still_frees_the_lock(sessions):
+    """The unlock raises with the connection alive, so the lock is still held on it; the
+    slot then invalidates the connection, which ends its session, and the next pass of
+    the reservation from the same pool gets the lock at once."""
+    calls: list[tuple[str, str]] = []
+    lab, foreign = await _two_labs_wired(sessions, calls)
+    try:
+        holders: list[list[int]] = []
+
+        async def _unlock_fails(conn, key):
+            holders.append(await _lock_holders(sessions, lab))
+            raise RuntimeError("unlock interrupted")
+
+        with _driver_stack(calls):
+            with patch.object(nats_consumer, "session_unlock", new=_unlock_fails):
+                with pytest.raises(RuntimeError, match="unlock interrupted"):
+                    await handle_wiring_changed(
+                        {"reservation_id": lab.res, "fork_version": 2},
+                        _factory(sessions),
+                        reader=lab.reader(always(lab.kept)),
+                    )
+            assert len(holders) == 1 and len(holders[0]) == 1, "the lock was held at unlock"
+            await _until_backend_gone(sessions, holders[0][0])
+            outcome = await asyncio.wait_for(
+                handle_wiring_changed(
+                    {"reservation_id": lab.res, "fork_version": 3},
+                    _factory(sessions),
+                    reader=lab.reader(always([*lab.kept, *lab.added])),
+                ),
+                COORDINATION_TIMEOUT,
+            )
+        assert outcome == "applied"
+        assert await _stamp(sessions, lab) == 3
+        assert await _lock_holders(sessions, lab) == []
+    finally:
+        await _cleanup(sessions, [lab.res, foreign.res])

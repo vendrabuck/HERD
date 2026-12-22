@@ -37,9 +37,17 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from unittest.mock import patch
 
 import pytest
-from herd_common.advisory_lock import session_lock, session_try_lock, session_unlock, xact_lock
+from herd_common.advisory_lock import (
+    dedicated_connection,
+    session_lock,
+    session_lock_held,
+    session_try_lock,
+    session_unlock,
+    xact_lock,
+)
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -201,3 +209,166 @@ async def test_xact_lock_acquires_inside_a_transaction_and_releases_on_commit(pg
         )
         assert result.scalar_one() is True
         await other.rollback()
+
+
+# ---------------------------------------------------------------------------
+# session_lock_held (issue #2115): this backend, this key, granted.
+# ---------------------------------------------------------------------------
+
+
+async def _keys_by_hash_sign(engine) -> dict[str, str]:
+    """One key whose hashtext() is negative and one whose is positive: pg_locks shows
+    the widened bigint's high half in classid, all ones for a negative hash."""
+    found: dict[str, str] = {}
+    async with engine.connect() as conn:
+        for i in range(200):
+            key = f"herd-test-held-{uuid.uuid4()}-{i}"
+            sign = (
+                "negative"
+                if await conn.scalar(text("SELECT hashtext(:k) < 0"), {"k": key})
+                else "positive"
+            )
+            found.setdefault(sign, key)
+            if len(found) == 2:
+                return found
+    raise AssertionError("no key of each hash sign in 200 tries")
+
+
+@pytest.mark.parametrize("sign", ["negative", "positive"])
+async def test_session_lock_held_follows_the_lock_on_this_backend_only(pg_engine, sign):
+    key = (await _keys_by_hash_sign(pg_engine))[sign]
+    async with pg_engine.connect() as holder, pg_engine.connect() as other:
+        assert await session_lock_held(holder, key) is False
+        await session_lock(holder, key)
+        await holder.commit()
+        assert await session_lock_held(holder, key) is True
+        assert await session_lock_held(holder, key + "-other") is False, "another key"
+        assert await session_lock_held(other, key) is False, "another backend holds it"
+        await session_unlock(holder, key)
+        await holder.commit()
+        assert await session_lock_held(holder, key) is False
+        assert await session_try_lock(other, key) is True
+        await other.commit()
+        assert await session_lock_held(other, key) is True
+        await session_unlock(other, key)
+        await other.commit()
+
+
+async def test_session_lock_held_raises_once_the_backend_is_terminated(pg_engine, lock_key):
+    async with pg_engine.connect() as holder:
+        await session_lock(holder, lock_key)
+        await holder.commit()
+        pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        async with pg_engine.connect() as admin:
+            assert await admin.scalar(text("SELECT pg_terminate_backend(:p)"), {"p": pid})
+            await admin.commit()
+        with pytest.raises(Exception):  # noqa: B017 - whatever the driver raises
+            await session_lock_held(holder, lock_key)
+        await holder.invalidate()
+    async with pg_engine.connect() as other:
+        assert await session_try_lock(other, lock_key) is True, "Postgres released it"
+        await other.commit()
+        await session_unlock(other, lock_key)
+        await other.commit()
+
+
+# ---------------------------------------------------------------------------
+# dedicated_connection (issue #2115): outside the pool, AUTOCOMMIT, ended at exit.
+# ---------------------------------------------------------------------------
+
+COORDINATION_TIMEOUT = 10
+
+
+async def _backend_alive(engine, pid: int) -> bool:
+    async with engine.connect() as probe:
+        return bool(
+            await probe.scalar(
+                text("SELECT count(*) FROM pg_stat_activity WHERE pid = :p"), {"p": pid}
+            )
+        )
+
+
+async def _until_backend_gone(engine, pid: int) -> None:
+    """Postgres ends a session after its client goes; bounded, fails when it expires."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + COORDINATION_TIMEOUT
+    while loop.time() < deadline:
+        if not await _backend_alive(engine, pid):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"backend {pid} is still alive")
+
+
+async def _lock_is_free(engine, key: str) -> bool:
+    async with engine.connect() as probe:
+        free = await session_try_lock(probe, key)
+        await probe.commit()
+        if free:
+            await session_unlock(probe, key)
+            await probe.commit()
+        return free
+
+
+@pytest.fixture
+async def pooled_engine():
+    engine = create_async_engine(PG_DSN, pool_size=1, max_overflow=0, pool_timeout=5)
+    yield engine
+    await engine.dispose()
+
+
+async def test_a_dedicated_connection_takes_no_pool_slot_and_holds_no_transaction(
+    pooled_engine, lock_key
+):
+    async with dedicated_connection(pooled_engine) as conn:
+        await session_lock(conn, lock_key)
+        pid = await conn.scalar(text("SELECT pg_backend_pid()"))
+        assert pooled_engine.pool.checkedout() == 0, "the pool's only slot stays free"
+        async with pooled_engine.connect() as pooled:
+            assert await pooled.scalar(text("SELECT pg_backend_pid()")) != pid
+            state = await pooled.scalar(
+                text("SELECT state FROM pg_stat_activity WHERE pid = :p"), {"p": pid}
+            )
+            assert state == "idle", "AUTOCOMMIT: no transaction stays open after the lock"
+        assert await session_lock_held(conn, lock_key) is True
+        await session_unlock(conn, lock_key)
+
+
+async def test_a_dedicated_connection_is_closed_when_its_block_ends(pooled_engine, lock_key):
+    async with dedicated_connection(pooled_engine) as conn:
+        pid = await conn.scalar(text("SELECT pg_backend_pid()"))
+        await session_lock(conn, lock_key)
+    await _until_backend_gone(pooled_engine, pid)
+    assert await _lock_is_free(pooled_engine, lock_key), "closing it ended the session lock"
+
+
+async def test_a_block_that_raises_ends_the_session_and_its_lock(pooled_engine, lock_key):
+    with pytest.raises(RuntimeError, match="the pass failed"):
+        async with dedicated_connection(pooled_engine) as conn:
+            pid = await conn.scalar(text("SELECT pg_backend_pid()"))
+            await session_lock(conn, lock_key)
+            raise RuntimeError("the pass failed")
+    await _until_backend_gone(pooled_engine, pid)
+    assert await _lock_is_free(pooled_engine, lock_key)
+
+
+async def test_a_close_that_raises_is_followed_by_an_invalidate_that_ends_the_session(
+    pooled_engine, lock_key
+):
+    """The invalidate is the only thing that ends the session here: the close raises
+    (as a cancellation arriving during it would) every time it is called."""
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    async def _close_fails(self):
+        raise RuntimeError("close interrupted")
+
+    closing = patch.object(AsyncConnection, "close", _close_fails)
+    try:
+        with pytest.raises(RuntimeError, match="close interrupted"):
+            async with dedicated_connection(pooled_engine) as conn:
+                pid = await conn.scalar(text("SELECT pg_backend_pid()"))
+                await session_lock(conn, lock_key)
+                closing.start()
+    finally:
+        closing.stop()
+    await _until_backend_gone(pooled_engine, pid)
+    assert await _lock_is_free(pooled_engine, lock_key)
