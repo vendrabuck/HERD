@@ -16,16 +16,20 @@ asserted unchanged:
     RELEASED and a later reservation preferring the number is assigned it.
   - A's own re-add after the failed leave finds N1 still ACTIVE (find_or_assign_allocation)
     and its join records the owed row ACTIVE on N1 again: one row, one allocation.
+  - A's re-add fails, so the owed row becomes a pending join on N1, and another port's
+    removal from N1 then succeeds: the four sequences of _held_allocation_stage.py,
+    through the real reconcile, retry tick, teardown, and picker. N1 stays ACTIVE and its
+    number is not assigned until the port is joined or removed.
   - The state an earlier release left (N1 already RELEASED, A's row still owing the
     removal): B is still assigned another number, from the picker alone.
   - The same with N1 listing no switch any more and its stored fabric id stale: the
     owing row's own switch puts the number in B's reach.
-  - The race between the release's UPDATE and a failure write that leaves a row owing a
-    removal on N1 (a release-direction failure by key over a pending join, which the
-    per-pass check does not count): the failure committed before the UPDATE's
-    statement keeps N1 ACTIVE, since the guard is in that UPDATE's WHERE; the release
-    committed first leaves N1 RELEASED with the row owing on it, and B is still
-    assigned another number. Either order satisfies the invariant.
+  - The race between the release's UPDATE and a failure write that first names N1 (a
+    release-direction failure by key with no row of the port yet, the shape of a lost
+    join's owed write): the failure committed before the UPDATE's statement keeps N1
+    ACTIVE, since the guard is in that UPDATE's WHERE; the release committed first
+    leaves N1 RELEASED with the row owing on it, and B is still assigned another
+    number. Either order satisfies the invariant.
   - The same failure committed while the release, on a second connection, is seen
     waiting in pg_stat_activity on N1's row lock: N1 stays ACTIVE.
   - A failed leave of an ACTIVE member still uncommitted while the release runs: the
@@ -36,7 +40,8 @@ Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch
 of its own, created and committed for the test and dropped after, whose tables are built
 from the models; in the gate's `_gate-pg-live-tests` phase the suite writes nothing to
 the gate's execution schema (its only statements there are the scratch schemas' CREATE
-and DROP and the schema check). No retry channel runs here, so no foreign row is driven.
+and DROP and the schema check). The retry tick runs here, on the scratch schema alone, and
+the foreign row that owes a removal is at the attempts cap, so no foreign row is driven.
 
 Env contract identical to the other execution live-pg suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
@@ -68,6 +73,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
 
+from tests._held_allocation_stage import SEQUENCES, HeldStage
 from tests._upstream_stub import StubUpstreamReader
 
 _PG = pg_live_target()
@@ -85,6 +91,8 @@ def _fail_when_pg_live_cannot_run():
 EXECUTION_SCHEMA = "execution"
 PORT = "0/0/1"
 HELD_VLAN = 2201
+# The retry tick selects no row with this many attempts, whatever the configured cap.
+ABOVE_THE_CAP = 1_000_000
 
 
 def _engine(schema: str, app_name: str | None = None):
@@ -153,7 +161,9 @@ class _Ledger:
             await s.commit()
             return va.id
 
-    async def row(self, va, *, status="ACTIVE", intended="ACTIVE", res=None, far=False, port=PORT):
+    async def row(
+        self, va, *, status="ACTIVE", intended="ACTIVE", res=None, far=False, port=PORT, attempts=2
+    ):
         async with self.sf() as s:
             row = L2PortAssignment(
                 reservation_id=res or self.a,
@@ -162,7 +172,7 @@ class _Ledger:
                 port=port,
                 status=status,
                 intended=intended,
-                attempts=0 if status == "ACTIVE" else 2,
+                attempts=0 if status == "ACTIVE" else attempts,
                 last_error=None if status == "ACTIVE" else "boom",
             )
             s.add(row)
@@ -177,7 +187,9 @@ class _Ledger:
         live = await self.alloc(HELD_VLAN + 40, res=c)
         await self.row(live, res=c, port="0/0/9")
         far = await self.alloc(HELD_VLAN + 41, res=c, status="RELEASED", far=True)
-        await self.row(far, res=c, status="FAILED", intended="RELEASED", far=True)
+        await self.row(
+            far, res=c, status="FAILED", intended="RELEASED", far=True, attempts=ABOVE_THE_CAP
+        )
         self.foreign_ids = {live, far}
         self.foreign_before = await self.foreign()
 
@@ -208,6 +220,15 @@ class _Ledger:
     async def get(self, row_id):
         async with self.sf() as s:
             return await s.get(L2PortAssignment, row_id, populate_existing=True)
+
+    async def rows_of_a(self) -> list[tuple]:
+        async with self.sf() as s:
+            rows = (
+                await s.execute(
+                    select(L2PortAssignment).where(L2PortAssignment.reservation_id == self.a)
+                )
+            ).scalars()
+            return [(r.status, r.intended, r.vlan_assignment_id) for r in rows]
 
     async def pick(self, res: uuid.UUID) -> tuple[uuid.UUID, int]:
         async with self.sf() as s:
@@ -306,6 +327,13 @@ async def test_the_reservation_s_own_re_add_finds_its_allocation_and_takes_its_r
         assert [(v.id, v.status) for v in mine] == [(n1, "ACTIVE")]
 
 
+@pytest.mark.parametrize("sequence", list(SEQUENCES))
+async def test_a_failed_re_add_keeps_the_number_until_the_port_is_removed_or_joined(
+    ledger, sequence
+):
+    await SEQUENCES[sequence](HeldStage(ledger.sf, HELD_VLAN))
+
+
 @pytest.mark.parametrize("unlisted", [False, True], ids=["listed", "unlisted"])
 async def test_a_number_an_earlier_release_left_under_an_owed_row_is_not_assigned(ledger, unlisted):
     n1 = await ledger.alloc(HELD_VLAN, status="RELEASED", unlisted=unlisted)
@@ -343,12 +371,11 @@ async def _release_with_a_failure_before_its_update(ledger, va) -> bool:
 
 @pytest.mark.parametrize("first", ["failure", "release"])
 async def test_the_release_and_a_failure_write_in_either_order_keep_the_invariant(ledger, first):
-    """Before: N1 ACTIVE, A's port a pending join on N1 (FAILED intended ACTIVE, which
-    does not hold N1 at the per-pass check). A release-direction failure by key naming N1
-    turns that row into an owed removal on N1. Whichever commits first, B, preferring
-    N1's number, is assigned another one while the row owes."""
+    """Before: N1 ACTIVE and no row of A names it (a FAILED one would hold it already). A
+    release-direction failure by key naming N1, as a lost join's owed write is, inserts a
+    row owing a removal on it. Whichever commits first, B, preferring N1's number, is
+    assigned another one while the row owes."""
     n1 = await ledger.alloc(HELD_VLAN)
-    rid = await ledger.row(n1, status="FAILED", intended="ACTIVE")
     if first == "failure":
         released = await _release_with_a_failure_before_its_update(ledger, n1)
         assert released is False
@@ -358,8 +385,7 @@ async def test_the_release_and_a_failure_write_in_either_order_keep_the_invarian
             assert await release_allocation_if_orphaned(s, n1) is True
         await ledger.failed_leave(n1)
         assert await ledger.status(n1) == "RELEASED"
-    row = await ledger.get(rid)
-    assert (row.status, row.intended, row.vlan_assignment_id) == ("FAILED", "RELEASED", n1)
+    assert await ledger.rows_of_a() == [("FAILED", "RELEASED", n1)]
 
     b = _reservation_preferring(HELD_VLAN)
     _b_va, b_vlan = await ledger.pick(b)
@@ -387,11 +413,10 @@ async def test_a_failure_committed_while_the_release_waits_on_the_row_lock_keeps
     ledger,
 ):
     """Another connection holds N1's row lock, so the release waits in its lock
-    statement. A's pending join on N1 turns into an owed removal and commits meanwhile.
-    The UPDATE that follows the wait takes its snapshot after that commit, so it matches
-    nothing: N1 stays ACTIVE and B is assigned another number."""
+    statement. A row owing a removal on N1, the first to name it, is inserted and commits
+    meanwhile. The UPDATE that follows the wait takes its snapshot after that commit, so
+    it matches nothing: N1 stays ACTIVE and B is assigned another number."""
     n1 = await ledger.alloc(HELD_VLAN)
-    await ledger.row(n1, status="FAILED", intended="ACTIVE")
     app_name = f"held-release-{uuid.uuid4().hex[:8]}"
     engine = _engine(ledger.schema_name, app_name)
 

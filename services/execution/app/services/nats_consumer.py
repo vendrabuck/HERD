@@ -3476,8 +3476,9 @@ async def _release_orphaned_allocations(
     *,
     reservation_wide: bool = False,
 ) -> None:
-    """Release each vlan_assignment left with zero ACTIVE memberships (Decision 4),
-    then undefine the freed VLAN on each switch it was defined on (issue #442).
+    """Release each vlan_assignment that no ACTIVE and no FAILED membership names
+    (Decision 4, WIRE-VLAN-4), then undefine the freed VLAN on each switch it was defined
+    on (issue #442).
 
     `reservation_wide` is passed only by _release_reservation_orphaned_allocations
     (issue #1497, ADR 0018 D11): the guarded release then also requires that
@@ -3490,12 +3491,12 @@ async def _release_orphaned_allocations(
 
     The release itself is a compare-and-swap (issue #1357) through
     vlan_service.release_allocation_if_orphaned: one guarded UPDATE that matches only
-    while the row is ACTIVE with no ACTIVE membership and no membership row owing a
-    removal from it (vlan_service.held_by_an_owed_removal, WIRE-VLAN-4). An allocation
-    such a row names when this pass reads it is kept with one INFO line, action
-    `vlan_release_held_for_owed_removal`, and no delete_vlan; it is released by the pass
-    that settles the row (the retry's removal, a supersession, the reservation-wide
-    check). Two callers can reach one
+    while the row is ACTIVE with no ACTIVE membership and no FAILED membership naming it
+    (vlan_service.named_by_a_failed_membership, WIRE-VLAN-4). An allocation such a row
+    names when this pass reads it is kept with one INFO line, action
+    `vlan_release_held_for_failed_row`, and no delete_vlan; it is released by the pass
+    that settles the row (a removal of the reconcile, the teardown, or the retry; a
+    supersession), or by a later reservation-wide check. Two callers can reach one
     allocation at once (a reservation's L2 apply tail and the retry channels' release
     of superseded rows); the one that loses the swap logs the fixed action
     `vlan_release_lost_race`, drives no delete_vlan, and the pass goes on with the next
@@ -3558,7 +3559,7 @@ async def _release_orphaned_allocations(
     from app.services.vlan_service import (
         FabricResolver,
         find_superseding_allocation,
-        held_by_an_owed_removal,
+        named_by_a_failed_membership,
         release_allocation_if_orphaned,
         trim_allocation_definitions,
     )
@@ -3580,23 +3581,23 @@ async def _release_orphaned_allocations(
             ).scalar_one_or_none()
             if row is None:
                 continue
-            owed = (
+            named = (
                 await db.execute(
                     select(VlanAssignment.id).where(
-                        VlanAssignment.id == va_id, held_by_an_owed_removal()
+                        VlanAssignment.id == va_id, named_by_a_failed_membership()
                     )
                 )
             ).first()
-            if owed is not None:
-                # WIRE-VLAN-4: a membership row still owes a removal from this number,
-                # so the allocation stays ACTIVE; the guarded release re-checks it.
+            if named is not None:
+                # WIRE-VLAN-4: a FAILED membership row (a removal owed, or a pending
+                # join) names this allocation, so it stays ACTIVE; the guarded release
+                # re-checks it.
                 logger.info(
-                    "Kept VLAN allocation %s (VLAN %d): a membership row still owes a "
-                    "removal from its number",
+                    "Kept VLAN allocation %s (VLAN %d): a FAILED membership row names it",
                     va_id,
                     row.vlan_id,
                     extra={
-                        "action": "vlan_release_held_for_owed_removal",
+                        "action": "vlan_release_held_for_failed_row",
                         "vlan_assignment_id": str(va_id),
                     },
                 )
@@ -3608,10 +3609,10 @@ async def _release_orphaned_allocations(
             )
             if not released:
                 # Issue #1357: the row changed between the reads above and the guarded
-                # write (another pass released it, a membership joined it, or a row came
-                # to owe a removal from it, WIRE-VLAN-4; on the reservation-wide check,
-                # #1497, also a join of its reservation that failed since). The winner
-                # owns whatever comes next; this pass drives nothing for it.
+                # write (another pass released it, a membership joined it, or a failure
+                # was recorded on it, WIRE-VLAN-4; on the reservation-wide check, #1497,
+                # also a join of its reservation that failed since). The winner owns
+                # whatever comes next; this pass drives nothing for it.
                 logger.info(
                     "Skipped releasing VLAN allocation %s: it was released, joined, or "
                     "held by a concurrent writer after the orphan check",
@@ -3801,8 +3802,9 @@ async def _apply_l2_memberships(
     ledger (release_l2_membership on a leave, record_l2_membership_active on a join); an
     exhausted retry lands a FAILED row tagged with its direction (issue #369) and the pass
     continues (Decision 6, never NAKs). A switch that cannot be driven parks its adds and
-    still-live removes FAILED. After the whole pass, an allocation left with no ACTIVE
-    membership is released (allocation lifecycle coupling, Decision 4). This one apply is
+    still-live removes FAILED. After the whole pass, an allocation its removes named that
+    no ACTIVE and no FAILED membership names any more is released (allocation lifecycle
+    coupling, Decision 4, WIRE-VLAN-4). This one apply is
     shared by the reconcile, the terminal teardown, and both retry channels, which is
     exactly why the issue #442 VLAN-definition lifecycle lives here and in the
     orphan-release step it ends with, not in any single caller:
@@ -6734,8 +6736,9 @@ async def _teardown_ledger_rows(
         # holds the port. A row a retry pass holds a live claim on is left as it is, as
         # on L1 (write_guard with an empty claim ledger), and it does not itself bring
         # its allocation into the emptied-allocation check (an ACTIVE row, or a parked
-        # FAILED row, of the reservation on the same allocation still does, and the VLAN
-        # is then deleted as before #1501). Issue #1814: the park leaves the row held, as
+        # FAILED row, of the reservation on the same allocation still does). Every row
+        # left FAILED here keeps the allocation it names through that check
+        # (WIRE-VLAN-4). Issue #1814: the park leaves the row held, as
         # on L1, and so does a park that finds the row already moved into the release
         # direction (it is removed below all the same). Issue #2081: before the park,
         # under the same lock, the own-number check of the owed rows above (a lost join

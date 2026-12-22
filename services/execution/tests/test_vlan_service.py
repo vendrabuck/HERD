@@ -582,17 +582,17 @@ async def test_release_cas_loses_when_a_membership_joined_since_the_check(db):
     ("member_status", "intended", "released"),
     [
         ("RELEASED", "RELEASED", True),
-        ("FAILED", "ACTIVE", True),
+        ("FAILED", "ACTIVE", False),
         ("FAILED", "RELEASED", False),
     ],
     ids=["released_history", "pending_join", "owed_removal"],
 )
-async def test_release_cas_is_held_only_by_an_active_member_or_an_owed_removal(
+async def test_release_cas_is_held_by_a_failed_member_in_either_direction(
     db, member_status, intended, released
 ):
-    """Besides an ACTIVE membership, only a row owing a removal (FAILED intended
-    RELEASED) holds the allocation at the per-pass release: RELEASED history and a
-    pending join (FAILED intended ACTIVE) referencing it do not (WIRE-VLAN-4)."""
+    """Besides an ACTIVE membership, a FAILED row naming the allocation holds it at the
+    per-pass release, a row owing a removal (intended RELEASED) and a pending join
+    (intended ACTIVE) alike; RELEASED history does not (WIRE-VLAN-4)."""
     rid = str(uuid.uuid4())
     alloc = await _seed_vlan_row(db, rid, 100)
     await _seed_membership(db, rid, alloc, member_status, intended=intended)
