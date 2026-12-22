@@ -180,7 +180,9 @@ def _dedicated_engine(engine: AsyncEngine) -> AsyncEngine:
     dedicated = _DEDICATED_ENGINES.get(engine.sync_engine)
     if dedicated is None:
         # The same URL object, so the same database, credentials, and URL query
-        # (TLS options included); make_database passes no connect_args.
+        # (TLS options included); make_database passes no connect_args, and
+        # test_every_option_of_the_service_engine_is_one_the_lock_engine_handles
+        # fails if it gains one.
         dedicated = create_async_engine(
             engine.url,
             poolclass=NullPool,
@@ -200,7 +202,9 @@ async def dedicated_connection(engine: AsyncEngine) -> AsyncIterator[AsyncConnec
     and is never handed to another caller: when the block ends it is closed, which
     ends its Postgres session and every session lock it still holds. If the block
     raised (a cancellation included) or the close raises, it is invalidated
-    instead, a hard close of the driver connection with no reset round trip.
+    instead: SQLAlchemy closes the driver connection without a reset, forcing the
+    close if it fails or has not finished within 2 seconds, which ends the session
+    too.
     Opening it raises what the driver raises when the database cannot be reached.
     Costs one Postgres connection, beyond the pool's, for as long as the block runs.
     """
@@ -218,8 +222,10 @@ async def dedicated_connection(engine: AsyncEngine) -> AsyncIterator[AsyncConnec
 
 
 async def _hard_close(conn: AsyncConnection) -> None:
-    """Invalidate conn (a hard close of the driver connection, which ends its
-    Postgres session), then release the invalidated SQLAlchemy connection."""
+    """Invalidate conn, then release the invalidated SQLAlchemy connection. The
+    invalidate closes the driver connection without a reset, forcing the close if it
+    fails or has not finished within 2 seconds (asyncpg's close, then its terminate),
+    which ends the Postgres session."""
     with contextlib.suppress(Exception):
         await conn.invalidate()
     with contextlib.suppress(Exception):

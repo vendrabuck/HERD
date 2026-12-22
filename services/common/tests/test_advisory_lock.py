@@ -287,3 +287,50 @@ def test_the_dedicated_engine_is_a_nullpool_autocommit_engine_on_the_same_url():
     assert advisory_lock._dedicated_engine(service) is dedicated, "one per service engine"
     other = create_async_engine("postgresql+asyncpg://u:pw@db.example:5432/herd")
     assert advisory_lock._dedicated_engine(other) is not dedicated
+
+
+# What `_dedicated_engine` does with each keyword make_database passes to
+# create_async_engine for a Postgres URL: the lock engine is built from the service
+# engine's URL alone, so every other keyword is either carried by hand or does not
+# apply to a NullPool connection.
+_SERVICE_ENGINE_OPTIONS_THE_LOCK_ENGINE_HANDLES = {
+    "echo": "make_database sets False; the lock engine leaves it unset, so it logs no SQL either",
+    "hide_parameters": "carried: the lock engine sets it True too",
+    "pool_pre_ping": "pool only: a NullPool connection is opened new for each use",
+    "pool_size": "pool only: the lock engine keeps no pool",
+    "max_overflow": "pool only: the lock engine keeps no pool",
+}
+
+
+def test_every_option_of_the_service_engine_is_one_the_lock_engine_handles(monkeypatch):
+    """make_database passes create_async_engine exactly the keywords in the table above
+    (issue #2115). When this fails, make_database has gained an option, or lost one, that
+    `advisory_lock._dedicated_engine` was not built for: a `connect_args` (a TLS context,
+    `server_settings`, a connect timeout), a statement cache size, an execution option.
+    The lock connection does not get it, since `_dedicated_engine` copies only the URL.
+    Decide whether the lock connection needs it (anything about how a connection is made
+    or what it may do does), teach `_dedicated_engine` to carry it if so, and then add
+    the keyword to the table with the reason. Limits: it sees the keywords and their
+    values here, not an event listener make_database might attach to the engine."""
+    from herd_common import database
+
+    calls = []
+    real = database.create_async_engine
+
+    def _recording(url, **kwargs):
+        calls.append((url, kwargs))
+        return real(url, **kwargs)
+
+    monkeypatch.setattr(database, "create_async_engine", _recording)
+    url = "postgresql+asyncpg://u:pw@db.example:5432/herd?ssl=require"
+    engine = database.make_database(url, pool_size=2, max_overflow=1)[0]
+    [(passed_url, kwargs)] = calls
+    assert passed_url == url, "the URL reaches the service engine unchanged"
+    assert set(kwargs) == set(_SERVICE_ENGINE_OPTIONS_THE_LOCK_ENGINE_HANDLES), (
+        sorted(kwargs),
+        "see this test's docstring",
+    )
+    assert kwargs["echo"] is False and kwargs["hide_parameters"] is True
+    lock_engine = advisory_lock._dedicated_engine(engine)
+    assert lock_engine.url == engine.url
+    assert not lock_engine.echo and lock_engine.sync_engine.hide_parameters is True
