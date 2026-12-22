@@ -231,15 +231,17 @@ leave, a failed teardown removal, a lost join's undo that failed); a row intende
 `ACTIVE` is a join that has not succeeded yet. The release of the allocation waits until
 no such row names it, its VLAN stays defined until then, and allocation does not assign
 the number to another reservation in the same cabling component meanwhile. A reservation
-holds one number per component this way, however many of its ports failed. What an
-operator sees while a number is held:
+holds one number per allocation it has there, normally one per component, however many of
+its ports failed. What an operator sees while a number is held:
 
 - The reservation's Wiring tab (and `GET /api/reservations/{id}/wiring-status`) lists
   the row under "L2 VLAN memberships": `FAILED`, with its intended state, VLAN number,
   attempts, and last error.
 - The execution log has one INFO line with action `vlan_release_held_for_failed_row`
-  and the `vlan_assignment_id` each time a pass checks the allocation for release and
-  keeps it (for an owed removal, on each retry tick that drives the row and fails).
+  and the `vlan_assignment_id` each time a pass that removed a port from the allocation,
+  tried to, or settled such a removal with no driver call keeps it (for an owed removal,
+  on each retry tick that drives the row and fails). A held allocation that no such pass
+  touched has no line.
 - From an hour after the reservation ended, the retry tick's `wiring_frozen_unsettled`
   WARNING line counts it, the row in `l2_rows` and the allocation in
   `l2_allocation_rows`, and repeats at most once an hour while nothing changes

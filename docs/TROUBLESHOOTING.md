@@ -1061,13 +1061,14 @@ What to do, for each listed reservation:
    re-drive's (`excluded_not_retryable` above).
 3. Every other row (a `FAILED` row intended `ACTIVE`, an `ACTIVE` row, a pinned row of a
    switch that is gone, an allocation still `ACTIVE` that no row of step 2 names) is
-   driven by no HERD channel. Check the switch by hand, as described for
-   `excluded_not_retryable` above: whether the row's ports are still cross-connected
-   (L1), still in the VLAN (L2), whether the VLAN is still defined on the switches the
-   allocation lists, or whether the routes are still installed (L3), and remove what is
-   left. HERD has no route that marks such a row `RELEASED`, so the line keeps counting
-   the reservation after the switch is clean, and names it while it is among the ten
-   newest freezes; an allocation still `ACTIVE` that a `FAILED` row names stays so too.
+   driven by no HERD channel. Check
+   the switch by hand, as described for `excluded_not_retryable` above: whether the
+   row's ports are still cross-connected (L1), still in the VLAN (L2), whether the VLAN
+   is still defined on the switches the allocation lists, or whether the routes are
+   still installed (L3), and remove what is left. HERD has no route that marks such a
+   row `RELEASED`, so the line keeps counting the reservation after the switch is
+   clean, and names it while it is among the ten newest freezes; an allocation still
+   `ACTIVE` that a `FAILED` row names stays so too.
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was
