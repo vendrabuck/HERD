@@ -32,7 +32,12 @@ from app.services.activity_events import (
     CONFIG_VERSION_ACTIVITY_SUBJECT,
     stage_config_version_activity,
 )
-from herd_common.activity import ACTIVITY_EVENT_KEYS, ActivityKind, parse_activity_event
+from herd_common.activity import (
+    ACTIVITY_EVENT_KEYS,
+    ActivityKind,
+    build_activity_event,
+    parse_activity_event,
+)
 from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, event, select
@@ -417,9 +422,25 @@ async def test_the_payload_holds_no_configuration_text_description_or_author(ses
     resp = await _create(sessions, device_id, config, description="desc-sentinel-91c2")
     assert resp.status_code == 201
     (row,) = await _events(sessions)
+    (version,) = await _versions(sessions)
     assert set(row.payload) == ACTIVITY_EVENT_KEYS | {"event_id"}
+    # Every value is the one the contract derives from the event, the device, and the
+    # version's instant, so none holds the VLAN submitted. A substring check cannot say
+    # that for a number: a random UUID, or the time's microseconds, holds "4021" by
+    # chance (issue #2131).
+    assert row.payload == {
+        **build_activity_event(
+            device_id=device_id,
+            reservation_id=None,
+            kind=ActivityKind.CONFIG_VERSION,
+            occurred_at=_instant(version.created_at),
+        ),
+        "event_id": str(row.id),
+    }
+    # None of these can occur in a UUID or a time: each holds a letter past f, or three
+    # dots where a time has at most one. So a substring check of them is exact.
     text = json.dumps(row.payload)
-    for submitted in ["cfg-host-7f3a", "10.9.8.7", "4021", "hostname", "desc-sentinel-91c2"]:
+    for submitted in ["cfg-host-7f3a", "10.9.8.7", "hostname", "desc-sentinel-91c2"]:
         assert submitted not in text
     assert ADMIN["username"] not in row.payload.values()
     assert ADMIN["sub"] not in text
