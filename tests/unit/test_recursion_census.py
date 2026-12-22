@@ -14,16 +14,19 @@ What this pins:
   every test passed.
 - The same test with the call wrapped in `herd_common.collector_off.collector_off()`
   is not reported, and the run exits 0.
-- A deep call in a worker thread is reported, under the worker's own name.
+- A deep call in a worker thread is reported, under the name the thread has at that
+  moment, not one its ident had earlier.
 - A deep fixture is reported in the setup phase, deep code run when a test module is
   imported in the collection phase, and deep code run when the suite's conftest.py is
   imported at the session's start, before pytest is configured.
 - Deep recursion of a coroutine, of a generator, of generators only resumed there
-  (started inside a `collector_off()` block, resumed outside it), through a C function
-  that calls back (`sorted`'s key), in a finalizer, in a thread the `threading` module
-  did not start, and after a `gc.enable()` inside a `collector_off()` block is
-  reported; a test 700 frames deep, one deeper than the default limit under a raised
-  one, and one deep in C only (`json.dumps`) are not.
+  (started inside a `collector_off()` block, resumed outside it by `next()` or
+  `throw()`), of a coroutine whose task is cancelled there, through a C function that
+  calls back (`sorted`'s key), in a finalizer, in a thread the `threading` module did
+  not start, and after a `gc.enable()` inside a `collector_off()` block is reported; a
+  test 700 frames deep, one deeper than the default limit under a raised one, one that
+  closes a deep generator chain (which unwinds at the caller's depth), and one deep in C
+  only (`json.dumps`) are not.
 - A shallow suite exits 0 and reports nothing.
 - The margin: a test that stops 200 frames under the limit is not reported at the
   default margin of 150 and is reported with `--recursion-census-margin 250`.
@@ -185,6 +188,29 @@ def test_deep_in_a_thread():
     )
 
 
+def test_a_deep_call_is_reported_under_the_name_its_thread_has_then(tmp_path):
+    # The system gives a dead thread's ident to a later thread, but not on every run; one
+    # thread that changes its name between two deep calls keeps its ident always.
+    body = """
+
+def test_renamed():
+    def work():
+        down()
+        threading.current_thread().name = "beta"
+        down()
+
+    worker = threading.Thread(target=work, name="alpha")
+    worker.start()
+    worker.join()
+"""
+    result = _census(tmp_path, {"test_names.py": _HELPERS + body})
+    assert "1 passed" in result.stdout, result.stdout + result.stderr
+    assert sorted(line.split(": ", 1)[0] for line in _counted(result)) == [
+        "test_names.py::test_renamed [call] thread alpha",
+        "test_names.py::test_renamed [call] thread beta",
+    ]
+
+
 def test_a_deep_fixture_and_deep_import_time_code_are_reported_in_their_phase(tmp_path):
     fixture = """
 
@@ -256,11 +282,40 @@ def chain(length):
         yield
 
 
-def test_only_resumed():
+def opened_deep():
     generators = chain(sys.getrecursionlimit() - _frames() - 50)
     with collector_off():
         next(generators)
-    next(generators)
+    return generators
+
+
+def test_only_resumed():
+    next(opened_deep())
+
+
+def test_only_thrown_into():
+    with pytest.raises(ValueError):
+        opened_deep().throw(ValueError())
+
+
+async def wait_deep(length, never):
+    if length:
+        await wait_deep(length - 1, never)
+    else:
+        await never.wait()
+
+
+def test_only_cancelled():
+    async def scenario():
+        with collector_off():
+            length = sys.getrecursionlimit() - _frames() - 60
+            task = asyncio.create_task(wait_deep(length, asyncio.Event()))
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
 
 
 def key_down(_):
@@ -305,6 +360,11 @@ def count(n):
     return 0 if n == 0 else 1 + count(n - 1)
 
 
+def test_honest_closed_chain():
+    # close() unwinds the innermost generator first, each on the caller's own frame.
+    opened_deep().close()
+
+
 def test_honest_seven_hundred_deep():
     assert count(700) == 700
 
@@ -326,13 +386,15 @@ def test_honest_deep_in_c_only():
 """
     result = _census(tmp_path, {"test_kinds.py": _HELPERS + body})
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "10 passed" in result.stdout
+    assert "13 passed" in result.stdout
     assert sorted(line.split(" ", 1)[0] for line in _counted(result)) == [
         "test_kinds.py::test_coroutine",
         "test_kinds.py::test_enabled_inside_the_block",
         "test_kinds.py::test_finalizer",
         "test_kinds.py::test_generator",
+        "test_kinds.py::test_only_cancelled",
         "test_kinds.py::test_only_resumed",
+        "test_kinds.py::test_only_thrown_into",
         "test_kinds.py::test_raw_thread",
         "test_kinds.py::test_through_a_c_function",
     ]

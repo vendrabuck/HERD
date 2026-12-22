@@ -7,27 +7,30 @@ backend suite):
     PYTHONPATH=<repo>/scripts uv run --frozen pytest -p recursion_census -p no:randomly tests/
 
 Why. An automatic collection runs the finalizers of whatever garbage is waiting in the
-frame that happens to allocate; a few frames under the limit such a finalizer has no
-frame for its first call, and the report of that failure can fail a test that found no
+frame whose bytecode runs when it starts (since Python 3.12, soon after the allocation
+that called for it); a few frames under the limit such a finalizer has no frame for its
+first call, and the report of that failure can fail a test that found no
 defect (docs/specs/TESTING.md, the rule on the cyclic garbage collector near the
 recursion limit). The rule is that code a test drives to the limit runs with the
 collector off, through `herd_common.collector_off.collector_off()`. This plugin checks
 the rule's own predicate at run time, since no reading of a test's text can tell
 whether the code it calls recurses (a two-key schema, `{"$ref": "#"}`, does).
 
-What it checks. Through `sys.monitoring` (Python 3.12 or newer) it sees every start
-and every resume of a Python function, generators and coroutines included, in every
+What it checks. Through `sys.monitoring` (Python 3.12 or newer) it sees every start of
+a Python function and every resume of a generator or coroutine, by a value or by an
+exception thrown into it (`throw()`, `close()`, a task's cancellation), in every
 thread, in every phase of the run: collection, a test's setup, call, and teardown,
 the reporting around those phases, and the session outside any test, from just before
 pytest imports the first conftest.py to the end of the `pytest_sessionfinish` hooks.
 At each one it compares the number of Python frames on that thread's stack with
 `sys.getrecursionlimit()` as it is at that moment, so a test that lowers the limit
-is judged against the lowered limit. A moment counts when the started function has
+is judged against the lowered limit. A moment counts when that function has
 at most MARGIN frames left (default 150; the option `--recursion-census-margin N`
 changes it) and `gc.isenabled()` is true. It looks only at depth, never at what the
 code allocates, so a deep call that makes no object is seen as well as one that
 makes many. Each moment is kept under the test, the phase, and the thread it
-happened in, with the fewest frames left and the function that started there. A
+happened in (by the name the thread has then; threads of one name share an entry),
+with the fewest frames left and the function that started or resumed there. A
 deep call in a worker thread is charged to the test and phase the main thread is in.
 
 The result. At the end it prints every counted moment, `<test id> [<phase>] thread
@@ -51,6 +54,9 @@ Its limits:
 - It sees Python frames only. Recursion inside C code (the `json` module's encoder
   and decoder, the parser, `repr` of a nested container) counts against other limits
   and makes no Python frame, so a test that is deep only in C is not seen.
+- It looks when a function starts or resumes, not between: code that goes on in a deep
+  frame after a `collector_off()` block there closed, or after the limit was lowered
+  there, and calls no Python function is not seen.
 - It sees only the suites it is run over: `make recursion-census` runs the backend
   suites the gate's coverage phase runs, and never the stack suites (integration,
   contract, e2e, load, the NOS lab) or the frontend.
@@ -115,19 +121,20 @@ class _Census:
         self.margin = margin
         # (test id, phase, exempt) of what the main thread is running now.
         self.where: tuple[str, str, bool] = (_OUTSIDE, "session start", False)
-        # (test id, phase, thread ident) to [fewest left with the collector on, the
-        # function there, exempt]; and the same with the collector off.
-        self.on: dict[tuple[str, str, int], list] = {}
-        self.off: dict[tuple[str, str, int], int] = {}
-        self.names: dict[int, str] = {}
+        # (test id, phase, thread name) to [fewest left with the collector on, the
+        # function there, exempt]; and the same with the collector off. The name is read
+        # at the moment itself: the system gives a dead thread's ident to a later one.
+        self.on: dict[tuple[str, str, str], list] = {}
+        self.off: dict[tuple[str, str, str], int] = {}
         self.lock = threading.Lock()
         self.tool: int | None = None
         self.exempt_now = False
 
-    # The callback. It runs at the start of every Python function, so the shallow
-    # path is two C calls; it calls no Python function at all (a Python call near the
-    # limit could itself be refused), only C functions and attribute reads.
-    def seen(self, code, offset):
+    # The callback. It runs at every start, resume, and throw (which passes the
+    # exception too), so the shallow path is two C calls; it calls no Python function at
+    # all (a Python call near the limit could itself be refused), only C functions and
+    # attribute reads.
+    def seen(self, code, offset, exception=None):
         limit = sys.getrecursionlimit()
         try:
             sys._getframe(max(limit - self.margin, 0))
@@ -139,11 +146,9 @@ class _Census:
         left = limit - depth
         ident = threading.get_ident()
         test, phase, exempt = self.where
-        key = (test, phase, ident)
+        name = getattr(threading._active.get(ident), "_name", None) or f"thread {ident}"
+        key = (test, phase, name)
         with self.lock:
-            if ident not in self.names:
-                thread = threading._active.get(ident)
-                self.names[ident] = getattr(thread, "_name", None) or f"thread {ident}"
             if gc.isenabled():
                 kept = self.on.get(key)
                 if kept is None or left < kept[0]:
@@ -165,17 +170,24 @@ class _Census:
             )
         monitoring.use_tool_id(tool, _TOOL_NAME)
         self.tool = tool
-        monitoring.register_callback(tool, monitoring.events.PY_START, self.seen)
-        monitoring.register_callback(tool, monitoring.events.PY_RESUME, self.seen)
-        monitoring.set_events(tool, monitoring.events.PY_START | monitoring.events.PY_RESUME)
+        events = 0
+        for event in self.events():
+            monitoring.register_callback(tool, event, self.seen)
+            events |= event
+        monitoring.set_events(tool, events)
+
+    @staticmethod
+    def events() -> tuple[int, ...]:
+        events = sys.monitoring.events
+        return (events.PY_START, events.PY_RESUME, events.PY_THROW)
 
     def stop(self) -> None:
         if self.tool is None:
             return
         monitoring = sys.monitoring
         monitoring.set_events(self.tool, 0)
-        monitoring.register_callback(self.tool, monitoring.events.PY_START, None)
-        monitoring.register_callback(self.tool, monitoring.events.PY_RESUME, None)
+        for event in self.events():
+            monitoring.register_callback(self.tool, event, None)
         monitoring.free_tool_id(self.tool)
         self.tool = None
 
@@ -183,10 +195,9 @@ class _Census:
         counted, exempt = [], []
         with self.lock:
             entries = sorted(self.on.items(), key=lambda item: (item[1][0], item[0][:2]))
-            names = dict(self.names)
-        for (test, phase, ident), (left, place, is_exempt) in entries:
+        for (test, phase, name), (left, place, is_exempt) in entries:
             line = (
-                f"{test} [{phase}] thread {names.get(ident, ident)}: {left} frames left"
+                f"{test} [{phase}] thread {name}: {left} frames left"
                 f" with the collector on, at {place}"
             )
             (exempt if is_exempt else counted).append(line)
@@ -270,7 +281,6 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem):
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus) -> None:
     census = session.config.stash[_KEY]
-    census.where = (_OUTSIDE, "session finish", False)
     census.stop()
     counted, _ = census.lines()
     if counted and session.exitstatus == pytest.ExitCode.OK:
