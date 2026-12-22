@@ -6,8 +6,9 @@ pytest, so the runtime package gains no test dependency (the same footing as
 service's included, since all of them run in the workspace environment.
 
 Why. An automatic cyclic collection runs the finalizers of whatever garbage is
-waiting, earlier tests' leftovers included, in the frame that happens to allocate.
-When that frame is a few frames under the interpreter's recursion limit, such a
+waiting, earlier tests' leftovers included, in the frame whose bytecode runs when it
+starts (since Python 3.12, soon after the allocation that called for it). When that
+frame is a few frames under the interpreter's recursion limit, such a
 finalizer (a closed event loop's `__del__` calls a method, a `ResourceWarning` goes
 through the warnings machinery) raises `RecursionError`, and pytest's
 `sys.unraisablehook` either reports it or, with no frame left to format it, fails
@@ -38,8 +39,12 @@ and neither does a change made outside the blocks while one is open. With one
 block, that is the block putting the collector back exactly as it was. Blocks may
 nest and may close in any order (two threads, or two tasks each holding a block
 across an `await`); a block held by a suspended generator keeps the collector off
-until the generator is closed. The thresholds are not touched, and an explicit
-`gc.collect()` inside a block still collects: only automatic collections stop.
+until the generator is closed, and one held by a generator or task that was abandoned
+in a reference cycle keeps it off for good, since only the collector would free it.
+The lock is not re-entrant: a signal handler or a finalizer that opens a block while
+its own thread is inside an entry or an exit waits forever. The thresholds are not
+touched, and an explicit `gc.collect()` inside a block still collects: only automatic
+collections stop.
 
 Reference counting still runs, so a finalizer the code under test sets off itself
 still runs where it is dropped, and its exception still reaches
