@@ -462,10 +462,21 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "stream ? ?",
     ): ("external", "the model provider's SDK"),
     (
-        "services/ai-orchestrator/app/services/purpose_signals.py",
-        "_fetch_devices_batch_preview",
+        "services/ai-orchestrator/app/services/inventory_client.py",
+        "fetch_devices_batch",
         'post POST f"{base}/devices/batch"',
-    ): ("bounded", (10000, "a reservation's device ids, at most 200 plus 50 dynamic")),
+    ): (
+        "bounded",
+        (
+            20100,
+            "at most DEVICE_BATCH_MAX_IDS (500) device ids, each sent in its canonical"
+            " form; more ids, or an id that is not a UUID, is refused before sending: 500"
+            " quoted canonical UUIDs of 38 bytes and a comma each, plus the envelope"
+            " (issue #2149; true of both callers, the purpose preview's canvas and listed"
+            " ids and find_path's hop ids, whatever they pass; services/ai-orchestrator/"
+            "tests/test_fetch_devices_batch.py measures the 500-id body)",
+        ),
+    ),
     (
         "services/ai-orchestrator/app/services/recipe_author.py",
         "validate_with_execution",

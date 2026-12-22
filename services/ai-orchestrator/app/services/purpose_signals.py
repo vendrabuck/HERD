@@ -50,6 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.schemas.purpose import DynamicRequestItem
+from app.services.inventory_client import fetch_devices_batch
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +91,22 @@ SIGNAL_DURATION_STATUS = "duration_status"
 SIGNAL_TRANSCRIPTS = "transcripts"
 
 
+# The word a device line uses for a device with no name, and a config-apply job line
+# for a device whose read gave none (issue #2149): never its id.
+UNNAMED_DEVICE = "unknown"
+
+
+def _device_name(device: dict[str, Any] | None) -> str:
+    """The name the prompt calls a device by: its `name`, or UNNAMED_DEVICE when the
+    read gave no device or no name (a name that is not a string, or is empty or only
+    whitespace, as find_path's hop names judge it). Never the device's id (issue
+    #2149)."""
+    name = (device or {}).get("name")
+    return name if isinstance(name, str) and name.strip() else UNNAMED_DEVICE
+
+
 def _device_line(device: dict[str, Any]) -> str:
-    name = device.get("name") or "unknown"
+    name = _device_name(device)
     template = device.get("template_name") or "unknown"
     vendor = device.get("template_vendor") or ""
     model = device.get("template_model") or ""
@@ -193,21 +208,6 @@ async def _fetch_topology_preview(
     return resp.json()
 
 
-async def _fetch_devices_batch_preview(
-    client: httpx.AsyncClient, token: str, device_ids: list[str]
-) -> list[dict[str, Any]]:
-    if not device_ids:
-        return []
-    base = settings.inventory_service_url.rstrip("/")
-    resp = await client.post(
-        f"{base}/devices/batch",
-        json={"device_ids": device_ids},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    resp.raise_for_status()
-    return list(resp.json().get("items", []))
-
-
 async def _fetch_template_preview(
     client: httpx.AsyncClient, token: str, template_id: uuid.UUID
 ) -> dict[str, Any] | None:
@@ -242,8 +242,10 @@ async def _gather_topology_block_preview(
         return None
 
     try:
-        devices = await _fetch_devices_batch_preview(client, token, all_device_ids)
-    except (httpx.HTTPError, ValueError) as exc:
+        devices = await fetch_devices_batch(
+            client, {"Authorization": f"Bearer {token}"}, all_device_ids
+        )
+    except _TOLERATED_FETCH_ERRORS as exc:
         logger.warning("purpose_signal_devices_fetch_failed: %s", exc)
         return None
 
@@ -283,7 +285,8 @@ async def _gather_dynamic_templates_block(
             continue
         if not template:
             continue
-        name = template.get("name") or str(template_id)
+        # Issue #2149: a template with no name is "unknown", never its id.
+        name = template.get("name") or UNNAMED_DEVICE
         lines.append(f"  - {name} x{counts[template_id]}")
         any_resolved = True
     if not any_resolved:
@@ -390,23 +393,32 @@ async def _fetch_fork_internal(
     return resp.json()
 
 
-async def _gather_topology_block_internal(
+async def _read_devices_internal(
     client: httpx.AsyncClient, device_ids: list[uuid.UUID]
-) -> str | None:
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """The reservation's devices, read once for the end pass, keyed by id in the order
+    asked; a device whose read failed or answered 404 is left out. The topology block
+    and the config-apply job lines both read them (issue #2149), so naming a job's
+    device costs no further inventory call."""
+
     async def _fetch(device_id: uuid.UUID) -> dict[str, Any] | None:
         return await _fetch_device_internal(client, device_id)
 
     results = await _bounded_map(_fetch, device_ids)
-    devices: list[dict[str, Any]] = []
-    for device in results:
+    devices: dict[uuid.UUID, dict[str, Any]] = {}
+    for device_id, device in zip(device_ids, results, strict=True):
         if _dropped(device, "purpose_signal_device_fetch_failed"):
             continue
         if device:
-            devices.append(device)
+            devices[device_id] = device
+    return devices
+
+
+def _topology_block_internal(devices: dict[uuid.UUID, dict[str, Any]]) -> str | None:
     if not devices:
         return None
     lines = ["<topology>", "  devices:"]
-    lines.extend(_device_line(d) for d in devices)
+    lines.extend(_device_line(d) for d in devices.values())
     lines.append("</topology>")
     return "\n".join(lines)
 
@@ -421,8 +433,13 @@ async def _gather_dynamic_templates_block_internal(
 
 
 async def _gather_config_apply_jobs_block(
-    client: httpx.AsyncClient, device_ids: list[uuid.UUID]
+    client: httpx.AsyncClient,
+    device_ids: list[uuid.UUID],
+    devices: dict[uuid.UUID, dict[str, Any]],
 ) -> str | None:
+    """One line per device with jobs, naming the device as the topology block does
+    (`devices` is that block's read; issue #2149), never by its id."""
+
     async def _fetch(device_id: uuid.UUID) -> dict[str, Any] | None:
         return await _fetch_apply_jobs_summary_internal(client, device_id)
 
@@ -437,7 +454,8 @@ async def _gather_config_apply_jobs_block(
         any_job = True
         names = summary.get("names") or []
         names_display = ", ".join(names[:APPLY_JOB_NAME_DISPLAY_CAP]) or "(unnamed)"
-        lines.append(f"  - device {device_id}: {summary['count']} jobs; names: {names_display}")
+        name = _device_name(devices.get(device_id))
+        lines.append(f"  - {name}: {summary['count']} jobs; names: {names_display}")
     if not any_job:
         return None
     lines.append("</config_apply_jobs>")
@@ -560,13 +578,15 @@ async def gather_internal_signals(
         builder.add(SIGNAL_PURPOSE_TEXT, f"<purpose_text>{purpose}</purpose_text>")
 
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
-        builder.add(SIGNAL_TOPOLOGY, await _gather_topology_block_internal(client, device_ids))
+        devices = await _read_devices_internal(client, device_ids)
+        builder.add(SIGNAL_TOPOLOGY, _topology_block_internal(devices))
         builder.add(
             SIGNAL_DYNAMIC_TEMPLATES,
             await _gather_dynamic_templates_block_internal(client, dynamic_requests),
         )
         builder.add(
-            SIGNAL_CONFIG_APPLY_JOBS, await _gather_config_apply_jobs_block(client, device_ids)
+            SIGNAL_CONFIG_APPLY_JOBS,
+            await _gather_config_apply_jobs_block(client, device_ids, devices),
         )
         builder.add(SIGNAL_FORK, await _gather_fork_block(client, reservation_id))
 

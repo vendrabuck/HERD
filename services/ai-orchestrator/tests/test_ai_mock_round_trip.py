@@ -59,6 +59,7 @@ from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
 from app.services.tools import ToolDispatcher
 
+from tests import _path_world as path_world
 from tests._pdf_builders import pages_pdf, text_page
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -556,6 +557,38 @@ async def test_stack_twin_the_docs_script_reads_the_manual(ai, stack_settings, m
     assert result.iteration == 3
 
 
+@pytest.mark.parametrize("caller", sorted(path_world.CALLERS))
+async def test_stack_twin_the_path_script_names_each_hop_the_caller_may_read(
+    ai, stack_settings, caller
+):
+    """tests/integration/test_ai_assistant_path_names.py, with the real ToolDispatcher
+    over the stand-ins of tests/_path_world.py (issue #2149): find_path's
+    result reaches the mock, which writes each hop as the result names it, so the
+    answer is what the service handed the model; a hop the caller may not see is the
+    hidden words, and no answer holds an id."""
+    token, expected_words, _asked = path_world.CALLERS[caller]
+    client = path_world.world_client(path_world.PathWorld())
+    dispatcher = ToolDispatcher(
+        token=token, reservation_id=path_world.RESERVATION_ID, http_client=client
+    )
+    try:
+        result = await ai.answer_reservation_question_with_tools(
+            messages=_seed_question(f"herd-ai-mock:path {path_world.DUT_A} {path_world.DUT_B}"),
+            dispatcher=dispatcher,
+            max_iterations=stack_settings.assistant_max_tool_iterations,
+        )
+    finally:
+        await dispatcher.aclose()
+        await client.aclose()
+    assert [(record.name, record.error) for record in dispatcher.call_log] == [("find_path", None)]
+    lines = "; ".join(
+        f"path {n}: " + " to ".join(words) for n, words in enumerate(expected_words, start=1)
+    )
+    assert result.answer == f"herd-ai-mock answer: the devices are connected; {lines}"
+    assert ai_mock.UUID.search(result.answer) is None
+    assert result.iteration == 2
+
+
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
 async def test_stack_twin_the_deep_script_is_refused_at_dispatch(ai, provider, streaming):
     """tests/integration/test_ai_assistant_tools.py::
@@ -668,13 +701,17 @@ async def _internal_signals(purpose: str, monkeypatch) -> str:
     with this purpose, its HTTP-fed blocks given names that hold category words (so
     only <purpose_text> may decide)."""
 
-    async def _topology(client, device_ids):
+    async def _devices(client, device_ids):
+        return {}
+
+    def _topology(devices):
         return "<devices>\n- training-rig (other)\n</devices>"
 
     async def _none(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(purpose_signals, "_gather_topology_block_internal", _topology)
+    monkeypatch.setattr(purpose_signals, "_read_devices_internal", _devices)
+    monkeypatch.setattr(purpose_signals, "_topology_block_internal", _topology)
     monkeypatch.setattr(purpose_signals, "_gather_dynamic_templates_block_internal", _none)
     monkeypatch.setattr(purpose_signals, "_gather_config_apply_jobs_block", _none)
     monkeypatch.setattr(purpose_signals, "_gather_fork_block", _none)
