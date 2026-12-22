@@ -57,9 +57,11 @@ from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUs
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
+from app.services.reservation_context import ReservationSeed, render_seed_block
 from app.services.tools import ToolDispatcher
 
 from tests import _path_world as path_world
+from tests import _run_world as run_world
 from tests._pdf_builders import pages_pdf, text_page
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -587,6 +589,58 @@ async def test_stack_twin_the_path_script_names_each_hop_the_caller_may_read(
     assert result.answer == f"herd-ai-mock answer: the devices are connected; {lines}"
     assert ai_mock.UUID.search(result.answer) is None
     assert result.iteration == 2
+
+
+@pytest.mark.parametrize("caller", sorted(run_world.CALLERS))
+async def test_stack_twin_the_runs_script_names_each_run_as_the_caller_may_read_it(
+    ai, stack_settings, caller
+):
+    """tests/integration/test_ai_assistant_run_names.py, with the real ToolDispatcher
+    over the stand-ins of tests/_run_world.py (issue #2178): the run list's result
+    reaches the mock, which writes each run's device, driver, and people as the result
+    names them, so the answer is what the service handed the model; whatever the caller
+    may not read a name for is words, and no answer holds an id."""
+    token = run_world.CALLERS[caller]
+    async with run_world.world_client(run_world.RunWorld()) as client:
+        # The stack's own cap would cut six runs mid-JSON only if they were long.
+        async with run_world.dispatcher_for(
+            client, token, char_cap=stack_settings.assistant_tool_result_char_cap
+        ) as dispatcher:
+            result = await ai.answer_reservation_question_with_tools(
+                messages=_seed_question("herd-ai-mock:runs 20"),
+                dispatcher=dispatcher,
+                max_iterations=stack_settings.assistant_max_tool_iterations,
+            )
+    assert [(record.name, record.error) for record in dispatcher.call_log] == [
+        ("list_executions_for_reservation", None)
+    ]
+    rows = run_world.runs_of(token)
+    lines = []
+    for n, (row, words) in enumerate(zip(rows, run_world.words_for(token), strict=True), start=1):
+        device, driver, user, retrier = words
+        line = f"run {n}: {row['action']} on {device} with {driver} by {user}"
+        lines.append(line + (f", retried by {retrier}" if retrier else ""))
+    expected = "; ".join([f"the reservation has {len(rows)} runs", *lines])
+    assert result.answer == f"herd-ai-mock answer: {expected}"
+    assert ai_mock.UUID.search(result.answer) is None
+
+
+async def test_stack_twin_the_seed_script_reads_the_topologys_name(ai):
+    """The seed half of the same stack test: the rendered seed carries the topology's
+    name on a line of its own, and the first turn sends it with the question."""
+    seed = ReservationSeed(
+        reservation={"id": DEVICE, "topology_id": DEVICE, "topology_name": "edge-lab"}
+    )
+    for key, expected in (
+        ("topology_name", "the seed gives topology_name as edge-lab"),
+        ("topology_description", "the seed gives no topology_description"),
+    ):
+        text = f"{render_seed_block(seed)}\n\n<question>\nherd-ai-mock:seed {key}\n</question>"
+        result = await ai.answer_reservation_question_with_tools(
+            messages=[Message(role="user", content=[TextBlock(text=text)])],
+            dispatcher=_Dispatcher(),
+        )
+        assert result.answer == f"herd-ai-mock answer: {expected}"
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])

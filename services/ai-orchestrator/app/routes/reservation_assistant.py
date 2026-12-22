@@ -446,6 +446,8 @@ async def reservation_assistant(
                 token=token,
                 reservation_id=reservation_id,
                 char_cap=settings.assistant_tool_result_char_cap,
+                caller_id=user_id,
+                caller_name=user.get("username"),
             ) as dispatcher:
                 turn = await ai.answer_reservation_question_with_tools(
                     messages=messages,
@@ -707,6 +709,8 @@ async def reservation_assistant_stream(
                 token=token,
                 reservation_id=reservation_id,
                 char_cap=settings.assistant_tool_result_char_cap,
+                caller_id=user_id,
+                caller_name=user.get("username"),
             ) as dispatcher:
                 agen = ai.answer_reservation_question_streaming(
                     messages=messages,
