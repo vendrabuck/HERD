@@ -19,6 +19,7 @@ spec for these routers.
 """
 
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 from app.models.ldap_group_mapping import LdapGroupMapping
@@ -394,7 +395,7 @@ async def test_start_sync_run_direct_refused_outside_ldap_mode(monkeypatch):
     monkeypatch.setattr(settings, "auth_method", "local", raising=False)
     admin = _mock_user(Role.ADMIN)
     with pytest.raises(HTTPException) as exc:
-        await start_sync_run(current_user=admin)
+        await start_sync_run(db=AsyncMock(), current_user=admin)
     assert exc.value.status_code == 409
     assert "auth_method" in exc.value.detail
 
@@ -409,7 +410,7 @@ async def test_start_sync_run_direct_in_process_busy_409(monkeypatch):
     monkeypatch.setattr(ldap_sync_service, "start_background_run", fake_start)
     admin = _mock_user(Role.ADMIN)
     with pytest.raises(HTTPException) as exc:
-        await start_sync_run(current_user=admin)
+        await start_sync_run(db=AsyncMock(), current_user=admin)
     assert exc.value.status_code == 409
     assert exc.value.detail == "A sync run is already in progress"
 
@@ -424,7 +425,7 @@ async def test_start_sync_run_direct_replica_busy_409(monkeypatch):
     monkeypatch.setattr(ldap_sync_service, "start_background_run", fake_start)
     admin = _mock_user(Role.ADMIN)
     with pytest.raises(HTTPException) as exc:
-        await start_sync_run(current_user=admin)
+        await start_sync_run(db=AsyncMock(), current_user=admin)
     assert exc.value.status_code == 409
     assert exc.value.detail == "A sync run is already in progress on another replica"
 
@@ -435,13 +436,17 @@ async def test_start_sync_run_direct_accepted(monkeypatch):
 
     run_id = uuid.uuid4()
 
+    db = AsyncMock()
+
     async def fake_start(trigger):
         assert trigger == "manual"
+        # The request's session gave its pooled connection back first (issue #2175).
+        db.close.assert_awaited_once()
         return run_id
 
     monkeypatch.setattr(ldap_sync_service, "start_background_run", fake_start)
     admin = _mock_user(Role.ADMIN)
-    result = await start_sync_run(current_user=admin)
+    result = await start_sync_run(db=db, current_user=admin)
     assert result.run_id == run_id
 
 

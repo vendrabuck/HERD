@@ -1,24 +1,13 @@
-"""Real-Postgres coverage for _SyncSlot's cross-replica advisory-lock branch
-(ADR 0011 phase 3/5, issue #572).
+"""Real-Postgres coverage for the LDAP sync's run slot (_SyncSlot): the
+cross-replica advisory lock (ADR 0011 phase 3/5, issue #572) and the connection
+it is held on (issue #2175).
 
-Every existing _SyncSlot test (test_ldap_sync_service.py,
-test_ldap_sync_loop.py, test_ldap_sync_stale_run_reaper.py) runs on an
-in-memory SQLite engine. herd_common.advisory_lock.is_postgres_dialect
-no-ops the ENTIRE Postgres block in _SyncSlot.__aenter__
-(ldap_sync_service.py's "Cross-replica layer" branch) on any non-Postgres
-dialect, so on SQLite that block never runs at all: database.engine.connect()
-is never called, session_try_lock's pg_try_advisory_lock SQL never executes,
-and SyncBusyError("replica") is never raised anywhere in the existing suite
-(grep confirms both busy-path tests assert reason == "in_process", the
-asyncio-lock layer, not this one).
-
-This file closes that gap by monkeypatching app.database's module-level
-`engine` attribute (the same seam services/auth/tests/conftest.py already
-uses for the stale-run reaper's session factory) to point at a real Postgres
-DSN. ldap_sync_service reads `database.engine` fresh on every _SyncSlot
-entry (`from app import database` then `database.engine.dialect.name` /
-`database.engine.connect()` at call time, not import time), so no production
-code changes are needed: this is a pure test-side seam.
+The other _SyncSlot tests run on an in-memory SQLite engine, where
+herd_common.advisory_lock.is_postgres_dialect skips the whole Postgres block of
+_SyncSlot.__aenter__, or against a fake lock connection
+(test_ldap_sync_slot_lock.py). Here the block runs for real, by monkeypatching
+app.database's module-level `engine` (and, for the tests that run a sync,
+`AsyncSessionLocal`): ldap_sync_service reads both at call time.
 
 Skipped, connecting to nothing, unless HERD_TEST_PG_DSN names a database, and
 skipped too when the named database does not answer; HERD_TEST_PG_REQUIRED=1
@@ -28,21 +17,46 @@ test_advisory_lock_live_pg.py in services/common/tests for the full env
 contract writeup (HERD_TEST_PG_DSN, HERD_TEST_PG_REQUIRED, issue #1401); this
 file follows it identically through herd_common.pg_live_suite.
 
-These tests touch no application schema (no ldap_sync_runs row, no
-LdapGroupMapping): _SyncSlot's Postgres branch only ever opens a connection
-and takes/releases a session-scoped advisory lock keyed by the fixed
-_ADVISORY_LOCK_KEY string, so any reachable Postgres works and nothing here
-needs migrations or seeded tables.
+Two parts:
+
+- the replica-busy tests take and release the lock on the named database itself
+  and touch no table;
+- the tests that run a sync each create a database of their own on the named
+  server (so its user needs CREATEDB, as test_migration_model_parity_live_pg.py's
+  does), build auth's tables there, and drop it. The reap is an UPDATE over the
+  whole runs table and the counts below are over every session and advisory lock
+  of the database, so neither may meet anyone else's. No directory is contacted:
+  the database has no group mapping and the deactivation sweep is off.
+
+No sleep decides an outcome. The service engine's pool timeout is short, so a
+run that needs a second pooled connection fails in seconds, not in 30.
 """
 
 from __future__ import annotations
 
+import asyncio
+import types
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import httpx
 import pytest
 from app import database
+from app.config import settings
+from app.database import Base, get_db
+from app.main import app
+from app.models.ldap_sync_run import LdapSyncRun
+from app.models.user import Role, User
 from app.services import ldap_sync_service
+from app.tasks import ldap_sync_loop
+from app.utils.jwt import create_access_token
+from herd_common import advisory_lock
 from herd_common.advisory_lock import session_unlock
-from herd_common.pg_live_suite import pg_live_target
-from sqlalchemy.ext.asyncio import create_async_engine
+from herd_common.database import engine_options
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from sqlalchemy import event, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -55,6 +69,12 @@ pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_rea
 def _fail_when_pg_live_cannot_run():
     if _PG.failure is not None:
         pytest.fail(_PG.failure)
+
+
+@pytest.fixture(autouse=True)
+def _own_in_process_lock(monkeypatch):
+    """A lock of the test's own, so one that is left held fails its own test only."""
+    monkeypatch.setattr(ldap_sync_service, "_sync_lock", asyncio.Lock())
 
 
 @pytest.fixture
@@ -164,3 +184,522 @@ async def test_sync_slot_acquires_cleanly_once_the_other_replica_releases(pg_eng
     finally:
         await session_unlock(contender, ldap_sync_service._ADVISORY_LOCK_KEY)
         await contender.close()
+
+
+# ---------------------------------------------------------------------------
+# The lock's own connection (issue #2175), each test on a database of its own.
+# ---------------------------------------------------------------------------
+
+POOL_TIMEOUT_SECONDS = 2
+COORDINATION_TIMEOUT = 15
+# On every pooled session of a _Replica. The lock's engine copies only the URL, so a
+# session without it is a lock connection.
+POOLED = "ldap-sync-test-pool"
+STALE_AGE = timedelta(days=30)
+
+
+class _Replica:
+    """A service engine with a pool of one connection (DB_POOL_SIZE=1,
+    DB_MAX_OVERFLOW=0, make_database's other options), counting how many pooled
+    connections are out at once."""
+
+    def __init__(self, url) -> None:
+        self.engine = create_async_engine(
+            url,
+            **engine_options(str(url), pool_size=1, max_overflow=0),
+            pool_timeout=POOL_TIMEOUT_SECONDS,
+            connect_args={"server_settings": {"search_path": "auth", "application_name": POOLED}},
+        )
+        self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.out = self.peak = 0
+        event.listen(self.engine.sync_engine, "checkout", self._checkout)
+        event.listen(self.engine.sync_engine, "checkin", self._checkin)
+
+    def _checkout(self, *_args) -> None:
+        self.out += 1
+        self.peak = max(self.peak, self.out)
+
+    def _checkin(self, *_args) -> None:
+        self.out -= 1
+
+    def become_this_process(self, monkeypatch) -> None:
+        monkeypatch.setattr(database, "engine", self.engine)
+        monkeypatch.setattr(database, "AsyncSessionLocal", self.sessions)
+
+
+class _Observer:
+    """Reads the server's view of the test's database from outside it."""
+
+    def __init__(self, admin_engine, name: str) -> None:
+        self._engine = admin_engine
+        self._name = name
+
+    async def _pids(self, sql: str) -> set[int]:
+        async with self._engine.connect() as conn:
+            return set((await conn.execute(text(sql), {"name": self._name})).scalars())
+
+    async def session_pids(self, *, pooled: bool) -> set[int]:
+        return await self._pids(
+            "SELECT pid FROM pg_stat_activity WHERE datname = :name "
+            f"AND application_name {'=' if pooled else '<>'} '{POOLED}'"
+        )
+
+    async def lock_pids(self) -> set[int]:
+        return await self._pids(
+            "SELECT l.pid FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.locktype = 'advisory' AND l.granted AND d.datname = :name"
+        )
+
+    async def state_of(self, pid: int) -> str:
+        async with self._engine.connect() as conn:
+            return await conn.scalar(
+                text("SELECT state FROM pg_stat_activity WHERE pid = :pid"), {"pid": pid}
+            )
+
+    async def terminate(self, pid: int) -> None:
+        async with self._engine.connect() as conn:
+            assert await conn.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        await self.until_no_lock_connection(f"backend {pid} was terminated")
+
+    async def until_no_lock_connection(self, context: str) -> None:
+        """No session outside the pools and no advisory lock on any session. Postgres
+        ends a session a moment after its client goes, so read until it has; fails
+        when it never does."""
+        deadline = asyncio.get_running_loop().time() + COORDINATION_TIMEOUT
+        while True:
+            sessions, locks = await self.session_pids(pooled=False), await self.lock_pids()
+            if not sessions and not locks:
+                return
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError(f"left over: sessions {sessions}, locks {locks} ({context})")
+            await asyncio.sleep(0.01)
+
+    async def assert_nothing_left(self, *replicas: _Replica, context: str = "") -> None:
+        """No advisory lock, no session outside the pools, no pooled connection still
+        out, no more pooled sessions than the pools hold, and the in-process lock
+        free."""
+        assert not ldap_sync_service._sync_lock.locked(), context
+        assert [r.engine.pool.checkedout() for r in replicas] == [0] * len(replicas), context
+        await self.until_no_lock_connection(context)
+        # At most: a pooled connection invalidated by a cancellation leaves an empty
+        # place in its pool.
+        assert len(await self.session_pids(pooled=True)) <= len(replicas), context
+
+
+@pytest.fixture
+async def own_database(monkeypatch):
+    """(observer, url) of a new database with auth's tables, dropped afterwards."""
+    monkeypatch.setattr(settings, "auth_method", "ldap")
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False)
+    name = f"herd_ldap_sync_{uuid.uuid4().hex[:12]}"
+    admin = create_async_engine(PG_DSN, isolation_level="AUTOCOMMIT")
+    async with admin.connect() as conn:
+        await conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    try:
+        url = make_url(PG_DSN).set(database=name)
+        setup = _Replica(url)
+        async with setup.engine.begin() as conn:
+            await conn.exec_driver_sql("CREATE SCHEMA auth")
+        await assert_connected_schema(setup.engine, "auth")
+        async with setup.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await setup.engine.dispose()
+        yield _Observer(admin, name), url
+    finally:
+        async with admin.connect() as conn:
+            await conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.dispose()
+
+
+@pytest.fixture
+async def observer(own_database):
+    return own_database[0]
+
+
+@pytest.fixture
+async def replica(own_database, monkeypatch):
+    replica = _Replica(own_database[1])
+    replica.become_this_process(monkeypatch)
+    yield replica
+    for task in list(ldap_sync_service._background_tasks):
+        await asyncio.wait({task}, timeout=COORDINATION_TIMEOUT)
+    await replica.engine.dispose()
+
+
+async def _seed_corpse(replica: _Replica) -> uuid.UUID:
+    async with replica.sessions() as session:
+        corpse = LdapSyncRun(
+            trigger="interval", status="running", started_at=datetime.now(timezone.utc) - STALE_AGE
+        )
+        session.add(corpse)
+        await session.commit()
+        return corpse.id
+
+
+async def _runs(replica: _Replica) -> dict[uuid.UUID, tuple[str, str, str | None]]:
+    async with replica.sessions() as session:
+        rows = (await session.execute(select(LdapSyncRun))).scalars()
+        return {run.id: (run.trigger, run.status, run.error) for run in rows}
+
+
+def _around_execute_run(monkeypatch, before):
+    """Await `before(db)` inside the slot, right before the real execute_run."""
+    real = ldap_sync_service.execute_run
+
+    async def wrapped(db, run):
+        await before(db)
+        return await real(db, run)
+
+    monkeypatch.setattr(ldap_sync_service, "execute_run", wrapped)
+
+
+async def _pid(db) -> int:
+    return await db.scalar(text("SELECT pg_backend_pid()"))
+
+
+async def _drain_background() -> None:
+    for task in list(ldap_sync_service._background_tasks):
+        await asyncio.wait_for(task, timeout=COORDINATION_TIMEOUT)
+
+
+async def test_an_interval_run_completes_on_a_pool_of_one(replica, observer, monkeypatch):
+    """Issue #2175. The run writes its row and the reap flips the corpse, with one
+    pooled connection out at a time, while the lock sits on a backend that is not
+    the pool's and is idle outside any transaction."""
+    corpse = await _seed_corpse(replica)
+    seen = {}
+
+    async def look(db):
+        seen["run_pid"] = await _pid(db)
+        seen["lock_pids"] = await observer.lock_pids()
+        (lock_pid,) = seen["lock_pids"]
+        seen["lock_state"] = await observer.state_of(lock_pid)
+
+    _around_execute_run(monkeypatch, look)
+    replica.peak = 0
+    await ldap_sync_loop._run_interval_tick()
+
+    assert replica.peak == 1
+    assert len(seen["lock_pids"]) == 1 and seen["run_pid"] not in seen["lock_pids"]
+    assert seen["lock_state"] == "idle"
+    runs = await _runs(replica)
+    assert runs.pop(corpse) == ("interval", "failed", ldap_sync_service.STALE_RUN_ERROR)
+    assert list(runs.values()) == [("interval", "success", None)]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_sync_now_completes_on_a_pool_of_one(replica, observer, monkeypatch):
+    """The same through the route, whose role check reads the user on the request's
+    own session. The 202 leaves the lock held for the background task, which ends it."""
+    corpse = await _seed_corpse(replica)
+    admin_id = uuid.uuid4()
+    async with replica.sessions() as session:
+        session.add(
+            User(
+                id=admin_id, email="a@test.com", username="a", role=Role.SUPERADMIN, is_active=True
+            )
+        )
+        await session.commit()
+
+    async def request_session():
+        async with replica.sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, request_session)
+    go_on = asyncio.Event()
+
+    async def hold(_db):
+        await go_on.wait()
+
+    _around_execute_run(monkeypatch, hold)
+    token = create_access_token({"sub": str(admin_id), "role": "superadmin"})
+    replica.peak = 0
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/admin/ldap-sync/run", headers={"Authorization": f"Bearer {token}"}
+            )
+        assert response.status_code == 202, response.text
+        assert len(await observer.lock_pids()) == 1, "the lock outlives the request"
+        assert ldap_sync_service._sync_lock.locked()
+    finally:
+        go_on.set()
+    await _drain_background()
+
+    assert replica.peak == 1
+    runs = await _runs(replica)
+    assert runs.pop(corpse) == ("interval", "failed", ldap_sync_service.STALE_RUN_ERROR)
+    assert runs == {uuid.UUID(response.json()["run_id"]): ("manual", "success", None)}
+    await observer.assert_nothing_left(replica)
+
+
+async def _run_directly(replica) -> None:
+    async with replica.sessions() as db:
+        await ldap_sync_service.run_sync(db)
+
+
+async def _run_in_the_background(replica) -> None:
+    await ldap_sync_service.start_background_run("manual")
+    await _drain_background()
+
+
+PATHS = pytest.mark.parametrize("path", [_run_directly, _run_in_the_background])
+
+
+@PATHS
+async def test_a_run_that_raises_leaves_no_lock_and_no_session(
+    path, replica, observer, monkeypatch
+):
+    held = []
+
+    async def raising(_db, _run):
+        held.append(await observer.lock_pids())
+        raise RuntimeError("the run failed")
+
+    monkeypatch.setattr(ldap_sync_service, "execute_run", raising)
+    if path is _run_directly:
+        with pytest.raises(RuntimeError, match="the run failed"):
+            await path(replica)
+    else:
+        await path(replica)  # the task logs it: nobody awaits a background run
+    assert [len(pids) for pids in held] == [1]
+    await observer.assert_nothing_left(replica)
+
+
+@PATHS
+async def test_a_failed_unlock_ends_the_lock_with_its_session(
+    path, replica, observer, monkeypatch, caplog
+):
+    """The connection is alive and still holds the lock when the unlock raises: only
+    ending the session drops it. The run's own outcome stands."""
+    held = []
+
+    async def unlock_fails(_conn, _key):
+        held.append(await observer.lock_pids())
+        raise RuntimeError("unlock failed")
+
+    monkeypatch.setattr(advisory_lock, "session_unlock", unlock_fails)
+    await path(replica)
+    assert [len(pids) for pids in held] == [1]
+    assert "ldap_sync_advisory_unlock_failed" in [getattr(r, "action", "") for r in caplog.records]
+    assert [status for _, status, _ in (await _runs(replica)).values()] == ["success"]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_hand_off_that_fails_releases_the_slot(replica, observer, monkeypatch):
+    """The task cannot be created after the lock was taken: start_background_run
+    still owns the slot and releases it."""
+    held = []
+
+    def no_task(coro, **_kwargs):
+        held.append(ldap_sync_service._sync_lock.locked())
+        raise RuntimeError("no task")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(asyncio, "Task", no_task)
+        with pytest.raises(RuntimeError, match="no task"):
+            await ldap_sync_service.start_background_run("manual")
+    assert held == [True]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_task_cancelled_before_the_loop_runs_it_again_releases_the_slot(replica, observer):
+    """A task cancelled before its first step never runs its body, so a finally
+    in it never runs either; the hand-off runs that first step itself."""
+    await ldap_sync_service.start_background_run("manual")
+    (task,) = ldap_sync_service._background_tasks
+    task.cancel()
+    await asyncio.wait({task}, timeout=COORDINATION_TIMEOUT)
+    assert task.cancelled()
+    await observer.assert_nothing_left(replica)
+
+
+class _Phase:
+    """Where in the slot's life the code is: "opening" (the lock's connection and the
+    try-lock), "held", "unlocking", or "closing" (the connection, after the unlock)."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.now = "opening"
+        try_lock, unlock = advisory_lock.session_try_lock, advisory_lock.session_unlock
+
+        async def session_try_lock(conn, key):
+            self.now = "opening"
+            acquired = await try_lock(conn, key)
+            self.now = "held"
+            return acquired
+
+        async def session_unlock(conn, key):
+            self.now = "unlocking"
+            await unlock(conn, key)
+            self.now = "closing"
+
+        monkeypatch.setattr(advisory_lock, "session_try_lock", session_try_lock)
+        monkeypatch.setattr(advisory_lock, "session_unlock", session_unlock)
+
+
+async def _cancelled_at(coro, position: int, suspensions: list[str], phase: _Phase):
+    return await _drive(coro, position, suspensions, phase)
+
+
+@types.coroutine
+def _drive(coro, position: int, suspensions: list[str], phase: _Phase):
+    """Await coro, cancelling the task that runs it at its position-th suspension,
+    the way Task.cancel() does it: the future waited on is cancelled, and
+    CancelledError is raised at that await. `suspensions` gains the phase of each."""
+    resume, value = coro.send, None
+    while True:
+        try:
+            waited_on = resume(value)
+        except StopIteration as done:
+            return done.value
+        suspensions.append(phase.now)
+        if len(suspensions) == position:
+            asyncio.current_task().cancel()
+        try:
+            value = yield waited_on
+            resume = coro.send
+        except BaseException as raised:
+            resume, value = coro.throw, raised
+
+
+async def _cancel_at_every_await(run_once, observer, replica, phase) -> set[str]:
+    """run_once(position, suspensions) for position 1, 2, ... until one run ends
+    before its position is reached. After each: nothing left. Returns the phases a
+    cancellation landed in. Each run starts with an empty pool: a cancellation can
+    cost the pool its connection, and a run that has to connect again has more
+    awaits, so the positions of two runs would not be the same awaits."""
+    phases: set[str] = set()
+    position = 0
+    while True:
+        position += 1
+        suspensions: list[str] = []
+        phase.now = "opening"
+        await replica.engine.dispose()
+        cancelled = await run_once(position, suspensions)
+        await observer.assert_nothing_left(replica, context=f"cancelled at await {position}")
+        if len(suspensions) < position:
+            assert not cancelled
+            return phases
+        assert cancelled, f"the cancellation at await {position} was swallowed"
+        phases.add(suspensions[position - 1])
+
+
+async def _ends_cancelled(coro) -> bool:
+    task = asyncio.create_task(coro)
+    await asyncio.wait({task}, timeout=COORDINATION_TIMEOUT)
+    if task.cancelled():
+        return True
+    task.result()
+    return False
+
+
+async def test_a_run_cancelled_at_any_await_leaves_no_lock_and_no_session(
+    replica, observer, monkeypatch
+):
+    phase = _Phase(monkeypatch)
+
+    async def run_once(position, suspensions):
+        async with replica.sessions() as db:
+            run = ldap_sync_service.run_sync(db)
+            return await _ends_cancelled(_cancelled_at(run, position, suspensions, phase))
+
+    phases = await _cancel_at_every_await(run_once, observer, replica, phase)
+    assert phases == {"opening", "held", "unlocking", "closing"}
+
+
+async def test_sync_now_cancelled_at_any_await_before_the_hand_off_leaves_nothing(
+    replica, observer, monkeypatch
+):
+    """The request's half, up to the hand-off. The task's own awaits are the next test's."""
+    phase = _Phase(monkeypatch)
+
+    async def run_once(position, suspensions):
+        start = ldap_sync_service.start_background_run("manual")
+        cancelled = await _ends_cancelled(_cancelled_at(start, position, suspensions, phase))
+        await _drain_background()
+        return cancelled
+
+    phases = await _cancel_at_every_await(run_once, observer, replica, phase)
+    assert phases == {"opening", "held"}
+
+
+async def test_a_background_run_cancelled_at_any_await_leaves_nothing(
+    replica, observer, monkeypatch
+):
+    """The task's half, from its first await to the end of the release."""
+    phase = _Phase(monkeypatch)
+    real = ldap_sync_service._run_in_background
+
+    async def run_once(position, suspensions):
+        monkeypatch.setattr(
+            ldap_sync_service,
+            "_run_in_background",
+            lambda run_id, slot: _cancelled_at(real(run_id, slot), position, suspensions, phase),
+        )
+        await ldap_sync_service.start_background_run("manual")
+        (task,) = ldap_sync_service._background_tasks
+        await asyncio.wait({task}, timeout=COORDINATION_TIMEOUT)
+        return task.cancelled()
+
+    phases = await _cancel_at_every_await(run_once, observer, replica, phase)
+    assert phases == {"held", "unlocking", "closing"}
+
+
+async def test_another_replica_stays_out_while_a_run_holds_the_lock(
+    own_database, replica, observer
+):
+    """Two service engines on one database, each with its own in-process lock. The
+    refused replica reaps nothing, writes no row, and leaves no session."""
+    corpse = await _seed_corpse(replica)
+    other = _Replica(own_database[1])
+
+    async def other_replica_runs() -> None:
+        with pytest.MonkeyPatch.context() as patched:
+            other.become_this_process(patched)
+            patched.setattr(ldap_sync_service, "_sync_lock", asyncio.Lock())
+            try:
+                async with other.sessions() as db:
+                    await ldap_sync_service.run_sync(db)
+            finally:
+                assert not ldap_sync_service._sync_lock.locked()
+
+    try:
+        async with ldap_sync_service._SyncSlot():
+            held_by = await observer.lock_pids()
+            with pytest.raises(ldap_sync_service.SyncBusyError) as refused:
+                await other_replica_runs()
+            assert refused.value.reason == "replica"
+            assert await observer.lock_pids() == held_by and len(held_by) == 1
+            assert await _runs(replica) == {corpse: ("interval", "running", None)}
+        await observer.assert_nothing_left(replica, other)
+
+        await other_replica_runs()
+        runs = await _runs(replica)
+        assert runs.pop(corpse)[1:] == ("failed", ldap_sync_service.STALE_RUN_ERROR)
+        assert [status for _, status, _ in runs.values()] == ["success"]
+        await observer.assert_nothing_left(replica, other)
+    finally:
+        await other.engine.dispose()
+
+
+async def test_a_lock_connection_lost_mid_run_lets_the_run_finish_and_the_slot_go(
+    replica, observer, monkeypatch, caplog
+):
+    """What a dropped lock connection does today (nothing checks for it): Postgres
+    frees the lock at once, the run goes on to its end, and the release logs the
+    failed unlock and frees the in-process lock."""
+    after_the_loss = []
+
+    async def lose_the_lock(_db):
+        (lock_pid,) = await observer.lock_pids()
+        await observer.terminate(lock_pid)
+        after_the_loss.append(await observer.lock_pids())
+
+    _around_execute_run(monkeypatch, lose_the_lock)
+    await _run_directly(replica)
+    assert after_the_loss == [set()], "another replica could start here"
+    assert [status for _, status, _ in (await _runs(replica)).values()] == ["success"]
+    assert "ldap_sync_advisory_unlock_failed" in [getattr(r, "action", "") for r in caplog.records]
+    await observer.assert_nothing_left(replica)

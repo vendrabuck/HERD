@@ -52,6 +52,7 @@ deactivated_by_sync=False, admin intent outranking the directory.
 """
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -1499,60 +1500,29 @@ class SyncBusyError(Exception):
         super().__init__(f"LDAP sync busy: {reason}")
 
 
-async def _release_sync_locks(lock_conn: AsyncConnection | None) -> None:
-    """Release the advisory lock (on the SAME connection that acquired it;
-    advisory locks are session-scoped) and then the in-process lock.
-
-    lock_conn is not None only when the advisory lock was acquired on it.
-    C2: a failed unlock invalidates the connection instead of politely
-    closing it. Pooled close() only rolls back and returns the connection to
-    the pool, and a session-scoped advisory lock survives rollback, so a
-    lock could ride an idle pooled connection until process restart.
-    invalidate() is a hard DBAPI close that drops server-side session state,
-    including the lock. The except is BaseException, not Exception, so a
-    task cancellation arriving mid-unlock still triggers the invalidate
-    before the cancellation propagates; anything that is not a plain
-    Exception (cancellation, SystemExit, ...) is re-raised after cleanup so
-    it is never swallowed. The asyncio lock release always happens in the
-    outermost finally, regardless of how this function exits.
-    """
-    try:
-        if lock_conn is not None:
-            try:
-                await advisory_lock.session_unlock(lock_conn, _ADVISORY_LOCK_KEY)
-                await lock_conn.close()
-            except BaseException as exc:
-                logger.exception(
-                    "advisory unlock failed; invalidating connection to drop the session lock",
-                    extra={"action": "ldap_sync_advisory_unlock_failed"},
-                )
-                try:
-                    await lock_conn.invalidate()
-                except Exception:
-                    logger.exception(
-                        "sync lock connection invalidate failed",
-                        extra={"action": "ldap_sync_lock_conn_invalidate_failed"},
-                    )
-                if not isinstance(exc, Exception):
-                    raise
-    finally:
-        _sync_lock.release()
-
-
 class _SyncSlot:
     """Async context manager for the run-serialization slot.
 
     __aenter__ raises SyncBusyError instead of acquiring when the slot is
     held, and releases anything it already acquired before raising (the
     in-process lock is only held between a successful asyncio.Lock.acquire
-    and either a raised SyncBusyError or a caller-driven release). By
-    default __aexit__ releases both locks; a caller handing the connection
-    off to a background task calls hand_off() first so __aexit__ becomes a
-    no-op and the background task's own finally owns the release instead.
+    and either a raised exception or release()). By default __aexit__ calls
+    release(); a background task that takes the slot over calls hand_off()
+    first, so __aexit__ becomes a no-op and the task's own finally calls
+    release() instead.
+
+    On Postgres the advisory lock is held on a connection of its own from
+    advisory_lock.dedicated_connection (issue #2175), outside auth's pool, so
+    a run holds no pooled connection for its lock. That helper is a context
+    manager, and the slot can outlive the block that entered it (the
+    hand-off), so the slot keeps it open on an AsyncExitStack, which
+    release() unwinds from whichever task owns the slot by then.
     """
 
     def __init__(self) -> None:
+        # Not None only while the advisory lock is held on it.
         self.lock_conn: AsyncConnection | None = None
+        self._lock_context = contextlib.AsyncExitStack()
         self._handed_off = False
 
     async def __aenter__(self) -> "_SyncSlot":
@@ -1563,46 +1533,80 @@ class _SyncSlot:
         # two rapid callers cannot both pass the check and both acquire.
         await _sync_lock.acquire()
         try:
-            # Cross-replica layer, on a dedicated connection held for the
-            # whole run because advisory locks are session-scoped: acquire
-            # and release must happen on one connection.
+            # Cross-replica layer, on one connection held for the whole run
+            # because advisory locks are session-scoped: acquire and release
+            # must happen on one connection.
             if advisory_lock.is_postgres_dialect(database.engine.dialect.name):
-                self.lock_conn = await database.engine.connect()
-                acquired = await advisory_lock.session_try_lock(self.lock_conn, _ADVISORY_LOCK_KEY)
+                # Until pop_all() below, leaving this block closes the
+                # connection, or invalidates it when the block raised (a
+                # failed lock call, a cancellation), so no early exit leaves
+                # a session or a lock behind.
+                async with contextlib.AsyncExitStack() as opening:
+                    conn = await opening.enter_async_context(
+                        advisory_lock.dedicated_connection(database.engine)
+                    )
+                    acquired = await advisory_lock.session_try_lock(conn, _ADVISORY_LOCK_KEY)
+                    if acquired:
+                        # C1: a transaction left open here would idle for the
+                        # whole run, and a server-side idle_in_transaction_
+                        # session_timeout could kill it, silently dropping the
+                        # cross-replica lock mid-run. The connection is in
+                        # AUTOCOMMIT mode, so none is open on the server; the
+                        # commit ends SQLAlchemy's own transaction state and
+                        # keeps this true whatever the mode. Session-level
+                        # advisory locks survive transaction end.
+                        await conn.commit()
+                        self._lock_context = opening.pop_all()
+                        self.lock_conn = conn
                 if not acquired:
-                    # Invariant: lock_conn is not None only while the
-                    # advisory lock is held on it, so release paths can
-                    # unlock unconditionally. Not acquired: close and forget
-                    # it first.
-                    conn, self.lock_conn = self.lock_conn, None
-                    await conn.close()
                     raise SyncBusyError("replica")
-                # C1: pg_try_advisory_lock autobegins a transaction on this
-                # connection; left open, it idles in transaction for the
-                # whole run and a server-side idle_in_transaction_session_
-                # timeout can kill it, silently dropping the cross-replica
-                # lock mid-run. Session-level advisory locks survive
-                # transaction end, so committing here is safe and required.
-                await self.lock_conn.commit()
         except BaseException:
             # Every early exit from here (replica busy, connect failure,
-            # cancellation) still owns the asyncio lock and must release
-            # exactly what was acquired.
-            await _release_sync_locks(self.lock_conn)
+            # cancellation) still owns the asyncio lock.
+            _sync_lock.release()
             raise
         return self
 
     def hand_off(self) -> None:
         self._handed_off = True
 
+    async def release(self) -> None:
+        """Release the advisory lock (on the SAME connection that acquired it;
+        advisory locks are session-scoped), end that connection, and then
+        release the in-process lock. Called once, by whoever owns the slot.
+
+        C2: when the unlock raises, the exception unwinds dedicated_connection,
+        which invalidates the connection instead of politely closing it: a hard
+        close that ends the Postgres session, and the lock with it. The except
+        is BaseException, not Exception, so a task cancellation arriving
+        mid-unlock is logged the same way; anything that is not a plain
+        Exception (cancellation, SystemExit, ...) is re-raised so it is never
+        swallowed. The asyncio lock release always happens in the outermost
+        finally, regardless of how this method exits.
+        """
+        lock_conn, self.lock_conn = self.lock_conn, None
+        try:
+            async with self._lock_context:
+                if lock_conn is not None:
+                    await advisory_lock.session_unlock(lock_conn, _ADVISORY_LOCK_KEY)
+        except BaseException as exc:
+            logger.exception(
+                "advisory unlock failed; connection invalidated to drop the session lock",
+                extra={"action": "ldap_sync_advisory_unlock_failed"},
+            )
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            _sync_lock.release()
+
     async def __aexit__(self, exc_type, exc, tb) -> None:
         if not self._handed_off:
-            await _release_sync_locks(self.lock_conn)
+            await self.release()
 
 
-async def _run_in_background(run_id: uuid.UUID, lock_conn: AsyncConnection | None) -> None:
-    """Background half of start_background_run: owns both locks from the
-    moment it is scheduled and must release them on every path.
+async def _run_in_background(run_id: uuid.UUID, slot: _SyncSlot) -> None:
+    """Background half of start_background_run: takes the slot over in its
+    first statement and must release it on every path.
 
     The pass runs on its own session (database.AsyncSessionLocal), never the
     caller's, which may already be closed by the time this executes.
@@ -1610,6 +1614,7 @@ async def _run_in_background(run_id: uuid.UUID, lock_conn: AsyncConnection | Non
     failure; the except here is a belt for machinery outside it, so the task
     never ends with an unretrieved exception.
     """
+    slot.hand_off()
     try:
         try:
             async with database.AsyncSessionLocal() as session:
@@ -1624,7 +1629,7 @@ async def _run_in_background(run_id: uuid.UUID, lock_conn: AsyncConnection | Non
                     return
                 await execute_run(session, run)
         finally:
-            await _release_sync_locks(lock_conn)
+            await slot.release()
     except Exception:
         logger.exception(
             "LDAP sync background task failed",
@@ -1647,17 +1652,33 @@ async def start_background_run(trigger: str) -> uuid.UUID:
     trigger. Inside the slot, not before it, so a call that ends in
     SyncBusyError reaps nothing: that path is precisely when another run is
     alive and its row must not be touched.
+
+    Takes at most one pooled connection at a time (the reap's session, the
+    run row's, then the task's), beside the lock's own connection outside the
+    pool (issue #2175). A caller that holds a session of its own gives its
+    connection back first (the router does), or a pool of one cannot serve
+    both.
     """
     async with _SyncSlot() as slot:
         await _reap_stale_running_runs_on_own_session()
         async with database.AsyncSessionLocal() as session:
             run = await create_run(session, trigger)
             run_id = run.id
-        task = asyncio.create_task(_run_in_background(run_id, slot.lock_conn))
+        # eager_start runs the task's first step here, before Task() returns,
+        # so the task owns the slot (hand_off is its first statement) and is
+        # inside its try/finally before anything can cancel it. A task from
+        # create_task that is cancelled before its first step never runs its
+        # body, so its finally would never release the slot. If Task() itself
+        # fails, the body never ran, hand_off was never called, and this block
+        # releases the slot.
+        background = _run_in_background(run_id, slot)
+        try:
+            task = asyncio.Task(background, loop=asyncio.get_running_loop(), eager_start=True)
+        except BaseException:
+            background.close()
+            raise
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
-        # From here the task owns both locks and the lock connection.
-        slot.hand_off()
         return run_id
 
 
@@ -1680,6 +1701,11 @@ async def run_sync(db: AsyncSession, *, trigger: str = "manual") -> LdapSyncRun:
     effect before the run row existed. A reap failure is logged and
     swallowed by _reap_stale_running_runs_on_own_session itself, never
     allowed to fail this sync run.
+
+    Pooled connections (issue #2175): db's own, plus the reap's before db is
+    first used, never both at once unless the caller's db already holds one.
+    The interval loop's does not, so its run completes on a pool of one. The
+    lock's connection is outside the pool.
     """
     async with _SyncSlot():
         await _reap_stale_running_runs_on_own_session()
