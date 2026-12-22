@@ -377,3 +377,37 @@ async def fetch_free_devices(
             )
     except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise _unavailable("candidates", exc) from exc
+
+
+# Issue #2149: inventory's cap on the ids of one `POST /devices/batch` (INV-BATCH-1).
+DEVICE_BATCH_MAX_IDS = 500
+
+
+async def fetch_devices_batch(
+    client: httpx.AsyncClient, headers: dict[str, str], device_ids: list[str]
+) -> list[dict[str, Any]]:
+    """THE one read of several devices by id in this service (issue #2149): inventory's
+    `POST /devices/batch`, sent with the headers the caller gives, which carry the
+    acting person's own bearer token, so inventory applies that person's visibility
+    (INV-BATCH-3, INV-BATCH-4) and answers nothing they could not read one by one.
+
+    Takes at most DEVICE_BATCH_MAX_IDS ids (inventory refuses more with a 422) and
+    sends no request for none. Returns the answer's `items` that are objects; raises
+    `httpx.HTTPError` for a transport failure or a non-2xx answer, and
+    `UpstreamBodyUnusable` for a body that is not an object holding a list under
+    `items` (never the body's text). The caller decides what a failure means.
+    """
+    if not device_ids:
+        return []
+    if len(device_ids) > DEVICE_BATCH_MAX_IDS:
+        raise ValueError(f"at most {DEVICE_BATCH_MAX_IDS} device ids per batch read")
+    base = settings.inventory_service_url.rstrip("/")
+    resp = await client.post(
+        f"{base}/devices/batch", json={"device_ids": device_ids}, headers=headers
+    )
+    resp.raise_for_status()
+    body = read_json_body(resp, expect=dict)
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return [item for item in items if isinstance(item, dict)]
