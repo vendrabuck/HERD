@@ -38,7 +38,9 @@ Limits:
 
 - not seen: a value an operator sets in `.env` (the budget is computed from the
   compose defaults only), extra execution replicas (`EXECUTION_POLLER_ONLY`, each one
-  another full pool), connections from psql, `make migrate`, or test harnesses, a
+  another full pool), the connections execution opens outside its pool for wiring
+  pass locks (at most 2 per replica, issue #2115), connections from psql,
+  `make migrate`, or test harnesses, a
   logging block set through `docker compose -f` files outside the repository, and a
   daemon-level `log-opts`;
 - not judged: whether 10 MB times 5 suits a given host's disk, or whether 200 suits its
