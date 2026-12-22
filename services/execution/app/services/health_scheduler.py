@@ -37,6 +37,12 @@ templates across many devices otherwise re-fetches the same template from
 inventory on every single poll. `_fetch_template_cached` caches a fetched
 template by template_id for `template_cache_ttl_seconds` (default 300).
 
+A row does not outlive its device (issue #2134): when a row comes due and inventory
+says the device does not exist (`device_absence.devices_absent_from_inventory`), the
+row is removed by one statement guarded on the claim. That covers a device still in
+the cached registry (its device read answers 404) and one that is not, which is how
+most deleted devices are met, since the registry drops them on its next refresh.
+
 This module never raises out of the loop; a poll that crashes is
 logged and the row resweeps on the next tick.
 """
@@ -50,8 +56,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
+from fastapi import HTTPException
 from herd_common.outbox import enqueue_event
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -60,6 +67,7 @@ from app.config import settings
 from app.models.device_health_status import DeviceHealthStatus
 from app.models.execution_run import RunInitiator
 from app.models.outbox import OutboxEvent
+from app.services.device_absence import devices_absent_from_inventory
 from app.services.execution_service import (
     fetch_device,
     fetch_template,
@@ -343,6 +351,47 @@ async def _claim_row(db: AsyncSession, device_id: uuid.UUID, now: datetime) -> b
     return (result.rowcount or 0) > 0
 
 
+class DeviceAbsentError(Exception):
+    """Inventory says the polled device does not exist; the poll wrote nothing."""
+
+
+async def _remove_rows_of_absent_devices(
+    session_factory: async_sessionmaker[AsyncSession],
+    device_ids,
+    claimed_until: datetime,
+) -> None:
+    """Delete the health rows of devices inventory says do not exist (OPS-POLL-15).
+
+    `claimed_until` is the `next_poll_at` the caller wrote when it took the rows. A row
+    that no longer holds it was rescheduled by another writer since (a peer poller
+    after the claim window, or a booking that pulled the poll earlier), so it is left
+    to that schedule, whose poll asks again. One statement and one commit per device:
+    holding one row lock at a time, a removal cannot deadlock with a tier transition
+    that updates several rows at once.
+    """
+    for device_id in device_ids:
+        async with session_factory() as db:
+            result = await db.execute(
+                delete(DeviceHealthStatus)
+                .where(
+                    DeviceHealthStatus.device_id == device_id,
+                    DeviceHealthStatus.next_poll_at == claimed_until,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+        if result.rowcount:
+            logger.info(
+                "health_row_removed: device %s does not exist in inventory",
+                device_id,
+                extra={
+                    "action": "health_row_removed",
+                    "device_id": str(device_id),
+                    "reason": "device_absent",
+                },
+            )
+
+
 # --- Tiered intervals (issue #24) ---
 
 
@@ -375,7 +424,8 @@ async def apply_tier_transition(session_factory, device_ids, tier: str) -> None:
     first registry seed) gets one inserted for the in-use transition; its
     first poll still waits for the device to appear in the polling registry
     (up to health_poll_registry_refresh_seconds), but it enters that first
-    poll already on the in-use tier.
+    poll already on the in-use tier. A row inserted for a device deleted
+    meanwhile is due at once, so the next tick that reaches it removes it.
 
     `session_factory` accepts either an async_sessionmaker or the NATS
     consumer's get_db_session convention; both yield a session via
@@ -532,16 +582,29 @@ async def fire_poll(
     The template fetch goes through `_fetch_template_cached` (issue #316):
     devices sharing a template hit the module-level cache instead of
     inventory on every poll.
+
+    Raises DeviceAbsentError, with nothing written, when the device read answers
+    404 and inventory then says the device does not exist: the caller holds the
+    row's claim, so it removes the row (issue #2134). A 404 inventory does not
+    confirm, a 404 on the template, and every other failure are a failed poll.
     """
     started = datetime.now(timezone.utc)
     last_status = "UNKNOWN"
     last_run_id: uuid.UUID | None = None
     poll_failed = False
+    device_data = None
 
     try:
         device_data = await fetch_device(device_id)
         template_data = await _fetch_template_cached(device_data["template_id"], started)
     except Exception as exc:
+        if (
+            device_data is None
+            and isinstance(exc, HTTPException)
+            and exc.status_code == 404
+            and device_id in await devices_absent_from_inventory([device_id])
+        ):
+            raise DeviceAbsentError(str(device_id)) from None
         # The class name in `extra`, the exception text in the message only
         # (docs/specs/CONVENTIONS.md, "Log extras").
         logger.warning(
@@ -618,12 +681,18 @@ async def fire_poll(
     # commits, so the event row commits atomically with the status update
     # (issue #21). The relay (main.py) publishes the staged row to NATS.
     async with session_factory() as status_session:
-        row = await status_session.get(DeviceHealthStatus, device_id)
+        # Locked, so a peer cannot remove the row between this read and the commit.
+        row = await status_session.get(DeviceHealthStatus, device_id, with_for_update=True)
         if row is None:
-            # Race: seed step missed this device. Create a row now.
-            row = DeviceHealthStatus(device_id=device_id, next_poll_at=datetime.now(timezone.utc))
-            status_session.add(row)
-            await status_session.flush()
+            # A claimed row can only be gone because a peer removed it for a device
+            # that does not exist (this poll outlived its claim window). Writing it
+            # again would bring the deleted device back into the list.
+            logger.info(
+                "health_poll_row_gone: device %s has no health row; nothing written",
+                device_id,
+                extra={"action": "health_poll_row_gone", "device_id": str(device_id)},
+            )
+            return
         old_failures = row.consecutive_failures or 0
         old_status = row.last_status or "UNKNOWN"
         if poll_failed:
@@ -699,7 +768,9 @@ async def run_tick(
     the window), and a peer poller replica that claims a still-waiting row
     simply wins the conditional update and this replica skips it. The tick
     awaits every poll before returning, so a single replica never overlaps
-    its own ticks.
+    its own ticks. A due row whose device is not in the registry is not polled:
+    it is deferred one registry refresh, and removed when inventory says the
+    device does not exist (OPS-POLL-4, OPS-POLL-15).
 
     Returns the tick stats that are also emitted as the `health_tick`
     structured log: rows_due (total due, unbounded by the batch),
@@ -712,6 +783,8 @@ async def run_tick(
 
     stats = {"rows_due": 0, "rows_claimed": 0, "polls_fired": 0, "polls_deferred": 0}
     to_fire: list[tuple[uuid.UUID, int]] = []
+    unregistered: list[uuid.UUID] = []
+    deferred_until = now + timedelta(seconds=settings.health_poll_registry_refresh_seconds)
     async with session_factory() as db:
         due = await _due_rows(db, now)
         # rows_due stays exact either way: a partial batch means the LIMIT did
@@ -725,15 +798,26 @@ async def run_tick(
         for row in due:
             interval = _registry.get(row.device_id)
             if interval is None:
-                # Device dropped from registry; don't poll it. Push
-                # next_poll_at far enough out that the row doesn't
-                # reappear every tick.
-                row.next_poll_at = now + timedelta(
-                    seconds=settings.health_poll_registry_refresh_seconds
-                )
-                await db.commit()
+                unregistered.append(row.device_id)
                 continue
             to_fire.append((row.device_id, _effective_interval(interval, row.poll_tier)))
+        if unregistered:
+            # Not in the registry: no interval, or deleted. Don't poll it. Push
+            # next_poll_at far enough out that the row doesn't reappear every
+            # tick; that push is also the claim the removal below is guarded on.
+            # The rows are still locked by _due_rows, so this waits for nobody.
+            await db.execute(
+                update(DeviceHealthStatus)
+                .where(DeviceHealthStatus.device_id.in_(unregistered))
+                .values(next_poll_at=deferred_until)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+
+    if unregistered:
+        # No row lock is held while inventory is asked.
+        absent = await devices_absent_from_inventory(unregistered)
+        await _remove_rows_of_absent_devices(session_factory, absent, deferred_until)
 
     sem = asyncio.Semaphore(max(1, settings.health_poll_max_concurrency))
 
@@ -748,7 +832,12 @@ async def run_tick(
             stats["rows_claimed"] += 1
             stats["polls_fired"] += 1
             try:
-                await fire_poll(session_factory, device_id, interval, nc=nc)
+                try:
+                    await fire_poll(session_factory, device_id, interval, nc=nc)
+                except DeviceAbsentError:
+                    await _remove_rows_of_absent_devices(
+                        session_factory, [device_id], now + CLAIM_WINDOW
+                    )
             except Exception:
                 logger.exception("fire_poll crashed for device %s", device_id)
 
