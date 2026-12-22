@@ -1,11 +1,11 @@
 """Gather a thin seed view of a reservation for the AI assistant.
 
-Calls the reservations and inventory services with the caller's JWT so RBAC
+Calls the reservations, inventory, and cabling services with the caller's JWT so RBAC
 and device visibility apply normally. Returns a typed seed plus a pure render
 function so tests can assert structure and snapshot the rendered prompt.
 
 The seed is the opening user message for the iter-2 agentic loop: reservation
-metadata plus a flat list of devices with (id, name, template_name,
+metadata, the topology's name included, plus a flat list of devices with (id, name, template_name,
 template_vendor, template_model, status).
 Per-device detail, current configs, ports, execution-run history, and
 pathfind answers are pulled by the model on demand via the ToolDispatcher.
@@ -18,8 +18,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from herd_common.upstream_body import UpstreamBodyUnusable
 
 from app.config import settings
+from app.services.cabling_client import fetch_topology_name
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,10 @@ logger = logging.getLogger(__name__)
 DEVICE_FETCH_CONCURRENCY = 8
 GATHER_DEADLINE_SECONDS = 30.0
 HTTP_TIMEOUT_SECONDS = 15.0
+# The topology's name is read beside the devices and only decorates the seed (issue
+# #2178), so it has its own short bound and fails open: a slow cabling costs the name.
+TOPOLOGY_NAME_TIMEOUT_SECONDS = 5.0
+UNNAMED_TOPOLOGY_DESCRIPTION = "a topology HERD could not name"
 
 _SEED_RESERVATION_FIELDS = (
     "id",
@@ -37,6 +43,16 @@ _SEED_RESERVATION_FIELDS = (
     "topology_type",
     "purpose",
     "owner_name",
+)
+# What render_seed_block writes: the fields above, with the topology's name, or the words
+# for a topology that has none, right after its id. Both are the seed's own keys, never
+# taken from the reservation's answer.
+_SEED_RENDERED_FIELDS = tuple(
+    rendered
+    for name in _SEED_RESERVATION_FIELDS
+    for rendered in (
+        (name, "topology_name", "topology_description") if name == "topology_id" else (name,)
+    )
 )
 _SEED_DEVICE_FIELDS = (
     "id",
@@ -142,6 +158,38 @@ async def _fetch_device(
     return body
 
 
+async def _name_topology(client: httpx.AsyncClient, token: str, topology_id: Any) -> dict[str, str]:
+    """The seed's entry for the topology's name: `topology_name`, or
+    `topology_description` when the read does not name it, fails, or is not answered in
+    TOPOLOGY_NAME_TIMEOUT_SECONDS. Empty, with no read, for a reservation without a
+    topology. Never raises for a failed read; it is logged by class and status."""
+    if topology_id is None:
+        return {}
+    name: str | None = None
+    try:
+        async with asyncio.timeout(TOPOLOGY_NAME_TIMEOUT_SECONDS):
+            name = await fetch_topology_name(
+                client,
+                {"Authorization": f"Bearer {token}"},
+                uuid.UUID(str(topology_id)),
+                timeout=TOPOLOGY_NAME_TIMEOUT_SECONDS,
+            )
+    except (httpx.HTTPError, UpstreamBodyUnusable, ValueError, TimeoutError) as exc:
+        logger.warning(
+            "assistant_seed_topology_name_unavailable",
+            extra={
+                "error_class": type(exc).__name__,
+                "status_code": (
+                    exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                ),
+                "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
+            },
+        )
+    if name is None:
+        return {"topology_description": UNNAMED_TOPOLOGY_DESCRIPTION}
+    return {"topology_name": name}
+
+
 async def gather_reservation_seed(token: str, reservation_id: uuid.UUID) -> ReservationSeed:
     """Fetch the thin seed bundle for the agentic assistant loop.
 
@@ -149,8 +197,9 @@ async def gather_reservation_seed(token: str, reservation_id: uuid.UUID) -> Rese
     Raises ContextDeadlineExceededError if the gather exceeds GATHER_DEADLINE_SECONDS.
     Raises ContextUpstreamUnavailableError if reservations or inventory cannot
     answer (transport error, non-2xx other than 404, or a non-JSON body).
-    No topology fetch is performed; the model retrieves topology details
-    through the find_path tool.
+    The topology is read for its name only, beside the devices, and that read never
+    fails the gather (`_name_topology`); the model retrieves topology details through
+    the find_path tool.
     """
     try:
         async with asyncio.timeout(GATHER_DEADLINE_SECONDS):
@@ -172,14 +221,24 @@ async def _gather_seed_inner(token: str, reservation_id: uuid.UUID) -> Reservati
         # return_exceptions=True so one failed device read waits for its
         # siblings instead of leaving them running against a closed client;
         # the first failure is then raised.
-        results = await asyncio.gather(*device_tasks, return_exceptions=True)
+        topology_task = _name_topology(client, token, reservation.get("topology_id"))
+        results = await asyncio.gather(topology_task, *device_tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
                 raise result
-        device_raws = results
+        topology_entry, *device_raws = results
+        reservation.update(topology_entry)
         devices = [_whitelist(dr, _SEED_DEVICE_FIELDS) for dr in device_raws if dr is not None]
 
     return ReservationSeed(reservation=reservation, devices=devices)
+
+
+def _seed_line_text(name: str) -> str:
+    """A topology's name as one line of the seed that cannot close its block. Any
+    signed-in user can name a topology, not only the reservation's owner, so a line break
+    in it must not start a line of its own and a tag in it must not read as the seed's:
+    runs of whitespace become one space, and angle brackets their HTML entities."""
+    return " ".join(name.split()).replace("<", "&lt;").replace(">", "&gt;")
 
 
 def render_seed_block(seed: ReservationSeed) -> str:
@@ -192,9 +251,10 @@ def render_seed_block(seed: ReservationSeed) -> str:
     parts: list[str] = []
 
     parts.append("<reservation>")
-    for key in _SEED_RESERVATION_FIELDS:
+    for key in _SEED_RENDERED_FIELDS:
         if key in seed.reservation:
-            parts.append(f"  {key}: {seed.reservation[key]}")
+            value = seed.reservation[key]
+            parts.append(f"  {key}: {_seed_line_text(value) if key == 'topology_name' else value}")
     parts.append("</reservation>")
 
     parts.append("<devices>")

@@ -52,7 +52,7 @@ import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
 from herd_common.field_masking import keys_treated_as_password, password_field_keys
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
-from herd_common.upstream_body import UpstreamBodyUnusable
+from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 from app.services import docs_sources, docs_web
@@ -68,6 +68,10 @@ HTTP_TIMEOUT_SECONDS = 15.0
 # decorate an answer cabling already gave, and the read fails open, so a slow
 # inventory costs the names, not up to HTTP_TIMEOUT_SECONDS more per call.
 PATH_NAMES_TIMEOUT_SECONDS = 5.0
+# Likewise the run list's name reads (issue #2178), and here the bound covers every
+# name read of the call together: they run at the same time, and what has not answered
+# by then is described in words.
+RUN_NAMES_TIMEOUT_SECONDS = 5.0
 DEFAULT_TOOL_RESULT_CHAR_CAP = 8000
 # Fraction of the result cap a read_doc window may occupy. The rest is
 # headroom for the surrounding JSON and for the escaping a text body picks up
@@ -119,6 +123,21 @@ CURRENT_VERSION_GONE_ERROR = (
 # name, or the read failed).
 HIDDEN_HOP_DESCRIPTION = "a device you cannot see"
 UNNAMED_HOP_DESCRIPTION = "a device HERD could not name"
+
+# Run row words (issue #2178, AI-TOOL-17), on the same rule: fixed text for whatever a
+# run row cannot name. A dynamic-instance run stores its hypervisor's id in `device_id`
+# (CFG-RUN-10), so its row says what the id is, named or not. No route lets a person
+# read another user's name by id, so another user is only ever these words; only an
+# admin can retry a run (CFG-RUN-5), so another person who retried is an administrator.
+HYPERVISOR_DESCRIPTION = "the hypervisor HERD runs the dynamic instance on"
+UNNAMED_DRIVER_DESCRIPTION = "a driver HERD could not name"
+WIRING_USER_DESCRIPTION = "HERD's wiring system"
+HEALTH_POLL_USER_DESCRIPTION = "HERD's health poll"
+HERD_USER_DESCRIPTION = "HERD itself, not a person"
+ASKER_DESCRIPTION = "the person asking"
+OTHER_USER_DESCRIPTION = "another user"
+OTHER_ADMIN_DESCRIPTION = "an administrator"
+UNNAMED_USER_DESCRIPTION = "a user HERD could not name"
 
 
 class ToolError(Exception):
@@ -274,9 +293,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "List recent execution runs for the current reservation. The "
             "reservation is fixed; you do not need to supply it. Optional "
             "filters: device_id (limit to runs on one device), status "
-            "(PENDING, RUNNING, SUCCESS, FAILED). Credential values in a run's "
-            "arguments, output, and error are replaced with [redacted], and "
-            "`redacted` says whether anything was."
+            "(PENDING, RUNNING, SUCCESS, FAILED). Each run carries device_name, "
+            "driver_name, and user_name beside device_id, driver_id, and user_id, "
+            "and retried_by_name beside retried_by when somebody retried it. When a "
+            "name is null the run carries device_description, driver_description, "
+            "user_description, or retried_by_description instead: the words to call "
+            "it by. A device_description beside a device_name says what that thing "
+            "is. Use the name or the words, not the id unless the person asks for "
+            "that id. Credential values in a run's arguments, output, and error are "
+            "replaced with [redacted], and `redacted` says whether anything was."
         ),
         "input_schema": {
             "type": "object",
@@ -851,9 +876,15 @@ class ToolDispatcher:
         http_client: httpx.AsyncClient | None = None,
         char_cap: int = DEFAULT_TOOL_RESULT_CHAR_CAP,
         docs_resolver: docs_web.Resolver | None = None,
+        caller_id: uuid.UUID | None = None,
+        caller_name: str | None = None,
     ) -> None:
         self._token = token
         self._reservation_id = reservation_id
+        # Who `token` belongs to, from its own claims (issue #2178): the only person a
+        # run row's user can be named as. Without them no user is named.
+        self._caller_id = caller_id
+        self._caller_name = caller_name
         self._owned_client = http_client is None
         self._http = http_client or httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS)
         self._char_cap = char_cap
@@ -1173,7 +1204,7 @@ class ToolDispatcher:
         url = f"{settings.inventory_service_url.rstrip('/')}/templates/{template_id}"
         resp = await self._http.get(url, headers=self._auth_headers)
         if resp.status_code == 404:
-            raise ToolError(f"template {template_id} not found")
+            raise ToolError("the device's template could not be found")
         resp.raise_for_status()
         template = resp.json()
         connection_type = template.get("connection_type")
@@ -1315,27 +1346,167 @@ class ToolDispatcher:
         # the batch cap, so ids past it would never reach the model named anyway.
         wanted = list(found)[:DEVICE_BATCH_MAX_IDS]
         names: dict[str, str] = {}
-        if wanted:
-            try:
-                items = await fetch_devices_batch(
-                    self._http,
-                    self._auth_headers,
-                    wanted,
-                    timeout=PATH_NAMES_TIMEOUT_SECONDS,
-                )
-            except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
-                _log_name_lookup_failure(exc)
-                items = []
-            asked = set(wanted)
-            for item in items:
-                device_id, name = _uuid_key(item.get("id")), item.get("name")
-                if device_id in asked and isinstance(name, str) and name.strip():
-                    names[device_id] = name
+        try:
+            await self._read_device_names(wanted, names, timeout=PATH_NAMES_TIMEOUT_SECONDS)
+        except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
+            _log_name_lookup_failure("ai_tool_path_names_unavailable", exc)
         named_paths = [
             [_named_hop(hop, names) if isinstance(hop, dict) else hop for hop in path]
             for path in paths
         ]
         return {**body, "paths": named_paths}
+
+    async def _read_device_names(
+        self, wanted: list[str], names: dict[str, str], *, timeout: float
+    ) -> None:
+        """Put into `names` the name of each device of `wanted` (canonical ids) that the
+        caller's own batch read names; an item the read was not asked about, or without a
+        usable name, names nothing. No ids send no request. Raises what
+        `fetch_devices_batch` raises."""
+        asked = set(wanted)
+        for item in await fetch_devices_batch(
+            self._http, self._auth_headers, wanted, timeout=timeout
+        ):
+            device_id, name = _uuid_key(item.get("id")), _usable_name(item)
+            if device_id in asked and name is not None:
+                names[device_id] = name
+
+    async def _read_names_by_id(
+        self, collection: str, wanted: list[str], names: dict[str, str]
+    ) -> None:
+        """Put into `names` the name of each record of an inventory collection with no
+        batch route (`drivers`, `hypervisors`), one `GET /<collection>/{id}` per id with
+        the caller's own token. A 403 or 404 is an answer, not a failure: the record is
+        not this person's to read, or is gone, and stays unnamed. Failed reads are logged
+        once, by the first one's shape and their count, and the others still name."""
+        failures: list[Exception] = []
+        base = f"{settings.inventory_service_url.rstrip('/')}/{collection}"
+
+        async def read(record_id: str) -> None:
+            try:
+                async with self._device_fetch_semaphore:
+                    resp = await self._http.get(
+                        f"{base}/{record_id}",
+                        headers=self._auth_headers,
+                        timeout=RUN_NAMES_TIMEOUT_SECONDS,
+                    )
+                if resp.status_code in (403, 404):
+                    return
+                resp.raise_for_status()
+                record = read_json_body(resp, expect=dict)
+            except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
+                failures.append(exc)
+                return
+            name = _usable_name(record)
+            if _uuid_key(record.get("id")) == record_id and name is not None:
+                names[record_id] = name
+
+        await asyncio.gather(*(read(record_id) for record_id in wanted))
+        if failures:
+            _log_name_lookup_failure(
+                "ai_tool_run_names_unavailable",
+                failures[0],
+                names_of=collection,
+                failed=len(failures),
+            )
+
+    async def _name_run_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Name the device, driver, and people of each run row (issue #2178, AI-TOOL-17).
+
+        Devices take ONE batch read of the distinct ids, drivers one read per distinct
+        id, and a dynamic-instance run's hypervisor (whose id execution stores as the
+        run's `device_id`) one read per distinct id, all with the caller's own token, at
+        the same time, and together within RUN_NAMES_TIMEOUT_SECONDS. People take no read
+        (`_run_user`). Whatever a read did not name, or had not named when the time was
+        up, is described in words, and the runs are answered either way.
+        """
+        devices: dict[str, None] = {}
+        hypervisors: dict[str, None] = {}
+        drivers: dict[str, None] = {}
+        for row in rows:
+            device_id, driver_id = _uuid_key(row.get("device_id")), _uuid_key(row.get("driver_id"))
+            if device_id is not None:
+                (hypervisors if _on_hypervisor(row) else devices)[device_id] = None
+            if driver_id is not None:
+                drivers[driver_id] = None
+        device_names: dict[str, str] = {}
+        hypervisor_names: dict[str, str] = {}
+        driver_names: dict[str, str] = {}
+
+        async def read_devices() -> None:
+            try:
+                await self._read_device_names(
+                    list(devices), device_names, timeout=RUN_NAMES_TIMEOUT_SECONDS
+                )
+            except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
+                _log_name_lookup_failure("ai_tool_run_names_unavailable", exc, names_of="devices")
+
+        try:
+            async with asyncio.timeout(RUN_NAMES_TIMEOUT_SECONDS):
+                await asyncio.gather(
+                    read_devices(),
+                    self._read_names_by_id("drivers", list(drivers), driver_names),
+                    self._read_names_by_id("hypervisors", list(hypervisors), hypervisor_names),
+                )
+        except TimeoutError as exc:
+            _log_name_lookup_failure("ai_tool_run_names_unavailable", exc, names_of="all")
+        return [
+            self._named_run(
+                row, hypervisor_names if _on_hypervisor(row) else device_names, driver_names
+            )
+            for row in rows
+        ]
+
+    def _named_run(
+        self, row: dict[str, Any], device_names: dict[str, str], driver_names: dict[str, str]
+    ) -> dict[str, Any]:
+        """A run row with each id's name, or the words for it, right after the id. The
+        name and description keys are the tool's own: any the row carried is dropped."""
+        named: dict[str, Any] = {}
+        for field, value in row.items():
+            if field in _RUN_NAME_KEYS:
+                continue
+            named[field] = value
+            if field == "device_id":
+                name = device_names.get(_uuid_key(value) or "")
+                named["device_name"] = name
+                if _on_hypervisor(row):
+                    named["device_description"] = HYPERVISOR_DESCRIPTION
+                elif name is None:
+                    named["device_description"] = UNNAMED_HOP_DESCRIPTION
+            elif field == "driver_id":
+                name = driver_names.get(_uuid_key(value) or "")
+                named["driver_name"] = name
+                if name is None:
+                    named["driver_description"] = UNNAMED_DRIVER_DESCRIPTION
+            elif field == "user_id":
+                name, words = self._run_user(value, row.get("initiator"))
+                named["user_name"] = name
+                if name is None:
+                    named["user_description"] = words
+            elif field == "retried_by" and value is not None:
+                name, words = self._run_user(value, None, other=OTHER_ADMIN_DESCRIPTION)
+                named["retried_by_name"] = name
+                if name is None:
+                    named["retried_by_description"] = words
+        return named
+
+    def _run_user(
+        self, user_id: Any, initiator: Any, *, other: str = OTHER_USER_DESCRIPTION
+    ) -> tuple[str | None, str]:
+        """The name of a run's user, and the words for them when there is none. Only the
+        person asking is ever named, from their own token; the nil id HERD's own runs are
+        written under is what `initiator` says started them; anybody else is `other`."""
+        key = _uuid_key(user_id)
+        if key is None:
+            return None, UNNAMED_USER_DESCRIPTION
+        if key == str(uuid.UUID(int=0)):
+            return None, _HERD_RUN_USERS.get(str(initiator), HERD_USER_DESCRIPTION)
+        if self._caller_id is None:
+            return None, UNNAMED_USER_DESCRIPTION
+        if key == str(self._caller_id):
+            return _usable_name({"name": self._caller_name}), ASKER_DESCRIPTION
+        return None, other
 
     async def _tool_list_executions_for_reservation(self, args: dict[str, Any]) -> dict[str, Any]:
         # reservation_id is injected by the dispatcher; the model never supplies it.
@@ -1364,7 +1535,8 @@ class ToolDispatcher:
         except Exception:  # noqa: BLE001
             envelope = {}
         envelope.pop("items", None)
-        return _mark_masked({**envelope, "items": masked}, masked_any, withheld)
+        named = await self._name_run_rows(masked)
+        return _mark_masked({**envelope, "items": named}, masked_any, withheld)
 
     # --- Documentation tools (ADR 0015, gated by the enabled source set) ---
 
@@ -1679,18 +1851,48 @@ _HOP_NAME_KEYS = frozenset({"device_id", "device_name", "device_description"})
 _HIDDEN_HOP_PORT_KEYS = ("port_in", "port_out")
 
 
+# The keys the run list writes beside a run's ids (AI-TOOL-17).
+_RUN_NAME_KEYS = frozenset(
+    f"{who}_{what}"
+    for who in ("device", "driver", "user", "retried_by")
+    for what in ("name", "description")
+)
+# Execution's `RunInitiator` values (CFG-RUN-10) whose runs carry the nil user id.
+_HERD_RUN_USERS = {
+    "wiring": WIRING_USER_DESCRIPTION,
+    "health_poll": HEALTH_POLL_USER_DESCRIPTION,
+}
+
+
+def _on_hypervisor(row: dict[str, Any]) -> bool:
+    """Whether a run's `device_id` is a hypervisor's id: every dynamic-instance recipe
+    step, and no other run (CFG-RUN-10)."""
+    return row.get("initiator") == "dynamic_instance"
+
+
+def _usable_name(record: dict[str, Any]) -> str | None:
+    """A record's `name` when it is text with something in it, else None."""
+    name = record.get("name")
+    return name if isinstance(name, str) and name.strip() else None
+
+
 def _uuid_key(value: Any) -> str | None:
     """A UUID written as text, in its one lower-case spelling; None for anything else."""
     return str(uuid.UUID(value)) if _is_uuid_text(value) else None
 
 
-def _log_name_lookup_failure(exc: Exception) -> None:
-    """A find_path name read that failed, by shape only (issue #2149)."""
+def _log_name_lookup_failure(event: str, exc: Exception, **extra: Any) -> None:
+    """A name read that failed, by shape only (issues #2149 and #2178)."""
     status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
     reason = exc.reason if isinstance(exc, UpstreamBodyUnusable) else None
     logger.warning(
-        "ai_tool_path_names_unavailable",
-        extra={"error_class": type(exc).__name__, "status_code": status_code, "reason": reason},
+        event,
+        extra={
+            "error_class": type(exc).__name__,
+            "status_code": status_code,
+            "reason": reason,
+            **extra,
+        },
     )
 
 

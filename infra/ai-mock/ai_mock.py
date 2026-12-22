@@ -58,7 +58,14 @@ The scripts, chosen from the request:
   carries, `the devices are connected; path 1: <hop> to <hop> ...; path 2: ...`, each
   hop written as the result gives it: its `device_name`, else its
   `device_description`, else `id <device_id>`, else `nothing`, so the answer shows
-  what the product handed the model for every hop, an id included. A script answers in
+  what the product handed the model for every hop, an id included. `runs <limit>`
+  (issue #2178) calls list_executions_for_reservation with that limit, then answers
+  with every run the result carries, `the reservation has <n> runs; run 1: <action> on
+  <device> with <driver> by <user>; run 2: ...`, and `, retried by <person>` after a
+  run somebody retried, each written as the result gives it: its name, else its
+  description, else `id <id>`, else `nothing`. `seed <key>` (issue #2178) calls no tool
+  and answers with the value of the line `<key>: <value>` of the current question's
+  `<reservation>` block, the first turn's seed, or says it has none. A script answers in
   text, never calls a tool, as soon as a step it needs failed or a tool it needs is
   not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
   unknown script name is unscripted.
@@ -134,6 +141,7 @@ UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 MARKER = re.compile(r"HERDMARK-[A-Za-z0-9-]+")
 FILE_HEADER = re.compile(r"^=== FILE: (.+?)(?: \(truncated\))? ===$", re.MULTILINE)
 PURPOSE_TEXT = re.compile(r"<purpose_text>(.*?)</purpose_text>", re.DOTALL)
+SEED_BLOCK = re.compile(r"<reservation>\n(.*?)\n</reservation>", re.DOTALL)
 TEMPLATE_NAME = re.compile(r"<template_name>(.*?)</template_name>", re.DOTALL)
 AVAILABLE_LINE = re.compile(r": (\d+) available$")
 
@@ -526,6 +534,52 @@ def path_script(conversation: Conversation, arguments: str) -> Reply:
     return _answer(path_answer(paths))
 
 
+def run_words(run: dict[str, Any], id_key: str, prefix: str) -> str:
+    """How the `runs` script writes one thing of a run: exactly what the result gives it
+    to call the thing by, an id when that is all it got."""
+    for key in (f"{prefix}_name", f"{prefix}_description"):
+        if isinstance(run.get(key), str) and run[key]:
+            return run[key]
+    return f"id {run[id_key]}" if run.get(id_key) else "nothing"
+
+
+def runs_answer(runs: list[Any]) -> str:
+    """The `runs` script's answer after its prefix."""
+    parts = [f"the reservation has {len(runs)} runs"]
+    for n, run in enumerate(runs, start=1):
+        run = run if isinstance(run, dict) else {}
+        line = (
+            f"run {n}: {run.get('action')} on {run_words(run, 'device_id', 'device')} "
+            f"with {run_words(run, 'driver_id', 'driver')} "
+            f"by {run_words(run, 'user_id', 'user')}"
+        )
+        if run.get("retried_by"):
+            line += f", retried by {run_words(run, 'retried_by', 'retried_by')}"
+        parts.append(line)
+    return "; ".join(parts)
+
+
+def runs_script(conversation: Conversation, arguments: str) -> Reply:
+    if not arguments.isascii() or not arguments.isdigit():
+        return _answer("runs needs a limit")
+    if not conversation.exchanges:
+        return _call(conversation, "list_executions_for_reservation", {"limit": int(arguments)})
+    result = _result_json(conversation.exchanges[-1])
+    runs = result.get("items") if result is not None else None
+    if not isinstance(runs, list):
+        return _answer("list_executions_for_reservation failed")
+    return _answer(runs_answer(runs))
+
+
+def seed_script(conversation: Conversation, arguments: str) -> Reply:
+    block = SEED_BLOCK.search(conversation.question)
+    for line in block.group(1).splitlines() if block else []:
+        key, separator, value = line.strip().partition(": ")
+        if separator and key == arguments:
+            return _answer(f"the seed gives {key} as {value}")
+    return _answer(f"the seed gives no {arguments}")
+
+
 ASSISTANT_SCRIPTS = {
     "read": read_script,
     "write": write_script,
@@ -533,6 +587,8 @@ ASSISTANT_SCRIPTS = {
     "deep": deep_script,
     "end-with-call": end_with_call_script,
     "path": path_script,
+    "runs": runs_script,
+    "seed": seed_script,
 }
 
 

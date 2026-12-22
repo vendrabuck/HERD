@@ -73,6 +73,7 @@ ASSISTANT_TOOLS = [
         "search_docs",
         "read_doc",
         "find_path",
+        "list_executions_for_reservation",
     )
 ]
 
@@ -1016,6 +1017,11 @@ SCRIPT_RUNS = {
             f"herd-ai-mock:path {DEVICE} {TARGET}",
             "the devices are connected; path 1: dev-1 to dev-2",
         ),
+        (
+            "herd-ai-mock:runs 5",
+            "the reservation has 1 runs; run 1: connect on sw-1 with drv-1 by words",
+        ),
+        ("herd-ai-mock:seed topology_name", "the seed gives no topology_name"),
     ]
 }
 RESULTS = {
@@ -1025,6 +1031,17 @@ RESULTS = {
     "schedule_config_apply": {"job_id": "j"},
     "search_docs": {"hits": [{"source": "herd-manual", "path": "admin/ldap.md"}]},
     "read_doc": {"title": "LDAP sync"},
+    "list_executions_for_reservation": {
+        "items": [
+            {
+                "action": "connect",
+                "device_name": "sw-1",
+                "driver_name": "drv-1",
+                "user_name": None,
+                "user_description": "words",
+            }
+        ]
+    },
     "find_path": {
         "reachable": True,
         "hop_count": 2,
@@ -1157,7 +1174,8 @@ def test_every_script_leaves_a_history_the_next_turn_replays(wire, script):
         assert (answer, dispatched) == (ai_mock.END_WITH_CALL_ANSWER, 0)
     else:
         assert answer == f"herd-ai-mock answer: {expected}"
-        assert dispatched >= 1
+        # `seed` answers from the question alone; every other script calls a tool.
+        assert (dispatched >= 1) is (script != "seed")
     assert product.turn("What devices are here?") == (ai_mock.DEFAULT_ANSWER, 0)
     assert product.turn(question)[0] == answer
 
@@ -1481,3 +1499,78 @@ def test_path_answers_each_other_result(result, errors, expected):
 def test_path_needs_two_device_ids():
     reply = _assistant(_user(f"herd-ai-mock:path {DEVICE}"), tools=[_tool("find_path")])[1]
     assert reply.text == "herd-ai-mock answer: path needs two device ids"
+
+
+# --- runs and seed (issue #2178) ----------------------------------------------------
+
+
+def _runs(*messages):
+    tools = [_tool("list_executions_for_reservation")]
+    return _assistant(_user("herd-ai-mock:runs 5"), *messages, tools=tools)[1]
+
+
+def test_runs_calls_the_run_list_with_the_limit():
+    assert _calls_of(_runs()) == [("list_executions_for_reservation", {"limit": 5})]
+
+
+def test_runs_writes_each_run_as_the_result_gives_it():
+    """A name, then the words for a nameless thing, then an id when that is all the
+    result carries, so a result without names shows as ids in the answer."""
+    items = [
+        {
+            "action": "connect",
+            "device_id": SWITCH,
+            "device_name": "core-sw",
+            "driver_id": TARGET,
+            "driver_name": None,
+            "driver_description": "driver words",
+            "user_id": DEVICE,
+            "retried_by": TARGET,
+            "retried_by_name": None,
+            "retried_by_description": "an administrator",
+        },
+        {"action": "login", "device_id": SWITCH, "retried_by": None},
+    ]
+    reply = _runs(_calls("list_executions_for_reservation"), _results({"items": items}))
+    assert reply.text == (
+        "herd-ai-mock answer: the reservation has 2 runs; "
+        f"run 1: connect on core-sw with driver words by id {DEVICE}, "
+        "retried by an administrator; "
+        f"run 2: login on id {SWITCH} with nothing by nothing"
+    )
+    assert reply.calls == []
+
+
+@pytest.mark.parametrize(
+    ("result", "errors"),
+    [({"items": []}, (0,)), ("not json", ()), ({"items": "no list"}, ())],
+    ids=["tool-error", "not-json", "items-not-a-list"],
+)
+def test_runs_answers_a_result_it_cannot_read(result, errors):
+    reply = _runs(_calls("list_executions_for_reservation"), _results(result, errors=errors))
+    assert reply.text == "herd-ai-mock answer: list_executions_for_reservation failed"
+
+
+@pytest.mark.parametrize("arguments", ["", "many", "-1"])
+def test_runs_needs_a_limit(arguments):
+    reply = _assistant(_user(f"herd-ai-mock:runs {arguments}"))[1]
+    assert reply.text == "herd-ai-mock answer: runs needs a limit"
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("topology_name", "the seed gives topology_name as edge: lab"),
+        ("purpose", "the seed gives no purpose"),
+        # Only the block's own lines count, not the question's.
+        ("status", "the seed gives no status"),
+    ],
+)
+def test_seed_reads_a_line_of_the_reservation_block(key, expected):
+    text = (
+        "<reservation>\n  id: x\n  topology_name: edge: lab\n</reservation>\n\n"
+        f"<question>\nstatus: x\nherd-ai-mock:seed {key}\n</question>"
+    )
+    reply = _assistant(_user(text))[1]
+    assert reply.text == f"herd-ai-mock answer: {expected}"
+    assert reply.calls == []

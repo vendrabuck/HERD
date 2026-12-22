@@ -87,7 +87,7 @@ def _make_handler(routes):
 
 
 async def test_seed_gather_returns_thin_bundle(monkeypatch):
-    """Seed gather pulls reservation + devices but no topology fetch."""
+    """Seed gather pulls reservation + devices, and of the topology its name only."""
     topology_calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -99,8 +99,9 @@ async def test_seed_gather_returns_thin_bundle(monkeypatch):
         if path.endswith(f"/devices/{DEVICE_B}"):
             return httpx.Response(200, json=_device_payload(DEVICE_B, "fw-b", template="switch"))
         if "topologies" in path:
-            topology_calls.append(path)
-            return httpx.Response(200, json={})
+            topology_calls.append(str(request.url.copy_with(scheme="http", host="c", port=None)))
+            item = {"id": TOPOLOGY_ID, "name": "edge-lab", "owner_name": "someone"}
+            return httpx.Response(200, json={"items": [item], "total": 1})
         return httpx.Response(404, json={"detail": "unmocked"})
 
     _patch_httpx(monkeypatch, handler)
@@ -130,8 +131,10 @@ async def test_seed_gather_returns_thin_bundle(monkeypatch):
         assert dev["template_vendor"] == "Juniper Networks"
         assert dev["template_model"] == "EX3400"
 
-    # No topology endpoint call was made even though topology_id was set
-    assert topology_calls == []
+    # One read of the topology's metadata, and only its name is kept (issue #2178).
+    assert topology_calls == [f"http://c/topologies?id={TOPOLOGY_ID}&limit=1"]
+    assert seed.reservation["topology_name"] == "edge-lab"
+    assert "someone" not in str(seed)
 
 
 async def test_seed_gather_raises_when_reservation_not_found(monkeypatch):
