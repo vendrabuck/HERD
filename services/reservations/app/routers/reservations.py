@@ -11,6 +11,13 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
+from herd_common.reservation_names import (
+    NAMES_PATH,
+    ReservationName,
+    ReservationNamesRequest,
+    may_see_reservation,
+    purpose_as_name,
+)
 from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from herd_common.validation_errors import (
@@ -892,6 +899,36 @@ async def list_reservations_for_device(
     ]
 
 
+@router.post(NAMES_PATH, response_model=list[ReservationName])
+async def list_reservation_names(
+    body: ReservationNamesRequest,
+    x_internal_token: str = Header(...),
+    db: AsyncSession = Depends(get_db),
+) -> list[ReservationName]:
+    """What names each of these reservations: its purpose and its owner (issue #2153).
+
+    Internal-token-guarded service-to-service endpoint, unfiltered: notifications names
+    a reservation to its own owner, and inventory and cabling name the reservations
+    that block a refused delete or restore, each only where the caller may see it
+    (`herd_common.reservation_names.may_see_reservation`), which is what `user_id` and
+    `device_ids` are for. The purpose is one line of at most PURPOSE_NAME_MAX_LENGTH
+    characters. An id with no reservation is left out.
+    """
+    if not internal_token_matches(x_internal_token, settings.internal_api_token):
+        raise HTTPException(status_code=403, detail="Invalid internal token")
+    found = await reservations_by_ids(db, set(body.reservation_ids))
+    return [
+        ReservationName(
+            id=r.id,
+            user_id=r.user_id,
+            owner_name=r.owner_name or "",
+            purpose=r.purpose,
+            device_ids=list(r.device_ids),
+        )
+        for r in found.values()
+    ]
+
+
 @router.get("/internal/{reservation_id}", response_model=ReservationInternalStatus)
 async def get_reservation_internal_status(
     reservation_id: uuid.UUID,
@@ -1514,9 +1551,10 @@ def _usable_save_answer(data: Any) -> bool:
 
 class PortClaimHolder(BaseModel):
     """What the port-claim 409 adds to a conflict whose holder the caller may see
-    (issue #2068): the holder's owner name and booked window, as the calendar shows
-    them."""
+    (issue #2068): the holder's purpose (issue #2153, one bounded line), owner name,
+    and booked window, as the calendar shows them."""
 
+    purpose: str | None
     owner_name: str
     start_time: datetime
     end_time: datetime
@@ -1549,41 +1587,46 @@ async def _name_port_claim_holders(
     role: str,
     token: str,
 ) -> dict:
-    """Cabling's port-conflict detail with `owner_name`, `start_time`, and
-    `end_time` added to each conflict whose holder the caller may see (issue #2068).
+    """Cabling's port-conflict detail with `purpose`, `owner_name`, `start_time`, and
+    `end_time` added to each conflict whose holder the caller may see (issues #2068,
+    #2153).
 
-    The rule is the calendar's (RES-CAL-1, RES-CAL-3), widened to the caller's own
-    reservations: an admin sees every holder; a non-admin sees a holder they own, or
-    one all of whose devices are visible to them, read through
-    `_fetch_visible_device_ids_strict` and asked only when a holder is another
-    user's. When that lookup cannot be answered a non-admin sees no other user's
-    holder, and none at all when the caller's visible set is empty. A conflict whose
-    `reservation_id` is not a UUID, or names no reservation, is relayed as cabling
-    sent it; nothing cabling sent is removed or changed.
+    The rule is `herd_common.reservation_names.may_see_reservation`: the calendar's
+    (RES-CAL-1, RES-CAL-3), widened to the caller's own reservations. An admin sees
+    every holder; a non-admin sees a holder they own, or one all of whose devices are
+    visible to them, read through `_fetch_visible_device_ids_strict` and asked only
+    when a holder is another user's. When that lookup cannot be answered a non-admin
+    sees no other user's holder, and none at all when the caller's visible set is
+    empty. A conflict whose `reservation_id` is not a UUID, or names no reservation, is
+    relayed as cabling sent it; nothing cabling sent is removed or changed.
     """
     conflicts: list[dict] = detail["conflicts"]
     ids = {
         uuid.UUID(c["reservation_id"]) for c in conflicts if _is_uuid_text(c.get("reservation_id"))
     }
     holders = await reservations_by_ids(db, ids)
-    if role not in ("admin", "superadmin"):
-        visible: set[uuid.UUID] = set()
-        if any(h.user_id != user_id for h in holders.values()):
-            try:
-                visible = {
-                    uuid.UUID(v)
-                    for v in await _fetch_visible_device_ids_strict(user_id, token)
-                    if _is_uuid_text(v)
-                }
-            except VisibleDevicesUnavailable:
-                visible = set()
-        holders = {
-            rid: h
-            for rid, h in holders.items()
-            # An empty visible set sees no other user's holder, even one with no
-            # devices (the calendar's `false()` branch, RES-CAL-3).
-            if h.user_id == user_id or (bool(visible) and all(d in visible for d in h.device_ids))
-        }
+    is_admin = role in ("admin", "superadmin")
+    visible: set[uuid.UUID] = set()
+    if not is_admin and any(h.user_id != user_id for h in holders.values()):
+        try:
+            visible = {
+                uuid.UUID(v)
+                for v in await _fetch_visible_device_ids_strict(user_id, token)
+                if _is_uuid_text(v)
+            }
+        except VisibleDevicesUnavailable:
+            visible = set()
+    holders = {
+        rid: h
+        for rid, h in holders.items()
+        if may_see_reservation(
+            owner_id=h.user_id,
+            device_ids=h.device_ids,
+            caller_id=user_id,
+            is_admin=is_admin,
+            visible_device_ids=visible,
+        )
+    }
     named: list[dict] = []
     for conflict in conflicts:
         rid = conflict.get("reservation_id")
@@ -1595,6 +1638,7 @@ async def _name_port_claim_holders(
             {
                 **conflict,
                 **PortClaimHolder(
+                    purpose=purpose_as_name(holder.purpose),
                     owner_name=holder.owner_name,
                     start_time=holder.start_time,
                     end_time=holder.end_time,
@@ -1626,7 +1670,7 @@ async def save_reservation_fork(
     beyond what loading `reservation` itself already required. Cabling's structured
     409 (cross-reservation port conflict, an ARCHIVED fork, or fork_device_not_member
     naming the offending device ids) relays to the user, the port conflict with
-    each holder's owner name and window added where the caller may see that booking
+    each holder's purpose, owner name, and window added where the caller may see that booking
     (`_name_port_claim_holders`, issue #2068); a failure while naming leaves cabling's
     409 as it was, with no holder named.
     """

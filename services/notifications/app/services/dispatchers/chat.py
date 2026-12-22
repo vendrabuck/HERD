@@ -46,6 +46,7 @@ class ChatDispatcher:
         # still delivered if it cannot be resolved.
         contact = await get_contact_client().get(message.user_id)
         who = contact.username if contact else str(message.user_id)
+        # `body`, never `private_body`: the channel is shared.
         text = f"[{who}] {message.title}: {message.body}"
 
         async def _do_send() -> None:

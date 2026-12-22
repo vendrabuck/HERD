@@ -15,6 +15,7 @@ import {
   errorDetail,
   formatRestoreBlocked,
   restoreBlockedDetail,
+  type NameBlocker,
   formatMixedTypesDetail,
   formatTopologyInUse,
   formatUnconnectableDetail,
@@ -32,6 +33,7 @@ import {
   type TopologyMixedTypesDetail,
   type TopologyUnconnectableDetail,
 } from "@/lib/errors";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
 
 function axiosLike(status: number, detail: unknown) {
   return { response: { status, data: { detail } } };
@@ -570,58 +572,74 @@ describe("configApplyErrorText (issue #1098)", () => {
   });
 });
 
-describe("configRestoreErrorText (issue #1098)", () => {
-  const RES = (n: number) =>
-    Array.from({ length: n }, (_, i) => ({
-      id: `${i}${i}${i}${i}aaaa-0000-0000-0000-000000000000`,
-      status: "ACTIVE",
-      end_time: "2026-10-09T00:00:00Z",
-    }));
+describe("configRestoreErrorText (issues #1098, #2153)", () => {
+  const asAdmin: NameBlocker = (r) => refusedByReservationLabel(r, true);
+  const asUser: NameBlocker = (r) => refusedByReservationLabel(r, false);
+  const SENTENCE = "Device has active reservations; restore blocked";
+  const id = (n: number) => `${n}${n}${n}${n}aaaa-0000-0000-0000-000000000000`;
+  const res = (n: number, name: object = {}, status = "ACTIVE") => ({
+    id: id(n),
+    status,
+    end_time: "2026-10-09T00:00:00Z",
+    ...name,
+  });
+  const NAMED = [
+    res(0, { purpose: "Core soak", owner_name: "alice" }),
+    res(1, { purpose: null, owner_name: "bob" }, "PENDING"),
+    res(2, { purpose: "Upgrade", owner_name: "" }),
+  ];
+  const I = (text: string) => `\u2068${text}\u2069`;
 
-  it("lists the blocking reservations by short id and status", () => {
-    const err = axiosLike(409, {
-      message: "Device has active reservations; restore blocked",
-      reservations: RES(2),
-    });
+  it("names each blocking reservation by purpose and owner, either one alone, with no id", () => {
+    const err = axiosLike(409, { message: SENTENCE, reservations: NAMED });
     expect(restoreBlockedDetail(err)).not.toBeNull();
-    expect(configRestoreErrorText(err)).toBe(
-      "Device has active reservations; restore blocked: 0000aaaa (ACTIVE), 1111aaaa (ACTIVE)",
+    for (const nameOf of [asAdmin, asUser]) {
+      expect(configRestoreErrorText(err, nameOf)).toBe(
+        `${SENTENCE}: ${I("Core soak")} (${I("alice")}), ACTIVE; a reservation of ${I("bob")}, PENDING; ` +
+          `${I("Upgrade")}, ACTIVE`,
+      );
+    }
+  });
+
+  it("says only another user's reservation for one the reader may not see, and the short id to an admin", () => {
+    const detail = { message: SENTENCE, reservations: [res(3), res(4, { purpose: " ", owner_name: " " })] };
+    expect(formatRestoreBlocked(detail, asUser)).toBe(
+      `${SENTENCE}: another user's reservation, ACTIVE; another user's reservation, ACTIVE`,
+    );
+    expect(formatRestoreBlocked(detail, asAdmin)).toBe(
+      `${SENTENCE}: reservation 3333aaaa, ACTIVE; reservation 4444aaaa, ACTIVE`,
     );
   });
 
-  it("shows at most three ids, then the count of the rest", () => {
+  it("shows at most three, then the count of the rest", () => {
     expect(
-      formatRestoreBlocked({
-        message: "Device has active reservations; restore blocked",
-        reservations: RES(5),
-      }),
-    ).toBe(
-      "Device has active reservations; restore blocked: 0000aaaa (ACTIVE), 1111aaaa (ACTIVE), " +
-        "2222aaaa (ACTIVE) and 2 more",
-    );
+      formatRestoreBlocked({ message: SENTENCE, reservations: [...NAMED, res(3), res(4)] }, asUser),
+    ).toMatch(/, ACTIVE; .*, PENDING; .*, ACTIVE and 2 more$/);
   });
 
-  it("keeps the sentence when the message or the ids are missing", () => {
-    expect(formatRestoreBlocked({ reservations: [] })).toBe(
-      "Device has active reservations; restore blocked",
+  it("keeps the sentence when the message or the ids are missing, and never shows a wrong-typed name", () => {
+    expect(formatRestoreBlocked({ reservations: [] }, asAdmin)).toBe(SENTENCE);
+    expect(formatRestoreBlocked({ reservations: [{ id: "abcdef0123", status: null }] }, asAdmin)).toBe(
+      `${SENTENCE}: reservation abcdef01`,
     );
-    expect(formatRestoreBlocked({ reservations: [{ id: "abcdef0123", status: null }] })).toBe(
-      "Device has active reservations; restore blocked: abcdef01",
+    const odd = { id: "abcdef0123", status: "ACTIVE", purpose: { a: 1 }, owner_name: 7 };
+    expect(formatRestoreBlocked({ reservations: [odd] }, asUser)).toBe(
+      `${SENTENCE}: another user's reservation, ACTIVE`,
     );
   });
 
   it("passes a plain-string detail through (403, 422, the fail-closed 503)", () => {
     const unreachable = "reservations service unreachable while checking active reservations";
-    expect(configRestoreErrorText(axiosLike(503, unreachable))).toBe(unreachable);
-    expect(configRestoreErrorText(axiosLike(403, "manage permission required"))).toBe(
+    expect(configRestoreErrorText(axiosLike(503, unreachable), asUser)).toBe(unreachable);
+    expect(configRestoreErrorText(axiosLike(403, "manage permission required"), asUser)).toBe(
       "manage permission required",
     );
   });
 
   it("falls back for any other shape, never returning an object", () => {
-    expect(configRestoreErrorText(axiosLike(409, { message: "x" }))).toBe("Restore failed");
-    expect(configRestoreErrorText(axiosLike(503, { reservations: [] }))).toBe("Restore failed");
-    expect(configRestoreErrorText(new Error("network"))).toBe("Restore failed");
+    expect(configRestoreErrorText(axiosLike(409, { message: "x" }), asUser)).toBe("Restore failed");
+    expect(configRestoreErrorText(axiosLike(503, { reservations: [] }), asUser)).toBe("Restore failed");
+    expect(configRestoreErrorText(new Error("network"), asUser)).toBe("Restore failed");
   });
 });
 

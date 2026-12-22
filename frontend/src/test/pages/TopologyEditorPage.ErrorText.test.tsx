@@ -254,7 +254,7 @@ describe("TopologyEditorPage restore refusal text (issue #1314)", () => {
     expect(within(dialog).queryByRole("list")).not.toBeInTheDocument();
   });
 
-  it("lists the blocking reservations with a string id", async () => {
+  it("lists the blocking reservations with a string id, by the name the server sent", async () => {
     server.use(
       ...baseHandlers(),
       http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
@@ -262,7 +262,11 @@ describe("TopologyEditorPage restore refusal text (issue #1314)", () => {
           {
             detail: {
               message: "Topology has active reservations; restore blocked",
-              reservations: [{ id: "res-1", status: "ACTIVE", end_time: null }, { status: "X" }],
+              reservations: [
+                { id: "res-1", status: "ACTIVE", end_time: null, purpose: "Core soak", owner_name: "alice" },
+                { id: "res-2", status: "PENDING", purpose: 7, owner_name: null },
+                { status: "X" },
+              ],
             },
           },
           { status: 409 },
@@ -271,7 +275,11 @@ describe("TopologyEditorPage restore refusal text (issue #1314)", () => {
     );
     await renderEditor();
     const dialog = await restoreVersion1();
-    expect(await within(dialog).findByText("res-1 (ACTIVE)")).toBeInTheDocument();
+    const rows = await within(dialog).findAllByRole("listitem");
+    expect(rows.map((li) => li.textContent)).toEqual([
+      "\u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE",
+      "another user's reservation, PENDING",
+    ]);
     expect(toastError).not.toHaveBeenCalled();
   });
 });

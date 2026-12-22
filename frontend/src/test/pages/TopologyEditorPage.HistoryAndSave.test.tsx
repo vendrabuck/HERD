@@ -530,7 +530,7 @@ describe("TopologyEditorPage version history", () => {
     fireEvent.click(within(restoreDialog1).getByRole("button", { name: "Restore" }));
 
     expect(await screen.findByText(/Restore blocked by active reservations/)).toBeInTheDocument();
-    expect(screen.getByText(/res-x \(ACTIVE\)/)).toBeInTheDocument();
+    expect(screen.getByText("another user's reservation, ACTIVE")).toBeInTheDocument();
     // The dialog is still open; the canvas was not touched.
     expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
   });
@@ -829,7 +829,7 @@ describe("TopologyEditorPage a Restore that settles after its dialog closed (iss
       answer();
     });
     expect(await within(dialog).findByText(/Restore blocked by active reservations/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/res-x \(ACTIVE\)/)).toBeInTheDocument();
+    expect(within(dialog).getByText("another user's reservation, ACTIVE")).toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
   });
 

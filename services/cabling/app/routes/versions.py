@@ -1,9 +1,12 @@
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from herd_common.auth import ADMIN_ROLES
+from herd_common.reservation_names import name_blocking_reservations
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user_payload
 from app.models.topology import Topology, TopologyVersion
@@ -19,6 +22,7 @@ from app.services.canvas_shape import require_readable_canvas
 from app.services.reservation_guard import find_blocking_reservations
 from app.services.version_diff import diff_canvas
 from app.services.version_service import commit_with_new_version
+from app.services.visible_devices import fetch_visible_device_ids
 
 router = APIRouter(prefix="/topologies/{topology_id}/versions", tags=["topology-versions"])
 
@@ -130,6 +134,29 @@ async def get_version(
     return detail
 
 
+async def _named_for_caller(blocking: list[dict], payload: dict, authorization: str) -> list[dict]:
+    """The blocking reservations as the restore refusal lists them (issue #2153): `id`,
+    `status`, and `end_time`, with `purpose` and `owner_name` on each one the caller may
+    see (`herd_common.reservation_names.may_see_reservation`). The caller's own carries
+    their name even when the names could not be read, so it is never taken for
+    another user's."""
+    user_id = uuid.UUID(payload["sub"])
+    rows = []
+    for b in blocking:
+        row = {"id": str(b.get("id")), "status": b.get("status"), "end_time": b.get("end_time")}
+        if str(b.get("user_id") or "") == str(user_id):
+            row |= {"purpose": None, "owner_name": payload.get("username", "")}
+        rows.append(row)
+    return await name_blocking_reservations(
+        rows,
+        base_url=settings.reservations_service_url,
+        token=settings.internal_api_token,
+        caller_id=user_id,
+        is_admin=payload.get("role") in ADMIN_ROLES,
+        visible_device_ids=lambda: fetch_visible_device_ids(user_id, authorization),
+    )
+
+
 @router.post(
     "/{version_id}/restore",
     response_model=TopologyDetail,
@@ -157,14 +184,7 @@ async def restore_version(
                 status_code=409,
                 detail={
                     "message": "Topology has active reservations; restore blocked",
-                    "reservations": [
-                        {
-                            "id": str(b.get("id")),
-                            "status": b.get("status"),
-                            "end_time": b.get("end_time"),
-                        }
-                        for b in blocking
-                    ],
+                    "reservations": await _named_for_caller(blocking, payload, authorization),
                 },
             )
 

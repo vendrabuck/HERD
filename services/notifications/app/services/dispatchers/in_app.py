@@ -16,7 +16,7 @@ class InAppDispatcher:
                 user_id=message.user_id,
                 event_type=message.event_type,
                 title=message.title,
-                body=message.body,
+                body=message.private_body,
                 data=message.data,
                 dedupe_key=message.dedupe_key,
             )

@@ -11,6 +11,7 @@ from herd_common.device_config import (
     validate_device_config_with_schema,
 )
 from herd_common.internal_auth import internal_token_matches
+from herd_common.reservation_names import name_blocking_reservations
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, extends_body_limit
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -41,7 +42,10 @@ from app.services.apply_outcome import (
 )
 from app.services.config_diff import render_unified_diff
 from app.services.db_refusal import read_committed
-from app.services.device_visibility import check_device_read_visibility
+from app.services.device_visibility import (
+    _resolve_visible_device_ids,
+    check_device_read_visibility,
+)
 from app.services.manage_guard import (
     IMMEDIATE_APPLY_FORBIDDEN_DETAIL,
     _assert_driver_can_configure,
@@ -446,18 +450,30 @@ async def restore_config_version(
     blocking = await find_blocking_reservations_for_device(device_id)
     blocking_others = [b for b in blocking if str(b.get("user_id") or "") != payload["sub"]]
     if blocking_others:
+        # Issue #2153: each one the caller may see carries its purpose and owner. A
+        # `manage` grant holder may not see another user's booking of this device, and
+        # such a row stays its id, status, and end time.
+        user_id = uuid.UUID(payload["sub"])
+        named = await name_blocking_reservations(
+            [
+                {
+                    "id": str(b.get("id")),
+                    "status": b.get("status"),
+                    "end_time": b.get("end_time"),
+                }
+                for b in blocking_others
+            ],
+            base_url=settings.reservations_service_url,
+            token=settings.internal_api_token,
+            caller_id=user_id,
+            is_admin=_is_admin(payload),
+            visible_device_ids=lambda: _resolve_visible_device_ids(db, user_id, authorization),
+        )
         raise HTTPException(
             status_code=409,
             detail={
                 "message": "Device has active reservations; restore blocked",
-                "reservations": [
-                    {
-                        "id": str(b.get("id")),
-                        "status": b.get("status"),
-                        "end_time": b.get("end_time"),
-                    }
-                    for b in blocking_others
-                ],
+                "reservations": named,
             },
         )
 

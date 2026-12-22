@@ -134,7 +134,9 @@ export function DevicePage() {
       navigate("/inventory");
     } catch (err: unknown) {
       if (deviceCabledCount(err) !== null) setCabledRefusal(deleteDeviceErrorMessage(err));
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deleteDeviceErrorMessage);
+      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deleteDeviceErrorMessage, undefined, {
+        className: BREAK_ANYWHERE_CLASS,
+      });
     }
     setShowDeleteConfirm(false);
   };

@@ -24,6 +24,7 @@ from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.services.reservation_guard import find_blocking_reservations_for_device
 from fastapi import HTTPException
+from herd_common import reservation_names
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -76,6 +77,15 @@ def _mock_minio():
         patch("app.services.driver_service.delete_object", side_effect=_mock_delete),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def names_read(monkeypatch):
+    """Reservations' answer to who the blocking reservations are (issue #2153):
+    unreachable unless a test answers it."""
+    read = AsyncMock(side_effect=httpx.ConnectError("reservations is down"))
+    monkeypatch.setattr(reservation_names, "call_service", read)
+    return read
 
 
 @pytest.fixture
@@ -270,6 +280,128 @@ async def test_restore_blocked_by_reservation_upstream_unreachable_503(client):
         )
     assert resp.status_code == 503
     assert "unreachable" in resp.json()["detail"]
+
+
+# --- what the refusal says of each blocking reservation (issue #2153) -------
+
+SEEN_RID, HIDDEN_RID = str(uuid.uuid4()), str(uuid.uuid4())
+OTHER_DEVICE = str(uuid.uuid4())
+END = "2030-01-01T00:00:00Z"
+
+
+def _blocker(rid: str) -> dict:
+    return {"id": rid, "user_id": OTHER_USER_ID, "status": "ACTIVE", "end_time": END}
+
+
+def _name_row(rid: str, purpose: str, owner: str, devices: list[str]) -> dict:
+    return {
+        "id": rid,
+        "user_id": OTHER_USER_ID,
+        "owner_name": owner,
+        "purpose": purpose,
+        "device_ids": devices,
+    }
+
+
+async def _refused_restore(client, names_read, *, role: str, visible) -> dict:
+    """A restore of a device two other users' reservations hold: one of that device
+    alone, one of it and a second device. `visible` is what the caller sees beside it."""
+    device_id = await _create_device(client)
+    version_id = await _create_version(client, device_id)
+    names_read.side_effect = None
+    names_read.return_value = httpx.Response(
+        200,
+        json=[
+            _name_row(SEEN_RID, "Core soak", "alice", [device_id]),
+            _name_row(HIDDEN_RID, "Secret merger lab", "mallory", [device_id, OTHER_DEVICE]),
+        ],
+    )
+    app.dependency_overrides[get_current_user_payload] = lambda: {
+        "sub": ADMIN_ID,
+        "username": "caller",
+        "role": role,
+    }
+    if isinstance(visible, set):
+        visible = AsyncMock(return_value={uuid.UUID(d) for d in {device_id, *visible}})
+    routes = "app.routers.device_configs."
+    with (
+        patch(
+            routes + "find_blocking_reservations_for_device",
+            new=AsyncMock(return_value=[_blocker(SEEN_RID), _blocker(HIDDEN_RID)]),
+        ),
+        patch(routes + "_user_can_manage_device", new=AsyncMock(return_value=True)),
+        patch(routes + "_resolve_visible_device_ids", new=visible),
+    ):
+        resp = await client.post(
+            f"/devices/{device_id}/config-versions/{version_id}/restore", json={}
+        )
+    assert resp.status_code == 409
+    return {"text": resp.text, "rows": resp.json()["detail"]["reservations"], "visible": visible}
+
+
+def _plain(rid: str) -> dict:
+    return {"id": rid, "status": "ACTIVE", "end_time": END}
+
+
+SEEN = {**_plain(SEEN_RID), "purpose": "Core soak", "owner_name": "alice"}
+HIDDEN_NAMED = {
+    **_plain(HIDDEN_RID),
+    "purpose": "Secret merger lab",
+    "owner_name": "mallory",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["admin", "superadmin"])
+async def test_an_admins_restore_refusal_names_every_blocking_reservation(client, names_read, role):
+    got = await _refused_restore(client, names_read, role=role, visible=AsyncMock())
+    assert got["rows"] == [SEEN, HIDDEN_NAMED]
+    got["visible"].assert_not_awaited()
+    assert names_read.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_grant_holder_reads_only_the_reservations_the_calendar_shows_them(
+    client, names_read
+):
+    """The calendar's rule: every device of the reservation is visible to the reader. The
+    other one is its id, status, and end time, as before, with nothing of its purpose
+    or owner anywhere in the answer."""
+    got = await _refused_restore(client, names_read, role="user", visible=set())
+    assert got["rows"] == [SEEN, _plain(HIDDEN_RID)]
+    assert "Secret merger lab" not in got["text"] and "mallory" not in got["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_grant_holder_who_sees_every_device_reads_both_names(client, names_read):
+    got = await _refused_restore(client, names_read, role="user", visible={OTHER_DEVICE})
+    assert got["rows"] == [SEEN, HIDDEN_NAMED]
+
+
+@pytest.mark.asyncio
+async def test_a_grant_holder_whose_visibility_cannot_be_read_is_told_no_name(client, names_read):
+    down = AsyncMock(side_effect=HTTPException(status_code=503, detail="auth down"))
+    got = await _refused_restore(client, names_read, role="user", visible=down)
+    assert got["rows"] == [_plain(SEEN_RID), _plain(HIDDEN_RID)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_name_read_leaves_the_refusal_as_it_was(client, names_read):
+    device_id = await _create_device(client)
+    version_id = await _create_version(client, device_id)
+    with patch(
+        "app.routers.device_configs.find_blocking_reservations_for_device",
+        new=AsyncMock(return_value=[_blocker(SEEN_RID)]),
+    ):
+        resp = await client.post(
+            f"/devices/{device_id}/config-versions/{version_id}/restore", json={}
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == {
+        "message": "Device has active reservations; restore blocked",
+        "reservations": [_plain(SEEN_RID)],
+    }
+    assert names_read.await_count == 1
 
 
 # --- find_blocking_reservations_for_device (guard module, direct) -----------

@@ -2,8 +2,10 @@ import logging
 import uuid
 from datetime import datetime
 
+from herd_common.reservation_names import fetch_reservation_names
 from herd_common.timeutil import to_utc_instant
 
+from app.config import settings
 from app.models.notification import Notification
 from app.services.dispatchers.base import DispatchMessage
 from app.services.health_recipients import resolve_health_recipients
@@ -88,28 +90,31 @@ def _render_completed(event: dict) -> tuple[str, str]:
     )
 
 
-def _reservation_label(event: dict) -> str:
-    """Name a reservation by the first eight characters of its id.
+def _reservation_label(event: dict, purpose: str | None = None) -> str:
+    """Name a reservation to its owner: its purpose in quotes, then the first eight
+    characters of its id as the reference the Reservations list shows (issue #2153).
 
-    The frontend shows reservation ids in the same short form, so the owner can
-    match the notification to the row in the Reservations list.
+    The owner is the reader, so their own name is left out. Without a purpose the
+    short id stands alone.
     """
     raw = event.get("reservation_id")
-    if not raw:
-        return "Reservation"
-    return f"Reservation {str(raw)[:8]}"
+    short_id = str(raw)[:8] if raw else ""
+    if purpose:
+        return f'Reservation "{purpose}"' + (f" ({short_id})" if short_id else "")
+    return f"Reservation {short_id}" if short_id else "Reservation"
 
 
-def _render_failed(event: dict) -> tuple[str, str]:
+def _render_failed(event: dict, purpose: str | None = None) -> tuple[str, str]:
     """Issue #1077: tell the owner a reservation failed.
 
     The payload carries no failure reason by design, and the text is built only
-    from the reservation id and the device count, so no upstream error text can
-    reach any channel.
+    from the owner's own purpose, the reservation id, and the device count, so no
+    upstream error text can reach any channel.
     """
     return (
         "Reservation failed",
-        f"{_reservation_label(event)} for {_device_summary(event.get('device_ids'))} failed.",
+        f"{_reservation_label(event, purpose)} for "
+        f"{_device_summary(event.get('device_ids'))} failed.",
     )
 
 
@@ -131,10 +136,10 @@ WIRING_RETRYING_TEXT = (
 WIRING_UNBLOCKED_TITLE = "Wiring no longer blocked"
 
 
-def _render_wiring_refused(event: dict) -> tuple[str, str]:
+def _render_wiring_refused(event: dict, purpose: str | None = None) -> tuple[str, str]:
     """Tell the owner their ACTIVE reservation's wiring was refused (RES-FORK-23).
 
-    Built only from the reservation's short id, the payload's fixed `reason` (one of
+    Built only from the reservation's purpose and short id, the payload's fixed `reason` (one of
     the three causes; any other value, a non-string included, reads as `other`), and
     `retrying`, which says HERD keeps trying, and what happens once the ports are
     free, only for a port claim whose `retrying` is the JSON boolean true, so no port,
@@ -151,20 +156,22 @@ def _render_wiring_refused(event: dict) -> tuple[str, str]:
     cause = _WIRING_REFUSAL_CAUSES[reason]
     return (
         WIRING_REFUSED_TITLE,
-        f"{_reservation_label(event)} is active, but its wiring was not set up: {cause} {after}",
+        f"{_reservation_label(event, purpose)} is active, but its wiring was not set up: "
+        f"{cause} {after}",
     )
 
 
-def _render_wiring_unblocked(event: dict) -> tuple[str, str]:
+def _render_wiring_unblocked(event: dict, purpose: str | None = None) -> tuple[str, str]:
     """Tell the owner a stored wiring refusal was cleared because cabling's fork now
     exists (RES-FORK-25). That is the moment HERD starts building the wiring, not the
     moment it is built, so the text never says the wiring is set up. It is true for
     every reason the refusal had, so it names none. Built only from the reservation's
-    short id: no port, device, other booking, or upstream text can reach any channel.
+    purpose and short id: no port, device, other booking, or upstream text can reach any
+    channel.
     """
     return (
         WIRING_UNBLOCKED_TITLE,
-        f"{_reservation_label(event)} is no longer blocked: HERD is now setting up its "
+        f"{_reservation_label(event, purpose)} is no longer blocked: HERD is now setting up its "
         "wiring. Its Wiring tab shows the progress.",
     )
 
@@ -228,6 +235,33 @@ _RENDERERS = {
     "reservation.wiring_unblocked": _render_wiring_unblocked,
     "device.health_transition": _render_health_transition,
 }
+
+
+# The events whose text names the reservation, so the only ones that read its purpose
+# (issue #2153). Each one's renderer takes the purpose as a second argument.
+_NAMES_ITS_RESERVATION = frozenset(
+    {"reservation.failed", "reservation.wiring_refused", "reservation.wiring_unblocked"}
+)
+
+
+async def _purpose_for_owner(event: dict, owner_id: uuid.UUID) -> str | None:
+    """The event's reservation's purpose, one bounded line, read from reservations.
+
+    It is read when the text is built, never carried in the event, whose other
+    consumers (the integration service's webhooks among them) would then receive it.
+    One request, never retried, under a total deadline; any failure, and a reservation
+    whose owner is not the recipient, is None, and the notification goes out with the
+    short id alone.
+    """
+    try:
+        reservation_id = uuid.UUID(str(event.get("reservation_id")))
+    except ValueError:
+        return None
+    names = await fetch_reservation_names(
+        settings.reservations_service_url, settings.internal_api_token, [reservation_id]
+    )
+    name = names.get(reservation_id)
+    return name.purpose if name is not None and name.user_id == owner_id else None
 
 
 def _should_emit_update(event: dict) -> bool:
@@ -309,6 +343,11 @@ async def build_messages(event: dict) -> list[DispatchMessage]:
         return []
 
     title, body = renderer(event)
+    owner_body = None
+    if event_type in _NAMES_ITS_RESERVATION:
+        purpose = await _purpose_for_owner(event, user_id)
+        if purpose:
+            _, owner_body = renderer(event, purpose)
     return [
         DispatchMessage(
             user_id=user_id,
@@ -316,5 +355,6 @@ async def build_messages(event: dict) -> list[DispatchMessage]:
             title=title,
             body=body,
             data=dict(event),
+            owner_body=owner_body,
         )
     ]

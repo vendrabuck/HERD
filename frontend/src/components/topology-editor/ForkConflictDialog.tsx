@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { detailText } from "@/lib/errors";
+import { reservationLabel } from "@/lib/connectionSharing";
 import { isAdminRole } from "@/lib/roles";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { useAuthStore } from "@/stores/authStore";
@@ -26,36 +27,33 @@ interface ForkConflictDialogProps {
   onClose: () => void;
 }
 
-/** A holder reservation's short id, as the Reservations list shows it (never a device's). */
-function shortReservationId(reservationId: string): string {
-  return reservationId.length > 8 ? reservationId.slice(0, 8) : reservationId;
-}
-
 /**
- * The holder half of a conflict row (issue #2068): the owner's name and the
- * booked window when the server named them, with the reservation's short id
- * for an admin, who can find it in All reservations; otherwise (an owner name
- * that is empty or only blank counts as not named) the short id for an admin
- * and `HIDDEN_HOLDER_TEXT` for anyone else.
+ * The holder half of a conflict row (issues #2068, #2153): the holding
+ * reservation by its purpose and owner, either one alone when the other is
+ * blank, with its short id after it for an admin, who can find it in All
+ * reservations, and the booked window, when the server named it to this
+ * viewer; otherwise the short id for an admin and `HIDDEN_HOLDER_TEXT` for
+ * anyone else.
  */
 function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin: boolean }) {
-  const id = isAdmin ? (
-    <>
-      {" "}
-      <span className="font-mono">{shortReservationId(conflict.reservation_id)}</span>
-    </>
-  ) : null;
-  if (conflict.owner_name?.trim() && conflict.start_time && conflict.end_time) {
-    const start = new Date(conflict.start_time).toLocaleString();
-    const end = new Date(conflict.end_time).toLocaleString();
+  const { reservation_id: reservationId, purpose, owner_name, start_time, end_time } = conflict;
+  const named = Boolean(purpose?.trim() || owner_name?.trim());
+  if (named && start_time && end_time) {
+    const holder = reservationLabel({ purpose: purpose ?? null, owner_name: owner_name ?? "" }, reservationId);
     return (
       <>
-        held by <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(conflict.owner_name)}</bdi>
-        &apos;s reservation{id} ({start} to {end})
+        held by <bdi className={BREAK_ANYWHERE_CLASS}>{holder}</bdi>
+        {isAdmin && (
+          <>
+            {" "}
+            <span className="font-mono">{reservationId.slice(0, 8)}</span>
+          </>
+        )}{" "}
+        ({new Date(start_time).toLocaleString()} to {new Date(end_time).toLocaleString()})
       </>
     );
   }
-  if (isAdmin) return <>held by reservation{id}</>;
+  if (isAdmin) return <>held by {reservationLabel(undefined, reservationId)}</>;
   return <>{HIDDEN_HOLDER_TEXT}</>;
 }
 
@@ -67,7 +65,7 @@ function HolderText({ conflict, isAdmin }: { conflict: ForkPortConflict; isAdmin
 // #1406); the message still goes through `detailText` so a blank one falls
 // back and a long one is cut. Issue #2068: each device is named through the
 // batch read, which applies the viewer's visibility (`useDeviceNames`),
-// and each holder by owner and window where the server named them.
+// and each holder by purpose, owner, and window where the server named them.
 export function ForkConflictDialog({ open, detail, onClose }: ForkConflictDialogProps) {
   const conflicts = useMemo(() => detail?.conflicts ?? [], [detail]);
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));

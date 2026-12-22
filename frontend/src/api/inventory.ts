@@ -12,7 +12,8 @@ import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 import apiClient, { withClientTimeout } from "./client";
 import { fetchAllPages } from "./paging";
 import { readAgainWithoutWaiting } from "./readAgain";
-import { detailText, responseDetail } from "@/lib/errors";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
+import { detailText, hasFields, responseDetail } from "@/lib/errors";
 import { isNetworkElement } from "@/lib/canvasNodes";
 
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
@@ -318,13 +319,26 @@ export function deviceCabledCount(err: unknown): number | null {
   return typeof connection_count === "number" && connection_count >= 0 ? connection_count : 0;
 }
 
+/**
+ * The one reservation whose wiring runs through the device (issue #2153), by
+ * the purpose and owner in `transit_reservations`. The delete is an admin's, so
+ * a holder with neither, or an older answer without the list, is its short id.
+ */
+function transitHolderLabel(id: string, named: unknown): string {
+  const entry = Array.isArray(named)
+    ? (named as unknown[]).find((r) => hasFields(r, { id: (v) => v === id }))
+    : undefined;
+  return refusedByReservationLabel({ ...(entry as object | undefined), id }, true);
+}
+
 export function deleteDeviceErrorMessage(err: unknown): string {
   const detail = responseDetail(err);
   if (typeof detail === "string") return detailText(detail, "Failed to delete device");
   if (detail && typeof detail === "object" && (detail as { error?: string }).error === "device_in_use") {
-    const { reservation_ids, transit_reservation_ids } = detail as {
+    const { reservation_ids, transit_reservation_ids, transit_reservations } = detail as {
       reservation_ids?: unknown;
       transit_reservation_ids?: unknown;
+      transit_reservations?: unknown;
     };
     const transit = Array.isArray(transit_reservation_ids) ? transit_reservation_ids : [];
     if (transit.length === 0) {
@@ -333,7 +347,7 @@ export function deleteDeviceErrorMessage(err: unknown): string {
     const total = Array.isArray(reservation_ids) ? reservation_ids.length : transit.length;
     const transitText =
       transit.length === 1
-        ? "live wiring for reservation " + String(transit[0]).slice(0, 8) + " as a transit hop"
+        ? "live wiring for " + transitHolderLabel(String(transit[0]), transit_reservations) + " as a transit hop"
         : "live wiring for " + transit.length + " reservations as a transit hop";
     if (total > transit.length) {
       return "Device is held by an active reservation and carries " + transitText + ", so it cannot be deleted";

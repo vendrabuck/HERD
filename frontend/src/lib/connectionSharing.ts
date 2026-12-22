@@ -297,6 +297,25 @@ export function reservationLabel(
   return shortId;
 }
 
+/** What anyone but an admin reads for a reservation the server did not name to them. */
+export const HIDDEN_RESERVATION_TEXT = "another user's reservation";
+
+/**
+ * A reservation a refusal lists (issue #2153): `reservationLabel` where the
+ * server sent its purpose or its owner, which it does only for a reservation
+ * the reader may see. With neither, an admin, who may see every one, reads the
+ * short id, and anyone else `HIDDEN_RESERVATION_TEXT`.
+ */
+export function refusedByReservationLabel(
+  reservation: { id: string; purpose?: unknown; owner_name?: unknown },
+  isAdmin: boolean,
+): string {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  const named = { purpose: text(reservation.purpose), owner_name: text(reservation.owner_name) };
+  if (!isAdmin && !named.purpose.trim() && !named.owner_name.trim()) return HIDDEN_RESERVATION_TEXT;
+  return reservationLabel(named, reservation.id);
+}
+
 /** One cable of a chain, oriented along the walk: from one device and port to the next. */
 export interface ChainStep {
   id: string;

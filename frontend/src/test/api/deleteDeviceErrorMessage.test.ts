@@ -34,6 +34,39 @@ describe("deleteDeviceErrorMessage", () => {
     ).toBe("Device carries live wiring for reservation 22222222 as a transit hop and cannot be deleted");
   });
 
+  // Issue #2153: the server names the transit holder to the admin who may see it.
+  const only = (transit_reservations: unknown) =>
+    deleteDeviceErrorMessage(
+      err({
+        error: "device_in_use",
+        reservation_ids: [RID],
+        transit_reservation_ids: [RID],
+        transit_reservations,
+      }),
+    );
+  const carries = (holder: string) =>
+    `Device carries live wiring for ${holder} as a transit hop and cannot be deleted`;
+
+  it.each([
+    [{ purpose: "Core soak", owner_name: "alice" }, "\u2068Core soak\u2069 (\u2068alice\u2069)"],
+    [{ purpose: "Core soak", owner_name: "" }, "\u2068Core soak\u2069"],
+    [{ purpose: null, owner_name: "alice" }, "a reservation of \u2068alice\u2069"],
+    [{ purpose: null, owner_name: "" }, "reservation 22222222"],
+    [{}, "reservation 22222222"],
+    [{ purpose: 7, owner_name: {} }, "reservation 22222222"],
+  ])("names the transit holder %j by purpose and owner", (name, holder) => {
+    expect(only([{ id: "other", purpose: "Not this one", owner_name: "bob" }, { id: RID, ...name }])).toBe(
+      carries(holder),
+    );
+  });
+
+  it.each([[undefined], [null], ["x"], [[null, 7]], [[{ id: "other", purpose: "x", owner_name: "y" }]]])(
+    "falls back to the short id when the names are %j",
+    (names) => {
+      expect(only(names)).toBe(carries("reservation 22222222"));
+    },
+  );
+
   it("counts several transit-only reservations", () => {
     expect(
       deleteDeviceErrorMessage(

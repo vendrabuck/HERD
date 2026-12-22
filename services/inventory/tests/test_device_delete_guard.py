@@ -21,6 +21,7 @@ from app.services.device_delete_guard import (
     find_cabling_dependents_for_device,
 )
 from fastapi import HTTPException
+from herd_common import reservation_names
 
 DEVICE = uuid.UUID("00000000-0000-0000-0000-0000000000d1")
 MEMBER_RID = "11111111-1111-1111-1111-111111111111"
@@ -31,6 +32,27 @@ UNREACHABLE = "unreachable"
 @pytest.fixture(autouse=True)
 def _token(monkeypatch):
     monkeypatch.setattr(settings, "internal_api_token", "tok")
+
+
+def _name(rid: str, purpose: str | None = "Core soak", owner: str = "alice") -> dict:
+    return {
+        "id": rid,
+        "user_id": "55555555-5555-5555-5555-555555555555",
+        "owner_name": owner,
+        "purpose": purpose,
+        "device_ids": [],
+    }
+
+
+@pytest.fixture(autouse=True)
+def names_read(monkeypatch):
+    """Reservations' answer to who the transit reservations are (issue #2153)."""
+    read = AsyncMock(return_value=httpx.Response(200, json=[_name(TRANSIT_RID)]))
+    monkeypatch.setattr(reservation_names, "call_service", read)
+    return read
+
+
+NAMED_TRANSIT = {"id": TRANSIT_RID, "purpose": "Core soak", "owner_name": "alice"}
 
 
 def _reservations_patch(*, member: bool, up: bool):
@@ -111,6 +133,7 @@ async def test_matrix(member, transit, res_up, cab_up, cabled):
         "error": "device_in_use",
         "reservation_ids": expected_ids,
         "transit_reservation_ids": [TRANSIT_RID] if transit else [],
+        "transit_reservations": [NAMED_TRANSIT] if transit else [],
     }
 
 
@@ -126,7 +149,41 @@ async def test_member_whose_fork_also_touches_device_is_not_transit_only():
         "error": "device_in_use",
         "reservation_ids": sorted([MEMBER_RID, TRANSIT_RID]),
         "transit_reservation_ids": [TRANSIT_RID],
+        "transit_reservations": [NAMED_TRANSIT],
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "names"),
+    [
+        (
+            httpx.Response(200, json=[_name(TRANSIT_RID, None, "")]),
+            {"purpose": None, "owner_name": ""},
+        ),
+        (httpx.Response(200, json=[]), {}),
+        (httpx.Response(500, text="Core soak"), {}),
+        (httpx.ConnectError("Core soak"), {}),
+    ],
+    ids=["neither", "gone", "failing", "unreachable"],
+)
+async def test_a_transit_holder_that_cannot_be_named_is_its_id_and_the_refusal_stands(
+    names_read, answer, names
+):
+    names_read.side_effect = [answer]
+    with _reservations_patch(member=False, up=True), _cabling_patch(transit=True, up=True):
+        with pytest.raises(HTTPException) as ei:
+            await assert_device_deletable(DEVICE)
+    assert ei.value.status_code == 409
+    assert ei.value.detail["transit_reservations"] == [{"id": TRANSIT_RID, **names}]
+
+
+@pytest.mark.asyncio
+async def test_no_name_is_read_for_a_member_alone(names_read):
+    with _reservations_patch(member=True, up=True), _cabling_patch(transit=False, up=True):
+        with pytest.raises(HTTPException):
+            await assert_device_deletable(DEVICE)
+    names_read.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,11 @@ Two upstream questions, three answers:
 
 Refusal is `409 {"error": "device_in_use", "reservation_ids": [sorted union of
 both sources], "transit_reservation_ids": [sorted ids that hold the device only
-as a transit hop]}`. `reservation_ids` keeps its pre-#900 meaning for existing
+as a transit hop], "transit_reservations": [{"id", "purpose", "owner_name"} of each of
+those, in the same order]}` (issue #2153: the refusal names a reservation by its purpose
+and owner; the route is admin only, and an admin may read every reservation). A name
+that could not be read leaves its entry with the `id` alone, and the refusal stands.
+`reservation_ids` keeps its pre-#900 meaning for existing
 clients; `transit_reservation_ids` is additive and always present.
 
 Checked AFTER that decision (so `device_in_use` wins when both apply), a device
@@ -47,6 +51,7 @@ from typing import NamedTuple
 import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.reservation_names import name_blocking_reservations
 
 from app.config import settings
 from app.services.reservation_guard import find_blocking_reservations_for_device
@@ -139,12 +144,19 @@ async def assert_device_deletable(device_id: uuid.UUID) -> None:
     transit_ids = fork_ids - member_ids
 
     if member_ids or transit_ids:
+        transit = sorted(transit_ids)
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "device_in_use",
                 "reservation_ids": sorted(member_ids | fork_ids),
-                "transit_reservation_ids": sorted(transit_ids),
+                "transit_reservation_ids": transit,
+                "transit_reservations": await name_blocking_reservations(
+                    [{"id": rid} for rid in transit],
+                    base_url=settings.reservations_service_url,
+                    token=settings.internal_api_token,
+                    is_admin=True,
+                ),
             },
         )
 

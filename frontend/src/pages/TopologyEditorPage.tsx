@@ -138,7 +138,10 @@ import { ForkHistoryPanel } from "@/components/topology-editor/ForkHistoryPanel"
 import { ForkVersionPreviewBar } from "@/components/topology-editor/ForkVersionPreviewBar";
 import { HistoryPanel } from "@/components/topology-editor/HistoryPanel";
 import { VersionDiffDialog } from "@/components/topology-editor/VersionDiffDialog";
-import { RestoreConfirmDialog } from "@/components/topology-editor/RestoreConfirmDialog";
+import {
+  RestoreConfirmDialog,
+  type BlockingReservation,
+} from "@/components/topology-editor/RestoreConfirmDialog";
 import { TopologyChangedDialog } from "@/components/topology-editor/TopologyChangedDialog";
 import { RoutingPanel } from "@/components/topology-editor/RoutingPanel";
 import { Modal } from "@/components/ui/Modal";
@@ -818,7 +821,7 @@ function TopologyEditorInner() {
   const [diffPair, setDiffPair] = useState<{ a: TopologyVersion; b: TopologyVersion } | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<TopologyVersion | null>(null);
   const [blockingReservations, setBlockingReservations] = useState<
-    Array<{ id: string; status: string; end_time?: string }> | undefined
+    BlockingReservation[] | undefined
   >(undefined);
   const initializedRef = useRef(false);
   // Bumped on every preview request and on exit/restore, so a slow hydration
@@ -2126,6 +2129,8 @@ function TopologyEditorInner() {
             id: r.id as string,
             status: typeof r.status === "string" ? r.status : "",
             ...(typeof r.end_time === "string" ? { end_time: r.end_time } : {}),
+            ...(typeof r.purpose === "string" ? { purpose: r.purpose } : {}),
+            ...(typeof r.owner_name === "string" ? { owner_name: r.owner_name } : {}),
           }));
         if (rows.length > 0 && ownDialogOpen()) {
           setBlockingReservations(rows);

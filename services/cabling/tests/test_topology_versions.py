@@ -1,6 +1,7 @@
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from app.database import Base, get_db
 from app.dependencies import get_current_user_payload, require_admin
@@ -256,6 +257,105 @@ async def test_restore_blocked_by_active_reservation(user_client):
     assert resp.status_code == 409
     detail = resp.json()["detail"]
     assert detail["reservations"][0]["id"] == "r1"
+
+
+# --- what the restore refusal says of each blocking reservation (issue #2153) -----------
+
+MINE_RID, SEEN_RID, HIDDEN_RID = (str(uuid.uuid4()) for _ in range(3))
+DEVICE_SEEN, DEVICE_HIDDEN = str(uuid.uuid4()), str(uuid.uuid4())
+STRANGER = str(uuid.uuid4())
+END = "2030-01-01T00:00:00Z"
+
+
+def _plain(rid: str) -> dict:
+    return {"id": rid, "status": "ACTIVE", "end_time": END}
+
+
+def _named(rid: str, purpose: str | None, owner: str) -> dict:
+    return {**_plain(rid), "purpose": purpose, "owner_name": owner}
+
+
+async def _refused_restore(user_client, *, role: str, visible, names_up: bool = True):
+    """The caller's own reservation, another user's of a device the caller may see, and
+    another user's that also holds one they may not, all on one topology."""
+    caller = _override_user()
+    topology_id = await _make_topology(user_client)
+    await _save_canvas(user_client, topology_id, {"nodes": [{"id": "n1"}], "edges": []})
+    version_id = (await user_client.get(f"/topologies/{topology_id}/versions")).json()["items"][0][
+        "id"
+    ]
+    owners = {MINE_RID: caller["sub"], SEEN_RID: STRANGER, HIDDEN_RID: STRANGER}
+    rows = [
+        (MINE_RID, "My soak", caller["username"], [DEVICE_HIDDEN]),
+        (SEEN_RID, "Core soak", "alice", [DEVICE_SEEN]),
+        (HIDDEN_RID, "Secret merger lab", "mallory", [DEVICE_SEEN, DEVICE_HIDDEN]),
+    ]
+    names = httpx.Response(
+        200,
+        json=[
+            {"id": r, "user_id": owners[r], "purpose": p, "owner_name": o, "device_ids": d}
+            for r, p, o, d in rows
+        ],
+    )
+    app.dependency_overrides[get_current_user_payload] = lambda: {**caller, "role": role}
+    with (
+        patch(
+            "app.routes.versions.find_blocking_reservations",
+            return_value=[{**_plain(r), "user_id": u} for r, u in owners.items()],
+        ),
+        patch(
+            "herd_common.reservation_names.call_service",
+            new=AsyncMock(side_effect=[names if names_up else httpx.ConnectError("down")]),
+        ),
+        patch("app.routes.versions.fetch_visible_device_ids", new=visible),
+    ):
+        resp = await user_client.post(
+            f"/topologies/{topology_id}/versions/{version_id}/restore",
+            json={},
+            headers={"Authorization": "Bearer faketoken"},
+        )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["message"] == "Topology has active reservations; restore blocked"
+    return resp.text, resp.json()["detail"]["reservations"]
+
+
+@pytest.mark.asyncio
+async def test_an_admins_restore_refusal_names_every_blocking_reservation(user_client):
+    visible = AsyncMock()
+    _, rows = await _refused_restore(user_client, role="admin", visible=visible)
+    assert rows == [
+        _named(MINE_RID, "My soak", _override_user()["username"]),
+        _named(SEEN_RID, "Core soak", "alice"),
+        _named(HIDDEN_RID, "Secret merger lab", "mallory"),
+    ]
+    visible.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_shows_them(
+    user_client,
+):
+    visible = AsyncMock(return_value={uuid.UUID(DEVICE_SEEN)})
+    text, rows = await _refused_restore(user_client, role="user", visible=visible)
+    assert rows == [
+        _named(MINE_RID, "My soak", _override_user()["username"]),
+        _named(SEEN_RID, "Core soak", "alice"),
+        _plain(HIDDEN_RID),
+    ]
+    assert "Secret merger lab" not in text and "mallory" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names_up", [True, False])
+async def test_a_creator_is_told_no_other_users_name_when_a_read_fails(user_client, names_up):
+    """Whichever read fails, the caller's own reservation still reads as theirs."""
+    visible = AsyncMock(side_effect=RuntimeError("inventory is down"))
+    _, rows = await _refused_restore(user_client, role="user", visible=visible, names_up=names_up)
+    assert rows == [
+        _named(MINE_RID, "My soak" if names_up else None, _override_user()["username"]),
+        _plain(SEEN_RID),
+        _plain(HIDDEN_RID),
+    ]
 
 
 @pytest.mark.asyncio
