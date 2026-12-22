@@ -468,6 +468,9 @@ async def _poll_l2_rows(client, reservation_id, port, predicate, *, timeout=30.0
     return rows
 
 
+# Three fork saves, each polled to its row state, then a retry poll: past the suite's
+# 30 s default on a loaded host.
+@pytest.mark.timeout(180)
 async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
     base_url, admin_token, admin_client, fresh_devices, l2_switch_template
 ):
