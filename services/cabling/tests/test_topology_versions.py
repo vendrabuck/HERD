@@ -255,8 +255,8 @@ async def test_restore_blocked_by_active_reservation(user_client):
             headers={"Authorization": "Bearer faketoken"},
         )
     assert resp.status_code == 409
-    detail = resp.json()["detail"]
-    assert detail["reservations"][0]["id"] == "r1"
+    # The caller is not an admin and the entry names no owner of theirs: its status only.
+    assert resp.json()["detail"]["reservations"] == [{"status": "ACTIVE"}]
 
 
 # --- what the restore refusal says of each blocking reservation (issue #2153) -----------
@@ -315,34 +315,72 @@ async def _refused_restore(user_client, *, role: str, visible, names_up: bool = 
             headers={"Authorization": "Bearer faketoken"},
         )
     assert resp.status_code == 409
-    assert resp.json()["detail"]["message"] == "Topology has active reservations; restore blocked"
-    return resp.text, resp.json()["detail"]["reservations"]
+    return resp.json()
+
+
+STATUS_ONLY = {"status": "ACTIVE"}
+
+
+def _refusal(*rows: dict) -> dict:
+    return {
+        "detail": {
+            "message": "Topology has active reservations; restore blocked",
+            "reservations": list(rows),
+        }
+    }
 
 
 @pytest.mark.asyncio
 async def test_an_admins_restore_refusal_names_every_blocking_reservation(user_client):
     visible = AsyncMock()
-    _, rows = await _refused_restore(user_client, role="admin", visible=visible)
-    assert rows == [
+    body = await _refused_restore(user_client, role="admin", visible=visible)
+    assert body == _refusal(
         _named(MINE_RID, "My soak", _override_user()["username"]),
         _named(SEEN_RID, "Core soak", "alice"),
         _named(HIDDEN_RID, "Secret merger lab", "mallory"),
-    ]
+    )
     visible.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_admin_keeps_every_key_when_no_name_can_be_read(user_client):
+    body = await _refused_restore(user_client, role="admin", visible=AsyncMock(), names_up=False)
+    assert body == _refusal(
+        _named(MINE_RID, None, _override_user()["username"]),
+        _plain(SEEN_RID),
+        _plain(HIDDEN_RID),
+    )
 
 
 @pytest.mark.asyncio
 async def test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_shows_them(
     user_client,
 ):
+    """A holder the creator may not see is described by its status only."""
     visible = AsyncMock(return_value={uuid.UUID(DEVICE_SEEN)})
-    text, rows = await _refused_restore(user_client, role="user", visible=visible)
-    assert rows == [
+    body = await _refused_restore(user_client, role="user", visible=visible)
+    assert body == _refusal(
         _named(MINE_RID, "My soak", _override_user()["username"]),
         _named(SEEN_RID, "Core soak", "alice"),
-        _plain(HIDDEN_RID),
+        STATUS_ONLY,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sees_all", [True, False])
+async def test_a_creator_who_sees_every_device_reads_all_and_one_who_sees_none_their_own(
+    user_client, sees_all
+):
+    seen = {uuid.UUID(DEVICE_SEEN), uuid.UUID(DEVICE_HIDDEN)} if sees_all else set()
+    body = await _refused_restore(user_client, role="user", visible=AsyncMock(return_value=seen))
+    others = [
+        _named(SEEN_RID, "Core soak", "alice"),
+        _named(HIDDEN_RID, "Secret merger lab", "mallory"),
     ]
-    assert "Secret merger lab" not in text and "mallory" not in text
+    assert body == _refusal(
+        _named(MINE_RID, "My soak", _override_user()["username"]),
+        *(others if sees_all else [STATUS_ONLY, STATUS_ONLY]),
+    )
 
 
 @pytest.mark.asyncio
@@ -350,12 +388,12 @@ async def test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_sho
 async def test_a_creator_is_told_no_other_users_name_when_a_read_fails(user_client, names_up):
     """Whichever read fails, the caller's own reservation still reads as theirs."""
     visible = AsyncMock(side_effect=RuntimeError("inventory is down"))
-    _, rows = await _refused_restore(user_client, role="user", visible=visible, names_up=names_up)
-    assert rows == [
+    body = await _refused_restore(user_client, role="user", visible=visible, names_up=names_up)
+    assert body == _refusal(
         _named(MINE_RID, "My soak" if names_up else None, _override_user()["username"]),
-        _plain(SEEN_RID),
-        _plain(HIDDEN_RID),
-    ]
+        STATUS_ONLY,
+        STATUS_ONLY,
+    )
 
 
 @pytest.mark.asyncio

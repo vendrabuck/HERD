@@ -48,6 +48,7 @@ import {
   errorDetail,
   responseDetail,
   responseStatus,
+  listedBlockers,
   restoreBlockedDetail,
   topologyChangedDetail,
 } from "@/lib/errors";
@@ -2123,15 +2124,13 @@ function TopologyEditorInner() {
           return;
         }
         const blocked = restoreBlockedDetail(err);
-        const rows = (blocked?.reservations ?? [])
-          .filter((r) => typeof r.id === "string" && r.id)
-          .map((r) => ({
-            id: r.id as string,
-            status: typeof r.status === "string" ? r.status : "",
-            ...(typeof r.end_time === "string" ? { end_time: r.end_time } : {}),
-            ...(typeof r.purpose === "string" ? { purpose: r.purpose } : {}),
-            ...(typeof r.owner_name === "string" ? { owner_name: r.owner_name } : {}),
-          }));
+        const rows = (blocked ? listedBlockers(blocked) : []).map((r) => ({
+          status: typeof r.status === "string" ? r.status : "",
+          ...(typeof r.id === "string" ? { id: r.id } : {}),
+          ...(typeof r.end_time === "string" ? { end_time: r.end_time } : {}),
+          ...(typeof r.purpose === "string" ? { purpose: r.purpose } : {}),
+          ...(typeof r.owner_name === "string" ? { owner_name: r.owner_name } : {}),
+        }));
         if (rows.length > 0 && ownDialogOpen()) {
           setBlockingReservations(rows);
         } else if (rows.length > 0) {

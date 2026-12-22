@@ -67,16 +67,44 @@ describe("deleteDeviceErrorMessage", () => {
     },
   );
 
-  it("counts several transit-only reservations", () => {
-    expect(
-      deleteDeviceErrorMessage(
-        err({
-          error: "device_in_use",
-          reservation_ids: ["a", "b"],
-          transit_reservation_ids: ["a", "b"],
-        }),
-      ),
-    ).toBe("Device carries live wiring for 2 reservations as a transit hop and cannot be deleted");
+  // Each id repeats its number, so the short id of holder 3 is 33333333.
+  const several = (ids: number[], transit_reservations: unknown, members: string[] = []) => {
+    const transit = ids.map((n) => String(n).repeat(12));
+    return deleteDeviceErrorMessage(
+      err({
+        error: "device_in_use",
+        reservation_ids: [...members, ...transit],
+        transit_reservation_ids: transit,
+        transit_reservations,
+      }),
+    );
+  };
+  // Sent in another order than the ids, so a name is taken by its id.
+  const SENT = [5, 4, 3, 2, 1].map((n) => ({ id: String(n).repeat(12), purpose: `P${n}`, owner_name: `o${n}` }));
+  const P = (n: number) => `\u2068P${n}\u2069 (\u2068o${n}\u2069)`;
+
+  it.each([
+    [[1, 2], `${P(1)} and ${P(2)}`],
+    [[1, 2, 3], `${P(1)}, ${P(2)}, and ${P(3)}`],
+    [[1, 2, 3, 4], `${P(1)}, ${P(2)}, ${P(3)}, and 1 more`],
+    [[1, 2, 3, 4, 5], `${P(1)}, ${P(2)}, ${P(3)}, and 2 more`],
+  ])("names up to three of the transit holders %j, then counts the rest", (ids, holders) => {
+    expect(several(ids, SENT)).toBe(carries(holders));
+  });
+
+  it("gives the short id of each of several holders the server did not name", () => {
+    expect(several([1, 2, 3, 4], undefined)).toBe(
+      carries("reservation 11111111, reservation 22222222, reservation 33333333, and 1 more"),
+    );
+    expect(several([1, 2], [SENT[4], { id: "2".repeat(12) }])).toBe(
+      carries(`${P(1)} and reservation 22222222`),
+    );
+  });
+
+  it("mentions both causes with several transit holders", () => {
+    expect(several([1, 2], SENT, ["m"])).toBe(
+      `Device is held by an active reservation and carries live wiring for ${P(1)} and ${P(2)} as a transit hop, so it cannot be deleted`,
+    );
   });
 
   it("mentions both causes when the device is a member and a transit hop", () => {

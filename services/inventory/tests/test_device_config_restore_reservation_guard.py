@@ -303,12 +303,14 @@ def _name_row(rid: str, purpose: str, owner: str, devices: list[str]) -> dict:
     }
 
 
-async def _refused_restore(client, names_read, *, role: str, visible) -> dict:
+async def _refused_restore(
+    client, names_read, *, role: str, visible, names_up: bool = True
+) -> dict:
     """A restore of a device two other users' reservations hold: one of that device
     alone, one of it and a second device. `visible` is what the caller sees beside it."""
     device_id = await _create_device(client)
     version_id = await _create_version(client, device_id)
-    names_read.side_effect = None
+    names_read.side_effect = None if names_up else httpx.ConnectError("reservations is down")
     names_read.return_value = httpx.Response(
         200,
         json=[
@@ -336,13 +338,23 @@ async def _refused_restore(client, names_read, *, role: str, visible) -> dict:
             f"/devices/{device_id}/config-versions/{version_id}/restore", json={}
         )
     assert resp.status_code == 409
-    return {"text": resp.text, "rows": resp.json()["detail"]["reservations"], "visible": visible}
+    return {"body": resp.json(), "visible": visible}
+
+
+def _refusal(*rows: dict) -> dict:
+    return {
+        "detail": {
+            "message": "Device has active reservations; restore blocked",
+            "reservations": list(rows),
+        }
+    }
 
 
 def _plain(rid: str) -> dict:
     return {"id": rid, "status": "ACTIVE", "end_time": END}
 
 
+STATUS_ONLY = {"status": "ACTIVE"}
 SEEN = {**_plain(SEEN_RID), "purpose": "Core soak", "owner_name": "alice"}
 HIDDEN_NAMED = {
     **_plain(HIDDEN_RID),
@@ -355,7 +367,7 @@ HIDDEN_NAMED = {
 @pytest.mark.parametrize("role", ["admin", "superadmin"])
 async def test_an_admins_restore_refusal_names_every_blocking_reservation(client, names_read, role):
     got = await _refused_restore(client, names_read, role=role, visible=AsyncMock())
-    assert got["rows"] == [SEEN, HIDDEN_NAMED]
+    assert got["body"] == _refusal(SEEN, HIDDEN_NAMED)
     got["visible"].assert_not_awaited()
     assert names_read.await_count == 1
 
@@ -364,29 +376,41 @@ async def test_an_admins_restore_refusal_names_every_blocking_reservation(client
 async def test_a_grant_holder_reads_only_the_reservations_the_calendar_shows_them(
     client, names_read
 ):
-    """The calendar's rule: every device of the reservation is visible to the reader. The
-    other one is its id, status, and end time, as before, with nothing of its purpose
-    or owner anywhere in the answer."""
+    """The calendar's rule: every device of the reservation is visible to the reader. A
+    holder the reader may not see is described by its status only."""
     got = await _refused_restore(client, names_read, role="user", visible=set())
-    assert got["rows"] == [SEEN, _plain(HIDDEN_RID)]
-    assert "Secret merger lab" not in got["text"] and "mallory" not in got["text"]
+    assert got["body"] == _refusal(SEEN, STATUS_ONLY)
+
+
+@pytest.mark.asyncio
+async def test_a_grant_holder_who_sees_no_device_reads_statuses_only(client, names_read):
+    nothing = AsyncMock(return_value=set())
+    got = await _refused_restore(client, names_read, role="user", visible=nothing)
+    assert got["body"] == _refusal(STATUS_ONLY, STATUS_ONLY)
 
 
 @pytest.mark.asyncio
 async def test_a_grant_holder_who_sees_every_device_reads_both_names(client, names_read):
     got = await _refused_restore(client, names_read, role="user", visible={OTHER_DEVICE})
-    assert got["rows"] == [SEEN, HIDDEN_NAMED]
+    assert got["body"] == _refusal(SEEN, HIDDEN_NAMED)
 
 
 @pytest.mark.asyncio
 async def test_a_grant_holder_whose_visibility_cannot_be_read_is_told_no_name(client, names_read):
     down = AsyncMock(side_effect=HTTPException(status_code=503, detail="auth down"))
     got = await _refused_restore(client, names_read, role="user", visible=down)
-    assert got["rows"] == [_plain(SEEN_RID), _plain(HIDDEN_RID)]
+    assert got["body"] == _refusal(STATUS_ONLY, STATUS_ONLY)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_name_read_leaves_the_refusal_as_it_was(client, names_read):
+async def test_a_grant_holder_reads_statuses_only_when_no_name_can_be_read(client, names_read):
+    got = await _refused_restore(client, names_read, role="user", visible=set(), names_up=False)
+    assert got["body"] == _refusal(STATUS_ONLY, STATUS_ONLY)
+    got["visible"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_name_read_leaves_an_admins_refusal_as_it_was(client, names_read):
     device_id = await _create_device(client)
     version_id = await _create_version(client, device_id)
     with patch(
@@ -397,10 +421,7 @@ async def test_a_failed_name_read_leaves_the_refusal_as_it_was(client, names_rea
             f"/devices/{device_id}/config-versions/{version_id}/restore", json={}
         )
     assert resp.status_code == 409
-    assert resp.json()["detail"] == {
-        "message": "Device has active reservations; restore blocked",
-        "reservations": [_plain(SEEN_RID)],
-    }
+    assert resp.json() == _refusal(_plain(SEEN_RID))
     assert names_read.await_count == 1
 
 

@@ -12,8 +12,8 @@ import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 import apiClient, { withClientTimeout } from "./client";
 import { fetchAllPages } from "./paging";
 import { readAgainWithoutWaiting } from "./readAgain";
-import { refusedByReservationLabel } from "@/lib/connectionSharing";
-import { detailText, hasFields, responseDetail } from "@/lib/errors";
+import { reservationLabel, sentReservationName } from "@/lib/connectionSharing";
+import { detailText, hasFields, responseDetail, RESTORE_BLOCKED_LIST_LIMIT } from "@/lib/errors";
 import { isNetworkElement } from "@/lib/canvasNodes";
 
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
@@ -320,15 +320,25 @@ export function deviceCabledCount(err: unknown): number | null {
 }
 
 /**
- * The one reservation whose wiring runs through the device (issue #2153), by
- * the purpose and owner in `transit_reservations`. The delete is an admin's, so
- * a holder with neither, or an older answer without the list, is its short id.
+ * A reservation whose wiring runs through the device (issue #2153), by the
+ * purpose and owner in `transit_reservations`. The delete is an admin's, so a
+ * holder with neither, or an older answer without the list, is its short id.
  */
 function transitHolderLabel(id: string, named: unknown): string {
   const entry = Array.isArray(named)
     ? (named as unknown[]).find((r) => hasFields(r, { id: (v) => v === id }))
     : undefined;
-  return refusedByReservationLabel({ ...(entry as object | undefined), id }, true);
+  return reservationLabel(sentReservationName(entry ?? {}), id);
+}
+
+/** The transit holders in one phrase: the first three by name, then how many more. */
+function transitHoldersText(ids: unknown[], named: unknown): string {
+  const parts = ids
+    .slice(0, RESTORE_BLOCKED_LIST_LIMIT)
+    .map((id) => transitHolderLabel(String(id), named));
+  if (ids.length > parts.length) parts.push(ids.length - parts.length + " more");
+  if (parts.length < 3) return parts.join(" and ");
+  return parts.slice(0, -1).join(", ") + ", and " + parts[parts.length - 1];
 }
 
 export function deleteDeviceErrorMessage(err: unknown): string {
@@ -346,9 +356,7 @@ export function deleteDeviceErrorMessage(err: unknown): string {
     }
     const total = Array.isArray(reservation_ids) ? reservation_ids.length : transit.length;
     const transitText =
-      transit.length === 1
-        ? "live wiring for " + transitHolderLabel(String(transit[0]), transit_reservations) + " as a transit hop"
-        : "live wiring for " + transit.length + " reservations as a transit hop";
+      "live wiring for " + transitHoldersText(transit, transit_reservations) + " as a transit hop";
     if (total > transit.length) {
       return "Device is held by an active reservation and carries " + transitText + ", so it cannot be deleted";
     }

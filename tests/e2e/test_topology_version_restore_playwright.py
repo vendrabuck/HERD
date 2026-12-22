@@ -171,7 +171,7 @@ def test_restore_shows_the_canvas_a_reload_shows_without_a_reload(pw_page, devic
 
 def test_a_blocked_restore_names_the_reservation_by_its_purpose_and_owner(pw_page, device_pair):
     """Issue #2153 (TOPO-VER-5): the dialog lists the reservation that references the
-    topology by its purpose and owner, and no part of its id."""
+    topology by its purpose and owner, with its short id after them for the admin."""
     api = device_pair.api
     canvas = {"nodes": [device_node("n-a", device_pair.a, 0, 0)], "edges": []}
     cleanup = Cleanup(api)
@@ -190,12 +190,12 @@ def test_a_blocked_restore_names_the_reservation_by_its_purpose_and_owner(pw_pag
         dialog = pw_page.locator("dialog[open]")
         dialog.get_by_role("button", name="Restore", exact=True).click()
         # Each name sits in a pair of isolate characters (lib/operatorText.ts).
-        named = f"\u2068{purpose}\u2069 (\u2068{booked['owner_name']}\u2069)"
+        named = f"\u2068{purpose}\u2069 (\u2068{booked['owner_name']}\u2069) {reservation_id[:8]}"
         expect(dialog.get_by_role("listitem")).to_have_text(
             re.compile(f"^{re.escape(named)}, (PENDING|PENDING_PROVISION|ACTIVE)$"),
             timeout=WAIT_MS,
         )
-        expect(dialog).not_to_contain_text(reservation_id[:8])
+        expect(dialog).not_to_contain_text(reservation_id)
     finally:
         cleanup.close()
 

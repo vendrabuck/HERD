@@ -136,22 +136,25 @@ async def get_version(
 
 async def _named_for_caller(blocking: list[dict], payload: dict, authorization: str) -> list[dict]:
     """The blocking reservations as the restore refusal lists them (issue #2153): `id`,
-    `status`, and `end_time`, with `purpose` and `owner_name` on each one the caller may
-    see (`herd_common.reservation_names.may_see_reservation`). The caller's own carries
-    their name even when the names could not be read, so it is never taken for
-    another user's."""
+    `status`, `end_time`, `purpose`, and `owner_name` for each one the caller may see
+    (`herd_common.reservation_names.may_see_reservation`), and its `status` only for one
+    they may not. The caller's own carries their name even when the names could not be
+    read, so it is never taken for another user's."""
     user_id = uuid.UUID(payload["sub"])
     rows = []
+    own_ids = set()
     for b in blocking:
         row = {"id": str(b.get("id")), "status": b.get("status"), "end_time": b.get("end_time")}
         if str(b.get("user_id") or "") == str(user_id):
             row |= {"purpose": None, "owner_name": payload.get("username", "")}
+            own_ids.add(row["id"])
         rows.append(row)
     return await name_blocking_reservations(
         rows,
         base_url=settings.reservations_service_url,
         token=settings.internal_api_token,
         caller_id=user_id,
+        own_ids=own_ids,
         is_admin=payload.get("role") in ADMIN_ROLES,
         visible_device_ids=lambda: fetch_visible_device_ids(user_id, authorization),
     )

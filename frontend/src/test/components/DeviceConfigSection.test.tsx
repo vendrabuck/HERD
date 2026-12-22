@@ -30,6 +30,7 @@ import {
   DeviceConfigSection,
 } from "@/components/device-config/DeviceConfigSection";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { useAuthStore } from "@/stores/authStore";
 import { toastText } from "../toastText";
 import type { DeviceConfigVersion } from "@/api/deviceConfig";
 
@@ -61,6 +62,7 @@ function renderWithProviders(ui: ReactNode) {
 
 describe("DeviceConfigSection", () => {
   beforeEach(() => {
+    useAuthStore.setState({ user: null } as never);
     toastSuccess.mockClear();
     toastError.mockClear();
   });
@@ -529,7 +531,11 @@ describe("DeviceConfigSection", () => {
       );
     });
 
-    it("lists the blocking reservations when a restore is refused with 409", async () => {
+    it.each([
+      ["user", ""],
+      ["admin", " aaaa1111"],
+    ])("lists the blocking reservations when a restore is refused with 409, to a %s", async (role, ref) => {
+      useAuthStore.setState({ user: { id: "me", role, username: "u", email: "u@example.com" } } as never);
       oneVersion();
       server.use(
         http.post(`${VERSION_URL}/restore`, () =>
@@ -545,7 +551,7 @@ describe("DeviceConfigSection", () => {
                     purpose: "Core soak",
                     owner_name: "alice",
                   },
-                  { id: "bbbb2222-0000-0000-0000-000000000000", status: "ACTIVE", end_time: null },
+                  { status: "ACTIVE" },
                 ],
               },
             },
@@ -556,8 +562,9 @@ describe("DeviceConfigSection", () => {
       await confirmRestore();
       await waitFor(() =>
         expect(toastError).toHaveBeenCalledWith(
-          "Device has active reservations; restore blocked: \u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE; " +
-            "another user's reservation, ACTIVE",
+          "Device has active reservations; restore blocked: \u2068Core soak\u2069 (\u2068alice\u2069)" +
+            ref +
+            ", ACTIVE; another user's reservation, ACTIVE",
           { className: BREAK_ANYWHERE_CLASS },
         ),
       );

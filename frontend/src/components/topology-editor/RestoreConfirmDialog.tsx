@@ -7,9 +7,9 @@ import { isAdminRole } from "@/lib/roles";
 import { useAuthStore } from "@/stores/authStore";
 import type { TopologyVersion } from "@/types/topology.types";
 
-/** A reservation that blocks the restore; named only where the viewer may see it (issue #2153). */
+/** A reservation that blocks the restore; only its status where the viewer may not see it (issue #2153). */
 export interface BlockingReservation {
-  id: string;
+  id?: string;
   status: string;
   end_time?: string;
   purpose?: string;
@@ -58,8 +58,8 @@ export function RestoreConfirmDialog({
           <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800">
             <p className="font-medium">Restore blocked by active reservations:</p>
             <ul className="mt-1 text-xs list-disc pl-4">
-              {blockingReservations!.map((r) => (
-                <li key={r.id} className={BREAK_ANYWHERE_CLASS}>
+              {blockingReservations!.map((r, i) => (
+                <li key={r.id ?? i} className={BREAK_ANYWHERE_CLASS}>
                   {refusedByReservationLabel(r, isAdmin)}, {r.status}
                 </li>
               ))}

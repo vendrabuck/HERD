@@ -590,13 +590,21 @@ describe("configRestoreErrorText (issues #1098, #2153)", () => {
   ];
   const I = (text: string) => `\u2068${text}\u2069`;
 
-  it("names each blocking reservation by purpose and owner, either one alone, with no id", () => {
+  it("names each blocking reservation by purpose and owner, either one alone, with its short id for an admin only", () => {
     const err = axiosLike(409, { message: SENTENCE, reservations: NAMED });
     expect(restoreBlockedDetail(err)).not.toBeNull();
+    const text = (ref: (n: number) => string) =>
+      `${SENTENCE}: ${I("Core soak")} (${I("alice")})${ref(0)}, ACTIVE; ` +
+      `a reservation of ${I("bob")}${ref(1)}, PENDING; ${I("Upgrade")}${ref(2)}, ACTIVE`;
+    expect(configRestoreErrorText(err, asUser)).toBe(text(() => ""));
+    expect(configRestoreErrorText(err, asAdmin)).toBe(text((n) => ` ${id(n).slice(0, 8)}`));
+  });
+
+  it("lists an entry that holds only a status as another user's reservation, and skips one with nothing", () => {
+    const reservations = [{ status: "ACTIVE" }, {}, { id: 7, status: "" }, { status: "PENDING" }];
     for (const nameOf of [asAdmin, asUser]) {
-      expect(configRestoreErrorText(err, nameOf)).toBe(
-        `${SENTENCE}: ${I("Core soak")} (${I("alice")}), ACTIVE; a reservation of ${I("bob")}, PENDING; ` +
-          `${I("Upgrade")}, ACTIVE`,
+      expect(formatRestoreBlocked({ message: SENTENCE, reservations }, nameOf)).toBe(
+        `${SENTENCE}: another user's reservation, ACTIVE; another user's reservation, PENDING`,
       );
     }
   });

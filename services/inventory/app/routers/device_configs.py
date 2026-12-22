@@ -450,9 +450,9 @@ async def restore_config_version(
     blocking = await find_blocking_reservations_for_device(device_id)
     blocking_others = [b for b in blocking if str(b.get("user_id") or "") != payload["sub"]]
     if blocking_others:
-        # Issue #2153: each one the caller may see carries its purpose and owner. A
-        # `manage` grant holder may not see another user's booking of this device, and
-        # such a row stays its id, status, and end time.
+        # Issue #2153: each one the caller may see carries its purpose and owner. One
+        # they may not, as a `manage` grant holder may not see another user's booking
+        # of this device, is described by its status only.
         user_id = uuid.UUID(payload["sub"])
         named = await name_blocking_reservations(
             [

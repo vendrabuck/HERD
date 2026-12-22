@@ -699,15 +699,15 @@ export function configApplyErrorText(err: unknown, fallback: string): string {
   return errorDetail(err, fallback);
 }
 
-/** The most reservations a restore refusal lists before "and N more". */
+/** The most reservations a refused restore or device delete lists before "and N more". */
 export const RESTORE_BLOCKED_LIST_LIMIT = 3;
 
 /**
- * Inventory's restore guard (issue #337): 409 {message, reservations: [{id,
- * status, end_time}]} while another user's active reservation holds the
- * device, and cabling's of the same shape for a topology. An entry the reader
- * may see also carries `purpose` and `owner_name` (issue #2153). The body
- * carries no `error` key, so the narrower keys on the list.
+ * Inventory's restore guard (issue #337): 409 {message, reservations: [...]}
+ * while another user's active reservation holds the device, and cabling's of
+ * the same shape for a topology. An entry the reader may see is {id, status,
+ * end_time, purpose, owner_name}; one they may not is its `status` only (issue
+ * #2153). The body carries no `error` key, so the narrower keys on the list.
  */
 export interface RestoreBlockedDetail {
   message?: unknown;
@@ -722,10 +722,16 @@ export interface RestoreBlockedDetail {
 
 /** Names one reservation of a refusal: `refusedByReservationLabel` for this reader. */
 export type NameBlocker = (reservation: {
-  id: string;
+  id?: unknown;
   purpose?: unknown;
   owner_name?: unknown;
 }) => string;
+
+/** The entries a refusal shows: every one with an id or a status that is text. */
+export function listedBlockers(detail: RestoreBlockedDetail): RestoreBlockedDetail["reservations"] {
+  const isText = (value: unknown) => typeof value === "string" && value !== "";
+  return detail.reservations.filter((r) => isText(r.id) || isText(r.status));
+}
 
 /** Narrows a config restore error to the structured 409; null for any other shape. */
 export function restoreBlockedDetail(err: unknown): RestoreBlockedDetail | null {
@@ -747,12 +753,10 @@ export function formatRestoreBlocked(detail: RestoreBlockedDetail, nameOf: NameB
     typeof detail.message === "string" && detail.message
       ? detail.message
       : "Device has active reservations; restore blocked";
-  const entries = detail.reservations
-    .filter((r) => typeof r.id === "string" && r.id)
-    .map((r) => {
-      const name = nameOf({ ...r, id: r.id as string });
-      return typeof r.status === "string" && r.status ? name + ", " + r.status : name;
-    });
+  const entries = listedBlockers(detail).map((r) => {
+    const name = nameOf(r);
+    return typeof r.status === "string" && r.status ? name + ", " + r.status : name;
+  });
   if (entries.length === 0) return message;
   const shown = entries.slice(0, RESTORE_BLOCKED_LIST_LIMIT).join("; ");
   const rest = entries.length - RESTORE_BLOCKED_LIST_LIMIT;

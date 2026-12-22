@@ -6,13 +6,14 @@ group, and holds a `manage` grant on it. The admin books that device alone, and 
 again, in a later window, together with a second device the user may not see. The user
 restores an older configuration of the device, and an older version of their own topology
 that both bookings reference. Each refusal names the first booking by its purpose and
-owner and says of the second only its id, status, and end time; the user's own calendar
-shows the first and not the second, so the refusal tells them nothing it does not. Once
-the second device is shown to them too, both are named.
+owner and describes the second by its status only; the user's own calendar shows the first
+and not the second. Once the second device is shown to them too, both are named, and the
+admin reads both by name throughout.
 """
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import ANY
 
 import pytest
 
@@ -104,26 +105,33 @@ async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
         hidden = await _book(admin_client, [shown, other["id"]], hidden_purpose, topology_id, day=2)
         bookings.append(hidden)
 
-        async def refused(restore: str) -> tuple[str, dict[str, dict]]:
-            resp = await user_client.post(restore, json={})
+        async def refused(client, restore: str) -> list[dict]:
+            """The whole answer is the message and these entries, here in a fixed order."""
+            resp = await client.post(restore, json={})
             assert resp.status_code == 409, resp.text
-            rows = resp.json()["detail"]["reservations"]
-            assert {r["id"] for r in rows} == {seen["id"], hidden["id"]}
-            return resp.text, {r["id"]: r for r in rows}
+            (detail,) = resp.json().values()
+            assert set(detail) == {"message", "reservations"}, resp.text
+            return sorted(detail["reservations"], key=lambda r: r.get("purpose", "~"))
 
-        def named(row: dict, booking: dict) -> bool:
-            return (row.get("purpose"), row.get("owner_name")) == (
-                booking["purpose"],
-                booking["owner_name"],
-            )
+        def named(booking: dict) -> dict:
+            return {
+                "id": booking["id"],
+                "status": booking["status"],
+                "end_time": ANY,
+                "purpose": booking["purpose"],
+                "owner_name": booking["owner_name"],
+            }
 
         calendar = await _calendar_ids(user_client)
         assert seen["id"] in calendar and hidden["id"] not in calendar
+        both = [named(hidden), named(seen)]
         for restore in (config_restore, topology_restore):
-            text, rows = await refused(restore)
-            assert named(rows[seen["id"]], seen), text
-            assert set(rows[hidden["id"]]) == {"id", "status", "end_time"}, text
-            assert hidden_purpose not in text
+            assert await refused(user_client, restore) == [
+                named(seen),
+                {"status": hidden["status"]},
+            ]
+        # The admin's own bookings do not block their configuration restore (CFG-VER-12).
+        assert await refused(admin_client, topology_restore) == both
 
         # The same reader, once they may see the second device.
         resp = await admin_client.post(
@@ -140,8 +148,7 @@ async def test_a_restore_refusal_names_only_the_bookings_the_reader_may_see(
             assert resp.status_code in (200, 201), resp.text
         assert hidden["id"] in await _calendar_ids(user_client)
         for restore in (config_restore, topology_restore):
-            text, rows = await refused(restore)
-            assert named(rows[seen["id"]], seen) and named(rows[hidden["id"]], hidden), text
+            assert await refused(user_client, restore) == both
     finally:
         for booking in bookings:
             await admin_client.delete(f"/reservations/{booking['id']}")

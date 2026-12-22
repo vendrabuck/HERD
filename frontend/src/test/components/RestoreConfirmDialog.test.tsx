@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -49,8 +49,14 @@ describe("RestoreConfirmDialog names the blocking reservations", () => {
     { id: "7b20d4aa-0000-0000-0000-000000000001", status: "ACTIVE", purpose: "Core soak", owner_name: "alice" },
     { id: "99990000-0000-0000-0000-000000000002", status: "PENDING" },
   ];
+  const TWINS: BlockingReservation[] = ["11111111", "22222222"].map((id) => ({
+    id,
+    status: "ACTIVE",
+    purpose: "Core soak",
+    owner_name: "alice",
+  }));
 
-  function rowsFor(role: string) {
+  function rowsFor(role: string, blockingReservations = BLOCKING) {
     useAuthStore.setState({ user: { id: "me", role, username: "u", email: "u@example.com" } } as never);
     render(
       <RestoreConfirmDialog
@@ -58,7 +64,7 @@ describe("RestoreConfirmDialog names the blocking reservations", () => {
         version={VERSION}
         onClose={vi.fn()}
         onConfirm={vi.fn()}
-        blockingReservations={BLOCKING}
+        blockingReservations={blockingReservations}
       />,
     );
     return screen.getAllByRole("listitem").map((li) => li.textContent);
@@ -74,10 +80,25 @@ describe("RestoreConfirmDialog names the blocking reservations", () => {
     expect(document.body.textContent).not.toMatch(/7b20d4aa|99990000/);
   });
 
-  it("falls back to the short id for an admin", () => {
+  it("says it of an entry that holds only a status, whoever reads", () => {
+    const hidden = [{ status: "ACTIVE" }, { status: "PENDING" }];
+    const said = ["another user's reservation, ACTIVE", "another user's reservation, PENDING"];
+    expect(rowsFor("user", hidden)).toEqual(said);
+    cleanup();
+    expect(rowsFor("admin", hidden)).toEqual(said);
+  });
+
+  it("gives an admin the short id after the name, and alone without one", () => {
     expect(rowsFor("admin")).toEqual([
-      "\u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE",
+      "\u2068Core soak\u2069 (\u2068alice\u2069) 7b20d4aa, ACTIVE",
       "reservation 99990000, PENDING",
     ]);
+  });
+
+  it("tells an admin two bookings of one purpose, owner, and status apart, and nobody else by an id", () => {
+    const name = "\u2068Core soak\u2069 (\u2068alice\u2069)";
+    expect(rowsFor("admin", TWINS)).toEqual([`${name} 11111111, ACTIVE`, `${name} 22222222, ACTIVE`]);
+    cleanup();
+    expect(rowsFor("user", TWINS)).toEqual([`${name}, ACTIVE`, `${name}, ACTIVE`]);
   });
 });
