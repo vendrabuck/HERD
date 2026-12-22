@@ -33,6 +33,14 @@ reservation-wide check (issue #1497, ADR 0018 D11) selects its candidates with
 reservation_orphaned_allocations and releases them through that same compare-and-swap,
 with the guard held_by_a_failed_membership added to its WHERE.
 
+A number stays assigned while a membership row owes a removal from it, on both sides of
+the allocation: the release's WHERE carries held_by_an_owed_removal for both checks, so
+an allocation is not released while a FAILED intended-RELEASED row names it, and the
+picker counts as in use the number of every allocation, RELEASED ones included, that a
+row of another reservation still owes a removal on (_owed_removal_allocations), so a
+number an earlier release freed under such a row is not assigned to another reservation
+in reach of the allocation or of the row's switch.
+
 The other side of that release (issue #1413) is here too: hold_active_allocation is
 the share lock a join takes before it writes an ACTIVE membership, and
 record_allocation_defined and trim_allocation_definitions are the only writes of
@@ -245,13 +253,15 @@ def held_by_a_failed_membership(now: datetime | None = None):
 
     Clause 3. A FAILED row's own allocation is kept whatever the freeze: a build row's
     add may have landed on that number (a driver call that timed out), and a release
-    row's removal from it has not succeeded yet. The clause binds this check only. The
-    per-pass check of WIRE-VLAN-4 tests ACTIVE memberships alone, so it releases an
-    allocation its pass's removes touched once no ACTIVE membership is left, also when
-    a removal failed and its FAILED row still names the allocation. A row that no pass
-    drives keeps its allocation from this check for good: a build row left on a frozen
-    reservation (one the teardown did not park, WIRE-TEARDOWN-6) and a release row
-    with a pinned reason (#1199).
+    row's removal from it has not succeeded yet. Its release-direction half is
+    held_by_an_owed_removal, which the per-pass check of WIRE-VLAN-4 applies too; its
+    build-direction half binds this check only, so the per-pass check releases an
+    allocation its pass's removes touched while a pending join of the reservation still
+    names it. A row that no pass drives keeps its allocation from this check for good: a
+    build row left on a frozen reservation (one the teardown did not park,
+    WIRE-TEARDOWN-6), and, from both checks, a release row at the attempts cap until a
+    manual retry drives it, or with a pinned reason (#1199) until the admin re-drive
+    finishes it or the reason is cleared.
 
     The frozen fact is `wiring_due.reservation_frozen`, the correlated EXISTS the
     #1501 failure writers and the claim read, so it is evaluated inside the statement
@@ -280,7 +290,43 @@ def held_by_a_failed_membership(now: datetime | None = None):
             _failed_row(or_(pending_join, _owes_undo())),
         ),
         _failed_row(pending_join, not_(unclaimed(L2PortAssignment, now))),
-        _failed_row(L2PortAssignment.vlan_assignment_id == VlanAssignment.id),
+        # Clause 3: a build row's own allocation, and, through the one predicate both
+        # checks apply, a row owing a removal from it.
+        _failed_row(pending_join, L2PortAssignment.vlan_assignment_id == VlanAssignment.id),
+        held_by_an_owed_removal(),
+    )
+
+
+def held_by_an_owed_removal():
+    """SQL, correlated with the `vlan_assignments` row of the enclosing statement: a
+    membership row owes the removal of its port from this allocation's number, so the
+    allocation is not released (WIRE-VLAN-4).
+
+    True when a row that is FAILED and intended RELEASED names the allocation
+    (`l2_membership_service._owes_removal`, whatever its reason: a failed leave, a failed
+    teardown removal, a parked stale or teardown build, a frozen join, a lost join's
+    owed undo). Both checks apply it, in the release's own UPDATE
+    (release_allocation_if_orphaned), and the reservation-wide check also reads it
+    through clause 3 of held_by_a_failed_membership. A FAILED intended-ACTIVE row (a
+    pending join) is not a removal owed, so it does not hold the allocation at the
+    per-pass check: its retry re-resolves an allocation that is no longer ACTIVE
+    (WIRE-RETRY-8), and on a frozen reservation such a row is not driven, so holding
+    for it there would keep the number for good.
+
+    The row stops holding the allocation when its removal succeeds or is settled (the
+    row is RELEASED), when a later join of the port on the same allocation records it
+    ACTIVE, or when a settled undo turns it back into a pending join. An EXISTS,
+    two-valued for every row.
+    """
+    from app.services.l2_membership_service import _owes_removal
+
+    return (
+        select(L2PortAssignment.id)
+        .where(
+            L2PortAssignment.vlan_assignment_id == VlanAssignment.id,
+            _owes_removal(),
+        )
+        .exists()
     )
 
 
@@ -330,17 +376,27 @@ async def release_allocation_if_orphaned(
     """Release an orphaned allocation: the ONE ACTIVE to RELEASED write (issue #1357).
 
     A compare-and-swap, the discipline every ledger status write follows: one UPDATE
-    whose WHERE names the state the release was decided on, the row still ACTIVE AND no
-    ACTIVE membership referencing it, setting status RELEASED and released_at. The row
-    count decides: True when this call released the row (and committed), False when
-    the row was already RELEASED, is absent, or gained an ACTIVE membership since the
-    caller's orphan check (the session is rolled back and nothing was written). A
-    caller that gets False drives nothing for the allocation: the writer that won
-    (another release pass) owns its delete_vlan, and a joined membership keeps it live.
+    whose WHERE names the state the release was decided on, the row still ACTIVE, no
+    ACTIVE membership referencing it, and no membership row owing a removal from it
+    (held_by_an_owed_removal: FAILED, intended RELEASED, naming it), setting status
+    RELEASED and released_at. The row count decides: True when this call released the
+    row (and committed), False when the row was already RELEASED, is absent, gained an
+    ACTIVE membership since the caller's orphan check, or is named by a row owing a
+    removal (the session is rolled back and nothing was written). A caller that gets
+    False drives nothing for the allocation: the writer that won (another release pass)
+    owns its delete_vlan, a joined membership keeps it live, and a row owing a removal
+    keeps its number assigned until that removal succeeds or is settled.
 
-    The membership predicate is part of the guarded UPDATE, not only of the caller's
-    earlier count, so a join that COMMITS after that count and before this statement
-    takes its snapshot keeps the allocation ACTIVE.
+    The membership predicates are part of the guarded UPDATE, not only of the caller's
+    earlier reads, so a join, or a failure write that leaves a row owing a removal,
+    that COMMITS after those reads and before this statement takes its snapshot keeps
+    the allocation ACTIVE. A row reaches the owing state from ACTIVE in one write, so
+    every snapshot sees it either ACTIVE or owing, never neither, and the release
+    matches nothing while the removal is owed. A row that comes to owe a removal on
+    this allocation after the UPDATE's snapshot (an owed write by key over a pending
+    join, a teardown park of a build row) leaves the allocation RELEASED with that row
+    naming it; the picker then keeps its number from other reservations in reach
+    (find_or_assign_allocation).
 
     Issue #1413: before the UPDATE the row is locked FOR UPDATE in its own statement.
     A join holds the row FOR SHARE from its status check to its commit
@@ -358,8 +414,8 @@ async def release_allocation_if_orphaned(
     reservation-wide check. It adds `not held_by_a_failed_membership` to the same WHERE, read
     in the UPDATE's own snapshot, so a failed join committed after the caller's
     candidate read keeps the allocation ACTIVE and the call returns False like any lost
-    race. The per-pass check of WIRE-VLAN-4 passes nothing and keeps the
-    membership test alone.
+    race. The per-pass check of WIRE-VLAN-4 passes nothing and keeps the ACTIVE
+    membership test and the owed-removal test.
 
     Warning to callers: this function ends the caller's transaction either way. On a
     win it commits `db`, so anything the caller left pending in that session is
@@ -378,7 +434,12 @@ async def release_allocation_if_orphaned(
         )
         .exists()
     )
-    guards = [VlanAssignment.id == allocation_id, VlanAssignment.status == "ACTIVE", ~live_member]
+    guards = [
+        VlanAssignment.id == allocation_id,
+        VlanAssignment.status == "ACTIVE",
+        ~live_member,
+        not_(held_by_an_owed_removal()),
+    ]
     if reservation_wide:
         guards.append(not_(held_by_a_failed_membership()))
     result = await db.execute(
@@ -499,6 +560,14 @@ async def _reachable_active(
     Own rows are checked first and short-circuit: an existing reachable allocation
     is the answer and the other reservations' rows are not walked. Among several
     reachable own rows (rows split by an earlier cable change) the oldest wins.
+
+    The numbers in use are those of every other reservation's ACTIVE allocation that
+    reaches the component (allocation_reaches), and those of every allocation, whatever
+    its status, that a row of another reservation still owes a removal on
+    (_owed_removal_allocations) when the allocation reaches the component or the row's
+    own switch is in it now, both judged on cabling's CURRENT fabric ids. Each number
+    counts once. The ACTIVE read comes first: an allocation moves only from ACTIVE to
+    RELEASED, so one released between the two reads was already counted by the first.
     """
     rows = (
         (
@@ -525,7 +594,58 @@ async def _reachable_active(
             continue
         if await allocation_reaches(row, fabric_id, resolver):
             used.add(row.vlan_id)
+    for row, owing_switch in await _owed_removal_allocations(db, reservation_uuid):
+        if row.vlan_id in used:
+            continue
+        if (
+            await allocation_reaches(row, fabric_id, resolver)
+            or await resolver.fabric_of(owing_switch) == fabric_id
+        ):
+            used.add(row.vlan_id)
     return None, used
+
+
+async def _owed_removal_allocations(
+    db: AsyncSession, reservation_uuid: uuid.UUID
+) -> list[tuple[VlanAssignment, uuid.UUID]]:
+    """Each membership row of another reservation that still owes a removal
+    (`l2_membership_service._owes_removal`: FAILED, intended RELEASED, whatever its
+    reason), as (its allocation, its switch), oldest allocation first.
+
+    The picker counts their numbers as in use within reach (WIRE-VLAN-2), so a number
+    is not assigned to this reservation while a previous holder's row still owes the
+    removal of its port from it. An ACTIVE allocation is usually in the picker's ACTIVE
+    read already. A RELEASED one owes a removal when it was released before the row came
+    to owe it (a lost join's owed undo, a teardown park of a build row released under
+    it, an owed write by key over a pending join) or by a release from before the
+    per-pass check kept it (WIRE-VLAN-4). This reservation's own owed rows are left out:
+    its own re-allocation may take the number again.
+
+    The row's switch comes with the allocation because the allocation's own anchors may
+    no longer name it: a scope refresh rewrites switch_device_ids from the current
+    wiring, which the leaving port is no longer part of, and a release that deleted the
+    VLAN trims defined_switch_ids. The number is still owed on that switch.
+
+    One read: the owed rows are FAILED, so it runs on the FAILED-only partial index of
+    l2_port_assignments (`ix_l2_port_assignments_failed_created_at`), and each allocation
+    is joined by primary key. The result is bounded by the number of such rows, not by
+    the allocation history. The populate_existing refresh matches the ACTIVE read beside
+    it, so the locked re-read sees a concurrent change too.
+    """
+    from app.services.l2_membership_service import _owes_removal
+
+    result = await db.execute(
+        select(VlanAssignment, L2PortAssignment.switch_device_id)
+        .join(L2PortAssignment, L2PortAssignment.vlan_assignment_id == VlanAssignment.id)
+        .where(
+            L2PortAssignment.reservation_id != reservation_uuid,
+            VlanAssignment.reservation_id != reservation_uuid,
+            _owes_removal(),
+        )
+        .order_by(VlanAssignment.created_at, VlanAssignment.id, L2PortAssignment.id)
+        .execution_options(populate_existing=True)
+    )
+    return [(row, switch_id) for row, switch_id in result.all()]
 
 
 async def find_or_assign_allocation(
@@ -544,8 +664,11 @@ async def find_or_assign_allocation(
        component, return it (idempotency, and no second number for one reservation
        inside one component after a cable change).
     2. Otherwise collect the numbers of every other ACTIVE allocation that reaches
-       the component, take the preferred number derived from the reservation id if
-       free, else the lowest free one, and insert a new ACTIVE allocation.
+       the component, and of every allocation in reach, RELEASED ones included, that a
+       row of another reservation still owes a removal on (_owed_removal_allocations),
+       take the preferred number derived from the reservation id if free, else the
+       lowest free one, and insert a new ACTIVE allocation. When all VLAN_MIN to
+       VLAN_MAX are in use, PermanentEventError (WIRE-VLAN-3).
 
     Concurrency: the read-choose-insert runs under one transaction-scoped advisory
     lock (_ALLOCATION_LOCK_KEY), which releases on commit or rollback. The fabric

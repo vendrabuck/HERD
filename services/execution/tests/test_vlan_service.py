@@ -498,16 +498,18 @@ async def _seed_vlan_row(db, reservation_id, vlan_id, status="ACTIVE", fabric=FA
     return row.id
 
 
-async def _seed_membership(db, reservation_id, allocation_id, status, port="0/0/1"):
+async def _seed_membership(db, reservation_id, allocation_id, status, port="0/0/1", intended=None):
     from app.models.l2_port_assignment import L2PortAssignment
 
+    if intended is None:
+        intended = "RELEASED" if status != "ACTIVE" else "ACTIVE"
     db.add(
         L2PortAssignment(
             reservation_id=uuid.UUID(reservation_id),
             vlan_assignment_id=allocation_id,
             switch_device_id=uuid.UUID(SWITCH_1),
             port=port,
-            intended="RELEASED" if status != "ACTIVE" else "ACTIVE",
+            intended=intended,
             status=status,
         )
     )
@@ -576,16 +578,27 @@ async def test_release_cas_loses_when_a_membership_joined_since_the_check(db):
     assert (await _snapshot(db))[alloc][0] == "ACTIVE"
 
 
-@pytest.mark.parametrize("member_status", ["RELEASED", "FAILED"])
-async def test_release_cas_ignores_memberships_that_are_not_active(db, member_status):
-    """Only an ACTIVE membership holds the allocation: RELEASED history and FAILED rows
-    referencing it do not (the same predicate as count_active_memberships_for_vlan)."""
+@pytest.mark.parametrize(
+    ("member_status", "intended", "released"),
+    [
+        ("RELEASED", "RELEASED", True),
+        ("FAILED", "ACTIVE", True),
+        ("FAILED", "RELEASED", False),
+    ],
+    ids=["released_history", "pending_join", "owed_removal"],
+)
+async def test_release_cas_is_held_only_by_an_active_member_or_an_owed_removal(
+    db, member_status, intended, released
+):
+    """Besides an ACTIVE membership, only a row owing a removal (FAILED intended
+    RELEASED) holds the allocation at the per-pass release: RELEASED history and a
+    pending join (FAILED intended ACTIVE) referencing it do not (WIRE-VLAN-4)."""
     rid = str(uuid.uuid4())
     alloc = await _seed_vlan_row(db, rid, 100)
-    await _seed_membership(db, rid, alloc, member_status)
+    await _seed_membership(db, rid, alloc, member_status, intended=intended)
 
-    assert await vlan_service.release_allocation_if_orphaned(db, alloc) is True
-    assert (await _snapshot(db))[alloc][0] == "RELEASED"
+    assert await vlan_service.release_allocation_if_orphaned(db, alloc) is released
+    assert (await _snapshot(db))[alloc][0] == ("RELEASED" if released else "ACTIVE")
 
 
 async def test_release_cas_second_release_of_one_row_loses(db):

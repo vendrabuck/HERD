@@ -3488,7 +3488,12 @@ async def _release_orphaned_allocations(
 
     The release itself is a compare-and-swap (issue #1357) through
     vlan_service.release_allocation_if_orphaned: one guarded UPDATE that matches only
-    while the row is ACTIVE with no ACTIVE membership. Two callers can reach one
+    while the row is ACTIVE with no ACTIVE membership and no membership row owing a
+    removal from it (vlan_service.held_by_an_owed_removal, WIRE-VLAN-4). An allocation
+    such a row names when this pass reads it is kept with one INFO line, action
+    `vlan_release_held_for_owed_removal`, and no delete_vlan; it is released by the pass
+    that settles the row (the retry's removal, a supersession, the reservation-wide
+    check). Two callers can reach one
     allocation at once (a reservation's L2 apply tail and the retry channels' release
     of superseded rows); the one that loses the swap logs the fixed action
     `vlan_release_lost_race`, drives no delete_vlan, and the pass goes on with the next
@@ -3551,6 +3556,7 @@ async def _release_orphaned_allocations(
     from app.services.vlan_service import (
         FabricResolver,
         find_superseding_allocation,
+        held_by_an_owed_removal,
         release_allocation_if_orphaned,
         trim_allocation_definitions,
     )
@@ -3572,6 +3578,27 @@ async def _release_orphaned_allocations(
             ).scalar_one_or_none()
             if row is None:
                 continue
+            owed = (
+                await db.execute(
+                    select(VlanAssignment.id).where(
+                        VlanAssignment.id == va_id, held_by_an_owed_removal()
+                    )
+                )
+            ).first()
+            if owed is not None:
+                # WIRE-VLAN-4: a membership row still owes a removal from this number,
+                # so the allocation stays ACTIVE; the guarded release re-checks it.
+                logger.info(
+                    "Kept VLAN allocation %s (VLAN %d): a membership row still owes a "
+                    "removal from its number",
+                    va_id,
+                    row.vlan_id,
+                    extra={
+                        "action": "vlan_release_held_for_owed_removal",
+                        "vlan_assignment_id": str(va_id),
+                    },
+                )
+                continue
             released = await (
                 release_allocation_if_orphaned(db, va_id, reservation_wide=True)
                 if reservation_wide
@@ -3579,13 +3606,13 @@ async def _release_orphaned_allocations(
             )
             if not released:
                 # Issue #1357: the row changed between the reads above and the guarded
-                # write (another pass released it, or a membership joined it; on the
-                # reservation-wide check, #1497, also a join of its reservation that
-                # failed since). The winner owns whatever comes next; this pass drives
-                # nothing for it.
+                # write (another pass released it, a membership joined it, or a row came
+                # to owe a removal from it, WIRE-VLAN-4; on the reservation-wide check,
+                # #1497, also a join of its reservation that failed since). The winner
+                # owns whatever comes next; this pass drives nothing for it.
                 logger.info(
-                    "Skipped releasing VLAN allocation %s: it was released or joined "
-                    "by a concurrent writer after the orphan check",
+                    "Skipped releasing VLAN allocation %s: it was released, joined, or "
+                    "held by a concurrent writer after the orphan check",
                     va_id,
                     extra={
                         "action": "vlan_release_lost_race",
