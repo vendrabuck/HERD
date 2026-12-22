@@ -1275,12 +1275,13 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
 async def test_a_removal_planned_on_one_number_leaves_a_row_owing_another_on_a_used_ledger(
     session_factory, pending
 ):
-    """The settle and release after a removal, on a real Postgres (issue #1413), run in
-    sequence: a retry pass loads a failed leave on N1, then a lost join's key-based owed
-    write moves the row to owe the removal from N2. The pass drives the removal it
-    planned, from N1, and that success neither settles the row into a pending join (the
-    compare-and-swap on the driven allocation) nor releases it (the release's filter on
-    the expected allocation): the row still owes N2, and no foreign row changes. The
+    """The settle and release after a removal, on a real Postgres (issues #1413 and
+    #2132), run in sequence: a retry pass loads a failed leave on N1, then a lost
+    join's key-based owed write records the removal from N2 as owed. Since #2132 that
+    write never takes the leave, which owes its own removal from N1: it inserts a row
+    of its own on N2. The pass drives the removal it planned, from N1, and that success
+    releases the leave (on the driven allocation) and leaves the row owing N2 as it is,
+    neither settled into a pending join nor released; no foreign row changes. The
     release's row lock is pinned by the staged test below."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL, record_l2_failed
     from app.services.wiring_claim import WiringRowClaims
@@ -1320,12 +1321,12 @@ async def test_a_removal_planned_on_one_number_leaves_a_row_owing_another_on_a_u
             )
         assert h.of("remove_from_vlan") == [(switch, n1_vlan)]
         row = await _own_row(session_factory, rid)
-        assert (row.status, row.intended, row.last_error, row.vlan_assignment_id) == (
-            "FAILED",
-            "RELEASED",
-            JOIN_UNDO_PENDING_REMOVAL,
-            n2,
-        )
+        assert (row.status, row.vlan_assignment_id) == ("RELEASED", n1)
+        live = [r for r in await _own_memberships(session_factory, h) if r.status != "RELEASED"]
+        assert [(r.status, r.intended, r.last_error, r.vlan_assignment_id) for r in live] == [
+            ("FAILED", "RELEASED", JOIN_UNDO_PENDING_REMOVAL, n2)
+        ]
+        assert live[0].id != rid
         await _assert_invariants(session_factory, h, before)
     finally:
         await pending.settle()
@@ -1336,12 +1337,14 @@ async def test_a_release_holding_its_row_lock_makes_a_keyed_owed_write_record_a_
     session_factory, pg_engine, tagged, pending
 ):
     """Two sessions, staged (issue #1413). R, the release after a removal from N1 of a
-    plain failed leave on N1, reads the row FOR UPDATE and is stopped before its commit
-    with that lock alone held. W, a lost join's key-based owed write onto N2 (the
-    reconcile's path), reads the key FOR UPDATE and is seen waiting on that lock. R
-    commits the row RELEASED; W's read then re-checks `status != RELEASED` on the row
-    as committed, finds no live row for the key, and inserts a fresh row owing N2. The
-    RELEASED row is not rewritten, a row names N2, and no foreign row changes."""
+    pending join on N1 (a row the owed write below may take; since #2132 a failed leave
+    on N1 is not one, so that write would neither read nor wait on it), reads the row
+    FOR UPDATE and is stopped before its commit with that lock alone held. W, a lost
+    join's key-based owed write onto N2 (the reconcile's path), reads the key FOR UPDATE
+    and is seen waiting on that lock. R commits the row RELEASED; W's read then
+    re-checks `status != RELEASED` on the row as committed, finds no live row for the
+    key, and inserts a fresh row owing N2. The RELEASED row is not rewritten, a row
+    names N2, and no foreign row changes."""
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
         record_l2_failed,
@@ -1355,13 +1358,6 @@ async def test_a_release_holding_its_row_lock_makes_a_keyed_owed_write_record_a_
         n1 = await _seed(session_factory, h, n1_vlan, scope=[switch], defined=[], status="RELEASED")
         n2 = await _seed(session_factory, h, n2_vlan, scope=[switch], defined=[], status="RELEASED")
         rid = await _seed_failed_join(session_factory, h, n1, "0/0/1", "boom")
-        async with session_factory() as s:
-            await s.execute(
-                update(L2PortAssignment)
-                .where(L2PortAssignment.id == rid)
-                .values(intended="RELEASED")
-            )
-            await s.commit()
         before = await _foreign_snapshot(session_factory, h)
         gate = pending.gate(flush_first=False)
         release_engine, _ = tagged("release")
