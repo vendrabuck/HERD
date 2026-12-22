@@ -449,7 +449,13 @@ async def test_a_frozen_l2_join_that_cannot_park_re_reads_the_first_row_in_the_k
     """record_l2_membership_active on a frozen reservation, whose one-UPDATE park of the
     key's FAILED row matches nothing (that row is parked for an add that landed on its
     number), re-reads the key's live row and leaves it as it is: that re-read takes the
-    first row in the key order, and its action names that row's state."""
+    first row in the key order, and its action names that row's state. Since #2132 a
+    row on another allocation that owes a removal is never the frozen park's row, so
+    the park and its re-read meet such rows only on the join's allocation: a layout of
+    FAILED rows takes the join on the key's own allocation. A layout with an ACTIVE row
+    would answer that join from the existing-ACTIVE short-circuit, so there the join
+    lands on another allocation, as it did before #2132, and now parks a row of its own
+    there with no line logged, leaving both rows of the key as they were."""
     led = _Ledger("l2")
     parked = [name for name, status, _at, _id in layout if status == "FAILED"]
     await led.seed(
@@ -459,19 +465,26 @@ async def test_a_frozen_l2_join_that_cannot_park_re_reads_the_first_row_in_the_k
     )
     before = await led.foreign_snapshot()
     rows = {name: await led.row(name) for name in ("meant", "other")}
-    join_va = await _allocation(RES, 300)
+    active = _meant_status(layout) == "ACTIVE"
+    join_va = await _allocation(RES, 300) if active else led.va
     async with TestSessionLocal() as s:
         await freeze_reservation_wiring(s, RES)
     caplog.set_level("WARNING", logger=l2.logger.name)
     async with TestSessionLocal() as s:
         row = await l2.record_l2_membership_active(s, RES, join_va, SW, PORT)
-    assert row.id == led.ids["meant"]
-    expected = (
-        "l2_frozen_join_left_live_row"
-        if _meant_status(layout) == "ACTIVE"
-        else "l2_frozen_join_left_owed_row"
-    )
-    assert [r.action for r in caplog.records if hasattr(r, "action")] == [expected]
+    actions = [r.action for r in caplog.records if hasattr(r, "action")]
+    if active:
+        assert row.id not in led.ids.values()
+        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+            "FAILED",
+            "RELEASED",
+            join_va,
+            l2.FROZEN_JOIN_PENDING_REMOVAL,
+        )
+        assert actions == []
+    else:
+        assert row.id == led.ids["meant"]
+        assert actions == ["l2_frozen_join_left_owed_row"]
     assert {name: await led.row(name) for name in ("meant", "other")} == rows
     assert await led.foreign_snapshot() == before
 

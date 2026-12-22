@@ -276,6 +276,31 @@ describe("ReservationWiringTab", () => {
     expect(screen.getByText("1 failed")).toBeInTheDocument();
   });
 
+  it("a port holding an owed removal beside its new join shows both rows (issue #2132)", () => {
+    setStatus({
+      data: status({
+        connections: [
+          l2Conn({
+            id: "m-old",
+            vlan_assignment_id: "va-old",
+            vlan: 101,
+            status: "FAILED",
+            intended: "RELEASED",
+            retryable: true,
+            last_error: "remove_from_vlan boom",
+          }),
+          l2Conn({ id: "m-new", vlan_assignment_id: "va-new", vlan: 102 }),
+        ],
+      }),
+    });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("port p3 VLAN 101")).toBeInTheDocument();
+    expect(screen.getByText("port p3 VLAN 102")).toBeInTheDocument();
+    expect(screen.getAllByText("release pending")).toHaveLength(1);
+    expect(screen.getByText("remove_from_vlan boom")).toBeInTheDocument();
+    expect(screen.getByText("1 failed")).toBeInTheDocument();
+  });
+
   it("a FAILED row intended RELEASED shows the release-pending marker", () => {
     setStatus({
       data: status({
