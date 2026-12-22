@@ -299,9 +299,13 @@ async def test_run_tick_skips_device_dropped_from_registry(monkeypatch):
 
     stub = AsyncMock()
     monkeypatch.setattr(health_scheduler, "fire_poll", stub)
+    # Inventory calls no device absent: the removal is test_health_row_removal.py's.
+    absent = AsyncMock(return_value=set())
+    monkeypatch.setattr(health_scheduler, "devices_absent_from_inventory", absent)
     stats = await run_tick(TestSessionLocal, client=None)
 
     stub.assert_not_awaited()
+    absent.assert_awaited_once_with([device_id])
     assert stats["polls_fired"] == 0
     row = await _get_row(device_id)
     # Pushed out by roughly the registry refresh interval so it does not

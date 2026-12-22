@@ -334,6 +334,9 @@ async def test_loop_pushes_forward_device_dropped_from_registry(monkeypatch):
 
     fire = AsyncMock()
     monkeypatch.setattr(health_scheduler, "fire_poll", fire)
+    monkeypatch.setattr(
+        health_scheduler, "devices_absent_from_inventory", AsyncMock(return_value=set())
+    )
 
     async def _sleep_then_cancel(_seconds):
         raise asyncio.CancelledError()
