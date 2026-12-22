@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import random
+import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -64,6 +65,11 @@ import p95_budgets
 import urllib3
 from locust import HttpUser, between, constant, events, task
 from locust.clients import HttpSession
+
+# locust puts this directory on the path, not the repo root the shared guard is under.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests._stack_aim import refuse_half_aimed_load  # noqa: E402
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -93,6 +99,16 @@ def _load_repo_env() -> None:
 
 
 _load_repo_env()
+
+
+# First of this file's listeners, and before any user starts: `init` for the --host a
+# run is started with, `test_start` for one typed into the web UI.
+@events.init.add_listener
+@events.test_start.add_listener
+def _refuse_half_aimed_load(environment, **kwargs):
+    """Refuse a run whose addresses name different stacks (tests/_stack_aim.py)."""
+    refuse_half_aimed_load(environment.host)
+
 
 # Credentials. Fall back through SEED_* (set by seed_devices.py and the
 # Makefile _everything-seed target) to SUPERADMIN_* (what the stack

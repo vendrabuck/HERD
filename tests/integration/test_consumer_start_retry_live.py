@@ -23,7 +23,6 @@ those consumers still in the retry's backoff.
 
 import asyncio
 import json
-import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,12 +30,11 @@ from pathlib import Path
 import httpx
 import nats
 import pytest
-from _nats_helpers import fetch_reservation_event
+from _nats_helpers import NATS_URL_HOST, fetch_reservation_event
 
 pytestmark = pytest.mark.asyncio
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-NATS_URL_HOST = os.getenv("NATS_URL_HOST", "nats://localhost:4222")
 ECHO_TARGET = "http://integration:8000/webhooks/echo"
 CONSUMER_SERVICES = ("notifications", "integration")
 # The tail both services' started lines share: notifications logs "NATS
