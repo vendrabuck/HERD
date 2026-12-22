@@ -258,6 +258,7 @@ _RUN_IN_PROGRESS_REPLICA_DETAIL = "A sync run is already in progress on another 
 
 @router.post("/run", response_model=SyncRunStartResponse, status_code=status.HTTP_202_ACCEPTED)
 async def start_sync_run(
+    db: AsyncSession = Depends(get_db),
     current_user: User = _admin_or_superadmin,
 ):
     if settings.auth_method != "ldap":
@@ -265,6 +266,13 @@ async def start_sync_run(
             status_code=status.HTTP_409_CONFLICT,
             detail="Directory sync requires auth_method=ldap",
         )
+    # The role check read the user on this request's session, which would keep its
+    # pooled connection until the response is sent. The run takes sessions of its own
+    # from the same pool, so give this one back first (issue #2175): on a pool of one
+    # connection the run's first session would otherwise wait for it until the pool
+    # timeout. close(), not rollback(): nothing loaded is expired, and current_user is
+    # read below.
+    await db.close()
     try:
         run_id = await ldap_sync_service.start_background_run(trigger="manual")
     except ldap_sync_service.SyncBusyError as exc:

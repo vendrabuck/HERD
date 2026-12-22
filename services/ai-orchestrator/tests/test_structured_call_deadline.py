@@ -13,6 +13,7 @@ the way both real providers do (AI-PROV-11). No test waits more than about a sec
 """
 
 import asyncio
+import math
 import time
 from typing import Any
 
@@ -86,8 +87,25 @@ async def test_the_client_reads_both_bounds_from_the_settings(monkeypatch):
     assert call["timeout_s"] == 11.0
 
 
-async def test_a_request_is_given_no_more_than_the_time_left_of_the_deadline():
-    provider = _Provider([_call("suggest_identity")])
+# Clock values, in seconds since boot, for the test below. `(now + 5.0) - now` is exactly
+# 5.0 while both instants lie between the same two powers of two; it can round when `now + 5.0`
+# passes the next one. The first value is just under 1,024, where a CI runner about 17
+# minutes old gave 5.000000000000114; the second is just under 8,388,608, 97 days; the
+# third is an ordinary large uptime, where nothing rounds.
+@pytest.mark.parametrize("now", [1019.123456789, 8_388_604.3, 5_000_000.0])
+async def test_a_request_is_given_no_more_than_the_time_left_of_the_deadline(monkeypatch, now):
+    """With the loop's clock stopped at `now`, the first request is given the 5 seconds of
+    the deadline, and one made 2 seconds later the 3 that are left.
+
+    Each is exact but for float rounding. The deadline is the sum `now + 5.0` and the
+    time left a difference from it. The sum and the second request's clock each round by
+    at most half a unit in the last place of the deadline, and the difference of two
+    values this near each other is exact, so one such unit (`math.ulp`, 2.3e-13 to 1.9e-9
+    seconds here) is all the rounding there can be and all that is allowed."""
+    clock = now
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock)
+    rounding = math.ulp(now + 5.0)
+    provider = _Provider([_call("suggest_identity"), _call("suggest_identity")])
     client = AIClient(
         provider=provider,
         max_tokens=64,
@@ -95,8 +113,11 @@ async def test_a_request_is_given_no_more_than_the_time_left_of_the_deadline():
         structured_deadline_s=5.0,
     )
     await METHODS["suggest_identity"][0](client)
-    [call] = provider.calls
-    assert 0 < call["timeout_s"] <= 5.0
+    clock = now + 2.0
+    await METHODS["suggest_identity"][0](client)
+    first, second = provider.calls
+    assert abs(first["timeout_s"] - 5.0) <= rounding
+    assert abs(second["timeout_s"] - 3.0) <= rounding
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))

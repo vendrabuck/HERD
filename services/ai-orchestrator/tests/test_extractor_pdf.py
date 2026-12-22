@@ -228,17 +228,30 @@ async def test_hostile_pdf_ends_inside_the_limits(shape, table_limits):
     assert live_children() == children
 
 
-@pytest.mark.timeout(90)
-async def test_truetype_cmap_loop_ends_at_the_shipped_cpu_limit():
-    """At the shipped limits (no lowering), the cmap loop of about 2e9 steps ends with
-    the CPU refusal, near the 20 CPU seconds and before the 30-second deadline."""
+@pytest.mark.timeout(150)
+async def test_truetype_cmap_loop_ends_at_the_shipped_cpu_limit(monkeypatch):
+    """At the shipped CPU limit (not lowered), the cmap loop of about 2e9 steps ends with
+    the CPU refusal, after at least the 20 CPU seconds. The wall clock is raised from the
+    shipped 30 seconds to 120 here: a child that gets less than two thirds of a core uses
+    20 CPU seconds in more than 30, and would meet the deadline first (issue #2133). The
+    loop runs past 120 seconds without the CPU limit, so the deadline cannot stand in for
+    it."""
+    monkeypatch.setattr(extractor, "PDF_WALL_SECONDS", 120)
     start = time.monotonic()
     outcome = await _outcome(truetype_cmap_pdf(32_767))
     elapsed = time.monotonic() - start
     assert outcome == (
         "The PDF needs more than 20 seconds of processing to read; nothing was extracted"
     )
-    assert extractor.PDF_CPU_SECONDS <= elapsed < extractor.PDF_WALL_SECONDS
+    assert elapsed >= extractor.PDF_CPU_SECONDS
+
+
+def test_the_shipped_cpu_and_wall_limits_are_the_pinned_values():
+    assert extractor.PDF_CPU_SECONDS == 20
+    assert extractor.PDF_WALL_SECONDS == 30
+    assert extractor.pdf_deadline_detail() == (
+        "The PDF took longer than 30 seconds to read; nothing was extracted"
+    )
 
 
 async def test_a_refusal_logs_its_outcome_word_and_no_file_text(caplog, table_limits):
