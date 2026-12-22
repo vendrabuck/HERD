@@ -71,15 +71,16 @@ Four small state machines live here. Only this section states their transitions.
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | (none) | `ACTIVE` | `record_l1_connect`, `record_l2_membership_active`, `record_route_active` after a successful build | wiring not frozen; no FAILED row of this reservation for the key; L2: the row's VLAN allocation is `ACTIVE`, under its share lock; no live row of the key, held by the layer's one-live-row index (L1 and L2 since #2029, L3 since #2007; a refused insert takes the winner instead, WIRE-LEDGER-3) | nothing | WIRE-LEDGER-1, WIRE-LEDGER-2, WIRE-LEDGER-3, WIRE-VLAN-4 |
-| `FAILED` | `ACTIVE` | the same three functions | compare-and-swap on status `FAILED`; wiring not frozen; L2: the allocation is `ACTIVE`, under its share lock, and the row does not owe a lost join's undo, nor any removal from another allocation (#2132); L3 in a lost round (#2007): the pin read `FOR UPDATE`, routes the union of its own and the provision's | nothing | WIRE-LEDGER-2, WIRE-LEDGER-3, WIRE-VLAN-4 |
+| `FAILED` | `ACTIVE` | the same three functions | compare-and-swap on status `FAILED`; wiring not frozen; L2: the allocation is `ACTIVE`, under its share lock, and the row does not owe a lost join's undo, nor any removal from another allocation (#2132), and is not a pending join on another `ACTIVE` allocation (WIRE-LEDGER-3); L3 in a lost round (#2007): the pin read `FOR UPDATE`, routes the union of its own and the provision's | nothing | WIRE-LEDGER-2, WIRE-LEDGER-3, WIRE-VLAN-4 |
 | `ACTIVE`, or `FAILED` intended `RELEASED` (L3) | unchanged, routes the union of its own and the writer's | `record_route_active` (an `ACTIVE` pin), `record_route_failed` for a build failure (a `FAILED` intended `RELEASED` pin), in a lost round (#2007) | the pin read `FOR UPDATE`; one UPDATE matching its id, status, and intent | nothing | WIRE-LEDGER-3 |
 | `ACTIVE` (L3) | `FAILED`, intended `ACTIVE`, routes the union of its own and the failure's | `record_route_failed` for a build failure, in a lost round (#2007) | wiring not frozen; the failure records a route the pin does not; the pin read `FOR UPDATE`; one UPDATE matching its id and status `ACTIVE` | nothing | WIRE-LEDGER-3, WIRE-LEDGER-7 |
 | (none) or `FAILED` | `FAILED`, intended `ACTIVE` | `record_l2_membership_active` after a successful build | wiring not frozen; the allocation is not `ACTIVE` (the join lost to its release), and its add was undone or a live membership holds the number on the port | nothing | WIRE-VLAN-4 |
-| (none) or `FAILED` | `FAILED`, intended `RELEASED` (`JOIN_UNDO_PENDING_REMOVAL`), on the allocation the add used | `record_l2_membership_active` after a successful build | wiring not frozen; the allocation is not `ACTIVE`, and the undo of the add answered that it failed or ended by an `Exception` or `asyncio.CancelledError`; by key (the reconcile) the port's row on that allocation or a pending join on another, else a new row | nothing | WIRE-VLAN-4, WIRE-LEDGER-6 |
+| (none) or `FAILED` | `FAILED`, intended `RELEASED` (`JOIN_UNDO_PENDING_REMOVAL`), on the allocation the add used | `record_l2_membership_active` after a successful build | wiring not frozen; the allocation is not `ACTIVE`, and the undo of the add answered that it failed or ended by an `Exception` or `asyncio.CancelledError`; by key (the reconcile) the port's row on that allocation or a pending join on one that is not `ACTIVE`, else a new row | nothing | WIRE-VLAN-4, WIRE-LEDGER-6 |
 | `FAILED`, intended `RELEASED` (`JOIN_UNDO_PENDING_REMOVAL`) | `FAILED`, intended `ACTIVE`, attempts 0 | `settle_undone_join` after a successful `remove_from_vlan` | the row still owes the undo, on the allocation the removal drove; wiring not frozen, read in the same statement; no other live row of the port in the join direction (`ACTIVE`, or `FAILED` intended `ACTIVE`, #2132) | nothing | WIRE-VLAN-4 |
 | (none) or `FAILED` | `FAILED`, intended `RELEASED` | the same three functions | wiring frozen at record time; L1 and L3: the key's first live row in the layer's order (WIRE-L1-8, WIRE-L3-21), read `FOR UPDATE` (WIRE-LEDGER-19); L2: one UPDATE matching the row only while it is `FAILED` and is not parked for an add that landed on its number (`JOIN_UNDO_PENDING_REMOVAL` or `FROZEN_JOIN_PENDING_REMOVAL`); on a miss a fresh row when the read row was released since, else the row is left as it is and the join's add is undone | nothing | WIRE-LEDGER-4, WIRE-VLAN-4 |
 | (none) | `FAILED` | `record_l1_failed`, `record_l2_failed`, `record_route_failed` (reconcile path) | no non-RELEASED row for the key, held by the layer's one-live-row index (L1 and L2 since #2029, L3 since #2007); a refused insert writes on the winner | nothing | WIRE-LEDGER-3, WIRE-LEDGER-5, WIRE-LEDGER-6 |
 | `FAILED` | `FAILED` | the failure writers; `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` | key match (reconcile: the key's first live row in the layer's order, read `FOR UPDATE`, written by one UPDATE matching its id and status `FAILED`, WIRE-LEDGER-19) or row id plus status `FAILED` (retry); L2 by key: never a build failure over a row parked for an add that landed on its number; L2 park: only a row still intended `ACTIVE` | nothing | WIRE-LEDGER-6, WIRE-LEDGER-8, WIRE-LEDGER-13, WIRE-VLAN-4 |
+| `FAILED`, intended `ACTIVE` (L2, on an `ACTIVE` allocation) | `FAILED`, intended `RELEASED` (`JOIN_MOVED_PENDING_REMOVAL`), attempts 0, on the same allocation | `record_l2_membership_active` after a successful build and `record_l2_failed` by key for a build failure, naming another allocation for a port with no row on it | one compare-and-swap UPDATE on the row's id, status, intent, and allocation, committed with the insert of the port's row on the other allocation | nothing | WIRE-LEDGER-3 |
 | `ACTIVE` | `FAILED`, intended `RELEASED` | the failure writers on a failed removal | release direction only; by key the row read `FOR UPDATE` and written by one UPDATE matching its id and status `ACTIVE` | nothing | WIRE-LEDGER-7, WIRE-LEDGER-19 |
 | `ACTIVE` | `FAILED`, intended `RELEASED` | `record_l2_membership_active` of another reservation | the row read `FOR UPDATE` while `ACTIVE`; the row's own reservation is frozen | nothing | WIRE-LEDGER-12 |
 | `ACTIVE` | `FAILED`, intended `RELEASED` | `record_route_reconciled` | routes unchanged since the delta was computed; wiring frozen | nothing | WIRE-LEDGER-14 |
@@ -172,7 +173,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   (`FAILED` intended `RELEASED`, whatever its reason, `_may_serve_allocation`): with no
   other FAILED row of the port it inserts its own ACTIVE row beside that row, which
   keeps naming its allocation, and a flip whose compare-and-swap finds its row has
-  become one since the read goes round (a lost round, WIRE-LEDGER-3). An L3
+  become one since the read goes round (a lost round, WIRE-LEDGER-3). Nor does it flip a
+  pending join on another `ACTIVE` allocation, which it parks there and inserts its own
+  row (WIRE-LEDGER-3). An L3
   flip replaces the stored routes with the routes just driven; the provision that drove
   them first removed the stored routes they no longer name (WIRE-L3-19). \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `_find_reusable_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`); `services/execution/app/services/route_service.py` (`record_route_active`) \
@@ -197,10 +200,29 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   failed removal) never takes an `ACTIVE` row of the port on another allocation either:
   it records its own row on its allocation beside that row, which keeps naming its
   membership; an ordinary failed leave names its own row's allocation and is written on
-  that row as before. A pending join (`FAILED` intended `ACTIVE`) is still moved onto a
-  writer's allocation as before, and no writer moves an `ACTIVE` row onto another
-  allocation, so otherwise two live rows of one port are left only by two writers
-  racing on the port that named two allocations; a writer that names an
+  that row as before. A pending join (`FAILED` intended `ACTIVE`) keeps an allocation
+  that is `ACTIVE` too: a port that joins again on the allocation its owed row names
+  writes on that same row (WIRE-LEDGER-6), so after a failed re-add the pending join is
+  the only record of the removal that was owed, and the row does not say whether it
+  carries one. When a writer names another allocation for the port and the port has no
+  row there (`_pending_join_elsewhere`), a join, a frozen park, and a build failure by
+  key park the pending join as an owed removal on the allocation it names
+  (`_park_moved_join`: intended `RELEASED`, attempts 0, reason
+  `JOIN_MOVED_PENDING_REMOVAL` in place of any reason, its claim cleared) and insert
+  their own row, in one commit, and log one WARNING line with the action
+  `l2_moved_join_parked`; a release failure by key leaves the pending join as it is and
+  inserts its own row. So a removal owed on an allocation is never dropped by a later
+  write on the row: the release-direction retry drives it until it succeeds or is
+  settled (WIRE-LEDGER-16), and the allocation is kept until then (WIRE-VLAN-4). A
+  pending join that never carried one is parked the same way, and its removal is then the
+  idempotent one of the stale settlement (WIRE-STALE-2). A pending join on a `RELEASED`
+  allocation, on the nil placeholder, or on an allocation that no longer exists is still
+  moved onto the writer's allocation: it carries no owed removal, since an allocation is
+  not released while a `FAILED` row names it (WIRE-VLAN-4), but for a row an earlier
+  release left (section 13). A writer whose row is no longer the one it judged (joined,
+  released, or moved since) goes round again, a lost round. No writer moves an `ACTIVE`
+  row onto another allocation, so otherwise two live rows of one port are left only by
+  two writers racing on the port that named two allocations; a writer that names an
   allocation takes the port's row on it first (`_allocation_first`) and so never moves
   another row of the port onto an allocation that holds one. A trunk port set up on
   purpose (link aggregation, LACP) is not modeled; the key leaves room for it. On L1 and
@@ -296,8 +318,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   one live row or pin (WIRE-L1-8, WIRE-L2-7, WIRE-L3-21) seed it below the index
   (`services/execution/tests/_ledger_live_key_index.py`,
   `services/execution/tests/_route_pin_index.py`). \
-  Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`, `uq_l1_live_per_res_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`, `uq_l2_live_per_res_switch_port_vlan`); `services/execution/app/services/ledger_live_key.py` (`insert_live_row`, `lose_round_on_unique_refusal`, `LIVE_ROW_ROUNDS`, `LiveRowWriteRefused`); `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `_park_frozen_build`, `record_l1_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`, `record_l2_failed`, `_record_l2_failed_for_row`, `_allocation_first`); `services/execution/migrations/versions/0030_one_live_l1_l2_row_per_key.py` (`L1_LIVE_INDEX`, `L2_LIVE_INDEX`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `_widen_pin`, `union_routes`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_to_its_own_reservation_returns_the_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`); `services/execution/tests/test_ledger_one_live_row_per_key.py` (`test_the_index_refuses_a_second_live_row_of_a_key`, `test_the_index_takes_released_rows_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_row_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_write_refused_on_every_round_raises_and_writes_nothing`, `test_a_write_refused_on_two_rounds_lands_on_the_third`, `test_an_l1_connect_refused_twice_logs_and_records_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`, `test_an_l1_flip_that_loses_to_another_reservations_connect_goes_round`, `test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round`, `test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_goes_round`, `test_a_failure_by_key_is_written_on_the_ports_row_on_its_allocation`, `test_a_retry_failure_whose_move_the_index_refuses_keeps_the_rows_allocation`, `test_a_retry_failure_with_a_free_allocation_still_moves_the_row`); `services/execution/tests/test_ledger_one_live_row_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_row_per_l1_and_l2_key`, `test_the_index_refuses_a_second_live_row_with_sqlstate_23505`, `test_the_index_takes_a_released_row_beside_a_live_one`, `test_an_l2_port_takes_one_live_row_on_each_of_two_allocations`, `test_an_insert_that_loses_to_another_writers_row_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_a_join_racing_another_replicas_failed_join_leaves_one_row`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_a_retry_failure_lands_on_the_row_of_its_own_allocation`, `test_a_retry_failure_of_one_of_two_joins_lands_on_its_own_row`, `test_the_manual_retry_route_reports_each_row_of_one_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_index_holds_the_two_rows_and_refuses_a_third`, `test_a_retry_failure_of_one_ports_two_rows_lands_on_its_own_row`)
+  Enforced in: `services/execution/app/models/l1_connection_assignment.py` (`uq_l1_active_per_switch_pair`, `uq_l1_live_per_res_switch_pair`); `services/execution/app/models/l2_port_assignment.py` (`uq_l2_active_per_switch_port_vlan`, `uq_l2_live_per_res_switch_port_vlan`); `services/execution/app/services/ledger_live_key.py` (`insert_live_row`, `lose_round_on_unique_refusal`, `LIVE_ROW_ROUNDS`, `LiveRowWriteRefused`); `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `_park_frozen_build`, `record_l1_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`, `record_l2_failed`, `_record_l2_failed_for_row`, `_allocation_first`, `_pending_join_elsewhere`, `_park_moved_join`, `JOIN_MOVED_PENDING_REMOVAL`); `services/execution/migrations/versions/0030_one_live_l1_l2_row_per_key.py` (`L1_LIVE_INDEX`, `L2_LIVE_INDEX`); `services/execution/app/models/route_assignment.py` (`uq_route_live_per_res_device`); `services/execution/app/services/route_service.py` (`_insert_live_pin`, `_widen_pin`, `union_routes`, `LIVE_PIN_INSERT_ATTEMPTS`, `LivePinInsertRefused`, `record_route_active`, `record_route_failed`); `services/execution/migrations/versions/0029_one_live_route_pin_per_key.py` (`LIVE_INDEX`) \
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`, `test_record_connect_loses_race_to_its_own_reservation_returns_the_winner`, `test_failed_row_does_not_block_new_active_claim`); `services/execution/tests/test_l2_port_assignment_model.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_service.py` (`test_partial_unique_index_blocks_duplicate_active_insert`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_provision_that_loses_the_insert_race_answers_the_winning_pin`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_the_index_refuses_a_second_live_pin_of_a_key`, `test_the_index_takes_released_pins_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_again`, `test_an_insert_refused_on_every_round_raises_and_writes_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown`); `services/execution/tests/test_route_pin_one_live_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_pin_per_key`, `test_the_index_refuses_a_second_live_pin_with_sqlstate_23505`, `test_the_index_takes_a_released_pin_beside_a_live_one`, `test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`, `test_a_lost_round_holds_the_winners_pin_under_its_row_lock`); `services/execution/tests/test_ledger_one_live_row_per_key.py` (`test_the_index_refuses_a_second_live_row_of_a_key`, `test_the_index_takes_released_rows_beside_a_live_one_and_other_keys`, `test_an_insert_that_loses_to_another_writers_row_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`, `test_a_write_refused_on_every_round_raises_and_writes_nothing`, `test_a_write_refused_on_two_rounds_lands_on_the_third`, `test_an_l1_connect_refused_twice_logs_and_records_nothing`, `test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried`, `test_an_l1_flip_that_loses_to_another_reservations_connect_goes_round`, `test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round`, `test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_goes_round`, `test_a_failure_by_key_is_written_on_the_ports_row_on_its_allocation`, `test_a_retry_failure_whose_move_the_index_refuses_keeps_the_rows_allocation`, `test_a_retry_failure_with_a_free_allocation_still_moves_the_row`); `services/execution/tests/test_ledger_one_live_row_per_key_live_pg.py` (`test_the_execution_schema_holds_one_live_row_per_l1_and_l2_key`, `test_the_index_refuses_a_second_live_row_with_sqlstate_23505`, `test_the_index_takes_a_released_row_beside_a_live_one`, `test_an_l2_port_takes_one_live_row_on_each_of_two_allocations`, `test_an_insert_that_loses_to_another_writers_row_writes_through_its_update_branch`, `test_the_same_writers_run_serially_end_as_the_serial_order`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_a_join_racing_another_replicas_failed_join_leaves_one_row`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_a_retry_failure_lands_on_the_row_of_its_own_allocation`, `test_a_retry_failure_of_one_of_two_joins_lands_on_its_own_row`, `test_the_manual_retry_route_reports_each_row_of_one_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_index_holds_the_two_rows_and_refuses_a_third`, `test_a_retry_failure_of_one_ports_two_rows_lands_on_its_own_row`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_no_writer_moves_a_pending_join_off_an_active_allocation`, `test_the_park_s_reason_is_one_the_tick_drives`, `test_a_pending_join_that_names_no_active_allocation_is_still_moved`, `test_a_writer_with_a_row_of_its_own_leaves_a_pending_join_beside_it`, `test_a_pending_join_another_pass_joined_before_the_park_is_not_parked`, `test_a_row_moved_onto_an_active_allocation_after_it_was_judged_is_not_taken`, `test_a_refused_insert_takes_the_park_back_with_it`, `test_a_pending_join_under_a_live_build_claim_is_parked_and_never_dropped`, `test_an_owed_row_under_a_live_release_claim_is_left_to_its_holder`, `test_an_owed_removal_is_driven_or_stays_owed_when_the_join_moves`, `test_a_pending_join_at_the_attempts_cap_is_parked_with_fresh_attempts`, `test_a_frozen_reservation_owes_the_removal_from_both_allocations`, `test_an_ended_reservation_s_teardown_removes_a_pending_join_that_never_moved`, `test_an_owed_removal_of_the_number_the_join_took_is_settled_with_no_driver_call`); `services/execution/tests/test_owed_removal_survives_a_moved_join_live_pg.py` (`test_an_owed_removal_is_driven_or_stays_owed_when_the_join_moves`, `test_two_passes_writing_the_moved_join_leave_one_owed_row_and_one_join`, `test_an_uncommitted_park_is_seen_by_no_other_connection`, `test_a_save_parks_the_pending_join_a_tick_is_driving`, `test_a_tick_that_read_the_pending_join_before_the_save_drives_no_join_on_n1`, `test_two_ticks_at_once_drive_the_owed_removal_once`); `tests/integration/test_l2_reconcile.py` (`test_l2_owed_removal_is_driven_after_a_cable_moves_the_ports_join`)
 - **WIRE-LEDGER-4.** A successful build recorded after the reservation's wiring froze is
   not recorded ACTIVE: the row is inserted, or this reservation's FAILED row flipped, as
   `FAILED` intended `RELEASED` with a fixed reason (`FROZEN_BUILD_PENDING_RELEASE`,
@@ -317,7 +339,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a row of the port on another allocation that owes a removal from its own (`FAILED`
   intended `RELEASED`, whatever its reason, a landed add's included): with no other row
   to take, a fresh `FROZEN_JOIN_PENDING_REMOVAL` row records the join on its own
-  allocation, the owed row is left as it is, and nothing is undone. Before, a plain
+  allocation, the owed row is left as it is, and nothing is undone. A pending join on
+  another `ACTIVE` allocation is parked there and the fresh row records the join
+  (WIRE-LEDGER-3), so a frozen reservation then owes a removal on each. Before #2132, a plain
   failed leave was moved onto the join's allocation (its removal lost), and a landed
   add's row was left while the join's add was undone. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_connect`, `_park_frozen_build`); `services/execution/app/services/l2_membership_service.py` (`record_l2_membership_active`); `services/execution/app/services/route_service.py` (`record_route_active`, `union_routes`) \
@@ -341,11 +365,14 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   join's owed write, a failed removal, a driver load or login failure before a
   removal) takes, on another allocation, only a pending join (`FAILED` intended
   `ACTIVE`), never an `ACTIVE` row: with none, it is inserted on a fresh row of its own
-  allocation, and the `ACTIVE` row keeps its values. An ordinary failed leave names the
+  allocation, and the `ACTIVE` row keeps its values. In either direction a pending join
+  on another allocation is taken only when that allocation is not `ACTIVE`; on an
+  `ACTIVE` one it keeps its row, parked as an owed removal by a build failure and left as
+  it is by a release failure, and the failure is inserted on a fresh row (WIRE-LEDGER-3). An ordinary failed leave names the
   allocation of its own row, which it takes first (`_allocation_first`), so it is
   unchanged. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`record_l1_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_failed`); `services/execution/app/services/route_service.py` (`record_route_failed`) \
-  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_accumulates_attempts_on_failed_row`, `test_failed_record_creates_fresh_row_when_none_exists`); `services/execution/tests/test_l2_membership_service.py` (`test_record_failed_accumulates_attempts`, `test_record_failed_present_key_falsy_is_a_failure_semantics`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_a_lost_join_records_its_own_row_beside_an_owed_removal`, `test_a_failure_written_by_key_records_its_own_row_beside_an_owed_removal`, `test_a_build_failure_with_no_allocation_never_takes_an_owed_removal`, `test_a_failure_by_key_still_writes_on_the_rows_it_may_take`, `test_a_release_failure_by_key_never_takes_an_active_row_of_another_allocation`, `test_a_release_failure_by_key_still_writes_its_own_row_and_a_pending_join`, `test_two_saves_keep_the_allocation_and_the_port_s_row_on_it`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_a_release_failure_by_key_leaves_an_active_row_of_another_allocation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_failed_undo_written_by_key_leaves_a_concurrent_active_row_and_owes_its_own`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_key_writes_only_its_own_row`, `test_a_repeat_failure_by_key_accumulates_and_fills_only_an_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_release_failure_by_key_writes_only_its_own_pin_with_its_values`, `test_a_repeat_release_failure_by_key_accumulates_its_attempts`)
+  Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_accumulates_attempts_on_failed_row`, `test_failed_record_creates_fresh_row_when_none_exists`); `services/execution/tests/test_l2_membership_service.py` (`test_record_failed_accumulates_attempts`, `test_record_failed_present_key_falsy_is_a_failure_semantics`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_a_lost_join_records_its_own_row_beside_an_owed_removal`, `test_a_failure_written_by_key_records_its_own_row_beside_an_owed_removal`, `test_a_build_failure_with_no_allocation_never_takes_an_owed_removal`, `test_a_failure_by_key_still_writes_on_the_rows_it_may_take`, `test_a_release_failure_by_key_never_takes_an_active_row_of_another_allocation`, `test_a_release_failure_by_key_still_writes_its_own_row_and_a_pending_join`, `test_two_saves_keep_the_allocation_and_the_port_s_row_on_it`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_a_release_failure_by_key_leaves_an_active_row_of_another_allocation`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_no_writer_moves_a_pending_join_off_an_active_allocation`, `test_a_failure_that_names_no_allocation_keeps_the_pending_join_s`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_failed_undo_written_by_key_leaves_a_concurrent_active_row_and_owes_its_own`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_key_writes_only_its_own_row`, `test_a_repeat_failure_by_key_accumulates_and_fills_only_an_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_release_failure_by_key_writes_only_its_own_pin_with_its_values`, `test_a_repeat_release_failure_by_key_accumulates_its_attempts`)
 - **WIRE-LEDGER-7.** A build-direction failure write never changes an ACTIVE row: a
   concurrent writer already proved the change. A release-direction failure write flips an
   ACTIVE row to `FAILED` intended `RELEASED`. On L3 a lost round (#2007) narrows the
@@ -358,9 +385,13 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_failed_record_never_downgrades_active_row`, `test_failed_release_direction_does_flip_an_active_row`); `services/execution/tests/test_l2_membership_service.py` (`test_412_guard_active_row_immutable_to_build_failure`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_record_route_failed_ignores_stale_build_failure_on_active_row`); `services/execution/tests/test_route_pin_one_live_per_key.py` (`test_an_insert_that_loses_to_another_writers_pin_writes_through_its_update_branch`, `test_a_build_failure_whose_routes_an_active_winner_records_writes_nothing`)
 - **WIRE-LEDGER-8.** A retry channel's failure write is one `UPDATE` matching the row id
   it loaded and status `FAILED`; when the row has moved (flipped ACTIVE, or RELEASED by a
-  save), nothing is written and nothing is inserted. \
+  save), nothing is written and nothing is inserted. On L2 a failure that names an
+  allocation moves the row there only while the allocation the row names is not `ACTIVE`,
+  read in the same `UPDATE`: the retry re-allocates only a row it read on a released,
+  unknown, or nil allocation (WIRE-RETRY-8), so a row found on an `ACTIVE` one was moved
+  there since, and the failure is written on it with its own allocation kept. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`_record_l1_failed_for_row`); `services/execution/app/services/l2_membership_service.py` (`_record_l2_failed_for_row`); `services/execution/app/services/route_service.py` (`_record_route_failed_for_row`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_stale_write.py` (`test_l1_tick_failure_write_never_resurrects_a_row_released_mid_flight`, `test_l2_tick_failure_write_never_resurrects_rows_released_mid_flight`, `test_l3_tick_failure_write_never_resurrects_a_pin_released_mid_flight`, `test_l2_tick_failure_write_no_ops_when_the_row_went_active`, `test_l1_tick_failure_write_applies_while_the_row_is_still_failed`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_row_identity_never_writes_a_row_in_another_status`, `test_a_failure_by_row_identity_fills_only_its_own_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_failure_by_row_identity_writes_only_that_pin`)
+  Pinned by: `services/execution/tests/test_wiring_retry_stale_write.py` (`test_l1_tick_failure_write_never_resurrects_a_row_released_mid_flight`, `test_l2_tick_failure_write_never_resurrects_rows_released_mid_flight`, `test_l3_tick_failure_write_never_resurrects_a_pin_released_mid_flight`, `test_l2_tick_failure_write_no_ops_when_the_row_went_active`, `test_l1_tick_failure_write_applies_while_the_row_is_still_failed`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_row_identity_never_writes_a_row_in_another_status`, `test_a_failure_by_row_identity_fills_only_its_own_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_failure_by_row_identity_writes_only_that_pin`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_retry_failure_moves_a_row_only_off_an_allocation_that_is_not_active`)
 - **WIRE-LEDGER-9.** A successful removal, or a settlement with no driver call, flips this
   reservation's non-RELEASED row for the key (ACTIVE, or FAILED) to `RELEASED`, intended
   `RELEASED`, clears `last_error`, and stamps `released_at`; no matching row is a no-op.
@@ -795,8 +826,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   port that joins again on the allocation its owed row names writes on that same row
   (WIRE-LEDGER-6): when that join fails, the pending join is the only record of the
   removal that was owed. It keeps the allocation until the port is joined (the
-  allocation then has a member), or until the row, its intent gone or its reservation
-  ended, is parked as an owed removal (WIRE-STALE-2, WIRE-TEARDOWN-6, WIRE-RETRY-6) and
+  allocation then has a member), or until the row, its intent gone, its reservation
+  ended, or its port's join recorded on another allocation of the reservation, is parked
+  as an owed removal (WIRE-STALE-2, WIRE-TEARDOWN-6, WIRE-RETRY-6, WIRE-LEDGER-3) and
   that removal succeeds or is settled. The pass that settles the row (a removal of the
   reconcile, the teardown, or the retry, the retry's supersession, the admin re-drive)
   then releases the allocation at its tail, or a later reservation-wide check does.
@@ -921,8 +953,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   park and a key-based build failure leave a row an earlier frozen join parked
   (`FROZEN_JOIN_PENDING_REMOVAL`) as it is in the same way. The owed
   write by key takes the port's row on the released allocation, or a pending join on
-  another one; an `ACTIVE` row or a row owing a removal on another allocation is left as
-  it is, and the write records a row of its own beside it (WIRE-LEDGER-6). The terminal
+  another one that is not `ACTIVE`; an `ACTIVE` row, a row owing a removal, or a pending
+  join on an `ACTIVE` allocation is left as it is when it is on another one, and the write
+  records a row of its own beside it (WIRE-LEDGER-3, WIRE-LEDGER-6). The terminal
   teardown removes the port of the row that owes this removal too
   (WIRE-TEARDOWN-6). No join is re-resolved inside the pass it lost in. The join on a
   frozen reservation (WIRE-LEDGER-4) and the existing-ACTIVE short-circuit write no
@@ -1026,7 +1059,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Enforced in: `services/execution/app/services/wiring_claim.py` (`WiringRowClaims`, `unclaimed`, `direction_admits`); `services/execution/app/services/wiring_due.py` (`reservation_frozen`); `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `_apply_one_vlan_action`, `_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_claim_stamps_the_budget_and_a_second_claimant_loses`, `test_a_row_no_longer_failed_cannot_be_claimed`, `test_claim_expiry_lets_a_new_pass_take_a_dead_holders_row`); `services/execution/tests/test_wiring_claim_direction.py` (`test_the_claim_holds_a_row_only_in_the_direction_it_intends`, `test_a_row_another_pass_holds_is_lost_in_either_direction`, `test_a_row_no_longer_failed_is_lost_in_either_direction`, `test_an_apply_drives_a_row_only_in_the_direction_it_intends`, `test_a_build_planned_before_a_park_is_not_driven_over_it`, `test_the_manual_endpoint_reports_a_direction_refusal_still_failed`, `test_the_tick_counts_a_direction_refusal_still_failed_not_in_progress`, `test_on_a_frozen_reservation_a_release_is_claimed_whatever_the_row_intends`, `test_a_release_planned_before_a_flip_to_active_settles_only_when_frozen`, `test_a_build_over_a_released_row_is_refused_on_a_frozen_reservation`, `test_a_frozen_release_refused_by_a_flip_to_active_no_longer_strands_the_pin`, `test_known_limit_a_frozen_l3_release_removes_only_the_routes_it_planned`, `test_known_limit_a_teardown_deprovision_removes_only_the_routes_it_read`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_park_between_a_pass_plan_and_its_claim_refuses_the_build`, `test_the_direction_compare_and_its_frozen_exception_on_postgres`)
 - **WIRE-CLAIM-2.** Every success flip, release, failure write (by key or by row id),
-  stale park, and frozen park of an own FAILED row sets `claimed_until` to null (a
+  stale park, frozen park of an own FAILED row, and park of a pending join whose port
+  joins on another allocation (WIRE-LEDGER-3) sets `claimed_until` to null (a
   failure write by row id only when WIRE-CLAIM-8 lets it write).
   `record_route_reconciled`'s frozen branch does not, and no retry claims the rows it
   writes. The parks of the two passes that drive a parked row's removal themselves,
@@ -1665,7 +1699,9 @@ goes, the port leaves it.
   the FAILED row a join flips or a frozen join parks, and the key-based failure write),
   and, for those writers, among the rows they may take (`_may_serve_allocation`: never a
   row on another allocation that owes a removal, and for a release failure by key that
-  names an allocation never an `ACTIVE` row on another allocation either, #2132).
+  names an allocation never an `ACTIVE` row on another allocation either, #2132). A
+  picked row that is a pending join on another `ACTIVE` allocation is not written on
+  as the writer's own: it keeps that allocation (WIRE-LEDGER-3).
   The picks are the
   remove gate `membership_needs_remove`, the FAILED row a successful join flips or a
   frozen join parks (`_find_reusable_failed`), the row a frozen join re-reads when its
@@ -3561,6 +3597,25 @@ allocation's status, and the Wiring tab's rows, which list the owed row, render 
 before. No load test applies: the picker adds one read to each of its passes (one before
 the allocation lock, one under it, WIRE-VLAN-2 has its cost), and the load suite's paths
 make no L2 allocation.
+An owed removal whose port joins on another allocation (WIRE-LEDGER-3, WIRE-LEDGER-4,
+WIRE-LEDGER-6, WIRE-LEDGER-8) has the unit suite
+`test_owed_removal_survives_a_moved_join.py` (each writer over a pending join that is
+retryable, with no reason, at the attempts cap, pinned, and claimed; the pending joins
+still moved; a row that changes between a writer's read and its write; a refused insert;
+and the staged sequences of `services/execution/tests/_moved_join_stage.py`: the save
+after the cable with nothing refused and with the add, the define, the login, or every
+call refused, a removal that keeps failing, the reservation ending, the cable first, two
+switches, and a broken driver package mended or not), the live-Postgres suite
+`test_owed_removal_survives_a_moved_join_live_pg.py` (the same sequences on PostgreSQL 16
+in a scratch schema seeded with another reservation's rows, asserted unchanged; two
+passes writing the join at once, seen waiting on the pending join's row lock; the save
+against a tick inside its add and against a tick that read the row before the save; two
+ticks at once), and the integration test
+`tests/integration/test_l2_reconcile.py::test_l2_owed_removal_is_driven_after_a_cable_moves_the_ports_join`
+(a cable created between two switches while the reservation is active). No browser
+end-to-end test applies: the Wiring tab renders two rows of one port as before. No load
+test applies: a write that finds a FAILED row of the port adds one read by primary key,
+and the load suite's paths write no L2 membership.
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 
@@ -3578,9 +3633,10 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   (WIRE-LEDGER-3), so the ledger can hold one live row per allocation of a port. Since
   #2132 a row that owes a removal (`FAILED` intended `RELEASED`) keeps its allocation, and
   a writer that names another allocation for the port writes a row of its own beside it
-  (WIRE-LEDGER-6); a pending join is still moved onto a writer's allocation (and a
-  join's FAILED flip then records it `ACTIVE` there), so the windows below that involve
-  one stand, while no writer moves an `ACTIVE` row onto another allocation. #2132 closed
+  (WIRE-LEDGER-6); a pending join on an allocation that is not `ACTIVE` is still moved
+  onto a writer's allocation (and a join's FAILED flip then records it `ACTIVE` there),
+  one on an `ACTIVE` allocation is parked there as an owed removal (WIRE-LEDGER-3), and no
+  writer moves an `ACTIVE` row onto another allocation. #2132 closed
   three windows
   of this list: a plain failed leave moved onto another allocation by the FAILED flip,
   the frozen park, the owed write, or a build failure by key, its removal lost; an add
@@ -3712,11 +3768,15 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     one with a pinned reason, or on a nil or unresolvable allocation (whose port holds
     the `ACTIVE` row, so it is not released directly), is left as it is. While it stays
     on a live reservation the reservation-wide check keeps every memberless allocation
-    of that reservation (WIRE-VLAN-4). No writer leaves that on purpose: the writers
-    still move a pending join onto their allocation, and a lost join's owed undo whose
+    of that reservation (WIRE-VLAN-4), and a removal such a pending join carries stays
+    recorded on it, undriven, until the port leaves or the reservation ends. No writer
+    leaves that on purpose: a join-direction writer moves the pending join it takes onto
+    its allocation or parks it (WIRE-LEDGER-3), and a lost join's owed undo whose
     removal succeeds beside a tracked join is released rather than turned into a pending
     join (`settle_undone_join`, #2132). Two writers racing on one port that named two
-    allocations can still leave it, as before #2132.
+    allocations can still leave it, as before #2132, and so can a re-add that writes on
+    the port's owed row (a pending join when it fails, `ACTIVE` when it succeeds) while
+    the port has a pending join on another allocation.
   - A replica on code from before this change records a lost join with no undo, so
     during a rolling deploy its lost joins leave the port in the released number as
     before.
@@ -3793,15 +3853,25 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   and the number of a `RELEASED` one from the write that makes a row owe a removal from
   it (WIRE-VLAN-2). An assignment made before that write is not changed, and the row is
   driven like any other. WIRE-VLAN-2 is judged when an allocation is made, so a cable
-  added later is not re-checked. A pending join holds an allocation only while it names
-  it: when a cable change put two allocations of one reservation in one component, the
-  port's next join resolves the older one (WIRE-VLAN-1) and takes the pending join there,
-  and the other allocation is then held only by its other rows; a removal the row owed
-  on that other allocation before is then not driven. During a rolling deploy, a replica
+  added later is not re-checked. During a rolling deploy, a replica
   on code from before this rule does not apply it. Recorded in the docstrings
-  of `release_allocation_if_orphaned` (a row written after the release),
-  `named_by_a_failed_membership` (a pending join taken to another allocation), and
+  of `release_allocation_if_orphaned` (a row written after the release) and
   `vlan_service.py` (a cable added later).
+- When a cable change put two allocations of one reservation in one component, a port's
+  next join resolves the older one (WIRE-VLAN-1), and its pending join on the other is
+  parked there as an owed removal (WIRE-LEDGER-3). The retry drives that removal after
+  the join, not before it, as for every owed removal beside a join (Open defects, the
+  two device models): on a one-access-VLAN device it may reset the port's access VLAN
+  under the `ACTIVE` membership when the two numbers differ; when they are equal it is
+  settled with no driver call once the join is `ACTIVE`. A pending join on a `RELEASED`
+  allocation is moved with no removal. On code that keeps an allocation while a `FAILED`
+  row names it, such a row owes none; one an earlier release left may have owed one, and
+  the ledger does not show it (`docs/OPERATIONS.md`, "L2 memberships left by an earlier
+  release"). A retry's add that was in flight on the parked row's allocation when the
+  row was parked and then succeeds records the row `ACTIVE` there again, so the port has
+  an `ACTIVE` row on each allocation until it leaves or the reservation ends (the #1481
+  limit). Recorded in the docstrings of `_pending_join_elsewhere` and
+  `_park_moved_join`.
 - An empty fork answer (cabling 404) converges a reservation's wiring to nothing
   (WIRE-ORDER-6), while every other unreadable answer defers. Recorded in the docstring
   of `_fetch_fork_intended_wires` and in issue #460.

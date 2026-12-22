@@ -15,7 +15,7 @@ of A names N1, N1 is ACTIVE, and a reservation preferring N1's number is assigne
 
 import uuid
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
@@ -91,12 +91,11 @@ class HeldStage:
         async with self.sessions() as s:
             row = L2PortAssignment(
                 reservation_id=uuid.UUID(self.a),
-                vlan_assignment_id=self.n1,
                 switch_device_id=uuid.UUID(switch or self.s1),
                 port=port,
                 status=status,
                 intended=intended,
-                **{"attempts": 0, **values},
+                **{"vlan_assignment_id": self.n1, "attempts": 0, **values},
             )
             s.add(row)
             await s.commit()
@@ -121,6 +120,10 @@ class HeldStage:
             await s.commit()
 
     # --- the passes ---
+
+    async def fabric_id(self, switch_id) -> uuid.UUID:
+        """Cabling's current fabric id of a switch: one component here."""
+        return self.fabric
 
     def _execute(self, driver_path, action, context, **kwargs):
         switch = context.get("HERD_device_id")
@@ -181,10 +184,7 @@ class HeldStage:
             for target, fake in (
                 ("app.services.driver_loader.load_driver", self._load_driver),
                 ("app.services.driver_sandbox.execute_driver_method", self._execute),
-                (
-                    "app.services.vlan_service.fetch_fabric_id",
-                    AsyncMock(return_value=self.fabric),
-                ),
+                ("app.services.vlan_service.fetch_fabric_id", self.fabric_id),
             ):
                 stack.enter_context(patch(target, new=fake))
             stack.enter_context(no_retry_backoff())
@@ -234,17 +234,13 @@ class HeldStage:
 
     async def pick(self) -> int:
         """The number a new reservation preferring N1's is assigned in the component."""
-
-        async def fabric(_switch_id: str) -> uuid.UUID:
-            return self.fabric
-
         async with self.sessions() as s:
             _va, vlan = await find_or_assign_allocation(
                 s,
                 reservation_preferring(self.vlan),
-                self.fabric,
+                await self.fabric_id(self.s1),
                 [self.s1],
-                FabricResolver(fetch=fabric),
+                FabricResolver(fetch=self.fabric_id),
             )
         return vlan
 

@@ -80,7 +80,7 @@ async def setup_db():
 MODELS = {"l1": L1ConnectionAssignment, "l2": L2PortAssignment}
 
 
-async def _allocation(res, sw, vlan_id=100) -> uuid.UUID:
+async def _allocation(res, sw, vlan_id=100, status="ACTIVE") -> uuid.UUID:
     async with TestSessionLocal() as s:
         va = VlanAssignment(
             reservation_id=res,
@@ -88,7 +88,7 @@ async def _allocation(res, sw, vlan_id=100) -> uuid.UUID:
             vlan_id=vlan_id,
             switch_device_ids=[str(sw)],
             defined_switch_ids=[str(sw)],
-            status="ACTIVE",
+            status=status,
         )
         s.add(va)
         await s.commit()
@@ -434,16 +434,18 @@ def _insert_on_allocation_after(service_fn_name, va, res, sw, *, status="FAILED"
     return patch.object(l2, service_fn_name, new=read_then_insert), ran
 
 
+@pytest.mark.parametrize("y_status", ["RELEASED", "ACTIVE"])
 @pytest.mark.parametrize("frozen", [False, True], ids=["join", "frozen-join"])
-async def test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round(frozen):
+async def test_an_l2_join_whose_move_loses_to_a_row_on_its_allocation_goes_round(frozen, y_status):
     """The port's one FAILED row is on allocation Y, so a join on X takes it and moves it
-    onto X (the flip, or on a frozen reservation the park). Another writer's live row of
-    the port on X is committed between the read and the move: the move is refused by
-    the one-live-row index, the session rolls back, and the next round takes the row on
-    X (`_allocation_first`), flipping it ACTIVE or parking it; Y's row is unchanged.
+    onto X (the flip, or on a frozen reservation the park); with Y still ACTIVE it parks
+    the row on Y and inserts its own on X. Another writer's live row of the port on X is
+    committed between the read and the write: the move or the insert is refused by the
+    one-live-row index, the session rolls back, and the next round takes the row on X
+    (`_allocation_first`), flipping it ACTIVE or parking it; Y's row is unchanged.
     Before #2029 the move was not refused and left two live rows on X. Y's row is the
     older, so `KEY_ROW_ORDER` alone would take it again on every round."""
-    res, sw, va_x, va_y = await _two_allocations()
+    res, sw, va_x, va_y = await _two_allocations(y_status)
     y = await _insert(
         "l2", res, sw, "FAILED", intended="ACTIVE", va=va_y, last_error="add y", created_at=OLDER
     )
@@ -507,9 +509,11 @@ async def test_an_l2_failure_by_key_whose_move_loses_to_a_row_on_its_allocation_
 # --- 4. an L2 writer that names an allocation -------------------------------------------
 
 
-async def _two_allocations():
+async def _two_allocations(y_status="RELEASED"):
+    """X, ACTIVE, and Y: RELEASED, so a pending join on it is still moved onto X, or
+    ACTIVE, so a join-direction writer parks it there instead (WIRE-LEDGER-3)."""
     res, sw = uuid.uuid4(), uuid.uuid4()
-    return res, sw, await _allocation(res, sw, 100), await _allocation(res, sw, 200)
+    return res, sw, await _allocation(res, sw, 100), await _allocation(res, sw, 200, y_status)
 
 
 async def test_a_join_flips_the_ports_row_on_its_own_allocation_and_leaves_the_other():

@@ -159,12 +159,13 @@ async def _seed_l1_failed(
         return row.id
 
 
-async def _seed_alloc() -> uuid.UUID:
+async def _seed_alloc(status="ACTIVE") -> uuid.UUID:
     async with TestSessionLocal() as db:
         va = VlanAssignment(
             reservation_id=RES_ID,
             fabric_id=uuid.uuid4(),
             vlan_id=100,
+            status=status,
         )
         db.add(va)
         await db.commit()
@@ -1540,10 +1541,11 @@ async def test_l1_success_flip_cas_loser_with_attached_row_returns_the_winner(ca
 async def test_l2_success_flip_cas_loser_with_attached_row_returns_the_winner(caplog):
     """Issue #1152, the record_l2_membership_active mirror: the loser returns the
     winner's row (pointing at the winner's VLAN allocation) and logs the
-    stale-writer skip; the loser's allocation is never written."""
+    stale-writer skip; the loser's allocation is never written. The row starts on a
+    RELEASED allocation, the pending join a flip still moves (WIRE-LEDGER-3)."""
     import logging
 
-    seeded_va = await _seed_alloc()
+    seeded_va = await _seed_alloc(status="RELEASED")
     winner_va = await _seed_alloc()
     loser_va = await _seed_alloc()
     row_id = await _seed_l2_failed(seeded_va)
