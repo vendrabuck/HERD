@@ -1,10 +1,11 @@
-"""Cabling-service reads used by the topology generator.
+"""Cabling-service reads used by the topology generator and the assistant's seed.
 
-Only the batch pathfinder is here today: the generator asks cabling which
-candidate device pairs the cable graph can actually connect before it commits
-a proposal to concrete devices.
+`fetch_topology_name` (issue #2178) is the seed's read of one topology's name; its
+caller decides what a failure means. The rest of this docstring is about the batch
+pathfinder: the generator asks cabling which candidate device pairs the cable graph
+can actually connect before it commits a proposal to concrete devices.
 
-Fails CLOSED by design. A transport error or any non-200 raises
+It fails CLOSED by design. A transport error or any non-200 raises
 `CablingUnavailableError` instead of returning a partial answer, because the
 only alternative reading of a missing result is "not reachable", and that
 would silently turn a cabling outage into a stream of bogus
@@ -15,9 +16,11 @@ against an empty set.
 
 import asyncio
 import logging
+import uuid
 from typing import Any
 
 import httpx
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 
@@ -101,3 +104,39 @@ async def fetch_pathfind_batch(
             results.extend(chunk_results)
 
     return results
+
+
+async def fetch_topology_name(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    topology_id: uuid.UUID,
+    *,
+    timeout: float,
+) -> str | None:
+    """The name of one topology as the acting person's own token reads it, or None when
+    the answer does not name it (issue #2178, AI-CONV-2).
+
+    Asks cabling's list for that one id (`GET /topologies?id=`), not
+    `GET /topologies/{id}`: the list answers a topology's metadata without its canvas, so
+    the answer is small whatever the canvas holds, and it names a topology whose stored
+    canvas the single read refuses with a 409 (TOPO-SHAPE-6). Only an item that carries
+    the id asked about names it. Raises `httpx.HTTPError` for a transport failure or a
+    non-2xx answer, and `UpstreamBodyUnusable` for a body that is not an object holding a
+    list under `items`.
+    """
+    resp = await client.get(
+        f"{settings.cabling_service_url.rstrip('/')}/topologies",
+        params={"id": str(topology_id), "limit": 1},
+        headers=headers,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    items = read_json_body(resp, expect=dict).get("items")
+    if not isinstance(items, list):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    for item in items:
+        if isinstance(item, dict) and str(item.get("id")).lower() == str(topology_id):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                return name
+    return None
