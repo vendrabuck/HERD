@@ -645,13 +645,16 @@ async def test_the_admin_redrive_finishes_a_pinned_owed_removal_beside_the_join(
 
 
 @pytest.mark.parametrize("second_save", ["switch_up", "switch_down"])
-async def test_two_saves_leave_the_owed_removal_findable_and_the_retry_finishes_it(second_save):
-    """Save 1 drops the port and its removal fails; save 2 puts it back, the switch up
-    (the join lands) or still down (its login fails, so the join is a pending build).
-    Either way the row owing the removal from N1 is still FAILED intended RELEASED on
-    N1 after save 2, and a retry with the switch healthy removes N1's number from the
-    port and leaves the port ACTIVE on its new allocation."""
+async def test_two_saves_keep_the_allocation_and_the_port_s_row_on_it(second_save):
+    """Save 1 drops the port and its removal fails: the row owing the removal from N1
+    keeps N1 ACTIVE (WIRE-VLAN-4). Save 2 puts the port back and re-resolves the
+    reservation's allocation, which is N1 still (WIRE-VLAN-1), so the port's join names
+    the row's own allocation: with the switch up the join lands and records that row
+    ACTIVE on N1; with the switch still down its login fails and that row becomes a
+    pending join on N1, which a retry with the switch healthy builds. No second row and
+    no second allocation either way, and N1's number is never removed from the port."""
     from app.services.nats_consumer import _reconcile_l2_memberships
+    from app.services.wiring_retry_service import reattempt_reservation
 
     n1 = await _alloc(OLD_VLAN)
     first = await _row(n1, status="ACTIVE", intended="ACTIVE", attempts=0)
@@ -659,32 +662,31 @@ async def test_two_saves_leave_the_owed_removal_findable_and_the_retry_finishes_
     execute_fn, _ = _recorder(lambda action, vlan: action == "remove_from_vlan")
     with _patches(execute_fn, fork_wires=[]) as up:
         await _reconcile_l2_memberships(RES_ID, [], up.reader.fresh(), _db_session_factory())
-    owed_before = await _get(first)
-    assert (owed_before.status, owed_before.intended, owed_before.vlan_assignment_id) == (
-        "FAILED",
-        "RELEASED",
-        n1,
-    )
+    owed = await _get(first)
+    assert (owed.status, owed.intended, owed.vlan_assignment_id) == ("FAILED", "RELEASED", n1)
+    async with TestSessionLocal() as s:
+        assert (await s.get(VlanAssignment, n1)).status == "ACTIVE"
 
     down = second_save == "switch_down"
     execute_fn, calls = _recorder(lambda action, vlan: down and action == "login")
     with _patches(execute_fn) as up:
         await _reconcile_l2_memberships(RES_ID, [WIRE], up.reader.fresh(), _db_session_factory())
-    assert _values(await _get(first)) == _values(owed_before)
     rows = await _live_rows()
-    (n2,) = set(rows) - {n1}
-    assert rows[n2].status == ("FAILED" if down else "ACTIVE")
-    assert rows[n2].intended == "ACTIVE"
+    assert set(rows) == {n1} and rows[n1].id == first
+    assert (rows[n1].status, rows[n1].intended) == (
+        ("FAILED", "ACTIVE") if down else ("ACTIVE", "ACTIVE")
+    )
+    assert _ops(calls) == ([] if down else [("add_to_vlan", PORT, OLD_VLAN)])
 
     execute_fn, calls = _recorder()
     with _patches(execute_fn) as up:
-        from app.services.wiring_retry_service import reattempt_reservation
-
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
-    assert ("remove_from_vlan", PORT, OLD_VLAN) in _ops(calls)
-    assert (await _get(first)).status == "RELEASED"
+    assert _ops(calls) == ([("add_to_vlan", PORT, OLD_VLAN)] if down else [])
     rows = await _live_rows()
-    assert set(rows) == {n2} and rows[n2].status == "ACTIVE"
+    assert set(rows) == {n1} and (rows[n1].id, rows[n1].status) == (first, "ACTIVE")
+    async with TestSessionLocal() as s:
+        allocations = (await s.execute(select(VlanAssignment))).scalars().all()
+    assert [(a.id, a.status) for a in allocations] == [(n1, "ACTIVE")]
 
 
 # --- the owed-undo deferral is unchanged; a plain failed leave defers nothing ---
