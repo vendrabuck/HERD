@@ -866,7 +866,7 @@ async def _reattempt_l2_rows(
         for va_id, vlan_id in alloc.values():
             vlan_by_va[va_id] = vlan_id
 
-    # reservation -> {"removes": [...], "adds": [...]} of membership op dicts. Each op
+    # reservation to {"removes": [...], "adds": [...]} of membership op dicts. Each op
     # carries (issue #814) the id of the row THIS channel loaded and built it from, as
     # `row_id`, so every failure write and the claim inside the apply record against
     # that row under a compare-and-swap instead of upserting by key. Issue #2125: per
