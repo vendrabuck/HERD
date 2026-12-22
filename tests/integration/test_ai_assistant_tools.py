@@ -302,6 +302,63 @@ async def test_assistant_reservation_404_for_non_owner(base_url, user_token, adm
     assert resp.json() == unknown.json(), (resp.text, unknown.text)
 
 
+@pytest.mark.timeout(120)
+async def test_only_the_owner_holds_a_conversation_on_a_reservation(
+    base_url, admin_token, user_client, user_token, visible_fresh_device
+):
+    """AI-CONV-1, AI-CONV-4, AI-PURPOSE-9: the end pass reads every conversation stored
+    for a reservation, and that is its owner's alone. A regular user books a device and
+    opens a conversation on it; an admin, who may edit and cancel that reservation,
+    can neither start a conversation on it (the reservation read is owner-only for
+    every role) nor continue the owner's (a conversation is its creator's), so no
+    conversation of anyone else is stored for the reservation."""
+    if not ai_provider_configured():
+        pytest.skip("AI provider not configured; assistant endpoint returns 503 anyway")
+
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    create = await user_client.post(
+        "/reservations/",
+        json={
+            "device_ids": [visible_fresh_device["id"]],
+            "purpose": "assistant conversation owner integration",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert create.status_code == 201, create.text
+    reservation_id = create.json()["id"]
+    url = f"{base_url}/ai/reservations/{reservation_id}/assistant"
+    try:
+        async with httpx.AsyncClient(verify=False, timeout=60.0) as client:
+            owner = await client.post(
+                url,
+                json={"question": "when does my reservation end?"},
+                headers={"Authorization": f"Bearer {user_token}"},
+            )
+            assert owner.status_code == 200, owner.text
+            conversation_id = owner.json()["conversation_id"]
+            assert conversation_id
+
+            first = await client.post(
+                url,
+                json={"question": "any?"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert first.status_code == 404, first.text
+            assert first.json()["detail"] == "Reservation not found"
+
+            later = await client.post(
+                url,
+                json={"question": "any?", "conversation_id": conversation_id},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert later.status_code == 404, later.text
+            assert later.json()["detail"] == "Conversation not found"
+    finally:
+        cancel = await user_client.delete(f"/reservations/{reservation_id}")
+        assert cancel.status_code == 204, cancel.text
+
+
 def _searched_without_reading(resp: httpx.Response) -> bool:
     """The one first-turn shape the docs-lookup test retries (issue #1270).
 

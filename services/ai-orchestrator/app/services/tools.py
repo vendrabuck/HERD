@@ -52,16 +52,22 @@ import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
 from herd_common.field_masking import keys_treated_as_password, password_field_keys
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+from herd_common.upstream_body import UpstreamBodyUnusable
 
 from app.config import settings
 from app.services import docs_sources, docs_web
 from app.services.docs_sources import DocsLookupError
+from app.services.inventory_client import DEVICE_BATCH_MAX_IDS, fetch_devices_batch
 from app.services.llm_provider import ContentBlock, ToolUseBlock
 
 logger = logging.getLogger(__name__)
 
 DEVICE_FETCH_CONCURRENCY = 8
 HTTP_TIMEOUT_SECONDS = 15.0
+# find_path's name read has its own, shorter timeout (issue #2149): the names only
+# decorate an answer cabling already gave, and the read fails open, so a slow
+# inventory costs the names, not up to HTTP_TIMEOUT_SECONDS more per call.
+PATH_NAMES_TIMEOUT_SECONDS = 5.0
 DEFAULT_TOOL_RESULT_CHAR_CAP = 8000
 # Fraction of the result cap a read_doc window may occupy. The rest is
 # headroom for the surrounding JSON and for the escaping a text body picks up
@@ -105,6 +111,14 @@ CURRENT_VERSION_UNKNOWN_ERROR = (
 CURRENT_VERSION_GONE_ERROR = (
     "the configuration version {version_id} last applied to the device could not be found"
 )
+
+# find_path hop names (issue #2149, AI-TOOL-16). Fixed words for a hop the result
+# cannot name: never an id, never a guessed name. A hop cabling redacted for this
+# caller (TOPO-PATH-9) is a device they may not see; any other hop without a name is
+# one the caller's own batch read did not name (left out of the answer, no usable
+# name, or the read failed).
+HIDDEN_HOP_DESCRIPTION = "a device you cannot see"
+UNNAMED_HOP_DESCRIPTION = "a device HERD could not name"
 
 
 class ToolError(Exception):
@@ -212,8 +226,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "find_path",
         "description": (
             "Find a cabling path between two devices in the topology. Returns "
-            "{reachable, hop_count, paths}. Both device IDs must be in this "
-            "reservation's <devices> list."
+            "{reachable, hop_count, paths}; each hop of a path carries device_id, "
+            "device_name (the device's name, or null), port_in, port_out, and "
+            "hidden. When device_name is null the hop carries device_description "
+            "instead: the words to call that device by. Call every hop by its "
+            "device_name or device_description, not by its device_id unless the "
+            "person asks for that id; a hidden hop has no id. Both "
+            "device IDs must be in this reservation's <devices> list."
         ),
         "input_schema": {
             "type": "object",
@@ -1266,7 +1285,57 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError("device(s) not found in cabling topology")
         resp.raise_for_status()
-        return resp.json()
+        return await self._name_path_hops(resp.json())
+
+    async def _name_path_hops(self, body: Any) -> Any:
+        """Name each hop of a pathfind answer (issue #2149, AI-TOOL-16).
+
+        Every hop that carries a device id gains `device_name`, read with ONE batch
+        read of the distinct ids under the caller's own token
+        (`inventory_client.fetch_devices_batch`), so inventory names only devices the
+        caller could read themselves. A hop cabling redacted (`hidden` true, no id,
+        TOPO-PATH-9) is never asked about, gets HIDDEN_HOP_DESCRIPTION, and goes back
+        with its id and ports null. A hop the read does not name, or every hop when the
+        read fails, gets UNNAMED_HOP_DESCRIPTION; the read has its own timeout,
+        PATH_NAMES_TIMEOUT_SECONDS, and a failed read is logged by class and status and
+        the call still answers. A body of another shape is answered as cabling sent it.
+        """
+        paths = body.get("paths") if isinstance(body, dict) else None
+        if not isinstance(paths, list) or not all(isinstance(p, list) for p in paths):
+            return body
+        # Distinct ids in path order, in one spelling (a UUID's lower-case text).
+        found: dict[str, None] = {}
+        for path in paths:
+            for hop in path:
+                if isinstance(hop, dict) and not hop.get("hidden"):
+                    device_id = _uuid_key(hop.get("device_id"))
+                    if device_id is not None:
+                        found[device_id] = None
+        # The tool result is cut at ASSISTANT_TOOL_RESULT_CHAR_CAP, far fewer hops than
+        # the batch cap, so ids past it would never reach the model named anyway.
+        wanted = list(found)[:DEVICE_BATCH_MAX_IDS]
+        names: dict[str, str] = {}
+        if wanted:
+            try:
+                items = await fetch_devices_batch(
+                    self._http,
+                    self._auth_headers,
+                    wanted,
+                    timeout=PATH_NAMES_TIMEOUT_SECONDS,
+                )
+            except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
+                _log_name_lookup_failure(exc)
+                items = []
+            asked = set(wanted)
+            for item in items:
+                device_id, name = _uuid_key(item.get("id")), item.get("name")
+                if device_id in asked and isinstance(name, str) and name.strip():
+                    names[device_id] = name
+        named_paths = [
+            [_named_hop(hop, names) if isinstance(hop, dict) else hop for hop in path]
+            for path in paths
+        ]
+        return {**body, "paths": named_paths}
 
     async def _tool_list_executions_for_reservation(self, args: dict[str, Any]) -> dict[str, Any]:
         # reservation_id is injected by the dispatcher; the model never supplies it.
@@ -1581,6 +1650,48 @@ class ToolDispatcher:
 
 
 # --- Module-level helpers ---
+
+
+def _named_hop(hop: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    """A pathfind hop with `device_name` beside its id, and `device_description`
+    when it has no name (AI-TOOL-16). A hidden hop is described, never named, and
+    carries nothing of the device: its `device_id`, `port_in`, and `port_out` are null
+    whatever cabling sent (TOPO-PATH-9 already sends them null)."""
+    hidden = bool(hop.get("hidden"))
+    key = None if hidden else _uuid_key(hop.get("device_id"))
+    name = names.get(key) if key is not None else None
+    # The tool's own keys come first and replace any of the same name cabling sent.
+    named: dict[str, Any] = {
+        "device_id": None if hidden else hop.get("device_id"),
+        "device_name": name,
+    }
+    if name is None:
+        named["device_description"] = HIDDEN_HOP_DESCRIPTION if hidden else UNNAMED_HOP_DESCRIPTION
+    for field, value in hop.items():
+        if field not in _HOP_NAME_KEYS:
+            named[field] = value
+    if hidden:
+        named.update(dict.fromkeys(_HIDDEN_HOP_PORT_KEYS))
+    return named
+
+
+_HOP_NAME_KEYS = frozenset({"device_id", "device_name", "device_description"})
+_HIDDEN_HOP_PORT_KEYS = ("port_in", "port_out")
+
+
+def _uuid_key(value: Any) -> str | None:
+    """A UUID written as text, in its one lower-case spelling; None for anything else."""
+    return str(uuid.UUID(value)) if _is_uuid_text(value) else None
+
+
+def _log_name_lookup_failure(exc: Exception) -> None:
+    """A find_path name read that failed, by shape only (issue #2149)."""
+    status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    reason = exc.reason if isinstance(exc, UpstreamBodyUnusable) else None
+    logger.warning(
+        "ai_tool_path_names_unavailable",
+        extra={"error_class": type(exc).__name__, "status_code": status_code, "reason": reason},
+    )
 
 
 def _is_uuid_text(value: Any) -> bool:
