@@ -1056,7 +1056,7 @@ What to do, for each listed reservation:
    on an `ACTIVE` one): a manual retry ignores the cap and, on an ended reservation,
    drives the release rows and reports the build rows `frozen` (WIRE-RETRY-3). The
    VLAN allocation such a row names stays `ACTIVE` until then and is released by the same
-   pass ("VLAN numbers held by a removal that is still owed" in `docs/OPERATIONS.md`). A
+   pass ("VLAN numbers held by a failed membership" in `docs/OPERATIONS.md`). A
    release row whose reason is a broken driver package or a missing template is the admin
    re-drive's (`excluded_not_retryable` above).
 3. Every other row (a `FAILED` row intended `ACTIVE`, an `ACTIVE` row, a pinned row of a
@@ -1067,7 +1067,7 @@ What to do, for each listed reservation:
    allocation lists, or whether the routes are still installed (L3), and remove what is
    left. HERD has no route that marks such a row `RELEASED`, so the line keeps counting
    the reservation after the switch is clean, and names it while it is among the ten
-   newest freezes.
+   newest freezes; an allocation still `ACTIVE` that a `FAILED` row names stays so too.
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was

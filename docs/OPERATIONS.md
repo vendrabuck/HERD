@@ -223,41 +223,46 @@ another allocation records a row of its own beside it, and the Wiring tab then s
 both rows for the port; a join on the same allocation, which stays assigned while the
 removal is owed (next section), takes the row back.
 
-### VLAN numbers held by a removal that is still owed
+### VLAN numbers held by a failed membership
 
-A VLAN allocation stays assigned while a membership row still owes the removal of its
-port from the allocation's number: a row that is `FAILED` and intended `RELEASED` (a
-failed leave, a failed teardown removal, a lost join's undo that failed). The release of
-the allocation waits for that removal to succeed or be settled, and allocation does not
-assign the number to another reservation in the same cabling component meanwhile. What
-an operator sees while a number is held:
+A VLAN allocation stays assigned while a `FAILED` membership row names it. A row intended
+`RELEASED` still owes the removal of its port from the allocation's number (a failed
+leave, a failed teardown removal, a lost join's undo that failed); a row intended
+`ACTIVE` is a join that has not succeeded yet. The release of the allocation waits until
+no such row names it, its VLAN stays defined until then, and allocation does not assign
+the number to another reservation in the same cabling component meanwhile. A reservation
+holds one number per component this way, however many of its ports failed. What an
+operator sees while a number is held:
 
 - The reservation's Wiring tab (and `GET /api/reservations/{id}/wiring-status`) lists
-  the row under "L2 VLAN memberships": `FAILED`, intended `RELEASED`, with its VLAN
-  number, attempts, and last error.
-- The execution log has one INFO line with action `vlan_release_held_for_owed_removal`
-  and the `vlan_assignment_id` each time a pass reaches the allocation and keeps it
-  (the retry tick logs it again on each tick that drives the row and fails).
+  the row under "L2 VLAN memberships": `FAILED`, with its intended state, VLAN number,
+  attempts, and last error.
+- The execution log has one INFO line with action `vlan_release_held_for_failed_row`
+  and the `vlan_assignment_id` each time a pass checks the allocation for release and
+  keeps it (for an owed removal, on each retry tick that drives the row and fails).
 - From an hour after the reservation ended, the retry tick's `wiring_frozen_unsettled`
   WARNING line counts it, the row in `l2_rows` and the allocation in
   `l2_allocation_rows`, and repeats at most once an hour while nothing changes
   (`docs/TROUBLESHOOTING.md`).
 
-What frees the number: the retry tick's or a manual retry's removal succeeding (the row
-is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it); a
-settlement with no driver call when another reservation's membership holds the port; on
-an ended reservation, the admin re-drive for a row pinned by a broken driver package or
-a missing template
-(`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`); and, on a live
-reservation, a fork save that puts the port back, whose join takes the same row back on
-the same allocation. What does not: a row whose attempts reached
-`WIRING_RETRY_MAX_ATTEMPTS`, which the tick no longer drives, and a row with a pinned
-reason. The number stays held for those until someone acts. When the switch answers
-again, run the manual retry: "Retry failed" in the Wiring tab of an active reservation,
-or `POST /api/reservations/{id}/wiring/retry` as the owner or an admin for an active or
-ended one. For a broken driver package or a missing template, fix it and, once the
-reservation has ended, run the admin re-drive. For a switch that no longer exists,
-nothing in HERD frees the number yet (tracked as issue #2177).
+What ends the hold depends on the row:
+
+| Row | What frees the number |
+|---|---|
+| Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another reservation's membership holds the port. |
+| Intended `RELEASED`, attempts at the cap | A manual retry; the tick no longer drives the row. |
+| Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back and a later one that removes it. |
+| Intended `RELEASED`, its `last_error` says the switch was not found | Nothing in HERD settles the row yet (tracked as issue #2177). It stays listed; the number stays held in a component only while another switch of the allocation is in it. |
+| Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
+| Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |
+
+A fork save that puts the port back ends the owed removal; the number stays assigned to
+the reservation. When that join succeeds the row is `ACTIVE`; when it fails the row stays
+`FAILED`, now intended `ACTIVE`.
+
+The manual retry is "Retry failed" in the Wiring tab of an active reservation, or
+`POST /api/reservations/{id}/wiring/retry` as the owner or an admin for an active or
+ended one. Run it when the switch answers again.
 
 Allocation refuses only when every number from 2 to 4094 in the component is in use or
 held, so a few held numbers do not stop new reservations. When it does refuse, the fork
@@ -268,9 +273,8 @@ earlier save.
 After upgrading past this change, numbers released by an earlier release while a row
 still owed a removal from them are held from the first start: the allocation step counts
 them as in use. Nothing is changed in the stored rows and the upgrade itself drives no
-removal; the retry tick goes on driving the rows below the attempts cap, as before. A
-number that was already assigned again before the upgrade stays assigned. To list those
-rows, run against the stack's database (for example
+removal; the retry tick goes on driving the rows below the attempts cap, as before. To
+list those rows, run against the stack's database (for example
 `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`):
 
 ```sql
@@ -286,10 +290,11 @@ ORDER BY p.reservation_id, p.switch_device_id, p.port;
 For each reservation it lists, run the manual retry once the switch answers, as above.
 The retry removes the port from the number and settles the row, and the row then no
 longer holds the number. Run the query again to confirm: a settled row is not listed. A
-row whose `last_error` says its switch was not found stays listed and keeps holding the
-number (issue #2177). Do not set an allocation back to `ACTIVE` by hand: allocation
-status moves only from `ACTIVE` to `RELEASED`, and the number may already be assigned to
-another allocation.
+row whose `last_error` says its switch was not found stays listed (issue #2177); the
+number stays held in a component only while another switch of the allocation is in it. A
+row with another pinned reason stays listed until the step the table above gives for it.
+Do not set an allocation back to `ACTIVE` by hand: allocation status moves only from
+`ACTIVE` to `RELEASED`.
 
 ## Remote access to NATS and Postgres
 
