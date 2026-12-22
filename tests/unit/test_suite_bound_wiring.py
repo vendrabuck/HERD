@@ -62,8 +62,9 @@ What it pins:
   and `COV_HTML` on make's command line.
 - `recursion-census` (issue #2036) is a third loop of the second shape, read on its
   own: its suites are named `recursion-census-$suite`, run in `$dir`, and carry a bound
-  only with `SUITE_SECONDS` on make's command line; the loop goes over every service of
-  `SERVICES`, `tests/unit`, `infra/restarter`, and `infra/ai-mock`, once each; and its
+  only with `SUITE_SECONDS` on make's command line; the loop goes once over the directory
+  of every suite `make coverage-parallel` runs, the target the gate's
+  `_gate-backend-coverage` runs, read from what make prints for it; and its
   one suite command loads the plugin (`-p recursion_census`, this repository's
   `scripts/` on PYTHONPATH) in file order (`-p no:randomly`). No target has it as a
   prerequisite, no other recipe line names it, and no workflow file does.
@@ -475,6 +476,20 @@ def test_suite_seconds_on_make_s_command_line_bounds_each_suite_and_no_loop():
             assert suite.options == ("--seconds", "7"), suite
 
 
+def _gate_suite_directories() -> list[str]:
+    """The directory of each suite of the gate's coverage phase, sorted: the one its
+    `cd` names, or the test path of a suite run from the root."""
+    rules, _ = make_database(MAKEFILE_PATH)
+    assert "coverage-parallel" in " ".join(rules["_gate-backend-coverage"].recipe).split()
+    directories = []
+    for command in printed_commands(make_dry_run("coverage-parallel", *WITHOUT_XML, extra={})):
+        problems, suite = check_command(command)
+        assert problems == [] and suite is not None, command
+        paths = [w.rstrip("/") for w in suite.command if w.endswith("/")]
+        directories.append(suite.cwd or paths[0])
+    return sorted(directories)
+
+
 def test_the_recursion_census_loop_covers_every_suite_and_nothing_runs_it():
     for bound, options in (((), ()), (("SUITE_SECONDS=7",), ("--seconds", "7"))):
         [command] = printed_commands(make_dry_run("recursion-census", *bound, extra={}))
@@ -490,12 +505,9 @@ def test_the_recursion_census_loop_covers_every_suite_and_nothing_runs_it():
             *"uv run --frozen pytest -p recursion_census -p no:randomly -q $tests".split(),
         )
         covered = re.search(r"for suite in ([^;]+);", loop.command[-1])[1].split()
-        assert covered == [
-            *(f"services/{s}" for s in _services()),
-            "tests/unit",
-            "infra/restarter",
-            "infra/ai-mock",
-        ]
+        assert sorted(covered) == _gate_suite_directories(), (
+            "make recursion-census must run every suite of the gate's coverage phase"
+        )
     rules, _ = make_database(MAKEFILE_PATH)
     named_by = {
         name

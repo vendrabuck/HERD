@@ -1337,13 +1337,13 @@ test: test-root test-restarter test-ai-mock  ## Run every backend service's unit
 # failed suite, then prints each suite with its result and wall time and fails when
 # any suite did. The live-Postgres suites run under it only when HERD_TEST_PG_DSN
 # names a database. No gate and no CI job runs this target.
-RECURSION_CENSUS_PYTEST = env PYTHONPATH="$(subst ','\'',$(CURDIR))/scripts$${PYTHONPATH:+:$$PYTHONPATH}" uv run --frozen pytest -p recursion_census -p no:randomly -q
+RECURSION_CENSUS_PYTEST = env PYTHONPATH='$(subst ','\'',$(CURDIR))/scripts'"$${PYTHONPATH:+:$$PYTHONPATH}" uv run --frozen pytest -p recursion_census -p no:randomly -q
 recursion-census:  ## Run every backend suite under the recursion census (scripts/recursion_census.py); slow, no gate runs it
 	@$(SUITE_LOOP) 'failed=; summary=; \
 	for suite in $(addprefix services/,$(SERVICES)) tests/unit infra/restarter infra/ai-mock; do \
 		case $$suite in tests/unit) dir=.; tests=tests/unit/;; *) dir=$$suite; tests=tests/;; esac; \
 		echo ">>> recursion census $$suite"; start=$$(date +%s); \
-		if (cd $$dir && $(subst ','\'',$(call suite_bound,recursion-census-$$suite))$(RECURSION_CENSUS_PYTEST) $$tests); \
+		if (cd $$dir && $(subst ','\'',$(call suite_bound,recursion-census-$$suite)$(RECURSION_CENSUS_PYTEST)) $$tests); \
 		then result=passed; else result="FAILED (exit $$?)"; failed=1; fi; \
 		summary="$$summary  $$suite: $$result, $$(( $$(date +%s) - start )) s\n"; \
 	done; \
