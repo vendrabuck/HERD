@@ -221,7 +221,10 @@ the switch's own CLI. The `execution_runs` history narrows the search: a
 row on its VLAN allocation until the retry removes it. A later join of the port on
 another allocation records a row of its own beside it, and the Wiring tab then shows
 both rows for the port; a join on the same allocation, which stays assigned while the
-removal is owed (next section), takes the row back.
+removal is owed (next section), takes the row back. When that join fails and a cable
+change then moves the port's next join to another allocation of the reservation, the row
+owes the removal again, with the last error `the port joins on another VLAN allocation;
+pending removal from this one`, and the retry drives it.
 
 ### VLAN numbers held by a failed membership
 
@@ -253,9 +256,9 @@ What ends the hold depends on the row:
 |---|---|
 | Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another reservation's membership holds the port. |
 | Intended `RELEASED`, attempts at the cap | A manual retry; the tick no longer drives the row. |
-| Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back and a later one that removes it. |
+| Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back on the same allocation and a later one that removes it. |
 | Intended `RELEASED`, its `last_error` says the switch was not found | Nothing in HERD settles the row yet (tracked as issue #2177). It stays listed; the number stays held in a component only while another switch of the allocation is in it. |
-| Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
+| Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number, or one whose join takes another allocation of the reservation, which turns the row into an owed removal, the first line of this table. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
 | Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |
 
 A fork save that puts the port back ends the owed removal; the number stays assigned to
