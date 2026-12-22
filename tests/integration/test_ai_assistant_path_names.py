@@ -19,8 +19,9 @@ A real model's own wording is not judged here (`make test-integration-ai` is the
 opt-in for that). Self-seeding: a mock L1 driver and template, the two switches, the two
 DUTs (through `fresh_devices`), the cables, then the grant (cabling refuses a cable
 between devices of different device groups, so the grant comes after the cables).
-Teardown follows the contract: each reservation is cancelled first, and every device
-goes through `delete_device_checked`, which removes its cables first.
+Teardown follows the contract: each reservation is cancelled first, a cancel that does
+not answer 204 failing the test (`_cancel_checked`), and every device goes through
+`delete_device_checked`, which removes its cables first.
 """
 
 import io
@@ -266,10 +267,21 @@ async def test_the_assistant_names_each_hop_the_asker_may_read_and_no_other(
         )
         assert resp.status_code == 200 and resp.json()["items"] == []
     finally:
-        for client, reservation_id in (
+        await _cancel_checked(
             (user_client, user_booking),
             (admin_client, admin_booking),
-        ):
-            if reservation_id:
-                resp = await client.delete(f"/reservations/{reservation_id}")
-                assert resp.status_code in (200, 204, 409), resp.text
+        )
+
+
+async def _cancel_checked(*bookings) -> None:
+    """Cancel each booking (the reservation DELETE), every one attempted before any
+    refusal fails the test: a cancel answers 204, also on a booking already terminal
+    (RES-CANCEL-3), so anything else would leave a live reservation holding the
+    devices, whose checked deletes in the fixtures' teardown would then fail."""
+    refused = []
+    for client, reservation_id in bookings:
+        if reservation_id:
+            resp = await client.delete(f"/reservations/{reservation_id}")
+            if resp.status_code != 204:
+                refused.append((reservation_id, resp.status_code, resp.text))
+    assert not refused, f"a reservation could not be cancelled during teardown: {refused}"
