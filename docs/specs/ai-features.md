@@ -1759,35 +1759,50 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   they could read one by one; a hop cabling redacted for them (`hidden` true, no id,
   TOPO-PATH-9) is never asked about. One read per call, whatever the hop count, of at
   most 500 ids (inventory's cap, INV-BATCH-1; the ids past it would be cut by the char
-  cap of AI-TOOL-3 anyway), and none when no hop carries an id. A hop keeps its
-  `device_id`, ports, and `hidden`, with `device_name` beside its id. A hop with no name
-  carries `device_name` null and `device_description`: `a device you cannot see`
-  (`HIDDEN_HOP_DESCRIPTION`) for a redacted hop, and `a device HERD could not name`
-  (`UNNAMED_HOP_DESCRIPTION`) for a hop the read left out, a hop whose id is not a
-  UUID, an item whose `name` is not a non-blank string, and every hop when the read
-  fails; an item for an id the read did not ask about names nothing. Ids are asked
+  cap of AI-TOOL-3 anyway), and none when no hop carries an id. The read has its own
+  timeout, `PATH_NAMES_TIMEOUT_SECONDS` (5 seconds), not the 15 seconds of the tool's
+  other reads. A visible hop keeps its `device_id`, ports, and `hidden`, with
+  `device_name` beside its id. A hop marked `hidden` carries nothing of the device:
+  its `device_id`, `port_in`, and `port_out` are null whatever cabling sent, and it
+  is never named, even when the same device is named on another path of the answer.
+  A hop with no name carries `device_name` null and `device_description`: `a device
+  you cannot see` (`HIDDEN_HOP_DESCRIPTION`) for a hidden hop, and `a device HERD could
+  not name` (`UNNAMED_HOP_DESCRIPTION`) for a hop the read left out, a hop whose id is
+  not a UUID, an item whose `name` is not a non-blank string, and every hop when the
+  read fails; an item for an id the read did not ask about names nothing. Ids are asked
   about and matched in their lower-case spelling, and `device_name` and
-  `device_description` are the tool's own: any that cabling's hop carried is dropped. The read is not
-  needed to answer the path, so it fails open, the way `get_device_config_schema`'s
-  published-schema read does (AI-TOOL-7): a transport error, a non-2xx answer (a 503
-  from inventory's visibility lookup included), or a body that is not an object holding
-  a list under `items` is logged once as `ai_tool_path_names_unavailable` with the
-  error's class, status, and fixed reason only, and the call answers the path with
-  every hop described in words, not an error; an id is never written where a name goes.
-  A pathfind answer whose `paths` is not a list of lists is answered as cabling sent it,
-  with no read. A name is data inside the tool result, which the system prompt tells
-  the model to treat as untrusted data, as it does the seed. The tool's description
-  tells the model to call each hop by `device_name` or `device_description`, never by
-  `device_id`, and the assistant's base system prompt, in every combination of its
-  sections, tells it to call every device by its name (the seed's or a tool result's)
-  or by the words a result gives for a nameless one, and never to write a device id or
-  any other id in a reply. The other tools that hand the model a device id hand it
-  only ids of the reservation's own devices, which the seed names (AI-TOOL-11), or
-  carry the name beside the id themselves (`get_device`, `get_device_ports`, a
-  configuration version's `author_name`); section 13 lists the ids still handed over
-  without a name. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_find_path`, `_name_path_hops`, `_named_hop`, `_log_name_lookup_failure`, `HIDDEN_HOP_DESCRIPTION`, `UNNAMED_HOP_DESCRIPTION`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`, `DEVICE_BATCH_MAX_IDS`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_path_names.py` (`test_each_hop_is_named_for_exactly_the_callers_reach`, `test_a_named_hop_keeps_its_id_and_ports_and_a_hidden_hop_stays_redacted`, `test_a_failed_name_read_answers_the_path_without_names`, `test_an_item_without_a_usable_name_names_nothing`, `test_a_hop_marked_hidden_is_never_asked_about_even_with_an_id`, `test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about`, `test_the_tools_own_name_keys_replace_any_cabling_sent`, `test_an_answer_naming_an_id_the_read_did_not_ask_about_names_no_hop`, `test_nothing_to_name_reads_nothing_and_answers_as_cabling_sent`, `test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, `test_the_tool_description_asks_for_names_not_ids`, `test_every_assistant_prompt_asks_for_names_and_no_ids`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_path_script_names_each_hop_the_caller_may_read`); `tests/integration/test_ai_assistant_path_names.py` (`test_the_assistant_names_each_hop_the_asker_may_read_and_no_other`)
+  `device_description` are the tool's own: any that cabling's hop carried is dropped.
+  The read is not needed to answer the path, so it fails open, the way
+  `get_device_config_schema`'s published-schema read does (AI-TOOL-7): a transport
+  error (a timeout included), a non-2xx answer (a 503 from inventory's visibility
+  lookup included), a body that is not an object holding a list under `items`, or the
+  helper's own refusal (a `ValueError`, which the ids find_path sends never draw) is
+  logged once as `ai_tool_path_names_unavailable` with the error's class, status, and
+  fixed reason only, and the call answers the path with every hop described in words,
+  not an error; an id is never written where a name goes. A pathfind answer whose
+  `paths` is not a list of lists is answered as cabling sent it, with no read. A name
+  is data inside the tool result, which the system prompt tells the model to treat as
+  untrusted data, as it does the seed. The tool's description tells the model to call
+  each hop by `device_name` or `device_description`, not by `device_id` unless the
+  person asks for that id, and that a hidden hop has no id. The assistant's base
+  system prompt, in every combination of its sections, tells it to call every device
+  by its name (the seed's or a tool result's) or by the words a result gives for a
+  nameless one, and not to write an id (of a device, the reservation, a topology, a
+  user, a configuration version, a run, or a port's id; port names are names) in a
+  reply unless the person asks for that id, and then only the id they asked for,
+  beside the thing's name; a hidden hop has no id to give, so even then it is the
+  words. The other tools that hand the model a device id hand it ids of the
+  reservation's own devices, which the seed names (AI-TOOL-11), or carry the name
+  beside the id themselves (`get_device`, `get_device_ports`, a configuration
+  version's `author_name`), with one exception: `list_executions_for_reservation`
+  lists the runs execution recorded under the reservation (AI-TOOL-8), a regular
+  user's only on devices they may see (`device-configuration.md`, CFG-RUN-3), and the
+  wiring reconcile records its runs under the reservation on the switches it programs
+  (`provisioning-and-wiring.md`, WIRE-DRIVER-5), which are not the reservation's own
+  devices, so for an admin, or a regular user who may see such a switch, a run row
+  carries that switch's `device_id` with no name beside it. Section 13 lists the ids still handed over without a name. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_find_path`, `_name_path_hops`, `_named_hop`, `_log_name_lookup_failure`, `HIDDEN_HOP_DESCRIPTION`, `UNNAMED_HOP_DESCRIPTION`, `PATH_NAMES_TIMEOUT_SECONDS`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`, `DEVICE_BATCH_MAX_IDS`, `NOT_A_DEVICE_ID`, `TOO_MANY_DEVICE_IDS`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_path_names.py` (`test_each_hop_is_named_for_exactly_the_callers_reach`, `test_a_named_hop_keeps_its_id_and_ports_and_a_hidden_hop_stays_redacted`, `test_a_failed_name_read_answers_the_path_without_names`, `test_an_item_without_a_usable_name_names_nothing`, `test_a_hop_marked_hidden_is_never_asked_about_even_with_an_id`, `test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about`, `test_the_tools_own_name_keys_replace_any_cabling_sent`, `test_an_answer_naming_an_id_the_read_did_not_ask_about_names_no_hop`, `test_nothing_to_name_reads_nothing_and_answers_as_cabling_sent`, `test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, `test_the_tool_description_asks_for_names_not_ids`, `test_every_assistant_prompt_asks_for_names_and_an_id_only_when_asked`, `test_a_device_visible_on_one_path_and_hidden_on_another_is_named_only_where_visible`, `test_the_name_read_has_its_own_timeout`, `test_a_name_read_past_its_timeout_answers_the_path_without_names`, `test_a_name_read_the_helper_refuses_answers_the_path_without_names`); `services/ai-orchestrator/tests/test_fetch_devices_batch.py` (`test_more_than_the_cap_is_refused_before_any_request`, `test_the_cap_itself_is_one_request_within_the_stated_body_bound`, `test_an_id_that_is_not_a_uuid_is_refused_before_any_request`, `test_each_id_is_sent_in_its_canonical_form`, `test_no_ids_send_no_request`, `test_the_request_takes_the_callers_timeout_or_the_clients_default`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_path_script_names_each_hop_the_caller_may_read`); `tests/integration/test_ai_assistant_path_names.py` (`test_the_assistant_names_each_hop_the_asker_may_read_and_no_other`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are
@@ -2061,7 +2076,7 @@ preview (section 8.12), and the reservations sweep and Classify now route
   template names with summed counts (one fetch per distinct template); it never includes
   transcripts. The devices are read with one `POST /devices/batch` through
   `inventory_client.fetch_devices_batch`, the service's one batch read of devices
-  (AI-TOOL-16). A device or template is named by its name, `unknown` when it has
+  (AI-TOOL-16), which sends each id in its canonical form. A device or template is named by its name, `unknown` when it has
   none, never by its id (issue #2149). \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_preview_signals`, `_gather_topology_block_preview`, `_gather_dynamic_templates_block`, `_device_name`, `UNNAMED_DEVICE`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_preview_signals_include_purpose_topology_and_dynamic_templates`, `test_preview_uses_explicit_device_ids_without_topology`, `test_dynamic_templates_fetch_count_equals_distinct_templates`, `test_preview_signals_empty_when_nothing_supplied`)
@@ -2089,18 +2104,25 @@ preview (section 8.12), and the reservations sweep and Classify now route
   never reach it as names; it is logged at WARNING by the shared helper's fixed
   reason. \
   The preview's device batch read is malformed unless it is an object holding a list
-  under `items` (before issue #2149, a list body failed the preview). \
+  under `items` (before issue #2149, a list body failed the preview). The batch read's
+  own refusal, before any request, of a canvas or listed id that is not a UUID or of
+  more than 500 ids (a `ValueError`) leaves the devices signal out the same way, and
+  the preview answers with the rest. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_dropped`, `_TOLERATED_FETCH_ERRORS`, `_fetch_apply_jobs_summary_internal`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`)
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_a_canvas_the_batch_read_refuses_still_previews_without_the_topology`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`)
 - **AI-PURPOSE-8.** Per-device and per-template fetches run at most 8 at a time and keep
   input order. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_bounded_map`, `FANOUT_CONCURRENCY`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_internal_device_fanout_is_bounded_and_order_preserving`)
 - **AI-PURPOSE-9.** Transcripts are user and assistant text only (tool messages and tool
   blocks skipped), from the newest 200 rows across the reservation's conversations in
-  conversation then position order, trimmed from the front to 12000 characters. \
-  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_gather_transcripts_block`, `TRANSCRIPT_ROW_CAP`, `TRANSCRIPT_CHAR_BUDGET`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_transcripts_skip_tool_role_and_truncate_keeping_most_recent`, `test_bounded_transcript_read_matches_unbounded_reference`, `test_bounded_transcript_read_orders_by_conversation_not_bare_position`)
+  conversation then position order, trimmed from the front to 12000 characters. The end
+  pass reads the conversations of the reservation's owner: it reads every conversation
+  stored for the reservation, and only the owner can hold one, since a first turn
+  needs the owner-only reservation read (AI-CONV-1) and a later turn a conversation
+  the caller created (AI-CONV-4). \
+  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_gather_transcripts_block`, `TRANSCRIPT_ROW_CAP`, `TRANSCRIPT_CHAR_BUDGET`); `services/ai-orchestrator/app/services/reservation_context.py` (`gather_reservation_seed`); `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_transcripts_skip_tool_role_and_truncate_keeping_most_recent`, `test_bounded_transcript_read_matches_unbounded_reference`, `test_bounded_transcript_read_orders_by_conversation_not_bare_position`); `tests/integration/test_ai_assistant_tools.py` (`test_only_the_owner_holds_a_conversation_on_a_reservation`)
 - **AI-PURPOSE-10.** The model is asked to call `classify_purpose` (forced, or under
   auto where the endpoint refuses a forced choice, AI-PROV-21) with the sorted,
   de-duplicated categories as an enum; unknown categories are dropped, negatives clamped
@@ -2782,9 +2804,11 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
   issue #2149, which named the transit hops of `find_path` and the purpose job lines):
   the seed's reservation `id` and `topology_id`, which no tool takes (naming the
   topology would add a cabling read to the seed, AI-CONV-1), and an execution run's
-  `user_id` and `retried_by` (no route lets a regular user read another user's name)
-  and `driver_id`. The base system prompt tells the model never to write any id in a
-  reply.
+  `user_id` and `retried_by` (no route lets a regular user read another user's name),
+  `driver_id`, and, for a run the wiring reconcile recorded on a switch that is not
+  one of the reservation's own devices, `device_id` (AI-TOOL-16). The base system
+  prompt tells the model not to write an id in a reply unless the person asks for
+  that id.
 - A duplicate device-to-device edge in a proposal is refused although the canvas supports
   parallel cables (AI-GEN-12): issue #827 and the comment in `_validate_against_inventory`.
 - An infeasible proposal fails with 422 rather than being returned flagged or with an edge
