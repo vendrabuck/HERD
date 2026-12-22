@@ -1,1 +1,0 @@
-- Manual: The README and the manual's first page open with a plain-language description of HERD, for readers who are not in the computer industry.

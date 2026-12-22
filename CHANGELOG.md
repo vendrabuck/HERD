@@ -2,6 +2,104 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-21
+
+- 0.9.2 is a patch release on 0.9.1: fixes, one new read route and one new filter on the
+  reservations API, and tool and image updates. It adds no setting and no migration.
+- Names where ids were shown (#2141). A regular user reads device names, not the first 8
+  characters of an id, for their own dynamic instance devices and for switches shared
+  with their group: on the reservation dialog's Routes and Inventory tabs, the Wiring
+  tab's refusal notice, the calendar's rows, Edit devices, the end-time edit, the create
+  dialog, and the port conflict dialog. While a reservation is `PENDING_PROVISION` or
+  `ACTIVE`, the Inventory tab names the switch at the far end of each cable of its
+  devices for the owner, also a switch the owner cannot otherwise see; their device
+  visibility does not change. Where no name can be shown the page says `Loading name`,
+  `Unnamed device`, `Hidden device`, or `Unknown device`, never part of the id.
+- Admins act on any reservation (#2164). An admin or superadmin can edit, re-wire, and
+  release any user's reservation, in the statuses and through the screens its owner
+  uses; an admin could already cancel one. Devices an admin adds to another user's
+  reservation, through Edit Resources or a live-edit draft, must be devices the owner can
+  see, unless the owner is an active admin or superadmin. When an admin's edit or
+  early release sends a notification, it goes to the owner, not the admin. The
+  long-running declaration and the AI
+  Assistant stay the owner's.
+- The front page. The README and the manual's first page open with a plain-language
+  description of HERD. 0.9.2 has no manual page of its own; the manual's header still
+  names Release 0.9.0.
+- Tool and image pins (#2144, #2146, #2147, #2148, #2166). The service images take uv
+  0.14.0, the frontend image builds on node 22.24.0 and serves from nginx 1.30.9, and the
+  Python lock moves fastapi to 0.168.2 and uvicorn to 0.58.0; the other package moves are
+  listed under Delivery detail. The Python, Postgres, NATS, Traefik, and socket-proxy
+  image pins are unchanged.
+
+### Upgrading from 0.9.1
+
+Upgrade with `git pull`, then `make prod` (`make up` on a development stack). No
+service's schema changes in 0.9.2, so there is no migration to run, whatever
+`DB_MIGRATE_ON_START` says. `.env.example`, the compose files, and the Makefile are as in
+0.9.1.
+
+1. Run `git pull`, then `make prod`. It rebuilds the images, which take the new uv, node,
+   and nginx images and the moved Python and web packages, and recreates the containers
+   whose image changed. Do not use `make restart`: it runs `docker compose restart`,
+   which rebuilds no image, so a stack started with `make prod` keeps its 0.9.1 images.
+2. API clients and webhook receivers. `PATCH /api/reservations/{id}` and
+   `PUT /api/reservations/{id}/release` now answer an admin or superadmin on another
+   user's reservation, where they answered 404; so does
+   `PUT /api/v1/reservations/{id}/release` for an API token with role admin or
+   superadmin. A regular user who does not own the reservation gets what 0.9.1 gave
+   them (404, or the 403 for a device in a PATCH body they cannot see), and
+   `GET /api/reservations/{id}` still answers only the owner, every role included. An
+   admin's PATCH that adds devices to another user's reservation, and an admin's
+   `PUT /api/reservations/{id}/fork/canvas` draft that names a device not on it, answer
+   403 when the owner cannot see one of those devices and 503 when the owner's role or
+   device access cannot be read; neither changes anything. The `reservation.updated`
+   event and an early release's `reservation.completed` event carry the reservation's
+   owner as `user_id`, also when an admin acted, and webhook subscribers receive that
+   body; the reservation's `modified_by` names who acted. `GET /api/reservations/` takes
+   `id`, repeated, at most 100; more, or an id that is not a UUID, is 422. The new
+   `GET /api/reservations/{id}/devices/{device_id}/cable-peer-names` answers the owner or
+   an admin; anyone else, and an unknown id, gets 404 `Reservation not found`, and a
+   device the reservation does not hold 404 `Device not in this reservation`. Outside
+   `PENDING_PROVISION` and `ACTIVE` it answers 200 with no peers, and a failed read of
+   cabling or inventory is 503.
+3. Rolling or split upgrades only (services recreated one at a time; `make prod` needs
+   none of this). Upgrade the web app with or after reservations. While reservations is
+   still on 0.9.1, the 0.9.2 web app shows an admin Edit Resources, the Schedule tab's
+   edits, and Release on another user's reservation and the server answers them 404;
+   reservations 0.9.1 does not read the `id` filter, so the page's admin lookup of one
+   reservation finds another user's only when it happens to be the first row of the whole
+   list; and the Inventory tab cannot read
+   the far-end switch names, since reservations 0.9.1 has no such route. With
+   reservations on 0.9.2 and the web app on 0.9.1, the pages show an admin no new
+   controls, while the API already admits an admin.
+
+#### Downgrading to 0.9.1
+
+A downgrade to 0.9.1 has not been tested end to end. 0.9.2 changes no schema, so the
+services can be recreated on the 0.9.1 images with no database step. A reservation an
+admin edited or released stays as it was left, with the admin in `modified_by`.
+
+### Delivery detail
+
+- Fixed: An admin or superadmin can now edit any user's reservation as its owner can, in the same statuses and through the same screens (#2164): Edit Resources and the Schedule tab's end time and purpose (`PATCH /api/reservations/{id}`, which answered them 404 on another user's reservation), Release on a row, in the dialog, and in the bulk bar (`PUT /api/reservations/{id}/release`, likewise), and Edit topology and View as-built in the dialog, with Commit and Restore in the live-edit editor, which the fork routes already allowed but the page hid. A regular user who does not own a reservation still gets 404 on every one of these routes and sees no control. The long-running declaration and the AI Assistant stay the owner's.
+- Fixed: An edit or early release by an admin leaves the reservation its owner's: the row's `modified_by` names the admin, and the `reservation.updated` and `reservation.completed` events carry the owner as `user_id`, so a notification about it goes to the owner, not the admin (#2164). An owner's own edit and release send the same events as before.
+- Changed: `GET /api/reservations/{id}` still answers only the owner, every role included (RES-VIEW-2). The reservation dialog reads another user's reservation for an admin through the all-reservations list with the new exact `id` filter, and sends no by-id read for it; the live-edit editor, which knows only the id, reads by id and, on a 404, through the same lookup. The dialog now refreshes an admin's view while it is in flight, as it does the owner's (RES-VIEW-4, TOPO-UIFORK-11). The editor's refusal for anyone else now reads `Only the reservation's owner or an admin can commit from this editor` (#2164).
+- Added: `GET /api/reservations/` takes `id`, repeated, at most 100: only the reservations with exactly those ids, within what the caller may list (`all=true` stays admin only). More than 100, or an id that is not a UUID, is 422. The page's admin lookups of one reservation (the reservation dialog, the live-edit editor, and the reservations named in a Connections sharing refusal) read through it (RES-LIST-16, #2164).
+- Fixed: An admin or superadmin who adds devices to another user's reservation may add only devices that user can see. The owner's role is read from auth first: an owner who is an active admin or superadmin sees every device, so nothing is judged. For any other owner, a device outside their visibility is refused with 403 `The reservation's owner does not have access to one or more of the devices being added`. When the owner's role or device access cannot be read the edit is refused with 503 and nothing changes. Devices already on the reservation are not judged again, and an admin's own reservation is unaffected (RES-PATCH-7, #2164).
+- Fixed: The same rule covers the draft an admin or superadmin edits in the live-edit editor for another user's reservation (`PUT /api/reservations/{id}/fork/canvas`, the autosave): a device on the draft that is not already on the reservation and that the owner cannot see is refused with the same 403, a role or device access that cannot be read is the same 503, and the draft is not stored. On the 403 the live-edit bar shows the refusal and says to remove the devices the owner cannot see (RES-FORK-4, TOPO-UIFORK-11, #2164).
+- Manual: The Reservations and Live editing pages say that an admin may edit, release, and re-wire any user's reservation, that an admin adds to another user's reservation only devices that user can see, and that the owner is told (#2164).
+- Build: The service images take uv from the `ghcr.io/astral-sh/uv` image 0.14.0 (0.13.15 before) and the workflows install the same uv; the frontend image builds on node 22.24.0 (22.23.5 before) and serves from nginx 1.30.9 (1.30.8 before). (#2148)
+- Fixed: A regular user reads device names, not the first 8 characters of an id, for their own dynamic instance devices and for switches shared with their group, on the reservation dialog's Routes tab, Inventory tab, and the Wiring tab's refusal notice, on the calendar's rows, and in Edit devices, the end-time edit, the create dialog, and the port conflict dialog (the dialog's Devices list and Activity table already named them, issue #2075). These places, the dialog's Devices list included, take their names from one shared source, the device list completed by one batch read for the ids it lacks; the Inventory tab's row titles come from each device's own read, which answers every device the caller may read (RES-VIEW-5, RES-VIEW-8, RES-CONFLICT-8, RES-FORK-22, TOPO-UIFORK-13, issue #2141).
+- Added: `GET /api/reservations/{id}/devices/{device_id}/cable-peer-names` answers the reservation's owner or an admin the names, and only the names, of the switches at the far ends of one of the reservation's devices' cables, while the reservation is `PENDING_PROVISION` or `ACTIVE`; in any other status it answers no names, and a far end that is not a switch is never named by it. The Inventory tab's `Connected To` column asks it only for the owner or an admin and only in those two statuses, at most once per expanded row, so a regular user reads the name of the switch at the far end of their device's cable even when they cannot otherwise see that switch; it is plain text, not a link, and their device visibility does not change (RES-VIEW-9, RES-VIEW-8, issue #2141).
+- Fixed: Where a device name cannot be shown, these places say so in words, never with part of the id: `Loading name` while it is read, `Unnamed device` for a device whose name is empty, `Hidden device` for a device a regular user cannot see, and `Unknown device` for an admin's deleted device or a failed read. The calendar waits for these names before it draws its rows, so the rows are drawn once in their final order, also on a new week or filter (RES-CAL-6, issue #2141).
+- Manual: The Reservations page says how the dialog and the calendar name devices, the far end of a cable on the Inventory tab, and what the words mean; the live-editing page lists the conflict dialog's words (issue #2141).
+- Build: `uv.lock` moves fastapi to 0.168.2, uvicorn to 0.58.0, anthropic to 2.22.0, openai to 3.72.0, python-multipart to 0.0.36, and urllib3 to 2.8.1, and the development tools ruff to 0.17.8, selenium to 4.55.0, and playwright to 1.66.0; every service's pyproject now asks for `fastapi>=0.168.2` and, where it lists uvicorn, `uvicorn[standard]>=0.58.0` (#2146, #2147). The web app's packages move to @tanstack/react-query 5.108.8, @tanstack/react-query-devtools 5.108.8, @xyflow/react 13.1.0, lucide-react 1.94.0, react-router-dom 7.18.8, and react-window 2.5.6, its build to vite 8.4.4 with rolldown 1.5.1, and its development tools to eslint 10.17.0, typescript-eslint 8.76.0, @testing-library/user-event 14.6.15, @types/node 22.20.8, @types/react 19.3.4, and jsdom 31.2.0 (#2166).
+- CI: the CodeQL workflow runs `github/codeql-action` 4.39.7 (4.39.6 before) (#2144).
+- CI: the issue triage workflow groups a run started by an issue event by the issue's number as well as the event's name, so a newer run cancels an older one only for the same issue and a burst that labels several issues ends in one finished run per issue instead of one run and a column of cancelled ones; a run started by a `label` event, the schedule, or `workflow_dispatch` keeps one group per event name, the issue's number is the only event field the file reads besides the event's name, and only in the concurrency group; because each run still lists the whole tracker, a run can now go red on another issue that is half labelled when it lists, which that issue's own run judges again a minute after its last change.
+- Tests: `tests/unit/test_issue_triage_wiring.py` pins the new group, `cancel-in-progress: true`, no job-level `concurrency`, exactly one job, and the minute's wait before an event-started run lists the issues, with at least two minutes of the job's timeout left after it and no step-level timeout; it refuses the issue's number anywhere but the concurrency group, any `${{ }}` expression in a `run:` line, and an event field or secret named in another letter case.
+- Manual: The README and the manual's first page open with a plain-language description of HERD, for readers who are not in the computer industry.
+
 ## [0.9.1] - 2026-12-20
 
 - 0.9.1 is a patch release on 0.9.0: fixes, one new notification, and one new filter on

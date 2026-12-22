@@ -1,6 +1,6 @@
 [project]
 name = "herd-notifications"
-version = "0.10.0.dev0"
+version = "0.9.2"
 description = "HERD Notifications Service"
 requires-python = ">=3.12"
 dependencies = [
