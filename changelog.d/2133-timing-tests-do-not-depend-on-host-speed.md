@@ -1,0 +1,3 @@
+- Tests: The cabling test of a 1,000-link fork no longer bounds seconds, which a slow CI runner missed three times: which thread chose each path and heartbeats of the event loop show that the work runs off the loop, and CPU-time growth and a count of the work show that placing and keeping links is linear in their number (issue #2133).
+- Tests: The inventory test that a config version's activity event holds nothing the writer submitted compares the whole payload with the contract's, so a random id that happens to hold the submitted VLAN's digits no longer fails it (issue #2131).
+- Docs: `docs/specs/TESTING.md` states when a test may bound wall-clock seconds, and with how much room.
