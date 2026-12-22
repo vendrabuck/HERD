@@ -1,5 +1,5 @@
 """Postgres-live proof that the removal of a deleted device's health row holds under
-concurrent writers (issue #2134, OPS-POLL-15).
+concurrent writers (issue #2134, OPS-POLL-15, OPS-POLL-16).
 
 Invariant: whatever writer meets the removal, a row of a deleted device is gone after a
 later tick, a row of a device that exists is never removed, and no writer raises. The
@@ -19,7 +19,10 @@ name of its own engine:
   - two ticks at once over the same rows, some registered and some not, remove each row
     of a deleted device exactly once, and keep every row of a device that exists;
   - removals of several devices against tier updates of the same devices in the opposite
-    order never deadlock.
+    order never deadlock;
+  - the refresh statement that makes far-off rows due never waits for a booking's row
+    lock: it passes over the locked row, takes the others, and takes that row at the next
+    refresh, and a row a booking pulled closer meanwhile keeps the booking's schedule.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema
 of its own, created and committed for the test and dropped after, whose tables are built
@@ -51,6 +54,7 @@ from app.services.health_scheduler import (
     CLAIM_WINDOW,
     TIER_IDLE,
     TIER_IN_USE,
+    _make_unregistered_rows_due,
     _remove_rows_of_absent_devices,
     apply_tier_transition,
     fire_poll,
@@ -75,6 +79,9 @@ def _fail_when_pg_live_cannot_run():
 
 EXECUTION_SCHEMA = "execution"
 WAIT_SECONDS = 5.0
+# Not CLAIM_WINDOW, which equals the default period: a removal guarded on the wrong one
+# of the two must fail here.
+REFRESH = timedelta(seconds=120)
 
 
 def _engine(schema: str, application_name: str = "herd_health_row"):
@@ -181,6 +188,10 @@ async def ledger(monkeypatch):
         monkeypatch.setattr(health_scheduler, "devices_absent_from_inventory", _absent)
         monkeypatch.setattr(health_scheduler, "fetch_device", _fetch_device)
         monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", AsyncMock())
+        assert REFRESH != CLAIM_WINDOW
+        monkeypatch.setattr(
+            settings, "health_poll_registry_refresh_seconds", int(REFRESH.total_seconds())
+        )
         monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", 0)
         monkeypatch.setattr(settings, "health_poll_batch_size", 50)
         monkeypatch.setattr(settings, "health_poll_max_concurrency", 4)
@@ -356,3 +367,52 @@ async def test_removals_and_bookings_of_the_same_devices_never_deadlock(ledger):
             before = len(await ledger.own())
             await ledger.tick()
             assert len(await ledger.own()) < before
+
+
+async def test_a_refresh_never_waits_for_a_bookings_row_lock(ledger):
+    """A booking has updated one far-off row and not committed, and will update a second
+    one after the refresh, as one multi-row tier update does. The refresh finishes while
+    the first lock is held, so the two can never wait for each other: it leaves the
+    locked row, makes the other due, and takes the locked one at the next refresh."""
+    now = datetime.now(timezone.utc)
+    day = now + timedelta(days=1)
+    locked, free = await ledger.add(next_poll_at=day), await ledger.add(next_poll_at=day)
+    async with _Writer(ledger) as refresher, ledger.sf() as booking:
+        await booking.execute(_update_row(locked, poll_tier=TIER_IN_USE))
+        async with refresher.sf() as s:
+            await asyncio.wait_for(
+                _make_unregistered_rows_due(s, ledger.foreign.keys(), now), WAIT_SECONDS / 2
+            )
+        await booking.execute(_update_row(free, poll_tier=TIER_IN_USE))
+        await booking.commit()
+        rows = await ledger.own()
+        assert [rows[d][1:3] for d in (locked, free)] == [(TIER_IN_USE, day), (TIER_IN_USE, now)]
+        async with refresher.sf() as s:
+            await _make_unregistered_rows_due(s, ledger.foreign.keys(), now)
+    assert (await ledger.own())[locked][1:3] == (TIER_IN_USE, now)
+    await ledger.tick()
+    assert await ledger.own() == {}
+
+
+async def test_a_row_a_booking_pulled_closer_during_the_refresh_keeps_that_schedule(ledger):
+    """The booking commits between the refresh's read of the far-off rows and its lock
+    on them: the row is no longer over one refresh ahead, so it is not taken."""
+    now = datetime.now(timezone.utc)
+    pulled = now + timedelta(seconds=60)
+    device_id = await ledger.add(next_poll_at=now + timedelta(days=1))
+    async with ledger.sf() as refresh:
+        real_execute, statements = refresh.execute, []
+
+        async def _booking_after_the_first_read(statement, *args, **kwargs):
+            result = await real_execute(statement, *args, **kwargs)
+            statements.append(statement)
+            if len(statements) == 1:
+                async with ledger.sf() as booking:
+                    await booking.execute(_update_row(device_id, next_poll_at=pulled))
+                    await booking.commit()
+            return result
+
+        refresh.execute = _booking_after_the_first_read
+        await _make_unregistered_rows_due(refresh, ledger.foreign.keys(), now)
+    assert len(statements) == 3
+    assert (await ledger.own())[device_id][2] == pulled

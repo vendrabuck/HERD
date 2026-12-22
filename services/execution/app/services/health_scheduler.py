@@ -41,7 +41,10 @@ A row does not outlive its device (issue #2134): when a row comes due and invent
 says the device does not exist (`device_absence.devices_absent_from_inventory`), the
 row is removed by one statement guarded on the claim. That covers a device still in
 the cached registry (its device read answers 404) and one that is not, which is how
-most deleted devices are met, since the registry drops them on its next refresh.
+most deleted devices are met, since the registry drops them on its next refresh. That
+refresh makes due every row outside the registry that is more than one refresh away
+(`_make_unregistered_rows_due`), so the wait does not depend on the poll interval or
+the backoff the device had.
 
 This module never raises out of the loop; a poll that crashes is
 logged and the row resweeps on the next tick.
@@ -92,6 +95,9 @@ SYSTEM_POLL_USER_ID = uuid.UUID(int=0)
 # forward by this much before firing. If the poll crashes, the row
 # becomes due again after the window expires.
 CLAIM_WINDOW = timedelta(minutes=5)
+
+# Rows one transaction of `_make_unregistered_rows_due` takes.
+MAKE_DUE_CHUNK = 500
 
 
 def _default_executor_cap() -> int:
@@ -194,11 +200,14 @@ async def _refresh_registry_if_due(
     now: datetime,
     db: AsyncSession,
 ) -> None:
-    """Refresh the cached registry on the configured cadence + seed missing rows.
+    """Refresh the cached registry on the configured cadence, seed missing rows, and
+    make due the far-off rows of devices the registry does not list.
 
     Updates _registry in place. Any device newly present in the registry
     without a device_health_status row gets a stub inserted with
-    last_status='UNKNOWN' and next_poll_at=now, so it polls on the next tick.
+    last_status='UNKNOWN' and next_poll_at=now, so it polls on the next tick. The
+    rows of devices outside the registry are `_make_unregistered_rows_due`'s. A failed
+    fetch changes no row.
     """
     global _registry_last_refresh
     refresh_seconds = settings.health_poll_registry_refresh_seconds
@@ -214,6 +223,7 @@ async def _refresh_registry_if_due(
     _registry.update(fetched)
     _registry_last_refresh = now
     await _seed_missing_status_rows(db, fetched.keys(), now)
+    await _make_unregistered_rows_due(db, fetched.keys(), now)
 
 
 async def _seed_missing_status_rows(
@@ -250,6 +260,47 @@ async def _seed_missing_status_rows(
         except Exception:
             await db.rollback()
             logger.exception("seed_missing_status_rows: failed for %s", did)
+
+
+async def _make_unregistered_rows_due(db: AsyncSession, registered, now: datetime) -> None:
+    """Make due now each row outside the registry that is over one refresh away (OPS-POLL-16).
+
+    Such a row was normally scheduled while its device was polled; the device was
+    deleted since, or has no interval any more. The tick asks inventory which
+    (OPS-POLL-4), and keeps an existing device's row one refresh away from then on, so a
+    row is made due here once and not again at every refresh.
+
+    SKIP LOCKED: this transaction never waits for a row lock, so it cannot deadlock
+    with a tier transition that updates several rows at once. A row it skips, and every
+    row left by a failure, is taken at the next refresh. Never raises: on a failure the
+    caller closes the session, which rolls back.
+    """
+    horizon = now + timedelta(seconds=settings.health_poll_registry_refresh_seconds)
+    far_off = DeviceHealthStatus.next_poll_at > horizon
+    try:
+        found = await db.execute(select(DeviceHealthStatus.device_id).where(far_off))
+        ids = [d for d in found.scalars() if d not in registered]
+        for start in range(0, len(ids), MAKE_DUE_CHUNK):
+            taken = await db.execute(
+                select(DeviceHealthStatus.device_id)
+                .where(DeviceHealthStatus.device_id.in_(ids[start : start + MAKE_DUE_CHUNK]))
+                .where(far_off)
+                .with_for_update(skip_locked=True)
+            )
+            await db.execute(
+                update(DeviceHealthStatus)
+                .where(DeviceHealthStatus.device_id.in_(taken.scalars().all()))
+                .values(next_poll_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.error(
+            "health_rows_not_made_due: rows outside the registry keep their schedule "
+            "until the next refresh (%s)",
+            type(exc).__name__,
+            extra={"action": "health_rows_not_made_due", "error_class": type(exc).__name__},
+        )
 
 
 # --- Template cache: fleet-scale polls of devices sharing a template
@@ -367,19 +418,33 @@ async def _remove_rows_of_absent_devices(
     after the claim window, or a booking that pulled the poll earlier), so it is left
     to that schedule, whose poll asks again. One statement and one commit per device:
     holding one row lock at a time, a removal cannot deadlock with a tier transition
-    that updates several rows at once.
+    that updates several rows at once. A removal that fails is logged and stops neither
+    the others nor the tick; its row comes due again at `claimed_until`.
     """
     for device_id in device_ids:
-        async with session_factory() as db:
-            result = await db.execute(
-                delete(DeviceHealthStatus)
-                .where(
-                    DeviceHealthStatus.device_id == device_id,
-                    DeviceHealthStatus.next_poll_at == claimed_until,
+        try:
+            async with session_factory() as db:
+                result = await db.execute(
+                    delete(DeviceHealthStatus)
+                    .where(
+                        DeviceHealthStatus.device_id == device_id,
+                        DeviceHealthStatus.next_poll_at == claimed_until,
+                    )
+                    .execution_options(synchronize_session=False)
                 )
-                .execution_options(synchronize_session=False)
+                await db.commit()
+        except Exception as exc:
+            logger.error(
+                "health_row_removal_failed: device %s (%s)",
+                device_id,
+                type(exc).__name__,
+                extra={
+                    "action": "health_row_removal_failed",
+                    "device_id": str(device_id),
+                    "error_class": type(exc).__name__,
+                },
             )
-            await db.commit()
+            continue
         if result.rowcount:
             logger.info(
                 "health_row_removed: device %s does not exist in inventory",
@@ -684,9 +749,9 @@ async def fire_poll(
         # Locked, so a peer cannot remove the row between this read and the commit.
         row = await status_session.get(DeviceHealthStatus, device_id, with_for_update=True)
         if row is None:
-            # A claimed row can only be gone because a peer removed it for a device
-            # that does not exist (this poll outlived its claim window). Writing it
-            # again would bring the deleted device back into the list.
+            # A claimed row is expected to be gone only when a peer removed it for a
+            # device that does not exist (this poll outlived its claim window). Writing
+            # it again would bring the deleted device back into the list.
             logger.info(
                 "health_poll_row_gone: device %s has no health row; nothing written",
                 device_id,

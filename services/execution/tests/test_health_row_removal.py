@@ -1,11 +1,15 @@
 """A health row does not outlive its device (issue #2134, OPS-POLL-4, OPS-POLL-7,
-OPS-POLL-8, OPS-POLL-15).
+OPS-POLL-8, OPS-POLL-14, OPS-POLL-15, OPS-POLL-16).
 
 Each test runs the real tick (`run_tick`) with inventory answered at the HTTP level, so
 every row of the answer table goes through the production reads: the single device read
 (`GET /devices/{device_id}/internal`) and the batch read that says which devices exist
 (`POST /internal/devices/batch`). Another device's row, not due, sits in the table
 throughout and must come out as it went in.
+
+The registry refresh period is set to a value other than `CLAIM_WINDOW`, which equals
+the default period: a removal guarded on the wrong one of the two would pass every test
+at the defaults and remove nothing on an installation with another period.
 """
 
 import asyncio
@@ -34,7 +38,8 @@ from app.services.health_scheduler import (
     run_tick,
 )
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.sql.dml import Delete, Update
 
 from tests._driver_audit import record_extras
 
@@ -51,6 +56,11 @@ BODY_TEXT = "UPSTREAM-BODY-TEXT"
 OTHER_DEVICE = uuid.uuid4()
 OTHER_NEXT_POLL = datetime(2099, 1, 1, tzinfo=timezone.utc)
 DEVICE_NOT_FOUND = httpx.Response(404, json={"detail": "Device not found"})
+REFRESH = timedelta(seconds=120)
+TICK = timedelta(seconds=30)
+DAY_SECONDS = 86400
+# The `inventory` fixture replaces it; the registry refresh tests put it back.
+_real_refresh = health_scheduler._refresh_registry_if_due
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -60,7 +70,8 @@ def _as_utc(value: datetime) -> datetime:
 class Inventory:
     """Inventory at the HTTP level. `device` and `batch` are each a response, an
     exception to raise, or a callable of the request; `batch` None answers truthfully
-    from `existing`."""
+    from `existing`. `intervals` is the registry's answer (`GET /devices/health-config`),
+    None for a registry read that fails."""
 
     def __init__(self):
         self.device = DEVICE_NOT_FOUND
@@ -68,6 +79,7 @@ class Inventory:
         self.existing: set[uuid.UUID] = {OTHER_DEVICE}
         self.device_reads: list[str] = []
         self.batches: list[list[str]] = []
+        self.intervals: dict[uuid.UUID, int] | None = {OTHER_DEVICE: DAY_SECONDS}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["x-internal-token"] == TOKEN
@@ -79,6 +91,16 @@ class Inventory:
             answer = self.batch
             if answer is None:
                 return httpx.Response(200, json=[_entry(d) for d in asked if self._has(d)])
+        elif request.url.path == "/devices/health-config":
+            if self.intervals is None:
+                return httpx.Response(503, json={"detail": BODY_TEXT})
+            return httpx.Response(
+                200,
+                json=[
+                    {"device_id": str(d), "resolved_interval_seconds": seconds}
+                    for d, seconds in self.intervals.items()
+                ],
+            )
         elif request.url.path.startswith("/devices/"):
             assert request.method == "GET"
             self.device_reads.append(request.url.path)
@@ -102,6 +124,14 @@ def _entry(device_id) -> dict:
         "connection_type": "Management Port Only",
         "status": "AVAILABLE",
     }
+
+
+@pytest.fixture(autouse=True)
+def refresh_period(monkeypatch):
+    assert REFRESH != CLAIM_WINDOW
+    monkeypatch.setattr(
+        settings, "health_poll_registry_refresh_seconds", int(REFRESH.total_seconds())
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -133,6 +163,7 @@ async def setup_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
     health_scheduler._registry.clear()
+    health_scheduler._registry_last_refresh = None
 
 
 @pytest.fixture
@@ -253,9 +284,29 @@ async def test_one_tick_asks_once_for_every_row_that_left_the_registry(inventory
     assert sorted(asked) == sorted(str(d) for d in [*gone, kept])
     assert [await _row(d) for d in gone] == [None, None]
     row = await _row(kept)
-    refresh = timedelta(seconds=settings.health_poll_registry_refresh_seconds)
-    assert before + refresh <= _as_utc(row.next_poll_at) <= datetime.now(timezone.utc) + refresh
+    assert before + REFRESH <= _as_utc(row.next_poll_at) <= datetime.now(timezone.utc) + REFRESH
     assert (row.last_status, row.consecutive_failures, row.last_polled_at) == ("HEALTHY", 0, None)
+
+
+async def test_a_tick_polls_the_registered_row_beside_the_unregistered_ones(inventory):
+    """One tick, a due row of each kind: the deferral and the removal are the
+    unregistered rows' alone, and the registered device is still polled."""
+    polled = await _due_row(registered=True)
+    deferred, gone = [await _due_row(registered=False) for _ in range(2)]
+    inventory.existing |= {polled, deferred}
+    before = datetime.now(timezone.utc)
+
+    stats = await run_tick(TestSessionLocal, client=None)
+
+    assert stats == {"rows_due": 3, "rows_claimed": 1, "polls_fired": 1, "polls_deferred": 0}
+    assert inventory.device_reads == [f"/devices/{polled}/internal"]
+    row = await _row(polled)
+    assert (row.last_status, row.consecutive_failures) == ("UNREACHABLE", 1)
+    assert _as_utc(row.last_polled_at) >= before
+    row = await _row(deferred)
+    assert (row.last_status, row.last_polled_at) == ("HEALTHY", None)
+    assert _as_utc(row.next_poll_at) >= before + REFRESH
+    assert await _row(gone) is None
 
 
 async def test_a_tick_with_no_absent_device_asks_nothing(inventory):
@@ -437,28 +488,54 @@ async def test_a_booking_event_after_the_removal_leaves_a_row_the_next_tick_remo
     assert await _row(device_id) is None
 
 
-async def test_a_removal_that_fails_does_not_stop_the_tick(inventory, monkeypatch, caplog):
-    """The removal under a poll's claim is inside the per-poll catch (OPS-POLL-14): the
-    other due device is still polled, and the row comes due again after the window."""
-    first, second = await _due_row(registered=True), await _due_row(registered=True)
-    real = health_scheduler._remove_rows_of_absent_devices
-    calls = []
+class _FailingOnce:
+    """A session factory whose first statement of type `kind` raises, as a database
+    that refuses it would; every other statement runs."""
 
-    async def _first_call_fails(session_factory, device_ids, claimed_until):
-        calls.append(list(device_ids))
-        if len(calls) == 1:
-            raise RuntimeError("database went away")
-        await real(session_factory, device_ids, claimed_until)
+    def __init__(self, kind):
+        self.failed = False
 
-    monkeypatch.setattr(health_scheduler, "_remove_rows_of_absent_devices", _first_call_fails)
+        class _Session(AsyncSession):
+            async def execute(session, statement, *args, **kwargs):
+                if isinstance(statement, kind) and not self.failed:
+                    self.failed = True
+                    raise RuntimeError(BODY_TEXT)
+                return await super().execute(statement, *args, **kwargs)
+
+        self._factory = async_sessionmaker(engine, expire_on_commit=False, class_=_Session)
+
+    def __call__(self):
+        return self._factory()
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "left_the_registry"])
+async def test_a_removal_that_fails_does_not_stop_the_tick(inventory, caplog, registered):
+    """Both paths (OPS-POLL-14): the other deleted device's row still goes, the
+    registered device is still polled, and the row whose removal failed comes due again
+    at the time its claim gave it. The log line names the device and the exception
+    class, never the exception's text."""
+    gone = [await _due_row(registered=registered) for _ in range(2)]
+    polled = await _due_row(registered=True)
+    inventory.existing.add(polled)
     started = datetime.now(timezone.utc)
-    await run_tick(TestSessionLocal, client=None)
 
-    assert sorted(calls) == sorted([[first], [second]])
-    kept, removed = calls[0][0], calls[1][0]
-    assert await _row(removed) is None
-    assert _as_utc((await _row(kept)).next_poll_at) >= started + CLAIM_WINDOW
-    assert any("fire_poll crashed" in r.getMessage() for r in caplog.records)
+    factory = _FailingOnce(Delete)
+    await run_tick(factory, client=None)
+
+    assert factory.failed
+    (kept,) = [d for d in gone if await _row(d) is not None]
+    claim = CLAIM_WINDOW if registered else REFRESH
+    kept_until = _as_utc((await _row(kept)).next_poll_at)
+    assert started + claim <= kept_until <= datetime.now(timezone.utc) + claim
+    assert (await _row(polled)).last_polled_at is not None
+    (record,) = _actions(caplog, "health_row_removal_failed")
+    assert record.levelno == logging.ERROR
+    assert record_extras(record) == {
+        "action": "health_row_removal_failed",
+        "device_id": str(kept),
+        "error_class": "RuntimeError",
+    }
+    assert BODY_TEXT not in caplog.text
 
 
 async def test_a_poll_that_ends_after_its_row_was_removed_writes_nothing(
@@ -480,6 +557,192 @@ async def test_a_poll_that_ends_after_its_row_was_removed_writes_nothing(
         "action": "health_poll_row_gone",
         "device_id": str(device_id),
     }
+
+
+# --- The registry refresh makes far-off rows outside the registry due (OPS-POLL-16) ---
+
+
+class _Clock(datetime):
+    """The scheduler's clock, moved by the test."""
+
+    current: datetime
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    _Clock.current = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(health_scheduler, "datetime", _Clock)
+    return _Clock
+
+
+@pytest.fixture
+def registry(inventory, clock, monkeypatch):
+    """`inventory` with the real registry refresh, on the test's clock."""
+    monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", _real_refresh)
+    return inventory
+
+
+async def _tick(session_factory=TestSessionLocal) -> dict:
+    async with httpx.AsyncClient() as client:
+        return await run_tick(session_factory, client)
+
+
+async def _row_at(next_poll_at: datetime, **values) -> uuid.UUID:
+    device_id = uuid.uuid4()
+    async with TestSessionLocal() as db:
+        db.add(DeviceHealthStatus(device_id=device_id, next_poll_at=next_poll_at, **values))
+        await db.commit()
+    return device_id
+
+
+async def test_a_refresh_takes_the_far_off_rows_outside_the_registry_and_no_other(registry, clock):
+    """One refresh over a row of each kind, each a day ahead unless it says otherwise.
+    A deleted device's row goes in the refresh's own tick. An existing device outside
+    the registry (its interval was cleared) keeps its row, now one refresh ahead. A row
+    outside the registry at most one refresh ahead, the exact instant included, keeps
+    its schedule: such a device is asked about at every refresh already. A registered
+    device's row keeps its schedule too."""
+    start = clock.current
+    day = start + timedelta(days=1)
+    gone = await _row_at(day)
+    cleared = await _row_at(day, last_status="DEGRADED", consecutive_failures=2)
+    near = await _row_at(start + REFRESH)
+    registered = await _row_at(day)
+    registry.existing |= {cleared, near, registered}
+    registry.intervals[registered] = DAY_SECONDS
+
+    await _tick()
+
+    (asked,) = registry.batches
+    assert sorted(asked) == sorted([str(gone), str(cleared)])
+    assert await _row(gone) is None
+    row = await _row(cleared)
+    assert _as_utc(row.next_poll_at) == start + REFRESH
+    assert (row.last_status, row.consecutive_failures, row.last_polled_at) == ("DEGRADED", 2, None)
+    assert _as_utc((await _row(near)).next_poll_at) == start + REFRESH
+    assert _as_utc((await _row(registered)).next_poll_at) == day
+    assert registry.device_reads == []
+
+
+@pytest.mark.parametrize("refresh", ["failed", "not_due"])
+async def test_without_a_successful_refresh_no_row_is_made_due(registry, clock, refresh):
+    """A registry that could not be read says nothing about which devices left it, and
+    between two refreshes the cached one is not judged again."""
+    day = clock.current + timedelta(days=1)
+    if refresh == "failed":
+        registry.intervals = None
+    else:
+        await _tick()
+        clock.current += REFRESH - timedelta(seconds=1)
+    device_id = await _row_at(day)
+
+    await _tick()
+
+    assert _as_utc((await _row(device_id)).next_poll_at) == day
+    assert registry.batches == []
+
+
+async def test_a_failure_to_make_rows_due_stops_neither_the_refresh_nor_the_tick(
+    registry, clock, caplog
+):
+    """The registry is the new one, a new device's row is seeded and polled in the same
+    tick, one line names the exception class only, and the next refresh takes the row."""
+    day = clock.current + timedelta(days=1)
+    gone = await _row_at(day)
+    added = uuid.uuid4()
+    registry.intervals[added] = DAY_SECONDS
+    registry.device = httpx.Response(503)
+
+    factory = _FailingOnce(Update)
+    stats = await _tick(factory)
+
+    assert factory.failed
+    assert stats["polls_fired"] == 1
+    assert (await _row(added)).last_status == "UNREACHABLE"
+    assert _as_utc((await _row(gone)).next_poll_at) == day
+    (record,) = _actions(caplog, "health_rows_not_made_due")
+    assert record.levelno == logging.ERROR
+    assert record_extras(record) == {
+        "action": "health_rows_not_made_due",
+        "error_class": "RuntimeError",
+    }
+    assert BODY_TEXT not in caplog.text
+
+    clock.current += REFRESH
+    await _tick(factory)
+    assert await _row(gone) is None
+
+
+async def test_rows_past_one_chunk_are_made_due_too_and_a_tick_takes_its_batch(
+    registry, clock, monkeypatch
+):
+    """Five far-off rows in chunks of two: all due after one refresh, while the tick
+    still asks about no more than `HEALTH_POLL_BATCH_SIZE` of them."""
+    monkeypatch.setattr(health_scheduler, "MAKE_DUE_CHUNK", 2)
+    monkeypatch.setattr(settings, "health_poll_batch_size", 3)
+    for _ in range(5):
+        await _row_at(clock.current + timedelta(days=1))
+
+    assert (await _tick())["rows_due"] == 5
+    assert [len(asked) for asked in registry.batches] == [3]
+    clock.current += TICK
+    assert (await _tick())["rows_due"] == 2
+    assert await _count(DeviceHealthStatus) == 1
+
+
+# What the scheduler knew of the device before it was deleted: its poll interval, None
+# for one that never had any, and the failures its row had counted.
+HISTORIES = {
+    "polled_daily": (DAY_SECONDS, 0),
+    "backing_off": (60, 20),
+    "interval_cleared_before": (DAY_SECONDS, 0),
+    "never_polled": (None, 0),
+    "polled_every_refresh": (int(REFRESH.total_seconds()), 0),
+}
+
+
+@pytest.mark.parametrize("deleted_after", [1, 31, 89, 119], ids=lambda s: f"{s}s")
+@pytest.mark.parametrize("history", HISTORIES)
+async def test_a_row_outlives_its_device_by_at_most_two_refreshes_and_two_ticks(
+    registry, clock, history, deleted_after
+):
+    """The bound of OPS-POLL-15 over the real schedule: the device's row is scheduled
+    by a real tick, the device is deleted between two ticks, and ticks then run every
+    TICK. In every history the row is gone within two refresh periods plus two ticks."""
+    interval, failures = HISTORIES[history]
+    device_id = await _row_at(clock.current, consecutive_failures=failures)
+    registry.existing.add(device_id)
+    registry.device = httpx.Response(503)
+    if interval is not None:
+        registry.intervals[device_id] = interval
+    start = clock.current
+    await _tick()
+    scheduled = _as_utc((await _row(device_id)).next_poll_at) - start
+    if history in ("polled_daily", "interval_cleared_before"):
+        assert scheduled == timedelta(days=1)
+    elif history == "backing_off":
+        assert scheduled >= timedelta(seconds=settings.health_poll_backoff_cap_seconds)
+    if history == "interval_cleared_before":
+        # Cleared, and met by a refresh as an existing device, before the deletion.
+        del registry.intervals[device_id]
+        clock.current += REFRESH
+        await _tick()
+        assert await _row(device_id) is not None
+        start = clock.current
+
+    deleted_at = start + timedelta(seconds=deleted_after)
+    registry.existing.discard(device_id)
+    registry.intervals.pop(device_id, None)
+    registry.device = DEVICE_NOT_FOUND
+    clock.current = start + TICK * (deleted_after // TICK.seconds)
+    while await _row(device_id) is not None:
+        clock.current += TICK
+        assert clock.current - deleted_at <= 2 * REFRESH + 2 * TICK, "the row outlived the bound"
+        await _tick()
 
 
 # --- The absence read alone ---

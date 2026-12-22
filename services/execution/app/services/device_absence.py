@@ -9,7 +9,7 @@ it in the structure of its answer: a 200 whose list leaves out an id that was as
 That read is guarded by the internal token and applies no visibility filter, inventory
 deletes a device's row for good (it has no soft delete and no restore of a deleted
 device), and an id is generated once and never given to another device, so an id left
-out names a deleted device now and forever.
+out names a deleted device.
 
 The read fails CLOSED: with no internal token, on a transport error, a status other
 than 200, a body that is not a list of objects each with the UUID `id` of a device that

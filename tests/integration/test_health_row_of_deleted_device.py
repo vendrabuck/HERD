@@ -9,9 +9,12 @@ not the deleted one, neither in its items nor in its `total`.
 A row of a booked device that has no poll interval comes due one registry refresh after
 the last tick that met it (`HEALTH_POLL_REGISTRY_REFRESH_SECONDS`, 300 s by default), so
 the test sets its own two rows due in Postgres and waits for the scheduler's next tick
-(`HEALTH_POLL_SCHEDULER_TICK_SECONDS`, 30 s by default). No sleep decides the outcome:
-the kept device's row moving ahead again is the proof that a tick met both rows, since
-both are the oldest due rows and one tick takes at least two.
+(`HEALTH_POLL_SCHEDULER_TICK_SECONDS`, 30 s by default). The kept device's row moving
+ahead again is the proof that a tick ran after that and met every row the test set due,
+since they are the oldest due rows and one tick takes at least two. A tick may also land
+between the device's deletion and the test's UPDATE and remove the deleted device's row
+there; the UPDATE then finds the kept device's row alone, and the rest of the test holds
+as it stands.
 
 Not covered here: a deleted device the scheduler's cached registry still lists, whose
 own device read answers 404. That needs a registry refresh between the device's creation
@@ -20,7 +23,8 @@ covers it.
 
 Teardown contract (docs/specs/TESTING.md): the reservation is released before the test
 deletes a device, and in a `finally` when the test fails before that; `fresh_devices`
-deletes what is left.
+deletes what is left. The kept device's health row stays after its device is deleted
+there, until a tick removes it as OPS-POLL-15 says (about one registry refresh).
 """
 
 from __future__ import annotations
@@ -112,7 +116,9 @@ async def test_the_health_row_of_a_deleted_device_leaves_the_admin_list(
         "UPDATE execution.device_health_status SET next_poll_at = 'epoch' "
         f"WHERE device_id IN ('{kept}', '{deleted}')"
     )
-    assert (due.returncode, due.stdout.strip()) == (0, "UPDATE 2"), due.stderr
+    # One row when a tick already removed the deleted device's row, else two.
+    assert due.returncode == 0, due.stderr
+    assert due.stdout.strip() in ("UPDATE 1", "UPDATE 2")
 
     def _tick_met_them(rows: dict[str, dict], _total: int = 0) -> bool:
         return datetime.fromisoformat(rows[kept]["next_poll_at"]) > now
