@@ -1,6 +1,6 @@
 [project]
 name = "herd-cabling"
-version = "0.10.0.dev0"
+version = "0.9.2"
 description = "HERD Cabling Service"
 requires-python = ">=3.12"
 dependencies = [
