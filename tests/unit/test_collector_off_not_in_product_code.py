@@ -38,11 +38,14 @@ pass it on fails, and a file that imports it from there needs no finding of its 
 
 Its limits:
 
-- An import by a computed name passes (`import_module("herd_common." + name)`, an
-  f-string, a name held in a variable), as does one through `import_module` or
-  `__import__` stored under another name by an assignment, `getattr(herd_common,
-  "collector_off")`, a `sys.modules` lookup, `from herd_common import *`, `exec`, `eval`, and any
-  other loader (`runpy`, `importlib.util`).
+- Any spelling not listed above passes. Among them: an import by a computed name
+  (`import_module("herd_common." + name)`, an f-string, a name held in a variable, a
+  relative name with `herd_common.__name__` as its package); `import_module`,
+  `__import__`, or the package itself under another name an assignment gave it, or
+  `from builtins import __import__ as ...`; a relative `__import__` (its `level`);
+  `getattr`, `vars`, `__dict__`, or `operator.attrgetter` on the package; a
+  `sys.modules` lookup; `from herd_common import *`; `exec`, `eval`, and any other
+  loader (`runpy`, `pkgutil`, `importlib.util`).
 - Files outside the scanned set (drivers, scripts, seedtools, the tests, each service's
   own conftest.py) are not scanned, so a product file that imports the helper through
   one of them passes.
@@ -307,7 +310,15 @@ def test_an_honest_file_passes(source, package):
         "importlib.import_module(f'herd_common.{name}')\n",
         "importlib.import_module(name)\n",
         "load = importlib.import_module\nload('herd_common.collector_off')\n",
+        "importlib.import_module('.collector_off', herd_common.__name__)\n",
+        "package = herd_common\npackage.collector_off\n",
+        "from builtins import __import__ as load\nload('herd_common.collector_off')\n",
+        "__import__('collector_off', globals(), None, ['collector_off'], 1)\n",
         "getattr(herd_common, 'collector_off')\n",
+        "vars(herd_common)['collector_off']\n",
+        "herd_common.__dict__['collector_off']\n",
+        "operator.attrgetter('collector_off')(herd_common)\n",
+        "pkgutil.resolve_name('herd_common.collector_off')\n",
         "sys.modules['herd_common.collector_off']\n",
         "exec('import herd_common.collector_off')\n",
         "from herd_common import *\ncollector_off.collector_off()\n",
