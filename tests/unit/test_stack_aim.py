@@ -42,6 +42,7 @@ import yaml
 
 from tests._stack_aim import (
     ADDRESSES,
+    COMPOSE_VARIABLES,
     EXTRA_BASES,
     LOAD_HOST,
     MARKER_FILE,
@@ -93,6 +94,17 @@ MOVED = {
 }
 CI_PORTS = {"HERD_GATEWAY_HTTP_PORT": "10080", "HERD_GATEWAY_HTTPS_PORT": "10443"}
 AT_50443 = {"HERD_BASE_URL": "https://localhost:50443/api"}
+# What make exports to every recipe, `make test-root` (CI's backend job) included, with
+# no `.env`; a pytest that a unit test starts inherits it.
+MAKE_EXPORTS = {
+    "HERD_BASE_URL": "https://localhost/api",
+    "E2E_HOST_BASE_URL": "https://localhost",
+    "NATS_URL_HOST": "nats://localhost:4222",
+    "SELENIUM_HUB": "http://localhost:4444/wd/hub",
+}
+# A gateway where nothing answers, as a unit test gives an inner run of tests/nos_lab.
+NO_STACK = {"HERD_BASE_URL": "https://127.0.0.1:38437/api"}
+EXTRA_DOTENV = {**MOVED, "COMPOSE_PROJECT_NAME": "lab", "COMPOSE_FILE": STACK_FILES}
 
 ALLOWED = {
     "integration: nothing set": ("integration", {}, {}),
@@ -196,6 +208,12 @@ ALLOWED = {
         "contract",
         {"HERD_BASE_URL": "https://localhost:8443/api"},
         {},
+    ),
+    "nos_lab: a gateway that is no stack's, and nothing else": ("nos_lab", NO_STACK, {}),
+    "nos_lab: the same, blank variables hiding a .env for an extra stack": (
+        "nos_lab",
+        {**NO_STACK, **dict.fromkeys(COMPOSE_VARIABLES, "")},
+        EXTRA_DOTENV,
     ),
     "every address given at ports of no known stack": (
         "integration",
@@ -469,6 +487,27 @@ REFUSED = {
         {},
         ["HERD_BASE_URL is not set", "make nos-test-feature"],
     ),
+    "nos_lab: a gateway that is no stack's, beside what make exports": (
+        "nos_lab",
+        {**MAKE_EXPORTS, **NO_STACK},
+        {},
+        [
+            "HERD_BASE_URL is https://127.0.0.1:38437 (a port of no stack known here)",
+            "E2E_HOST_BASE_URL is https://localhost:443 (the stack on the default ports)",
+        ],
+    ),
+    "nos_lab: an extra stack's gateway, beside what make exports": (
+        "nos_lab",
+        {**MAKE_EXPORTS, **AT_50443},
+        {},
+        ["HERD_BASE_URL is https://localhost:50443 (the extra stack on port base 50000)"],
+    ),
+    "nos_lab: a gateway that is no stack's, a .env for an extra stack": (
+        "nos_lab",
+        NO_STACK,
+        EXTRA_DOTENV,
+        [f"COMPOSE_FILE names {MARKER_FILE}"],
+    ),
     "load: one stack's host, another's base URL": (
         "load",
         {LOAD_HOST: "https://localhost", **AT_50443},
@@ -736,6 +775,21 @@ def test_a_half_aimed_make_run_is_refused(tmp_path):
     assert suite == "integration"
     assert "its addresses belong to different stacks" in message
     assert "NATS_URL_HOST is nats://localhost:4222" in message
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_what_make_exports_to_the_unit_tests(tmp_path):
+    """Of the variables the guard judges, exactly MAKE_EXPORTS: one more would reach the
+    inner runs of tests/unit under make and in no run by hand."""
+    root, env, runs = _scratch(tmp_path, None)
+    shutil.copy2(REPO_ROOT / "scripts" / "run_bounded.py", root / "scripts")
+    result = _make(root, env, "test-root")
+    assert result.returncode == 0, result.stdout + result.stderr
+    (run,) = runs.iterdir()
+    environ = dict(field.split("=", 1) for field in run.read_text().rstrip("\0").split("\0"))
+    assert "pytest tests/unit/" in environ["ARGS"]
+    judged = ADDRESSES.keys() | COMPOSE_VARIABLES
+    assert {k: v for k, v in environ.items() if k in judged} == MAKE_EXPORTS
 
 
 def _bare_pytest_steps() -> dict[str, tuple[dict[str, str], str]]:
