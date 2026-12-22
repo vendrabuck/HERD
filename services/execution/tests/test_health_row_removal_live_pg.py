@@ -93,9 +93,9 @@ def _engine(schema: str, application_name: str = "herd_health_row"):
 class _Ledger:
     """A scratch schema holding other devices' health rows, and the patched inventory."""
 
-    def __init__(self, engine, schema: str):
+    def __init__(self, engine, schema_name: str):
         self.engine = engine
-        self.schema = schema
+        self.schema_name = schema_name
         self.sf = async_sessionmaker(engine, expire_on_commit=False)
         self.existing: set[uuid.UUID] = set()
         self.foreign: dict[uuid.UUID, tuple] = {}
@@ -201,7 +201,7 @@ class _Writer:
 
     def __init__(self, ledger: _Ledger):
         self.name = f"herd_hr_{uuid.uuid4().hex[:12]}"
-        self.engine = _engine(ledger.schema, self.name)
+        self.engine = _engine(ledger.schema_name, self.name)
         self.sf = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def __aenter__(self):
