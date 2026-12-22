@@ -437,8 +437,8 @@ async def test_the_payload_holds_no_configuration_text_description_or_author(ses
         ),
         "event_id": str(row.id),
     }
-    # Each of these holds a character that no UUID and no time holds, so a substring
-    # check of them is exact.
+    # None of these can occur in a UUID or a time: each holds a letter past f, or three
+    # dots where a time has at most one. So a substring check of them is exact.
     text = json.dumps(row.payload)
     for submitted in ["cfg-host-7f3a", "10.9.8.7", "hostname", "desc-sentinel-91c2"]:
         assert submitted not in text
