@@ -7,13 +7,15 @@ import uuid
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
 from herd_common.advisory_lock import (
+    dedicated_connection,
     is_postgres_dialect,
     session_lock,
+    session_lock_held,
     session_try_lock,
     session_unlock,
 )
@@ -5957,17 +5959,31 @@ WIRING_PASS_BUSY = "busy"
 
 # One asyncio.Lock per reservation whose wiring pass runs in this process (issue
 # #2107), the first half of the pass slot (`wiring_pass_slot`). Weak values: a lock
-# lives only while a pass holds or waits on it.
+# lives only while a pass holds or waits on it. Keyed on the canonical reservation id
+# (`_pass_slot_key`).
 _WIRING_PASS_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 
 # The second half of the pass slot: a session-level Postgres advisory lock on this
-# string key plus the reservation id (hashed server-side, herd_common.advisory_lock),
-# shared by every replica.
+# string key plus the canonical reservation id (hashed server-side,
+# herd_common.advisory_lock), shared by every replica.
 WIRING_PASS_LOCK_PREFIX = "herd-execution-wiring-pass:"
+
+# The bound on one held read of `WiringPassSlot.ensure_held` (issue #2115): a read with
+# no answer within it is cut off and counted as a lost lock, like a read that raises, so
+# a pass whose database stopped answering stops instead of waiting on the network.
+WIRING_PASS_HELD_READ_DEADLINE_SECONDS = 5
+
+
+def _pass_slot_key(reservation_id) -> str:
+    """The canonical text of `reservation_id` (lower case, hyphenated) that both locks
+    of the pass slot and `wiring_pass_running` key on (issue #2115), so an upper-case
+    or unhyphenated form of one id meets the same locks. Raises ValueError when the id
+    is not a UUID."""
+    return str(uuid.UUID(str(reservation_id)))
 
 
 def _wiring_pass_lock(reservation_id) -> asyncio.Lock:
-    key = str(reservation_id)
+    key = _pass_slot_key(reservation_id)
     lock = _WIRING_PASS_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -5977,76 +5993,131 @@ def _wiring_pass_lock(reservation_id) -> asyncio.Lock:
 
 def wiring_pass_running(reservation_id) -> bool:
     """Whether a wiring pass of `reservation_id` holds or waits for its slot in this
-    process now (its in-process lock is taken)."""
-    lock = _WIRING_PASS_LOCKS.get(str(reservation_id))
+    process now (its in-process lock is taken). False for an id that is not a UUID: no
+    pass runs under one."""
+    try:
+        key = _pass_slot_key(reservation_id)
+    except ValueError:
+        return False
+    lock = _WIRING_PASS_LOCKS.get(key)
     return lock is not None and lock.locked()
 
 
+class WiringPassLockLost(Exception):
+    """A wiring pass found its cross-replica pass lock no longer held (issue #2115):
+    the lock's connection was lost (a Postgres restart or failover, a terminated
+    backend, a network drop, `idle_session_timeout`), and Postgres released the lock
+    with it. The pass stops before its next device write or its stamp; the consumer
+    naks the event and the wiring lag sweep counts the reservation failed."""
+
+
+class WiringPassSlot:
+    """What `wiring_pass_slot` yields: `held`, whether this pass holds the slot, and
+    `ensure_held`, the check a pass makes before each layer and before its stamp."""
+
+    def __init__(self, held: bool, conn=None, key: str | None = None) -> None:
+        self.held = held
+        self._conn = conn
+        self._key = key
+
+    async def ensure_held(self, reservation_id, step: str) -> None:
+        """Raise WiringPassLockLost unless this pass still holds its slot: the lock
+        connection's backend still holds the advisory lock (`session_lock_held`). A read
+        that raises (a gone backend) counts as lost, and so does one with no answer
+        within WIRING_PASS_HELD_READ_DEADLINE_SECONDS (logged as TimeoutError); a
+        cancellation from outside passes through unchanged, since `asyncio.timeout`
+        turns into TimeoutError only the cancellation its own deadline made. No SQL
+        when no lock connection was needed (a database that is not Postgres)."""
+        if not self.held:
+            raise WiringPassLockLost(step)
+        if self._conn is None:
+            return
+        try:
+            async with asyncio.timeout(WIRING_PASS_HELD_READ_DEADLINE_SECONDS):
+                held = await session_lock_held(self._conn, self._key)
+            error_class = None
+        except Exception as exc:
+            held, error_class = False, type(exc).__name__
+        if held:
+            return
+        logger.warning(
+            "wiring pass lock lost; the pass stops before its next write",
+            extra={
+                "action": "wiring_pass_lock_lost",
+                "reservation_id": str(reservation_id),
+                "step": step,
+                "error_class": error_class,
+            },
+        )
+        raise WiringPassLockLost(step)
+
+
 @asynccontextmanager
-async def _replica_pass_lock(get_db_session, reservation_id, *, wait: bool):
-    """Yield whether this process holds the reservation's cross-replica pass lock.
+async def _replica_pass_lock(get_db_session, slot_key: str, *, wait: bool):
+    """Yield the WiringPassSlot of the reservation's cross-replica pass lock.
 
     A session-level advisory lock (`session_lock` when `wait`, else `session_try_lock`)
-    taken on a connection of its own in AUTOCOMMIT mode, so it is held across the
-    pass's driver and HTTP calls with no database transaction open, and released by
-    `session_unlock` when the block ends. If taking or releasing the lock raises
-    (cancellation included), the connection is invalidated, so the pool never hands
-    out a connection that still holds it; closing the connection releases it. True
-    with no SQL on a database that is not Postgres.
+    on a connection of its own from `herd_common.advisory_lock.dedicated_connection`
+    (issue #2115): outside the service's pool, in AUTOCOMMIT mode, so the pass pins no
+    pooled connection for its lock and no database transaction stays open across its
+    driver and HTTP calls. Released by `session_unlock` when the block ends, then the
+    connection is closed, which ends its session; if the block or the unlock raised
+    (cancellation included), the connection is invalidated instead. Either way no lock
+    outlives the block on a live session. Held with no SQL on a database that is not
+    Postgres. `slot_key` is the canonical reservation id (`_pass_slot_key`).
     """
     async with get_db_session() as db:
-        bind = getattr(db, "bind", None)
-        if bind is None or not is_postgres_dialect(bind.dialect.name):
-            yield True
-            return
-        key = f"{WIRING_PASS_LOCK_PREFIX}{reservation_id}"
-        conn = await db.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
-        try:
-            if wait:
-                await session_lock(conn, key)
-                held = True
-            else:
-                held = await session_try_lock(conn, key)
-        except BaseException:
-            await conn.invalidate()
-            raise
+        engine = getattr(db, "bind", None)
+    if engine is None or not is_postgres_dialect(engine.dialect.name):
+        yield WiringPassSlot(True)
+        return
+    key = f"{WIRING_PASS_LOCK_PREFIX}{slot_key}"
+    async with dedicated_connection(engine) as conn:
+        if wait:
+            await session_lock(conn, key)
+            held = True
+        else:
+            held = await session_try_lock(conn, key)
         if not held:
-            yield False
+            yield WiringPassSlot(False)
             return
         try:
-            yield True
-        finally:
-            try:
+            yield WiringPassSlot(True, conn, key)
+        except BaseException:
+            # The pass raised: release on a live connection if it can; the
+            # invalidate that follows ends the session and the lock anyway.
+            with suppress(Exception):
                 await session_unlock(conn, key)
-            except BaseException:
-                await conn.invalidate()
-                raise
+            raise
+        await session_unlock(conn, key)
 
 
 @asynccontextmanager
 async def wiring_pass_slot(get_db_session, reservation_id, *, wait: bool = True):
-    """Yield whether this process holds `reservation_id`'s wiring pass slot (#2107).
+    """Yield the WiringPassSlot of `reservation_id`'s wiring pass slot (#2107).
 
     The slot is the reservation's in-process lock, then its cross-replica advisory
-    lock (`_replica_pass_lock`), always taken in that order. Every wiring pass holds it
-    from its frozen and version read to its stamp, so, while the advisory lock's
-    connection stays open, no two passes of one reservation run at once on any replica:
-    a later pass reads cabling's intent and the ledger only after the earlier one
-    stamped. If that connection is lost mid-pass (a Postgres restart, a terminated
-    backend, `idle_session_timeout`), Postgres releases the lock without the pass
-    noticing, another pass can enter, and the first one fails at its unlock. With
-    `wait` (the consumer) it waits for both and yields True; without (the wiring lag
-    sweep) it yields False at once when either is taken. What it holds across the
-    pass: one pooled connection, idle outside any transaction, for as long as the pass
-    runs; the pass opens others for its reads.
+    lock (`_replica_pass_lock`), always taken in that order and both keyed on the
+    canonical id (`_pass_slot_key`; an id that is not a UUID raises ValueError before
+    either is taken). Every wiring pass holds it from its frozen and version read to
+    its stamp, so no two passes of one reservation run at once on any replica: a later
+    pass reads cabling's intent and the ledger only after the earlier one stamped. If
+    the lock's connection is lost mid-pass (a Postgres restart, a terminated backend,
+    `idle_session_timeout`), Postgres releases the lock and another pass can enter; the
+    first finds out at its next `ensure_held` (before each layer and before its stamp)
+    and stops there with WiringPassLockLost. With `wait` (the consumer) it waits for
+    both and yields a held slot; without (the wiring lag sweep) it yields one whose
+    `held` is False at once when either is taken. What it holds across the pass: one
+    Postgres connection outside the service's pool, idle outside any transaction.
     """
-    lock = _wiring_pass_lock(reservation_id)
+    slot_key = _pass_slot_key(reservation_id)
+    lock = _wiring_pass_lock(slot_key)
     if not wait and lock.locked():
-        yield False
+        yield WiringPassSlot(False)
         return
     async with lock:
-        async with _replica_pass_lock(get_db_session, reservation_id, wait=wait) as held:
-            yield held
+        async with _replica_pass_lock(get_db_session, slot_key, wait=wait) as slot:
+            yield slot
 
 
 async def handle_wiring_changed(
@@ -6096,8 +6167,14 @@ async def handle_wiring_changed(
     if reservation_id is None or fork_version is None:
         logger.warning("wiring_changed event missing reservation_id or fork_version; ignoring")
         return WIRING_PASS_IGNORED
+    try:
+        reservation_id = _pass_slot_key(reservation_id)
+    except ValueError:
+        # Issue #2115: no pass slot is taken under a key no other pass uses.
+        logger.warning("wiring_changed event reservation_id is not a UUID; ignoring")
+        return WIRING_PASS_IGNORED
 
-    async with wiring_pass_slot(get_db_session, reservation_id, wait=True):
+    async with wiring_pass_slot(get_db_session, reservation_id, wait=True) as slot:
         return await _apply_wiring_changed(
             reservation_id,
             fork_version,
@@ -6105,13 +6182,17 @@ async def handle_wiring_changed(
             built,
             get_db_session,
             reader,
+            slot=slot,
         )
 
 
 async def _apply_wiring_changed(
-    reservation_id, fork_version, released, built, get_db_session, reader
+    reservation_id, fork_version, released, built, get_db_session, reader, *, slot
 ) -> str:
-    """handle_wiring_changed's pass, run under the reservation's pass lock."""
+    """handle_wiring_changed's pass, run under the reservation's pass lock. `slot` is
+    the WiringPassSlot it runs in: the pass asks `slot.ensure_held` before each layer
+    (L1, L2, L3) and right before its stamp, and stops with WiringPassLockLost there
+    when its lock was lost (issue #2115)."""
     from app.services.l1_assignment_service import get_wiring_state, stamp_last_applied
 
     # Frozen guard (Decision 7): a wiring_changed for an ended reservation is a no-op
@@ -6241,6 +6322,7 @@ async def _apply_wiring_changed(
             # unresolvable is resolved purely from the DESIRED (build) set, so every
             # item is build-direction (issue #369): intended ACTIVE.
             tagged_unresolvable = [(wire, reason, "ACTIVE") for wire, reason in unresolvable]
+            await slot.ensure_held(reservation_id, "l1")
             await _apply_wiring_pairs(
                 str(reservation_id),
                 release_by_switch,
@@ -6262,6 +6344,7 @@ async def _apply_wiring_changed(
             tagged_unresolvable = [
                 (wire, reason, "RELEASED") for wire, reason in unresolvable_r
             ] + [(wire, reason, "ACTIVE") for wire, reason in unresolvable_b]
+            await slot.ensure_held(reservation_id, "l1")
             await _apply_wiring_pairs(
                 str(reservation_id),
                 release_by_switch,
@@ -6271,12 +6354,14 @@ async def _apply_wiring_changed(
                 get_db_session,
             )
 
+        await slot.ensure_held(reservation_id, "l2")
         # L2 membership reconcile runs AFTER the L1 pass (Decision 4 ordering: L2 removes
         # land after L1 builds), always as a full reconcile against the intended wires.
         await _reconcile_l2_memberships(
             str(reservation_id), l2_intended_wires, ctx, get_db_session, holds=holds
         )
 
+        await slot.ensure_held(reservation_id, "l3")
         # L3 adjacency reconcile runs AFTER the L2 pass (Decision 4 ordering: L3 deprovision
         # then provision, all after L2), always a full reconcile against the SAME intended
         # wires fetched once above (derive both layers from one fetch, never fetch twice).
@@ -6293,6 +6378,7 @@ async def _apply_wiring_changed(
     # Advance the monotonic marker: the version was processed (Decision 4/6), even if
     # the pass left FAILED rows for the Decision 6 retry channel.
     async with get_db_session() as db:
+        await slot.ensure_held(reservation_id, "stamp")
         await stamp_last_applied(db, reservation_id, fork_version)
 
     logger.info(
@@ -6338,14 +6424,14 @@ async def reconcile_lagging_wiring(
         "released": None,
         "built": None,
     }
-    async with wiring_pass_slot(get_db_session, reservation_id, wait=False) as held:
-        if not held:
+    async with wiring_pass_slot(get_db_session, reservation_id, wait=False) as slot:
+        if not slot.held:
             return WIRING_PASS_BUSY
         verification = await _verify_reservation_event(event_data, client)
         if verification is not None and not verification.verified:
             return WIRING_PASS_UNVERIFIED
         return await _apply_wiring_changed(
-            str(reservation_id), fork_version, None, None, get_db_session, reader
+            str(reservation_id), fork_version, None, None, get_db_session, reader, slot=slot
         )
 
 

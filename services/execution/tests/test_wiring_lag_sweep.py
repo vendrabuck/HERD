@@ -470,6 +470,20 @@ async def test_a_reservation_whose_pass_slot_is_taken_elsewhere_is_left_and_not_
     assert (attempt.failures, attempt.last_attempt, attempt.not_before) == (0, -math.inf, -math.inf)
 
 
+async def test_a_pass_that_lost_its_pass_lock_is_counted_failed_and_backs_off():
+    """WIRE-LAG-4 (issue #2115): a pass that finds its lock lost stops with
+    WiringPassLockLost, which the sweep counts as a failure and backs off from."""
+    rid = uuid.uuid4()
+    await _seed_states((rid, 1, False))
+    lost = nats_consumer.WiringPassLockLost("l2")
+    upstream, recorder = _Upstream([_entry(rid)]), _Recorder({rid: lost})
+    memory, clock = LagSweepMemory(), _Clock()
+    stats = await _sweep(upstream, recorder, memory, clock)
+    assert (stats["failed"], stats["attempted"], stats["reconciled"]) == (1, 1, 0)
+    attempt = memory.attempts[rid]
+    assert (attempt.failures, attempt.not_before) == (1, clock.value + 60)
+
+
 @pytest.mark.parametrize(
     "outcome, stat, remembered",
     [
@@ -546,9 +560,10 @@ async def test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slo
     upstream, sessions = _Upstream([]), _Sessions()
     seen = {}
 
-    async def _pass(*args):
+    async def _pass(*args, slot):
         seen["args"] = args
         seen["slot_taken"] = nats_consumer.wiring_pass_running(rid)
+        seen["slot_held"] = slot.held
         return WIRING_PASS_APPLIED
 
     with patch.object(nats_consumer, "_apply_wiring_changed", new=_pass):
@@ -559,6 +574,7 @@ async def test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slo
     assert upstream.requests == [f"/internal/{rid}"]
     assert seen["args"] == (str(rid), 7, None, None, sessions, "reader"), "a heal: no delta"
     assert seen["slot_taken"] is True, "the pass runs inside the reservation's pass slot"
+    assert seen["slot_held"] is True, "and is handed the slot it holds"
     assert not nats_consumer.wiring_pass_running(rid)
 
 
@@ -576,7 +592,7 @@ async def test_a_reservation_reservations_does_not_call_active_is_not_reconciled
 @contextlib.asynccontextmanager
 async def _refused(_get_db_session, _reservation_id, *, wait):
     assert wait is False, "the sweep never waits for the slot"
-    yield False
+    yield nats_consumer.WiringPassSlot(False)
 
 
 @pytest.mark.parametrize("held_where", ["this-process", "another-replica"])
@@ -611,14 +627,16 @@ async def test_the_consumers_pass_waits_for_the_slot_and_runs_in_it():
     rid = str(uuid.uuid4())
     order = []
 
+    held = nats_consumer.WiringPassSlot(True)
+
     @contextlib.asynccontextmanager
     async def _slot(_get_db_session, reservation_id, *, wait):
         order.append(("enter", reservation_id, wait))
-        yield True
+        yield held
         order.append(("exit", reservation_id))
 
-    async def _pass(*args):
-        order.append(("pass", args[0]))
+    async def _pass(*args, slot):
+        order.append(("pass", args[0], slot is held))
         return WIRING_PASS_APPLIED
 
     with (
@@ -627,7 +645,7 @@ async def test_the_consumers_pass_waits_for_the_slot_and_runs_in_it():
     ):
         outcome = await handle_wiring_changed({"reservation_id": rid, "fork_version": 3}, None)
     assert outcome == WIRING_PASS_APPLIED
-    assert order == [("enter", rid, True), ("pass", rid), ("exit", rid)]
+    assert order == [("enter", rid, True), ("pass", rid, True), ("exit", rid)]
 
 
 # --- functional: through the consumer, the dead letter, and the sweep ------------------
