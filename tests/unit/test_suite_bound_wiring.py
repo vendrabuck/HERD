@@ -60,6 +60,14 @@ What it pins:
   once more, so a checkout path with a space or a quote stays one word; that such a
   path runs is proven by tests/unit/test_gate_summary.py. Every run names `COV_XML`
   and `COV_HTML` on make's command line.
+- `recursion-census` (issue #2036) is a third loop of the second shape, read on its
+  own: its suites are named `recursion-census-$suite`, run in `$dir`, and carry a bound
+  only with `SUITE_SECONDS` on make's command line; the loop goes once over the directory
+  of every suite `make coverage-parallel` runs, the target the gate's
+  `_gate-backend-coverage` runs, read from what make prints for it; and its
+  one suite command loads the plugin (`-p recursion_census`, this repository's
+  `scripts/` on PYTHONPATH) in file order (`-p no:randomly`). No target has it as a
+  prerequisite, no other recipe line names it, and no workflow file does.
 - Every target of the Makefile whose recipe names `pytest` or `py.test` is one this
   file checks (the suites and loops above) or is in NOT_BEHIND_THE_SCRIPT with its
   reason, and every entry there names such a target (a stale entry fails). The targets
@@ -132,6 +140,7 @@ from tests.unit.test_pg_live_gate_wiring import (
 ROOT = os.path.realpath(REPO_ROOT)
 SHELLS = {"sh", "bash", "dash"}
 LOOP_OPTIONS = ("--grace", "60")
+LOOPS = {"test", "coverage", "recursion-census"}
 
 SHELL_ESCAPED_SCRIPT = "'$(subst ','\\'',$(CURDIR))/scripts/run_bounded.py'"
 DEFINITIONS = {
@@ -465,6 +474,50 @@ def test_suite_seconds_on_make_s_command_line_bounds_each_suite_and_no_loop():
             assert [s.options for s in suite.suites] == [("--seconds", "7")], suite
         else:
             assert suite.options == ("--seconds", "7"), suite
+
+
+def _gate_suite_directories() -> list[str]:
+    """The directory of each suite of the gate's coverage phase, sorted: the one its
+    `cd` names, or the test path of a suite run from the root."""
+    rules, _ = make_database(MAKEFILE_PATH)
+    assert "coverage-parallel" in " ".join(rules["_gate-backend-coverage"].recipe).split()
+    directories = []
+    for command in printed_commands(make_dry_run("coverage-parallel", *WITHOUT_XML, extra={})):
+        problems, suite = check_command(command)
+        assert problems == [] and suite is not None, command
+        paths = [w.rstrip("/") for w in suite.command if w.endswith("/")]
+        directories.append(suite.cwd or paths[0])
+    return sorted(directories)
+
+
+def test_the_recursion_census_loop_covers_every_suite_and_nothing_runs_it():
+    for bound, options in (((), ()), (("SUITE_SECONDS=7",), ("--seconds", "7"))):
+        [command] = printed_commands(make_dry_run("recursion-census", *bound, extra={}))
+        problems, loop = check_command(command)
+        assert problems == []
+        assert loop.name == "recursion-census" and loop.options == LOOP_OPTIONS
+        [suite] = loop.suites
+        assert (suite.name, suite.cwd) == ("recursion-census-$suite", "$dir")
+        assert suite.options == options
+        assert suite.command == (
+            "env",
+            f"PYTHONPATH={ROOT}/scripts${{PYTHONPATH:+:$PYTHONPATH}}",
+            *"uv run --frozen pytest -p recursion_census -p no:randomly -q $tests".split(),
+        )
+        covered = re.search(r"for suite in ([^;]+);", loop.command[-1])[1].split()
+        assert sorted(covered) == _gate_suite_directories(), (
+            "make recursion-census must run every suite of the gate's coverage phase"
+        )
+    rules, _ = make_database(MAKEFILE_PATH)
+    named_by = {
+        name
+        for name, rule in rules.items()
+        if name != "recursion-census"
+        and "recursion-census" in " ".join([*rule.prerequisites, *rule.recipe])
+    }
+    assert named_by <= {".PHONY"}
+    for workflow in (REPO_ROOT / ".github").rglob("*.y*ml"):
+        assert "recursion-census" not in workflow.read_text(), workflow
 
 
 def _escaped(text: str) -> str:
@@ -823,13 +876,13 @@ def _real_targets_that_run_pytest() -> dict[str, str]:
 def unchecked(runs: dict[str, str], listed: dict[str, str]) -> tuple[list[str], list[str]]:
     """(the targets that run pytest and are neither checked nor listed, the listed
     targets that run no pytest)."""
-    checked = _expected_suites() | {"test", "coverage"}
+    checked = _expected_suites() | LOOPS
     return sorted(set(runs) - checked - set(listed)), sorted(set(listed) - set(runs))
 
 
 def test_every_target_that_runs_pytest_is_checked_or_listed_with_its_reason():
     runs = _real_targets_that_run_pytest()
-    checked = _expected_suites() | {"test", "coverage"}
+    checked = _expected_suites() | LOOPS
     # The scan sees every target this file checks, by make -n.
     assert {name: runs.get(name) for name in checked} == dict.fromkeys(checked, "make -n")
     assert not checked & set(NOT_BEHIND_THE_SCRIPT)

@@ -632,16 +632,28 @@ async def test_a_failed_join_committed_after_the_candidate_read_keeps_the_alloca
     assert [r for r in caplog.records if getattr(r, "action", None) == "vlan_release_lost_race"]
 
 
-async def test_the_per_pass_release_ignores_failed_joins_as_before():
-    """The per-pass check of WIRE-VLAN-4 keeps its membership test alone: called
-    without reservation_wide, the compare-and-swap releases an orphan even while R has
-    a FAILED join (the narrowing is the reservation-wide check's only)."""
+@pytest.mark.parametrize(
+    ("names", "per_pass_releases"),
+    [("this_allocation", False), ("nil", True), ("another_allocation", True)],
+)
+async def test_the_per_pass_release_counts_only_the_failed_joins_that_name_the_allocation(
+    names, per_pass_releases
+):
+    """What the two checks share and where they differ (WIRE-VLAN-4), on a reservation
+    that is not frozen: a FAILED join that names the allocation holds it at both. One on
+    the nil allocation or on another allocation of R holds it at the reservation-wide
+    check alone (clause 1), so the per-pass compare-and-swap releases it."""
     from app.services.vlan_service import release_allocation_if_orphaned
 
     alloc = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
-    await _add_membership(RES, alloc, S1, "0/0/7", status="FAILED")
+    named = {"this_allocation": alloc, "nil": NIL}.get(names)
+    if named is None:
+        named = await _add_allocation(RES, SEEDED_VLAN + 5, uuid.uuid4(), [S1])
+    await _add_membership(RES, named, S1, "0/0/7", status="FAILED")
     async with TestSessionLocal() as s:
-        assert await release_allocation_if_orphaned(s, alloc) is True
+        assert await release_allocation_if_orphaned(s, alloc, reservation_wide=True) is False
+    async with TestSessionLocal() as s:
+        assert await release_allocation_if_orphaned(s, alloc) is per_pass_releases
 
 
 @pytest.mark.parametrize("reservation_wide", [True, False])

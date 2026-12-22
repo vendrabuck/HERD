@@ -7,6 +7,11 @@ now stops once it passes the character budget. A document nested past the recurs
 limit raised RecursionError in the parse or the printing, which the route did not
 catch (a 500); it is now read as text that is not JSON. An honest document prints
 exactly as ``json.dumps(indent=2, sort_keys=True)`` printed it.
+
+The indented printer is the pure-Python encoder, a frame or two per level, so the
+900-deep printing comes within a few dozen frames of the recursion limit and the
+printing past a lowered limit reaches it: those calls run inside `collector_off()`
+(issue #2036), so no automatic collection runs an earlier test's finalizer there.
 """
 
 import asyncio
@@ -18,6 +23,7 @@ import pytest
 from app import config as config_module
 from app.services import extractor
 from app.services.extractor import _extract_json
+from herd_common.collector_off import collector_off
 
 from tests._json_depth import (
     deep_array,
@@ -56,7 +62,8 @@ def test_nested_arrays_print_at_most_the_budget_with_bounded_memory(items):
     data = _nested(900, items)
     tracemalloc.start()
     try:
-        text = _extract_json(data, _BUDGET)
+        with collector_off():
+            text = _extract_json(data, _BUDGET)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -66,11 +73,13 @@ def test_nested_arrays_print_at_most_the_budget_with_bounded_memory(items):
     assert peak < 32 * 1024 * 1024
     # What it printed is the start of the full printing: the full printing of the same
     # depth with ten items shares its first 810,000 characters of opening brackets.
-    shorter = json.dumps(json.loads(_nested(900, 10)), indent=2, sort_keys=True)
+    with collector_off():
+        shorter = json.dumps(json.loads(_nested(900, 10)), indent=2, sort_keys=True)
     assert len(shorter) > len(text)
     assert text == shorter[: len(text)]
 
-    result = _extract(data)
+    with collector_off():
+        result = _extract(data)
     assert len(result.text) == _BUDGET
     assert result.truncated is True
 
@@ -115,7 +124,8 @@ def test_the_real_printer_recursing_past_the_limit_is_raw_text():
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(300)
     try:
-        assert _extract_json(data, _BUDGET) == data.decode()
+        with collector_off():
+            assert _extract_json(data, _BUDGET) == data.decode()
     finally:
         sys.setrecursionlimit(limit)
 

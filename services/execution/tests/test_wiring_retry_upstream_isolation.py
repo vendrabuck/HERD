@@ -847,8 +847,10 @@ async def test_a_failure_in_one_release_pass_does_not_reach_a_later_pass_in_the_
 
 
 async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_tail():
-    """One reservation, A: a FAILED build row on switch X and a FAILED release row on
-    member switch M, both on A's allocation, which is defined on M and X. The tick's
+    """One reservation, A: a FAILED release row on member switch M, on A's allocation,
+    which is defined on M and X, and a FAILED build row on switch X that still names an
+    older, RELEASED allocation of A (the retry re-resolves it, WIRE-RETRY-8), so it does
+    not hold A's allocation at the release tail (WIRE-VLAN-4). The tick's
     build-intent check reads X first and it blips: A's build row is left FAILED for the
     tick. A's release row is still applied, and the release tail of that apply (a new
     release pass) reads X again, so both deletes run and the allocation's
@@ -864,11 +866,17 @@ async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_
         ).scalar_one()
         alloc.defined_switch_ids = [str(member_m), str(switch_x)]
         alloc.created_switch_ids = [str(member_m), str(switch_x)]
+        older = VlanAssignment(
+            reservation_id=res_a, fabric_id=uuid.uuid4(), vlan_id=1002, status="RELEASED"
+        )
+        s.add(older)
+        await s.flush()
+        alloc_id = alloc.id
         build = L2PortAssignment(
             reservation_id=res_a,
             switch_device_id=switch_x,
             port="p9",
-            vlan_assignment_id=alloc.id,
+            vlan_assignment_id=older.id,
             status="FAILED",
             intended="ACTIVE",
             attempts=1,
@@ -899,7 +907,8 @@ async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_
     after = await _snapshot("l2")
     assert after[build_id] == before[build_id], "the build row stays FAILED for the tick"
     assert after[release_id][0] == "RELEASED"
-    alloc_a = await _allocation_of(res_a)
+    async with TestSessionLocal() as s:
+        alloc_a = await s.get(VlanAssignment, alloc_id)
     assert (alloc_a.status, alloc_a.defined_switch_ids) == ("RELEASED", [])
 
 

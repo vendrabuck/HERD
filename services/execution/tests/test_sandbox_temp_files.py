@@ -55,6 +55,7 @@ from app.services.driver_sandbox import (
     ChildStartRefused,
     execute_driver_method,
 )
+from herd_common.collector_off import collector_off
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -178,7 +179,8 @@ def test_a_value_json_cannot_write_leaves_no_file_of_the_call(case, private_temp
     else:
         context["HERD_banner"] = make_value()
 
-    with pytest.raises(raised):
+    # Two cases write to the recursion limit; the collector is off for every case (#2036).
+    with collector_off(), pytest.raises(raised):
         execute_driver_method(driver_dir, "configure", context, method_kwargs=arguments)
 
     assert _left_behind(private_temp_root) == []
@@ -565,7 +567,9 @@ async def test_a_retry_of_stored_arguments_that_cannot_be_written_leaves_no_file
 
     monkeypatch.setattr(ex_service, "execute_driver_method", _execute)
 
-    response = await admin_client.post(f"/runs/{run_id}/retry")
+    # The arguments file's write runs to the recursion limit in the worker thread (#2036).
+    with collector_off():
+        response = await admin_client.post(f"/runs/{run_id}/retry")
 
     assert response.status_code == 200, response.text
     assert sorted(await _run_ids()) == sorted([run_id, response.json()["id"]])

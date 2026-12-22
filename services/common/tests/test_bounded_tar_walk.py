@@ -29,6 +29,7 @@ from herd_common.bounded_tar import (
     _CeilingTarInfo,
     ceiling_text,
 )
+from herd_common.collector_off import collector_off
 
 SMALL = TarCeilings(
     entries=4, stream_bytes=64 * 1024, member_header_bytes=2048, global_header_bytes=1024
@@ -426,10 +427,11 @@ def test_a_pax_header_just_under_the_read_bound_walks_under_the_driver_ceilings(
 
 def test_a_long_run_of_empty_extended_headers_ends_in_recursion_error_unchanged():
     """A header declaring 0 bytes counts 0 against the run, so the run is bounded by
-    tarfile reading it recursively: the walk lets that RecursionError through."""
+    tarfile reading it recursively: the walk lets that RecursionError through. The
+    walk runs to the recursion limit, so with the collector off (issue #2036)."""
     empty_pax = _header("././@PaxHeader", 0, tarfile.XHDTYPE)
     raw = _Counting(b"", length=10**6 * 512, fill=empty_pax)
-    with pytest.raises(RecursionError):
+    with collector_off(), pytest.raises(RecursionError):
         _names(raw, DRIVER_PACKAGE_CEILINGS)
     # tarfile takes several frames for each header, so the run ends in fewer headers
     # than the recursion limit allows frames.
