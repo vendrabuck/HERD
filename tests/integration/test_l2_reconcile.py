@@ -455,9 +455,9 @@ async def _l2_rows(client, reservation_id: str, port: str) -> list[dict]:
     ]
 
 
-async def _poll_l2_rows(client, reservation_id, port, predicate, *, timeout=30.0):
-    """Poll the port's L2 rows from the wiring status until `predicate(rows)` holds;
-    return those rows, or the last ones seen on timeout."""
+async def _poll_l2_rows(client, reservation_id, port, predicate, what, *, timeout=30.0):
+    """Poll the port's L2 rows from the wiring status until `predicate(rows)` holds and
+    return those rows; on timeout fail the test, naming `what` and the last rows seen."""
     deadline = asyncio.get_event_loop().time() + timeout
     rows: list[dict] = []
     while asyncio.get_event_loop().time() < deadline:
@@ -465,7 +465,7 @@ async def _poll_l2_rows(client, reservation_id, port, predicate, *, timeout=30.0
         if predicate(rows):
             return rows
         await asyncio.sleep(0.5)
-    return rows
+    pytest.fail(f"{what} within {timeout:.0f} s; last L2 rows of port {port}: {rows}")
 
 
 # Three fork saves, each polled to its row state, then a retry poll: past the suite's
@@ -500,7 +500,11 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
         saved = await _save_fork(admin_client, rid, wired)
         assert saved.status_code == 200, saved.text
         joined = await _poll_l2_rows(
-            admin_client, rid, "1", lambda rows: any(r["status"] == "ACTIVE" for r in rows)
+            admin_client,
+            rid,
+            "1",
+            lambda rows: any(r["status"] == "ACTIVE" for r in rows),
+            "port 1 never joined on the first save",
         )
         (first,) = [r for r in joined if r["status"] == "ACTIVE"]
 
@@ -516,6 +520,7 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
             rid,
             "1",
             lambda rows: any(r["id"] == first["id"] and r["status"] == "FAILED" for r in rows),
+            "the failed leave of port 1 never left its row FAILED",
         )
         (owed_row,) = [r for r in owed if r["id"] == first["id"]]
         assert owed_row["intended"] == "RELEASED", owed_row
@@ -527,6 +532,7 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
             rid,
             "1",
             lambda rows: any(r["status"] == "ACTIVE" and r["id"] != first["id"] for r in rows),
+            "the second save never recorded port 1's join on a row of its own",
         )
         (new_row,) = [r for r in both if r["status"] == "ACTIVE"]
         assert new_row["id"] != first["id"], "the join moved the owed row instead of its own"
@@ -552,9 +558,14 @@ async def test_l2_failed_leave_keeps_its_row_when_the_port_joins_again(
                 break
             await asyncio.sleep(1.0)
         by_id = {r["id"]: r for r in final}
-        assert by_id[first["id"]]["status"] == "RELEASED"
+        assert first["id"] in by_id, f"the owed row of port 1 is gone from the status: {final}"
+        assert by_id[first["id"]]["status"] == "RELEASED", (
+            f"the owed removal of port 1 never converged RELEASED: {final}"
+        )
         assert by_id[first["id"]]["vlan_assignment_id"] == first["vlan_assignment_id"]
-        assert by_id[new_row["id"]]["status"] == "ACTIVE"
+        assert by_id.get(new_row["id"], {}).get("status") == "ACTIVE", (
+            f"the join's row of port 1 is not ACTIVE: {final}"
+        )
     finally:
         if rid:
             await admin_client.delete(f"/reservations/{rid}")
