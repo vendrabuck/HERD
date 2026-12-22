@@ -278,11 +278,6 @@ export function createConnectionErrorText(err: unknown): string {
   return errorDetail(err, "Failed to create connection");
 }
 
-/** The first characters of a reservation's id, as the Reservations list shows it. */
-function shortReservationId(id: string): string {
-  return id.slice(0, 8);
-}
-
 /**
  * A reservation as an admin knows it: its purpose and its owner, either one
  * alone when the other is blank, and its short id when both are blank or it
@@ -292,7 +287,7 @@ export function reservationLabel(
   reservation: { purpose: string | null; owner_name: string } | undefined,
   id: string,
 ): string {
-  const shortId = "reservation " + shortReservationId(id);
+  const shortId = "reservation " + id.slice(0, 8);
   if (!reservation) return shortId;
   const owner = reservation.owner_name?.trim();
   const purpose = reservation.purpose?.trim();
@@ -334,7 +329,7 @@ export function refusedByReservationLabel(reservation: RefusedByReservation, isA
   const id = typeof reservation.id === "string" ? reservation.id : "";
   if (!named && !(isAdmin && id)) return HIDDEN_RESERVATION_TEXT;
   const label = reservationLabel(name, id);
-  return named && isAdmin && id ? `${label} ${shortReservationId(id)}` : label;
+  return named && isAdmin && id ? `${label} ${id.slice(0, 8)}` : label;
 }
 
 /** One cable of a chain, oriented along the walk: from one device and port to the next. */
