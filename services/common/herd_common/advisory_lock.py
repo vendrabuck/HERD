@@ -15,9 +15,12 @@ SQLite-test no-op gate before a third service invents a third variant.
   blocking acquire of the same key (herd_common.schema_init's startup
   schema upgrade, issue #1349). Execution's per-reservation wiring pass
   slot (nats_consumer._replica_pass_lock, issue #2107) takes session_lock
-  or session_try_lock on a pooled connection it holds in AUTOCOMMIT mode
-  for the whole pass, so no transaction is opened there and
-  session_try_lock's advice to commit promptly does not apply.
+  or session_try_lock on a connection of its own from dedicated_connection
+  (issue #2115): outside the service's pool, in AUTOCOMMIT mode, held for
+  the whole pass, so no transaction is opened there and session_try_lock's
+  advice to commit promptly does not apply. The pass asks session_lock_held
+  before each layer and before its stamp whether that connection's backend
+  still holds the lock (a lost connection releases it silently).
 - Transaction-scoped, blocking acquire, key derived from a Python-computed
   int via SHA256 (reservations._acquire_device_locks, serializing
   concurrent creates on the same device set): xact_lock, keyed through
@@ -47,10 +50,14 @@ invariant. That constant is owned by its call site (ldap_sync_service), not
 this module.
 """
 
+import contextlib
 import hashlib
+import weakref
+from collections.abc import AsyncIterator
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
 
 def is_postgres_dialect(dialect_name: str | None) -> bool:
@@ -132,3 +139,94 @@ async def session_unlock(conn: AsyncConnection, key: str) -> None:
     if not is_postgres_dialect(conn.dialect.name):
         return
     await conn.execute(text("SELECT pg_advisory_unlock(hashtext(:key))"), {"key": key})
+
+
+# Whether this backend holds the session-level advisory lock that
+# pg_advisory_lock(hashtext(:key)) takes. One bigint key shows in pg_locks as
+# classid (its high 32 bits), objid (its low 32 bits), and objsubid 1; hashtext
+# answers an int4, which the call widens to bigint with its sign.
+_SESSION_LOCK_HELD_SQL = """
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_locks AS l, (SELECT hashtext(:key)::bigint AS k) AS h
+        WHERE l.locktype = 'advisory'
+          AND l.pid = pg_backend_pid()
+          AND l.granted
+          AND l.objsubid = 1
+          AND l.classid::bigint = ((h.k >> 32) & 4294967295)
+          AND l.objid::bigint = (h.k & 4294967295)
+    )
+"""
+
+
+async def session_lock_held(conn: AsyncConnection, key: str) -> bool:
+    """Whether the backend of conn holds the session-scoped advisory lock on the
+    string key (the lock session_lock and session_try_lock take): one pg_locks
+    read for pg_backend_pid(). False means the lock is not held there; a backend
+    that is gone (a Postgres restart, a terminated backend, a dropped network)
+    makes the read raise what the driver raises. True with no SQL on any
+    non-Postgres dialect, like session_try_lock."""
+    if not is_postgres_dialect(conn.dialect.name):
+        return True
+    result = await conn.execute(text(_SESSION_LOCK_HELD_SQL), {"key": key})
+    return bool(result.scalar_one())
+
+
+# One NullPool engine per service engine, built on first use (dedicated_connection).
+_DEDICATED_ENGINES: "weakref.WeakKeyDictionary[object, AsyncEngine]" = weakref.WeakKeyDictionary()
+
+
+def _dedicated_engine(engine: AsyncEngine) -> AsyncEngine:
+    dedicated = _DEDICATED_ENGINES.get(engine.sync_engine)
+    if dedicated is None:
+        # The same URL object, so the same database, credentials, and URL query
+        # (TLS options included); make_database passes no connect_args, and
+        # test_every_option_of_the_service_engine_is_one_the_lock_engine_handles
+        # fails if it gains one.
+        dedicated = create_async_engine(
+            engine.url,
+            poolclass=NullPool,
+            isolation_level="AUTOCOMMIT",
+            hide_parameters=True,
+        )
+        _DEDICATED_ENGINES[engine.sync_engine] = dedicated
+    return dedicated
+
+
+@contextlib.asynccontextmanager
+async def dedicated_connection(engine: AsyncEngine) -> AsyncIterator[AsyncConnection]:
+    """A connection of its own to engine's database, outside engine's pool, in
+    AUTOCOMMIT mode, for a session-scoped advisory lock held across a long run
+    (issue #2115). It comes from a NullPool engine on engine's URL (the shape of
+    herd_common.schema_init's startup lock), so it takes no slot of engine's pool
+    and is never handed to another caller: when the block ends it is closed, which
+    ends its Postgres session and every session lock it still holds. If the block
+    raised (a cancellation included) or the close raises, it is invalidated
+    instead: SQLAlchemy closes the driver connection without a reset, forcing the
+    close if it fails or has not finished within 2 seconds, which ends the session
+    too.
+    Opening it raises what the driver raises when the database cannot be reached.
+    Costs one Postgres connection, beyond the pool's, for as long as the block runs.
+    """
+    conn = await _dedicated_engine(engine).connect()
+    try:
+        yield conn
+    except BaseException:
+        await _hard_close(conn)
+        raise
+    try:
+        await conn.close()
+    except BaseException:
+        await _hard_close(conn)
+        raise
+
+
+async def _hard_close(conn: AsyncConnection) -> None:
+    """Invalidate conn, then release the invalidated SQLAlchemy connection. The
+    invalidate closes the driver connection without a reset, forcing the close if it
+    fails or has not finished within 2 seconds (asyncpg's close, then its terminate),
+    which ends the Postgres session."""
+    with contextlib.suppress(Exception):
+        await conn.invalidate()
+    with contextlib.suppress(Exception):
+        await conn.close()
