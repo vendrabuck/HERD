@@ -14,6 +14,11 @@ login path caught: every LDAP login answered 500.
 Input-dependent behavior runs through a real ldap3 `Connection` (`MOCK_SYNC`,
 tests/_mock_directory.py), which builds and parses the filter exactly as it would
 for a real directory.
+
+The `deeply_nested` template drives ldap3's `compile_filter`, one frame per level, to
+the interpreter's recursion limit, so every check of a template here runs inside
+`collector_off()` (issue #2036): an automatic collection at that depth ran an earlier
+test's finalizer with no frame to spare and failed a gate run.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import pytest
 from app.config import Settings, settings
 from app.models.user import User
 from app.services import ldap_service
+from herd_common.collector_off import collector_off
 from sqlalchemy import func, select
 
 from tests import _mock_directory
@@ -162,7 +168,8 @@ def _outcome(username: str, password: str):
 
 @pytest.mark.parametrize("template,reason,cls", DEFECTS.values(), ids=DEFECTS.keys())
 def test_every_defect_is_found_with_its_reason(template, reason, cls):
-    problem = ldap_service.user_filter_problem(template)
+    with collector_off():
+        problem = ldap_service.user_filter_problem(template)
     assert problem is not None
     assert problem.reason == reason
     assert type(problem.__cause__ or problem).__name__ == cls
@@ -201,7 +208,7 @@ def test_the_search_itself_never_raises_anything_but_unavailable(
     IndexError, ValueError, RecursionError, or UnicodeEncodeError, and no
     connection is opened."""
     monkeypatch.setattr(settings, "ldap_user_filter", template)
-    with pytest.raises(ldap_service.LdapUnavailableError):
+    with collector_off(), pytest.raises(ldap_service.LdapUnavailableError):
         ldap_service._search_user(KNOWN)
     assert directory.connections == []
 
@@ -218,7 +225,7 @@ def test_a_login_gets_the_same_outage_for_every_name_and_password(
     for username, password in ((KNOWN, GOOD), (KNOWN, "wrong"), (UNKNOWN, GOOD), (KNOWN, "")):
         directory.connections.clear()
         caplog.clear()
-        with caplog.at_level(logging.INFO, logger="app.services.ldap_service"):
+        with collector_off(), caplog.at_level(logging.INFO, logger="app.services.ldap_service"):
             assert _outcome(username, password) == "outage"
         assert directory.connections == [], "no directory call with an unusable filter"
         shape = tuple(
@@ -352,7 +359,7 @@ def _ldap_settings(**changes) -> Settings:
 
 @pytest.mark.parametrize("template,reason,cls", DEFECTS.values(), ids=DEFECTS.keys())
 def test_startup_reports_a_defect_once_in_ldap_mode(caplog, template, reason, cls):
-    with caplog.at_level(logging.INFO, logger="app.services.ldap_service"):
+    with collector_off(), caplog.at_level(logging.INFO, logger="app.services.ldap_service"):
         fired = ldap_service.log_ldap_startup_problems(_ldap_settings(ldap_user_filter=template))
     assert fired == ["ldap_user_filter_invalid"]
     assert [(r.levelname, r.action, r.reason, r.exception_class) for r in caplog.records] == [
@@ -393,6 +400,7 @@ async def test_the_lifespan_reports_it_and_still_boots(monkeypatch, caplog, temp
         patch("app.main._seed_not_grouped", AsyncMock()),
         patch("app.main.ldap_group_sync_loop_enabled", return_value=False),
         caplog.at_level(logging.ERROR, logger="app.services.ldap_service"),
+        collector_off(),
     ):
         async with lifespan(MagicMock()):
             booted = True
@@ -441,7 +449,9 @@ async def test_the_route_answers_503_never_500(client, directory, monkeypatch, t
     monkeypatch.setattr(settings, "ldap_user_filter", template)
     answers = []
     for username in (KNOWN, UNKNOWN):
-        response = await client.post("/login", json={"email": username, "password": GOOD})
+        # The check runs in a worker thread; the switch is process-wide.
+        with collector_off():
+            response = await client.post("/login", json={"email": username, "password": GOOD})
         answers.append((response.status_code, response.json()))
     assert answers == [(503, UNAVAILABLE), (503, UNAVAILABLE)]
     assert directory.connections == []
