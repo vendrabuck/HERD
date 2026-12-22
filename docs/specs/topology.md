@@ -688,21 +688,24 @@ TOPO-TVER-5 (section 4).
   Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_applies_snapshot_and_creates_new_version`, `test_non_creator_can_read_but_not_restore`, `test_admin_can_restore`, `test_restore_with_description_and_restore_name`)
 - **TOPO-VER-5.** Restore is refused with 409 `{message, reservations}` while any
   `PENDING`, `PENDING_PROVISION`, or `ACTIVE` reservation references the topology,
-  including the caller's own and for admins; the lookup fails open. Each entry holds
-  `id`, `status`, and `end_time`, and, for a reservation the caller may see, `purpose`
-  (one line of at most 120 characters, or null) and `owner_name` (issue #2153): every one
-  for an admin, and for the topology's creator their own and those all of whose devices
-  are visible to them (`may_see_reservation`, the calendar's rule). The names are read
+  including the caller's own and for admins; the lookup fails open. The entry of a
+  reservation the caller may see is `{id, status, end_time, purpose, owner_name}`, the
+  purpose one line of at most 120 characters or null (issue #2153): every one for an
+  admin, and for the topology's creator their own and those all of whose devices are
+  visible to them (`may_see_reservation`, the calendar's rule). A holder the caller may
+  not see is described by its status only: its entry is `{status}`. The names are read
   after the refusal is decided (`POST /internal/names`, `reservations.md`
-  RES-INTERNAL-9); when they, or the caller's visibility, cannot be read, no other
-  user's is named, and the caller's own still carries their name. The Restore dialog lists each
-  by its purpose and owner, either one alone when the other is blank, with its status;
-  one the server did not name reads `another user's reservation`, or for an admin its
-  id's first 8 characters. By decision
+  RES-INTERNAL-9). When they, or the caller's visibility, cannot be read, every other
+  user's entry is `{status}` for the creator; when the names cannot be read an admin's
+  entries keep `id`, `status`, and `end_time`; and the caller's own always carries their
+  name. The Restore dialog lists each by its purpose and owner, either one alone when the
+  other is blank, with its status; for an admin the first 8 characters of its id follow
+  the name, and stand alone when the server sent none; for anyone else one without a name
+  reads `another user's reservation`. By decision
   ([USER_GUIDE.md](../USER_GUIDE.md) and [TOPOLOGY_EDITOR.md](../TOPOLOGY_EDITOR.md):
   restore is blocked while a reservation still references the topology). \
   Enforced in: `services/cabling/app/routes/versions.py` (`restore_version`, `_named_for_caller`); `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`); `services/common/herd_common/reservation_names.py` (`name_blocking_reservations`); `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (`RestoreConfirmDialog`); `frontend/src/lib/connectionSharing.ts` (`refusedByReservationLabel`) \
-  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_blocked_by_active_reservation`, `test_an_admins_restore_refusal_names_every_blocking_reservation`, `test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_shows_them`, `test_a_creator_is_told_no_other_users_name_when_a_read_fails`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`says another user's reservation to a regular user the server hid one from`, `falls back to the short id for an admin`); `tests/integration/test_restore_refusals_name_reservations.py` (`test_a_restore_refusal_names_only_the_bookings_the_reader_may_see`); `services/cabling/tests/test_route_handlers_direct.py` (`test_versions_restore_blocked_by_active_reservation`)
+  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_blocked_by_active_reservation`, `test_an_admins_restore_refusal_names_every_blocking_reservation`, `test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_shows_them`, `test_a_creator_who_sees_every_device_reads_all_and_one_who_sees_none_their_own`, `test_an_admin_keeps_every_key_when_no_name_can_be_read`, `test_a_creator_is_told_no_other_users_name_when_a_read_fails`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`says another user's reservation to a regular user the server hid one from`, `says it of an entry that holds only a status, whoever reads`, `gives an admin the short id after the name, and alone without one`, `tells an admin two bookings of one purpose, owner, and status apart, and nobody else by an id`); `frontend/src/test/pages/TopologyEditorPage.ErrorText.test.tsx` (`lists the blocking reservations by the name the server sent, one with only a status included`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_blocked_restore_names_the_reservation_by_its_purpose_and_owner`); `tests/integration/test_restore_refusals_name_reservations.py` (`test_a_restore_refusal_names_only_the_bookings_the_reader_may_see`); `services/cabling/tests/test_route_handlers_direct.py` (`test_versions_restore_blocked_by_active_reservation`)
 - **TOPO-VER-6.** The editor's History panel lists every version of the topology, newest
   first, read across all pages of the list route (500 a page), so the oldest version of
   a long history can be viewed, compared, and restored; a failed read of any page, before

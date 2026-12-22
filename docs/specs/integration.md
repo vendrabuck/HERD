@@ -1065,16 +1065,23 @@ not set up.
   RES-INTERNAL-9), never carried in the event, whose every consumer, the registered
   webhooks included, would then receive it. It is one line of at most 120 characters
   (`purpose_as_name`: white space runs become one space, control characters and explicit
-  direction controls are dropped, a longer text ends in `...`), sent as plain text. One
-  such event costs one read on each delivery of its message and every other event none;
-  the read has 2 seconds in all, is never retried, and fails open: with no usable
+  direction controls are dropped, a longer text ends in `...`, and one that would show
+  only white space and format characters counts as none), sent as plain text. One
+  such event costs at most one read on each delivery of its message and every other event
+  none; the read has 2 seconds in all, is never retried, and fails open: with no usable
   answer, no reservation, no purpose, or a reservation whose owner is not the
   recipient, the text is the one with the short id alone, and the notification is still
-  delivered. The chat and webhook channels, whose readers may not see the reservation,
+  delivered. The consumer handles one message at a time, so a read that got no answer (a
+  timeout, or a connection that failed or broke) is followed by a pause of 30 seconds in
+  that process (`NamesReadPause`), in which such an event makes no read and takes the text
+  with the short id alone; the first one after the pause reads again. While reservations
+  does not answer, these reads therefore hold the stream for at most 2 seconds, then not
+  at all for 30, however many events wait. An answer of any kind, an error status
+  included, starts no pause: the next read may name its reservation. The chat and webhook channels, whose readers may not see the reservation,
   always send the text with the short id alone, and the stored `data` never holds the
   purpose. A notification stored before this rule keeps its text. \
-  Enforced in: `services/notifications/app/services/event_router.py` (`_purpose_for_owner`, `_NAMES_ITS_RESERVATION`, `_reservation_label`, `build_messages`); `services/notifications/app/services/dispatchers/base.py` (`DispatchMessage`); `services/common/herd_common/reservation_names.py` (`fetch_reservation_names`, `purpose_as_name`) \
-  Pinned by: `services/notifications/tests/test_reservation_purpose_in_text.py` (`test_the_owner_reads_the_purpose_then_the_short_id`, `test_one_bounded_read_with_the_internal_token`, `test_an_event_whose_text_names_no_reservation_reads_nothing`, `test_without_a_purpose_the_text_is_the_short_id_alone`, `test_an_unreachable_reservations_costs_the_purpose_and_nothing_else`, `test_a_read_that_hangs_is_given_up_at_the_deadline`, `test_a_burst_of_failures_reads_once_for_each_and_never_again`, `test_the_longest_purpose_leaves_a_body_its_column_holds`, `test_the_bell_and_the_email_say_the_purpose_and_no_shared_channel_does`); `services/common/tests/test_reservation_names.py` (`test_a_purpose_as_a_name_is_one_bounded_line`, `test_any_failure_is_no_name_one_warning_and_no_second_try`, `test_the_whole_read_has_one_deadline`); `tests/integration/test_reservation_failed_notification.py` (`test_failed_reservation_notifies_owner_in_app`); `tests/e2e/test_notifications_bell.py` (`test_the_bell_names_a_failed_reservation_by_its_purpose`)
+  Enforced in: `services/notifications/app/services/event_router.py` (`_purpose_for_owner`, `_names_read_pause`, `_NAMES_ITS_RESERVATION`, `_reservation_label`, `build_messages`); `services/notifications/app/services/dispatchers/base.py` (`DispatchMessage`); `services/common/herd_common/reservation_names.py` (`fetch_reservation_names`, `NamesReadPause`, `purpose_as_name`) \
+  Pinned by: `services/notifications/tests/test_reservation_purpose_in_text.py` (`test_the_owner_reads_the_purpose_then_the_short_id`, `test_one_bounded_read_with_the_internal_token`, `test_an_event_whose_text_names_no_reservation_reads_nothing`, `test_without_a_purpose_the_text_is_the_short_id_alone`, `test_an_unreachable_reservations_costs_the_purpose_and_nothing_else`, `test_a_read_that_hangs_is_given_up_at_the_deadline`, `test_a_burst_of_failures_reads_once_for_each_and_never_again`, `test_a_burst_while_reservations_does_not_answer_reads_once_until_the_pause_ends`, `test_an_answer_that_names_nothing_starts_no_pause`, `test_the_longest_purpose_leaves_a_body_its_column_holds`, `test_the_bell_and_the_email_say_the_purpose_and_no_shared_channel_does`); `services/common/tests/test_reservation_names.py` (`test_a_purpose_as_a_name_is_one_bounded_line`, `test_any_failure_is_no_name_one_warning_and_no_second_try`, `test_a_read_with_no_answer_pauses_the_next_ones_then_one_tries_again`, `test_a_read_that_got_an_answer_starts_no_pause`, `test_the_whole_read_has_one_deadline`); `tests/integration/test_reservation_failed_notification.py` (`test_failed_reservation_notifies_owner_in_app`); `tests/e2e/test_notifications_bell.py` (`test_the_bell_names_a_failed_reservation_by_its_purpose`)
 
 **Out of scope.** When reservations stages each event (`reservations.md`, section 6).
 
@@ -1657,7 +1664,7 @@ the log action.
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
 | Out (notifications) | user-profile | `GET /preferences/internal?user_id` (internal token, 5 s), cached | a recipient's preferences | Fail open: defaults for that event, not cached (INTEG-PREFS-6, INTEG-PREFS-7) |
 | Out (notifications) | user-profile | `GET /preferences`, `PATCH /preferences` (caller's JWT, `USER_PROFILE_TIMEOUT_SECONDS`, 10 s by default) | the preferences proxy | Fail closed: 503 (INTEG-PREFS-3) |
-| Out (notifications) | reservations | `POST /internal/names` (internal token, 2 s in all) | the purpose in a text that names a reservation | Fail open: the short id alone (INTEG-ROUTE-10) |
+| Out (notifications) | reservations | `POST /internal/names` (internal token, 2 s in all) | the purpose in a text that names a reservation | Fail open: the short id alone, and no read for 30 s after one with no answer (INTEG-ROUTE-10) |
 | Out (notifications) | auth | `GET /internal/users/{id}/contact` (internal token, 5 s), cached | email address, chat username | Fail open: email skipped, chat by id, not cached (INTEG-OUT-5, INTEG-OUT-6) |
 | Out (notifications) | SMTP server, chat URL, outbound webhook URL | SMTP send, `POST` (the channel's timeout) | outbound channels | Logged and swallowed; claim released (INTEG-OUT-3, INTEG-OUT-4) |
 | Out (both) | NATS | DLQ publish | dead letters | Logged; the message is still acked (INTEG-CONSUME-9, INTEG-NCONSUME-9) |

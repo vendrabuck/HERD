@@ -782,12 +782,12 @@ deleted, and can be booked.
   Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DevicePage`, `UntypedFieldValues`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`)
 - **INV-DEV-14.** The delete refusal text names member and transit holders separately
-  and reports the true connection total, not the capped id sample. A single transit
-  holder is named by its purpose and owner, either one alone when the other is blank,
-  and by the first 8 characters of its id only when the server sent neither (issue
-  #2153); several are counted. \
-  Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `transitHolderLabel`); `frontend/src/lib/connectionSharing.ts` (`refusedByReservationLabel`) \
-  Pinned by: `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` (`names a single transit-only reservation`, `names the transit holder %j by purpose and owner`, `falls back to the short id when the names are %j`, `mentions both causes when the device is a member and a transit hop`, `reports the true total, not the capped id sample`)
+  and reports the true connection total, not the capped id sample. Up to three
+  transit holders are each named by purpose and owner, either one alone when the other is
+  blank, and by the first 8 characters of the id only when the server sent neither
+  (issue #2153); past three, `and N more` gives the count of the rest. \
+  Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `transitHolderLabel`, `transitHoldersText`); `frontend/src/lib/connectionSharing.ts` (`reservationLabel`, `sentReservationName`) \
+  Pinned by: `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` (`names a single transit-only reservation`, `names the transit holder %j by purpose and owner`, `falls back to the short id when the names are %j`, `names up to three of the transit holders %j, then counts the rest`, `gives the short id of each of several holders the server did not name`, `mentions both causes when the device is a member and a transit hop`, `reports the true total, not the capped id sample`)
 - **INV-DEV-15.** Edit copies the device as it stands at that moment into the form, and
   the device page's Save sends only the fields the admin changed since then (name,
   topology type, status, or the whole `field_data` object); a status the admin did not

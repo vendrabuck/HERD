@@ -1717,6 +1717,24 @@ owner visibility of their own instance device (issue #1030); inventory intersect
 answer with instance devices, so physical devices gain nothing from it. Internal-token
 only (403 `Invalid internal token` otherwise).
 
+### Read what names a reservation (internal)
+
+```
+POST /api/reservations/internal/names
+X-Internal-Token: <internal-api-token>
+
+{"reservation_ids": ["<uuid>", ...]}
+```
+
+Takes 1 to 100 ids and returns a list of `{id, user_id, owner_name, purpose, device_ids}`,
+one for each id that names a reservation, whoever owns it and whatever its status; the
+purpose is one line of at most 120 characters, or null (issue #2153). Used by
+notifications to name a reservation to its owner, by inventory in the device delete and
+configuration restore refusals, and by cabling in the topology restore refusal. The
+answer is not filtered by anyone's visibility: each of them shows a purpose or an owner
+only to the reservation's owner, an admin, or a user who may see every device of it.
+Internal-token only (403 `Invalid internal token` otherwise).
+
 ---
 
 ## Inventory Management (Admin Operations)
