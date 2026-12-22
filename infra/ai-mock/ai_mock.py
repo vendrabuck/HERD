@@ -53,7 +53,12 @@ The scripts, chosen from the request:
   with a get_device call, under the stop reason that ends a turn (`end_turn`, OpenAI
   `stop`), not the one that asks for a tool round: the reply a model can send that
   ends the tool loop while still holding a call; when the current turn already holds
-  a call, it answers that the call was dispatched. A script answers in
+  a call, it answers that the call was dispatched. `path <source uuid> <target
+  uuid>` (issue #2149) calls find_path, then answers with every path the result
+  carries, `the devices are connected; path 1: <hop> to <hop> ...; path 2: ...`, each
+  hop written as the result gives it: its `device_name`, else its
+  `device_description`, else `id <device_id>`, else `nothing`, so the answer shows
+  what the product handed the model for every hop, an id included. A script answers in
   text, never calls a tool, as soon as a step it needs failed or a tool it needs is
   not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
   unknown script name is unscripted.
@@ -479,12 +484,55 @@ def end_with_call_script(conversation: Conversation, arguments: str) -> Reply:
     )
 
 
+def hop_words(hop: Any) -> str:
+    """How the `path` script writes one hop: exactly what the result gives it to call
+    the device by, an id when that is all it got."""
+    if not isinstance(hop, dict):
+        return "nothing"
+    for key in ("device_name", "device_description"):
+        if isinstance(hop.get(key), str) and hop[key]:
+            return hop[key]
+    if hop.get("device_id"):
+        return f"id {hop['device_id']}"
+    return "nothing"
+
+
+def path_answer(paths: list[Any]) -> str:
+    """The `path` script's answer after its prefix. The stack tests build the line
+    they expect for a path with hop_words."""
+    parts = ["the devices are connected"]
+    for n, path in enumerate(paths, start=1):
+        hops = path if isinstance(path, list) else []
+        parts.append(f"path {n}: " + " to ".join(hop_words(hop) for hop in hops))
+    return "; ".join(parts)
+
+
+def path_script(conversation: Conversation, arguments: str) -> Reply:
+    devices = UUID.findall(arguments)
+    if len(devices) < 2:
+        return _answer("path needs two device ids")
+    if not conversation.exchanges:
+        return _call(
+            conversation,
+            "find_path",
+            {"source_device_id": devices[0], "target_device_id": devices[1]},
+        )
+    result = _result_json(conversation.exchanges[-1])
+    if result is None:
+        return _answer("find_path failed")
+    paths = result.get("paths")
+    if not result.get("reachable") or not isinstance(paths, list) or not paths:
+        return _answer("the devices are not connected")
+    return _answer(path_answer(paths))
+
+
 ASSISTANT_SCRIPTS = {
     "read": read_script,
     "write": write_script,
     "docs": docs_script,
     "deep": deep_script,
     "end-with-call": end_with_call_script,
+    "path": path_script,
 }
 
 
