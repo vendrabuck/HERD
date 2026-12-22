@@ -234,6 +234,7 @@ async def _row(
     res=RES_ID,
     port=PORT,
     sw=SW,
+    claimed_until=None,
 ):
     async with TestSessionLocal() as s:
         row = L2PortAssignment(
@@ -245,6 +246,7 @@ async def _row(
             intended=intended,
             attempts=attempts,
             last_error=err,
+            claimed_until=claimed_until,
         )
         s.add(row)
         await s.commit()
@@ -360,6 +362,34 @@ async def test_the_per_pass_check_still_releases_an_allocation_no_failed_row_nam
     assert await _alloc_status(n1) == "RELEASED"
     assert await _alloc_status(n2) == "ACTIVE"
     assert _deletes(calls) == [OWN_VLAN]
+    await _foreign_unchanged(*foreign)
+
+
+async def test_the_per_pass_check_goes_on_after_an_allocation_it_keeps(caplog):
+    """One pass checks three allocations in this order: N1, held by a row that owes a
+    removal; N2, held by a pending join; and N3, which no row names. Keeping N1 and N2
+    does not end the pass: each gets its own INFO line, and N3 is released and its VLAN
+    deleted."""
+    from app.services.nats_consumer import _release_orphaned_allocations
+
+    foreign = await _foreign()
+    third_vlan = next(n for n in range(VLAN_MIN, VLAN_MAX) if n not in (OWN_VLAN, OTHER_VLAN))
+    n1 = await _alloc(OWN_VLAN)
+    n2 = await _alloc(OTHER_VLAN)
+    n3 = await _alloc(third_vlan)
+    await _row(n1, **FAILED_ROWS["owed_at_cap"])
+    await _row(n2, **FAILED_ROWS["pending_join"], port=PORT_2)
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up, caplog.at_level("INFO"):
+        await _release_orphaned_allocations([n1, n2, n3], _db_session_factory(), up.reader)
+    assert [await _alloc_status(n) for n in (n1, n2, n3)] == ["ACTIVE", "ACTIVE", "RELEASED"]
+    assert _deletes(calls) == [third_vlan]
+    held = [
+        r.vlan_assignment_id
+        for r in caplog.records
+        if getattr(r, "action", None) == "vlan_release_held_for_failed_row"
+    ]
+    assert held == [str(n1), str(n2)]
     await _foreign_unchanged(*foreign)
 
 
@@ -765,10 +795,12 @@ async def test_a_pinned_row_of_a_live_reservation_is_settled_by_joining_the_port
 
 async def test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_for_good():
     """The teardown leaves a pending join another pass holds a live claim on
-    (WIRE-TEARDOWN-6) and removes the reservation's other port from N1. The per-pass
-    check keeps N1, as the reservation-wide check already did. When the holder ends
-    without settling the row, no channel drives it: the tick and the manual retry leave
-    it, and the frozen-wiring warning counts the row and the allocation."""
+    (WIRE-TEARDOWN-6) and removes the reservation's other port from N1. The
+    reservation-wide check already kept N1 for such a row; the per-pass check released it
+    when the same teardown removed another port of N1, as here, and now keeps it too.
+    When the holder ends without settling the row, no channel drives it: the tick and the
+    manual retry leave it, and the frozen-wiring warning counts the row and the
+    allocation."""
     from app.services.frozen_wiring import find_frozen_unsettled
     from app.services.wiring_retry_service import WiringReservationFrozen
 
@@ -885,6 +917,18 @@ async def test_a_number_another_reservation_owes_a_removal_on_is_not_the_preferr
     is X, gets another number in that component."""
     x = 1234
     await _released_owing(x, **FAILED_ROWS[kind])
+    b = _reservation_preferring(x)
+    _va, vlan = await _pick(b)
+    assert vlan != x
+
+
+async def test_a_number_is_held_while_a_retry_has_claimed_the_row_owing_the_removal():
+    """A retry pass has claimed A's owed row (`claimed_until` in the future), so its removal
+    may be running: the row still owes it, and B, whose preferred number is X, gets
+    another number until the row is settled."""
+    x = 1234
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+    await _released_owing(x, **FAILED_ROWS["plain_leave"], claimed_until=until)
     b = _reservation_preferring(x)
     _va, vlan = await _pick(b)
     assert vlan != x
