@@ -1005,8 +1005,10 @@ not set up.
 - **INTEG-ROUTE-6.** `reservation.failed` produces one message for the payload's
   `user_id`, titled `Reservation failed`, with the body `Reservation <first eight
   characters of the id> for <device count> failed.` (`Reservation for <device count>
-  failed.` when the payload has no `reservation_id`). The text is built from the id and
-  the device count only, so no upstream error text reaches any channel (#1077). The event
+  failed.` when the payload has no `reservation_id`); in the app and in email the
+  reservation is named by its purpose first (INTEG-ROUTE-10). The text is built from the
+  purpose, the id, and the device count only, so no upstream error text reaches any
+  channel (#1077). The event
   key is in `DEFAULT_EVENT_TYPES`, so it is on unless the user stored it off, including
   for a user whose stored preferences predate the key (INTEG-PREFS-1). \
   Enforced in: `services/notifications/app/services/event_router.py` (`_render_failed`, `_reservation_label`, `_RENDERERS`); `services/notifications/app/schemas/preferences.py` (`DEFAULT_EVENT_TYPES`, `with_defaults`) \
@@ -1026,7 +1028,8 @@ not set up.
 - **INTEG-ROUTE-8.** `reservation.wiring_refused` produces one message for the
   payload's `user_id`, titled `Wiring not set up`, with the body `Reservation <first
   eight characters of the id> is active, but its wiring was not set up: <cause>
-  <next>`. The cause is `a port it needs is in use by another active booking.` for the
+  <next>`; in the app and in email the reservation is named by its purpose first
+  (INTEG-ROUTE-10). The cause is `a port it needs is in use by another active booking.` for the
   reason `port_claimed`, `its topology uses a device that is not in the reservation.`
   for `device_not_in_reservation`, and `its topology could not be wired as drawn.` for
   `other` and for any other value, a non-string included. The next sentences are `HERD
@@ -1034,7 +1037,7 @@ not set up.
   up its wiring by itself and tells you. You have nothing to do.` (`WIRING_RETRYING_TEXT`;
   the telling is INTEG-ROUTE-9) only for `port_claimed` with `retrying` the JSON
   boolean true, and `Open its Wiring tab to see what to do.` otherwise. The text is
-  built from the id, the reason, and that flag only, so no port, device, other booking,
+  built from the purpose, the id, the reason, and that flag only, so no port, device, other booking,
   or upstream text reaches any channel (`reservations.md` RES-FORK-23). The event key is
   in `DEFAULT_EVENT_TYPES`, on unless the user stored it off, including for stored
   preferences that predate it (INTEG-PREFS-1). \
@@ -1044,15 +1047,34 @@ not set up.
   payload's `user_id`, titled `Wiring no longer blocked`, with the body `Reservation
   <first eight characters of the id> is no longer blocked: HERD is now setting up its
   wiring. Its Wiring tab shows the progress.` (`Reservation is no longer blocked: ...`
-  when the id is missing). It says the wiring is being set up, never that it is set up:
+  when the id is missing); in the app and in email the reservation is named by its
+  purpose first (INTEG-ROUTE-10). It says the wiring is being set up, never that it is set up:
   the event marks cabling accepting the fork, and execution builds the wiring after it
-  (`reservations.md` RES-FORK-25). The text is built from the id alone, so no reason,
-  port, device, other booking, or upstream text reaches any channel, whatever else the
+  (`reservations.md` RES-FORK-25). The text is built from the purpose and the id alone, so no
+  reason, port, device, other booking, or upstream text reaches any channel, whatever else the
   payload holds; a missing or malformed `user_id` produces nothing (INTEG-ROUTE-1). It
   has no preference of its own: the owner's `reservation.wiring_refused` choice decides
   it (INTEG-PREFS-11). \
   Enforced in: `services/notifications/app/services/event_router.py` (`_render_wiring_unblocked`, `WIRING_UNBLOCKED_TITLE`, `_RENDERERS`, `build_messages`) \
   Pinned by: `services/notifications/tests/test_event_router.py` (`test_wiring_unblocked_tells_the_owner_their_wiring_is_being_set_up`, `test_wiring_unblocked_text_carries_nothing_but_the_fixed_words`, `test_wiring_unblocked_without_a_usable_owner_is_skipped`, `test_wiring_unblocked_without_a_reservation_id_still_reads`); `services/notifications/tests/test_functional_dispatch_path.py` (`test_a_cleared_refusal_reaches_its_owner_once_under_the_refusal_choice`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
+- **INTEG-ROUTE-10.** The three texts that name a reservation (INTEG-ROUTE-6, 8, and 9)
+  name it, in the app and in email, as `Reservation "<purpose>" (<first eight characters
+  of the id>)`, where the rules above write `Reservation <first eight characters of the
+  id>` (issue #2153). The reader is the owner, so the owner's name is left out. The
+  purpose is read from reservations when the text is built (`POST /internal/names`,
+  RES-INTERNAL-9), never carried in the event, whose every consumer, the registered
+  webhooks included, would then receive it. It is one line of at most 120 characters
+  (`purpose_as_name`: white space runs become one space, control characters and explicit
+  direction controls are dropped, a longer text ends in `...`), sent as plain text. One
+  such event costs one read on each delivery of its message and every other event none;
+  the read has 2 seconds in all, is never retried, and fails open: with no usable
+  answer, no reservation, no purpose, or a reservation whose owner is not the
+  recipient, the text is the one with the short id alone, and the notification is still
+  delivered. The chat and webhook channels, whose readers may not see the reservation,
+  always send the text with the short id alone, and the stored `data` never holds the
+  purpose. A notification stored before this rule keeps its text. \
+  Enforced in: `services/notifications/app/services/event_router.py` (`_purpose_for_owner`, `_NAMES_ITS_RESERVATION`, `_reservation_label`, `build_messages`); `services/notifications/app/services/dispatchers/base.py` (`DispatchMessage`); `services/common/herd_common/reservation_names.py` (`fetch_reservation_names`, `purpose_as_name`) \
+  Pinned by: `services/notifications/tests/test_reservation_purpose_in_text.py` (`test_the_owner_reads_the_purpose_then_the_short_id`, `test_one_bounded_read_with_the_internal_token`, `test_an_event_whose_text_names_no_reservation_reads_nothing`, `test_without_a_purpose_the_text_is_the_short_id_alone`, `test_an_unreachable_reservations_costs_the_purpose_and_nothing_else`, `test_a_read_that_hangs_is_given_up_at_the_deadline`, `test_a_burst_of_failures_reads_once_for_each_and_never_again`, `test_the_longest_purpose_leaves_a_body_its_column_holds`, `test_the_bell_and_the_email_say_the_purpose_and_no_shared_channel_does`); `services/common/tests/test_reservation_names.py` (`test_a_purpose_as_a_name_is_one_bounded_line`, `test_any_failure_is_no_name_one_warning_and_no_second_try`, `test_the_whole_read_has_one_deadline`); `tests/integration/test_reservation_failed_notification.py` (`test_failed_reservation_notifies_owner_in_app`); `tests/e2e/test_notifications_bell.py` (`test_the_bell_names_a_failed_reservation_by_its_purpose`)
 
 **Out of scope.** When reservations stages each event (`reservations.md`, section 6).
 
@@ -1635,6 +1657,7 @@ the log action.
 | Out (notifications) | reservations | `GET /internal/active-users?device_id` (internal token, 5 s) | health recipients | Fail open: no holder recipients (INTEG-HEALTH-6) |
 | Out (notifications) | user-profile | `GET /preferences/internal?user_id` (internal token, 5 s), cached | a recipient's preferences | Fail open: defaults for that event, not cached (INTEG-PREFS-6, INTEG-PREFS-7) |
 | Out (notifications) | user-profile | `GET /preferences`, `PATCH /preferences` (caller's JWT, `USER_PROFILE_TIMEOUT_SECONDS`, 10 s by default) | the preferences proxy | Fail closed: 503 (INTEG-PREFS-3) |
+| Out (notifications) | reservations | `POST /internal/names` (internal token, 2 s in all) | the purpose in a text that names a reservation | Fail open: the short id alone (INTEG-ROUTE-10) |
 | Out (notifications) | auth | `GET /internal/users/{id}/contact` (internal token, 5 s), cached | email address, chat username | Fail open: email skipped, chat by id, not cached (INTEG-OUT-5, INTEG-OUT-6) |
 | Out (notifications) | SMTP server, chat URL, outbound webhook URL | SMTP send, `POST` (the channel's timeout) | outbound channels | Logged and swallowed; claim released (INTEG-OUT-3, INTEG-OUT-4) |
 | Out (both) | NATS | DLQ publish | dead letters | Logged; the message is still acked (INTEG-CONSUME-9, INTEG-NCONSUME-9) |

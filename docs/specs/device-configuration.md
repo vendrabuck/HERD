@@ -506,9 +506,17 @@ internal route of section 7.
   `{"message": "Device has active reservations; restore blocked", "reservations": [{id, status, end_time}]}`
   while a reservation of another user in `PENDING`, `PENDING_PROVISION`, or `ACTIVE`
   holds the device (reservations `GET /internal/by-device/{id}`); the caller's own
-  reservations neither block nor appear in the list. \
-  Enforced in: `services/inventory/app/routers/device_configs.py` (`restore_config_version`); `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
-  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_active_reservation_of_another_user`, `test_restore_allowed_when_caller_owns_the_blocking_reservation`, `test_restore_blocked_mixed_owned_and_unowned_reservations_lists_only_others`, `test_restore_proceeds_and_calls_the_guard_when_no_blocking_reservations`, `test_find_blocking_reservations_filters_non_blocking_statuses`)
+  reservations neither block nor appear in the list. An entry the caller may see also
+  carries `purpose` (one line of at most 120 characters, or null) and `owner_name`
+  (issue #2153): every entry for an admin, and for anyone else a reservation all of whose
+  devices are visible to them, the calendar's rule (`may_see_reservation`,
+  `reservations.md` RES-CAL-3), since a `manage` grant on one device shows its holder no
+  other. An entry the caller may not see is exactly the three fields. The names are read
+  through `POST /internal/names` (RES-INTERNAL-9) after the refusal is decided; when they
+  cannot be read no entry is named, when the caller's visibility cannot be read no
+  other user's is, and the restore is refused all the same. \
+  Enforced in: `services/inventory/app/routers/device_configs.py` (`restore_config_version`); `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`); `services/common/herd_common/reservation_names.py` (`name_blocking_reservations`, `may_see_reservation`) \
+  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_active_reservation_of_another_user`, `test_restore_allowed_when_caller_owns_the_blocking_reservation`, `test_restore_blocked_mixed_owned_and_unowned_reservations_lists_only_others`, `test_restore_proceeds_and_calls_the_guard_when_no_blocking_reservations`, `test_find_blocking_reservations_filters_non_blocking_statuses`, `test_an_admins_restore_refusal_names_every_blocking_reservation`, `test_a_grant_holder_reads_only_the_reservations_the_calendar_shows_them`, `test_a_grant_holder_who_sees_every_device_reads_both_names`, `test_a_grant_holder_whose_visibility_cannot_be_read_is_told_no_name`, `test_a_failed_name_read_leaves_the_refusal_as_it_was`); `tests/integration/test_restore_refusals_name_reservations.py` (`test_a_restore_refusal_names_only_the_bookings_the_reader_may_see`)
 - **CFG-VER-13.** The restore guard fails closed with 503: a transport error is
   `reservations service unreachable while checking active reservations`, a non-200
   `reservations service returned an error while checking active reservations`, and a
@@ -1957,8 +1965,10 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   otherwise, and schedules at the chosen local time when one is set. A refusal the server
   explains reaches the user in words, through the helpers in `frontend/src/lib/errors.ts`:
   the 409 `driver_cannot_configure` on Apply now or Schedule shows its `message` and the
-  driver's name, a restore 409 shows its sentence and up to three blocking reservations
-  (first 8 characters of the id and the status, then `and N more`), and any plain-string
+  driver's name, a restore 409 shows its sentence and up to three blocking reservations,
+  each by its purpose and owner, either one alone when the other is blank, with its
+  status, then `and N more` (one the server did not name reads `another user's
+  reservation`, or for an admin its id's first 8 characters; issue #2153), and any plain-string
   `detail` (a 403, a 422, the fail-closed 503) shows as given and a 422 validation list
   as `field: message` per entry (#1314); anything else shows `Apply request failed`,
   `Schedule failed`, or `Restore failed`. A New version refusal shows a string `detail`
@@ -1968,8 +1978,8 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   the version, so a toast that stays until dismissed reads `No usable answer came back,
   so the version may have been restored. Check the version list before trying again.`;
   after any failed Restore the version list is read again (issue #1813). \
-  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `CONFIG_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/deviceConfig.ts` (`useRestoreDeviceConfigVersion`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`) \
-  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`shows at most three ids, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
+  Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `CONFIG_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/deviceConfig.ts` (`useRestoreDeviceConfigVersion`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`); `frontend/src/lib/connectionSharing.ts` (`refusedByReservationLabel`) \
+  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`names each blocking reservation by purpose and owner, either one alone, with no id`, `says only another user's reservation for one the reader may not see, and the short id to an admin`, `shows at most three, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
 - **CFG-UI-5.** The scheduled-applies panel reads one page of 50 jobs, the latest
   scheduled first, and refreshes it every 10 seconds, one request per poll and never a
   walk of every page; when the server's `total` is larger it says `Showing <rows> of
@@ -2867,6 +2877,7 @@ status.
 | inventory to reservations | reservations | `GET /internal/active?user_id&device_id` (`X-Internal-Token`, 5 s) | active-reservation ownership, at request and fire time | fail closed: counts as not owner (CFG-AUTH-4, CFG-AUTH-7) |
 | inventory to reservations | reservations | `GET /internal/{id}` (`X-Internal-Token`, 5 s) | a schedule's and a fire's reservation status | schedule: 503 (CFG-JOB-4); fire: the job is skipped (CFG-SCHED-5) |
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | the restore guard; a schedule's `reservation_id` | fail closed: 503 (CFG-VER-13, CFG-JOB-4) |
+| inventory to reservations | reservations | `POST /internal/names` (`X-Internal-Token`, 2 s in all) | the purpose and owner of the reservations that block a restore | fail open: the refusal names none (CFG-VER-12) |
 | inventory to execution | execution | `GET /drivers/{id}/config-schema` (`X-Internal-Token`, 10 s) | the published schema | fail open: the registry applies (CFG-SCHEMA-7) |
 | inventory to execution | execution | `POST /execute` with the caller's token, 30 s | immediate apply | 200 with `status` `failed` and the error (CFG-APPLY-2) |
 | inventory to execution | execution | `POST /execute/internal` (`X-Internal-Token`, 30 s) | a scheduled job | the job is `failed` (CFG-SCHED-9) |

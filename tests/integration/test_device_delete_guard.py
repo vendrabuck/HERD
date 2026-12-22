@@ -267,6 +267,12 @@ async def test_transit_switch_on_live_fork_blocks_delete_until_cancel(
         assert detail["error"] == "device_in_use"
         assert reservation_id in detail["reservation_ids"]
         assert reservation_id in detail["transit_reservation_ids"]
+        # Named to the admin by its purpose and owner (issue #2153).
+        assert {
+            "id": reservation_id,
+            "purpose": "issue 900 transit delete guard integration test",
+            "owner_name": res.json()["owner_name"],
+        } in detail["transit_reservations"]
 
         # The delete never ran: the switch still resolves.
         still = await admin_client.get(f"/inventory/devices/{switch['id']}")

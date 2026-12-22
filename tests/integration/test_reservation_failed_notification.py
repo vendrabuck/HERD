@@ -7,7 +7,8 @@ update of a device whose name carries `__herd_fault_status__`, the create's
 inventory flip exhausts its retries, and reservations writes FAILED and stages
 `reservation.failed` in the same transaction. The notifications consumer must
 turn that event into one in-app notification for the owner whose text names the
-reservation and carries no upstream error text.
+reservation by its purpose, read from reservations over HTTP with the event carrying
+none (issue #2153), and carries no upstream error text.
 """
 
 import asyncio
@@ -88,7 +89,10 @@ async def test_failed_reservation_notifies_owner_in_app(admin_client, dut_templa
         matched = await _poll_for_failed_notification(admin_client, reservation["id"])
         assert matched is not None, "reservation.failed notification did not arrive"
         assert matched["title"] == "Reservation failed"
-        assert matched["body"] == f"Reservation {reservation['id'][:8]} for 1 device failed."
+        assert matched["body"] == (
+            f'Reservation "{purpose}" ({reservation["id"][:8]}) for 1 device failed.'
+        )
+        assert purpose not in str(matched["data"])
         assert matched["read_at"] is None
         assert matched["data"]["event"] == "reservation.failed"
         assert matched["data"]["device_ids"] == [device["id"]]

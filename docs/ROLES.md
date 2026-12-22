@@ -1772,10 +1772,12 @@ the delete cannot orphan the device UUID in reservations, cabling, and execution
 cross-schema foreign keys by design). Issue #900 extends the refusal to a device that is
 only a transit hop on a live reservation's saved fork wiring (for example a switch
 between two booked devices), which no reservation books as a member. The 409 detail is
-`{"error": "device_in_use", "reservation_ids": [...], "transit_reservation_ids": [...]}`:
+`{"error": "device_in_use", "reservation_ids": [...], "transit_reservation_ids": [...], "transit_reservations": [...]}`:
 `reservation_ids` is the sorted union of both causes, and `transit_reservation_ids` is
 the sorted subset that holds the device only as a transit hop (always present, empty when
-none). The check calls reservations' internal `/internal/by-device/{device_id}` lookup and
+none), and `transit_reservations` gives each of those its `purpose` and `owner_name`
+beside its `id` (issue #2153; only an admin deletes a device, and an admin may see every
+reservation). The check calls reservations' internal `/internal/by-device/{device_id}` lookup and
 cabling's internal `GET /internal/forks/by-device/{device_id}` (non-archived forks whose
 `fork_connections` name the device on either end of any hop) and fails CLOSED: either
 service unreachable, erroring, or answering with an unparseable body returns HTTP 503

@@ -120,7 +120,7 @@ one per area; all ten areas are written.
 - **Device delete guards** (Shipped, issues #900 and #940): an admin cannot delete a
   device while a live reservation's wiring depends on it, either as a booked member or
   as a transit hop on a non-archived fork (409 `device_in_use`, with
-  `reservation_ids` and `transit_reservation_ids`), or while any cable still names it
+  `reservation_ids`, `transit_reservation_ids`, and `transit_reservations`), or while any cable still names it
   (409 `device_cabled`, with `connection_count` and `connection_ids`). An unreachable
   upstream refuses with 503, and there is no force flag.
 - **Port delete and rename guard** (Shipped, issue #1023): a cable records its ports by

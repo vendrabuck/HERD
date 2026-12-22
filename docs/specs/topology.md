@@ -688,11 +688,21 @@ TOPO-TVER-5 (section 4).
   Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_applies_snapshot_and_creates_new_version`, `test_non_creator_can_read_but_not_restore`, `test_admin_can_restore`, `test_restore_with_description_and_restore_name`)
 - **TOPO-VER-5.** Restore is refused with 409 `{message, reservations}` while any
   `PENDING`, `PENDING_PROVISION`, or `ACTIVE` reservation references the topology,
-  including the caller's own and for admins; the lookup fails open. By decision
+  including the caller's own and for admins; the lookup fails open. Each entry holds
+  `id`, `status`, and `end_time`, and, for a reservation the caller may see, `purpose`
+  (one line of at most 120 characters, or null) and `owner_name` (issue #2153): every one
+  for an admin, and for the topology's creator their own and those all of whose devices
+  are visible to them (`may_see_reservation`, the calendar's rule). The names are read
+  after the refusal is decided (`POST /internal/names`, `reservations.md`
+  RES-INTERNAL-9); when they, or the caller's visibility, cannot be read, no other
+  user's is named, and the caller's own still carries their name. The Restore dialog lists each
+  by its purpose and owner, either one alone when the other is blank, with its status;
+  one the server did not name reads `another user's reservation`, or for an admin its
+  id's first 8 characters. By decision
   ([USER_GUIDE.md](../USER_GUIDE.md) and [TOPOLOGY_EDITOR.md](../TOPOLOGY_EDITOR.md):
   restore is blocked while a reservation still references the topology). \
-  Enforced in: `services/cabling/app/routes/versions.py` (`restore_version`); `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`) \
-  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_blocked_by_active_reservation`); `services/cabling/tests/test_route_handlers_direct.py` (`test_versions_restore_blocked_by_active_reservation`)
+  Enforced in: `services/cabling/app/routes/versions.py` (`restore_version`, `_named_for_caller`); `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`); `services/common/herd_common/reservation_names.py` (`name_blocking_reservations`); `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (`RestoreConfirmDialog`); `frontend/src/lib/connectionSharing.ts` (`refusedByReservationLabel`) \
+  Pinned by: `services/cabling/tests/test_topology_versions.py` (`test_restore_blocked_by_active_reservation`, `test_an_admins_restore_refusal_names_every_blocking_reservation`, `test_a_creators_restore_refusal_names_theirs_and_what_the_calendar_shows_them`, `test_a_creator_is_told_no_other_users_name_when_a_read_fails`); `frontend/src/test/components/RestoreConfirmDialog.test.tsx` (`says another user's reservation to a regular user the server hid one from`, `falls back to the short id for an admin`); `tests/integration/test_restore_refusals_name_reservations.py` (`test_a_restore_refusal_names_only_the_bookings_the_reader_may_see`); `services/cabling/tests/test_route_handlers_direct.py` (`test_versions_restore_blocked_by_active_reservation`)
 - **TOPO-VER-6.** The editor's History panel lists every version of the topology, newest
   first, read across all pages of the list route (500 a page), so the oldest version of
   a long history can be viewed, compared, and restored; a failed read of any page, before
@@ -2611,15 +2621,18 @@ reservation's fork opens read-only.
   space; once the read answered without it, `Hidden device` for a
   non-admin and `Unknown device` for an admin; `Unknown device` after a failure; never any
   part of its id, issue #2141), then the holder: for
-  a conflict the server named (RES-FORK-24), `held by <owner>'s reservation (<start> to
-  <end>)` with the times in the viewer's locale, and for an admin the reservation's first
-  8 characters after `reservation`; for one it did not, `held by reservation <first 8>`
+  a conflict the server named (RES-FORK-24), `held by <purpose> (<owner>) (<start> to
+  <end>)`, or `held by <purpose>` or `held by a reservation of <owner>` before the times
+  when the other is blank (`reservationLabel`, TOPO-SHARE-15; issue #2153), with the
+  times in the viewer's locale, and for an admin the reservation's first
+  8 characters before them; for one it did not, `held by reservation <first 8>`
   for an admin and `held by a reservation you cannot see` for anyone else; a conflict
-  whose `owner_name` is empty or only blank counts as one the server did not name. The port,
-  the device, and the owner are each in a `<bdi>` holding `containedText` with
-  `BREAK_ANYWHERE_CLASS` (issue #2068). \
+  whose `purpose` and `owner_name` are both empty or only blank counts as one the server
+  did not name. The port and the device are each in a `<bdi>` holding `containedText`,
+  and the holder in one holding `reservationLabel`'s text, whose names are each
+  `isolated`, all with `BREAK_ANYWHERE_CLASS` (issue #2068). \
   Enforced in: `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`, `HolderText`, `HIDDEN_HOLDER_TEXT`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
-  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and says Unknown device for a device nothing names`, `says Loading name while the batch read is out and Unknown device after it failed, never the id, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j as not named`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
+  Pinned by: `frontend/src/test/components/ForkConflictDialog.test.tsx` (`renders the backend message and every blocking reservation, device, and port`, `names the device and the owner with the window for a regular user, and says a hidden holder and device are not visible`, `names the owner and window with the short id for an admin, and says Unknown device for a device nothing names`, `says Loading name while the batch read is out and Unknown device after it failed, never the id, for a regular user too`, `renders an owner name or a device name holding markup as text`, `treats an owner name of %j with no purpose as not named`, `names the holder by %j`, `asks nothing while the dialog is closed`); `tests/e2e/test_tier2_playwright.py` (`test_two_session_port_conflict`)
 
 **Out of scope.** Who may open the fork, and the Edit topology entry point, are
 `reservations.md` (RES-FORK-4, RES-FORK-19). The Wiring tab is
@@ -3238,6 +3251,7 @@ Calls into this area are in section 7. Cabling publishes no event.
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call, 500 ids a call) | device types for the sharing chain and for path choice where two pairs meet | Fail closed: 503 (TOPO-SHARE-4, TOPO-PCHOICE-4) |
 | Out | execution | `POST /internal/wiring/unreleased-ports` (internal token, 4 s per call, 40 ports a call) | wiring rows not released on a chain about to be shared (ADR 0019 contract) | Fail closed: 503, nothing changed (TOPO-SHARE-4) |
 | Out | reservations | `GET /internal/by-topology/{topology_id}` (internal token, 5 s) | edit lock on PUT, version restore, and import | Fail open: treated as no reservation (TOPO-EDIT-6) |
+| Out | reservations | `POST /internal/names` (internal token, 2 s in all) | the purpose and owner of the reservations that block a restore | Fail open: the refusal names no other user's (TOPO-VER-5) |
 | Out | reservations | `GET /internal/by-topology/{topology_id}` (internal token, 5 s) | delete guard | Fail closed: 503, nothing deleted (TOPO-DEL-3) |
 
 - **TOPO-CALL-1.** When one of these calls fails, the answer and every log line carry
