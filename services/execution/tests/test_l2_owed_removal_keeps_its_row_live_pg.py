@@ -13,6 +13,9 @@ unchanged:
   - each writer that names N2 for a port holding the owed row on N1 (the FAILED flip of
     a join, the frozen park, a lost join's owed write, and a failure written by key)
     leaves the owed row as it was and writes a row of its own on N2;
+  - a release-direction failure by key that names N1 (a lost join's owed write, a
+    failed removal) for a port whose row is ACTIVE on N2 records its own row on N1 and
+    leaves the ACTIVE row as it was; an ordinary failed leave writes its own row on N1;
   - the index takes the owed row and the new row side by side, and refuses a second
     live row on either allocation with SQLSTATE 23505;
   - the manual retry channel, driver stubbed, removes N1's number from the port and
@@ -257,6 +260,49 @@ async def test_each_writer_leaves_the_owed_row_on_its_allocation_and_writes_its_
         "failure_by_key": ("FAILED", "ACTIVE", "driver login failed: x"),
     }[writer]
     assert (rows[n2].status, rows[n2].intended, rows[n2].last_error) == expected
+
+
+@pytest.mark.parametrize("writer", ["owed_write", "leave_failure", "ordinary_leave"])
+async def test_a_release_failure_by_key_leaves_an_active_row_of_another_allocation(ledger, writer):
+    """The reverse order: the port's row is ACTIVE on N2 and a release-direction
+    failure by key names N1 (a lost join's owed write, or a failed removal). The write
+    records its own row on N1 and the ACTIVE row on N2 keeps its values. The ordinary
+    failed leave, whose ACTIVE row is on N1 itself, is written on that row in place."""
+    n2 = await ledger.alloc(N2_VLAN)
+    active = await ledger.row(n2, status="ACTIVE", intended="ACTIVE")
+    before = _values(await ledger.get(active))
+    n1 = await ledger.alloc(N1_VLAN, status="RELEASED" if writer == "owed_write" else "ACTIVE")
+    leave = None
+    if writer == "ordinary_leave":
+        leave = await ledger.row(n1, status="ACTIVE", intended="ACTIVE")
+    async with ledger.sf() as s:
+        if writer == "owed_write":
+            written = await record_l2_membership_active(
+                s, ledger.res, n1, ledger.sw, PORT, undo_lost_join=AsyncMock(return_value=False)
+            )
+        else:
+            written = await record_l2_failed(
+                s,
+                ledger.res,
+                n1,
+                ledger.sw,
+                PORT,
+                3,
+                "remove_from_vlan failed: x",
+                intended="RELEASED",
+            )
+    assert _values(await ledger.get(active)) == before
+    rows = await ledger.live()
+    assert set(rows) == {n1, n2}
+    assert written.id == rows[n1].id != active
+    if leave is not None:
+        assert written.id == leave
+    reason = JOIN_UNDO_PENDING_REMOVAL if writer == "owed_write" else "remove_from_vlan failed: x"
+    assert (rows[n1].status, rows[n1].intended, rows[n1].last_error) == (
+        "FAILED",
+        "RELEASED",
+        reason,
+    )
 
 
 @pytest.mark.parametrize("second_on", ["n1", "n2"])

@@ -162,17 +162,30 @@ def _owes_removal(model=L2PortAssignment):
     return (model.status == "FAILED") & (model.intended == "RELEASED")
 
 
-def _may_serve_allocation(vlan_uuid: uuid.UUID | None):
+def _may_serve_allocation(vlan_uuid: uuid.UUID | None, *, release: bool = False):
     """SQL: a live row of a port that a writer naming allocation `vlan_uuid` may write on
     (issue #2132): the port's row on that allocation, or a row on another allocation that
     does not owe a removal (`_owes_removal`), which is an ACTIVE row or a pending join.
     With no allocation named (a build that never resolved one), only a row that does not
     owe a removal. A writer that finds no such row inserts its own row on `vlan_uuid`, so
     the port then holds the owed removal on its allocation beside this write's row on
-    another one (the one-live-row key includes the allocation, WIRE-LEDGER-3)."""
+    another one (the one-live-row key includes the allocation, WIRE-LEDGER-3).
+
+    `release` True is a release-direction failure written by key that names
+    `vlan_uuid`: on another allocation it may take only a pending join (FAILED intended
+    ACTIVE), never an ACTIVE row, since that row records the port's membership in its
+    own allocation's number, and moving it onto `vlan_uuid` as an owed removal would leave
+    that membership with no row. The failure is then recorded on a row of its own on
+    `vlan_uuid`, beside the ACTIVE row. With no allocation named, `release` changes
+    nothing (such a write keeps the row's allocation)."""
     if vlan_uuid is None:
         return ~_owes_removal()
-    return (L2PortAssignment.vlan_assignment_id == vlan_uuid) | ~_owes_removal()
+    on_allocation = L2PortAssignment.vlan_assignment_id == vlan_uuid
+    if release:
+        return on_allocation | (
+            (L2PortAssignment.status == "FAILED") & (L2PortAssignment.intended == "ACTIVE")
+        )
+    return on_allocation | ~_owes_removal()
 
 
 # The reasons of a row parked for an add known to have landed on its own number.
@@ -845,7 +858,9 @@ async def _record_l2_membership_active_once(
             ):
                 # Issue #2132: the row now owes a removal from its own allocation, so it
                 # is not this join's row; the next round records the join on a row of
-                # its own (or flips another row that may serve it).
+                # its own (or flips another row that may serve it). This rollback ends
+                # the re-read's transaction, so the round is lost with the session rolled
+                # back, as on every other lost round.
                 await db.rollback()
                 return _ROUND_LOST
             logger.info(
@@ -1227,7 +1242,12 @@ async def record_l2_failed(
     such a row is left as it is, and when the port has no other row this write may take,
     the failure is recorded on a fresh row of its own allocation (the nil placeholder
     when it names none), beside it. So the owed removal keeps naming its allocation for
-    the retry, the terminal teardown, and the admin re-drive.
+    the retry, the terminal teardown, and the admin re-drive. A RELEASE failure that
+    names an allocation never takes an ACTIVE row of the port on another allocation
+    either (`_may_serve_allocation` with `release`): on another allocation it may take
+    only a pending join, and with none the failure is recorded on a fresh row of its
+    own allocation beside the ACTIVE row, which keeps naming its membership. An ordinary
+    failed leave names its own row's allocation, so the row it writes is unchanged.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1268,8 +1288,10 @@ async def record_l2_failed(
                 L2PortAssignment.status != "RELEASED",
                 # Issue #2132: never a row that owes a removal from another allocation.
                 # It keeps its row, and with no other row to write on this failure is
-                # recorded on a fresh row of its own allocation (the INSERT below).
-                _may_serve_allocation(vlan_uuid),
+                # recorded on a fresh row of its own allocation (the INSERT below). A
+                # release failure that names an allocation never takes an ACTIVE row of
+                # another allocation either: that row keeps its membership.
+                _may_serve_allocation(vlan_uuid, release=intended == "RELEASED"),
             )
             # Issue #1413: read under the row lock (nothing on SQLite). A writer holding it
             # (a release) commits first; under READ COMMITTED this read then re-checks

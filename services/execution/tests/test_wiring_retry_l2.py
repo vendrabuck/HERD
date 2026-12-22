@@ -2239,15 +2239,14 @@ async def test_a_lost_join_rolls_back_its_park_of_a_frozen_holder_before_the_und
 # --- what one row per (reservation, switch, port) cannot track (issue #1413) ---
 
 
-async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_converges():
-    """Known limit, pinned: pass B recorded this reservation's port ACTIVE on N' while
-    pass A's join on N was in flight; A loses and its undo fails, and its key-based
-    owed write takes B's row onto N (the port is in both numbers, one row names one).
-    No row names N' then. Here, with N' still ACTIVE, the reservation not frozen, and
-    the removal succeeding, the row converges: the retry removes the port from N, the
-    row becomes a pending join, and the next retry re-allocates it onto N' and adds it
-    there again. It does not converge when N' is released meanwhile, when the
-    reservation freezes first, or when the removal fails up to the attempts cap."""
+async def test_a_failed_undo_written_by_key_leaves_a_concurrent_active_row_and_owes_its_own():
+    """Pass B recorded this reservation's port ACTIVE on N' while pass A's join on N was
+    in flight; A loses and its undo fails. Since #2132 A's key-based owed write never
+    takes B's ACTIVE row (a release failure that names N takes only the port's row on N
+    or a pending join): B's row stays ACTIVE on N', and the owed removal is recorded on
+    a fresh row on N. The retry removes the port from N and releases that row (the port's
+    join is tracked by B's row, so it does not become a pending join), and drives
+    nothing for N'. Before, the owed write moved B's row onto N, and no row named N'."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 
     va = await _seed_alloc()
@@ -2255,8 +2254,15 @@ async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_co
     b_row = await _seed_l2_active("0/0/1", fresh)
     execute_fn, _calls = _vlan_recorder_failing("remove_from_vlan")
     await _first_join(va, execute_fn)
-    row = await _l2_row(b_row)
-    assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+    b = await _l2_row(b_row)
+    assert (b.status, b.intended, b.vlan_assignment_id, b.last_error) == (
+        "ACTIVE",
+        "ACTIVE",
+        fresh,
+        None,
+    )
+    (owed,) = [r for r in await _own_rows() if r.id != b_row]
+    assert (owed.status, owed.intended, owed.vlan_assignment_id, owed.last_error) == (
         "FAILED",
         "RELEASED",
         va,
@@ -2267,16 +2273,14 @@ async def test_a_failed_undo_written_by_key_takes_a_concurrent_active_row_and_co
     with _patches(execute_fn) as up:
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
     assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 100)]
+    assert (await _l2_row(owed.id)).status == "RELEASED"
 
     execute_fn, calls = _vlan_recorder()
-    with (
-        _patches(execute_fn) as up,
-        patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
-    ):
+    with _patches(execute_fn) as up:
         await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
-    assert _membership_ops(calls) == [("add_to_vlan", "0/0/1", 300)]
-    (row,) = await _own_rows()
-    assert (row.id, row.status, row.vlan_assignment_id) == (b_row, "ACTIVE", fresh)
+    assert _membership_ops(calls) == []
+    live = [r for r in await _own_rows() if r.status != "RELEASED"]
+    assert [(r.id, r.status, r.vlan_assignment_id) for r in live] == [(b_row, "ACTIVE", fresh)]
 
 
 @pytest.mark.parametrize("reason", ["owed_undo", "frozen_join", "plain"])

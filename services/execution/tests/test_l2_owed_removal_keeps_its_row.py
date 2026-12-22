@@ -380,6 +380,92 @@ async def test_a_failure_by_key_still_writes_on_the_rows_it_may_take():
     assert set(await _live_rows()) == {n2}
 
 
+@pytest.mark.parametrize("writer", ["owed_write", "leave_failure"])
+async def test_a_release_failure_by_key_never_takes_an_active_row_of_another_allocation(writer):
+    """The reverse order: the port's only row is ACTIVE on N2 (another pass recorded it
+    while this pass's join on N1 was in flight), and a release-direction failure names
+    N1: a lost join's owed write (its undo failed) or a failed removal written by key.
+    The write records its own row on N1, FAILED intended RELEASED, and the ACTIVE row on
+    N2 keeps its status, allocation, and attempts. Before, the write moved the ACTIVE
+    row onto N1, and no row named N2."""
+    n2 = await _alloc(PREFERRED_VLAN)
+    active = await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    before = _values(await _get(active))
+    n1 = await _alloc(OLD_VLAN, status="RELEASED" if writer == "owed_write" else "ACTIVE")
+    async with TestSessionLocal() as s:
+        if writer == "owed_write":
+            written = await record_l2_membership_active(
+                s, RES_ID, n1, SW, PORT, undo_lost_join=AsyncMock(return_value=False)
+            )
+        else:
+            written = await record_l2_failed(
+                s, RES_ID, n1, SW, PORT, 3, "remove_from_vlan failed: boom", intended="RELEASED"
+            )
+    assert _values(await _get(active)) == before
+    rows = await _live_rows()
+    assert set(rows) == {n1, n2}
+    assert written.id == rows[n1].id != active
+    reason = (
+        JOIN_UNDO_PENDING_REMOVAL if writer == "owed_write" else "remove_from_vlan failed: boom"
+    )
+    assert (rows[n1].status, rows[n1].intended, rows[n1].last_error) == (
+        "FAILED",
+        "RELEASED",
+        reason,
+    )
+
+
+@pytest.mark.parametrize("beside", ["nothing", "active_on_n2"])
+async def test_a_release_failure_by_key_still_writes_its_own_row_and_a_pending_join(beside):
+    """Unchanged where the release failure names its own row's allocation, the ordinary
+    failed leave: the port's ACTIVE row on N1 is written FAILED intended RELEASED in
+    place (an ACTIVE row on N2 beside it, a two-writer race, keeps its values). And a
+    lost join's owed write still takes the port's pending join of another allocation,
+    the join's own row, onto N1."""
+    n1 = await _alloc(OLD_VLAN)
+    n2 = await _alloc(PREFERRED_VLAN)
+    leave = await _row(n1, status="ACTIVE", intended="ACTIVE", attempts=0)
+    other = None
+    if beside == "active_on_n2":
+        other = await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+        other_before = _values(await _get(other))
+    async with TestSessionLocal() as s:
+        written = await record_l2_failed(
+            s, RES_ID, n1, SW, PORT, 3, "remove_from_vlan failed: boom", intended="RELEASED"
+        )
+    assert written.id == leave
+    row = await _get(leave)
+    assert (row.status, row.intended, row.vlan_assignment_id, row.attempts) == (
+        "FAILED",
+        "RELEASED",
+        n1,
+        3,
+    )
+    if other is not None:
+        assert _values(await _get(other)) == other_before
+    assert set(await _live_rows()) == ({n1, n2} if other else {n1})
+
+    n0 = await _alloc(OTHER_VLAN, status="RELEASED")
+    n3 = await _alloc(OTHER_VLAN + 1, status="RELEASED")
+    async with TestSessionLocal() as s:
+        for rid in [leave] + ([other] if other else []):
+            await s.delete(await s.get(L2PortAssignment, rid))
+        await s.commit()
+    pending = await _row(n0, intended="ACTIVE", err=JOIN_LOST_ALLOCATION_RELEASED)
+    async with TestSessionLocal() as s:
+        await record_l2_membership_active(
+            s, RES_ID, n3, SW, PORT, undo_lost_join=AsyncMock(return_value=False)
+        )
+    row = await _get(pending)
+    assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+        "FAILED",
+        "RELEASED",
+        n3,
+        JOIN_UNDO_PENDING_REMOVAL,
+    )
+    assert set(await _live_rows()) == {n3}
+
+
 # --- a lost join's undo that succeeds beside a tracked join (issue #2132) ---
 
 
