@@ -19,8 +19,9 @@
   release any user's reservation, in the statuses and through the screens its owner
   uses; an admin could already cancel one. Devices an admin adds to another user's
   reservation, through Edit Resources or a live-edit draft, must be devices the owner can
-  see, unless the owner is an active admin or superadmin. The owner, not the admin, is
-  notified of the edit or the early release. The long-running declaration and the AI
+  see, unless the owner is an active admin or superadmin. When an admin's edit or
+  early release sends a notification, it goes to the owner, not the admin. The
+  long-running declaration and the AI
   Assistant stay the owner's.
 - The front page. The README and the manual's first page open with a plain-language
   description of HERD. 0.9.2 has no manual page of its own; the manual's header still
@@ -46,7 +47,8 @@ service's schema changes in 0.9.2, so there is no migration to run, whatever
    `PUT /api/reservations/{id}/release` now answer an admin or superadmin on another
    user's reservation, where they answered 404; so does
    `PUT /api/v1/reservations/{id}/release` for an API token with role admin or
-   superadmin. A regular user who does not own the reservation still gets 404, and
+   superadmin. A regular user who does not own the reservation gets what 0.9.1 gave
+   them (404, or the 403 for a device in a PATCH body they cannot see), and
    `GET /api/reservations/{id}` still answers only the owner, every role included. An
    admin's PATCH that adds devices to another user's reservation, and an admin's
    `PUT /api/reservations/{id}/fork/canvas` draft that names a device not on it, answer
@@ -66,10 +68,11 @@ service's schema changes in 0.9.2, so there is no migration to run, whatever
    still on 0.9.1, the 0.9.2 web app shows an admin Edit Resources, the Schedule tab's
    edits, and Release on another user's reservation and the server answers them 404;
    reservations 0.9.1 does not read the `id` filter, so the page's admin lookup of one
-   reservation does not reliably find another user's; and the Inventory tab cannot read
+   reservation finds another user's only when it happens to be the first row of the whole
+   list; and the Inventory tab cannot read
    the far-end switch names, since reservations 0.9.1 has no such route. With
-   reservations on 0.9.2 and the web app on 0.9.1, the pages behave as in 0.9.1 while the
-   API already admits an admin.
+   reservations on 0.9.2 and the web app on 0.9.1, the pages show an admin no new
+   controls, while the API already admits an admin.
 
 #### Downgrading to 0.9.1
 
@@ -80,7 +83,7 @@ admin edited or released stays as it was left, with the admin in `modified_by`.
 ### Delivery detail
 
 - Fixed: An admin or superadmin can now edit any user's reservation as its owner can, in the same statuses and through the same screens (#2164): Edit Resources and the Schedule tab's end time and purpose (`PATCH /api/reservations/{id}`, which answered them 404 on another user's reservation), Release on a row, in the dialog, and in the bulk bar (`PUT /api/reservations/{id}/release`, likewise), and Edit topology and View as-built in the dialog, with Commit and Restore in the live-edit editor, which the fork routes already allowed but the page hid. A regular user who does not own a reservation still gets 404 on every one of these routes and sees no control. The long-running declaration and the AI Assistant stay the owner's.
-- Fixed: An edit or early release by an admin leaves the reservation its owner's: the row's `modified_by` names the admin, and the `reservation.updated` and `reservation.completed` events carry the owner as `user_id`, so the owner, not the admin, is notified (#2164). An owner's own edit and release send the same events as before.
+- Fixed: An edit or early release by an admin leaves the reservation its owner's: the row's `modified_by` names the admin, and the `reservation.updated` and `reservation.completed` events carry the owner as `user_id`, so a notification about it goes to the owner, not the admin (#2164). An owner's own edit and release send the same events as before.
 - Changed: `GET /api/reservations/{id}` still answers only the owner, every role included (RES-VIEW-2). The reservation dialog reads another user's reservation for an admin through the all-reservations list with the new exact `id` filter, and sends no by-id read for it; the live-edit editor, which knows only the id, reads by id and, on a 404, through the same lookup. The dialog now refreshes an admin's view while it is in flight, as it does the owner's (RES-VIEW-4, TOPO-UIFORK-11). The editor's refusal for anyone else now reads `Only the reservation's owner or an admin can commit from this editor` (#2164).
 - Added: `GET /api/reservations/` takes `id`, repeated, at most 100: only the reservations with exactly those ids, within what the caller may list (`all=true` stays admin only). More than 100, or an id that is not a UUID, is 422. The page's admin lookups of one reservation (the reservation dialog, the live-edit editor, and the reservations named in a Connections sharing refusal) read through it (RES-LIST-16, #2164).
 - Fixed: An admin or superadmin who adds devices to another user's reservation may add only devices that user can see. The owner's role is read from auth first: an owner who is an active admin or superadmin sees every device, so nothing is judged. For any other owner, a device outside their visibility is refused with 403 `The reservation's owner does not have access to one or more of the devices being added`. When the owner's role or device access cannot be read the edit is refused with 503 and nothing changes. Devices already on the reservation are not judged again, and an admin's own reservation is unaffected (RES-PATCH-7, #2164).
