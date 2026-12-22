@@ -27,6 +27,8 @@ from _device_teardown import (  # noqa: E402
     delete_device_checked,
 )
 
+from tests._stack_aim import refuse_half_aimed_run  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -52,6 +54,11 @@ def _load_repo_env() -> None:
 
 
 _load_repo_env()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Refuse a run whose addresses name different stacks (tests/_stack_aim.py)."""
+    refuse_half_aimed_run("integration")
 
 
 def _psql(sql: str, *, tuples_only: bool = False) -> "subprocess.CompletedProcess[str]":
