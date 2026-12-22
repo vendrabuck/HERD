@@ -176,7 +176,7 @@ def test_the_grants_page_names_each_resource_and_says_words_for_a_deleted_one(pw
             pw_page,
             "POST",
             "/secrets/secrets",
-            json={"name": names["secret"], "type": "password", "value": {"password": "x"}},
+            json={"name": names["secret"], "type": "password", "data": {"password": "x"}},
         ).json()
         secret_id = secret["id"]
         resources = [

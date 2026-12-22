@@ -40,6 +40,7 @@ vi.mock("@/stores/authStore", () => {
 import { server } from "../mocks/server";
 import { flushPending } from "../flushPending";
 import { GrantsPage } from "@/pages/admin/GrantsPage";
+import { fetchAdminReservationNames } from "@/api/reservations";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -216,23 +217,27 @@ describe("GrantsPage", () => {
       await waitFor(async () => expect((await namesShown()).slice(0, 36)).not.toContain("Loading name"));
       await waitFor(() => expect([...requests].sort()).toEqual([...TYPES].sort()));
       unmount();
-      names(() => null);
-      server.use(grantsHandler(rows().slice(3)));
-      renderWithProviders(<GrantsPage />);
-      await waitFor(async () => expect(await namesShown()).toEqual(["pve-login"]));
-      expect(requests).toEqual(["secret"]);
+      for (const [n, name] of ["fw-1", "HA pair", "\u2068soak\u2069 (\u2068ann\u2069)", "pve-login"].entries()) {
+        names(() => null);
+        server.use(grantsHandler(rows().slice(n, n + 1)));
+        const one = renderWithProviders(<GrantsPage />);
+        await waitFor(async () => expect(await namesShown()).toEqual([name]));
+        await flushPending();
+        expect(requests).toEqual([TYPES[n]]);
+        one.unmount();
+      }
     });
 
-    it("reads an answer holding a reservation that was not asked for as failed, never as a name", async () => {
-      names(() => null);
-      server.use(
-        grantsHandler([{ ...GRANT, resource_type: "reservation", resource_id: id(2) }]),
-        http.get("/api/reservations/", () =>
-          HttpResponse.json({ items: [{ id: id(9), purpose: "x", owner_name: "y" }], total: 1, skip: 0, limit: 1 }),
-        ),
-      );
-      renderWithProviders(<GrantsPage />);
-      await waitFor(async () => expect(await namesShown()).toEqual(["Unknown reservation"]));
+    it("fails the reservations read on an answer it did not ask for or cannot read, never a name", async () => {
+      const item = { id: id(2), purpose: null, owner_name: "ann" };
+      const answer = (items: unknown) =>
+        server.use(http.get("/api/reservations/", () => HttpResponse.json({ items } as never)));
+      answer([item]);
+      expect(await fetchAdminReservationNames([id(2), id(2)])).toEqual(new Map([[id(2), item]]));
+      for (const items of [[{ ...item, id: id(9) }], [{ ...item, owner_name: null }], null]) {
+        answer(items);
+        await expect(fetchAdminReservationNames([id(2)])).rejects.toThrow("could not be read");
+      }
     });
   });
 

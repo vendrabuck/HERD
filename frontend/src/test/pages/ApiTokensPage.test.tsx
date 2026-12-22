@@ -342,6 +342,17 @@ describe("ApiTokensPage list (IAM-APITOK-12)", () => {
 });
 
 describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
+  it("says Unknown account for a created token whose principal the account list lacks, never its id (issue #2152)", async () => {
+    const other = "5c1fa0de-1111-4222-8333-444455556666";
+    createAnswer = () =>
+      HttpResponse.json({ ...token({ id: "t-new", name: "deploy-bot", principal_id: other }), token: SECRET }, { status: 201 });
+    renderPage();
+    await screen.findByText("No API tokens yet");
+    const shown = await createToken();
+    expect(summary(shown).Principal).toBe("Unknown account");
+    expect(within(shown).getByText("Unknown account")).toHaveAttribute("title", `Account id ${other}`);
+  });
+
   it("shows the token once with copy and the warning, and holds it nowhere else, before or after close", async () => {
     renderPage();
     await screen.findByText("No API tokens yet");
