@@ -33,6 +33,12 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
   every call, so its row is a pending join on the same allocation; the other switch's
   port then leaves with success, and the allocation stays assigned (no delete_vlan)
   until the switch answers and the port joins on it again.
+- A removal stays owed when the join moves (WIRE-LEDGER-3), with one reservation on two
+  switches in two cabling components, so it holds two allocations: a port of the younger
+  one fails to leave and fails to join again, a cable then joins the components, and the
+  save after it resolves the older allocation. The port's row on the younger one owes the
+  removal beside the new join's row, and the retry drives that removal once the switch
+  answers.
 
 Requires a running stack with NATS reachable from the host; without either it skips or
 errors at connect time, which is expected. Live-gated at review.
@@ -797,6 +803,120 @@ async def test_l2_failed_re_add_keeps_the_allocation_until_the_port_joins_again(
         assert joined["vlan_assignment_id"] == first["vlan_assignment_id"], joined
         assert joined["vlan"] == first["vlan"], joined
         assert await _delete_vlan_runs(admin_client, rid) == []
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], [sw_a, sw_b])
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, sw_a["id"])
+        await delete_device_checked(admin_client, sw_b["id"])
+
+
+def _canvas_edges(*pairs: tuple[str, str]) -> dict:
+    nodes, edges = [], []
+    for i, (a_id, b_id) in enumerate(pairs):
+        one = _canvas_edge(a_id, b_id)
+        for node in one["nodes"]:
+            nodes.append({**node, "id": f"{node['id']}{i}"})
+        edge = one["edges"][0]
+        edges.append(
+            {
+                **edge,
+                "id": f"e{i}",
+                "source": f"{edge['source']}{i}",
+                "target": f"{edge['target']}{i}",
+            }
+        )
+    return {"nodes": nodes, "edges": edges}
+
+
+# One reservation, five saves, a retry poll: past the suite's 30 s default.
+@pytest.mark.timeout(240)
+async def test_l2_owed_removal_is_driven_after_a_cable_moves_the_ports_join(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """One reservation, DUTs 1 and 3 on switch A and DUTs 2 and 4 on switch B, no cable
+    between A and B. Save 1 wires B's pair and save 2 A's too, so the reservation holds
+    two allocations, B's the older. Switch A then refuses both membership actions: save 3
+    drops A's pair (port 1 owes its removal) and save 4 puts it back (port 1's row is a
+    pending join on A's allocation). A cable joins A to B, and save 5 keeps the wiring:
+    port 1's join resolves B's allocation and gets a row of its own, and its row on A's
+    allocation owes the removal. With the knob cleared the retry drives that removal and
+    joins the port on B's allocation."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    d1, d2, d3, d4 = await fresh_devices(4)
+    sw_a = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    sw_b = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        for dut, switch, port in (
+            (d1, sw_a, "1"),
+            (d3, sw_a, "3"),
+            (d2, sw_b, "2"),
+            (d4, sw_b, "4"),
+        ):
+            connections.append(await _connect(admin_client, dut["id"], "eth0", switch["id"], port))
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        devices = [d["id"] for d in (d1, d2, d3, d4, sw_a, sw_b)]
+        rid = (await _reserve(admin_client, devices, topology_id))["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+
+        async def save(*pairs) -> None:
+            saved = await _save_fork(admin_client, rid, _canvas_edges(*pairs))
+            assert saved.status_code == 200, saved.text
+            await _poll_applied(admin_client, rid, saved.json()["version_number"])
+
+        async def live_rows(port: str) -> dict[str, dict]:
+            rows = await _l2_rows(admin_client, rid, port)
+            return {r["vlan_assignment_id"]: r for r in rows if r["status"] != "RELEASED"}
+
+        on_a, on_b = (d1["id"], d3["id"]), (d2["id"], d4["id"])
+        await save(on_b)
+        await save(on_b, on_a)
+        (older,) = await live_rows("2")
+        ((younger, joined),) = (await live_rows("1")).items()
+        assert older != younger, "one allocation for two components"
+        assert joined["status"] == "ACTIVE", joined
+
+        await _set_refused_actions(admin_client, sw_a["id"], "add_to_vlan,remove_from_vlan")
+        await save(on_b)
+        await save(on_b, on_a)
+        ((pending_on, pending),) = (await live_rows("1")).items()
+        assert (pending_on, pending["id"]) == (younger, joined["id"]), pending
+        assert (pending["status"], pending["intended"]) == ("FAILED", "ACTIVE"), pending
+
+        connections.append(await _connect(admin_client, sw_a["id"], "48", sw_b["id"], "48"))
+        await save(on_a, on_b)
+        rows = await live_rows("1")
+        assert {va: (r["status"], r["intended"]) for va, r in rows.items()} == {
+            younger: ("FAILED", "RELEASED"),
+            older: ("FAILED", "ACTIVE"),
+        }, rows
+        assert rows[younger]["id"] == joined["id"], rows
+        assert not [
+            r for r in await _runs(admin_client, rid, "remove_from_vlan") if r["port_a"] == "1"
+        ]
+
+        await _set_refused_actions(admin_client, sw_a["id"], "")
+        await _poll_retry_l2(admin_client, rid, "1", "released", failed_row_id=joined["id"])
+        removal = await _poll_run(admin_client, rid, "remove_from_vlan", "1")
+        assert removal is not None, "the owed removal was never driven"
+        assert _vlan_of(removal) == joined["vlan"], removal
+        await _poll_l2_rows(
+            admin_client,
+            rid,
+            "1",
+            lambda found: (
+                sorted((r["vlan_assignment_id"], r["status"]) for r in found)
+                == sorted([(younger, "RELEASED"), (older, "ACTIVE")])
+            ),
+            "port 1 released from the younger allocation and ACTIVE on the older",
+        )
     finally:
         await _end_with_switches_answering(admin_client, [rid] if rid else [], [sw_a, sw_b])
         if topology_id:
