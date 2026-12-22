@@ -7,18 +7,22 @@ stack"). No stack, no network, and no Docker daemon here:
 - the honest runs `make`, ci.yml, and nightly.yml really produce: the Makefile's own
   targets, with and without STACK, and every workflow step that runs pytest on a stack
   suite without make, run for real in a scratch checkout with a stub `uv` that records
-  the environment and a stub `docker`, and judged;
+  the environment and a stub `docker`, put through the suite's
+  own `.env` loader, and judged;
 - the wiring: every directory under tests/ but `unit` asks before anything else. This is
   an AST check, so it sees the shape of the call and not whether something ran before it:
   module-level code of a conftest runs first, as does a hook of a pytest plugin given
   with `-p`; it refuses a second `pytest_configure`, a decorated one, and the hooks
-  pytest calls earlier, but reads no import;
+  pytest calls earlier, but reads no import. It does not see a locust listener added by a
+  plain `add_listener(...)` call, a second locustfile, or a test file or conftest.py put
+  directly under tests/ and not in a directory;
 - the table of addresses in tests/_stack_aim.py against the suites: every environment
   read whose default is a URL or a loopback host, with the same default. It reads
   literal names and defaults only, so a name held in a constant is not seen;
 - a real pytest process for each suite, and a real locust process: a mis-aimed one ends
-  with the message and nothing collected, a well-aimed one collects. Every address is a
-  port of 127.9.9.9, where nothing listens.
+  with the message and nothing collected, a well-aimed one collects, and both do so in a
+  copy of the suites beside a `.env` of each shape make and compose read. Every address
+  is a port of 127.9.9.9, where nothing listens.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -42,6 +47,7 @@ from tests._stack_aim import (
     MARKER_FILE,
     SUITES,
     judge,
+    judged_environment,
     own_projects,
     parse_dotenv,
 )
@@ -144,10 +150,31 @@ ALLOWED = {
         {},
     ),
     "the gate's project, exported": ("e2e", {"COMPOSE_PROJECT_NAME": "herd-public-gate"}, {}),
-    ".env's own project name": (
+    ".env's own project name": ("integration", {}, {"COMPOSE_PROJECT_NAME": "lab"}),
+    ".env's own project name, exported": (
         "integration",
         {"COMPOSE_PROJECT_NAME": "lab"},
         {"COMPOSE_PROJECT_NAME": "lab"},
+    ),
+    "an extra stack, its project exported and in .env": (
+        "integration",
+        _extra(50000, project="lab"),
+        {"COMPOSE_PROJECT_NAME": "lab"},
+    ),
+    "an extra stack whose project and files .env names": (
+        "integration",
+        _extra(50000, project=None),
+        {"COMPOSE_PROJECT_NAME": "lab", "COMPOSE_FILE": STACK_FILES},
+    ),
+    "a blank port variable hides .env's and means the default": (
+        "contract",
+        {"HERD_GATEWAY_HTTPS_PORT": ""},
+        {"HERD_GATEWAY_HTTPS_PORT": "10443"},
+    ),
+    "a 127.0.0.1 broker beside a gateway at an IP address": (
+        "integration",
+        {"HERD_BASE_URL": f"https://{BOUND}/api", "NATS_URL_HOST": "nats://127.0.0.1:4222"},
+        {},
     ),
     "a foreign project with its gateway given": (
         "integration",
@@ -245,9 +272,60 @@ REFUSED = {
     ),
     "an extra stack's gateway and broker, .env's project": (
         "integration",
-        _extra(50000, project="lab"),
+        _extra(50000, project=None),
         {"COMPOSE_PROJECT_NAME": "lab"},
-        ["COMPOSE_PROJECT_NAME is only the one .env gives"],
+        ["COMPOSE_PROJECT_NAME is not exported, only given by .env"],
+    ),
+    "an extra stack's files exported, .env's project": (
+        "integration",
+        {**_extra(50000, project=None), "COMPOSE_FILE": STACK_FILES},
+        {"COMPOSE_PROJECT_NAME": "lab"},
+        ["COMPOSE_PROJECT_NAME is not exported, only given by .env"],
+    ),
+    "an extra stack's files, named with another path separator": (
+        "integration",
+        {
+            **_extra(0),
+            "COMPOSE_PATH_SEPARATOR": ";",
+            "COMPOSE_FILE": f"docker-compose.yml;{MARKER_FILE};extra.yml",
+        },
+        {},
+        [f"COMPOSE_FILE names {MARKER_FILE}"],
+    ),
+    "an extra stack's files, named with a path": (
+        "integration",
+        {**_extra(0), "COMPOSE_FILE": f"/srv/herd/docker-compose.yml:/srv/herd/{MARKER_FILE}"},
+        {},
+        [f"COMPOSE_FILE names {MARKER_FILE}"],
+    ),
+    "an extra stack's files where only the gateway's port moved": (
+        "integration",
+        {
+            **CI_PORTS,
+            "HERD_BASE_URL": "https://localhost:10443/api",
+            "COMPOSE_PROJECT_NAME": "herd-x",
+            "COMPOSE_FILE": STACK_FILES,
+        },
+        {},
+        [f"COMPOSE_FILE names {MARKER_FILE}"],
+    ),
+    "the gateway's plain-http port, which only redirects": (
+        "integration",
+        {"HERD_BASE_URL": "http://localhost/api"},
+        {},
+        ["HERD_BASE_URL is http://localhost:80 (a port of no stack known here)"],
+    ),
+    "integration through a frontend dev server, the default broker": (
+        "integration",
+        {"HERD_BASE_URL": "http://localhost:5173/api"},
+        {},
+        ["HERD_BASE_URL is http://localhost:5173 (a port of no stack known here)"],
+    ),
+    "from a container on the stack's own network": (
+        "integration",
+        {"HERD_BASE_URL": "https://traefik/api", "NATS_URL_HOST": "nats://nats:4222"},
+        {},
+        ["the host of NATS_URL_HOST, nats, is neither loopback nor the gateway's host"],
     ),
     "the default gateway, an extra stack's broker": (
         "integration",
@@ -331,6 +409,18 @@ REFUSED = {
         {"HERD_GATEWAY_HTTPS_PORT": "10443"},
         ["HERD_BASE_URL is not set and its default is not the stack"],
     ),
+    "ports moved in .env, a lab test that needs no stack": (
+        "nos_lab",
+        {},
+        MOVED,
+        ["HERD_BASE_URL is not set and its default is not the stack"],
+    ),
+    "ports moved in .env, an e2e test that needs no stack": (
+        "e2e",
+        {},
+        MOVED,
+        ["E2E_HOST_BASE_URL is not set and its default is not the stack"],
+    ),
     "ports moved in .env, the broker forgotten": (
         "integration",
         {**MOVED, "HERD_BASE_URL": "https://localhost:10443/api"},
@@ -391,11 +481,11 @@ REFUSED = {
         {},
         ["COMPOSE_PROJECT_NAME is not set"],
     ),
-    "a broker on another machine": (
+    "a broker at another host than the gateway": (
         "integration",
         {"NATS_URL_HOST": "nats://lab.example:4222"},
         {},
-        ["NATS_URL_HOST is on another machine than the gateway"],
+        ["the host of NATS_URL_HOST, lab.example, is neither loopback nor the gateway's host"],
     ),
     "one of two brokers on another stack": (
         "integration",
@@ -407,19 +497,19 @@ REFUSED = {
         "integration",
         {"NATS_URL_HOST": ""},
         {},
-        ["NATS_URL_HOST is set to a value with no host in it"],
+        ["NATS_URL_HOST is set to a value that names no host and port. Correct it, or unset"],
     ),
     "a port that is not a number": (
         "contract",
         {"HERD_BASE_URL": "https://localhost:x/api"},
         {},
-        ["HERD_BASE_URL is set to a value with no host in it"],
+        ["HERD_BASE_URL is set to a value that names no host and port. Correct it, or unset"],
     ),
     "a port variable that is not a port": (
         "contract",
         {"HERD_GATEWAY_HTTPS_PORT": "https"},
         {},
-        ["HERD_GATEWAY_HTTPS_PORT is 'https', which is not a port"],
+        ["HERD_GATEWAY_HTTPS_PORT is 'https', which is not a port. Correct it in the environment"],
     ),
     **{
         f"base {base}: {name} left at its default": (
@@ -445,8 +535,11 @@ def test_an_honest_run_is_allowed(suite, environ, dotenv):
 def test_a_half_aimed_run_is_refused_and_says_why(suite, environ, dotenv, says):
     verdict = _judge(suite, environ, dotenv)
     assert not verdict.allowed
-    for text in (f"This tests/{suite} run", f"make {SUITES[suite].target}", *says):
+    for text in (f"This tests/{suite} run", *says):
         assert text in verdict.message
+    # A value to correct is named alone: running the make target would not help.
+    unreadable = "Correct it" in verdict.message
+    assert (f"make {SUITES[suite].target}" in verdict.message) is not unreadable
     assert "\n" not in verdict.message
 
 
@@ -460,9 +553,18 @@ def test_the_whole_message_of_the_incident_s_run():
         "STACK=<compose project> STACK_PORT_BASE=50000` for an extra stack, or unset them all "
         "and run `make test-integration` for the default one. By hand, that extra stack is "
         "HERD_BASE_URL=https://<address>:50443/api NATS_URL_HOST=nats://localhost:54222 "
-        'COMPOSE_PROJECT_NAME=<compose project>. See docs/specs/TESTING.md, "Running stack '
+        "COMPOSE_PROJECT_NAME=<compose project>, exported or on the command line. "
+        'See docs/specs/TESTING.md, "Running stack '
         'suites against an extra stack".'
     )
+
+
+@pytest.mark.parametrize("oidc", ["0", "1"])
+def test_a_load_message_asks_for_a_project_only_for_the_oidc_load(oidc):
+    environ = {LOAD_HOST: "https://localhost:50443", "HERD_BASE_URL": "https://localhost/api"}
+    verdict = _judge("load", {**environ, "HERD_LOAD_OIDC": oidc})
+    assert not verdict.allowed
+    assert ("COMPOSE_PROJECT_NAME=" in verdict.message) == (oidc == "1")
 
 
 def test_the_message_never_prints_a_password_from_a_url():
@@ -506,6 +608,34 @@ def _record_uv(tmp_path: Path, calls: Path) -> Path:
     return runs
 
 
+LOADERS = {"integration": "conftest.py", "e2e": "conftest.py", "load": "locustfile.py"}
+
+
+def _load_dotenv(suite: str, root: Path, environ: dict[str, str]) -> dict[str, str]:
+    """`environ` after the suite's own `_load_repo_env`, taken from its file and run as if
+    the file were in the checkout at `root`. ai_eval imports the integration conftest;
+    contract and nos_lab load no `.env`."""
+    suite = "integration" if suite == "ai_eval" else suite
+    if suite not in LOADERS:
+        return environ
+    path = TESTS / suite / LOADERS[suite]
+    (loader,) = [
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_load_repo_env"
+    ]
+    loaded = dict(environ)
+    namespace = {
+        "__file__": str(root / "tests" / suite / path.name),
+        "REPO_ROOT": root,
+        "Path": Path,
+        "os": SimpleNamespace(environ=loaded),
+    }
+    exec(compile(ast.Module([loader], []), str(path), "exec"), namespace)
+    namespace["_load_repo_env"]()
+    return loaded
+
+
 def _judge_recorded(root: Path, runs: Path) -> list[tuple[str, str]]:
     """Judge each recorded run as its suite would: (suite, refusal message or ""), in
     order."""
@@ -521,8 +651,8 @@ def _judge_recorded(root: Path, runs: Path) -> list[tuple[str, str]]:
             environ[LOAD_HOST] = re.search(r"--host (\S+)", args).group(1)
         else:
             suite = re.search(r"\btests/(\w+)/", args).group(1)
-        if suite not in ("contract", "nos_lab"):  # these two do not load .env
-            environ = {**dotenv, **environ}
+        exported = environ.keys()
+        environ = judged_environment(_load_dotenv(suite, root, environ), exported)
         verdict = judge(suite, environ, dotenv=dotenv, checkout=root.name)
         assert verdict.allowed == (verdict.message == "")
         judged.append((suite, verdict.message))
@@ -544,7 +674,20 @@ def _scratch(tmp_path, dotenv):
 STACK_GOALS = "test-integration test-contract test-smoke test-e2e test-e2e-seeded test-load".split()
 PLAIN_GOALS = [*STACK_GOALS, "test-integration-ai", "ai-eval", "test-load-ui"]
 MOVED_DOTENV = "".join(f"{k}={v}\n" for k, v in MOVED.items())
+# What a `.env` line for a port can look like and make and compose still read: the text,
+# and the port it sets.
+DOTENV_SHAPES = {
+    "a trailing comment": ("HERD_GATEWAY_HTTPS_PORT=10443 # the lab\n", 10443),
+    "set twice": ("HERD_GATEWAY_HTTPS_PORT=443\nHERD_GATEWAY_HTTPS_PORT=10443\n", 10443),
+    "double quotes": ('HERD_GATEWAY_HTTPS_PORT="10443"\n', 10443),
+    "single quotes and a comment": ("HERD_GATEWAY_HTTPS_PORT='10443' # the lab\n", 10443),
+    "an export prefix": ("export HERD_GATEWAY_HTTPS_PORT=10443\n", 10443),
+    "a blank value": ("HERD_GATEWAY_HTTPS_PORT=\n", 443),
+    "a comment on the default": ("HERD_GATEWAY_HTTPS_PORT=443 # the default\n", 443),
+    "a comment after the project": ("COMPOSE_PROJECT_NAME=lab # this host\n", 443),
+}
 MAKE_RUNS = {
+    **{f".env: {name}": (text, {}, PLAIN_GOALS) for name, (text, _) in DOTENV_SHAPES.items()},
     "no .env": (None, {}, PLAIN_GOALS),
     "bound to an IP address": (f"HERD_GATEWAY_BIND={BOUND}\n", {}, PLAIN_GOALS),
     "ports moved in .env": (MOVED_DOTENV, {}, PLAIN_GOALS),
@@ -841,10 +984,15 @@ def test_every_address_a_suite_reads_is_in_the_table_with_its_default():
 
 
 def test_the_nats_default_is_written_once():
+    """No other module holds a NATS URL as a string of its own (a docstring that names one
+    does not begin with it), however it would read the environment around it."""
     holders = [
         path.name
         for path in sorted((TESTS / "integration").glob("*.py"))
-        if any(name == "NATS_URL_HOST" for name, _ in _address_reads(path.read_text()))
+        if any(
+            isinstance(node, ast.Constant) and str(node.value).startswith("nats://")
+            for node in ast.walk(ast.parse(path.read_text()))
+        )
     ]
     assert holders == ["_nats_helpers.py"]
 
@@ -871,7 +1019,7 @@ MIS_AIMED = {**WELL_AIMED, "NATS_URL_HOST": f"nats://{DEAD}:44222"}
 
 def _run(argv: list[str], extra: dict[str, str], tmp_path: Path, cwd: Path = REPO_ROOT):
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     docker = bin_dir / "docker"
     docker.write_text(f'#!/bin/sh\necho "$*" >> "{tmp_path}/docker.log"\nexit 1\n')
     docker.chmod(0o755)
@@ -907,7 +1055,7 @@ def test_a_mis_aimed_run_of_all_suites_collects_none_of_the_stack_suites(tmp_pat
     """Given tests/ itself, pytest meets the suites' conftests while it collects, so the
     refusal is a collection error for each suite, and no test runs."""
     result = _run([*PYTEST, "tests", "--ignore=tests/unit"], MIS_AIMED, tmp_path)
-    assert result.returncode not in (0, 5), result.stdout + result.stderr
+    assert result.returncode == 2, result.stdout + result.stderr
     assert "This tests/contract run is not aimed at one stack" in result.stdout
     assert "::" not in result.stdout
 
@@ -921,3 +1069,66 @@ def test_a_mis_aimed_locust_process_ends_before_a_user_starts(tmp_path):
     assert "This tests/load run is not aimed at one stack" in result.stderr
     assert "Traceback" not in result.stderr
     assert "/api/auth/login" not in result.stdout + result.stderr
+
+
+def _checkout_with(dotenv: str, tmp_path: Path) -> Path:
+    """The stack suites and the guard, copied beside a `.env` of their own."""
+    root = tmp_path / "checkout"
+    shutil.copytree(TESTS, root / "tests", ignore=shutil.ignore_patterns("unit", "__pycache__"))
+    shutil.copy2(REPO_ROOT / "pyproject.toml", root / "pyproject.toml")
+    (root / ".env").write_text(dotenv)
+    return root
+
+
+# One module of each suite that loads `.env`, and all of ai_eval, which loads it through
+# the integration conftest. None of them connects while it is imported.
+LOADING = ("tests/integration/test_acl_flow.py", "tests/e2e/test_about_page_playwright.py")
+
+
+def _at(port: int) -> dict[str, str]:
+    """The gateway at this port and the broker and grid at their defaults, as in CI: one
+    stack only for a run that reads the gateway's port out of `.env`."""
+    return {
+        "HERD_BASE_URL": f"https://{DEAD}:{port}/api",
+        "E2E_HOST_BASE_URL": f"https://{DEAD}:{port}",
+        "NATS_URL_HOST": f"nats://{DEAD}:4222",
+        "SELENIUM_HUB": f"http://{DEAD}:4444/wd/hub",
+    }
+
+
+@pytest.mark.parametrize(("dotenv", "port"), DOTENV_SHAPES.values(), ids=DOTENV_SHAPES)
+def test_a_dotenv_of_each_shape_is_read_as_make_reads_it(dotenv, port, tmp_path):
+    """The suites' loaders put `.env`'s raw text in the environment before the guard is
+    asked; the guard judges what make and compose read."""
+    root = _checkout_with(dotenv, tmp_path)
+    argv = [*PYTEST, *LOADING, "tests/ai_eval"]
+    honest = _run(argv, _at(port), tmp_path, root)
+    assert honest.returncode == 0, honest.stdout + honest.stderr
+    assert "test_acl_flow.py::" in honest.stdout and "test_about_page" in honest.stdout
+    elsewhere = {**_at(port), "HERD_BASE_URL": f"https://{DEAD}:50443/api"}
+    half_aimed = _run(argv, elsewhere, tmp_path, root)
+    assert half_aimed.returncode == 4, half_aimed.stdout + half_aimed.stderr
+    assert "its addresses belong to different stacks" in half_aimed.stderr
+    assert "::" not in half_aimed.stdout
+
+
+@pytest.mark.parametrize("exported", [True, False], ids=["exported", "only in .env"])
+def test_a_project_in_dotenv_is_an_aim_only_when_it_is_exported_too(exported, tmp_path):
+    root = _checkout_with("COMPOSE_PROJECT_NAME=lab\n", tmp_path)
+    environ = _without(WELL_AIMED, "COMPOSE_PROJECT_NAME")
+    if exported:
+        environ["COMPOSE_PROJECT_NAME"] = "lab"
+    result = _run([*PYTEST, *LOADING], environ, tmp_path, root)
+    assert result.returncode == (0 if exported else 4), result.stdout + result.stderr
+    said = "COMPOSE_PROJECT_NAME is not exported, only given by .env" in result.stderr
+    assert said is not exported
+
+
+@pytest.mark.skipif(shutil.which("locust") is None, reason="locust is not installed")
+def test_a_well_aimed_locust_process_starts_beside_a_commented_dotenv(tmp_path):
+    root = _checkout_with(DOTENV_SHAPES["a trailing comment"][0], tmp_path)
+    argv = ["locust", "-f", "locustfile.py", "--host", f"https://{DEAD}:10443", "--headless"]
+    argv += ["-u", "1", "--run-time", "1s"]
+    result = _run(argv, _at(10443), tmp_path, root / "tests" / "load")
+    assert "not aimed at one stack" not in result.stdout + result.stderr
+    assert "Run time limit set to 1 seconds" in result.stderr
