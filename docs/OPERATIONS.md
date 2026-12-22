@@ -204,6 +204,23 @@ idempotent (a rerun, or a database this revision has already touched, is a
 no-op), and `downgrade` is a no-op by design: the stripped data is not
 recoverable.
 
+### L2 memberships left by an earlier release
+
+Before the release that carries issue #2132, a VLAN membership row whose removal
+failed (the switch was down during a fork save that dropped the port, for example) was
+moved onto the port's new allocation when a later save put the port back, so no row
+named the old VLAN number any more and nothing removed the port from it. The upgrade
+does not repair those rows: the ledger no longer holds the old number, so they cannot
+be found from it. If your switches had such a failure, check them by hand after the
+upgrade. For each port of a reservation that the Wiring tab lists under "L2 VLAN
+memberships", compare the VLANs the switch shows the port in with the VLAN numbers the
+tab lists for that port; remove the port from any VLAN that no listed row names, with
+the switch's own CLI. The `execution_runs` history narrows the search: a
+`remove_from_vlan` run that ended `FAILED` for a port that later has a successful
+`add_to_vlan` run is such a case. From this release on, a failed removal keeps its own
+row on its VLAN allocation beside the port's new row until the retry removes it, and
+the Wiring tab then shows both rows for the port.
+
 ## Remote access to NATS and Postgres
 
 `docker-compose.yml` publishes NATS (`HERD_NATS_PORT` and `HERD_NATS_MONITOR_PORT`, default 4222 and 8222) and Postgres (`POSTGRES_PORT`, default 5433) on loopback only, matching the Traefik dashboard's loopback bind (issue #708): NATS carries no broker authentication at all, and a wide bind on either would be reachable from the LAN or the open internet on a host with no firewall in front of it. The recipes below reach NATS from a one-off `natsio/nats-box` container on the stack's Docker network, which needs no host port at all. From a remote host, either run the same commands over SSH, or forward the port first (`ssh -L 4222:localhost:4222 <host>` or `-L 5433:localhost:5433`) and point a local client (the `nats` CLI, `psql`) at `localhost`. Never widen the compose binding to reach either service remotely.

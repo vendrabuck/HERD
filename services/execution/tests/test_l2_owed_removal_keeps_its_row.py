@@ -1,9 +1,17 @@
-"""Each L2 retry op names the row it was built from (issue #2125).
+"""An owed L2 removal keeps its own row when its port joins again (issues #2132, #2125).
 
-With two due rows of one port on two allocations (an owed removal beside a join, the
-layout issue #2132 makes ordinary), every L2 retry op carries the id of the row it was
-built from, so each op's claim and failure land on its own row; and the remove gate
-judges the port's row on the removal's own allocation first.
+A row that owes the removal of its port from its allocation's number (FAILED, intended
+RELEASED) is the only record that the removal is still owed. Since #2132 no writer moves
+such a row onto another allocation or turns it into a join there: a join, a frozen park,
+an owed write, or a build failure that names another allocation for the port writes a row
+of its own, so the port holds the owed removal on N1 beside the new row on N2 (the
+one-live-row key includes the allocation, WIRE-LEDGER-3). The retry, the terminal
+teardown, and the admin re-drive then finish the removal from N1, and a removal of a
+number the port holds live through a membership (the join on N2, when N2 has N1's
+number) is settled with no driver call.
+
+Since #2125 every L2 retry op carries the id of the row it was built from, so with two
+due rows of one port on two allocations each op's claim and failure land on its own row.
 """
 
 import uuid
@@ -17,8 +25,13 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services.l2_membership_service import (
     FROZEN_JOIN_PENDING_REMOVAL,
+    JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_UNDO_PENDING_REMOVAL,
     TEARDOWN_PENDING_VLAN_REMOVAL,
+    record_l2_failed,
+    record_l2_membership_active,
+    settle_undone_join,
+    supersede_l2_release_if_reclaimed,
 )
 from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
 from app.services.vlan_service import VLAN_MAX, _derive_vlan_id
@@ -228,7 +241,202 @@ async def _owed(reason="plain_leave", *, n1_status="RELEASED", n1_vlan=OLD_VLAN)
     return n1, rid, _values(await _get(rid))
 
 
-# --- the remove gate judges the row of the removal's allocation ---
+# --- each writer leaves the owed row on N1 and writes its own row on N2 ---
+
+
+@pytest.mark.parametrize("reason", list(OWED_REASONS))
+async def test_a_successful_join_records_its_own_row_beside_an_owed_removal(reason):
+    """Writer 1, the FAILED flip (WIRE-LEDGER-2): a join that lands on N2 for a port
+    whose only FAILED row owes a removal from N1 inserts an ACTIVE row on N2, and the
+    owed row stays FAILED intended RELEASED on N1 with its attempts and reason."""
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN)
+    async with TestSessionLocal() as s:
+        joined = await record_l2_membership_active(s, RES_ID, n2, SW, PORT)
+    assert _values(await _get(rid)) == before
+    rows = await _live_rows()
+    assert set(rows) == {n1, n2}
+    assert joined.id == rows[n2].id != rid
+    assert (rows[n2].status, rows[n2].intended) == ("ACTIVE", "ACTIVE")
+
+
+async def test_a_successful_join_still_flips_a_pending_join_and_a_row_of_its_own_allocation():
+    """The flip is unchanged where it owes nothing: a FAILED intended-ACTIVE row on
+    another allocation is moved onto N2 and flipped, and a failed leave on N2 itself is
+    flipped in place (the port is wanted in N2 again)."""
+    n1 = await _alloc(OLD_VLAN, status="RELEASED")
+    n2 = await _alloc(PREFERRED_VLAN)
+    pending = await _row(n1, intended="ACTIVE", err=JOIN_LOST_ALLOCATION_RELEASED)
+    async with TestSessionLocal() as s:
+        await record_l2_membership_active(s, RES_ID, n2, SW, PORT)
+    row = await _get(pending)
+    assert (row.status, row.vlan_assignment_id) == ("ACTIVE", n2)
+    assert set(await _live_rows()) == {n2}
+
+    async with TestSessionLocal() as s:
+        await s.delete(await s.get(L2PortAssignment, pending))
+        await s.commit()
+    leave = await _row(n2, err=OWED_REASONS["plain_leave"])
+    async with TestSessionLocal() as s:
+        await record_l2_membership_active(s, RES_ID, n2, SW, PORT)
+    assert (await _get(leave)).status == "ACTIVE"
+    assert set(await _live_rows()) == {n2}
+
+
+@pytest.mark.parametrize("reason", list(OWED_REASONS))
+async def test_a_frozen_join_parks_its_own_row_beside_an_owed_removal(reason):
+    """Writer 2, the frozen park (WIRE-LEDGER-4): a join on N2 recorded after the freeze
+    parks a fresh FROZEN_JOIN_PENDING_REMOVAL row on N2, leaves the row owing the removal
+    from N1 as it is, and undoes nothing (the N2 add is tracked by its own row)."""
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN)
+    await _state(frozen=True)
+    undo = AsyncMock(return_value=True)
+    async with TestSessionLocal() as s:
+        parked = await record_l2_membership_active(s, RES_ID, n2, SW, PORT, undo_lost_join=undo)
+    assert _values(await _get(rid)) == before
+    rows = await _live_rows()
+    assert set(rows) == {n1, n2}
+    assert parked.id == rows[n2].id
+    assert (rows[n2].status, rows[n2].intended, rows[n2].last_error) == (
+        "FAILED",
+        "RELEASED",
+        FROZEN_JOIN_PENDING_REMOVAL,
+    )
+    undo.assert_not_awaited()
+
+
+@pytest.mark.parametrize("undone", [False, True])
+@pytest.mark.parametrize("reason", ["plain_leave", "frozen_join", "owed_undo"])
+async def test_a_lost_join_records_its_own_row_beside_an_owed_removal(reason, undone):
+    """Writer 3, the owed write by key (WIRE-LEDGER-8's reconcile form): a join on N2
+    that lost to N2's release, its undo answering False (the removal of N2 owed) or
+    True (a pending re-join), records that on a fresh row on N2 and leaves the row
+    owing the removal from N1 as it is."""
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN, status="RELEASED")
+    async with TestSessionLocal() as s:
+        await record_l2_membership_active(
+            s, RES_ID, n2, SW, PORT, undo_lost_join=AsyncMock(return_value=undone)
+        )
+    assert _values(await _get(rid)) == before
+    rows = await _live_rows()
+    assert set(rows) == {n1, n2}
+    expected = (
+        ("ACTIVE", JOIN_LOST_ALLOCATION_RELEASED)
+        if undone
+        else ("RELEASED", JOIN_UNDO_PENDING_REMOVAL)
+    )
+    assert (rows[n2].status, rows[n2].intended, rows[n2].last_error) == ("FAILED", *expected)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+@pytest.mark.parametrize("intended", ["ACTIVE", "RELEASED"])
+@pytest.mark.parametrize("reason", list(OWED_REASONS))
+async def test_a_failure_written_by_key_records_its_own_row_beside_an_owed_removal(
+    reason, intended, frozen
+):
+    """Writer 4, a failure written by key (a failed create_vlan, driver load, login, or
+    add on the reconcile, and a failed removal): the failure on N2 is recorded on a
+    fresh row on N2, in either direction; the row owing the removal from N1 keeps its
+    allocation, attempts, and reason. On a frozen reservation a build failure is a
+    pending release of N2 (WIRE-LEDGER-17), still on its own row."""
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN)
+    if frozen:
+        await _state(frozen=True)
+    async with TestSessionLocal() as s:
+        written = await record_l2_failed(
+            s, RES_ID, n2, SW, PORT, 3, "create_vlan failed: down", intended=intended
+        )
+    assert _values(await _get(rid)) == before
+    rows = await _live_rows()
+    assert set(rows) == {n1, n2}
+    assert written.id == rows[n2].id
+    want = "RELEASED" if frozen or intended == "RELEASED" else "ACTIVE"
+    assert (rows[n2].status, rows[n2].intended) == ("FAILED", want)
+
+
+async def test_a_build_failure_with_no_allocation_never_takes_an_owed_removal():
+    """A build failure that names no allocation (the reconcile's unresolved fabric)
+    keeps the prior allocation of the row it takes, so it must not take the row owing
+    the removal from N1: it records a nil-allocation row of its own."""
+    n1, rid, before = await _owed()
+    async with TestSessionLocal() as s:
+        await record_l2_failed(s, RES_ID, None, SW, PORT, 0, "boom", intended="ACTIVE")
+    assert _values(await _get(rid)) == before
+    assert set(await _live_rows()) == {n1, uuid.UUID(int=0)}
+
+
+async def test_a_failure_by_key_still_writes_on_the_rows_it_may_take():
+    """Unchanged where nothing is owed: a failure on N2 writes on the port's row on N2,
+    and a build failure moves a pending join of another allocation onto N2."""
+    n1 = await _alloc(OLD_VLAN, status="RELEASED")
+    n2 = await _alloc(PREFERRED_VLAN)
+    pending = await _row(n1, intended="ACTIVE", err="boom")
+    async with TestSessionLocal() as s:
+        await record_l2_failed(s, RES_ID, n2, SW, PORT, 1, "again", intended="ACTIVE")
+    assert (await _get(pending)).vlan_assignment_id == n2
+    assert set(await _live_rows()) == {n2}
+
+
+# --- a lost join's undo that succeeds beside a tracked join (issue #2132) ---
+
+
+@pytest.mark.parametrize("sibling", ["ACTIVE", "pending_join"])
+async def test_an_owed_undo_beside_a_tracked_join_is_released_not_turned_into_a_join(sibling):
+    """A row owing a lost join's undo whose port already holds another join of the
+    reservation (an ACTIVE row, or a pending join) is not turned into a second pending
+    join of the port when its removal succeeds: settle_undone_join refuses it."""
+    n1 = await _alloc(OLD_VLAN, status="RELEASED")
+    n2 = await _alloc(PREFERRED_VLAN)
+    rid = await _row(n1, err=JOIN_UNDO_PENDING_REMOVAL)
+    if sibling == "ACTIVE":
+        await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    else:
+        await _row(n2, intended="ACTIVE", err="boom")
+    async with TestSessionLocal() as s:
+        settled = await settle_undone_join(s, RES_ID, SW, PORT, vlan_assignment_id=n1)
+    assert settled is False
+    assert (await _get(rid)).last_error == JOIN_UNDO_PENDING_REMOVAL
+
+
+async def test_an_owed_undo_alone_still_becomes_a_pending_join():
+    n1 = await _alloc(OLD_VLAN, status="RELEASED")
+    rid = await _row(n1, err=JOIN_UNDO_PENDING_REMOVAL)
+    async with TestSessionLocal() as s:
+        assert await settle_undone_join(s, RES_ID, SW, PORT, vlan_assignment_id=n1) is True
+    row = await _get(rid)
+    assert (row.intended, row.last_error) == ("ACTIVE", JOIN_LOST_ALLOCATION_RELEASED)
+
+
+# --- the supersession rule meets the two-row layout ---
+
+
+@pytest.mark.parametrize("reason", ["plain_leave", "stale_build", "frozen_join", "owed_undo"])
+async def test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row(reason):
+    """The removal of N1's number is not driven when the port holds that number live
+    through this reservation's ACTIVE row on N2 (N2 took N1's number): the owed row is
+    released with no driver call, and the ACTIVE row on N2 is untouched (before, a
+    landed add's settlement released the port's first live row, the ACTIVE one)."""
+    n1, rid, _ = await _owed(reason, n1_vlan=PREFERRED_VLAN)
+    n2 = await _alloc(PREFERRED_VLAN)
+    active = await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    async with TestSessionLocal() as s:
+        settled = await supersede_l2_release_if_reclaimed(s, await _get(rid))
+    assert settled is True
+    assert (await _get(rid)).status == "RELEASED"
+    assert (await _get(active)).status == "ACTIVE"
+
+
+@pytest.mark.parametrize("reason", ["plain_leave", "owed_undo"])
+async def test_an_owed_removal_beside_a_join_in_another_number_is_driven(reason):
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN)
+    await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    async with TestSessionLocal() as s:
+        assert await supersede_l2_release_if_reclaimed(s, await _get(rid)) is False
+    assert _values(await _get(rid)) == before
 
 
 @pytest.mark.parametrize("pending_join_older", [True, False])
@@ -255,6 +463,172 @@ async def test_the_remove_gate_judges_the_row_on_the_removal_s_allocation(pendin
         assert await membership_needs_remove(s, RES_ID, SW, PORT, n2) is False
         first_is_owed = not pending_join_older
         assert await membership_needs_remove(s, RES_ID, SW, PORT, uuid.uuid4()) is first_is_owed
+
+
+# --- the retry channels and the teardown finish the owed removal ---
+
+
+async def _seed_two_rows(*, same_number, owed_reason="plain_leave"):
+    """The issue's end state: the owed removal on N1 and an ACTIVE join on N2."""
+    n1, rid, _ = await _owed(owed_reason, n1_vlan=PREFERRED_VLAN if same_number else OLD_VLAN)
+    n2 = await _alloc(PREFERRED_VLAN)
+    active = await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    return n1, rid, n2, active
+
+
+@pytest.mark.parametrize("channel", ["tick", "manual"])
+@pytest.mark.parametrize("same_number", [False, True])
+async def test_the_retry_finishes_the_owed_removal_and_leaves_the_join(channel, same_number):
+    """The retry selects the row on N1 and removes N1's number from the port (or, when
+    N2 holds that same number live, settles the row with no driver call); the ACTIVE
+    row on N2 is untouched either way."""
+    from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
+
+    n1, rid, n2, active = await _seed_two_rows(same_number=same_number)
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        if channel == "tick":
+            await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
+        else:
+            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+    owed = await _get(rid)
+    assert (owed.status, owed.vlan_assignment_id) == ("RELEASED", n1)
+    assert (await _get(active)).status == "ACTIVE"
+    if same_number:
+        assert _ops(calls) == []
+    else:
+        assert _ops(calls) == [("remove_from_vlan", PORT, OLD_VLAN)]
+    if channel == "manual":
+        (outcome,) = result["results"]
+        assert outcome["id"] == str(rid)
+        assert outcome["outcome"] == ("superseded" if same_number else "released")
+
+
+@pytest.mark.parametrize("same_number", [False, True])
+async def test_the_teardown_removes_the_join_and_the_tick_then_finishes_the_owed_removal(
+    same_number,
+):
+    """The terminal teardown removes the ACTIVE row on N2 and leaves the row owing the
+    removal from N1 as it is, release-direction work it leaves to the retry channels on
+    every layer (WIRE-TEARDOWN-6); the tick, which drives release rows on a frozen
+    reservation, then removes N1's number and releases that row. Neither pass releases
+    the other's row."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+    from app.services.wiring_retry_service import run_wiring_retry_tick
+
+    n1, rid, n2, active = await _seed_two_rows(same_number=same_number)
+    before = _values(await _get(rid))
+    await _state(frozen=True)
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+    assert _ops(calls) == [("remove_from_vlan", PORT, PREFERRED_VLAN)]
+    assert (await _get(active)).status == "RELEASED"
+    assert _values(await _get(rid)) == before
+
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
+    removed = PREFERRED_VLAN if same_number else OLD_VLAN
+    assert _ops(calls) == [("remove_from_vlan", PORT, removed)]
+    owed = await _get(rid)
+    assert (owed.status, owed.vlan_assignment_id) == ("RELEASED", n1)
+
+
+async def test_the_admin_redrive_finishes_a_pinned_owed_removal_beside_the_join():
+    """A removal pinned by a broken driver package on N1 beside the join's row on N2:
+    the admin re-drive removes N1's number and releases that row only."""
+    from app.services.nats_consumer import WIRING_PACKAGE_UNLOADABLE_PREFIX
+    from app.services.wiring_retry_service import redrive_pinned_releases
+
+    n1 = await _alloc(OLD_VLAN, status="RELEASED")
+    rid = await _row(n1, err=f"{WIRING_PACKAGE_UNLOADABLE_PREFIX}: bad zip")
+    n2 = await _alloc(PREFERRED_VLAN)
+    active = await _row(n2, status="ACTIVE", intended="ACTIVE", attempts=0)
+    await _state(frozen=True)
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        result = await redrive_pinned_releases(RES_ID, _db_session_factory(), reader=up.reader)
+    assert _ops(calls) == [("remove_from_vlan", PORT, OLD_VLAN)]
+    assert (await _get(rid)).status == "RELEASED"
+    assert (await _get(active)).status == "ACTIVE"
+    assert [r["id"] for r in result["results"]] == [str(rid)]
+
+
+# --- the two passes the issue describes, through the reconcile ---
+
+
+@pytest.mark.parametrize("second_save", ["switch_up", "switch_down"])
+async def test_two_saves_leave_the_owed_removal_findable_and_the_retry_finishes_it(second_save):
+    """Save 1 drops the port and its removal fails; save 2 puts it back, the switch up
+    (the join lands) or still down (its login fails, so the join is a pending build).
+    Either way the row owing the removal from N1 is still FAILED intended RELEASED on
+    N1 after save 2, and a retry with the switch healthy removes N1's number from the
+    port and leaves the port ACTIVE on its new allocation."""
+    from app.services.nats_consumer import _reconcile_l2_memberships
+
+    n1 = await _alloc(OLD_VLAN)
+    first = await _row(n1, status="ACTIVE", intended="ACTIVE", attempts=0)
+
+    execute_fn, _ = _recorder(lambda action, vlan: action == "remove_from_vlan")
+    with _patches(execute_fn, fork_wires=[]) as up:
+        await _reconcile_l2_memberships(RES_ID, [], up.reader.fresh(), _db_session_factory())
+    owed_before = await _get(first)
+    assert (owed_before.status, owed_before.intended, owed_before.vlan_assignment_id) == (
+        "FAILED",
+        "RELEASED",
+        n1,
+    )
+
+    down = second_save == "switch_down"
+    execute_fn, calls = _recorder(lambda action, vlan: down and action == "login")
+    with _patches(execute_fn) as up:
+        await _reconcile_l2_memberships(RES_ID, [WIRE], up.reader.fresh(), _db_session_factory())
+    assert _values(await _get(first)) == _values(owed_before)
+    rows = await _live_rows()
+    (n2,) = set(rows) - {n1}
+    assert rows[n2].status == ("FAILED" if down else "ACTIVE")
+    assert rows[n2].intended == "ACTIVE"
+
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        from app.services.wiring_retry_service import reattempt_reservation
+
+        await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
+    assert ("remove_from_vlan", PORT, OLD_VLAN) in _ops(calls)
+    assert (await _get(first)).status == "RELEASED"
+    rows = await _live_rows()
+    assert set(rows) == {n2} and rows[n2].status == "ACTIVE"
+
+
+# --- the owed-undo deferral is unchanged; a plain failed leave defers nothing ---
+
+
+@pytest.mark.parametrize("reason", ["plain_leave", "owed_undo"])
+async def test_only_an_owed_undo_defers_the_port_s_join(reason):
+    """Through the shared apply: a port whose row owes a lost join's undo gets no add
+    (l2_join_deferred_for_owed_undo, #1413); a port whose row owes a plain removal is
+    joined on N2, and its owed row stays on N1."""
+    from app.services.nats_consumer import _apply_l2_memberships
+
+    n1, rid, before = await _owed(reason)
+    n2 = await _alloc(PREFERRED_VLAN)
+    add = {
+        "switch_device_id": SW,
+        "port": PORT,
+        "vlan_assignment_id": n2,
+        "vlan_id": PREFERRED_VLAN,
+    }
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        await _apply_l2_memberships(RES_ID, [], [add], up.reader.fresh(), _db_session_factory())
+    assert _values(await _get(rid)) == before
+    if reason == "owed_undo":
+        assert _ops(calls) == []
+        assert set(await _live_rows()) == {n1}
+    else:
+        assert _ops(calls) == [("add_to_vlan", PORT, PREFERRED_VLAN)]
+        assert (await _live_rows())[n2].status == "ACTIVE"
 
 
 # --- issue #2125: each retry op names its own row ---
@@ -390,3 +764,49 @@ async def test_the_manual_retry_route_reports_each_row_of_one_port(order, monkey
     assert by_id[str(y)]["outcome"] == "reconnected"
     assert by_id[str(y)]["vlan_assignment_id"] == str(ry.vlan_assignment_id)
     assert (rx.intended, ry.status) == ("RELEASED", "ACTIVE")
+
+
+# --- the wiring status lists both rows of one port ---
+
+
+async def test_the_wiring_status_lists_the_owed_removal_and_the_join_of_one_port(monkeypatch):
+    """The status route answers one entry per row, so a port holding the owed removal
+    on N1 and the join on N2 shows both, each with its own allocation, VLAN number,
+    status, and direction."""
+    from app.database import get_db
+    from app.main import app
+    from httpx import ASGITransport, AsyncClient
+
+    n1, rid, n2, active = await _seed_two_rows(same_number=False)
+
+    async def _db():
+        async with TestSessionLocal() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            resp = await c.get(
+                f"/internal/reservations/{RES_ID}/wiring-status",
+                headers={"X-Internal-Token": "test-token"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+    assert resp.status_code == 200
+    l2 = {c["id"]: c for c in resp.json()["connections"] if c["layer"] == "l2"}
+    assert set(l2) == {str(rid), str(active)}
+    owed, joined = l2[str(rid)], l2[str(active)]
+    assert (owed["port"], owed["vlan"], owed["status"], owed["intended"]) == (
+        PORT,
+        OLD_VLAN,
+        "FAILED",
+        "RELEASED",
+    )
+    assert owed["vlan_assignment_id"] == str(n1)
+    assert (joined["port"], joined["vlan"], joined["status"], joined["intended"]) == (
+        PORT,
+        PREFERRED_VLAN,
+        "ACTIVE",
+        "ACTIVE",
+    )
+    assert joined["vlan_assignment_id"] == str(n2)

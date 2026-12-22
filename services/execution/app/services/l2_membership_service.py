@@ -152,6 +152,29 @@ def _owes_undo(model=L2PortAssignment):
     )
 
 
+def _owes_removal(model=L2PortAssignment):
+    """SQL: the row owes the removal of its port from its own allocation's number: it is
+    FAILED and intended RELEASED, whatever its reason (a failed leave, a parked stale or
+    teardown build, a frozen join, a lost join's owed undo). Issue #2132: such a row is
+    the only record that the removal is still owed, so it keeps its allocation until the
+    removal succeeds or is settled; no writer moves it onto another allocation or turns
+    it into a join there (`_may_serve_allocation`)."""
+    return (model.status == "FAILED") & (model.intended == "RELEASED")
+
+
+def _may_serve_allocation(vlan_uuid: uuid.UUID | None):
+    """SQL: a live row of a port that a writer naming allocation `vlan_uuid` may write on
+    (issue #2132): the port's row on that allocation, or a row on another allocation that
+    does not owe a removal (`_owes_removal`), which is an ACTIVE row or a pending join.
+    With no allocation named (a build that never resolved one), only a row that does not
+    owe a removal. A writer that finds no such row inserts its own row on `vlan_uuid`, so
+    the port then holds the owed removal on its allocation beside this write's row on
+    another one (the one-live-row key includes the allocation, WIRE-LEDGER-3)."""
+    if vlan_uuid is None:
+        return ~_owes_removal()
+    return (L2PortAssignment.vlan_assignment_id == vlan_uuid) | ~_owes_removal()
+
+
 # The reasons of a row parked for an add known to have landed on its own number.
 _LANDED_ADD_REASONS = (FROZEN_JOIN_PENDING_REMOVAL, JOIN_UNDO_PENDING_REMOVAL)
 
@@ -233,9 +256,29 @@ async def settle_undone_join(
     whose join is not redone. A row that owes the undo on ANOTHER allocation (another
     writer moved it after the caller planned its removal) is not taken: the removal
     the caller drove was not the one that row owes.
+
+    Issue #2132: nor is a row whose port already holds another live row of the
+    reservation in the join direction (an ACTIVE row, or a FAILED intended-ACTIVE
+    pending join): the port's join is tracked by that row already, so this row is
+    released by the caller instead of becoming a second join of one port.
     """
+    from sqlalchemy.orm import aliased
+
     from app.services.wiring_due import reservation_frozen
 
+    sibling = aliased(L2PortAssignment)
+    join_tracked = (
+        select(sibling.id)
+        .where(
+            sibling.reservation_id == L2PortAssignment.reservation_id,
+            sibling.switch_device_id == L2PortAssignment.switch_device_id,
+            sibling.port == L2PortAssignment.port,
+            sibling.id != L2PortAssignment.id,
+            (sibling.status == "ACTIVE")
+            | ((sibling.status == "FAILED") & (sibling.intended == "ACTIVE")),
+        )
+        .exists()
+    )
     result = await db.execute(
         update(L2PortAssignment)
         .where(
@@ -245,6 +288,7 @@ async def settle_undone_join(
             L2PortAssignment.vlan_assignment_id == _as_uuid(vlan_assignment_id),
             _owes_undo(),
             ~reservation_frozen(L2PortAssignment),
+            ~join_tracked,
         )
         .values(
             intended="ACTIVE",
@@ -299,18 +343,20 @@ async def _find_reusable_failed(
     FAILED rows the first in `KEY_ROW_ORDER`, the oldest (issue #2009). Issue #2029:
     given `prefer_allocation`, a FAILED row on that allocation comes first
     (`_allocation_first`), so the flip or park that names it writes that row in place
-    instead of moving another row of the port onto it.
+    instead of moving another row of the port onto it. Issue #2132: given
+    `prefer_allocation`, a row on another allocation that owes a removal from its own
+    (`_owes_removal`) is never offered (`_may_serve_allocation`): the flip or park then
+    writes a row of its own, and the owed removal keeps its row.
     """
-    result = await db.execute(
-        select(L2PortAssignment)
-        .where(
-            L2PortAssignment.reservation_id == reservation_id,
-            L2PortAssignment.switch_device_id == switch_uuid,
-            L2PortAssignment.port == port,
-            L2PortAssignment.status == "FAILED",
-        )
-        .order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER)
+    stmt = select(L2PortAssignment).where(
+        L2PortAssignment.reservation_id == reservation_id,
+        L2PortAssignment.switch_device_id == switch_uuid,
+        L2PortAssignment.port == port,
+        L2PortAssignment.status == "FAILED",
     )
+    if prefer_allocation is not None:
+        stmt = stmt.where(_may_serve_allocation(prefer_allocation))
+    result = await db.execute(stmt.order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER))
     return result.scalars().first()
 
 
@@ -393,10 +439,19 @@ async def record_l2_membership_active(
     ACTIVE row. The frozen-holder park of issue #479 reads the other reservations'
     ACTIVE rows on the port FOR UPDATE, in id order, before any allocation lock.
 
+    Issue #2132: the FAILED flip and the frozen park never take a row on another
+    allocation that owes a removal from its own (FAILED intended RELEASED, whatever its
+    reason, `_may_serve_allocation`): moving it to this join's allocation would leave its
+    number untracked. Such a row is not offered to either (`_find_reusable_failed`), and
+    with no other FAILED row of the port this join records a row of its own (the ACTIVE
+    insert, or the frozen park's insert), beside the owed removal. A row that became one
+    after it was read is refused by the flip's UPDATE, and the call goes round (a lost
+    round) to record the join on a row of its own.
+
     The FAILED flip never takes a row that owes a lost join's undo
     (JOIN_UNDO_PENDING_REMOVAL): moving it to this join's allocation would leave the old
-    number untracked. Such a flip is refused like a lost compare-and-swap and the
-    row is returned as it is; the apply does not drive an add for such a port at all
+    number untracked. A flip refused on such a row of this same allocation returns the
+    row as it is; the apply does not drive an add for such a port at all
     (membership_owes_undo). The frozen park leaves such a row as it is too, and also a
     row an earlier frozen join parked (FROZEN_JOIN_PENDING_REMOVAL): its one UPDATE
     matches the row only while it is FAILED and is not parked for an add known to have
@@ -560,6 +615,9 @@ async def _record_l2_membership_active_once(
                         L2PortAssignment.id == row.id,
                         L2PortAssignment.status == "FAILED",
                         ~_landed_add_pending_removal(),
+                        # Issue #2132: never a row that owes a removal from another
+                        # allocation, which keeps its row.
+                        _may_serve_allocation(vlan_uuid),
                     )
                     .values(
                         intended="RELEASED",
@@ -582,7 +640,9 @@ async def _record_l2_membership_active_once(
                 # (released meanwhile): a fresh row records this join below. Otherwise
                 # it is parked for a landed add, or another pass recorded it ACTIVE: it
                 # is left as it is, never a second live row for the key, and this
-                # join's add is undone after the commit.
+                # join's add is undone after the commit. Issue #2132: a row that owes a
+                # removal from another allocation is not this join's row; with only such
+                # rows left, a fresh row records this join below.
                 row = (
                     (
                         await db.execute(
@@ -592,8 +652,9 @@ async def _record_l2_membership_active_once(
                                 L2PortAssignment.switch_device_id == switch_uuid,
                                 L2PortAssignment.port == port,
                                 L2PortAssignment.status != "RELEASED",
+                                _may_serve_allocation(vlan_uuid),
                             )
-                            .order_by(*KEY_ROW_ORDER)
+                            .order_by(*_allocation_first(vlan_uuid), *KEY_ROW_ORDER)
                             .execution_options(populate_existing=True)
                         )
                     )
@@ -747,6 +808,9 @@ async def _record_l2_membership_active_once(
                     # Issue #1413: never move a row off the number it still owes a
                     # removal from.
                     ~_owes_undo(),
+                    # Issue #2132: nor any row that owes a removal from another
+                    # allocation (read again here: it may have become one since).
+                    _may_serve_allocation(vlan_uuid),
                 )
                 .values(
                     status="ACTIVE",
@@ -774,6 +838,16 @@ async def _record_l2_membership_active_once(
             winner = (
                 await db.execute(select(L2PortAssignment).where(L2PortAssignment.id == reusable_id))
             ).scalar_one_or_none()
+            if (
+                winner is not None
+                and winner.status == "FAILED"
+                and winner.vlan_assignment_id != vlan_uuid
+            ):
+                # Issue #2132: the row now owes a removal from its own allocation, so it
+                # is not this join's row; the next round records the join on a row of
+                # its own (or flips another row that may serve it).
+                await db.rollback()
+                return _ROUND_LOST
             logger.info(
                 "stale reattempt writer skipped for switch %s port %s, reservation %s: "
                 "row already flipped by a concurrent writer",
@@ -1147,6 +1221,13 @@ async def record_l2_failed(
     already holds a live row of this reservation on `vlan_assignment_id`) is not retried:
     the failure is written on the row with its own allocation kept, and one WARNING line
     with the action `l2_failure_kept_allocation` says so.
+
+    Issue #2132: the key path never takes a row that owes a removal from another
+    allocation (FAILED intended RELEASED, `_may_serve_allocation`), in either direction:
+    such a row is left as it is, and when the port has no other row this write may take,
+    the failure is recorded on a fresh row of its own allocation (the nil placeholder
+    when it names none), beside it. So the owed removal keeps naming its allocation for
+    the retry, the terminal teardown, and the admin re-drive.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1185,6 +1266,10 @@ async def record_l2_failed(
                 L2PortAssignment.switch_device_id == switch_uuid,
                 L2PortAssignment.port == port,
                 L2PortAssignment.status != "RELEASED",
+                # Issue #2132: never a row that owes a removal from another allocation.
+                # It keeps its row, and with no other row to write on this failure is
+                # recorded on a fresh row of its own allocation (the INSERT below).
+                _may_serve_allocation(vlan_uuid),
             )
             # Issue #1413: read under the row lock (nothing on SQLite). A writer holding it
             # (a release) commits first; under READ COMMITTED this read then re-checks
@@ -1498,7 +1583,14 @@ async def supersede_l2_release_if_reclaimed(
       the port out of this row's number, and re-firing remove_from_vlan could strip the
       holder. On a per-number device the port can stay in this row's number; that
       window predates issue #1413 and is listed under the spec's Open defects as an
-      owner decision.
+      owner decision. Issue #2132: such a row is also settled when an ACTIVE
+      membership on that (switch, port), of any reservation, this one included, sits on
+      an ACTIVE allocation holding the row's own number (port_holds_number_live): since
+      a failed leave keeps its row when the port joins again, the port's later join on
+      another allocation of the same number (a re-allocation of the same reservation
+      usually takes the same number, WIRE-VLAN-2) needs that number kept. This
+      reservation's ACTIVE membership in another number does not settle it, and the
+      removal is driven.
     - A row parked for an add known to have landed on the row's own number, after the
       add could no longer be recorded ACTIVE (FROZEN_JOIN_PENDING_REMOVAL, issue #461,
       and JOIN_UNDO_PENDING_REMOVAL, issue #1413): only an ACTIVE membership on that
@@ -1536,7 +1628,17 @@ async def supersede_l2_release_if_reclaimed(
             db, row.switch_device_id, row.port, number
         ):
             return False
-        await release_l2_membership(db, row.reservation_id, row.switch_device_id, row.port)
+        # Issue #2132: this row only, on its own allocation, never another live row of
+        # the port (an ACTIVE row of the port on another allocation comes first in
+        # KEY_ROW_ORDER and would have been released instead).
+        await release_l2_membership(
+            db,
+            row.reservation_id,
+            row.switch_device_id,
+            row.port,
+            expected_vlan_assignment_id=own_number[0],
+            row_id=row.id,
+        )
         return True
     result = await db.execute(
         select(L2PortAssignment.id).where(
@@ -1547,9 +1649,21 @@ async def supersede_l2_release_if_reclaimed(
         )
     )
     if result.first() is None:
-        return False
+        # Issue #2132: the port holds this row's own number through a live membership
+        # (this reservation's join on another allocation of the same number, most
+        # often), so a removal of that number would take the live membership out.
+        number = (
+            await db.execute(
+                select(VlanAssignment.vlan_id).where(VlanAssignment.id == row.vlan_assignment_id)
+            )
+        ).scalar_one_or_none()
+        if number is None or not await port_holds_number_live(
+            db, row.switch_device_id, row.port, number
+        ):
+            return False
     # Issue #1413: never a row moved onto another allocation since the caller read it;
-    # such a row is not settled here, and False sends the caller to its removal.
+    # such a row is not settled here, and False sends the caller to its removal. Issue
+    # #2132: this row only (`row_id`), never another live row of the port.
     released = await release_l2_membership(
         db,
         row.reservation_id,
@@ -1557,6 +1671,7 @@ async def supersede_l2_release_if_reclaimed(
         row.port,
         expected_vlan_assignment_id=row.vlan_assignment_id,
         removal_driven=False,
+        row_id=row.id,
     )
     return released is not None
 
