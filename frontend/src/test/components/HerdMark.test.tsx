@@ -33,7 +33,7 @@ describe("the HERD mark (#2180)", () => {
       </QueryClientProvider>,
     );
     const marks = [...container.querySelectorAll("img")];
-    expect(marks.map((mark) => mark.getAttribute("src"))).toEqual(["/herd.svg#on-light"]);
+    expect(marks.map((mark) => mark.getAttribute("src"))).toEqual(["/herd.svg?v=2#on-light"]);
     expect(marks[0]).toHaveAttribute("alt", "");
     expect([...container.querySelectorAll("*")].filter((el) => el.textContent?.trim() === "H")).toEqual([]);
   });
