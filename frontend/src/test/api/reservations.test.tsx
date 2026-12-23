@@ -15,6 +15,7 @@ vi.mock("react-hot-toast", () => ({
 
 import { server } from "../mocks/server";
 import {
+  readReservationDeviceIds,
   useReservation,
   useUpdateReservation,
   usePaginatedReservations,
@@ -69,6 +70,24 @@ describe("reservations api hooks", () => {
     expect(requested).toEqual([RESV.id]);
     expect(listHit).toBe(false);
   });
+
+  // Issue #2228: which devices are booked decides what a stored canvas opens with.
+  it("readReservationDeviceIds reads again over a fresh cached copy and refreshes it", async () => {
+    server.use(http.get("/api/reservations/:id", () => HttpResponse.json(RESV)));
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    client.setQueryData(["reservations", RESV.id], { ...RESV, device_ids: [] });
+    expect(await readReservationDeviceIds(client, RESV.id)).toEqual(RESV.device_ids);
+    expect(client.getQueryData(["reservations", RESV.id])).toEqual(RESV);
+  });
+
+  it.each([[{}], [null], [{ ...RESV, device_ids: "none" }]])(
+    "readReservationDeviceIds fails on an answer with no list of ids: %j",
+    async (answer) => {
+      server.use(http.get("/api/reservations/:id", () => HttpResponse.json(answer)));
+      const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+      await expect(readReservationDeviceIds(client, RESV.id)).rejects.toThrow("could not be read");
+    },
+  );
 
   it("useReservation is disabled without an id and sends nothing", () => {
     for (const id of [null, undefined, ""]) {

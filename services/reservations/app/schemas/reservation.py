@@ -6,11 +6,12 @@ from typing import Any, Literal
 from herd_common.column_text import ColumnText, column_text
 from herd_common.json_depth import answer_stored_object
 from herd_common.reservation_window import (
+    UTC_RANGE_TEXT,  # noqa: F401  (re-exported: the router's list filters read it here)
     check_duration,
     check_start_bounds,
     start_ahead_text,  # noqa: F401  (re-exported: the start-ahead tests read it here)
+    window_instant,
 )
-from herd_common.timeutil import to_utc_instant
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
@@ -51,11 +52,6 @@ def _naive_as_utc(dt: datetime) -> datetime:
     return dt
 
 
-# The instants a datetime can name once converted to UTC; an offset near either end
-# names one outside it (0001-01-01T00:00:00+05:00 is before year 1 in UTC).
-UTC_RANGE_TEXT = "0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z"
-
-
 def request_utc_instant(value: datetime, field: str) -> datetime:
     """A request body's datetime as the aware UTC instant it names, or a field error.
 
@@ -63,15 +59,14 @@ def request_utc_instant(value: datetime, field: str) -> datetime:
     end_time): an offset is converted, a naive value is taken as UTC (never the
     host's zone), so nothing after the schema sees a naive value. A value with no UTC
     equivalent raises a value_error located at `field`, worded as the list filters'
-    422, never an OverflowError that would surface as a 500.
+    422, never an OverflowError that would surface as a 500. The conversion and the
+    sentence are `herd_common.reservation_window.window_instant`'s, which
+    ai-orchestrator's window check calls too (issue #2223).
     """
     try:
-        return to_utc_instant(value)
-    except OverflowError:
-        raise PydanticCustomError(
-            "value_error",
-            f"{field} must fall between {UTC_RANGE_TEXT} once converted to UTC",
-        ) from None
+        return window_instant(value, field)
+    except ValueError as exc:
+        raise PydanticCustomError("value_error", str(exc)) from None
 
 
 def check_max_duration(start: datetime, end: datetime) -> None:
@@ -80,8 +75,8 @@ def check_max_duration(start: datetime, end: datetime) -> None:
     Reservations' ONE entry to the duration cap (issue #995): create's schema
     validator, the PATCH path in update_reservation, and POST /availability's body
     (issue #1939) all call it, so they cannot drift. The check itself is
-    `herd_common.reservation_window.check_duration`, which ai-orchestrator's generate
-    window check calls too (issue #1948). A window of exactly the cap passes; one
+    `herd_common.reservation_window.check_duration`, which ai-orchestrator's window
+    check calls too (issues #1948, #2223). A window of exactly the cap passes; one
     second more fails.
     Naive datetimes are treated as UTC (SQLite drops tzinfo on read).
     """
@@ -189,7 +184,7 @@ class ReservationCreate(BaseModel):
         the bound passes, one microsecond more fails, and 0 disables it. Both
         checks read the one `now` below, in
         `herd_common.reservation_window.check_start_bounds`, which ai-orchestrator's
-        generate window check calls too (issue #1948). The duration cap guards against
+        window check calls too (issues #1948, #2223). The duration cap guards against
         runaway or typo'd windows; 0 disables it. Both times are already aware
         UTC instants (as_utc_instant).
         """

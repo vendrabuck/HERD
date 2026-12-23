@@ -371,6 +371,17 @@ describe("topologyStore", () => {
     expect(state.edges.map((e) => e.id)).toEqual(["ke"]);
   });
 
+  it("rejectProposalNodes takes a line a person drew to a proposed node off with it (issue #2228)", () => {
+    const proposed = { ...makeNode("p"), data: { ...makeNode("p").data, isProposal: true } } as Node<DeviceNodeData>;
+    useTopologyStore.getState().loadCanvas({
+      nodes: [makeNode("keep"), proposed],
+      edges: [makeEdge("ke", "keep", "keep"), makeEdge("to", "keep", "p"), makeEdge("from", "p", "keep")],
+      selectedEdgeLayer: "L2",
+    });
+    useTopologyStore.getState().rejectProposalNodes();
+    expect(useTopologyStore.getState().edges.map((e) => e.id)).toEqual(["ke"]);
+  });
+
   describe("network element edge normalization (ADR 0012 Attachments)", () => {
     it("addEnrichedEdge leaves a device-first, element-target connection unchanged", () => {
       useTopologyStore.getState().addDeviceNode(makeNode("dev"));

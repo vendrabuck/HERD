@@ -284,6 +284,39 @@ async def test_commit_with_element_attachment_produces_valid_topology(
             await admin_client.delete(f"/inventory/templates/{port_template_id}")
 
 
+async def test_commit_of_a_window_past_the_grace_leaves_no_topology(
+    base_url, user_token, visible_fresh_device
+):
+    """Issue #2223: a start a day in the past is refused with reservations' sentence by the
+    commit itself, so no topology of its name exists afterwards."""
+    now = datetime.now(timezone.utc)
+    topology_name = f"int-commit-past-{uuid.uuid4().hex[:8]}"
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        verify=False,
+        headers={"Authorization": f"Bearer {user_token}"},
+        timeout=30.0,
+    ) as uclient:
+        resp = await uclient.post(
+            "/ai/commit",
+            json={
+                "topology_name": topology_name,
+                "start_time": (now - timedelta(days=1)).isoformat(),
+                "end_time": (now + timedelta(hours=1)).isoformat(),
+                "devices": [{"role": "dut", "device_id": visible_fresh_device["id"]}],
+                "edges": [],
+            },
+        )
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        assert isinstance(detail, str), detail
+        assert detail.startswith("start_time is too far in the past (more than "), detail
+
+        left = await uclient.get("/cabling/topologies", params={"search": topology_name})
+        assert left.status_code == 200, left.text
+        assert left.json()["total"] == 0, left.json()
+
+
 async def test_commit_refused_for_a_booked_window_relays_the_conflict_list(
     admin_client, base_url, user_token, visible_fresh_device
 ):

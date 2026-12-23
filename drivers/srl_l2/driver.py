@@ -103,7 +103,7 @@ does not (both verified live, in running and in candidate mode). After a
 clean commit it reports created true when that read printed nothing, created
 false when it printed the instance, and no created key when the read raised or
 printed a rejection marker, which HERD reads as "cannot tell" and never
-deletes. A dry run reads nothing and reports no created key. This read is the
+deletes. A dry run reads nothing and reports no created key. This read is
 one the driver contract allows (docs/DRIVERS.md, "Do not self-verify"): it
 observes the switch BEFORE the change, to say what the call found; it does not
 read back the call's own work. The read and the commit are separate steps and
