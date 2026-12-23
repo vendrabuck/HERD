@@ -326,6 +326,8 @@ def test_a_saved_template_filter_outlives_a_failed_template_list(pw_page):
             json={
                 "name": f"e2e-kept-filter-tmpl-{token}",
                 "template_type": "device",
+                "vendor": f"E2EVendor{token}",
+                "model": f"M{token}",
                 "driver_id": driver["id"],
                 "sections": [
                     {
