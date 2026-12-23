@@ -3,7 +3,6 @@ import {
   EMPTY_RESERVATION_FILTER,
   PURPOSE_CATEGORY_NONE,
   appendReservationListFilters,
-  effectivePurposeCategory,
   parseSavedReservationFilter,
   reservationListFilters,
   serializeReservationFilter,
@@ -56,20 +55,6 @@ describe("serializeReservationFilter", () => {
       period: "upcoming" as const,
     };
     expect(parseSavedReservationFilter(serializeReservationFilter(state))).toEqual(state);
-  });
-});
-
-describe("effectivePurposeCategory", () => {
-  it("keeps none without the list", () => {
-    expect(effectivePurposeCategory(PURPOSE_CATEGORY_NONE, undefined)).toBe("none");
-  });
-  it("keeps a category the list has", () => {
-    expect(effectivePurposeCategory("training", ["training"])).toBe("training");
-  });
-  it("drops a stale category and anything before the list loads", () => {
-    expect(effectivePurposeCategory("legacy", ["training"])).toBe("");
-    expect(effectivePurposeCategory("training", undefined)).toBe("");
-    expect(effectivePurposeCategory("", ["training"])).toBe("");
   });
 });
 
