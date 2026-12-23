@@ -897,7 +897,7 @@ def test_workflow_scan_refuses_a_stack_job_without_the_mock(run):
         "make nos-up",
         "make test-e2e-stop",
         "make test-contract",
-        "make -j4 -Otarget coverage-parallel COV_XML=1",
+        "make -j4 -Otarget coverage-shard-rest COV_XML=1",
         "uv run pytest services/auth/tests -q",
         "echo docker compose up -d",
     ],

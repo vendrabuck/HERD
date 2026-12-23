@@ -49,12 +49,13 @@ What it pins:
   script with no option and each loop with `--grace 60` only. With `SUITE_SECONDS=7`
   on make's command line, every suite (a loop's included) runs it with `--seconds 7`
   and each loop still with `--grace 60` only.
-- What follows `--` is the command each target ran before the script stood in front
-  of it, byte for byte, for every suite this file names: `make -n` of test-root,
+- What follows `--` is the suite's pytest command, byte for byte as this file spells it
+  (test-root and every coverage suite, the `coverage` loop's included, with
+  `--durations=25`, issue #1773; no other), for every suite this file names: `make -n` of test-root,
   test-restarter and test-ai-mock, every `test-<svc>`, coverage-restarter and
   coverage-ai-mock, every `coverage-<svc>`, `coverage-parallel`, `test`, and
   `coverage` (each coverage target with `COV_XML=` and with `COV_XML=1`, as CI's
-  backend job runs it) prints exactly the expected lines in make's order, the loops'
+  backend shards run them) prints exactly the expected lines in make's order, the loops'
   scripts whole. The script's path is printed single-quoted (`'<repository>/...'`,
   each `'` in it written `'\\''`), and inside a loop's single-quoted script quoted
   once more, so a checkout path with a space or a quote stays one word; that such a
@@ -159,7 +160,7 @@ DEFINITIONS = {
 # the script signals and waits for.
 DETACHING = {"setsid", "nohup"}
 _PARENT_MAKE = {"MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEFILES", "MAKEOVERRIDES"}
-# What a suite's process gets in each place: nothing of make's; CI's runner (the job
+# What a suite's process gets in each place: nothing of make's; CI's runner (a shard job
 # sets no `env:`; COV_XML=1 comes from its make command line); and a suite of the
 # gate's own phase (COV_HTML=0 and SUITE_SECONDS from the phase's sub-make, which make
 # exports to its recipes). An exported SUITE_SECONDS above all must bound nothing.
@@ -535,6 +536,9 @@ def _bounded(cwd: str, name: str, command: str) -> str:
     return f"{prefix}exec python3 -I {SCRIPT_WORD} --name {name} -- {command}"
 
 
+TEST_ROOT = _bounded("", "test-root", "uv run pytest tests/unit/ -v --durations=25")
+
+
 def _report(name: str, cov_xml: bool) -> str:
     return f"--cov-report=xml:{ROOT}/coverage-{name}.xml" if cov_xml else "--cov-report=html"
 
@@ -545,7 +549,7 @@ def infra_coverage_commands(cov_xml: bool) -> list[str]:
         _bounded(
             directory,
             f"coverage-{name}",
-            f"uv run pytest tests/ -v --cov={package} --cov-report=term \\\n\t"
+            f"uv run pytest tests/ -v --durations=25 --cov={package} --cov-report=term \\\n\t"
             f"{_report(name, cov_xml)}",
         )
         for directory, package, name in (
@@ -561,7 +565,7 @@ def service_coverage_commands(cov_xml: bool) -> list[str]:
         _bounded(
             f"services/{service}",
             f"coverage-{service}",
-            "uv run pytest tests/ -v \\\n\t"
+            "uv run pytest tests/ -v --durations=25 \\\n\t"
             f"--cov={'herd_common' if service == 'common' else 'app'} --cov-report=term "
             f"\\\n\t{_report(service, cov_xml)}",
         )
@@ -582,7 +586,8 @@ def loop_command(name: str) -> str:
             '\techo ">>> coverage $svc ($pkg)"; \\\n'
             '\txml=; [ -n "$COV_XML" ] && '
             f'xml="--cov-report=xml:{_escaped(ROOT)}/coverage-$svc.xml"; \\\n'
-            f"\t(cd services/$svc && {inner} --cov=$pkg --cov-report=term $xml) || exit $?; \\\n"
+            f"\t(cd services/$svc && {inner} --durations=25 --cov=$pkg --cov-report=term $xml) "
+            "|| exit $?; \\\n"
         )
     return (
         f"exec python3 -I {SCRIPT_WORD} --grace 60 --name {name} -- /bin/sh -c "
@@ -592,11 +597,11 @@ def loop_command(name: str) -> str:
 
 def parallel_commands(cov_xml: bool) -> list[str]:
     """What `make -n coverage-parallel` prints, in make's order (a continued line
-    keeps its backslash and newline and one tab): each suite's command from before the
-    script stood in front of it, behind the script."""
+    keeps its backslash and newline and one tab): each suite's command behind the
+    script."""
 
     return [
-        _bounded("", "test-root", "uv run pytest tests/unit/ -v"),
+        TEST_ROOT,
         *infra_coverage_commands(cov_xml),
         *service_coverage_commands(cov_xml),
     ]
@@ -609,18 +614,18 @@ def _lines(commands: list[str]) -> str:
 @pytest.mark.parametrize("where", list(ENVIRONMENTS))
 def test_every_suite_runs_its_own_command_behind_the_script(where):
     # Every suite target the guard names, alone, and both loops: behind the script,
-    # each command is exactly the one the target ran before it (the docs-only step's
-    # `make test-root`, CI's `coverage-parallel` with and without COV_XML=1). A Makefile
+    # each command is exactly the one spelled above (the docs-only step's `make
+    # test-root`, and `coverage-parallel`, whose suites CI's shards run, with and without
+    # COV_XML=1). A Makefile
     # edit that changes a suite's arguments (a `-k` that narrows it to nothing), or puts
     # anything else in front of a suite, changes what make prints here.
     extra = ENVIRONMENTS[where]
-    test_root = _bounded("", "test-root", "uv run pytest tests/unit/ -v")
     infra_tests = [
         _bounded("", "test-restarter", "uv run pytest infra/restarter/tests/ -v"),
         _bounded("", "test-ai-mock", "uv run pytest infra/ai-mock/tests/ -v"),
     ]
     printed = make_dry_run("test-root", *WITHOUT_XML, extra=extra)
-    assert printed == _lines([test_root])
+    assert printed == _lines([TEST_ROOT])
     printed = make_dry_run("test-restarter", "test-ai-mock", *WITHOUT_XML, extra=extra)
     assert printed == _lines(infra_tests)
     targets = [_test_target(s) for s in _services()]
@@ -632,7 +637,7 @@ def test_every_suite_runs_its_own_command_behind_the_script(where):
         ]
     )
     printed = make_dry_run("test", *WITHOUT_XML, extra=extra)
-    assert printed == _lines([test_root, *infra_tests, loop_command("test")])
+    assert printed == _lines([TEST_ROOT, *infra_tests, loop_command("test")])
     for cov_xml, xml_args in ((False, WITHOUT_XML), (True, WITH_XML)):
         printed = make_dry_run("coverage-parallel", *xml_args, extra=extra)
         assert printed == _lines(parallel_commands(cov_xml))
@@ -643,7 +648,7 @@ def test_every_suite_runs_its_own_command_behind_the_script(where):
         assert printed == _lines(service_coverage_commands(cov_xml))
         printed = make_dry_run("coverage", *xml_args, extra=extra)
         assert printed == _lines(
-            [test_root, *infra_coverage_commands(cov_xml), loop_command("coverage")]
+            [TEST_ROOT, *infra_coverage_commands(cov_xml), loop_command("coverage")]
         )
 
 
