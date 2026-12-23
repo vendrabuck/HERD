@@ -152,10 +152,10 @@ async def _enforce_device_group_boundary(
         a_groups = await _cached_fetch_group_ids(body.device_a_id, bearer_token or "", cache)
         b_groups = await _cached_fetch_group_ids(body.device_b_id, bearer_token or "", cache)
     except DeviceNotFoundError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Device {exc.device_id} does not exist",
-        ) from exc
+        # The end is named as the body and the create forms name it, never by the
+        # device's id (issue #2152); the caller sent the id it stands for.
+        side = "A" if exc.device_id == body.device_a_id else "B"
+        raise HTTPException(status_code=422, detail=f"Device {side} does not exist") from exc
     if a_groups is None or b_groups is None:
         logger.warning(
             "device_group_boundary_unverified",

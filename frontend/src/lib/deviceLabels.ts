@@ -97,6 +97,15 @@ export function wiringSwitchLabel(
 }
 
 /**
+ * A failed wiring row's reason as a person reads it (issue #2152): the pinned
+ * reasons name the row's switch by its id (`L2 switch <id> not found`), which
+ * the row's heading already names, so the id is left out.
+ */
+export function wiringErrorText(lastError: string, switchId: string): string {
+  return lastError.split(` ${switchId}`).join("");
+}
+
+/**
  * What the reservation-scoped read of a device's cable far ends (RES-VIEW-9)
  * says of one far end: not asked, still out, failed, or answered, with the
  * name it holds for that far end, if any.

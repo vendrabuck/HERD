@@ -23,11 +23,16 @@ async function fetchSecrets(): Promise<SecretSummary[]> {
   return resp.data;
 }
 
-/** The list: the Secrets page, and the hypervisor form's picker (which leaves out managed secrets). */
-export function useSecrets() {
+/**
+ * The list: the Secrets page, the hypervisor form's picker (which leaves out
+ * managed secrets), and the Grants page's names (asked only while it shows a
+ * secret's grant).
+ */
+export function useSecrets(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: SECRETS_KEY,
     queryFn: fetchSecrets,
+    enabled: options?.enabled ?? true,
   });
 }
 

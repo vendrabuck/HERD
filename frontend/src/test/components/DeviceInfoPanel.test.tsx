@@ -109,7 +109,7 @@ describe("DeviceInfoPanel", () => {
     expect(screen.getByText("Lab Admins")).toBeInTheDocument();
   });
 
-  it("falls back to a truncated id when user_group_name is missing", () => {
+  it("says Deleted group, with the id in the tooltip only, for a group auth no longer lists (issue #2152)", () => {
     mockUseDeviceGroupsForDevice.mockReturnValue({
       data: [
         {
@@ -123,7 +123,8 @@ describe("DeviceInfoPanel", () => {
       isLoading: false,
     });
     render(<DeviceInfoPanel device={BASE_DEVICE} />);
-    expect(screen.getByText("abcdef01...")).toBeInTheDocument();
+    expect(screen.getByText("Deleted group")).toHaveAttribute("title", "Group id abcdef0123456789");
+    expect(screen.queryByText(/abcdef/)).not.toBeInTheDocument();
   });
 
   it("shows hardware identity chip when template vendor and model are set", () => {

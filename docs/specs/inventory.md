@@ -1593,6 +1593,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   caller's id as `assigned_by`, which the group detail and the by-device lookup answer. \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`create_device_group_endpoint`, `update_device_group_endpoint`, `bulk_add_user_groups_endpoint`); `services/inventory/app/services/device_group_service.py` (`create_device_group`, `update_device_group`, `bulk_add_user_groups`); `services/inventory/app/models/device_group.py` (`DeviceGroup`, `DeviceGroupPermission`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_group_create_update_and_grant_stamp_each_actor`)
+- **INV-GRP-20.** The device group page names a member device by the name the detail
+  answers, `Unknown device` when it answers none, and a user group from the list of all of
+  them: `Loading name` while it is out, `Unknown group` when it failed, `Deleted group`
+  when it does not hold the group. The device panel (the device page and the Inventory
+  list's expanded row) names a device's user groups by the name inventory resolved, and
+  `Deleted group` for one auth's whole list no longer holds (a list inventory could not
+  read fails the lookup instead). No part of an id is the text; it is the words' tooltip,
+  except in the two transfer lists, which show the words alone (issue #2152). \
+  Enforced in: `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`DeviceGroupDetailPage`); `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/nameLabels.ts` (`groupLabel`, `resolvedGroupLabel`, `resolvedDeviceLabel`) \
+  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `reads Unknown device in the table and in the transfer list`); `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`says Deleted group, with the id in the tooltip only, for a group auth no longer lists (issue #2152)`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls
@@ -2032,13 +2042,17 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`list_hypervisors_by_secret`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorSecretRefResponse`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_by_secret_internal_lists_referencing_hypervisors`, `test_by_secret_internal_unknown_secret_returns_empty`); `tests/integration/test_dynamic_resources.py` (`test_secret_delete_refused_while_hypervisor_references_it`)
 - **INV-HYP-10.** The hypervisors page labels a secret reference that no longer exists as
-  `Deleted secret <first 8>` once the secrets list has loaded (a truncated id before), and
-  the edit form keeps it selected with a warning. The form's secret picker names each
+  `Deleted secret <first 8>`, in amber, once the secrets list has loaded (`Loading name` before, and
+  `Unknown secret` when the list failed; issue #2152), and the edit form keeps it selected
+  with a warning. A device group reads, in the table and as the form's current choice,
+  `Loading name`, `Unknown group` when the list failed, or `Deleted group` when the list
+  does not hold it, and `Admins only` when there is none; the id is only the table words'
+  tooltip. The form's secret picker names each
   secret, and the disabled current choice a service manages, through `isolated` in its
   option's label (`<name> (<type>)`, `<name> (managed by <service>)`), and the option's
   value stays the secret's id (issue #1854). \
-  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/operatorText.ts` (`isolated`) \
-  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly`, `list keeps the neutral truncated id while secrets are still loading`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
+  Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/nameLabels.ts` (`secretLabel`, `deletedSecretText`, `groupLabel`); `frontend/src/lib/operatorText.ts` (`isolated`) \
+  Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly, in amber on the words themselves`, `list says Loading name while secrets are still loading, and Unknown secret when they failed`, `says %s for a device group it cannot name, in the list and in the form (issue #2152)`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
 - **INV-HYP-11.** Name, endpoint, and type must not be blank or whitespace, on create
   and on update. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorCreate`, `HypervisorUpdate`) \

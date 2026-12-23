@@ -32,10 +32,10 @@ async def test_connection_rejected_when_both_devices_nonexistent(admin_client):
     missing_a = str(uuid.uuid4())
     body = _connect_body(missing_a, str(uuid.uuid4()))
     resp = await admin_client.post("/cabling/connections", json=body)
-    # The guard looks device A up first, so A is the one named (issue #1147: any
-    # 4xx used to pass, including an unrelated validation refusal).
+    # The guard looks device A up first, so A is the end named, never its id (issue
+    # #2152; #1147: any 4xx used to pass, including an unrelated validation refusal).
     assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"] == f"Device {missing_a} does not exist", resp.text
+    assert resp.json()["detail"] == "Device A does not exist", resp.text
 
 
 @pytest.mark.asyncio
@@ -44,7 +44,7 @@ async def test_connection_rejected_when_one_device_nonexistent(admin_client, fre
     body = _connect_body(fresh_device["id"], missing_b)
     resp = await admin_client.post("/cabling/connections", json=body)
     assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"] == f"Device {missing_b} does not exist", resp.text
+    assert resp.json()["detail"] == "Device B does not exist", resp.text
 
 
 @pytest.mark.asyncio

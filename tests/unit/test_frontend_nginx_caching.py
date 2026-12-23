@@ -4,7 +4,9 @@ Since the frontend is split into hashed chunks that load on a route's first
 visit, `index.html` must never be served from a browser's cache without a
 revalidation: a copy from before a deploy names chunks the new image no longer
 holds, and every lazy page would then fail to load. The hashed assets stay
-cacheable for a year, immutable, because a new build gives them new names.
+cacheable for a year, immutable, because a new build gives them new names. The logo,
+`/herd.svg`, has no hash in its name, so it is revalidated like `index.html` (issue
+#2180).
 
 Limits: a text scan of `frontend/nginx.conf`, not nginx's own parser. It finds
 each location block by a regular expression over the file (a block ends at the
@@ -36,6 +38,13 @@ def _directives(body: str) -> list[str]:
 
 def test_index_html_is_revalidated_on_every_load():
     body = _block(r"location\s+=\s+/index\.html")
+    assert _directives(body) == ['add_header Cache-Control "no-cache" always;']
+
+
+def test_the_logo_is_revalidated_on_every_load():
+    # An exact match: nginx picks it before it tries any regular expression, so the
+    # year-long rule for the hashed assets never reaches the file.
+    body = _block(r"location\s+=\s+/herd\.svg")
     assert _directives(body) == ['add_header Cache-Control "no-cache" always;']
 
 

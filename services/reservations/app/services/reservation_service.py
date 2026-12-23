@@ -203,6 +203,22 @@ def _instance_request_ids(devices: Iterable[dict]) -> dict[str, uuid.UUID]:
     return {str(d["id"]): uuid.UUID(d["request_id"]) for d in devices if d.get("request_id")}
 
 
+class RefusalNamingIds(ValueError):
+    """A refusal whose sentence names things by their ids, for machine readers, with
+    the same ids as data (issue #2152).
+
+    A plain ValueError to every caller that wants only the sentence. The routes answer
+    `beside` as fields next to `detail`, as a window conflict's `conflicts` are, so the
+    web app can write its own sentence with names. The ids are the caller's own input or
+    their topology's, never one the caller did not send, and nothing says whether a
+    device that was not found is deleted or only hidden from the caller.
+    """
+
+    def __init__(self, sentence: str, **beside: list):
+        super().__init__(sentence)
+        self.beside = beside
+
+
 def _read_device_batch(resp) -> list[dict]:
     """The device list of inventory's `POST /devices/batch` answer, or
     UpstreamAnswerUnusable (503) for a body that is not an object holding an
@@ -244,7 +260,10 @@ async def _fetch_devices(device_ids: list[uuid.UUID], token: str) -> list[dict]:
     found_ids = {uuid.UUID(str(d["id"])) for d in devices}
     missing = [did for did in device_ids if did not in found_ids]
     if missing:
-        raise ValueError(f"Device {missing[0]} not found in inventory")
+        raise RefusalNamingIds(
+            f"Device {missing[0]} not found in inventory",
+            missing_device_ids=[str(did) for did in missing],
+        )
 
     return devices
 
@@ -325,7 +344,10 @@ async def _fetch_dynamic_templates(template_ids: list[uuid.UUID], token: str) ->
                 timeout=10.0,
             )
             if resp.status_code == 404:
-                raise ValueError(f"Template {template_id} not found in inventory")
+                raise RefusalNamingIds(
+                    f"Template {template_id} not found in inventory",
+                    missing_template_ids=[str(template_id)],
+                )
             resp.raise_for_status()
             try:
                 body = read_json_body(resp, expect=dict)
@@ -402,6 +424,12 @@ async def _fetch_hypervisor_internal(hypervisor_id: str) -> dict | None:
     return body
 
 
+def _shown_name(record: dict) -> str:
+    """The name of a template or hypervisor in a refusal's sentence: words where the
+    record holds none, never its id (issue #2152)."""
+    return str(record.get("name") or "unnamed")
+
+
 async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
     """Validate every dynamic request's template, then its hypervisor.
 
@@ -429,7 +457,7 @@ async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
     except Exception as exc:
         raise unreachable("inventory", exc) from exc
 
-    non_dynamic = [str(t["id"]) for t in templates if t.get("template_type") != "dynamic"]
+    non_dynamic = [_shown_name(t) for t in templates if t.get("template_type") != "dynamic"]
     if non_dynamic:
         raise ValueError(
             f"The following templates are not dynamic templates: {', '.join(non_dynamic)}"
@@ -452,12 +480,12 @@ async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
                 extra={"action": "hypervisor_checks_deadline_passed"},
             )
             raise UpstreamUnavailable(HYPERVISOR_CHECK_UNAVAILABLE) from None
-        names = ", ".join(str(t.get("name") or t["id"]) for t in hv_templates)
+        names = ", ".join(_shown_name(t) for t in hv_templates)
         if hypervisor is None:
             raise ValueError(f"The hypervisor of these dynamic templates no longer exists: {names}")
         if hypervisor["enabled"] is not True:
             raise ValueError(
-                f"Hypervisor '{hypervisor.get('name') or hypervisor_id}' is disabled; "
+                f"Hypervisor '{_shown_name(hypervisor)}' is disabled; "
                 f"these dynamic templates cannot be booked until an admin enables it: {names}"
             )
 
@@ -594,12 +622,23 @@ async def _validate_topology_connectivity(
     # S8 review fix, round 2: a routes failure (alone, or combined with edges)
     # raises the structured TopologyRoutingIntentInvalid, carrying the RAW
     # invalid_routes list so the router can answer a 422 with machine-readable
-    # detail instead of only a message string; an edges-only failure keeps the
-    # plain ValueError (unchanged, so existing edge-only callers/tests still
-    # just get a message).
+    # detail instead of only a message string; an edges-only failure keeps its
+    # sentence as the detail, with each edge's two devices beside it (issue #2152).
     if route_summaries:
         raise TopologyRoutingIntentInvalid(invalid_routes, message)
-    raise ValueError(message)
+    # Every device id below is in the caller's own device set: the membership check
+    # above refused any canvas device outside it.
+    raise RefusalNamingIds(
+        message,
+        unreachable_edges=[
+            {
+                "source_device_id": entry.get("source_device_id"),
+                "target_device_id": entry.get("target_device_id"),
+                "reason": entry.get("reason") or "invalid",
+            }
+            for entry in invalid
+        ],
+    )
 
 
 def _usable_validation_answer(body: dict) -> bool:

@@ -209,7 +209,7 @@ three points, each surfacing the same kind of problem list:
   "Routing intent refused: N problems" toast and the same badge/reason-line treatment. A
   canvas shape the panel could not have produced (rare, and worth reporting rather than
   hiding) toasts "Routing intent malformed: ..." instead, and so does a switch given more
-  than 1,000 distinct routes (issue #1493): "Routing intent malformed: switch <device id>
+  than 1,000 distinct routes (issue #1493): "Routing intent malformed: switch <device name>
   has <count> distinct routes; a switch carries at most 1000". If the switch's config could not be
   read at all (inventory unreachable), the toast reads "Could not verify routing intent:
   inventory unavailable" and nothing is saved.

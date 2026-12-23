@@ -3173,10 +3173,13 @@ job, the gates' "Building frontend" step, and the frontend image build).
   route that falls back to it, with `Cache-Control: no-cache`, so a browser revalidates it
   on every load: it names the hashed chunks of the build that serves it, and a copy kept
   from before a deploy would ask for chunks the new image no longer holds (issue #1340).
-  The static assets (`.js`, `.css`, images, fonts) keep `Cache-Control: public, immutable`
-  for a year. \
-  Enforced in: `frontend/nginx.conf` (`location = /index.html`) \
-  Pinned by: `tests/unit/test_frontend_nginx_caching.py` (`test_index_html_is_revalidated_on_every_load`, `test_the_spa_fallback_redirects_to_the_index_html_block`, `test_html_is_not_in_the_immutable_asset_rule`)
+  `/herd.svg`, the logo, is served the same way, because it keeps its name when the
+  drawing changes. The other static assets (`.js`, `.css`, images, fonts) keep
+  `Cache-Control: public, immutable` for a year. A browser that stored the logo under
+  that rule, before issue #2180, keeps its copy under the bare URL, so the app links
+  `/herd.svg?v=2`. \
+  Enforced in: `frontend/nginx.conf` (`location = /index.html`, `location = /herd.svg`); `frontend/index.html` (`/herd.svg?v=2`); `frontend/src/components/layout/HerdMark.tsx` (`HerdMark`) \
+  Pinned by: `tests/unit/test_logo_files.py` (`test_the_app_links_the_logo_by_a_url_no_old_copy_is_stored_under`); `tests/unit/test_frontend_nginx_caching.py` (`test_index_html_is_revalidated_on_every_load`, `test_the_logo_is_revalidated_on_every_load`, `test_the_spa_fallback_redirects_to_the_index_html_block`, `test_html_is_not_in_the_immutable_asset_rule`)
 - **OPS-GUARD-10.** `vite build` fails, listing every problem, when the production
   bundle breaks its budget (issue #1340). The initial load is the entry chunk plus every
   chunk it reaches through static imports. It fails when the initial load holds a module
