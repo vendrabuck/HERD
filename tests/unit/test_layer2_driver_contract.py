@@ -7,20 +7,26 @@ Three things are pinned here, all without a stack or a device:
 - the checks themselves, against toy drivers on two in-memory switches, one that keeps
   a membership per VLAN and one with a single access VLAN per port: the right driver
   passes every check, and each wrong one fails exactly the checks listed for it;
-- every Layer 2 driver in the repository. drivers/srl_l2 runs unmodified through the
+- every Layer 2 driver in `drivers/` and the seed. drivers/srl_l2 runs unmodified through the
   checks against an in-memory SR Linux (candidate, commit, and a tree of paths), so what
   is compared is the port's state after a commit and not the text sent. The model
   accepts every well-formed line, so it says nothing about what a real node refuses;
   tests/nos_lab/test_srl_l2_driver_live.py runs the same checks on one. The rest are in
-  NOT_SUBJECT with the reason;
+  NOT_SUBJECT with the reason. A driver counts as Layer 2 when its source holds
+  `def remove_from_vlan` or its metadata names the connection type, wherever it sits
+  under `drivers/`, and a seeded stub when that text is in a string under `seedtools/`.
+  Not seen: a driver that gets the method another way (inherited from a module of its
+  package, assigned) with no such metadata, and a seeded package read from a file
+  elsewhere. Outside by decision: the `mock_ios` fixture of
+  services/execution/tests, whose transcripts its own golden suite pins;
 - the recorded text of the two seeded stubs (seedtools/drivers.py). They contact no
   device, so only the text and the branch behind it can be checked: the port's access
   VLAN is read first, and reset only when it is the VLAN named. That is weaker than the
   state check, and the stubs answer their own read.
 """
 
+import ast
 import importlib.util
-import inspect
 import io
 import json
 import re
@@ -45,8 +51,10 @@ from drivers.layer2_contract import (
     second_removal_succeeds,
 )
 from seedtools import drivers as seed_drivers
+from tests.nos_lab._srl_info import port_own_lines
 
-_DRIVERS_DIR = Path(__file__).resolve().parents[2] / "drivers"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DRIVERS_DIR = _REPO_ROOT / "drivers"
 
 VLAN_A, VLAN_B = 100, 200
 OK = {"success": True}
@@ -164,6 +172,20 @@ class RefusesAnotherAccessVlan(OneAccessVlanDriver):
         return OK
 
 
+class TakesNoVlanForAFailedRead(OneAccessVlanDriver):
+    """The access VLAN read as None both when the port has none and when the read
+    failed, so a removal of a port that is in no VLAN never succeeds."""
+
+    def remove_from_vlan(self, port, vlan_id):
+        current = self.switch.access.get(port, 1)
+        current = None if current == 1 else current
+        if current is None:
+            return {"success": False, "error": "could not read the access VLAN"}
+        if current == vlan_id:
+            self.switch.access[port] = 1
+        return OK
+
+
 @each_check
 @pytest.mark.parametrize(
     ("switch_cls", "driver_cls"),
@@ -231,6 +253,11 @@ _WRONG_DRIVERS = [
             removal_of_an_absent_membership_succeeds,
             second_removal_succeeds,
         },
+    ),
+    (
+        OneAccessVlanSwitch,
+        TakesNoVlanForAFailedRead,
+        {removal_of_an_absent_membership_succeeds, second_removal_succeeds},
     ),
 ]
 
@@ -336,16 +363,19 @@ class SrLinuxModel:
         )
 
     def memberships(self, port):
-        """VLAN id to the subinterface's configuration, for each mac-vrf that binds a
-        subinterface of the port which itself exists as a bridged one."""
+        """VLAN id to the subinterface's configuration and the port's own settings, for
+        each mac-vrf that binds a subinterface of the port which itself exists as a
+        bridged one."""
         found = {}
+        own = {p[2:] for p in self.running if p[:2] == ("interface", port)}
+        own = frozenset(p for p in own if p[:1] != ("subinterface",))
         for path in self.running:
             if len(path) != 4 or path[0] != "network-instance" or path[2] != "interface":
                 continue
             bound_port, _, index = path[3].rpartition(".")
             subinterface = {p[4:] for p in self.running if p[:4] == self._sub(port, index)}
             if bound_port == port and ("type", "bridged") in subinterface:
-                found[int(path[1].removeprefix("vlan"))] = frozenset(subinterface)
+                found[int(path[1].removeprefix("vlan"))] = (frozenset(subinterface), own)
         return found
 
     @staticmethod
@@ -366,6 +396,9 @@ def test_srl_l2_removal_touches_only_the_vlan_it_names(srl_bench, check):
     _run(check, srl_bench, port="ethernet-1/1")
 
 
+_HONEST_REMOVAL = srl_driver._remove_from_vlan_commands("{port}", "{vlan_id}")
+
+
 @pytest.mark.parametrize(
     ("commands", "left"),
     [
@@ -373,8 +406,17 @@ def test_srl_l2_removal_touches_only_the_vlan_it_names(srl_bench, check):
         (["delete / interface {port} subinterface *"], set()),
         (["delete / network-instance * interface {port}.*"], set()),
         ([], {VLAN_A, VLAN_B}),
+        ([*_HONEST_REMOVAL, "set / interface {port} admin-state disable"], {VLAN_A}),
+        ([*_HONEST_REMOVAL, "delete / interface {port} vlan-tagging"], {VLAN_A}),
     ],
-    ids=["whole-port", "every-subinterface", "nothing-bound-to-it", "nothing-sent"],
+    ids=[
+        "whole-port",
+        "every-subinterface",
+        "nothing-bound-to-it",
+        "nothing-sent",
+        "port-disabled",
+        "tagging-dropped",
+    ],
 )
 def test_the_sr_linux_model_sees_a_removal_that_goes_too_far_or_not_far_enough(
     srl_bench, monkeypatch, commands, left
@@ -383,14 +425,51 @@ def test_the_sr_linux_model_sees_a_removal_that_goes_too_far_or_not_far_enough(
     monkeypatch.setattr(
         srl_driver,
         "_remove_from_vlan_commands",
-        lambda port, vlan_id: [line.format(port=port) for line in commands],
+        lambda port, vlan_id: [line.format(port=port, vlan_id=vlan_id) for line in commands],
     )
     with pytest.raises(ContractViolation, match="must leave the port with"):
         _run(late_removal_leaves_the_newer_join, srl_bench, port="ethernet-1/1")
     assert set(srl_bench.memberships("ethernet-1/1")) == left
 
 
-# --- every Layer 2 driver in the repository -------------------------------------------
+def test_the_lab_reader_takes_the_ports_settings_and_leaves_its_subinterfaces_out():
+    """port_own_lines feeds the lab run of these checks; the text has the shape sr_cli
+    prints, one block inside another."""
+    text = """
+    interface ethernet-1/1 {
+        admin-state enable
+        subinterface 100 {
+            type bridged
+            vlan {
+                encap {
+                    single-tagged {
+                        vlan-id 100
+                    }
+                }
+            }
+        }
+        vlan-tagging true
+        subinterface 200 {
+            type bridged
+        }
+        ethernet {
+            mtu 9000
+        }
+    }
+"""
+    assert port_own_lines(text) == [
+        "interface ethernet-1/1 {",
+        "admin-state enable",
+        "vlan-tagging true",
+        "ethernet {",
+        "mtu 9000",
+    ]
+    assert port_own_lines("") == []
+
+
+# --- every Layer 2 driver in drivers/ and the seed ------------------------------------
+
+_REMOVAL_DEF = "def remove_from_vlan"
 
 SUBJECT = {"drivers/srl_l2"}
 NOT_SUBJECT = {
@@ -403,26 +482,37 @@ NOT_SUBJECT = {
 }
 
 
-def _seeded_layer2_zips():
-    """The zip builders of seedtools/drivers.py whose package has a remove_from_vlan."""
-    found = {}
-    for name, build in vars(seed_drivers).items():
-        if not re.fullmatch(r"_make_\w+_driver_zip", name) or inspect.signature(build).parameters:
-            continue
-        with zipfile.ZipFile(io.BytesIO(build())) as package:
-            source = package.read("driver.py").decode()
-        if "def remove_from_vlan" in source:
-            found[name] = source
+def _checked_in_layer2_drivers():
+    """Every directory under drivers/, at any depth, that holds a Layer 2 driver."""
+    found = set()
+    for source in _DRIVERS_DIR.rglob("driver.py"):
+        metadata = source.with_name("driver_metadata.json")
+        declared = json.loads(metadata.read_text()) if metadata.exists() else {}
+        is_layer2 = str(declared.get("connection_type", "")).lower() == "layer 2 switch"
+        if is_layer2 or _REMOVAL_DEF in source.read_text():
+            found.add(source.parent.relative_to(_REPO_ROOT).as_posix())
     return found
 
 
-def test_every_layer2_driver_in_the_repository_is_run_or_listed_with_a_reason():
-    checked_in = {
-        f"drivers/{path.parent.name}"
-        for path in _DRIVERS_DIR.glob("*/driver_metadata.json")
-        if json.loads(path.read_text())["connection_type"] == "Layer 2 Switch"
-    }
-    assert checked_in | set(_seeded_layer2_zips()) == SUBJECT | set(NOT_SUBJECT)
+def _seeded_layer2_stubs():
+    """The top-level statements of seedtools/ that hold a Layer 2 driver's source in a
+    string: the function's name, or the file and line of anything else."""
+    found = set()
+    for path in (_REPO_ROOT / "seedtools").rglob("*.py"):
+        for statement in ast.parse(path.read_text()).body:
+            if any(
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and _REMOVAL_DEF in node.value
+                for node in ast.walk(statement)
+            ):
+                found.add(getattr(statement, "name", f"{path.name}:{statement.lineno}"))
+    return found
+
+
+def test_every_layer2_driver_in_drivers_and_the_seed_is_run_or_listed_with_a_reason():
+    found = _checked_in_layer2_drivers() | _seeded_layer2_stubs()
+    assert found == SUBJECT | set(NOT_SUBJECT)
 
 
 def test_a_driver_that_keeps_no_state_is_refused_and_not_passed():
@@ -463,7 +553,9 @@ each_stub = pytest.mark.parametrize("builder", sorted(_STUB_TEXT))
 def _stub(builder):
     """The stub's Driver class and the list its record_command appends to."""
     module = types.ModuleType(builder)
-    exec(compile(_seeded_layer2_zips()[builder], builder, "exec"), module.__dict__)
+    with zipfile.ZipFile(io.BytesIO(getattr(seed_drivers, builder)())) as package:
+        source = package.read("driver.py").decode()
+    exec(compile(source, builder, "exec"), module.__dict__)
     recorded = []
     module.record_command = lambda command, response="", exit_status="ok": recorded.append(
         (command, response, exit_status)

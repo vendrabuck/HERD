@@ -41,6 +41,7 @@ import pytest
 
 from drivers.layer2_contract import REMOVAL_CHECKS, Layer2Bench
 from tests.nos_lab._lab_ssh import open_lab_session
+from tests.nos_lab._srl_info import port_own_lines
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DRIVER_PATH = _REPO_ROOT / "drivers" / "srl_l2" / "driver.py"
@@ -534,13 +535,16 @@ def test_a_removal_touches_only_the_vlan_it_names(check):
 
     def memberships(port):
         """Of the two VLANs, those whose mac-vrf binds the port's subinterface, each
-        with that subinterface's configuration."""
+        with that subinterface's configuration and the port's own settings."""
         found = {}
+        own_lines = port_own_lines(_info(f"/interface {port}"))
+        # The baseline sets it, so a read without it saw no settings to compare.
+        assert "vlan-tagging true" in own_lines, own_lines
         for vlan_id in (vlan_a, vlan_b):
             subif_info = _info(f"/interface {port} subinterface {vlan_id}").strip()
             bound = f"interface {port}.{vlan_id}" in _info(f"/network-instance vlan{vlan_id}")
             if bound and subif_info:
-                found[vlan_id] = subif_info
+                found[vlan_id] = (subif_info, own_lines)
         return found
 
     try:

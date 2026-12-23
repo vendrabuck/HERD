@@ -221,6 +221,26 @@ apply may follow against unverified intent.
 
 ---
 
+## One process and one instance per action
+
+The execution service runs each action (`login`, `add_to_vlan`, `logout`, and every other
+call, each attempt of a retried one included) in a process of its own. That process loads
+`driver.py`, makes one `Driver(context)`, calls the one method, and ends. So nothing kept
+on the instance, on the class, or in a module survives to the next call: not a session,
+not a cached read, not a list of what an earlier call did.
+
+- Open the session inside the call that uses it. It ends with that call: close it before
+  you return, or it is cut when the process ends. The checked-in SSH drivers do this
+  through one helper that connects when the instance has no connection yet.
+- `login` proves that the device answers and accepts the credentials. The session it opens
+  is not there for the calls that follow.
+- `logout` finds no session to close, since its instance is new, and must still succeed.
+
+The tables below give the order of the calls. Where they show several calls between one
+`login()` and one `logout()`, those are separate actions in separate processes.
+
+---
+
 ## A driver must report a device rejection as a failure
 
 Every driver method that mutates the device (`configure`, `configure_route`,
@@ -280,16 +300,17 @@ actually in the state the caller wanted. Independent verification is what the
 live suites under `tests/nos_lab/` exist to do: a separate `docker exec` or a
 fresh connection outside the driver, never the driver's own session.
 
-Two reads are allowed, and neither is self-verification. A Layer 2 driver may read
-a port's access VLAN BEFORE `remove_from_vlan` changes it, to leave alone a port
-that is in another VLAN ("A removal touches only the VLAN it names", issue #2202).
-And it may read the switch BEFORE `create_vlan` changes anything, to answer
-`created` (whether the VLAN was already there, issue #1769). Each read reports
-the state the call found, not the call's own result; reading back after the change to confirm it
-is still the self-verification this rule forbids. A driver whose device answers
-the change itself differently for "created" and "already there" needs no read
-for `created`. When that read fails or is ambiguous, leave `created` out: HERD
-then never deletes the VLAN.
+Two reads are allowed, and neither is self-verification. A Layer 2 driver may
+read which VLANs a port is in, and how (its access VLAN, its mode, its native
+VLAN), BEFORE `remove_from_vlan` changes anything, to leave the port's other
+VLANs alone ("A removal touches only the VLAN it names", issue #2202). And it
+may read the switch BEFORE `create_vlan` changes anything, to answer `created`
+(whether the VLAN was already there, issue #1769). Each read reports the state
+the call found, not the call's own result; reading back after the change to
+confirm it is still the self-verification this rule forbids. A driver whose
+device answers the change itself differently for "created" and "already there"
+needs no read for `created`. When that read fails or is ambiguous, leave
+`created` out: HERD then never deletes the VLAN.
 
 **Judge success by desired end state, not by whether the device complained.**
 Re-applying an already-configured route, re-creating an already-defined VLAN,
@@ -504,8 +525,9 @@ created or ended, connecting or disconnecting the switch ports that link DUT dev
 class Driver:
     """Layer 1 Switch driver.
 
-    The execution service instantiates this class once per operation batch,
-    passing all device parameters and execution metadata in the context dict.
+    The execution service makes one instance of this class per action, in a
+    process of its own, and passes all device parameters and execution metadata
+    in the context dict. See "One process and one instance per action" above.
     """
 
     def __init__(self, context: dict):
@@ -521,7 +543,8 @@ class Driver:
     def login(self) -> dict:
         """Establish a session with the switch.
 
-        Called before connect_ports, disconnect_ports, or status. Use the
+        Called before connect_ports, disconnect_ports, or status, which each run
+        in a process of their own and open their own session. Use the
         HERD_ip_address, HERD_username, HERD_password (or whichever fields
         were defined in the device template) to authenticate.
 
@@ -534,8 +557,8 @@ class Driver:
     def logout(self) -> dict:
         """Tear down the session with the switch.
 
-        Called after the operation batch completes (after connect_ports,
-        disconnect_ports, or status).
+        Called last, after every connect_ports, disconnect_ports, or status call,
+        on a new instance: there is no session left to close, and it must succeed.
 
         Returns:
             dict with at minimum {"success": bool}.
@@ -590,8 +613,9 @@ class Driver:
 | Device added to HERD or admin health check | login(), status(), logout() |
 
 When multiple port pairs go through the same L1 switch in a single reservation, the
-execution service batches them: one login/logout wrapping all connect_ports or
-disconnect_ports calls.
+execution service groups them: one login() call, every connect_ports or disconnect_ports
+call, then one logout() call. Each is an action of its own, so they share no session (see
+"One process and one instance per action" above).
 
 ### Port identity
 
@@ -880,70 +904,67 @@ def status(self) -> dict:
 ## Example: Calient S-Series L1 driver
 
 ```python
+import contextlib
 import socket
 
 
 class Driver:
-    """Calient S-Series optical L1 switch driver."""
+    """Calient S-Series optical L1 switch driver.
+
+    Every action runs in a process of its own, so each opens its own session.
+    """
 
     def __init__(self, context: dict):
         self.host = context["HERD_ip_address"]
         self.port = int(context.get("HERD_mgmt_port", 23))
         self.username = context["HERD_username"]
         self.password = context["HERD_password"]
-        self.sock = None
 
     def login(self) -> dict:
         try:
-            self.sock = socket.create_connection((self.host, self.port), timeout=10)
-            self._send(f"login {self.username} {self.password}")
-            response = self._recv()
-            if "OK" not in response:
-                return {"success": False, "message": response}
-            return {"success": True}
+            with self._session():
+                return {"success": True}
         except Exception as e:
             return {"success": False, "message": str(e)}
 
     def logout(self) -> dict:
-        try:
-            if self.sock:
-                self._send("logout")
-                self.sock.close()
-            return {"success": True}
-        except Exception as e:
-            return {"success": False, "message": str(e)}
+        return {"success": True}  # each call closed the session it opened
 
     def connect_ports(self, port_a: str, port_b: str) -> dict:
-        try:
-            self._send(f"connect {port_a} {port_b}")
-            response = self._recv()
-            success = "OK" in response
-            return {"success": success, "message": response}
-        except Exception as e:
-            return {"success": False, "message": str(e)}
+        return self._change(f"connect {port_a} {port_b}")
 
     def disconnect_ports(self, port_a: str, port_b: str) -> dict:
-        try:
-            self._send(f"disconnect {port_a} {port_b}")
-            response = self._recv()
-            success = "OK" in response
-            return {"success": success, "message": response}
-        except Exception as e:
-            return {"success": False, "message": str(e)}
+        return self._change(f"disconnect {port_a} {port_b}")
 
     def status(self) -> dict:
         try:
-            self._send("show system")
-            response = self._recv()
-            return {"reachable": True, "info": response}
+            with self._session() as sock:
+                return {"reachable": True, "info": self._ask(sock, "show system")}
         except Exception as e:
             return {"reachable": False, "message": str(e)}
 
-    def _send(self, command: str):
-        self.sock.sendall((command + "\n").encode())
+    def _change(self, command: str) -> dict:
+        try:
+            with self._session() as sock:
+                response = self._ask(sock, command)
+            return {"success": "OK" in response, "message": response}
+        except Exception as e:
+            return {"success": False, "message": str(e)}
 
-    def _recv(self) -> str:
-        return self.sock.recv(4096).decode().strip()
+    @contextlib.contextmanager
+    def _session(self):
+        """An authenticated session, closed when the call that opened it is done."""
+        with socket.create_connection((self.host, self.port), timeout=10) as sock:
+            response = self._ask(sock, f"login {self.username} {self.password}")
+            if "OK" not in response:
+                raise RuntimeError(f"login refused: {response}")
+            yield sock
+            with contextlib.suppress(OSError):
+                sock.sendall(b"logout\n")
+
+    def _ask(self, sock, command: str) -> str:
+        sock.sendall((command + "\n").encode())
+        return sock.recv(4096).decode().strip()
 ```
 
 ---
@@ -960,8 +981,9 @@ or deprovisioning VLANs that isolate reserved devices at Layer 2.
 class Driver:
     """Layer 2 Switch driver.
 
-    The execution service instantiates this class once per operation batch,
-    passing all device parameters and execution metadata in the context dict.
+    The execution service makes one instance of this class per action, in a
+    process of its own, and passes all device parameters and execution metadata
+    in the context dict. See "One process and one instance per action" above.
     """
 
     def __init__(self, context: dict):
@@ -1039,7 +1061,7 @@ class Driver:
         VLAN.
 
         MUST act only on the VLAN it names: the port's membership in any other
-        VLAN stays exactly as it was. MUST succeed, changing nothing, when the port
+        VLAN, and the port's own settings, stay exactly as they were. MUST succeed, changing nothing, when the port
         is not in that VLAN: in another one, in none, or already removed. See "A
         removal touches only the VLAN it names" below (issue #2202).
 
@@ -1118,8 +1140,9 @@ it finds unused when it first logs in to the switch.
 
 Unlike L1 operations (which pair two ports), L2 membership operations are per-port: each
 DUT port connected to an L2 switch yields one add_to_vlan or remove_from_vlan call.
-Membership calls to the same switch share one login/logout session; each definition call
-runs in its own session.
+Membership calls to the same switch run between one login() call and one logout() call;
+each definition call has a login() and a logout() of its own. No call shares a session
+with another (see "One process and one instance per action" above).
 
 A driver is never asked to add a protected port to a reservation's VLAN. A protected port is an
 end of a connection an admin shared between two switches (ADR 0019); wiring plans no
@@ -1135,7 +1158,8 @@ For any port P and any VLAN number N, `remove_from_vlan(P, N)` (issue #2202):
 
 - changes nothing about P's membership in any VLAN other than N. After
   `add_to_vlan(P, N0)` has succeeded, `remove_from_vlan(P, N1)` with a different number
-  N1 succeeds and leaves P in N0 exactly as it was;
+  N1 succeeds and leaves P in N0 exactly as it was, P's own settings (admin state, mode,
+  tagging) included;
 - succeeds when P is not in N, whether P is in another VLAN, in none, or was removed by
   an earlier call. A second removal is a success like the first.
 
@@ -1162,19 +1186,23 @@ Safe:
 
 ```python
 def remove_from_vlan(self, port, vlan_id):
-    current = self._read_access_vlan(port)  # an int, or None when the read failed
-    if current is None:
-        return {"success": False, "error": f"could not read the access VLAN of {port}"}
+    try:
+        current = self._read_access_vlan(port)  # an int, or None: the port is in no VLAN
+    except DriverError as e:  # the read itself failed, so nothing is known
+        return {"success": False, "error": str(e)}
     if current != vlan_id:
         return {"success": True}  # not in the VLAN named: nothing to remove
     return self._send([f"interface {port}", f"no switchport access vlan {vlan_id}"])
 ```
 
-A failed read changes nothing and reports a failure: the driver does not know whether the
-port is in the VLAN, so it can neither remove it nor say that it is gone, and HERD keeps
-the removal owed. This read comes before the change and is not self-verification (see "Do
-not self-verify" above). The read and the change are two steps unless the device makes
-them one, so a change someone else makes to the port between them is not seen.
+A failed read changes nothing and reports a failure: the driver does not know whether
+the port is in the VLAN, so it can neither remove it nor say that it is gone, and HERD
+keeps the removal owed. A read that worked and shows the port in no VLAN (a routed port,
+for example), or that the switch has no such port, is not a failed read: answer success.
+A driver that reports a failure there fails the same removal on every retry. This read
+comes before the change and is not self-verification (see "Do not self-verify" above).
+The read and the change are two steps unless the device makes them one, so a change
+someone else makes to the port between them is not seen.
 
 A model that keeps one membership per VLAN number, such as SR Linux, needs no read: its
 removal names the membership to delete.
@@ -1183,7 +1211,11 @@ removal names the membership to delete.
 functions, `REMOVAL_CHECKS`. Each takes a `Layer2Bench` (a function that makes a driver
 instance, and one that reads a port's memberships from whatever plays the switch, never
 through the driver) and raises `ContractViolation` when a removal touched another VLAN,
-left the port in the VLAN named, or did not succeed. `tests/unit/test_layer2_driver_contract.py`
+left the port in the VLAN named, or did not succeed. Let the second function report the
+port's own settings with each membership, or a removal that shuts the port passes. The
+checks run in one process and make a new instance for each call, so they cannot see a
+driver that keeps state on its class or in a module: that state survives here and is empty
+at every call in HERD. `tests/unit/test_layer2_driver_contract.py`
 runs `drivers/srl_l2` through them against an in-memory switch, and
 `tests/nos_lab/test_srl_l2_driver_live.py` against the lab's SR Linux node. HERD does not
 run them on an uploaded package and cannot: it has no switch to try the driver on.
@@ -1321,8 +1353,9 @@ the static routes the switch's stored configuration declares.
 class Driver:
     """Layer 3 Switch driver.
 
-    The execution service instantiates this class once per operation batch,
-    passing all device parameters and execution metadata in the context dict.
+    The execution service makes one instance of this class per action, in a
+    process of its own, and passes all device parameters and execution metadata
+    in the context dict. See "One process and one instance per action" above.
     """
 
     def __init__(self, context: dict):
@@ -1412,7 +1445,9 @@ class Driver:
 | Device added to HERD or admin health check | login(), status(), logout() |
 
 When multiple reserved devices connect through the same L3 switch, the execution service
-batches them: one login/logout wrapping all per-route calls for that switch.
+groups them: one login() call, every per-route call for that switch, then one logout()
+call. Each is an action of its own, so they share no session (see "One process and one
+instance per action" above).
 
 ### Route derivation
 
@@ -1444,7 +1479,7 @@ configure_route received, and there is no fallback re-derivation for it. An
 intent-driven switch is the deliberate exception (ADR 0014 Decision 3): a fork save
 that changes the switch's routing intent drives a delta against what is currently
 pinned (`remove_route` for routes that left, `configure_route` for routes that
-arrived, both within one login/logout, removes before adds), and the pin advances to
+arrived, all between one `login` and one `logout`, removes before adds), and the pin advances to
 the new set on success. A failed delta records every route that may still be on the
 switch (the previous routes whose removal did not confirm plus every route it tried to
 add, issue #1001): the next provision of that switch removes the ones its route set no
@@ -2115,7 +2150,8 @@ class Driver:
         self.password = context.get("password")
 
     def login(self) -> dict:
-        # Open connection, authenticate, store a session handle on self.
+        # Connect and authenticate, to prove the device answers. The next call runs in a
+        # new process, so configure and backup each open a session of their own.
         return {"success": True, "output": {"session": "opened"}}
 
     def logout(self) -> dict:

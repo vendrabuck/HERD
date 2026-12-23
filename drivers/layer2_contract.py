@@ -2,11 +2,12 @@
 
 The contract is stated in docs/DRIVERS.md ("A removal touches only the VLAN it
 names"): `remove_from_vlan(port, vlan_id)` changes nothing about the port's
-membership in any VLAN other than `vlan_id`, and it succeeds when the port is not
-in that VLAN. HERD can call it for a VLAN the port has already left: a removal
-that failed is owed, and the retry drives it after the port has joined another
-VLAN (issue #2202). HERD cannot check an uploaded package against this rule, so
-run your driver through these checks before you upload it.
+membership in any VLAN other than `vlan_id`, nor about the port's own settings
+while it is in one, and it succeeds when the port is not in that VLAN. HERD can
+call it for a VLAN the port has already left: a removal that failed is owed, and
+the retry drives it after the port has joined another VLAN (issue #2202). HERD
+cannot check an uploaded package against this rule, so run your driver through
+these checks before you upload it.
 
 This file is not a driver package and is not part of one. It needs nothing but the
 standard library, and it knows nothing about your device: you supply a
@@ -14,10 +15,14 @@ standard library, and it knows nothing about your device: you supply a
 
 - `new_driver()` returns a new instance of your `Driver`, connected to the thing
   that plays the switch. Every call the checks make goes to a new instance, because
-  HERD runs each driver call in a process of its own.
+  HERD runs each driver call in a process of its own. State your driver keeps on its
+  class or in a module survives between the calls here and never does in HERD, and the
+  checks cannot see that: do not rely on such state.
 - `memberships(port)` returns the VLANs the switch has the port in, as a mapping
   from VLAN id to anything that compares equal while that membership is unchanged
-  (the tag, or the configuration text). Read it from the switch, or from the model
+  (the tag, or the configuration text). Put the port's own settings in each value too
+  (admin state, mode, tagging): the checks compare nothing else, so a removal that
+  shuts the port is seen only through them. Read it from the switch, or from the model
   that plays it, and never through the driver under test: a driver that answers
   success for a call that did nothing must not be able to vouch for itself. Leave
   out the default VLAN a switch puts an unassigned port in.

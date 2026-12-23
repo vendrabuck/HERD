@@ -2,4 +2,5 @@
 - Upgrade: If you uploaded a Layer 2 driver of your own for a switch with one access VLAN per port, check that its `remove_from_vlan` reads the port's access VLAN and changes it only when it is the VLAN named.
 - Added: `drivers/layer2_contract.py` holds the checks of that rule, which a driver author can run any Layer 2 driver through against a model of the switch or a lab switch.
 - Changed: The two Layer 2 stub drivers the demo seed uploads record a read of the port's access VLAN before the command that resets it. A stack seeded before keeps the stubs it has.
+- Docs: docs/DRIVERS.md now says that every driver action runs in a process and on a `Driver` instance of its own, so no session and no other state survives to the next call. It said one instance and one session served a batch of calls, and its Calient example kept a socket from `login`, which no later call could use.
 - Tests: The SR Linux driver is run through the removal checks against an in-memory switch and, in the NOS lab suite, against the lab node.
