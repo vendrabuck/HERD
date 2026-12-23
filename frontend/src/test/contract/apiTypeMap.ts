@@ -172,6 +172,9 @@ export const API_TYPE_MAP: ApiTypeMap = {
     // GET /reservations/{id}/activity (issue #1944), read by the detail modal.
     ReservationActivity: ["reservations.ReservationActivity"],
     DeviceActivity: ["reservations.DeviceActivity"],
+    // GET /reservations/{id}/owner-device-access (issue #2169), read by Edit
+    // Resources and the live-edit palette.
+    OwnerDeviceAccessResponse: ["reservations.OwnerDeviceAccessResponse"],
     // GET /reservations/{id}/devices/{device_id}/cable-peer-names (issue #2141),
     // read by the Inventory tab.
     CablePeerNamesResponse: ["reservations.CablePeerNamesResponse"],

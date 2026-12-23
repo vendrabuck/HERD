@@ -138,7 +138,9 @@ interface TopologyState {
   ) => void;
   clearTopology: () => void;
   loadCanvas: (data: CanvasData) => void;
-  acceptProposalNodes: () => void;
+  // Turns the proposal's ghosts into ordinary nodes and lines. The nodes named
+  // in `leftOut` are removed with their lines instead (issue #2169).
+  acceptProposalNodes: (leftOut?: ReadonlySet<string>) => void;
   rejectProposalNodes: () => void;
 }
 
@@ -269,18 +271,22 @@ export const useTopologyStore = create<TopologyState>()((set) => ({
       selectedEdgeLayer: data.selectedEdgeLayer ?? "L2",
     }),
 
-  acceptProposalNodes: () =>
+  acceptProposalNodes: (leftOut = new Set()) =>
     set((state) => ({
-      nodes: state.nodes.map((n) =>
-        n.data?.isProposal
-          ? { ...n, data: { ...n.data, isProposal: false } }
-          : n
-      ),
-      edges: state.edges.map((e) =>
-        e.data?.isProposal
-          ? { ...e, data: { ...e.data, isProposal: false } }
-          : e
-      ),
+      nodes: state.nodes
+        .filter((n) => !leftOut.has(n.id))
+        .map((n) =>
+          n.data?.isProposal
+            ? { ...n, data: { ...n.data, isProposal: false } }
+            : n
+        ),
+      edges: state.edges
+        .filter((e) => !leftOut.has(e.source) && !leftOut.has(e.target))
+        .map((e) =>
+          e.data?.isProposal
+            ? { ...e, data: { ...e.data, isProposal: false } }
+            : e
+        ),
     })),
 
   rejectProposalNodes: () =>

@@ -4182,15 +4182,16 @@ class AddedDevicesNotVisibleToOwner(Exception):
 
 
 class OwnerVisibilityUnavailable(Exception):
-    """The owner's device visibility could not be read for an admin's add to their
-    reservation, so the add is refused (RES-PATCH-7, issue #2164); the router answers
-    503."""
+    """The owner's role or device visibility could not be read for an admin's edit of
+    their reservation, so the add is refused (RES-PATCH-7, issue #2164) and the
+    owner-device-access route has no answer (RES-PATCH-16); the router answers 503."""
 
     def __init__(self) -> None:
         super().__init__(OWNER_VISIBILITY_UNAVAILABLE)
 
 
-# The bound on auth's admin list read of an admin's add (RES-PATCH-7).
+# The bound on auth's admin list read for another user's reservation (RES-PATCH-7,
+# RES-PATCH-16).
 OWNER_ROLE_READ_TIMEOUT_SECONDS = 5.0
 
 
@@ -4217,13 +4218,13 @@ async def _owner_is_admin(owner_id: uuid.UUID) -> bool:
         )
     except httpx.HTTPError as exc:
         logger.warning(
-            "auth's admin list could not be read for an admin's device add",
+            "auth's admin list could not be read for an admin's edit of another's reservation",
             extra={"action": "owner_role_unavailable", "reason": failure_label(exc)},
         )
         raise OwnerVisibilityUnavailable() from None
     if resp.status_code != 200:
         logger.warning(
-            "auth's admin list answered %s for an admin's device add",
+            "auth's admin list answered %s for an admin's edit of another's reservation",
             resp.status_code,
             extra={"action": "owner_role_unavailable", "reason": "status"},
         )
@@ -4240,6 +4241,42 @@ async def _owner_is_admin(owner_id: uuid.UUID) -> bool:
     return uuid.UUID(str(owner_id)) in admin_ids
 
 
+async def owner_device_access(
+    reservation: Reservation,
+    user_id: uuid.UUID,
+    owner_visible_device_ids: OwnerVisibleDeviceIds | None,
+) -> set[str] | None:
+    """The device ids an add to this reservation by `user_id` is judged against, or None
+    when no add of theirs is judged (RES-PATCH-7, RES-PATCH-16).
+
+    THE one answer to "which devices may this caller add for the owner": the save's judge
+    (`_judge_added_devices_for_owner`) and the route the page marks devices from
+    (`GET /{id}/owner-device-access`, issue #2169) both take it from here, so what the
+    page marks and what the save refuses cannot drift apart. None for the owner's own
+    reservation, with nothing read; None for an owner who is an active admin or
+    superadmin, who sees every device by role, with only the role read
+    (`_owner_is_admin`); otherwise the owner's visible ids, read through
+    `owner_visible_device_ids`. A role or visibility read that cannot be answered, or no
+    reader at all, raises `OwnerVisibilityUnavailable`. The caller has loaded the
+    reservation through `get_reservation_owned_or_admin`, so a `user_id` who is not the
+    owner is an admin or superadmin.
+    """
+    if reservation.user_id == user_id:
+        return None
+    if await _owner_is_admin(reservation.user_id):
+        return None
+    if owner_visible_device_ids is None:
+        raise OwnerVisibilityUnavailable()
+    try:
+        return await owner_visible_device_ids(reservation.user_id)
+    except Exception as exc:
+        logger.warning(
+            "Owner device visibility could not be read for an admin's edit of their reservation",
+            extra={"action": "owner_visibility_unavailable", "reason": failure_label(exc)},
+        )
+        raise OwnerVisibilityUnavailable() from None
+
+
 async def _judge_added_devices_for_owner(
     reservation: Reservation,
     user_id: uuid.UUID,
@@ -4250,35 +4287,20 @@ async def _judge_added_devices_for_owner(
     cannot see (RES-PATCH-7, issue #2164).
 
     Runs only when the caller is not the owner (the loader admits that caller only
-    when they are an admin or superadmin) and the body adds at least one device.
-    The owner's role is read first (`_owner_is_admin`): an owner who is an active
-    admin or superadmin sees every device by role, so nothing is judged and their
-    visibility is not read. For any other owner only the ADDED ids are judged: a
-    device already on the reservation is not judged again. The owner's visibility is
-    read through `owner_visible_device_ids`. A role or visibility read that cannot be
-    answered, or no reader at all, refuses the add (`OwnerVisibilityUnavailable`).
-    The PATCH (`update_reservation`) and the fork canvas PUT
-    (`judge_fork_canvas_devices_for_owner`) both judge through this function.
+    when they are an admin or superadmin) and the body adds at least one device; only
+    the ADDED ids are judged, against `owner_device_access`: a device already on the
+    reservation is not judged again, and nothing is judged for an owner who is an active
+    admin or superadmin. A role or visibility read that cannot be answered refuses the
+    add (`OwnerVisibilityUnavailable`). The PATCH (`update_reservation`) and the fork
+    canvas PUT (`judge_fork_canvas_devices_for_owner`) both judge through this function.
     """
     if device_ids is None or reservation.user_id == user_id:
         return
-    stored = {str(d) for d in reservation.device_ids}
-    added = {str(d) for d in device_ids} - stored
+    added = {str(d) for d in device_ids} - {str(d) for d in reservation.device_ids}
     if not added:
         return
-    if await _owner_is_admin(reservation.user_id):
-        return
-    if owner_visible_device_ids is None:
-        raise OwnerVisibilityUnavailable()
-    try:
-        visible = await owner_visible_device_ids(reservation.user_id)
-    except Exception as exc:
-        logger.warning(
-            "Owner device visibility could not be read for an admin's device add",
-            extra={"action": "owner_visibility_unavailable", "reason": failure_label(exc)},
-        )
-        raise OwnerVisibilityUnavailable() from None
-    if not added <= visible:
+    visible = await owner_device_access(reservation, user_id, owner_visible_device_ids)
+    if visible is not None and not added <= visible:
         raise AddedDevicesNotVisibleToOwner()
 
 
