@@ -59,6 +59,7 @@ from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
 from app.models.outbox import OutboxEvent
 from app.services import health_scheduler
+from app.services.device_absence import DevicesAnswer
 from app.services.health_scheduler import (
     CLAIM_WINDOW,
     TIER_IDLE,
@@ -187,10 +188,18 @@ async def ledger(monkeypatch):
         ledger = _Ledger(engine, name)
         await ledger.seed_foreign()
 
-        async def _absent(device_ids):
+        async def _ask(device_ids):
+            """No device outside the registry has an interval: that is
+            test_health_first_poll_live_pg.py's."""
             ledger.asked.append(list(device_ids))
             await asyncio.sleep(0)
-            return {d for d in device_ids if d not in ledger.existing}
+            return DevicesAnswer(
+                absent={d for d in device_ids if d not in ledger.existing},
+                intervals={d: None for d in device_ids if d in ledger.existing},
+            )
+
+        async def _absent(device_ids):
+            return (await _ask(device_ids)).absent
 
         async def _fetch_device(device_id):
             ledger.polled.append(device_id)
@@ -198,6 +207,7 @@ async def ledger(monkeypatch):
                 raise HTTPException(status_code=404, detail=f"Device {device_id} not found")
             raise HTTPException(status_code=503, detail="Failed to fetch device: stubbed")
 
+        monkeypatch.setattr(health_scheduler, "ask_inventory_about", _ask)
         monkeypatch.setattr(health_scheduler, "devices_absent_from_inventory", _absent)
         monkeypatch.setattr(health_scheduler, "fetch_device", _fetch_device)
         monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", AsyncMock())
@@ -453,9 +463,9 @@ async def test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares(l
     rows of each kind; the locked rows keep their schedule and go in the ticks after.
     Inventory is asked once the tick's own locks are gone: its answer can take seconds,
     and a booking of those devices must not wait for it."""
-    answer = health_scheduler.devices_absent_from_inventory
+    answer = health_scheduler.ask_inventory_about
 
-    async def _absent_with_the_rows_free(device_ids):
+    async def _answer_with_the_rows_free(device_ids):
         async with ledger.sf() as s:
             await s.execute(
                 select(DeviceHealthStatus.device_id)
@@ -464,9 +474,7 @@ async def test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares(l
             )
         return await answer(device_ids)
 
-    monkeypatch.setattr(
-        health_scheduler, "devices_absent_from_inventory", _absent_with_the_rows_free
-    )
+    monkeypatch.setattr(health_scheduler, "ask_inventory_about", _answer_with_the_rows_free)
     monkeypatch.setattr(settings, "health_poll_batch_size", 2)
     monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 2)
     monkeypatch.setattr(health_scheduler, "DUE_ROWS_CHUNK", 2)

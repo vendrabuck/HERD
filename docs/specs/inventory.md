@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1186,15 +1186,23 @@ filter pages through the device templates instead of stopping at the first 500
   saved choice, not All, as `Loading name` or `Unknown template`, and Clear filters is
   offered, so an explicit All or Clear filters erases the saved template at any moment.
   When a later read succeeds and has the template, the filter applies and the list goes
-  back to its first page. Rendering alone never saves a filter. While a request for a
-  changed filter or another page is out, the previous view's devices stay, dimmed
-  (`aria-busy`), under a `Loading devices...` status only a screen reader gets; their
-  selection boxes are `aria-disabled` and ignore a click, so one with the focus keeps it,
-  and Delete Selected is not offered. An empty previous view is not dimmed (INV-LIST-19).
+  back to its first page. Rendering alone never saves a filter.
+  From the first keystroke that makes the search box's text differ from the search applied
+  until it is applied (INV-LIST-9), and then, as after any other changed filter or page,
+  while the request is out, the devices listed do not answer the filters shown (issue
+  #2252): their selection boxes are `aria-disabled` and ignore a click, so one with the
+  focus keeps it, an earlier selection is dropped, and Delete Selected is not offered.
+  While the request is out they are also dimmed (`aria-busy`), under a `Loading
+  devices...` status only a screen reader gets. A row's link, Expand, and Duplicate stay
+  live.
+  A text typed and erased before the saved preferences arrive is a choice too, on all
+  three list pages: the empty text is applied, and saved over the saved search.
+  Confirm of the delete confirmation acts only while the dialog is open.
+  An empty previous view is not dimmed (INV-LIST-19).
   A background read of the same view (a return to the window) dims nothing and keeps the
   selection. \
-  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `stays failed with its reason while a failed list is read again, until it is read`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live`, `a return to the window that reads a failed list again never removes the error`, `while the list loads, rows fetched before are not shown under another filter`, `while the list loads, no row can be selected and no bulk action is offered`, `after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected`, `while a changed filter's rows load, a status says so and a focused %s box keeps the focus`, `a background read of the same view dims nothing and keeps the selection`, `an empty previous view says it is loading, undimmed, not that nothing matches`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
+  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/lib/rowsOnScreen.ts` (`rowsOnScreen`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `stays failed with its reason while a failed list is read again, until it is read`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/rowsDuringTypedSearch.test.tsx` (`%i ms after a keystroke nothing is selected or sent, and the rows that answer it act`, `a confirmation opened before the keystroke sends nothing %i ms after it`, `a text erased before it applies makes the same rows live again, with nothing selected`, `a saved search that arrives after a text was typed and erased does not leave the rows inert`, `a row control that destroys nothing stays live`, `Confirm of the closed bulk confirmation sends nothing, and of the open one acts`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live`, `a return to the window that reads a failed list again never removes the error`, `while the list loads, rows fetched before are not shown under another filter`, `while the list loads, no row can be selected and no bulk action is offered`, `after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected`, `while a changed filter's rows load, a status says so and a focused %s box keeps the focus`, `a background read of the same view dims nothing and keeps the selection`, `an empty previous view says it is loading, undimmed, not that nothing matches`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
   preferences are read, whether their read is still out or has failed, is held until a
@@ -2707,10 +2715,12 @@ user is acting.
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`, `test_every_device_read_answers_the_stored_template_and_driver_fields`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-INT-3.** `POST /internal/devices/batch` answers only `id`, `name`,
-  `connection_type` (null without a driver), and `status`, for at most 500 ids,
-  collapsing repeats and leaving out unknown ids. \
+  `connection_type` (null without a driver), `status`, and
+  `resolved_poll_interval_seconds` (INV-POLL-3; null for a device with no poll interval,
+  and in every entry), for at most 500 ids, collapsing repeats and leaving out unknown
+  ids. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`, `InternalDeviceBatchEntry`) \
-  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`)
+  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`); `services/inventory/tests/test_poll_interval.py` (`test_every_route_names_the_same_interval_for_a_device`)
 - **INV-INT-4.** An empty id list answers `[]` without a query. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`) \
   Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_empty_ids_returns_empty_list_no_query`)
@@ -2742,9 +2752,14 @@ the poller cannot honor.
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`) \
   Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`); `tests/unit/test_poll_floor_parity.py` (`test_executions_registry_floor_matches_inventorys_floor`)
 - **INV-POLL-3.** A device's resolved interval is its own value, else its template's,
-  else none; the health-config route lists only devices with a resolved interval. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`) \
-  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`)
+  else none; the health-config route lists only devices with a resolved interval. One
+  function resolves it for that route, the device reads, and the internal batch read
+  (INV-INT-3), so all name the same value for a device (issue #2216). They name a stored
+  value as it is: one below the floor, 0 included, which only a direct database change
+  can leave, is named and not replaced by the template's, and execution does not poll at
+  it (OPS-POLL-2). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`resolve_poll_interval`, `resolved_poll_interval`); `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`, `get_devices_batch_internal`) \
+  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`, `test_every_route_names_the_same_interval_for_a_device`)
 - **INV-POLL-4.** The template editor refuses a poll interval below 30 or not a whole
   number before it saves, and treats a blank value as null. \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`handleSave`) \

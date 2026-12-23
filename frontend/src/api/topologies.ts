@@ -115,13 +115,18 @@ export async function validateTopology(id: string): Promise<TopologyValidationRe
   return resp.data;
 }
 
+/** The cache key of one view of the list: `usePaginatedTopologies` with the same arguments. */
+export function topologyListKey(skip: number, limit: number, query?: TopologyListQuery) {
+  return ["topologies", "paginated", skip, limit, query ?? null] as const;
+}
+
 export function usePaginatedTopologies(
   skip = 0,
   limit = 50,
   query?: TopologyListQuery,
 ) {
   return useQuery({
-    queryKey: ["topologies", "paginated", skip, limit, query ?? null],
+    queryKey: topologyListKey(skip, limit, query),
     queryFn: () => fetchPaginatedTopologies(skip, limit, query),
     placeholderData: keepPreviousData,
   });

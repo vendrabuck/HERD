@@ -1691,9 +1691,25 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`) \
   Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`a status change before the load keeps the saved search (the issue's observation)`, `a search typed before the load wins over the saved search`, `nothing is sent while the load is pending, however many writes are made`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`)
 - **TOPO-UILIST-4.** The selection covers the current page only and clears on any page,
-  sort, search, or owner change. \
-  Enforced in: `frontend/src/pages/TopologyPage.tsx` (`TopologyPage`) \
-  Pinned by: `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`a row checkbox selects without navigating, and select-all takes the page`, `clears on a page change`, `clears on a sort change`, `clears on a search change`, `clears on an Owner filter change`)
+  sort, search, or owner change; a search counts from its first keystroke. No selection,
+  bulk delete, or row's own Delete is taken on rows that do not answer the filters shown
+  (issue #2252). They do not from the first keystroke that makes the search box's text
+  differ from the search applied until it is applied, 300 ms after the last keystroke, and
+  then, as after a changed owner, sort, or page, while the request is out, its automatic
+  retry and a Retry after a failure included. In that time the row checkboxes, the heading
+  one, and each row's Delete are `aria-disabled` and ignore a click or a key, so one with
+  the focus keeps it, and Delete selected is not offered. While the request is out the
+  previous view's rows are also dimmed and `aria-busy`, under a `Loading topologies...`
+  status only a screen reader gets; before it is sent they look as before. A text erased
+  before it applies makes the same rows live again, with nothing selected; when a saved
+  search has arrived meanwhile, only once the empty text applies (INV-LIST-8). An empty
+  previous view shows `Loading topologies...` instead of saying that nothing matches, once
+  the request is out. A failed read shows `Could not load topologies.` with Retry, and no
+  row. A row's link and Clone stay live throughout. A background read of the same view (a
+  return to the window) dims nothing and keeps the selection, except that a topology the
+  new answer no longer has leaves the selection for good. \
+  Enforced in: `frontend/src/lib/rowsOnScreen.ts` (`rowsOnScreen`); `frontend/src/pages/TopologyPage.tsx` (`TopologyPage`) \
+  Pinned by: `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`a row checkbox selects without navigating, and select-all takes the page`, `clears on a page change`, `clears on a sort change`, `clears on a search change`, `clears on an Owner filter change`); `frontend/src/test/pages/rowsDuringTypedSearch.test.tsx` (`%i ms after a keystroke nothing is selected or sent, and the rows that answer it act`, `a confirmation opened before the keystroke sends nothing %i ms after it`, `a text erased before it applies makes the same rows live again, with nothing selected`, `a saved search that arrives after a text was typed and erased does not leave the rows inert`, `a row control that destroys nothing stays live`, `acts on its own row while the rows answer the filters shown`, `closes at a keystroke, and an erased one does not open it again`); `frontend/src/test/pages/TopologyPageRowsAnswerFilters.test.tsx` (`a selection of several rows does not carry a match into the view of a search`, `a change of the sort's direction alone clears the selection for good`, `while an answer is out a row's own Delete is inert, and its link and Clone are not`, `while the answer to a %s change is out nothing can be selected, and then only its rows are deleted`, `the automatic retry and a Retry keep the old rows inert, and a failed read leaves none`, `an empty previous view says it is loading, not that nothing matches`, `a background read of the same view dims nothing and keeps the selection, except a topology that is gone`); `frontend/src/test/lib/rowsOnScreen.test.ts` (`the previous view's rows are dimmed and busy, none is actionable, and nothing acts on them`, `a search text that is not applied yet (%s) makes the rows inert and leaves them undimmed`, `a destructive row action on rows that are %s`); `tests/e2e/test_topologies_list_playwright.py` (`test_rows_that_do_not_answer_the_search_cannot_be_deleted`)
 - **TOPO-UILIST-5.** Delete is offered to the creator or an admin, through one predicate
   shared by the row button and the bulk action. \
   Enforced in: `frontend/src/lib/topologyBulk.ts` (`canDeleteTopologyAs`, `partitionTopologies`) \
@@ -1749,6 +1765,20 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   empty line is unchanged. \
   Enforced in: `frontend/src/pages/TopologyPage.tsx` (`EmptyLabNote`, `isAdminRole`); `frontend/src/components/devices/EmptyLabNote.tsx` (`EmptyLabNote`, `answeredEmpty`); `frontend/src/lib/firstRun.ts` (`EMPTY_LAB_TEXT`, `EMPTY_LAB_LEAD`, `EMPTY_LAB_SEED_COMMAND`) \
   Pinned by: `frontend/src/test/pages/TopologyPageEmptyLab.test.tsx` (`a %s on a stack with no devices and no templates reads the note, with its three links`, `an admin reads no note once %s`, `an admin reads no note when the inventory reads fail`, `an admin reads no note when an answer is not a paged list`, `a viewer with role %s reads no note and sends no request for it`)
+- **TOPO-UILIST-10.** The bulk confirmation counts what will be deleted and what is
+  skipped, and lists the name of each topology it will delete, never an id (issue #2252).
+  It is drawn from the selection at every render, so when a read of the list drops a
+  selected topology it counts and names again, and when nothing is left to delete, or the
+  view changes, it closes; the first keystroke of a new search is such a change. Confirm
+  sends only the topologies the dialog names, and only when the list's current answer, for
+  the filters, sort, and page applied, still has every one of them; otherwise it sends
+  nothing and the dialog stays, naming what is left, to be confirmed again. The
+  confirmation of a row's own Delete names the topology whose Delete was pressed, and
+  closes when the view changes or a read of the list no longer has that topology.
+  Confirm of either acts only while its dialog is open, and both show `Unnamed topology`
+  for a blank name. \
+  Enforced in: `frontend/src/lib/topologyBulk.ts` (`bulkDeleteDescription`, `allStillListed`); `frontend/src/pages/TopologyPage.tsx` (`BulkDeleteDescription`, `RowDeleteDescription`, `TopologyName`, `runBulkDelete`, `handleDelete`) \
+  Pinned by: `frontend/src/test/pages/TopologyPageRowsAnswerFilters.test.tsx` (`names each topology it will delete, not the skipped ones, and shows no id`, `closes at the first keystroke of a search, and stays closed when the answer lands`, `counts and names again when a read of the list drops a topology it named, and closes when none is left`, `Confirm sends nothing for an answer that already lost a named topology, and asks again without it`, `names the topology it deletes, in its own isolate, and shows no id`, `says Unnamed topology for a blank name, never the id`, `closes for good when a read of the list no longer has its topology, and only then`, `a delete answered after a read closed its dialog leaves another row's dialog open`); `frontend/src/test/pages/rowsDuringTypedSearch.test.tsx` (`Confirm of the closed bulk confirmation sends nothing, and of the open one acts`, `its Confirm sends nothing once %s closed it`); `frontend/src/test/lib/topologyBulk.test.ts` (`is true only when the current answer has every topology to delete`, `no current answer has none of them`); `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`the confirmation counts what will be deleted and what is skipped, and Keep aborts`)
 
 **Out of scope.** The shared left filter panel component is
 `frontend/src/components/ui/ListFilterPanel.tsx`, specified with the other list pages.

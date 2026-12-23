@@ -184,11 +184,13 @@ Each row has a checkbox, and the heading checkbox selects every row on the curre
 With rows selected, a bar above the table shows the count, **Delete selected**, and
 **Clear selection**. You can delete a topology you created; an admin or superadmin can
 delete any topology. The confirmation says how many will be deleted and how many are
-skipped as not yours, and deleting is permanent. A row that the server refuses stays
-selected with the reason under its name. A topology that a pending or active reservation
+skipped as not yours, and lists the names of those it will delete; deleting is permanent.
+A row that the server refuses stays selected with the reason under its name. A topology that a pending or active reservation
 still uses cannot be deleted, from the row or in bulk: the reason reads "In use by N
 reservations"; cancel those reservations or wait for them to end, then delete again. Changing the page, the sort, the search, or the
-owner filter clears the selection.
+owner filter clears the selection. From the first letter you type in the search, or from
+the change of a filter, until the new list arrives, the rows shown before cannot be
+selected or deleted, so a delete never takes a row from the list shown before.
 
 ## Topology editor
 

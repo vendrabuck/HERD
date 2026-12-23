@@ -556,7 +556,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ),
     (
         "services/execution/app/services/device_absence.py",
-        "_absent_of_batch",
+        "_ask_batch",
         "call_service POST /internal/devices/batch",
     ): ("bounded", (20000, "INVENTORY_BATCH_MAX_IDS (500) device ids")),
     (
