@@ -232,6 +232,30 @@ describe.each([
     expect(moved.mock.calls).toEqual([[["u2"]]]);
   });
 
+  it("the pane says how many ticks were dropped, until the next tick or move there", () => {
+    const { setItems } = mount();
+    const said = () => screen.getAllByRole("status").map((s) => s.textContent);
+    const inPane = (text: string) => (index === 0 ? [text, ""] : ["", text]);
+    tick("admin");
+    tick("user1");
+    tick("user2");
+    expect(said()).toEqual(["", ""]);
+    search("user");
+    expect(said()).toEqual(inPane("1 ticked item is no longer listed, so it was unticked."));
+    search("user2");
+    search("");
+    expect(said()).toEqual(inPane("2 ticked items are no longer listed, so they were unticked."));
+    tick("user1");
+    expect(said()).toEqual(["", ""]);
+    setItems(people.filter((p) => p.id !== "u1"));
+    expect(said()).toEqual(inPane("1 ticked item is no longer listed, so it was unticked."));
+    fireEvent.click(moveButton());
+    expect(said()).toEqual(["", ""]);
+    // What a move took leaves the pane without a word: it was not unticked by the page.
+    setItems(people.filter((p) => p.id !== "u2"));
+    expect(said()).toEqual(["", ""]);
+  });
+
   it("items ticked under a search move with that search still typed", () => {
     const { moved } = mount();
     search("user");
@@ -256,6 +280,22 @@ describe.each([
     search("nobody", 1 - index);
     expect(box("admin")).toBeChecked();
     expectWillMove(1);
+  });
+
+  it("with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays", () => {
+    const { moved, otherMoved } = mount();
+    search("user");
+    tick("user1");
+    tick("zoe");
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u1"]]]);
+    expect(otherMoved).not.toHaveBeenCalled();
+    expectWillMove(0);
+    expect(screen.getAllByPlaceholderText("Search...")[index]).toHaveValue("user");
+    expect(box("zoe")).toBeChecked();
+    fireEvent.click(screen.getAllByRole("button")[1 - index]);
+    expect(otherMoved.mock.calls).toEqual([[["z"]]]);
+    expect(moved).toHaveBeenCalledTimes(1);
   });
 
   it("a ticked item that a new read takes from the list is not moved, and comes back not ticked", () => {

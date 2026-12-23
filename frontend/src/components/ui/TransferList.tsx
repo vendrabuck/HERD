@@ -23,7 +23,8 @@ const NO_TICKS: ReadonlySet<string> = new Set();
  * held only while its item is listed (issue #2269): one that a new search, or a
  * new read of the items, takes from the list is dropped for good, so it does not
  * come back ticked. `ticked` is therefore always ids of rows on screen, and it is
- * what the button counts and what a move takes.
+ * what the button counts and what a move takes. `dropped` is how many ticks went
+ * that way since the last tick, untick, or move here, and the pane says so.
  *
  * The list pages' `rowsOnScreen` does not fit here: it holds rows inert while they
  * are older than the filters shown, and this search filters items the page already
@@ -32,6 +33,7 @@ const NO_TICKS: ReadonlySet<string> = new Set();
 function usePane(items: TransferItem[]) {
   const [search, setSearch] = useState("");
   const [ticks, setTicks] = useState<ReadonlySet<string>>(NO_TICKS);
+  const [dropped, setDropped] = useState(0);
 
   const listed = useMemo(() => {
     const q = search.toLowerCase();
@@ -50,26 +52,43 @@ function usePane(items: TransferItem[]) {
   );
   // Adjusting state during render: `ticked` is a subset of `ticks`, so this
   // settles after one pass.
-  if (ticked.size !== ticks.size) setTicks(ticked);
+  if (ticked.size !== ticks.size) {
+    setTicks(ticked);
+    setDropped(dropped + ticks.size - ticked.size);
+  }
 
   const toggle = (id: string) => {
     const next = new Set(ticked);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     setTicks(next);
+    setDropped(0);
   };
 
   const move = (send: (ids: string[]) => void) => {
     if (ticked.size === 0) return;
     send([...ticked]);
     setTicks(NO_TICKS);
+    setDropped(0);
   };
 
-  return { search, setSearch, listed, ticked, toggle, move };
+  return { search, setSearch, listed, ticked, dropped, toggle, move };
 }
 
 /** What a move button shows: how many items it moves, once there are any. */
 const moveText = (count: number) => (count === 0 ? "Move" : `Move ${count}`);
+
+/** What a pane says of the ticks it dropped, or nothing when it dropped none. */
+function droppedText(count: number) {
+  if (count === 0) return "";
+  return count === 1
+    ? "1 ticked item is no longer listed, so it was unticked."
+    : `${count} ticked items are no longer listed, so they were unticked.`;
+}
+
+// Two lines are reserved: the text takes two in a dialog's pane, and the rows under
+// the pointer must not move when it appears.
+const DROPPED_CLASS = "min-h-8 text-xs text-gray-600";
 
 const MOVE_BUTTON_CLASS =
   "min-w-24 px-2 py-1 text-sm whitespace-nowrap border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed";
@@ -106,6 +125,9 @@ export function TransferList({
             placeholder="Search..."
             className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
           />
+          <p role="status" className={DROPPED_CLASS}>
+            {droppedText(available.dropped)}
+          </p>
         </div>
         <div className="flex-1 overflow-y-auto max-h-64">
           {available.listed.length === 0 ? (
@@ -168,6 +190,9 @@ export function TransferList({
             placeholder="Search..."
             className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
           />
+          <p role="status" className={DROPPED_CLASS}>
+            {droppedText(assigned.dropped)}
+          </p>
         </div>
         <div className="flex-1 overflow-y-auto max-h-64">
           {assigned.listed.length === 0 ? (
