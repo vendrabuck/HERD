@@ -111,7 +111,7 @@ PORT_2 = "0/0/2"
 OWN_VLAN = _derive_vlan_id(RES_ID)
 OTHER_VLAN = OWN_VLAN + 1 if OWN_VLAN < VLAN_MAX else OWN_VLAN - 1
 # The two numbers of `_foreign`, never one of the two above, whatever id RES_ID drew
-# (issue #2292): the fabric stubs here answer one fabric for every switch, so a foreign
+# (issue #2292): `_patches` and HeldStage answer one fabric for every switch, so a foreign
 # allocation on the released number would be in reach and hold back its delete_vlan.
 FOREIGN_VLANS = [n for n in range(3000, 3004) if n not in (OWN_VLAN, OTHER_VLAN)][:2]
 
@@ -278,10 +278,12 @@ async def _get(row_id):
 
 
 async def _foreign():
-    """Another reservation's rows on another switch, in another fabric: an ACTIVE
-    allocation with an ACTIVE member, and a row owing a removal on a second allocation,
-    at the attempts cap so the tick leaves it to a manual retry of its own reservation.
-    Every test asserts them untouched."""
+    """Another reservation's rows on another switch: an ACTIVE allocation with an ACTIVE
+    member, and a row owing a removal on a second allocation, at the attempts cap so the
+    tick leaves it to a manual retry of its own reservation. Both allocations store
+    another fabric id, but `_patches` and HeldStage answer one fabric for every switch, so
+    both are in reach of the passes here and only their numbers (FOREIGN_VLANS) keep them
+    apart. Every test that seeds them asserts them untouched."""
     held_vlan, member_vlan = FOREIGN_VLANS
     held = await _alloc(held_vlan, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
     member = await _alloc(member_vlan, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
