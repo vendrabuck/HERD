@@ -60,7 +60,8 @@ export function refusesLinesOfTheReservation(err: unknown): boolean {
 /** How many refused lines a toast lists before "and N more". */
 export const REFUSED_LINE_LIMIT = 5;
 
-function listed(heading: string, lines: string[]): string {
+/** A heading, then the lines, bounded. */
+export function listed(heading: string, lines: string[]): string {
   const rest = lines.length - REFUSED_LINE_LIMIT;
   return [
     heading,
