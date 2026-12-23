@@ -1,5 +1,5 @@
 """Inventory saved filters that load after mount (issues #982 and #985) or do not load
-(issue #2253), in a real browser.
+(issues #2253 and #2273), in a real browser.
 
 On a full load of /inventory the page renders before the user's preferences
 arrive. A saved search that then arrives must apply to the list at once, and a
@@ -309,6 +309,89 @@ def test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters(p
         assert _read_inventory_pref(pw_page) == both
         sent = [json.loads(r.post_data or "{}")["saved_filters"].get("inventory") for r in patches]
         assert sent == [both]
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": baseline}},
+            allow_errors=True,
+        )
+        restored = _read_inventory_pref(pw_page)
+        if restored != baseline:
+            pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+def test_a_search_erased_after_a_failed_preferences_read_stays_erased(pw_page):
+    """Issue #2273: the read of the preferences fails, then a search is typed and erased.
+
+    The emptied box is a choice: once Retry reads the saved filters, the box stays
+    empty, the list is asked for with the other saved filter and no search, and the
+    empty search is saved over the saved one. The text is erased at once, so on a
+    normal host within the 300 ms before it applies; an erase that comes later must
+    end the same way.
+    """
+    pw_login(pw_page)
+    saved = {"search": f"e2e-2273-{uuid.uuid4().hex[:10]}", "topology_type": "CLOUD"}
+    emptied = {**saved, "search": ""}
+    baseline = _read_inventory_pref(pw_page)
+    preferences = {"down": True}
+    patches: list = []
+
+    def misdirect_prefs_get(route):
+        # As in the test above: user-profile's own 404 is the failed read.
+        if route.request.method == "GET" and preferences["down"]:
+            route.continue_(url=f"{HOST_BASE_URL}/api/user-profile/no-such-route-2273")
+        else:
+            route.continue_()
+
+    def asks_for_cloud_without_a_search(request) -> bool:
+        return (
+            _is_page_list_request(request)
+            and parse_qs(urlparse(request.url).query).get("topology_type") == ["CLOUD"]
+            and _search_of(request) is None
+        )
+
+    try:
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": saved}},
+        )
+        assert _read_inventory_pref(pw_page) == saved
+
+        pw_page.on("request", lambda r: patches.append(r) if _is_prefs_patch(r) else None)
+        pw_page.route(PREFS_GLOB, misdirect_prefs_get)
+        pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        notice = pw_page.get_by_role("alert").filter(
+            has_text="Could not load your saved list settings."
+        )
+        expect(notice).to_be_visible()
+        search = pw_page.get_by_placeholder("Search devices by name...")
+        topology_select = pw_page.get_by_label("Topology", exact=True)
+        search.fill("x")
+        search.fill("")
+
+        preferences["down"] = False
+        with (
+            pw_page.expect_request(asks_for_cloud_without_a_search),
+            pw_page.expect_response(lambda r: pw_prefs_patch_carries(r, "inventory", emptied)),
+        ):
+            notice.get_by_role("button", name="Retry loading your saved list settings").click()
+        expect(notice).to_have_count(0)
+        expect(search).to_have_value("")
+        expect(topology_select).to_have_value("CLOUD")
+        assert _read_inventory_pref(pw_page) == emptied
+
+        pw_page.reload()
+        expect(topology_select).to_have_value("CLOUD")
+        expect(search).to_have_value("")
+        assert _read_inventory_pref(pw_page) == emptied
+        sent = [json.loads(r.post_data or "{}")["saved_filters"].get("inventory") for r in patches]
+        assert sent == [emptied]
     finally:
         # The restore below must be the last preference write: refuse the page's own.
         pw_refuse_preference_writes(pw_page)

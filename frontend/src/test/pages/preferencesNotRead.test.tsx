@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider, focusManager } from "@tanstack/react-query";
+import { QueryClientProvider, focusManager, notifyManager } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ComponentType } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import { createQueryClient } from "@/lib/createQueryClient";
 // kept in memory that merges a PATCH one level deep, as user-profile does
 // (OPS-PREF-3), so what a save destroys on the server is what these tests see.
 // Every page that saves filters is one row of PAGES and runs every test below.
+// Issue #2273: an emptied search box is such a change too.
 
 vi.mock("react-hot-toast", () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
@@ -23,15 +24,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
 const TEMPLATE = "11111111-aaaa-bbbb-cccc-000000000001";
-const TOPOLOGY = {
-  id: "topo-1",
-  name: "Topo 1",
-  created_by: "me-1",
-  owner_name: "alice",
-  created_at: "2026-01-01T00:00:00Z",
-  updated_at: "2026-01-02T00:00:00Z",
-  canvas_data: null,
-};
+const DATES = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" };
 const NOTICE = "Could not load your saved list settings.";
 const NOTE =
   "Lists open with the default filters, sorting, and rows per page. " +
@@ -52,6 +45,8 @@ interface FilterPage {
   /** A filter to change: its label, the value picked, its saved key. */
   change: [label: string, value: string, field: string];
   searchLabel: string;
+  /** A row of the page's list that a search finds by `name`. */
+  row: (name: string) => object;
 }
 
 const PAGES: FilterPage[] = [
@@ -65,6 +60,16 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "router", template_id: TEMPLATE, topology_type: "CLOUD" },
     change: ["Status", "OFFLINE", "status"],
     searchLabel: "Search devices",
+    row: (name) => ({
+      id: `id-${name}`,
+      name,
+      template_id: TEMPLATE,
+      template_name: "Switch",
+      topology_type: "PHYSICAL",
+      status: "AVAILABLE",
+      field_data: {},
+      ...DATES,
+    }),
   },
   {
     name: "Reservations",
@@ -76,6 +81,18 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "lab", purpose_category: "training" },
     change: ["Status", "FAILED", "status"],
     searchLabel: "Search reservations",
+    row: (name) => ({
+      id: `id-${name}`,
+      user_id: "me-1",
+      owner_name: "alice",
+      status: "ACTIVE",
+      topology_id: null,
+      topology_type: "PHYSICAL",
+      device_ids: ["d-1"],
+      start_time: "2026-06-01T00:00:00Z",
+      end_time: "2026-06-02T00:00:00Z",
+      purpose: name,
+    }),
   },
   {
     name: "Topologies",
@@ -87,6 +104,14 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "edge" },
     change: ["Owner", "mine", "owner"],
     searchLabel: "Search topologies",
+    row: (name) => ({
+      id: `id-${name}`,
+      name,
+      created_by: "me-1",
+      owner_name: "alice",
+      canvas_data: null,
+      ...DATES,
+    }),
   },
 ];
 
@@ -142,16 +167,23 @@ const storedFor = (page: FilterPage): Stored => ({
   extras: { notifications: { channels: ["in_app"] } },
 });
 
+/** The names of a page's two rows: only the stored search finds the first. */
+const rowNames = (page: FilterPage) => [`${page.saved.search}-row`, "typed again"];
+
 /** Serves the pages' lists (120 rows, so there is a next page) and records each list request. */
 function serveLists(page: FilterPage) {
   const rows: URLSearchParams[] = [];
-  const list = (path: string) =>
-    http.get(path, ({ request }) => {
+  const list = (served: FilterPage) =>
+    http.get(served.rowsPath, ({ request }) => {
       const params = new URL(request.url).searchParams;
       // The walk of every device name asks for 500 at a time; a page asks for at most 200.
-      if (path === page.rowsPath && params.get("limit") !== "500") rows.push(params);
-      // The Topologies page shows its sortable headings only over a row.
-      const items = path === "/api/cabling/topologies" ? [TOPOLOGY] : [];
+      if (params.get("limit") === "500") {
+        return HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 });
+      }
+      if (served === page) rows.push(params);
+      const items = rowNames(served)
+        .filter((name) => name.includes(params.get("search") ?? ""))
+        .map(served.row);
       return HttpResponse.json({ items, total: 120, skip: 0, limit: 50 });
     });
   server.use(
@@ -171,7 +203,7 @@ function serveLists(page: FilterPage) {
     http.get("/api/reservations/purpose-categories", () =>
       HttpResponse.json({ categories: ["training"] }),
     ),
-    ...PAGES.map((p) => list(p.rowsPath)),
+    ...PAGES.map(list),
   );
   return rows;
 }
@@ -194,6 +226,7 @@ function open(page: FilterPage) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 const panel = () => within(screen.getByRole("region", { name: "Filters" }));
@@ -237,6 +270,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  notifyManager.setScheduler((draw) => setTimeout(draw, 0));
   focusManager.setFocused(undefined);
 });
 
@@ -354,6 +388,236 @@ describe.each(PAGES)("$name: a change made while the preferences are not read (i
     await settle();
     expect(rows.at(-1)?.get("skip")).toBe("50");
     expect(prefs.patches).toEqual([]);
+  });
+});
+
+/**
+ * Issue #2273: a text typed and erased while the preferences are not read is
+ * the choice "no search". In these tests (`openStopped`) a timer fires only when
+ * the test advances the clock, so no pace of the host decides on which side of the
+ * 300 ms a step falls.
+ */
+const TYPED = "typed";
+/** When the text is erased, in ms after it was typed: it applies at 300. */
+const ERASED_AT = [16, 60, 299, 301];
+/** Between the typing and every erase above. */
+const BEFORE_THE_ERASE = 8;
+
+interface StoppedRun {
+  page: FilterPage;
+  prefs: ReturnType<typeof servePreferences>;
+  rows: URLSearchParams[];
+  /** Moves the clock to `ms` after the text is typed, and lets every request out by then land. */
+  at: (ms: number) => Promise<void>;
+  type: (text: string) => Promise<void>;
+}
+
+/** Turns the event loop, without moving the clock, until `done`. */
+async function until(done: () => boolean) {
+  for (let turn = 0; turn < 2_000 && !done(); turn++) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+  }
+  expect(done()).toBe(true);
+}
+
+const preferencesLoaded = () => usePreferencesStore.getState().loaded;
+const preferencesFailed = () => usePreferencesStore.getState().loadFailure !== null;
+const searchOf = (params: URLSearchParams | undefined) => params?.get("search") ?? "";
+
+/**
+ * The invariant at any instant: the rows are those of the last request's
+ * search, and they can be selected exactly while that is the search in the box.
+ */
+function expectRowsLiveOnlyWhenTheyAnswerTheBox({ page, rows }: StoppedRun) {
+  const applied = searchOf(rows.at(-1));
+  const table = within(screen.getByRole("table"));
+  for (const name of rowNames(page)) {
+    expect(table.queryAllByText(name).length > 0).toBe(name.includes(applied));
+  }
+  const live = control(page.searchLabel).value === applied;
+  for (const box of table.getAllByRole("checkbox")) {
+    if (live) {
+      expect(box).not.toHaveAttribute("aria-disabled");
+    } else {
+      expect(box).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(box);
+    }
+    expect(box).not.toBeChecked();
+  }
+}
+
+/** The page with its first rows, its preferences read held, and the clock `lead` ms short of the typing. */
+async function openStopped(page: FilterPage, lead = 0): Promise<StoppedRun> {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  // The query library draws an answer from a timer, which would wait for the stopped clock.
+  notifyManager.setScheduler(queueMicrotask);
+  const prefs = servePreferences(storedFor(page), "held");
+  const rows = serveLists(page);
+  const client = open(page);
+  await until(() => prefs.reads === 1 && rows.length > 0 && client.isFetching() === 0);
+  let now = -lead;
+  const run: StoppedRun = {
+    page,
+    prefs,
+    rows,
+    at: async (ms) => {
+      await act(async () => void (await vi.advanceTimersByTimeAsync(ms - now)));
+      now = ms;
+      await until(() => client.isFetching() === 0);
+      expectRowsLiveOnlyWhenTheyAnswerTheBox(run);
+      if (!preferencesLoaded()) expect(prefs.patches).toEqual([]);
+    },
+    type: async (text) => {
+      fireEvent.change(control(page.searchLabel), { target: { value: text } });
+      await run.at(now);
+    },
+  };
+  return run;
+}
+
+/** The held read answers. */
+async function answer({ prefs }: StoppedRun) {
+  prefs.mode = "ok";
+  prefs.release();
+  await until(preferencesLoaded);
+}
+
+/** Runs past every debounce: the box, the rows, and what is stored all hold `search`. */
+async function expectAtRestWith(run: StoppedRun, from: number, search: string) {
+  const { page, prefs, rows } = run;
+  for (const ms of [0, 150, 299, 300, 499, 2_000]) await run.at(from + ms);
+  expect(control(page.searchLabel).value).toBe(search);
+  expect(searchOf(rows.at(-1))).toBe(search);
+  expect(within(screen.getByRole("table")).getAllByRole("checkbox")[0]).not.toHaveAttribute(
+    "aria-disabled",
+  );
+  const saved = { ...page.saved, search };
+  expect(prefs.patches.at(-1)).toEqual({
+    saved_filters: { [page.prefKey]: saved },
+    page_sizes: {},
+    extras: {},
+  });
+  const before = storedFor(page);
+  expect(prefs.stored).toEqual({
+    ...before,
+    saved_filters: { ...before.saved_filters, [page.prefKey]: saved },
+  });
+}
+
+/** What each PATCH saved as the page's search, in order. */
+const searchesSaved = ({ page, prefs }: StoppedRun) =>
+  prefs.patches.map(
+    (body) => (body.saved_filters as Record<string, { search: string }>)[page.prefKey].search,
+  );
+
+const ERASES = PAGES.flatMap((page) => ERASED_AT.map((erased) => ({ page, name: page.name, erased })));
+
+describe.each(ERASES)("$name: a search erased $erased ms after it was typed (issue #2273)", ({ page, erased }) => {
+  // The text was applied, and so saved, only when it was erased after 300 ms and
+  // the read did not restart its wait by bringing another applied search.
+  const applied = erased > 300;
+
+  it.each([
+    { when: "before the typing", readAt: -1, saves: applied ? [TYPED, ""] : [""] },
+    { when: "between the typing and the erase", readAt: BEFORE_THE_ERASE, saves: [""] },
+    { when: "50 ms after the erase", readAt: erased + 50, saves: applied ? [TYPED, ""] : [""] },
+    { when: "long after the erase", readAt: erased + 2_000, saves: [""] },
+  ])("is no search, applied and saved, when the first read answers $when", async ({ readAt, saves }) => {
+    const run = await openStopped(page, 1);
+    if (readAt < 0) await answer(run);
+    await run.at(0);
+    await run.type(TYPED);
+    if (readAt >= 0 && readAt < erased) {
+      await run.at(readAt);
+      await answer(run);
+    }
+    await run.at(erased);
+    await run.type("");
+    if (readAt > erased) {
+      await run.at(readAt);
+      await answer(run);
+    }
+    await expectAtRestWith(run, Math.max(erased, readAt), "");
+    expect(searchesSaved(run)).toEqual(saves);
+  });
+
+  it.each([
+    { how: "a 503", mode: "failed", again: "Retry" },
+    { how: "no answer in 15 s", mode: "held", again: "Retry" },
+    { how: "an unusable body", mode: "misshapen", again: "Retry" },
+    { how: "a 503", mode: "failed", again: "the hidden tab becoming visible" },
+  ] as const)("is no search, applied and saved, when the first read ends in $how and $again reads again", async ({ mode, again }) => {
+    // The failure lands between the typing and the erase; the read began 15 s before it.
+    const run = await openStopped(page, 15_000 - BEFORE_THE_ERASE);
+    await run.at(0);
+    await run.type(TYPED);
+    if (mode !== "held") {
+      run.prefs.mode = mode;
+      run.prefs.release();
+    }
+    await run.at(BEFORE_THE_ERASE);
+    await until(preferencesFailed);
+    await run.at(erased);
+    await run.type("");
+    await run.at(erased + 2_000);
+    expect(control(page.searchLabel).value).toBe("");
+
+    run.prefs.mode = "ok";
+    if (again === "Retry") {
+      fireEvent.click(screen.getByRole("button", RETRY));
+    } else {
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+    }
+    await until(preferencesLoaded);
+    await expectAtRestWith(run, erased + 2_000, "");
+    expect(searchesSaved(run)).toEqual([""]);
+  });
+});
+
+describe.each(PAGES)("$name: more than one text before the preferences are read (issue #2273)", (page) => {
+  it.each([
+    { what: "typed and erased twice", last: "" },
+    { what: "typed, erased, and typed anew", last: "again" },
+  ])("a text $what ends as the last one, applied and saved once", async ({ last }) => {
+    const run = await openStopped(page);
+    await run.type(TYPED);
+    await run.at(60);
+    await run.type("");
+    await run.at(120);
+    await run.type("again");
+    if (last === "") {
+      await run.at(180);
+      await run.type("");
+    }
+    await run.at(2_000);
+    await answer(run);
+    await expectAtRestWith(run, 2_000, last);
+    expect(searchesSaved(run)).toEqual([last]);
+  });
+
+  it("another filter changed meanwhile is saved by the read, and the emptied search 300 ms after it", async () => {
+    const [label, value, field] = page.change;
+    const run = await openStopped(page);
+    await run.type(TYPED);
+    await run.at(60);
+    await run.type("");
+    pick(label, value);
+    await run.at(2_000);
+    await answer(run);
+    await run.at(4_000);
+    expect(control(page.searchLabel).value).toBe("");
+    expect(searchOf(run.rows.at(-1))).toBe("");
+    expect(run.prefs.patches.map((body) => body.saved_filters)).toEqual([
+      { [page.prefKey]: { ...page.saved, [field]: value } },
+      { [page.prefKey]: { ...page.saved, [field]: value, search: "" } },
+    ]);
   });
 });
 
