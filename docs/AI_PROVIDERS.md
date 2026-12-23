@@ -136,7 +136,7 @@ Launch vLLM with `--enable-auto-tool-choice --tool-call-parser <parser>` where `
 
 If your vLLM serves HTTPS with a self-signed cert (common on bench deployments), set `AI_TLS_VERIFY=false`.
 
-vLLM quirk (watch for this): under some configurations vLLM returns `finish_reason="stop"` even when tool calls are present. The OpenAI SDK maps that to `stop_reason="end_turn"`, and HERD's agentic loop continues only while `stop_reason == "tool_use"` and tool-use blocks are present (it exits when either is false). So if your vLLM build exhibits this quirk, the tool calls in that turn are not executed and the loop ends early. If AI features behave as though tools never ran, check whether the server is returning `finish_reason="stop"` alongside tool calls and adjust the vLLM tool-call / guided-decoding settings so it reports the tool-call finish reason.
+vLLM quirk: vLLM can return `finish_reason="stop"` for a reply that holds tool calls; it was seen on vLLM 0.35.0 for a named tool choice. HERD reads such a reply as a tool call (`stop_reason="tool_use"`, issue #1983), so the calls run and no vLLM setting is needed for it. A reply cut at the token cap (`finish_reason="length"`) stays cut: the assistant does not run the calls it holds. If AI features behave as though tools never ran, check that vLLM was started with the two flags above and that the reply carries `tool_calls`, not the call written as text.
 
 ### Ollama
 

@@ -1012,7 +1012,10 @@ SCRIPT_RUNS = {
         ),
         ("herd-ai-mock:docs ldap", "according to the manual page LDAP sync"),
         (f"herd-ai-mock:deep 4 {DEVICE}", "get_device ran the nested call"),
-        (f"herd-ai-mock:end-with-call {DEVICE}", None),
+        (
+            f"herd-ai-mock:end-with-call {DEVICE}",
+            "the get_device call of end-with-call was dispatched",
+        ),
         (
             f"herd-ai-mock:path {DEVICE} {TARGET}",
             "the devices are connected; path 1: dev-1 to dev-2",
@@ -1059,7 +1062,8 @@ TOOL_NAMES = [t["name"] for t in ASSISTANT_TOOLS]
 class _Product:
     """The assistant's tool loop as the ai-orchestrator runs it, in one wire format,
     against the mock's own reader, scripts, and writers: a reply under the tool stop
-    reason has each call answered in the next message; a reply that ends the turn is
+    reason has each call answered in the next message, and in the OpenAI form so has a
+    reply holding calls under `stop` (AI-PROV-14); a reply that ends the turn is
     stored with its text only (AI-LOOP-9), or with its calls too when `keep_calls` is
     set, the shape stored before issue #1929; after `cap` tool rounds a closing call
     offers the tools with a tool choice of none (AI-LOOP-3)."""
@@ -1091,8 +1095,9 @@ class _Product:
             message = ai_mock.anthropic_message(conversation, reply, 1)
             return message["stop_reason"], {"role": "assistant", "content": message["content"]}
         choice = ai_mock.openai_completion(conversation, reply, 1)["choices"][0]
-        stop = "tool_use" if choice["finish_reason"] == "tool_calls" else "end_turn"
-        return stop, choice["message"]
+        message = choice["message"]
+        called = choice["finish_reason"] == "tool_calls" or self._calls(message)
+        return "tool_use" if called else "end_turn", message
 
     def _calls(self, message: dict) -> list[tuple[str, str]]:
         if self.wire == "anthropic":
@@ -1166,11 +1171,12 @@ def test_every_assistant_script_has_a_run():
 def test_every_script_leaves_a_history_the_next_turn_replays(wire, script):
     """Each script runs to its end, every request on the way passing the pairing
     check, and a second turn in the same conversation is answered: no existing
-    script makes the stacks' assistant tests meet the new refusal."""
+    script makes the stacks' assistant tests meet the new refusal. The end-with-call
+    reply ends the turn in the Anthropic form only; in the OpenAI form its call runs."""
     question, expected = SCRIPT_RUNS[script]
     product = _Product(wire)
     answer, dispatched = product.turn(question)
-    if expected is None:
+    if (script, wire) == ("end-with-call", "anthropic"):
         assert (answer, dispatched) == (ai_mock.END_WITH_CALL_ANSWER, 0)
     else:
         assert answer == f"herd-ai-mock answer: {expected}"
@@ -1194,9 +1200,14 @@ def test_the_default_answer_and_the_closing_call_replay(wire):
 @pytest.mark.parametrize("wire", WIRES)
 def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wire):
     """The shape issue #1929 fixed: stored with its call, the end-with-call reply makes
-    the next request unpaired, which the mock refuses."""
+    the next request unpaired, which the mock refuses. The reply is stored by hand, since
+    in the OpenAI form the loop would run its call; a conversation stored before the fix
+    can still hold one."""
     product = _Product(wire, keep_calls=True)
-    assert product.turn(f"herd-ai-mock:end-with-call {DEVICE}")[0] == ai_mock.END_WITH_CALL_ANSWER
+    product.messages.append(_user(f"herd-ai-mock:end-with-call {DEVICE}"))
+    _stop, message = product._ask()
+    assert len(product._calls(message)) == 1
+    assert product._store_final(message) == ai_mock.END_WITH_CALL_ANSWER
     with pytest.raises(ai_mock.UnpairedHistory):
         product.turn("What devices are here?")
 
