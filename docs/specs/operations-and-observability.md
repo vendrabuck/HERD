@@ -2999,7 +2999,7 @@ lets a browser reuse a cached `index.html` without asking.
 `docker-compose.ai-mock.yml`, `.github/dependabot.yml`, `docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
 and `stack-down`, `scripts/check_gateway_ports_free.sh`, the service Dockerfiles, `frontend/nginx.conf`, the Makefile's `certs` target with `scripts/make_certs.sh` and
 `infra/traefik/dynamic.yml` (which also holds the security header middlewares), and the unit tests under `tests/unit/` named below; the CI
-backend job (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
+backend shards (`.github/workflows/ci.yml`); `frontend/vite.config.ts` and
 `frontend/tooling/bundleBudget.ts`, which every `npm run build` runs (the CI frontend
 job, the gates' "Building frontend" step, and the frontend image build).
 
@@ -3030,7 +3030,7 @@ job, the gates' "Building frontend" step, and the frontend image build).
   access to NATS and Postgres). \
   Enforced in: `docker-compose.yml` (`4222`) \
   Pinned by: `tests/unit/test_compose_ports.py` (`test_base_compose_publishes_every_port_loopback_only_except_traefik_http_https`)
-- **OPS-GUARD-4.** The CI backend job builds the ai-orchestrator image and fails when the
+- **OPS-GUARD-4.** The CI `backend-guards` job builds the ai-orchestrator image and fails when the
   packages installed in it differ from the locked export's pins for the image's
   environment: each pin's marker is evaluated against the marker environment `pip
   inspect` reports inside the image, and the image must hold, for every package with a
