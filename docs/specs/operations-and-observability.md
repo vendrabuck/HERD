@@ -2710,9 +2710,8 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   and never on a timer, until one succeeds; it then reads them no more for that signed-in
   account, so a later failure cannot replace the values held. A read whose request has
   no answer after 15 s (`PREFERENCES_TIMEOUT_MS`) is given up and is a failed read. From
-  the first failure to the first success one
-  strip under the header, on every page, says `Could not load your saved list settings.`
-  with the reason, `Lists open with the default filters, sorting, and rows per page.
+  the first failure to the first success one strip under the header, on every page, says
+  `Could not load your saved list settings.` with the reason, `Lists open with the default filters, sorting, and rows per page.
   Changes you make now are kept for this visit and saved once your settings load.`, and
   Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
   tried again on a page change is not announced. \
