@@ -15,6 +15,7 @@ from herd_common.device_config import (
     validate_device_config_with_schema,
 )
 from herd_common.field_masking import keys_treated_as_password, password_field_keys
+from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -451,10 +452,6 @@ def extract_password_keys(template_data: dict, context: dict) -> PasswordKeys:
     return PasswordKeys(any_case, (entries[key] for key in treated))
 
 
-class _MalformedInventoryBody(Exception):
-    """A 200 from inventory whose body is not a JSON object."""
-
-
 def _inventory_failure_text(exc: Exception) -> str:
     """HERD-authored text for a failed inventory read (issue #1093).
 
@@ -466,7 +463,7 @@ def _inventory_failure_text(exc: Exception) -> str:
         return f"upstream service answered HTTP {exc.response.status_code}"
     if isinstance(exc, httpx.TransportError):
         return f"upstream service unreachable ({type(exc).__name__})"
-    if isinstance(exc, _MalformedInventoryBody | json.JSONDecodeError):
+    if isinstance(exc, UpstreamBodyUnusable):
         return "upstream service answered with a malformed body"
     return type(exc).__name__
 
@@ -476,7 +473,8 @@ async def _fetch_inventory_internal(path: str, what: str, not_found_detail: str)
 
     404 is relayed as 404 `not_found_detail`; any other failure, a 200 whose body is
     not a JSON object included, is 503 `Failed to fetch <what>: <HERD-authored text>`
-    (fail closed). The full exception text goes to the log message only.
+    (fail closed). The full exception text goes to the log message only; an unusable
+    body's is fixed text with `read_json_body`'s reason, never the body.
     """
     url = f"{settings.inventory_service_url}{path}"
     try:
@@ -489,10 +487,7 @@ async def _fetch_inventory_internal(path: str, what: str, not_found_detail: str)
             if resp.status_code == 404:
                 raise HTTPException(status_code=404, detail=not_found_detail)
             resp.raise_for_status()
-            body = resp.json()
-            if not isinstance(body, dict):
-                raise _MalformedInventoryBody(type(body).__name__)
-            return body
+            return read_json_body(resp, expect=dict)
     except HTTPException:
         raise
     except Exception as exc:

@@ -1785,10 +1785,20 @@ INV-POLL-3); the event in section 6.
   Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_start_health_scheduler_disabled_is_noop`, `test_start_and_stop_health_scheduler_roundtrip`, `test_loop_tick_failure_backs_off`, `test_start_health_scheduler_surfaces_crash`, `test_loop_cancelled_mid_tick_exits`)
 - **OPS-POLL-2.** The registry of devices to poll is read from inventory at most once per
   `HEALTH_POLL_REGISTRY_REFRESH_SECONDS`; no internal token, a transport error, a
-  non-200, or a non-JSON body keeps the previous registry, and a row without a usable id
-  or interval is skipped. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_registry`, `_refresh_registry_if_due`) \
-  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_fetch_registry_no_token_returns_none`, `test_fetch_registry_transport_error_returns_none`, `test_fetch_registry_non_200_returns_none`, `test_fetch_registry_malformed_json_returns_none`, `test_fetch_registry_parses_rows_and_skips_bad_ones`, `test_refresh_registry_skips_when_not_due`, `test_refresh_registry_fetch_failure_leaves_cache`)
+  non-200, or an unusable body keeps the previous registry. A body is unusable when
+  `read_json_body` refuses it (not JSON, nested past the decoder's recursion limit, or
+  not a list) or when it holds rows of which not one is usable, but for the case below:
+  read as an empty registry, it would stop every poll. A row is usable when it has a UUID
+  `device_id` and a JSON integer `resolved_interval_seconds` at or above 30
+  (`MIN_REGISTRY_INTERVAL_SECONDS`, execution's own copy of inventory's floor, INV-POLL-2;
+  a boolean, a string, and a number with a fraction are not integers). An empty list is an
+  honest empty registry, and so is a list whose every row has a UUID and a JSON integer
+  below 30: there is nothing to poll. Every row of a body that is taken but is not usable
+  is skipped, and one warning per refresh gives the number skipped. The
+  log carries the status, the exception class, or `read_json_body`'s reason, never the
+  body (issue #2032). \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_registry`, `_refresh_registry_if_due`, `_usable_registry_row`, `_readable_registry_row`, `MIN_REGISTRY_INTERVAL_SECONDS`) \
+  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_fetch_registry_no_token_returns_none`, `test_fetch_registry_transport_error_returns_none`, `test_fetch_registry_non_200_returns_none`, `test_fetch_registry_malformed_json_returns_none`, `test_fetch_registry_parses_rows_and_skips_bad_ones`, `test_refresh_registry_skips_when_not_due`, `test_refresh_registry_fetch_failure_leaves_cache`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_registry_answer_keeps_the_previous_registry`, `test_an_empty_list_is_an_honest_empty_registry`, `test_rows_all_below_the_floor_are_an_honest_answer_with_nothing_to_poll`, `test_a_row_without_a_usable_id_or_interval_is_skipped`, `test_a_refused_registry_read_logs_the_status_only`); `services/execution/tests/test_health_row_removal.py` (`test_a_registry_answer_with_no_usable_row_puts_off_no_due_row`)
 - **OPS-POLL-3.** A refreshed registry seeds an `UNKNOWN` status row, due now, for every
   device that has none, and leaves existing rows as they are. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_seed_missing_status_rows`) \
@@ -2007,11 +2017,11 @@ check one device now, through the same login, status, and logout sequence a poll
   `GET /device-groups/visible-devices` with the caller's own token and 10 seconds through
   execution's one visibility helper; any other device answers byte for byte as an id
   with no snapshot (OPS-HEALTH-2), so the answer does not tell a hidden polled device
-  from an unknown id. No token, a transport error, a non-200, a body that is not JSON,
-  or a body that is not `{"device_ids": [<str>, ...]}` is 503
+  from an unknown id. No token, a transport error, a non-200, a body `read_json_body`
+  refuses, or a body that is not `{"device_ids": [<UUID string>, ...]}` is 503
   `Could not verify device visibility; nothing was returned. Retry the request.` \
   Enforced in: `services/execution/app/routers/health.py` (`get_device_health`); `services/execution/app/services/device_visibility.py` (`resolve_caller_visibility`, `fetch_visible_device_ids`) \
-  Pinned by: `services/execution/tests/test_health_endpoints.py` (`test_get_health_returns_persisted_row`, `test_get_health_available_to_non_admin`, `test_hidden_polled_device_health_answers_exactly_like_an_unknown_device`, `test_get_health_visible_set_empty_hides_every_snapshot`, `test_get_health_fails_closed_when_visibility_unanswerable`, `test_get_health_non_admin_without_token_fails_closed`, `test_get_health_admin_sees_every_row_without_a_lookup`); `tests/integration/test_execution_device_scope.py` (`test_health_read_of_a_visible_device_answers_under_its_id`, `test_health_read_of_a_hidden_device_answers_like_an_unknown_id`)
+  Pinned by: `services/execution/tests/test_health_endpoints.py` (`test_get_health_returns_persisted_row`, `test_get_health_available_to_non_admin`, `test_hidden_polled_device_health_answers_exactly_like_an_unknown_device`, `test_get_health_visible_set_empty_hides_every_snapshot`, `test_get_health_fails_closed_when_visibility_unanswerable`, `test_get_health_non_admin_without_token_fails_closed`, `test_get_health_admin_sees_every_row_without_a_lookup`); `tests/integration/test_execution_device_scope.py` (`test_health_read_of_a_visible_device_answers_under_its_id`, `test_health_read_of_a_hidden_device_answers_like_an_unknown_id`); `services/execution/tests/test_peer_body_reads.py` (`test_the_visibility_read_fails_closed`)
 - **OPS-HEALTH-2.** A device with no snapshot answers 200 with a synthesized `UNKNOWN`
   record (no poll time, zero failures), never 404. \
   Enforced in: `services/execution/app/routers/health.py` (`get_device_health`) \
@@ -2055,7 +2065,7 @@ check one device now, through the same login, status, and logout sequence a poll
   with `field_data_withheld` true, with 409 `{"error": "device_field_data_withheld",
   "message"}` (CFG-EXEC-17). \
   Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `fetch_template`, `_fetch_inventory_internal`, `_inventory_failure_text`, `_assert_action_permitted`, `device_field_data_withheld`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_configure_capability_gate.py` (`test_assert_action_permitted_raises_409_for_no_driver_regardless_of_action`); `services/execution/tests/test_device_field_data_withheld.py` (`test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_uses_internal_inventory_routes`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_configure_capability_gate.py` (`test_assert_action_permitted_raises_409_for_no_driver_regardless_of_action`); `services/execution/tests/test_device_field_data_withheld.py` (`test_a_route_refuses_a_withheld_device_before_any_run_or_driver`, `test_a_route_drives_the_same_device_when_nothing_is_withheld`); `tests/integration/test_device_check_internal_fetch.py` (`test_device_check_uses_internal_inventory_routes`); `services/execution/tests/test_peer_body_reads.py` (`test_the_on_demand_reads_answer_503_malformed`)
 - **OPS-HEALTH-8.** The check runs `login` first; when the login run is not `SUCCESS` it
   answers 200 with `status` `FAILED`, the login run's id, and the login run's `error`,
   and runs neither `status` nor `logout`. \
@@ -2161,7 +2171,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-6.** `GET /secrets/{secret_id}` answers metadata to an admin or a holder of
   `view` or `manage`; anyone else gets the same 404 `Secret not found` as an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`get_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`, `test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`, `test_an_unusable_grant_answer_is_the_404_of_no_grant`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`, `test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
 - **OPS-SECRET-7.** `GET /secrets/{secret_id}/value` answers `{id, name, data}` in
   plaintext to an admin or a holder of `manage`, and 404 `Secret not found` for an
   unknown id. \

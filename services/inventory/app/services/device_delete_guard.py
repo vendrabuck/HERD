@@ -52,6 +52,13 @@ import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.reservation_names import name_blocking_reservations
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_page_total,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 from app.services.reservation_guard import find_blocking_reservations_for_device
@@ -77,8 +84,10 @@ async def find_cabling_dependents_for_device(device_id: uuid.UUID) -> CablingDep
     """Fork reservation ids and cabling connections that name the device.
 
     Raises HTTPException(503) on a transport error, a missing internal token, a
-    non-200 response, or a body that lacks or mistypes `reservation_ids` (list),
-    `connection_count` (int) or `connection_ids` (list). A cabling build that
+    non-200 response, or a body `read_json_body` refuses or that lacks or mistypes
+    `reservation_ids` or `connection_ids` (lists of UUID strings) or
+    `connection_count` (non-negative int); an unusable body is logged by the fixed
+    reason, never by its text (issue #2032). A cabling build that
     predates #940 omits the last two, which must read as unverifiable and never
     as "not cabled".
     """
@@ -94,7 +103,7 @@ async def find_cabling_dependents_for_device(device_id: uuid.UUID) -> CablingDep
         logger.error(
             "cabling service unreachable while checking device %s for live fork wiring: %s",
             device_id,
-            exc,
+            type(exc).__name__,
         )
         raise _unverifiable() from exc
 
@@ -107,21 +116,22 @@ async def find_cabling_dependents_for_device(device_id: uuid.UUID) -> CablingDep
         raise _unverifiable()
 
     try:
-        body = resp.json()
-        ids = body["reservation_ids"]
-        count = body["connection_count"]
-        conn_ids = body["connection_ids"]
-        if not isinstance(ids, list) or not isinstance(conn_ids, list):
-            raise TypeError("reservation_ids and connection_ids must be lists")
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise TypeError("connection_count must be a non-negative int")
-        return CablingDependents([str(i) for i in ids], count, [str(c) for c in conn_ids])
-    except (ValueError, KeyError, TypeError) as exc:
+        body = read_json_body(resp, expect=dict)
+        ids, conn_ids = body.get("reservation_ids"), body.get("connection_ids")
+        count = body.get("connection_count")
+        if not is_page_total(count):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        for listed in (ids, conn_ids):
+            if not isinstance(listed, list) or not all(is_uuid_text(i) for i in listed):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
         logger.error(
-            "cabling service returned an unparseable fork-by-device body for device %s",
+            "cabling service returned an unusable fork-by-device body for device %s (%s)",
             device_id,
+            exc.reason,
         )
-        raise _unverifiable() from exc
+        raise _unverifiable() from None
+    return CablingDependents(ids, count, conn_ids)
 
 
 async def assert_device_deletable(device_id: uuid.UUID) -> None:
