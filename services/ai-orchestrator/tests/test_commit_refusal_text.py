@@ -163,8 +163,17 @@ async def test_the_id_rule_holds_for_a_validation_list_and_a_message():
 )
 async def test_the_error_of_a_failed_run_is_shown_by_the_same_rule(error, shown):
     resp, _called = await commit(
-        {"push": (200, {"id": "run-1", "status": "FAILED", "error": error})}
+        {
+            "push": (
+                200,
+                {"id": "00000000-0000-4000-8000-000000000001", "status": "FAILED", "error": error},
+            )
+        }
     )
     assert resp.status_code == 200, resp.text
     result = resp.json()["config_results"][0]
-    assert (result["status"], result["error"], result["run_id"]) == ("failed", shown, "run-1")
+    assert (result["status"], result["error"], result["run_id"]) == (
+        "failed",
+        shown,
+        "00000000-0000-4000-8000-000000000001",
+    )

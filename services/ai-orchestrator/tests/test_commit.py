@@ -289,7 +289,7 @@ async def test_commit_with_element_produces_canvas_with_element_and_attachment(a
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(f"{inventory_url}/devices/{DEVICE_A}/ports").respond(
-            200, json=[{"id": "port-1", "name": "eth1"}]
+            200, json=[{"id": "00000000-0000-4000-8000-000000000001", "name": "eth1"}]
         )
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").mock(side_effect=_capture_canvas)
@@ -315,7 +315,7 @@ async def test_commit_with_element_produces_canvas_with_element_and_attachment(a
     assert edge["source"] == device_nodes[0]["id"]
     assert edge["target"] == element_nodes[0]["id"]
     assert edge["data"]["source_port_name"] == "eth1"
-    assert edge["data"]["source_port_id"] == "port-1"
+    assert edge["data"]["source_port_id"] == "00000000-0000-4000-8000-000000000001"
 
 
 async def test_commit_rolls_back_topology_when_canvas_save_fails(async_client):
@@ -1038,7 +1038,9 @@ async def test_commit_port_reads_past_their_deadline_are_503_before_any_write(
     async def _late(request: httpx.Request) -> httpx.Response:
         asked.append(request)
         await asyncio.sleep(slow_seconds)
-        return httpx.Response(200, json=[{"id": "port-1", "name": "eth1"}])
+        return httpx.Response(
+            200, json=[{"id": "00000000-0000-4000-8000-000000000001", "name": "eth1"}]
+        )
 
     started = time.monotonic()
     with respx.mock(assert_all_called=False) as mock:

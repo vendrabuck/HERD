@@ -139,8 +139,8 @@ async def test_build_canvas_attachment_edge_has_device_as_source_with_chosen_por
         edges=[CommitEdge(source_role="fw-a", target_role="mgmt-seg", layer="L2")],
     )
     ports = [
-        {"id": "port-10", "name": "eth10"},
-        {"id": "port-2", "name": "eth2"},
+        {"id": "00000000-0000-4000-8000-000000000010", "name": "eth10"},
+        {"id": "00000000-0000-4000-8000-000000000002", "name": "eth2"},
     ]
     with respx.mock(assert_all_called=True) as mock:
         _ports_route(mock, DEVICE_A, ports)
@@ -157,7 +157,7 @@ async def test_build_canvas_attachment_edge_has_device_as_source_with_chosen_por
     # (which would put "eth10" before "eth2").
     assert edge["data"] == {
         "layer": "L2",
-        "source_port_id": "port-2",
+        "source_port_id": "00000000-0000-4000-8000-000000000002",
         "source_port_name": "eth2",
     }
 
@@ -174,7 +174,10 @@ async def test_build_canvas_two_attachments_from_one_device_get_distinct_ports()
             CommitEdge(source_role="fw-a", target_role="data-seg", layer="L2"),
         ],
     )
-    ports = [{"id": "port-1", "name": "eth1"}, {"id": "port-2", "name": "eth2"}]
+    ports = [
+        {"id": "00000000-0000-4000-8000-000000000001", "name": "eth1"},
+        {"id": "00000000-0000-4000-8000-000000000002", "name": "eth2"},
+    ]
     with respx.mock(assert_all_called=True) as mock:
         route = _ports_route(mock, DEVICE_A, ports)
         async with httpx.AsyncClient() as client:
@@ -298,7 +301,7 @@ def _slow_ports(mock, req: CommitRequest, delay: float, asked: list[str]) -> Non
         async def _answer(request: httpx.Request, device_id: str = device.device_id):
             asked.append(device_id)
             await asyncio.sleep(delay)
-            return httpx.Response(200, json=[{"id": f"port-{device_id}", "name": "eth1"}])
+            return httpx.Response(200, json=[{"id": device_id, "name": "eth1"}])
 
         mock.get(f"{base}/devices/{device.device_id}/ports").mock(side_effect=_answer)
 
@@ -471,14 +474,19 @@ async def test_apply_configs_non_success_status_marks_failed():
     async with httpx.AsyncClient() as client:
         with respx.mock as mock:
             mock.post(f"{EXECUTION_URL}/execute").respond(
-                200, json={"id": "run-1", "status": "FAILURE", "error": "driver refused"}
+                200,
+                json={
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "status": "FAILURE",
+                    "error": "driver refused",
+                },
             )
             results = await _apply_configs(
                 client, {"Authorization": "Bearer t"}, req, "user-1", RESERVATION_ID
             )
     assert results[0].status == "failed"
     assert results[0].error == "driver refused"
-    assert results[0].run_id == "run-1"
+    assert results[0].run_id == "00000000-0000-4000-8000-000000000001"
 
 
 # --- _apply_configs: execution's #870 configure gate reported in plain words ---

@@ -35,6 +35,7 @@ from herd_common.upstream_body import (
     WRONG_FIELD,
     WRONG_TYPE,
     UpstreamBodyUnusable,
+    is_uuid_text,
     read_json_body,
 )
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES
@@ -346,7 +347,7 @@ def _ports_answered(resp: httpx.Response) -> list[dict[str, Any]]:
     for port in ports:
         if not (
             isinstance(port, dict)
-            and isinstance(port.get("id"), str)
+            and is_uuid_text(port.get("id"))
             and isinstance(port.get("name"), str)
         ):
             raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -608,9 +609,9 @@ NO_CONFIG_APPLIED_TEXT = " No device configuration was applied."
 
 
 def _answered_id(resp: httpx.Response) -> str:
-    """The `id` of what a create made, a UUID as text, or UpstreamBodyUnusable."""
+    """The `id` of what a create made (`is_uuid_text`), or UpstreamBodyUnusable."""
     created = read_json_body(resp, expect=dict).get("id")
-    if not isinstance(created, str) or _as_uuid(created) is None:
+    if not is_uuid_text(created):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return created
 
@@ -950,7 +951,7 @@ def _push_result(
         if (
             not isinstance(run_status, str)
             or not isinstance(error, str | None)
-            or not isinstance(run_id, str | None)
+            or not (run_id is None or is_uuid_text(run_id))
         ):
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:

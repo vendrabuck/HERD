@@ -37,7 +37,7 @@ STEPS: dict[str, tuple[str, str, int, Any]] = {
         "GET",
         f"{_INVENTORY}/devices/{DEVICE_A}/ports",
         200,
-        [{"id": "p-1", "name": "eth1"}],
+        [{"id": "00000000-0000-4000-8000-000000000001", "name": "eth1"}],
     ),
     "create": ("POST", f"{_CABLING}/topologies", 201, {"id": TOPOLOGY_ID}),
     "save": ("PUT", f"{_CABLING}/topologies/{TOPOLOGY_ID}", 200, {}),

@@ -42,9 +42,16 @@ BAD_PORTS = {
     **UNUSABLE,
     "an object": (lambda: {"items": []}, "wrong_type"),
     "a port that is not an object": (lambda: ["eth1"], "wrong_field"),
-    "a port with no name": (lambda: [{"id": "p-1"}], "wrong_field"),
-    "a port whose name is not text": (lambda: [{"id": "p-1", "name": 7}], "wrong_field"),
+    "a port with no name": (
+        lambda: [{"id": "00000000-0000-4000-8000-000000000001"}],
+        "wrong_field",
+    ),
+    "a port whose name is not text": (
+        lambda: [{"id": "00000000-0000-4000-8000-000000000001", "name": 7}],
+        "wrong_field",
+    ),
     "a port with no id": (lambda: [{"name": "eth1"}], "wrong_field"),
+    "a port whose id is not one": (lambda: [{"id": "p-1", "name": "eth1"}], "wrong_field"),
 }
 
 
@@ -67,7 +74,10 @@ async def test_a_port_list_it_cannot_use_fails_the_commit_before_any_write(caplo
 
 async def test_a_port_named_with_a_superscript_digit_is_still_ordered():
     """`"\u00b2".isdigit()` is true and `int("\u00b2")` raises: the sort reads decimal digits."""
-    ports = [{"id": "p-1", "name": "\u00b2"}, {"id": "p-2", "name": "1"}]
+    ports = [
+        {"id": "00000000-0000-4000-8000-000000000001", "name": "\u00b2"},
+        {"id": "00000000-0000-4000-8000-000000000002", "name": "1"},
+    ]
     resp, _called = await commit({"ports": (200, ports)})
     assert resp.status_code == 200, resp.text
 
@@ -236,6 +246,7 @@ BAD_RUNS = {
         "wrong_field",
     ),
     "a run id that is not text": (lambda: {"id": 7, "status": "SUCCESS"}, "wrong_field"),
+    "a run id that is not one": (lambda: {"id": "x", "status": "SUCCESS"}, "wrong_field"),
 }
 
 

@@ -1177,7 +1177,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   `Failed to fetch ports for <role>: inventory answered HTTP <status>` and a transport
   error 503 `Failed to fetch ports for <role>`, before any topology is created, naming the
   device by its proposal role, never its id (issue #2152), with no upstream text. A 200
-  whose body is not a list of objects each with a text `id` and `name` answers 503
+  whose body is not a list of objects each with an id and a text `name` answers 503
   `Failed to fetch ports for <role>: inventory's answer could not be read`, before any
   topology is created too, since inventory did not say the device has no ports (issue
   #2220). The lookups, one per device that attaches to an element, run one after
@@ -1300,7 +1300,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
 - **AI-COMMIT-17.** A 2xx push counts as `success` only when its body's `status` is
   `SUCCESS`; another status counts as `failed`, with the run's `error` shown as
   AI-COMMIT-21 shows a sentence. A body that is not a JSON object, or one whose `status` is
-  not text or whose `error` or `id` is neither text nor null or absent, says nothing of the
+  not text, whose `error` is neither text nor null or absent, or whose `id` is neither a
+  UUID nor null or absent, says nothing of the
   outcome and counts as `failed`, with no run id and the error `not confirmed: execution's
   answer could not be read, and the configure may have been applied; check the device`; one
   warning `ai_commit_config_push_answer_unreadable` logs the device id, the status, and the
