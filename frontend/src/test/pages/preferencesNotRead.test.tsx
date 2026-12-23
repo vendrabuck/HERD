@@ -460,6 +460,8 @@ async function openStopped(page: FilterPage, lead = 0): Promise<StoppedRun> {
   const client = open(page);
   await until(() => prefs.reads === 1 && rows.length > 0 && client.isFetching() === 0);
   let now = -lead;
+  /** The last text the person put in the box; null before the first. */
+  let typed: string | null = null;
   const run: StoppedRun = {
     page,
     prefs,
@@ -468,10 +470,12 @@ async function openStopped(page: FilterPage, lead = 0): Promise<StoppedRun> {
       await act(async () => void (await vi.advanceTimersByTimeAsync(ms - now)));
       now = ms;
       await until(() => client.isFetching() === 0);
+      if (typed !== null) expect(control(page.searchLabel).value).toBe(typed);
       expectRowsLiveOnlyWhenTheyAnswerTheBox(run);
       if (!preferencesLoaded()) expect(prefs.patches).toEqual([]);
     },
     type: async (text) => {
+      typed = text;
       fireEvent.change(control(page.searchLabel), { target: { value: text } });
       await run.at(now);
     },
@@ -577,6 +581,24 @@ describe.each(ERASES)("$name: a search erased $erased ms after it was typed (iss
     }
     await until(preferencesLoaded);
     await expectAtRestWith(run, erased + 2_000, "");
+    expect(searchesSaved(run)).toEqual([""]);
+  });
+});
+
+describe.each(PAGES)("$name: a search typed after the first read failed (issue #2273)", (page) => {
+  it("and erased before it applied is no search, applied and saved, once Retry reads", async () => {
+    const run = await openStopped(page);
+    run.prefs.mode = "failed";
+    run.prefs.release();
+    await until(preferencesFailed);
+    await run.type(TYPED);
+    await run.at(60);
+    await run.type("");
+    await run.at(2_000);
+    run.prefs.mode = "ok";
+    fireEvent.click(screen.getByRole("button", RETRY));
+    await until(preferencesLoaded);
+    await expectAtRestWith(run, 2_000, "");
     expect(searchesSaved(run)).toEqual([""]);
   });
 });

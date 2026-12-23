@@ -330,8 +330,8 @@ def test_a_search_erased_after_a_failed_preferences_read_stays_erased(pw_page):
     The emptied box is a choice: once Retry reads the saved filters, the box stays
     empty, the list is asked for with the other saved filter and no search, and the
     empty search is saved over the saved one. The text is erased at once, so on a
-    normal host within the 300 ms before it applies; an erase that comes later must
-    end the same way.
+    normal host within the 300 ms before it applies; an erase that comes later saves
+    `x` first and ends the same way.
     """
     pw_login(pw_page)
     saved = {"search": f"e2e-2273-{uuid.uuid4().hex[:10]}", "topology_type": "CLOUD"}
@@ -391,7 +391,7 @@ def test_a_search_erased_after_a_failed_preferences_read_stays_erased(pw_page):
         expect(search).to_have_value("")
         assert _read_inventory_pref(pw_page) == emptied
         sent = [json.loads(r.post_data or "{}")["saved_filters"].get("inventory") for r in patches]
-        assert sent == [emptied]
+        assert sent in ([emptied], [{**saved, "search": "x"}, emptied])
     finally:
         # The restore below must be the last preference write: refuse the page's own.
         pw_refuse_preference_writes(pw_page)
