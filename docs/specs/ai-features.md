@@ -466,7 +466,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   the planner cannot know when the user will commit. Its cost is the other way: a window starting between
   the grace and the grace plus the margin is offered only `AVAILABLE` devices, never a
   `RESERVED` one that a quick commit could have booked. A device that is `OFFLINE` or
-  `MAINTENANCE` now, or has any other status, is never offered. The count is how many of those reservations'
+  `MAINTENANCE` now, or has any other status, is never offered; a `status` that is neither
+  a string nor null makes the answer unreadable like AI-GEN-3's (issue #2032). The count is how many of those reservations'
   `POST /availability` (RES-AVAIL-2) answers `free`, asked with the caller's JWT in
   requests of at most 200 ids (`AVAILABILITY_CHUNK`) carrying the window's two UTC
   instants and no `exclude_reservation_id`, so a device is counted only when a create
@@ -2066,8 +2067,8 @@ a driver.
   transport error, any non-200, or a report that cannot be used answers 503
   `Recipe validator is unreachable` and stores no draft. A report is usable when it is a
   JSON object `read_json_body` accepts with a boolean `valid`, whose `structural`,
-  `policy`, and `dry_run`, where given, are objects whose `errors` or `methods` are lists,
-  each method an object (issue #2032). The log carries the status, the exception class, or
+  `policy`, and `dry_run`, where given, are objects whose `errors` or `methods`, where
+  given, are lists (a null one is not), each method an object (issue #2032). The log carries the status, the exception class, or
   the fixed reason, never execution's text. The validator's checks are `device-configuration.md`. \
   Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`validate_with_execution`, `RECIPE_VALIDATOR_UNREACHABLE_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_validate_posts_with_internal_token`, `test_validate_unreachable_raises_503_pinned`, `test_validate_non_200_raises_503_pinned`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_validator_unreachable_maps_to_503`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_report_is_the_validators_503`, `test_a_refused_validation_logs_the_status_only`, `test_a_report_with_null_or_absent_sections_is_used`)

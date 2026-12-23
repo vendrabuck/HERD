@@ -282,11 +282,9 @@ def plans_as_start_now(window: GenerateWindow, now: datetime) -> bool:
 
 
 def offered_for_window(device: dict[str, Any], start_now: bool) -> bool:
-    """Whether a listed device's status now lets it be offered for the window; a status
-    that is not a string never does."""
+    """Whether a listed device's status now lets it be offered for the window."""
     allowed = START_NOW_STATUSES if start_now else WINDOW_STATUSES
-    status = device.get("status")
-    return isinstance(status, str) and status in allowed
+    return device.get("status") in allowed
 
 
 async def _free_devices_of_template(
@@ -302,7 +300,8 @@ async def _free_devices_of_template(
     One `GET /devices` of up to WINDOW_SCAN_LIMIT `dut_only` devices with the caller's
     JWT, filtered by status (`offered_for_window`), then reservations' availability in
     chunks of AVAILABILITY_CHUNK; only devices answered free for the whole window are
-    kept. With `want`, stops asking once that many are found and returns that many.
+    kept. With `want`, stops asking once that many are found and returns that many. A
+    `status` that is neither a string nor null makes the list unusable (issue #2032).
     """
     base = settings.inventory_service_url.rstrip("/")
     resp = await client.get(
@@ -311,7 +310,10 @@ async def _free_devices_of_template(
         headers=headers,
     )
     resp.raise_for_status()
-    offered = [d for d in _items(resp) if offered_for_window(d, start_now)]
+    listed = _items(resp)
+    if not all(isinstance(d.get("status"), str | None) for d in listed):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    offered = [d for d in listed if offered_for_window(d, start_now)]
     free: list[dict[str, Any]] = []
     for start in range(0, len(offered), AVAILABILITY_CHUNK):
         chunk = offered[start : start + AVAILABILITY_CHUNK]

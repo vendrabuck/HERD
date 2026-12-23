@@ -1138,11 +1138,12 @@ async def test_fetch_secret_value_extracts_data_field_on_200():
 
 
 @pytest.mark.asyncio
-async def test_fetch_secret_value_non_dict_body_yields_empty_dict():
-    """A malformed 200 body (not a dict) must not raise: it degrades to an empty
-    secret-value mapping rather than crashing the config-build path."""
+async def test_fetch_secret_value_non_dict_body_raises_transient():
+    """A 200 whose body is not an object is no answer about the secret: the message is
+    NAKed, as for the hypervisor read (DYN-CREATE-10, issue #2032)."""
     with _patch_httpx_get(status_code=200, json_body=["not", "a", "dict"]):
-        assert await _fetch_secret_value("sec-1") == {}
+        with pytest.raises(TransientUpstreamError):
+            await _fetch_secret_value("sec-1")
 
 
 # --- dedupe key switch: payload event_id over stream:sequence (issue #21) ---

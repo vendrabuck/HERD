@@ -64,7 +64,6 @@ from herd_common.outbox import enqueue_event
 from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
-    is_page_total,
     is_uuid_text,
     read_json_body,
 )
@@ -181,11 +180,13 @@ async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | N
     Returns None on any failure so callers can leave the existing cache
     in place. Closed-default beats wiping the registry on a transient
     inventory blip. A body `read_json_body` refuses, or that is not a list, is such a
-    failure, and so is a list that holds rows but not one usable row: read as an empty
-    registry, it would stop every poll (issue #2032). An empty list is an honest empty
-    registry. Of a list with a usable row, each row that is not an object with a UUID
-    `device_id` and a JSON integer `resolved_interval_seconds` at or above
-    MIN_REGISTRY_INTERVAL_SECONDS is skipped. No log line holds anything the answer held.
+    failure, and so is a list of rows of which not one is usable, unless each is readable
+    and only its interval is below the floor: read as an empty registry, it would stop
+    every poll (issue #2032). An empty list, and a list of readable rows below the floor,
+    is an honest answer with nothing to poll. A row is usable when it is an object with a
+    UUID `device_id` and a JSON integer `resolved_interval_seconds` at or above
+    MIN_REGISTRY_INTERVAL_SECONDS; every other row of an answer that is taken is skipped
+    and counted in one warning. No log line holds anything the answer held.
     """
     if not settings.internal_api_token:
         logger.warning("health scheduler: INTERNAL_API_TOKEN unset; cannot fetch registry")
@@ -203,7 +204,7 @@ async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | N
     try:
         rows = read_json_body(resp, expect=list)
         usable = [row for row in rows if _usable_registry_row(row)]
-        if rows and not usable:
+        if not usable and not all(_readable_registry_row(row) for row in rows):
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
         logger.warning("health scheduler: registry answer unusable (%s)", exc.reason)
@@ -217,12 +218,19 @@ async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | N
     return {uuid.UUID(row["device_id"]): row["resolved_interval_seconds"] for row in usable}
 
 
-def _usable_registry_row(row: object) -> bool:
+def _readable_registry_row(row: object) -> bool:
+    """A UUID `device_id` and a JSON integer interval, whatever the integer's size."""
     if not isinstance(row, dict) or not is_uuid_text(row.get("device_id")):
         return False
     interval = row.get("resolved_interval_seconds")
-    # `is_page_total`: a JSON integer that is not a boolean, at or above 0.
-    return is_page_total(interval) and interval >= MIN_REGISTRY_INTERVAL_SECONDS
+    return isinstance(interval, int) and not isinstance(interval, bool)
+
+
+def _usable_registry_row(row: object) -> bool:
+    return (
+        _readable_registry_row(row)
+        and row["resolved_interval_seconds"] >= MIN_REGISTRY_INTERVAL_SECONDS
+    )
 
 
 async def _refresh_registry_if_due(

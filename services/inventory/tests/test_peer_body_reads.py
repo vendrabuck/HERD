@@ -9,6 +9,7 @@ holds MARKER, and no answer or log line may hold it.
 
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -18,11 +19,18 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
+from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.routers import apply_jobs
-from app.services import apply_outcome, apply_scheduler, device_visibility, published_schema
+from app.services import (
+    apply_outcome,
+    apply_scheduler,
+    device_visibility,
+    manage_guard,
+    published_schema,
+)
 from app.services.device_delete_guard import UNVERIFIABLE_DETAIL
 from app.services.port_cabling_guard import PORT_UNVERIFIABLE_DETAIL
 from fastapi import HTTPException
@@ -88,7 +96,8 @@ def peers(monkeypatch):
 
 @pytest.fixture
 async def lab(peers):
-    """A device with one port and one config version behind the real routes."""
+    """A device with one port, one config version, and one finished dry run of it behind
+    the real routes."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
@@ -111,6 +120,16 @@ async def lab(peers):
             created_by=uuid.UUID(A),
         )
         db.add_all([port, version])
+        await db.flush()
+        job = DeviceConfigApplyJob(
+            device_id=device.id,
+            version_id=version.id,
+            scheduled_for=datetime.now(timezone.utc),
+            dry_run=True,
+            status="success",
+            created_by=uuid.UUID(A),
+        )
+        db.add(job)
         await db.commit()
 
     async def _db():
@@ -124,7 +143,9 @@ async def lab(peers):
         "role": "admin",
     }
     async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
-        yield SimpleNamespace(client=client, device=device.id, port=port.id, version=version.id)
+        yield SimpleNamespace(
+            client=client, device=device.id, port=port.id, version=version.id, job=job.id
+        )
     app.dependency_overrides.clear()
     await engine.dispose()
 
@@ -254,8 +275,7 @@ BAD_STATUS_READS = _with_fields(
 async def test_scheduling_and_firing_fail_closed_on_an_unusable_status_body(
     peers, caplog, body, reason
 ):
-    """The schedule answers its 503; the fire-time gate says not active: a string such as
-    `"false"` was truthy and fired the job."""
+    """The schedule answers its 503; the fire-time gate says not active."""
     peers["/internal/"] = body
     with pytest.raises(HTTPException) as failed:
         await apply_jobs._validate_reservation_for_job(
@@ -347,3 +367,66 @@ async def test_an_unusable_held_devices_answer_grants_nothing(peers, caplog, bod
     assert (record.action, record.reason) == ("instance_device_grant_unavailable", "body")
     assert f"({reason})" in record.getMessage()
     _no_leak(caplog)
+
+
+# --- the flag reads of herd_common.acl (CFG-AUTH-4) -------------------------------------
+
+BAD_FLAGS = _with_fields(
+    NOT_AN_OBJECT,
+    {},
+    *({"allowed": v, "owns_active": v} for v in (None, "true", "false", 1, 0, [True])),
+)
+MANAGE_REFUSED = "manage permission required on this device (or active reservation ownership)"
+
+
+def _config_writes(lab) -> dict:
+    """Each config write that asks for the caller's grant: (path, body, its 403)."""
+    versions = f"/devices/{lab.device}/config-versions"
+    at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    return {
+        "create": (versions, {"config": {}}, MANAGE_REFUSED),
+        "restore": (f"{versions}/{lab.version}/restore", {}, MANAGE_REFUSED),
+        "apply": (
+            f"{versions}/{lab.version}/apply",
+            None,
+            manage_guard.IMMEDIATE_APPLY_FORBIDDEN_DETAIL,
+        ),
+        "schedule": (f"{versions}/{lab.version}/schedule", {"scheduled_for": at}, MANAGE_REFUSED),
+        "confirm": (f"/apply-jobs/{lab.job}/confirm", None, MANAGE_REFUSED),
+    }
+
+
+def _answer_flags(peers, body: bytes) -> None:
+    peers.update({"/check": body, "/internal/active": body})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,_reason", BAD_FLAGS)
+async def test_every_config_write_answers_its_403_on_an_unusable_flag_answer(
+    lab, peers, body, _reason
+):
+    """Through the real routes, as when acl and reservations cannot be reached."""
+    app.dependency_overrides[get_current_user_payload] = lambda: {"sub": B, "role": "user"}
+    _answer_flags(peers, body)
+    for path, sent, detail in _config_writes(lab).values():
+        resp = await lab.client.post(path, json=sent, headers={"Authorization": "Bearer t"})
+        assert (resp.status_code, resp.json()) == (403, {"detail": detail}), path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,_reason", BAD_FLAGS)
+async def test_a_due_jobs_creator_check_says_no_on_an_unusable_flag_answer(peers, body, _reason):
+    """`fire_job` then skips the job with CREATOR_UNAUTHORIZED_ERROR."""
+    _answer_flags(peers, body)
+    job = SimpleNamespace(created_by=uuid.UUID(A), device_id=uuid.UUID(B))
+    assert await apply_scheduler._creator_still_authorized(job) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False])
+async def test_a_json_boolean_decides_each_grant_check(peers, flag):
+    _answer_flags(peers, json.dumps({"allowed": flag, "owns_active": flag}).encode())
+    job = SimpleNamespace(created_by=uuid.UUID(A), device_id=uuid.UUID(B))
+    assert await apply_scheduler._creator_still_authorized(job) is flag
+    for check in (manage_guard._user_can_manage_device, manage_guard._user_has_explicit_manage):
+        assert await check(A, uuid.UUID(B), "Bearer t") is flag

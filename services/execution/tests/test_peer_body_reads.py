@@ -104,11 +104,27 @@ async def _verify(client):
     return await _verify_reservation_event(event, client)
 
 
+# One id in the spellings `uuid.UUID` reads and no HERD service sends.
+LETTERED = uuid.UUID("abcdef00-0000-4000-8000-00000000000a")
+RESPELLED = [str(LETTERED).upper(), LETTERED.hex, LETTERED.urn, f"{{{LETTERED}}}"]
+
 # site: (call, status, wrong-field bodies)
 TRANSIENT_SITES = {
     "device": (lambda c: upstream._fetch_device(A, c), 200, []),
     "template": (lambda c: upstream._fetch_template(A, c), 200, []),
     "hypervisor": (lambda c: upstream._fetch_hypervisor(A, c), 200, []),
+    "secret": (
+        lambda c: upstream._fetch_secret_value(A, c),
+        200,
+        [
+            {},
+            {"data": None},
+            {"data": [MARKER]},
+            {"data": MARKER},
+            {"data": {"username": MARKER, "port": 22}},
+            {"data": {"username": None}},
+        ],
+    ),
     "latest_config": (
         lambda c: upstream._fetch_latest_config(A, c),
         200,
@@ -125,6 +141,8 @@ TRANSIENT_SITES = {
             _fork(connections=[{**WIRE, "layer": 1}]),
             _fork(connections=[{**WIRE, "device_a_id": 5}]),
             _fork(connections=[{**WIRE, "device_b_id": MARKER}]),
+            *(_fork(connections=[{**WIRE, "device_a_id": odd}]) for odd in RESPELLED),
+            *(_fork(connections=[{**WIRE, "device_b_id": odd}]) for odd in RESPELLED),
             _fork(connections=[{**WIRE, "port_a": None}]),
             _fork(connections=[{**WIRE, "port_b": 7}]),
             _fork(connections=[WIRE, {k: v for k, v in WIRE.items() if k != "port_b"}]),
@@ -132,6 +150,7 @@ TRANSIENT_SITES = {
             _fork(l3_routes=False),
             _fork(l3_routes=[MARKER]),
             _fork(l3_routes=[{**ROUTE, "device_id": None}]),
+            *(_fork(l3_routes=[{**ROUTE, "device_id": odd}]) for odd in RESPELLED),
             _fork(l3_routes=[{**ROUTE, "destination": 5}]),
             _fork(l3_routes=[{**ROUTE, "interface": None}]),
         ],
@@ -187,21 +206,6 @@ async def test_a_usable_fork_is_read_as_before(peer):
     for body in (_fork(l3_routes=None), {"connections": []}):
         peer["body"] = json.dumps(body).encode()
         assert (await upstream._fetch_fork_intended_wires(A)).l3_routes == {}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body,reason",
-    list({**NOT_AN_OBJECT, **_fields({"data": None}, {"data": [MARKER]})}.values()),
-)
-async def test_an_unusable_secret_reads_as_no_keys_with_a_warning(peer, caplog, body, reason):
-    """The written rule of dynamic-resources.md section 10: this one read does not nack."""
-    peer["body"] = body
-    assert await upstream._fetch_secret_value(A) == {}
-    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
-        f"recipe credential read as no keys: unusable body ({reason})"
-    ]
-    _no_leak(caplog)
 
 
 @pytest.mark.asyncio
@@ -292,9 +296,6 @@ BAD_ROWS = {
     "string": _row("60"),
     "fraction": _row(60.9),
     "whole_float": _row(60.0),
-    "negative": _row(-60),
-    "zero": _row(0),
-    "below_the_floor": _row(29),
     "null": _row(None),
     "no_interval": {"device_id": A},
     "no_id": {"resolved_interval_seconds": 60},
@@ -303,6 +304,8 @@ BAD_ROWS = {
     "not_an_object": MARKER,
     "a_list": [A, 60],
 }
+# Readable rows with nothing to poll: only the interval is below the floor.
+LOW_ROWS = {"below_the_floor": _row(29), "zero": _row(0), "negative": _row(-60)}
 
 
 @pytest.fixture
@@ -340,14 +343,19 @@ async def refresh(peer, monkeypatch):
     list(
         {
             **NOT_A_LIST,
-            **_fields(*([row] for row in BAD_ROWS.values()), list(BAD_ROWS.values())),
+            **_fields(
+                *([row] for row in BAD_ROWS.values()),
+                list(BAD_ROWS.values()),
+                [LOW_ROWS["below_the_floor"], BAD_ROWS["string"]],
+            ),
         }.values()
     ),
 )
 async def test_an_unusable_registry_answer_keeps_the_previous_registry(
     refresh, caplog, body, reason
 ):
-    """Rows of which not one is usable are an unusable answer, not an empty registry."""
+    """Rows of which not one is usable are an unusable answer, not an empty registry,
+    unless each is readable and only its interval is below the floor (the next test)."""
     registry, seeded = await refresh(body)
     assert registry == refresh.previous
     assert seeded == []
@@ -368,11 +376,31 @@ async def test_an_empty_list_is_an_honest_empty_registry(refresh, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", list(BAD_ROWS))
+@pytest.mark.parametrize(
+    "rows", [*([row] for row in LOW_ROWS.values()), list(LOW_ROWS.values())], ids=len
+)
+async def test_rows_all_below_the_floor_are_an_honest_answer_with_nothing_to_poll(
+    refresh, caplog, rows
+):
+    """One skip count per refresh, as for a registry with some usable rows, and the
+    refresh time is set, so inventory is not asked again on every tick."""
+    registry, _ = await refresh(json.dumps(rows).encode())
+    assert registry == {}
+    assert health_scheduler._registry_last_refresh is not None
+    n = len(rows)
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        f"health scheduler: skipped {n} of {n} registry rows without a usable id or interval"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [*BAD_ROWS, *LOW_ROWS])
 async def test_a_row_without_a_usable_id_or_interval_is_skipped(refresh, caplog, bad):
     floor = health_scheduler.MIN_REGISTRY_INTERVAL_SECONDS
     good = str(uuid.UUID(int=3))
-    registry, _ = await refresh(json.dumps([BAD_ROWS[bad], _row(floor, good)]).encode())
+    registry, _ = await refresh(
+        json.dumps([{**BAD_ROWS, **LOW_ROWS}[bad], _row(floor, good)]).encode()
+    )
     assert registry == {uuid.UUID(good): floor}
     assert "skipped 1 of 2 registry rows" in caplog.text
     _no_leak(caplog)
@@ -385,3 +413,29 @@ async def test_a_refused_registry_read_logs_the_status_only(refresh, peer, caplo
     assert registry == refresh.previous
     assert "registry fetch answered 502" in caplog.text
     _no_leak(caplog)
+
+
+# --- the flag reads of herd_common.acl (CFG-EXEC-1) -------------------------------------
+
+BAD_FLAGS = [{}, *({"allowed": v} for v in (None, "true", "false", 1, 0, [True]))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,_reason", list({**NOT_AN_OBJECT, **_fields(*BAD_FLAGS)}.values()))
+async def test_an_unusable_flag_answer_is_no_grant_for_a_manual_configure(peer, body, _reason):
+    """The answer of an unreachable acl: 403, before any other read."""
+    peer["body"] = body
+    request = executions.ManualExecuteRequest(device_id=A, action="configure", user_id=B)
+    with pytest.raises(HTTPException) as failed:
+        await executions.manual_execute(request, {"role": "user", "sub": B}, "Bearer t", None)
+    assert (failed.value.status_code, failed.value.detail) == (
+        403,
+        "Admin access or device manage grant required",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False])
+async def test_a_json_boolean_decides_the_manual_configure_grant(peer, flag):
+    peer["body"] = json.dumps({"allowed": flag}).encode()
+    assert await executions._user_has_acl_manage(B, uuid.UUID(A), "Bearer t") is flag

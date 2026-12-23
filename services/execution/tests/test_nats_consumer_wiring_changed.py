@@ -1355,6 +1355,43 @@ async def test_fork_fetch_403_naks_heal_and_preserves_wiring():
     assert await _last_applied() == 0, "the version must not stamp, so the heal re-stages"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("respell", [str.upper, lambda i: uuid.UUID(i).hex, lambda i: f"{{{i}}}"])
+async def test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call(respell):
+    """An answer equal to the live state but for the spelling of its ids is refused as
+    unusable (issue #2032): the reconcile compares ids as text. The same answer in the
+    canonical spelling is taken, finds nothing to change, and stamps the version."""
+    ids = ("device_a_id", "device_b_id")
+    respelled = [{**hop, **{key: respell(hop[key]) for key in ids}} for hop in PAIR_12]
+    await _seed_state(last_applied=0)
+    await _seed_active("0/0/1", "0/0/2")
+    execute_fn, calls = _sandbox_recorder()
+
+    async def heal(connections):
+        reader = StubUpstreamReader(
+            devices=_device_lookup(),
+            templates=always(TEMPLATE_DATA),
+            protected_ports=always(frozenset()),
+            client=_StubClient(200, {"connections": connections, "l3_routes": []}),
+        )
+        load, sandbox = _patches(execute_fn)
+        with load, sandbox:
+            await handle_reservation_event(
+                _event(5, released=None, built=None), _db_session_factory(), reader=reader
+            )
+
+    with pytest.raises(TransientUpstreamError, match="wrong_field"):
+        await heal(respelled)
+    assert calls == []
+    assert [(r.port_a, r.port_b) for r in await _assignments("ACTIVE")] == [("0/0/1", "0/0/2")]
+    assert await _last_applied() == 0
+
+    await heal(PAIR_12)
+    assert calls == []
+    assert [(r.port_a, r.port_b) for r in await _assignments("ACTIVE")] == [("0/0/1", "0/0/2")]
+    assert await _last_applied() == 5
+
+
 # --- Stale-intent settlement in the full reconcile (issue #491) ---------------
 
 

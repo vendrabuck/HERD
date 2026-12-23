@@ -25,7 +25,6 @@ refuses a patch on a module that only re-exports the name.
 import asyncio
 import contextlib
 import copy
-import logging
 import uuid
 
 import httpx
@@ -38,8 +37,6 @@ from herd_common.upstream_body import (
 
 from app.config import settings
 from app.services.protected_ports import ProtectedPorts
-
-logger = logging.getLogger(__name__)
 
 
 class TransientUpstreamError(RuntimeError):
@@ -428,10 +425,9 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
     service answers for a wrong internal token (_raise_if_token_refused), so the
     message NAKs and retries; any other non-200 below 500 (a genuine 404)
     returns None (a permanent config error to the create flow,
-    `recipe_config_missing` to teardown). A 200 whose body is not a JSON object, or whose
-    `data` is not one, reads as no keys, by the rule of `docs/specs/dynamic-resources.md`
-    (section 10, the secrets row), with one warning naming the fixed reason; never
-    "symmetrize" it with the reads above without changing that rule.
+    `recipe_config_missing` to teardown). A 200 whose body is not a JSON object with an
+    object `data` whose values are all strings raises TransientUpstreamError too (issue
+    #2032); only an empty `data` object is "no keys".
     """
     url = f"{settings.secrets_service_url}/internal/secrets/{secret_id}/value"
     async with _client_ctx(client) as c:
@@ -445,14 +441,9 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
         _raise_if_token_refused(resp, what=f"fetch secret {secret_id}")
         if resp.status_code != 200:
             return None
-        try:
-            data = read_json_body(resp, expect=dict).get("data", {})
-            if not isinstance(data, dict):
-                raise UpstreamBodyUnusable(WRONG_FIELD)
-        except UpstreamBodyUnusable as exc:
-            # No id here: CodeQL reads the id's name as the credential itself.
-            logger.warning("recipe credential read as no keys: unusable body (%s)", exc.reason)
-            return {}
+        data = _object_body(resp, what=f"fetch secret {secret_id}").get("data")
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            raise TransientUpstreamError(_malformed(f"fetch secret {secret_id}", WRONG_FIELD))
         return data
 
 

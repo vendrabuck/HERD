@@ -365,10 +365,15 @@ goes live.
   with `recipe_config_missing` for a token refusal. On the template read every other
   non-404 non-200 (a 409, a 422) and a 200 whose body is not a JSON object raise it too
   (#1203), and so does a 200 to the hypervisor read whose body is not one (#2032), while the hypervisor and secret reads still treat any other non-200 below
-  500 as missing (DYN-CREATE-9). A 200 to the secret read whose body, or whose `data`, is
-  not a JSON object reads as no keys, with one warning naming the fixed reason. \
+  500 as missing (DYN-CREATE-9). A 200 to the secret read raises it as well unless its
+  body is a JSON object whose `data` is an object of strings (#2032): a body that is not
+  JSON, is nested past the decoder's recursion limit, or is not an object, a `data` that
+  is missing or not an object, and a value that is not a string are one outcome, no recipe
+  call and the event nacked. An empty `data` object is the only answer that means no keys.
+  The error text names the read and `read_json_body`'s fixed reason (`fetch secret <id>:
+  upstream answered with a malformed body (<reason>)`), never the body. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_template`, `_inventory_record_or_none`, `_fetch_hypervisor`, `_fetch_secret_value`, `_raise_if_token_refused`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_transient_5xx_naks`, `test_fetch_hypervisor_5xx_raises_transient`, `test_fetch_secret_value_5xx_raises_transient`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_config_read_auth_error_naks_then_redelivery_creates`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_raises_transient_on_every_other_status`, `test_sibling_read_raises_transient_on_a_token_refusal`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_an_unusable_secret_reads_as_no_keys_with_a_warning`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_transient_5xx_naks`, `test_fetch_hypervisor_5xx_raises_transient`, `test_fetch_secret_value_5xx_raises_transient`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_config_read_auth_error_naks_then_redelivery_creates`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_with_an_unusable_secret_body_naks_then_redelivery_creates`, `test_an_empty_secret_is_an_answer_with_no_keys`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_raises_transient_on_every_other_status`, `test_sibling_read_raises_transient_on_a_token_refusal`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **DYN-CREATE-11.** The `CREATING` row is written before the recipe package is loaded
   and before any recipe call, so every later failure leaves a row for teardown. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
@@ -860,12 +865,13 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_run_recipe_step`) \
   Pinned by: none
 - **DYN-DESTROY-17.** A 5xx or transport error, or a 401 or 403 (an
-  `INTERNAL_API_TOKEN` rotation), reading the row's template, hypervisor, or secret
+  `INTERNAL_API_TOKEN` rotation), or a 200 whose body DYN-CREATE-10 does not take,
+  reading the row's template, hypervisor, or secret
   during teardown raises `TransientUpstreamError` the same way, before any recipe call
   and with the row unchanged, so the terminal event is nacked and the redelivery
-  destroys the instance (#1203 for the template, #1216 for the hypervisor and secret). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_teardown_attempt`); `services/execution/app/services/wiring/upstream.py` (`_raise_if_token_refused`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_5xx_or_transport_error_raises_and_leaves_row_unchanged`)
+  destroys the instance (#1203 for the template, #1216 and #2032 for the hypervisor and secret). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_teardown_attempt`); `services/execution/app/services/wiring/upstream.py` (`_raise_if_token_refused`, `_object_body`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_5xx_or_transport_error_raises_and_leaves_row_unchanged`, `test_teardown_with_an_unusable_secret_body_leaves_the_row_then_redelivery_destroys`, `test_a_terminal_message_with_an_unusable_secret_body_is_naked`)
 
 **Out of scope.** The wiring freeze and wiring teardown that run first
 (`provisioning-and-wiring.md`); the device release reservations makes
@@ -1232,14 +1238,14 @@ acknowledgement and the log action.
 |---|---|---|---|
 | acked, nothing run | `nats_event_unverified` | `provision_requested` for a reservation not `PENDING_PROVISION` | DYN-CREATE-1 |
 | dead-lettered on first delivery, failure callback | `nats_dlq_permanent` | template, hypervisor, or secret missing; recipe package fails the load's checks (archive, `driver.py` parse, `Driver` class, required methods); inventory refused the device; create succeeded without a ref; create returned a `field_data` that cannot be sent (`dynamic_instance_create_field_data_refused` first) | DYN-CREATE-8, DYN-CREATE-9, DYN-CREATE-12, DYN-CREATE-19, DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31, DYN-DLQ-1 |
-| nacked with delay | `nats_message_nak` | 5xx or transport error, a 401 or 403 to the hypervisor or secret read, or any other non-404 answer to the template read; package download failure; failed login or create, including a recipe whose top-level code raises (the load parses `driver.py` and never runs it, so the first sandboxed `login` fails); reservations unreachable | DYN-CREATE-2, DYN-CREATE-10, DYN-CREATE-13, DYN-CREATE-16, DYN-CREATE-18 |
+| nacked with delay | `nats_message_nak` | 5xx or transport error, a 401 or 403 to the hypervisor or secret read, any other non-404 answer to the template read, or a 200 to one of the three whose body cannot be used; package download failure; failed login or create, including a recipe whose top-level code raises (the load parses `driver.py` and never runs it, so the first sandboxed `login` fails); reservations unreachable | DYN-CREATE-2, DYN-CREATE-10, DYN-CREATE-13, DYN-CREATE-16, DYN-CREATE-18 |
 | nacked with delay, nothing run | `dynamic_instance_template_changed_before_create`, then `nats_message_nak` | the hold read found the template's driver or hypervisor changed since the delivery read it | DYN-HOLD-3 |
 | nacked with delay, nothing run, row left as it is | `nats_message_nak` | the hold read failed: any answer but the hold route's 200, a 404 included (an inventory without the route, during a split upgrade), or a 200 without its four fields; at the fifth delivery, dead-lettered as below | DYN-HOLD-3 |
 | dead-lettered on first delivery, row retired | `dynamic_instance_recipe_gone_before_create`, then `nats_dlq_permanent` | the hold route's 200 said the template (`template_found` false) or the row's hypervisor (`hypervisor_found` false) is gone | DYN-HOLD-3, DYN-HOLD-4 |
 | dead-lettered at the fifth delivery, failure callback | `nats_dlq_exhausted` | any nacked failure that persists | DYN-CREATE-2, DYN-CREATE-18, DYN-DLQ-1 |
 | acked, event abandoned, no callback | `dynamic_provision_abandoned` | a request refused or undone | DYN-CREATE-6, DYN-CREATE-26 |
 | acked, ledger row left live | `dynamic_instance_keyed_destroy_failed`, `dynamic_instance_teardown_contended`, or a plain error | teardown could not prove the instance gone | DYN-DESTROY-7, DYN-DESTROY-9, DYN-DESTROY-10, DYN-DESTROY-14 |
-| nacked with delay | `nats_message_nak` | teardown hit a 5xx or transport error, a 401 or 403 to a recipe config read, or any other non-404 answer to the template read | DYN-DESTROY-12, DYN-DESTROY-17 |
+| nacked with delay | `nats_message_nak` | teardown hit a 5xx or transport error, a 401 or 403 to a recipe config read, any other non-404 answer to the template read, or a 200 to a recipe config read whose body cannot be used | DYN-DESTROY-12, DYN-DESTROY-17 |
 
 Browser refusals (toasts and inline alerts, no request sent):
 
@@ -1259,8 +1265,8 @@ Browser refusals (toasts and inline alerts, no request sent):
 | In (from inventory) | inventory | `GET /internal/dynamic-instances/live-count` (internal token; inventory's whole-request timeout 3 s) | the live rows naming a template or a hypervisor, before four admin writes | Inventory fails closed: 503, nothing changed (DYN-HOLD-2) |
 | Out | inventory | `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (internal token, 18 s) | the create's hold read | A 200 with `template_found` or `hypervisor_found` false retires an unstarted row and dead-letters; every other answer, a 404 included, and transport nack (DYN-HOLD-3, DYN-HOLD-4) |
 | Out | inventory | `GET /templates/{id}/internal` (internal token, 10 s) | template, recipe driver and checksum, hypervisor id, fields | Create: 404 dead-letters; any other non-200 (401, 403, 409, 422, 5xx) and transport nack. Teardown: 404 leaves the row live; any other non-200 and transport nack (DYN-CREATE-10, DYN-DESTROY-17) |
-| Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx, transport, and a 200 whose body is not an object nack (#2032). Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx and transport nack |
-| Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read; but a 200 whose body, or whose `data`, is not an object reads as no keys, with a warning (DYN-CREATE-10) |
+| Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx, transport, and a 200 whose body is not an object nack (#2032). Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx, transport, and a 200 whose body is not an object nack (#2032) |
+| Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read, on create and on teardown; a 200 whose body is not an object holding an object `data` of strings nacks, and an empty `data` is the only "no keys" (DYN-CREATE-10) |
 | Out | inventory | recipe package download (`load_driver`) | the recipe | Create: a broken package dead-letters, a download failure nacks. Teardown: any failure leaves the row live and acks (DYN-DESTROY-8) |
 | Out | recipe driver | `login`, `create_instance`, `destroy_instance`, `logout` in the sandbox (`RECIPE_TIMEOUT_SECONDS`) | create and destroy the instance | Create: a failure nacks. Teardown: a failure leaves the row live and acks. Compensation: logged |
 | Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; any other refusal dead-letters, and so does a `field_data` or body that cannot be sent, before any request (DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31) |

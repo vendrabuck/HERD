@@ -355,13 +355,16 @@ and `user_has_manage_or_owns_active_reservation` in
   Enforced in: `services/inventory/app/services/manage_guard.py` (`_user_can_manage_device`); `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation`, `_explicit_acl_manage`, `_owns_active_reservation`) \
   Pinned by: `services/inventory/tests/test_device_configs_rbac.py` (`test_non_admin_create_version_denied_without_acl_grant`, `test_non_admin_create_version_succeeds_with_acl_grant`, `test_non_admin_restore_denied_without_acl_grant`, `test_non_admin_schedule_denied_without_acl_grant`, `test_non_admin_schedule_succeeds_with_acl_grant`); `services/inventory/tests/test_apply_jobs_reservation_owner.py` (`test_reservation_owner_can_schedule_without_explicit_grant`, `test_reservation_owner_can_create_config_version`, `test_non_owner_without_grant_still_rejected`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_non_admin_without_grant_rejected`, `test_confirm_non_admin_owner_allowed`); `services/common/tests/test_acl.py` (`test_explicit_grant_returns_true`, `test_no_explicit_grant_falls_through_to_reservation_check`, `test_no_grant_no_reservation_returns_false`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_without_manage_answers_403_with_its_detail`)
 - **CFG-AUTH-4.** The check fails closed. With no bearer token, or when acl is
-  unreachable, answers non-200, or answers non-JSON, the grant counts as absent and the
-  reservation check still runs; that check answers no when no internal token is
-  configured or reservations is unreachable, non-200, or non-JSON. A 200 whose JSON body
-  is not an object (a list, string, number, or null) is an unusable answer and counts as
-  no on every leg, the internal-token grant check included. \
+  unreachable, answers non-200, or answers a body that cannot be used, the grant counts as
+  absent and the reservation check still runs; that check answers no when no internal token
+  is configured or reservations is unreachable, non-200, or answers such a body. On every
+  leg, the internal-token grant check included, the body goes through `read_json_body` and
+  the flag is taken only when it is a JSON boolean: a body that is not JSON, is nested past
+  the decoder's recursion limit, or is not an object, and an `allowed` or `owns_active`
+  that is missing or of another type, count as no and are logged by the fixed reason
+  (`acl_answer_unusable`, issue #2032). \
   Enforced in: `services/common/herd_common/acl.py` (`user_has_grant`, `_owns_active_reservation`, `_explicit_acl_manage_internal`, `_json_flag`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_no_bearer_token_skips_acl_check_and_tries_reservations`, `test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`, `test_no_internal_token_skips_reservation_lookup`, `test_acl_answer_not_an_object_is_no_grant`, `test_reservations_answer_not_an_object_is_not_owner`, `test_manage_internal_answer_not_an_object_is_false`)
+  Pinned by: `services/common/tests/test_acl.py` (`test_no_bearer_token_skips_acl_check_and_tries_reservations`, `test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`, `test_no_internal_token_skips_reservation_lookup`, `test_acl_answer_not_an_object_is_no_grant`, `test_reservations_answer_not_an_object_is_not_owner`, `test_manage_internal_answer_not_an_object_is_false`, `test_a_json_boolean_is_the_answer`, `test_any_other_answer_counts_as_no_and_is_logged_by_its_reason`); `services/inventory/tests/test_peer_body_reads.py` (`test_every_config_write_answers_its_403_on_an_unusable_flag_answer`, `test_a_json_boolean_decides_each_grant_check`)
 - **CFG-AUTH-5.** The version list, detail, and diff, the device's apply-job list, and the
   apply-job read are gated by device visibility, not by `manage`: a non-admin outside the
   device's groups gets the same 404 as an unknown id (`Device not found`, or
@@ -1286,7 +1289,7 @@ re-checking at fire time that the job may still run.
 - **CFG-SCHED-6.** The creator check (CFG-AUTH-7) runs for every job, with or without a
   reservation, and a no skips the job with `CREATOR_UNAUTHORIZED_ERROR`. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_creator_still_authorized`, `fire_job`, `CREATOR_UNAUTHORIZED_ERROR`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_skips_when_authority_check_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_skips_when_authority_check_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_due_jobs_creator_check_says_no_on_an_unusable_flag_answer`)
 - **CFG-SCHED-7.** A job whose version no longer exists fails with
   `config version no longer exists`. A job whose version stores a config nested
   deeper than 63 levels (CFG-VER-3) fails with the immediate apply's fixed text,
@@ -1339,11 +1342,10 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   only `configure` (403 `Admin access required` otherwise) and only with an explicit
   `manage` grant on the device, asked of acl `POST /check` with the caller's own token
   and 5 seconds through the shared closed-by-default reader (CFG-AUTH-4); no token, a
-  transport error, a non-200, non-JSON, a JSON body that is not an object (a list,
-  string, number, or null), or no grant is 403
+  transport error, a non-200, a body without a JSON boolean `allowed`, or no grant is 403
   `Admin access or device manage grant required`. Owning a reservation does not count. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`, `_user_has_acl_manage`); `services/common/herd_common/acl.py` (`user_has_grant`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_execute_non_admin_status_action_forbidden`, `test_execute_non_admin_configure_without_grant_forbidden`, `test_execute_non_admin_configure_with_grant_succeeds`, `test_execute_non_admin_configure_acl_answer_not_an_object_forbidden`); `services/execution/tests/test_router_direct.py` (`test_acl_manage_false_without_authorization`, `test_acl_manage_false_on_httpx_error`, `test_acl_manage_false_on_non_200`, `test_acl_manage_false_on_malformed_json`, `test_acl_manage_true_when_allowed`, `test_acl_manage_false_when_not_allowed`, `test_acl_manage_false_when_answer_not_an_object`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_execute_non_admin_status_action_forbidden`, `test_execute_non_admin_configure_without_grant_forbidden`, `test_execute_non_admin_configure_with_grant_succeeds`, `test_execute_non_admin_configure_acl_answer_not_an_object_forbidden`); `services/execution/tests/test_router_direct.py` (`test_acl_manage_false_without_authorization`, `test_acl_manage_false_on_httpx_error`, `test_acl_manage_false_on_non_200`, `test_acl_manage_false_on_malformed_json`, `test_acl_manage_true_when_allowed`, `test_acl_manage_false_when_not_allowed`, `test_acl_manage_false_when_answer_not_an_object`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_flag_answer_is_no_grant_for_a_manual_configure`, `test_a_json_boolean_decides_the_manual_configure_grant`)
 - **CFG-EXEC-2.** On `POST /execute` the run is attributed to the token's `sub`; the
   body's required `user_id` is ignored. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`) \

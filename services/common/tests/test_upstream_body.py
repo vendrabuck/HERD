@@ -215,7 +215,15 @@ def test_the_walk_reads_the_bound_when_it_starts(monkeypatch):
     "value,expected",
     [
         ("11111111-1111-1111-1111-111111111111", True),
-        ("11111111111111111111111111111111", True),
+        ("abcdef00-0000-4000-8000-00000000000a", True),
+        ("ABCDEF00-0000-4000-8000-00000000000A", False),
+        ("abcdef0000004000800000000000000a", False),
+        ("11111111111111111111111111111111", False),
+        ("{abcdef00-0000-4000-8000-00000000000a}", False),
+        ("urn:uuid:abcdef00-0000-4000-8000-00000000000a", False),
+        ("abcdef-000000-4000-8000-00000000000a", False),
+        (" abcdef00-0000-4000-8000-00000000000a", False),
+        ("abcdef00-0000-4000-8000-00000000000a\n", False),
         (int("1" * 32), False),
         ("not-a-uuid", False),
         ("", False),
@@ -224,5 +232,5 @@ def test_the_walk_reads_the_bound_when_it_starts(monkeypatch):
         (["11111111-1111-1111-1111-111111111111"], False),
     ],
 )
-def test_an_id_field_is_a_string_that_reads_as_a_uuid(value, expected):
+def test_an_id_field_is_a_uuid_string_in_the_canonical_form(value, expected):
     assert is_uuid_text(value) is expected

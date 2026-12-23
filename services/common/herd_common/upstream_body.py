@@ -122,16 +122,18 @@ def is_page_total(value: object) -> bool:
 
 
 def is_uuid_text(value: object) -> bool:
-    """True when `value` is a JSON string that `uuid.UUID` reads as a UUID: THE test of
-    an id field of a peer's answer (issue #2032). Anything but a string is refused
-    before it is parsed: `str()` of a JSON integer of 32 digits would read as a UUID."""
+    """True when `value` is a JSON string holding a UUID in its canonical form, 32
+    lower-case hex digits with four dashes: THE test of an id field of a peer's answer
+    (issue #2032). Anything but a string is refused before it is parsed: `str()` of a JSON
+    integer of 32 digits would read as a UUID. Every other spelling `uuid.UUID` reads
+    (upper case, braces, `urn:uuid:`, no dashes) is refused too, because callers compare
+    ids as text, and every HERD service sends the canonical form."""
     if not isinstance(value, str):
         return False
     try:
-        uuid.UUID(value)
+        return str(uuid.UUID(value)) == value
     except ValueError:
         return False
-    return True
 
 
 def list_walk_pages() -> range:

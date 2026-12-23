@@ -260,19 +260,19 @@ def _validation_report(resp: httpx.Response) -> dict:
     """Execution's validation report, with every field this module reads checked, or
     `UpstreamBodyUnusable` (issue #2032): `valid` a boolean, `structural` and `policy`
     objects whose `errors` is a list, `dry_run` an object whose `methods` is a list of
-    objects; each section, and the list in it, may be null or absent."""
+    objects; a section may be null or absent, and the list in it absent."""
     report = read_json_body(resp, expect=dict)
     lists = []
     for section, key in (("structural", "errors"), ("policy", "errors"), ("dry_run", "methods")):
         part = report.get(section)
         if not isinstance(part, dict | None):
             raise UpstreamBodyUnusable(WRONG_FIELD)
-        lists.append((part or {}).get(key))
+        lists.append((part or {}).get(key, []))
     if not isinstance(report.get("valid"), bool) or not all(
-        isinstance(listed, list | None) for listed in lists
+        isinstance(listed, list) for listed in lists
     ):
         raise UpstreamBodyUnusable(WRONG_FIELD)
-    if not all(isinstance(method, dict) for method in lists[2] or []):
+    if not all(isinstance(method, dict) for method in lists[2]):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return report
 
@@ -281,10 +281,10 @@ def _report_feedback(report: dict) -> str:
     """Flatten a red validation report into repair-prompt feedback."""
     lines: list[str] = []
     for section in ("structural", "policy"):
-        for err in (report.get(section) or {}).get("errors") or []:
+        for err in (report.get(section) or {}).get("errors", []):
             lines.append(f"{section}: {err}")
     dry_run = report.get("dry_run") or {}
-    for method in dry_run.get("methods") or []:
+    for method in dry_run.get("methods", []):
         if not method.get("passed"):
             detail = method.get("error")
             output = method.get("output")

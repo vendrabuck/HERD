@@ -306,6 +306,10 @@ BAD_DEVICES = [
     {"items": [{"id": 5, "status": "AVAILABLE"}]},
     {"items": [{"id": MARKER, "status": "AVAILABLE"}]},
 ]
+# The windowed reads filter by `status` too; null is a status that is never offered.
+BAD_STATUSES = [
+    {"items": [{"id": TPL["id"], "status": status}]} for status in (5, True, [MARKER], {MARKER: 1})
+]
 
 
 def _window() -> GenerateWindow:
@@ -353,6 +357,11 @@ _READ_CASES = [
     pytest.param(read, path, operation, *param.values, id=f"{i}-{param.id}")
     for i, (read, path, operation) in enumerate(READS)
     for param in _table(*(BAD_TEMPLATES if path == "/templates" else BAD_DEVICES))
+] + [
+    pytest.param(*READS[i], *param.values, id=f"{i}-status-{param.id}")
+    for i in (2, 4)
+    for param in _table(*BAD_STATUSES)
+    if param.id.startswith("field")
 ]
 
 
@@ -417,13 +426,15 @@ async def test_generate_answers_its_pinned_503(monkeypatch, body, path):
         {"valid": None},
         {"valid": False, "structural": MARKER},
         {"valid": False, "policy": {"errors": MARKER}},
+        {"valid": False, "structural": {"errors": None}},
+        {"valid": False, "dry_run": {"methods": None}},
         {"valid": False, "dry_run": [MARKER]},
         {"valid": False, "dry_run": {"methods": {MARKER: 1}}},
         {"valid": False, "dry_run": {"methods": [MARKER]}},
     ),
 )
 async def test_an_unusable_report_is_the_validators_503(monkeypatch, caplog, body, reason):
-    """`"valid": "false"` was truthy, so a refused recipe was stored as valid."""
+    """Only a JSON boolean under `valid` is the validator's word on a recipe."""
     _patch(monkeypatch, lambda request: httpx.Response(200, content=body))
     with pytest.raises(recipe_author.RecipeAuthorError) as failed:
         await recipe_author.validate_with_execution("cGtn")
@@ -446,7 +457,7 @@ async def test_a_refused_validation_logs_the_status_only(monkeypatch, caplog):
 
 @pytest.mark.asyncio
 async def test_a_report_with_null_or_absent_sections_is_used(monkeypatch):
-    report = {"valid": False, "structural": None, "policy": {"errors": None}, "dry_run": {}}
+    report = {"valid": False, "structural": None, "policy": {}, "dry_run": {}}
     _patch(monkeypatch, lambda request: httpx.Response(200, json=report))
     assert await recipe_author.validate_with_execution("cGtn") == report
     assert recipe_author._report_feedback(report) == "validation failed; see the full report"

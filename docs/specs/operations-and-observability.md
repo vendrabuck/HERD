@@ -1787,16 +1787,18 @@ INV-POLL-3); the event in section 6.
   `HEALTH_POLL_REGISTRY_REFRESH_SECONDS`; no internal token, a transport error, a
   non-200, or an unusable body keeps the previous registry. A body is unusable when
   `read_json_body` refuses it (not JSON, nested past the decoder's recursion limit, or
-  not a list) or when it holds rows of which not one is usable: read as an empty
-  registry, it would stop every poll. An empty list is an honest empty registry. Of a
-  body with a usable row, each row without a UUID `device_id` or without a JSON integer
-  `resolved_interval_seconds` at or above 30 (`MIN_REGISTRY_INTERVAL_SECONDS`, execution's
-  own copy of inventory's floor, INV-POLL-2; a boolean, a string, and a number with a
-  fraction are not integers) is skipped, and one warning gives the number skipped. The
+  not a list) or when it holds rows of which not one is usable, but for the case below:
+  read as an empty registry, it would stop every poll. A row is usable when it has a UUID
+  `device_id` and a JSON integer `resolved_interval_seconds` at or above 30
+  (`MIN_REGISTRY_INTERVAL_SECONDS`, execution's own copy of inventory's floor, INV-POLL-2;
+  a boolean, a string, and a number with a fraction are not integers). An empty list is an
+  honest empty registry, and so is a list whose every row has a UUID and a JSON integer
+  below 30: there is nothing to poll. Every row of a body that is taken but is not usable
+  is skipped, and one warning per refresh gives the number skipped. The
   log carries the status, the exception class, or `read_json_body`'s reason, never the
   body (issue #2032). \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_registry`, `_refresh_registry_if_due`, `_usable_registry_row`, `MIN_REGISTRY_INTERVAL_SECONDS`) \
-  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_fetch_registry_no_token_returns_none`, `test_fetch_registry_transport_error_returns_none`, `test_fetch_registry_non_200_returns_none`, `test_fetch_registry_malformed_json_returns_none`, `test_fetch_registry_parses_rows_and_skips_bad_ones`, `test_refresh_registry_skips_when_not_due`, `test_refresh_registry_fetch_failure_leaves_cache`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_registry_answer_keeps_the_previous_registry`, `test_an_empty_list_is_an_honest_empty_registry`, `test_a_row_without_a_usable_id_or_interval_is_skipped`, `test_a_refused_registry_read_logs_the_status_only`)
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_registry`, `_refresh_registry_if_due`, `_usable_registry_row`, `_readable_registry_row`, `MIN_REGISTRY_INTERVAL_SECONDS`) \
+  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_fetch_registry_no_token_returns_none`, `test_fetch_registry_transport_error_returns_none`, `test_fetch_registry_non_200_returns_none`, `test_fetch_registry_malformed_json_returns_none`, `test_fetch_registry_parses_rows_and_skips_bad_ones`, `test_refresh_registry_skips_when_not_due`, `test_refresh_registry_fetch_failure_leaves_cache`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_registry_answer_keeps_the_previous_registry`, `test_an_empty_list_is_an_honest_empty_registry`, `test_rows_all_below_the_floor_are_an_honest_answer_with_nothing_to_poll`, `test_a_row_without_a_usable_id_or_interval_is_skipped`, `test_a_refused_registry_read_logs_the_status_only`)
 - **OPS-POLL-3.** A refreshed registry seeds an `UNKNOWN` status row, due now, for every
   device that has none, and leaves existing rows as they are. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_seed_missing_status_rows`) \
@@ -2136,7 +2138,7 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-6.** `GET /secrets/{secret_id}` answers metadata to an admin or a holder of
   `view` or `manage`; anyone else gets the same 404 `Secret not found` as an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`get_secret`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`, `test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_no_grant_get_is_404_not_403`, `test_an_unusable_grant_answer_is_the_404_of_no_grant`); `services/secrets/tests/test_routers_direct.py` (`test_get_secret_direct_non_admin_with_grant_sees_metadata`, `test_get_secret_direct_not_found`); `services/secrets/tests/test_route_contract.py` (`test_an_unknown_id_is_the_exact_404_on_every_admin_route`, `test_a_caller_without_a_grant_gets_the_exact_404_on_both_reads`)
 - **OPS-SECRET-7.** `GET /secrets/{secret_id}/value` answers `{id, name, data}` in
   plaintext to an admin or a holder of `manage`, and 404 `Secret not found` for an
   unknown id. \

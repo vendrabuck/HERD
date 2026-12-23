@@ -1458,10 +1458,12 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   `read_json_body` refuses it, `connections` is not a list of objects, a `layer` is
   neither a string nor null, an `L1` hop lacks a UUID device id or a string port at either
   end, or `l3_routes` is neither null nor a list of objects with a UUID `device_id` and a
-  string `destination` and `interface`. Read as empty, or with the odd hop left out, it
-  would release live wiring. \
+  string `destination` and `interface`. An id spelled any way but the canonical one
+  (upper case, no dashes, braces) is not a UUID here (`is_uuid_text`), because the
+  reconcile compares ids as text. Nothing of such an answer is kept and no driver is
+  called. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `_fork_intent`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`, `test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
 - **WIRE-ORDER-7.** Only connections whose `layer` is `L1` or absent are used as hops;
   the fork's `l3_routes` are grouped by switch id, and a missing `l3_routes` key means no
   routing intent. \

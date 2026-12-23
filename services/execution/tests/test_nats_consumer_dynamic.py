@@ -1441,13 +1441,13 @@ async def test_fetch_secret_value_200_returns_data_mapping():
 
 
 @pytest.mark.asyncio
-async def test_fetch_secret_value_200_non_dict_body_returns_empty_dict():
-    """A 200 whose body is not a dict (malformed upstream response) degrades to an
-    empty data mapping rather than raising on .get()."""
+async def test_fetch_secret_value_200_non_dict_body_raises_transient():
+    """A 200 whose body is not an object is transient, never an empty data mapping
+    (DYN-CREATE-10, issue #2032)."""
     from app.services.wiring.upstream import _fetch_secret_value
 
-    result = await _fetch_secret_value("sec-1", _StubClient(200, ["not", "a", "dict"]))
-    assert result == {}
+    with pytest.raises(TransientUpstreamError):
+        await _fetch_secret_value("sec-1", _StubClient(200, ["not", "a", "dict"]))
 
 
 @pytest.mark.asyncio
@@ -3511,6 +3511,15 @@ async def test_create_config_read_auth_error_naks_then_redelivery_creates(resour
     with the backoff delay: no DLQ publish, no failure callback, no
     `nats_dlq_permanent`, no ledger row, no recipe call. The redelivery of the same
     message, with the read answering 200, creates the instance and reports success."""
+    text = await _create_config_read_fails_then_redelivery_creates(resource, status, caplog)
+    assert text == f"{_config_read_what(resource)}: upstream {status}"
+
+
+async def _create_config_read_fails_then_redelivery_creates(resource, failure, caplog):
+    """Deliver a provision_requested whose `resource` read answers `failure` (a value of
+    `_inventory_transport`'s `denied`) and check it NAKs with no row and no recipe call,
+    then redeliver it with every read answering and check the instance is created.
+    Returns the text of the NAKed error."""
     from app.services.nats_consumer import NATS_NAK_BACKOFF_SECONDS
 
     calls, execute = _recipe_execute({"create_instance": CREATE_OK})
@@ -3519,7 +3528,7 @@ async def test_create_config_read_auth_error_naks_then_redelivery_creates(resour
     js.publish = AsyncMock()
     msg = _provision_msg(1)
     unexpected: list = []
-    denied = {_config_read_path(resource): status}
+    denied = {_config_read_path(resource): failure}
 
     def run_patches():
         # No reader is passed: the handler opens its own, so the reads run for real.
@@ -3544,7 +3553,7 @@ async def test_create_config_read_auth_error_naks_then_redelivery_creates(resour
     assert "nats_dlq_permanent" not in actions
     [nak] = [r for r in caplog.records if getattr(r, "action", None) == "nats_message_nak"]
     assert isinstance(nak.exc_info[1], TransientUpstreamError)
-    assert str(nak.exc_info[1]) == f"{_config_read_what(resource)}: upstream {status}"
+    text = str(nak.exc_info[1])
     assert await _rows() == []
     assert calls == []
 
@@ -3570,6 +3579,7 @@ async def test_create_config_read_auth_error_naks_then_redelivery_creates(resour
     posted.assert_awaited_once()
     assert posted.await_args.kwargs["succeeded"] is True
     assert unexpected == []
+    return text
 
 
 async def _teardown_config_read_fails_then_redelivery_destroys(seed, resource, failure, caplog):
@@ -3631,6 +3641,86 @@ async def _teardown_config_read_fails_then_redelivery_destroys(seed, resource, f
     assert [r.status for r in rows] == ["DESTROYED"]
     assert unexpected == []
     return str(exc_info.value)
+
+
+# --- issue #2032: a 200 to the secret read whose body cannot be used is transient ---
+#
+# The body of a 200 that is not the secrets service's own shape is no answer about the
+# secret, like a 5xx: the event NAKs before any recipe call, on create and on teardown,
+# and the redelivery with a readable body does the work. An empty `data` is an answer.
+
+_UNUSABLE_SECRET_BODIES = {
+    "not_json": (b"<p>not json</p>", "not_json"),
+    "too_deep": (b"[" * 100_000 + b"]" * 100_000, "too_deep"),
+    "list": (b"[]", "wrong_type"),
+    "null": (b"null", "wrong_type"),
+    "no_data": ({"id": SECRET_ID}, "wrong_field"),
+    "data_null": ({"data": None}, "wrong_field"),
+    "data_a_list": ({"data": ["x"]}, "wrong_field"),
+    "data_text": ({"data": "x"}, "wrong_field"),
+    "value_a_number": ({"data": {**SECRET_DATA, "port": 22}}, "wrong_field"),
+    "value_null": ({"data": {**SECRET_DATA, "password": None}}, "wrong_field"),
+}
+
+
+@pytest.mark.parametrize("shape", list(_UNUSABLE_SECRET_BODIES))
+async def test_create_with_an_unusable_secret_body_naks_then_redelivery_creates(shape, caplog):
+    body, reason = _UNUSABLE_SECRET_BODIES[shape]
+    text = await _create_config_read_fails_then_redelivery_creates("secret", (200, body), caplog)
+    assert text == f"fetch secret {SECRET_ID}: upstream answered with a malformed body ({reason})"
+
+
+@pytest.mark.parametrize("shape", list(_UNUSABLE_SECRET_BODIES))
+@pytest.mark.parametrize("seed", ["keyed_creating", "by_ref_active"])
+async def test_teardown_with_an_unusable_secret_body_leaves_the_row_then_redelivery_destroys(
+    seed, shape, caplog
+):
+    body, reason = _UNUSABLE_SECRET_BODIES[shape]
+    text = await _teardown_config_read_fails_then_redelivery_destroys(
+        seed, "secret", (200, body), caplog
+    )
+    assert text == f"fetch secret {SECRET_ID}: upstream answered with a malformed body ({reason})"
+
+
+@pytest.mark.parametrize("shape", list(_UNUSABLE_SECRET_BODIES))
+async def test_a_terminal_message_with_an_unusable_secret_body_is_naked(
+    shape, reservation_status, caplog
+):
+    """The same through the message layer: a cancelled event is NAKed with the backoff
+    delay, never acked, with no recipe call and the row still live."""
+    reservation_status["status"] = "CANCELLED"
+    await _seed_active()
+    calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
+    msg = _provision_msg(1)
+    event = {"event": "reservation.cancelled", "reservation_id": RES_ID, "user_id": USER_ID}
+    msg.data = json.dumps({**event, "device_ids": [], "event_id": str(uuid.uuid4())}).encode()
+    js = MagicMock()
+    js.publish = AsyncMock()
+    denied = {_config_read_path("secret"): (200, _UNUSABLE_SECRET_BODIES[shape][0])}
+    unexpected: list = []
+    with caplog.at_level("INFO"), ExitStack() as stack:
+        for p in [
+            _inventory_transport(denied, unexpected),
+            patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/r")),
+            patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute),
+            patch("app.services.nats_consumer.apply_reservation_event_tiers", new=AsyncMock()),
+        ]:
+            stack.enter_context(p)
+        result = await process_reservation_message(
+            msg, js, handle_reservation_event, _db_session_factory()
+        )
+    assert result == "nak"
+    msg.nak.assert_awaited_once()
+    msg.ack.assert_not_awaited()
+    js.publish.assert_not_awaited()
+    assert calls == [] and unexpected == []
+    assert [(r.status, r.instance_ref) for r in await _rows()] == [("ACTIVE", "vm-100")]
+
+
+async def test_an_empty_secret_is_an_answer_with_no_keys():
+    from app.services.wiring.upstream import _fetch_secret_value
+
+    assert await _fetch_secret_value("sec-1", _StubClient(200, {"data": {}})) == {}
 
 
 @pytest.mark.parametrize("status", [401, 403])
