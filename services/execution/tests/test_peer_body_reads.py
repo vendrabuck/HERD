@@ -90,7 +90,7 @@ ROUTE = {"device_id": A, "destination": "10.0.0.0/24", "interface": "eth0", "nex
 
 
 def _fork(**changes) -> dict:
-    return {"connections": [WIRE], "l3_routes": [ROUTE], **changes}
+    return {"wires_keyed_by_line": True, "connections": [WIRE], "l3_routes": [ROUTE], **changes}
 
 
 async def _create(client):
@@ -134,7 +134,7 @@ TRANSIENT_SITES = {
         lambda c: upstream._fetch_fork_intended_wires(A, c),
         200,
         [
-            {},
+            {"wires_keyed_by_line": True},
             _fork(connections=None),
             _fork(connections={MARKER: 1}),
             _fork(connections=[MARKER]),
@@ -203,7 +203,7 @@ async def test_a_usable_fork_is_read_as_before(peer):
     intent = await upstream._fetch_fork_intended_wires(A)
     assert list(intent) == [WIRE, unlayered]
     assert intent.l3_routes == {A: [ROUTE]}
-    for body in (_fork(l3_routes=None), {"connections": []}):
+    for body in (_fork(l3_routes=None), {"wires_keyed_by_line": True, "connections": []}):
         peer["body"] = json.dumps(body).encode()
         assert (await upstream._fetch_fork_intended_wires(A)).l3_routes == {}
 
