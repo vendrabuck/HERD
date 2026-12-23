@@ -118,6 +118,8 @@ Device groups control which devices non-admin users can see.
 
 Each move in either list is saved at once; there is no separate Save.
 
+The button between the lists says how many items it moves (`Move 2`). Only ticked items the list shows are moved: a search that hides a ticked item unticks it, so move what you ticked before you search for the next one.
+
 To restrict a user group: remove its permission from the device group, not the user from the user group.
 
 ## User groups

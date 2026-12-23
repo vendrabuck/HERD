@@ -7,6 +7,8 @@ the admin group list's Delete action (GroupDetailPage has no delete surface;
 GroupsPage does, per frontend/src/pages/admin/GroupsPage.tsx) and confirms it
 is gone via the API.
 
+A second test pins that a move leaves out a ticked user the search hides (issue #2269).
+
 Uses the pw_page fixture (plain playwright sync API; see conftest.py's
 pw_browser docstring for why this is not the pytest-playwright plugin) and
 the shared pw_login helper for the main-app login form.
@@ -19,7 +21,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, pw_login
+from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_click_for_response, pw_login
 
 
 def _token(page) -> str | None:
@@ -115,3 +117,109 @@ def test_group_create_membership_and_delete(pw_page):
     finally:
         if group_id:
             _api(pw_page, "DELETE", f"/auth/groups/{group_id}", allow_errors=True)
+
+
+def _two_users_a_search_tells_apart(page):
+    """Two accounts, neither listed when the transfer list is searched for the other's email."""
+    users = pw_api(page, "GET", "/auth/users", params={"skip": 0, "limit": 500}).json()["items"]
+
+    def listed(user, search):
+        # The transfer list's own match: name or email, ignoring case.
+        return any(search.lower() in user[key].lower() for key in ("username", "email"))
+
+    for one in users:
+        for two in users:
+            if not listed(one, two["email"]) and not listed(two, one["email"]):
+                return one, two
+    pytest.skip("no two users whose emails a search tells apart")
+
+
+def test_a_move_leaves_out_a_ticked_user_the_search_hides(pw_page):
+    """Issue #2269: a move takes only the users listed and ticked, and the button counts them.
+
+    Ticks one user, searches for another, and moves that one in: the group then has
+    exactly the second user, read back through the API. The same the other way: with both
+    users in the group, a removal under a search leaves the hidden user a member.
+    """
+    pw_login(pw_page)
+    hidden, shown = _two_users_a_search_tells_apart(pw_page)
+    # An add takes a user out of "Not Grouped"; whoever was in it is put back at the end.
+    default_group = next(
+        (
+            g["id"]
+            for g in pw_api(pw_page, "GET", "/auth/groups", params={"limit": 500}).json()["items"]
+            if g["name"] == "Not Grouped"
+        ),
+        None,
+    )
+    in_default = []
+    if default_group:
+        detail = pw_api(pw_page, "GET", f"/auth/groups/{default_group}").json()
+        in_default = [
+            m["user_id"] for m in detail["members"] if m["user_id"] in (hidden["id"], shown["id"])
+        ]
+    group_name = f"e2e-pw-hidden-tick-{int(time.time() * 1000)}"
+    group_id = pw_api(pw_page, "POST", "/auth/groups", json={"name": group_name}).json()["id"]
+
+    def members():
+        detail = pw_api(pw_page, "GET", f"/auth/groups/{group_id}").json()
+        return {m["user_id"] for m in detail["members"]}
+
+    def row(user):
+        # By the exact email, so no other account's row can match.
+        return pw_page.locator("label").filter(has=pw_page.get_by_text(user["email"], exact=True))
+
+    def tick_then_search_then_move(search_index, to, url_end):
+        search = pw_page.get_by_placeholder("Search...").nth(search_index)
+        move = pw_page.get_by_title(re.compile(rf"^Move \d+ to {to}$"))
+
+        search.fill(hidden["email"])
+        row(hidden).get_by_role("checkbox").check()
+        expect(move).to_contain_text("Move 1")
+
+        search.fill(shown["email"])
+        expect(row(shown)).to_be_visible()
+        expect(row(hidden)).to_have_count(0)
+        expect(move).to_be_disabled()
+
+        row(shown).get_by_role("checkbox").check()
+        expect(move).to_contain_text("Move 1")
+        pw_click_for_response(pw_page, move, "POST", url_end)
+
+    try:
+        pw_page.goto(f"{HOST_BASE_URL}/admin/groups/{group_id}")
+        expect(pw_page.get_by_text("Members (0)")).to_be_visible()
+
+        tick_then_search_then_move(0, "members", f"/auth/groups/{group_id}/members/bulk")
+        assert members() == {shown["id"]}
+        expect(pw_page.get_by_text("Members (1)")).to_be_visible()
+
+        # The hidden tick did not wait for the search to be cleared.
+        pw_page.get_by_placeholder("Search...").nth(0).fill(hidden["email"])
+        expect(row(hidden).get_by_role("checkbox")).not_to_be_checked()
+
+        pw_api(
+            pw_page,
+            "POST",
+            f"/auth/groups/{group_id}/members/bulk",
+            json={"user_ids": [hidden["id"]]},
+        )
+        pw_page.reload()
+        expect(pw_page.get_by_text("Members (2)")).to_be_visible()
+
+        tick_then_search_then_move(
+            1, "available users", f"/auth/groups/{group_id}/members/bulk-remove"
+        )
+        assert members() == {hidden["id"]}
+    finally:
+        resp = pw_api(pw_page, "DELETE", f"/auth/groups/{group_id}", allow_errors=True)
+        log_cleanup_failure("user group", group_id, resp)
+        if in_default:
+            resp = pw_api(
+                pw_page,
+                "POST",
+                f"/auth/groups/{default_group}/members/bulk",
+                json={"user_ids": in_default},
+                allow_errors=True,
+            )
+            log_cleanup_failure("Not Grouped membership", str(in_default), resp)

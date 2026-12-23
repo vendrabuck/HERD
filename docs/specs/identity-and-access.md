@@ -1468,6 +1468,18 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   viewer. \
   Enforced in: `frontend/src/pages/admin/GroupDetailPage.tsx` (`GroupDetailPage`) \
   Pinned by: `frontend/src/test/pages/GroupDetailPage.test.tsx` (`does not fetch the user list for a non-admin viewer`)
+- **IAM-GROUP-15.** On the group detail page a move between Available Users and Members
+  sends only the ids of users who are listed and ticked in that pane when its button is
+  pressed (issue #2269). The button says how many that is, in its text (`Move 2`) and its
+  tooltip (`Move 2 to members`), and is disabled when there are none. A tick lasts only
+  while its user is listed: a search that hides the user, or a read of the group or of
+  the users that takes them from the pane, drops the tick for good, so it is not back
+  when the user is listed again; a tick on a user who stays listed is kept. The rule is
+  the page's: the bulk routes take any ids an admin sends (IAM-GROUP-8, IAM-GROUP-9,
+  IAM-GROUP-13). The device group page's two lists are the same component
+  (`inventory.md`, INV-GRP-22). \
+  Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`) \
+  Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`with two ticked and a search for one of them, only that one moves`, `with a search that hides every ticked item, nothing can be moved`, `a tick the search hid does not come back when the search is cleared, and one it kept stays`, `a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `a ticked item that a new read renames out of the search is not moved`, `a new read of the same items, or Loading in between, keeps the ticks and the search`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`); `tests/e2e/test_user_groups_playwright.py` (`test_a_move_leaves_out_a_ticked_user_the_search_hides`)
 
 **Out of scope.** Device groups and device visibility are in `inventory.md`.
 
