@@ -506,6 +506,9 @@ create a reservation, a fork, or any row at all.
   clearer, request-scoped error instead of surfacing later as a fork 409 on
   activation.
 
+**Superseded in part (issue #2240, 2026-12-23).** The device-set check above no longer
+applies to an `ACTIVE` reservation that has its fork; see the last amendment.
+
 ## Amendment: the port-claim check gets a lock, and runs at activation too (issue #721, 2026-09-05)
 
 The 2026-09-04 review sweep found that Decision 4's port-claim check was a
@@ -696,3 +699,36 @@ No new code was needed for it; `test_wiring_refusal.py` pins the sequence.
 **Rules.** `docs/specs/reservations.md` RES-FORK-2, RES-FORK-14, and the new RES-FORK-21
 (the record and the answer), RES-FORK-22 (the user interface), and RES-FORK-23 (the
 owner's notification); `docs/specs/integration.md` INTEG-ROUTE-8 (its text).
+
+## Amendment: the fork judges a device-set change once it exists (2026-12-23, issue #2240)
+
+Phase 2 of issue #701 judged every device-set PATCH by the topology the reservation was
+booked from. Its reason holds while the fork is still to be copied from that topology: a
+device that leaves first would be copied in and refused. It does not hold once the fork
+exists, because the fork and not the topology then decides the wiring. The effect was that
+live edit could not take off a device the topology draws: the Commit stored the canvas and
+released the device's wires, the PATCH after it answered 400, the device stayed booked, and
+every retry was refused the same way. An add was refused too when a line of the topology
+had lost its cable, even one the fork no longer drew.
+
+- **Which canvas judges.** A `PENDING` reservation, and an `ACTIVE` one with no fork yet, is
+  still judged by its topology. An `ACTIVE` reservation with a fork is judged by the fork.
+  Whether it has one is cabling's answer to the new
+  `POST /internal/forks/{reservation_id}/validate`: 404 is "no fork", and any other failure
+  refuses the edit with 503. A fork is never deleted, so an answer that there is one cannot
+  go stale before the edit commits.
+- **What is judged.** Membership needs no comparison: a save refuses a canvas naming a
+  device outside the reservation, and a removed device is recorded for pruning in the
+  edit's own transaction. A removal alone is therefore never refused for a canvas. An add
+  keeps the connectivity check it had, against the fork's last saved canvas: a line the
+  fork wires between two devices of the new set must still have a path. Lines the save
+  accepted and left unwired are not judged, since the fork save itself allows them.
+- **What is not changed.** The editor still sends two requests, the fork save and the PATCH,
+  in the order issue #701 fixed. The PATCH after a save can still be refused for another
+  reason (the reservation ended, a kept device is no longer visible to the caller, a
+  service is down). The editor then says what stands and offers a retry only where one can
+  succeed. Making the two one judged request in reservations would close that gap and was
+  not taken here.
+
+**Rules.** `docs/specs/reservations.md` RES-PATCH-8; `docs/specs/topology.md` TOPO-FORK-26
+and TOPO-UIFORK-2.

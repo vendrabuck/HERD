@@ -232,7 +232,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/connections/internal/by-port?device_id&port_name` | `X-Internal-Token` | inventory (port delete and rename guard) | `{connection_count, connection_ids}` | TOPO-CONNINT-2 |
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
-| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create and device-set PATCH) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
+| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
 | POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
@@ -242,6 +242,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8 |
 | PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
+| POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
 | POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-4, TOPO-FVER-4, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
@@ -1258,6 +1259,18 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   ai-orchestrator) gets every row as stored. \
   Enforced in: `services/cabling/app/routes/forks.py` (`get_fork_internal`, `_redact_fork_connection`, `_decode_on_behalf_of`); `services/reservations/app/routers/reservations.py` (`get_reservation_fork`); `services/reservations/app/services/reservation_service.py` (`_cabling_fork_call`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_get_fork_on_behalf_of_non_admin_redacts_hidden_transit`, `test_get_fork_on_behalf_of_admin_and_service_callers_unredacted`, `test_get_fork_on_behalf_of_visibility_unavailable_is_503`, `test_get_fork_on_behalf_of_bad_bearer_is_401`); `services/reservations/tests/test_fork_endpoints.py` (`test_get_fork_owner_forwards_200`, `test_get_fork_lazy_create_rereads_on_behalf_of_caller`, `test_get_fork_relays_cabling_visibility_503`, `test_cabling_fork_call_sends_on_behalf_of_beside_internal_token`, `test_lazy_create_posts_the_reservations_own_parent_topology_and_rereads`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_named`)
+- **TOPO-FORK-26.** `POST /internal/forks/{reservation_id}/validate` answers, for the
+  device set in `member_device_ids` (422 without it), whether the fork's wiring still
+  holds (issue #2240). It runs the edge pass (TOPO-VAL-5) over the latest saved version's
+  canvas, never the draft, without the devices outside the set and the lines that end on
+  them, and over only the lines the fork holds wiring for, so a line a save accepted and
+  left unwired (TOPO-FORK-18) is not judged. The answer is `TopologyValidationResponse`,
+  `device_ids` holding the canvas's devices of the set and `invalid_routes` always empty.
+  A reservation with no fork is 404 `Fork not found`, a saved canvas without the shape is
+  409 (TOPO-SHAPE-6's answer), and a fork whose saved canvas is null is valid. It reads
+  only, in either fork status, and calls no other service. \
+  Enforced in: `services/cabling/app/routes/forks.py` (`validate_fork_internal`); `services/cabling/app/services/topology_validation.py` (`validate_fork_wiring`); `services/cabling/app/schemas/fork.py` (`ForkValidateRequest`) \
+  Pinned by: `services/cabling/tests/test_fork_validate.py` (`test_a_reservation_with_no_fork_is_404`, `test_a_wired_line_that_lost_its_cable_is_named`, `test_a_device_outside_the_new_set_and_its_lines_are_left_out`, `test_a_line_the_save_left_unwired_is_not_judged`, `test_the_latest_saved_canvas_is_judged_never_the_draft`, `test_a_fork_saved_with_no_canvas_is_valid_and_names_nothing`, `test_a_saved_canvas_without_the_shape_is_409`, `test_the_answer_changes_nothing`, `test_the_device_set_is_required`)
 - **TOPO-CLAIM-1.** A wire to build whose `(device, port)` endpoint is already in a wire
   of another `ACTIVE` fork refuses the save or create with 409
   `{message, conflicts: [{reservation_id, device_id, port}]}`, conflicts sorted;
@@ -2642,9 +2655,21 @@ reservation's fork opens read-only.
   (TOPO-UIFORK-10's server marks do not block); it adds newly drawn
   devices to the reservation before saving the fork (a failure there blocks the save),
   removes dropped devices only after the save succeeds, and never writes the parent
-  topology. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`disables the Commit button with the invalid-edge count when an edge has no physical path, and never calls the fork save`, `PATCH-adds a newly drawn device to the reservation BEFORE saving the fork (issue #701)`, `a failed device-set PATCH blocks the fork save entirely (issue #701)`, `PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)`, `commit calls the fork save and the device PATCH, never the parent topology PUT`)
+  topology. So the save releases a dropped device's wires and the change of the device set
+  after it releases the device, in that order. A canvas with no device is refused before
+  anything is sent, since the device set after the save would be refused (issue #2240).
+  When the change after the save is not accepted, the canvas is stored and its wires are
+  released, and one message, which stays until dismissed or the next Commit, says so,
+  names each dropped device (the first ten, then how many more), gives the reason (the
+  refusal's own names where it has them, else the server's sentence), and says what to do.
+  Where the answer does not tell that nothing changed (no answer, a 500, 502, or 504) it
+  says the removal was not confirmed, not that the devices are still booked. It says to
+  commit again only where a second try can succeed: with no answer, a status of 500 or
+  more, 408, 429, and RES-PATCH-15's concurrent-edit 409. An add refused for a line that
+  cannot be wired (RES-PATCH-8) also says that the last committed canvas has the line, and
+  to commit without the new devices first. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/deviceSetAfterSave.ts` (`deviceSetAfterSaveText`, `toastDeviceSetAfterSave`, `NO_DEVICE_COMMIT_TEXT`, `COMMIT_WITHOUT_NEW_DEVICES_TEXT`) \
+  Pinned by: `frontend/src/test/lib/deviceSetAfterSave.test.ts` (`deviceSetAfterSaveText`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_device_the_topology_draws_leaves_the_reservation_in_one_commit`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device taken off whose removal is refused after the save (issue #2240)`, `a canvas with no device is refused before anything is sent (issue #2240)`, `an add refused for a line of the last committed canvas says to commit without it first (issue #2240)`, `disables the Commit button with the invalid-edge count when an edge has no physical path, and never calls the fork save`, `PATCH-adds a newly drawn device to the reservation BEFORE saving the fork (issue #701)`, `a failed device-set PATCH blocks the fork save entirely (issue #701)`, `PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)`, `commit calls the fork save and the device PATCH, never the parent topology PUT`)
 - **TOPO-UIFORK-3.** A port-claim 409 opens the conflict dialog and keeps the drawing; a
   membership 409 names the devices; routing refusals toast their count, the parser's
   message, or the inventory outage; any other string detail is shown as sent. Each of

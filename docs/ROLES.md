@@ -1337,8 +1337,10 @@ a reservation with a `topology_id` whose canvas names a device outside
 `device_ids` is refused at `422` (`topology_device_not_member`, naming the
 offending device ids) before any row is written, and a PATCH that edits
 `device_ids` on a topology-bound reservation re-runs the same check (`400`,
-same detail shape), so the mismatch never has to wait for the first fork
-write to surface.
+same detail shape) while the reservation has no fork yet, so the mismatch never
+has to wait for the first fork write to surface. Once an `ACTIVE` reservation has
+its fork, the fork judges the edit and a device the topology draws may be removed
+(issue #2240).
 
 ```
 PUT  /api/reservations/{reservation_id}/fork/canvas    # owner or admin, ACTIVE only
