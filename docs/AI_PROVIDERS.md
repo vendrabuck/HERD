@@ -108,7 +108,7 @@ To disable AI without removing the configuration, blank the credential for the a
 - Under `anthropic`: set both `AI_API_KEY=` and `AI_BASE_URL=` (empty); either one alone keeps the provider configured and AI enabled.
 - Under `openai_compat`: set `AI_BASE_URL=` (empty).
 
-Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {...}}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab, the template editor's **Suggest with AI** button, and the **Draft with AI** button, and the guarded endpoints will return 503. A browser page that is already open can go on showing the old state for up to 5 minutes, or until it is reloaded.
+Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {...}}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab, the template editor's **Suggest with AI** button, and the **Draft with AI** button, and the guarded endpoints will return 503. A browser page that is already open can go on showing the old state; reload it.
 
 ## Choosing a model
 
