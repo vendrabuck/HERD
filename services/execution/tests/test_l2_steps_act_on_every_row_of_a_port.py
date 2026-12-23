@@ -24,6 +24,7 @@ from app.services.l2_membership_service import (
 from app.services.nats_consumer import WIRING_PACKAGE_UNLOADABLE_PREFIX, _apply_l2_memberships
 from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_claim import WiringRowClaims
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -32,6 +33,7 @@ from tests._ledger_live_key_index import drop_live_key_indexes
 from tests._moved_join_stage import ACTIVE, OWED, PENDING
 from tests._port_rows_stage import (
     ORDERS,
+    PINNED,
     SEQUENCES,
     T0,
     PortRowsStage,
@@ -415,8 +417,7 @@ async def _owes_a_landed_join(stage: PortRowsStage, **values) -> uuid.UUID:
 @pytest.mark.parametrize("by", ["key", "row_id"])
 async def test_a_failed_removal_keeps_the_reason_of_a_landed_join(stage, by, caplog):
     """Either failure writer, with one line that a removal failed: the row is still judged
-    by its own number, so with another reservation joined on the port in another number the
-    removal is driven."""
+    by its own number, so with a row on a second number of the port the removal is driven."""
     row = await _owes_a_landed_join(stage)
     async with TestSessionLocal() as s:
         with caplog.at_level(logging.WARNING):
@@ -429,10 +430,66 @@ async def test_a_failed_removal_keeps_the_reason_of_a_landed_join(stage, by, cap
     assert actions.count("l2_landed_add_removal_failed") == 1
     kept = (await stage.rows_of())[stage.n1]
     assert (kept.id, kept.attempts, kept.last_error) == (row, 1, l2.LANDED_JOIN_PENDING_REMOVAL)
-    joined = await stage.another_reservation_joins()
+    second = await stage.a_second_number_on_the_port()
     await stage.tick(stage.far)
     assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
-    await stage.check_only({joined})
+    await stage.check_only({second})
+
+
+@pytest.mark.parametrize("by", ["key", "row_id"])
+@pytest.mark.parametrize("cause", list(PINNED))
+async def test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join(
+    stage, by, cause, caplog
+):
+    """Either failure writer: the pinned reason comes first, so no tick selects the row, and
+    the row's own reason stays behind it, once however often the removal is refused. A
+    retryable failure after that leaves the row's own reason alone on it."""
+    row = await _owes_a_landed_join(stage)
+    pinned = PINNED[cause](stage.s1)
+
+    async def refused(reason: str) -> str:
+        async with TestSessionLocal() as s:
+            await l2.record_l2_failed(
+                *(s, stage.a, stage.n1, stage.s1, P1, 0, reason),
+                intended="RELEASED",
+                row_id=row if by == "row_id" else None,
+            )
+        assert await stage.row(row) == (*OWED, stage.n1)
+        return await stage.last_error(row)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            assert await refused(pinned) == f"{pinned}; {l2.LANDED_JOIN_PENDING_REMOVAL}"
+            assert await stage.tick(stage.far) == []
+        assert await refused("remove_from_vlan failed: boom") == l2.LANDED_JOIN_PENDING_REMOVAL
+    actions = [getattr(r, "action", "") for r in caplog.records]
+    assert actions.count("l2_landed_add_removal_failed") == 3
+    await stage.tick(stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
+
+
+async def test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike(stage):
+    """`_owes_landed_join` in SQL and `owes_a_landed_join` in Python, over reasons that hold
+    the constant whole, behind another reason, cut short, in another case, or not at all."""
+    reason = l2.LANDED_JOIN_PENDING_REMOVAL
+    pinned = [f"{text(stage.s1)}; {reason}" for text in PINNED.values()]
+    others = [None, "", "x", reason[1:], reason[:-1], f"{reason} ", reason.upper()]
+    others += [text(stage.s1) for text in PINNED.values()]
+    others += [l2.JOIN_UNDO_PENDING_REMOVAL, l2.FROZEN_JOIN_PENDING_REMOVAL]
+    await stage.seed()
+    rows = {
+        await stage.seed_row(f"0/2/{i}", status="FAILED", intended="RELEASED", last_error=text): (
+            text
+        )
+        for i, text in enumerate([reason, *pinned, *others])
+    }
+    # The same reason on a row of the join direction owes nothing.
+    build = await stage.seed_row("0/3/0", status="FAILED", last_error=reason)
+    async with TestSessionLocal() as s:
+        found = set(await s.scalars(select(L2PortAssignment.id).where(l2._owes_landed_join())))
+    assert build not in found
+    assert {rows[i] for i in found} == {reason, *pinned}
+    assert {t for t in rows.values() if l2.owes_a_landed_join(t)} == {reason, *pinned}
 
 
 async def test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number(stage):
@@ -447,12 +504,16 @@ async def test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number(stag
     assert stage.on_the_port() == {stage.vlan}
 
 
+@pytest.mark.parametrize("pinned", [False, True], ids=["owed", "refused_with_a_pin"])
 @pytest.mark.parametrize("frozen", [False, True], ids=["live", "frozen"])
-async def test_a_failed_re_add_over_a_landed_join_s_removal(stage, frozen):
+async def test_a_failed_re_add_over_a_landed_join_s_removal(stage, frozen, pinned):
     """A build failure by key on the row's own allocation. On a live reservation the port
     has a pending join, which the next tick drives; on a frozen one the row goes on owing
-    the removal, and keeps the reason that says so."""
-    row = await _owes_a_landed_join(stage, attempts=2)
+    the removal under the reason that says so, alone, so the tick drives that."""
+    reason = l2.LANDED_JOIN_PENDING_REMOVAL
+    if pinned:
+        reason = f"{PINNED['package_broken'](stage.s1)}; {reason}"
+    row = await _owes_a_landed_join(stage, attempts=2, last_error=reason)
     if frozen:
         await stage.freeze()
     async with TestSessionLocal() as s:

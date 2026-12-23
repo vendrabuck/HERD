@@ -6634,10 +6634,10 @@ async def _teardown_ledger_rows(
     )
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
-        LANDED_JOIN_PENDING_REMOVAL,
         TEARDOWN_PENDING_VLAN_REMOVAL,
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
+        owes_a_landed_join,
         park_stale_l2_build,
         release_l2_membership,
         settle_removal_if_number_held,
@@ -6740,12 +6740,13 @@ async def _teardown_ledger_rows(
         # too, from the released number it names (the frozen reservation's success then
         # releases it, settle_undone_join refusing a frozen row). So is one that owes the
         # removal of a landed join (issue #2176), a pending join until a pass settled it
-        # or parked it: its attempts start again at 0 in the park below.
+        # or parked it, also after a removal that failed with a pinned reason: its attempts
+        # start again at 0 in the park below.
         l2_owed = [
             row
             for row in all_failed
             if row.intended == "RELEASED"
-            and row.last_error in (JOIN_UNDO_PENDING_REMOVAL, LANDED_JOIN_PENDING_REMOVAL)
+            and (row.last_error == JOIN_UNDO_PENDING_REMOVAL or owes_a_landed_join(row.last_error))
         ]
     if l2_rows or l2_failed or l2_owed:
         _nil = uuid.UUID(int=0)

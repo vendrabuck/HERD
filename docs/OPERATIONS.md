@@ -226,6 +226,17 @@ change then moves the port's next join to another allocation of the reservation,
 owes the removal again, with the last error `the port joins on another VLAN allocation;
 pending removal from this one`, and the retry drives it.
 
+A row intended `RELEASED` can also show the last error `the port's join on this VLAN
+allocation landed or may have landed; pending removal from its number`. The port joined on
+another allocation of the reservation, or a fork save dropped it, while this join had
+reached the switch or may have. The row owes one removal, and the retry drives it: below the
+attempts cap there is nothing to do. When the removal cannot be driven because of the
+switch's driver package, its template, or its field data, the last error starts with that
+reason (`recorded hop unresolvable: ...`) and ends with the sentence above, and no retry
+drives the row. Mend the cause first. If the reservation is still active, the removal is then
+driven when it ends; if it has already ended, run the admin re-drive (the table in the next
+section). The row is `RELEASED` once the removal succeeds, and leaves the tab.
+
 ### VLAN numbers held by a failed membership
 
 A VLAN allocation stays assigned while a `FAILED` membership row names it. A row intended
@@ -256,7 +267,7 @@ What ends the hold depends on the row:
 |---|---|
 | Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another reservation's membership holds the port. |
 | Intended `RELEASED`, attempts at the cap | A manual retry; the tick no longer drives the row. |
-| Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back on the same allocation and a later one that removes it. |
+| Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back on the same allocation and a later one that removes it. A row whose last error ends with `pending removal from its number` is also driven when the reservation ends, if the cause is fixed by then. |
 | Intended `RELEASED`, its `last_error` says the switch was not found | Nothing in HERD settles the row yet (tracked as issue #2177). It stays listed; the number stays held in a component only while another switch of the allocation is in it. |
 | Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number, or one whose join takes another allocation of the reservation, which turns the row into an owed removal, the first line of this table. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
 | Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |

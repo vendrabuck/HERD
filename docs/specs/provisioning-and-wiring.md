@@ -183,7 +183,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   WIRE-LEDGER-3, or that dropped the port, WIRE-STALE-2). The add landed, so the row goes
   on owing the removal that is now needed. Its reason becomes
   `LANDED_JOIN_PENDING_REMOVAL`, in one `UPDATE` that matches the row only while it owes a
-  removal on this allocation, so the row is judged by its own number (WIRE-LEDGER-16) and
+  removal on this allocation, so the row is judged by its own number, also after a removal
+  that failed with a pinned reason (WIRE-LEDGER-16), and
   the end of the reservation drives its removal (WIRE-TEARDOWN-6); the two landed-add
   reasons of WIRE-LEDGER-16 are kept, and no other column changes. One WARNING line says
   so under the action `l2_join_left_parked_row`. Any other row of the port, and every row of
@@ -538,13 +539,23 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   whose driver ignores the contract may strip that holder. Both failure writers keep these
   three reasons on a failed removal whose reason is retryable (by key and by row id), so the
   rule holds across retries; one WARNING line with the action `l2_landed_add_removal_failed`
-  and no error text says the removal failed. A build failure by key leaves a row under the
-  first two reasons as it is; on a row under `LANDED_JOIN_PENDING_REMOVAL` it is recorded,
+  and no error text says a removal failed on a row that keeps its reason. A build failure by
+  key leaves a row under the first two reasons as it is; on a row under `LANDED_JOIN_PENDING_REMOVAL` it is recorded,
   so a failed re-add on a live reservation leaves a pending join on the row's own
   allocation, and on a frozen one, where the row goes on owing the removal (WIRE-LEDGER-17),
-  the reason is kept. A failure with a pinned non-retryable reason (a deleted switch, a
-  broken driver package) replaces the reason as on any row, so the tick stops selecting a
-  row it cannot drive (WIRE-RETRY-14). Which rule applies, and the
+  that reason stands alone on it. A failure with a pinned non-retryable reason (a deleted
+  switch, a broken driver package) replaces the first two reasons as on any row, so the tick
+  stops selecting a row it cannot drive (WIRE-RETRY-14). On a row under
+  `LANDED_JOIN_PENDING_REMOVAL` it is recorded followed by `; ` and that reason
+  (`_landed_join_failure`), whatever the pinned reason and however often it is recorded: the
+  tick stops selecting the row all the same, the own-number rule above still applies to it,
+  the end of the reservation still drives its removal (WIRE-TEARDOWN-6), and the admin
+  re-drive matches the pinned reason before it (WIRE-RETRY-21). A later
+  retryable failure leaves `LANDED_JOIN_PENDING_REMOVAL` alone on the row again. So no
+  failed removal changes the rule such a row is judged by; what ends it is a removal that
+  succeeds, the port holding the row's own number live, or a join of the port on the same
+  allocation, which takes the row (WIRE-LEDGER-2). Below, "under
+  `LANDED_JOIN_PENDING_REMOVAL`" means either form. Which rule applies, and the
   row's number, are read from the row as it stands under the retry's row lock, not
   from the copy the retry loaded, and a row of the second kind whose allocation no
   longer resolves to a number is never settled this way. An ordinary row is settled
@@ -564,8 +575,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   wiring_changed reconcile does the same for each stale join it would
   park and remove, by the number of the allocation it read the row on (#2092,
   WIRE-STALE-2), and never applies the ordinary rule to it either. \
-  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`supersede_release_if_reclaimed`); `services/execution/app/services/l2_membership_service.py` (`supersede_l2_release_if_reclaimed`, `_own_number_pending_removal`, `settle_removal_if_number_held`, `park_stale_l2_build_unless_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`, `_reconcile_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_number_left_on_a_port_keeps_a_row_until_its_removal_is_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
+  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`supersede_release_if_reclaimed`); `services/execution/app/services/l2_membership_service.py` (`supersede_l2_release_if_reclaimed`, `_own_number_pending_removal`, `_owes_landed_join`, `owes_a_landed_join`, `_landed_join_failure`, `settle_removal_if_number_held`, `park_stale_l2_build_unless_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`, `_reconcile_l2_memberships`) \
+  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join`, `test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_join_that_lands_after_its_row_was_parked_has_its_removal_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
 - **WIRE-LEDGER-17.** A build failure written by key (the reconcile path: `record_l1_failed`,
   `record_l2_failed`, `record_route_failed` with no row id, and
   `record_route_reconcile_failed`) on a reservation whose wiring is frozen is recorded
@@ -576,7 +587,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   whose allocation is not the nil placeholder (the write's allocation, or the row's
   own when the write names none), on L3 every build failure. L1 and L2 keep the
   failure's own `last_error`, but for an L2 row under `LANDED_JOIN_PENDING_REMOVAL`, which
-  keeps that reason (WIRE-LEDGER-16); L3 records the park's retryable reason,
+  is left with that reason alone (WIRE-LEDGER-16); L3 records the park's retryable reason,
   `TEARDOWN_PENDING_REMOVAL`, whatever the failure's reason, as the teardown's park
   does, so the tick selects the pin (a pinned reason would exclude it); a removal that
   then fails for the same cause records it again, release-direction (#1199). The
@@ -1817,7 +1828,10 @@ goes, the port leaves it.
   one WARNING line under its action `l2_moved_join_parked`. A later retry pass, or the end
   of the reservation (WIRE-TEARDOWN-6), drives that removal, unless the port holds the
   row's own number live (WIRE-LEDGER-16), and the allocation is held until then
-  (WIRE-VLAN-4). A reconcile runs this step before its reservation-wide check, so an
+  (WIRE-VLAN-4). After a removal that failed with a pinned reason no retry pass drives it
+  (WIRE-RETRY-14); the end of the reservation still does, and on an ended reservation the
+  admin re-drive, for the reasons it takes (WIRE-RETRY-21). A reconcile runs this step
+  before its reservation-wide check, so an
   allocation the settlement freed is released in the same save. An ACTIVE row on the
   pending join's own allocation is that row itself, joined since it was read
   (WIRE-LEDGER-3), and nothing is written. So a pending join that a tick selects beside an
@@ -2558,7 +2572,8 @@ WIRE-FREEZE-1.
   join's add (`JOIN_UNDO_PENDING_REMOVAL`, WIRE-VLAN-4), removed from its released
   allocation's number with the ACTIVE rows (the frozen reservation's success then
   releases it), and since #2176 the port of a row that owes the removal of a landed join
-  (`LANDED_JOIN_PENDING_REMOVAL`, WIRE-L2-8), a pending join until a pass settled or parked
+  (`LANDED_JOIN_PENDING_REMOVAL`, WIRE-L2-8, alone or after a pinned reason,
+  WIRE-LEDGER-16), a pending join until a pass settled or parked
   it, unless that number is held live on the port (the own-number check below, #2081): a
   build that did not confirm may still have landed (a driver
   call that timed out, WIRE-CLAIM-9), and an L3 pin records the routes a failed
@@ -2905,7 +2920,9 @@ interface in section 8.15.
   package, WIRE-DRIVER-7), or one equal to `wiring_template_missing_reason` for the
   row's own layer and switch, or one equal to `wiring_field_data_withheld_reason` for
   the row's own layer and switch (WIRE-DRIVER-9, issue #1842; a switch still withheld
-  when the re-drive reads it is pinned again, undriven, and reported `still_failed`).
+  when the re-drive reads it is pinned again, undriven, and reported `still_failed`). On an
+  L2 row that owes a landed join's removal, the reason compared is the pinned one before
+  `; ` and `LANDED_JOIN_PENDING_REMOVAL` (WIRE-LEDGER-16).
   On L2 the row must also name an allocation that exists
   and is not the nil placeholder (a number to remove). Every other row is neither driven
   nor reported: build rows, release rows with a retryable reason (the tick's work), and
@@ -2916,7 +2933,7 @@ interface in section 8.15.
   no attempt, cannot starve the tick's batches (#1190); a row the re-drive leaves FAILED
   waits for the next call. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`redrive_pinned_releases`, `is_redrivable_pinned_release`); `services/execution/app/services/nats_consumer.py` (`WIRING_PACKAGE_UNLOADABLE_PREFIX`, `wiring_template_missing_reason`, `wiring_field_data_withheld_reason`) \
-  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_the_admin_redrive_finishes_a_pinned_owed_removal_beside_the_join`)
+  Pinned by: `services/execution/tests/test_wiring_pinned_release_redrive.py` (`test_a_broken_package_at_teardown_pins_every_release_row_and_no_channel_drives_it`, `test_once_the_package_is_fixed_the_redrive_removes_every_layers_release`, `test_a_missing_template_at_teardown_is_redriven_once_the_template_is_back`, `test_a_withheld_switch_at_teardown_is_pinned_and_redriven_once_its_field_data_is_fixed`, `test_a_release_row_whose_switch_was_not_found_is_never_driven`, `test_build_rows_retryable_releases_and_unresolvable_hops_are_left_alone`, `test_an_l2_release_with_no_vlan_number_is_left_alone`, `test_the_redrive_predicate_over_every_reason_direction_status_and_layer`, `test_every_permanent_load_failure_reason_is_redrivable_and_no_transient_one_is`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_the_admin_redrive_finishes_a_pinned_owed_removal_beside_the_join`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`)
 - **WIRE-RETRY-22.** The re-drive runs only on a reservation whose wiring is frozen (its
   terminal event was handled, WIRE-FREEZE-1, which is forward-only); otherwise it raises
   `WiringReservationNotFrozen` before any read of a switch, and the route answers 409.
@@ -3768,7 +3785,9 @@ and the live-Postgres suite `test_l2_steps_act_on_every_row_of_a_port_live_pg.py
 share the staged sequences of `services/execution/tests/_port_rows_stage.py`. The live suite
 adds a save against a tick inside its add, in the orders that end with one ACTIVE row and
 with two, and two passes settling one pending join at once, in a scratch schema seeded with
-another reservation's rows, asserted unchanged. Two integration tests in
+foreign rows, asserted unchanged. The shared sequences refuse a landed join's removal with
+each pinned reason a release can record, from each way the row comes to owe it, with the
+cause mended before the reservation ends and after. Two integration tests in
 `tests/integration/test_l2_reconcile.py` write the port's second row in the database, since
 no API call leaves it on purpose
 (`test_l2_one_save_removes_a_port_from_both_of_its_allocations`,
@@ -3837,8 +3856,10 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     re-driven). Such a row no
     longer counts as owing a lost join's undo either: the apply drives joins on the
     port again (`membership_owes_undo` is false), and the terminal teardown no longer
-    removes its port (its owed-row filter selects the reasons `JOIN_UNDO_PENDING_REMOVAL`
-    and `LANDED_JOIN_PENDING_REMOVAL`). It still owes a removal from its number, so since
+    removes its port (of these reasons its owed-row filter selects
+    `JOIN_UNDO_PENDING_REMOVAL`). This item is about the two reasons of #1413: a row under
+    `LANDED_JOIN_PENDING_REMOVAL` keeps that reason behind a pinned one, and with it these
+    rules (WIRE-LEDGER-16). A row of this item still owes a removal from its number, so since
     #2132 no writer moves it off that
     number: a later join records a row of its own.
   - The check for a live membership holding the number on the port and the
@@ -3917,13 +3938,12 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     predates #1413; applying the own-number rule to those rows too is an owner
     decision, since on a one-access-VLAN device whose driver ignores the contract the
     removal it would drive could strip the holder. Conversely, a row parked for a landed
-    add, or for a join that may have landed beside an `ACTIVE` row of its port
-    (`LANDED_JOIN_PENDING_REMOVAL`, #2176), is removed from its number even when the holder
-    is in another one: on a one-access-VLAN device that removal is not needed, and with a
-    driver that sends
+    add is removed from its number even when the holder is in another one: on a
+    one-access-VLAN device that removal is not needed, and with a driver that sends
     `no switchport access vlan <N>` without reading the port's access VLAN first, it
     strips the holder, unless the device ignores or rejects a number the port is not in
-    (not verified here). Since #2132 the same holds for an
+    (not verified here). A row under `LANDED_JOIN_PENDING_REMOVAL` (#2176) follows the
+    landed add's rule (WIRE-LEDGER-16). Since #2132 the same holds for an
     ordinary release row whose port joined again on another allocation of the same
     reservation in a different number: the join's row is `ACTIVE`, the row owing the
     removal of the old number keeps it, and the retry drives that removal after the

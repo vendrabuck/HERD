@@ -8,15 +8,16 @@ WIRE-L2-8).
 member P2 on S2 stays wired in every save, and N1, in the component of S1. P1 on S1 is the
 port with a row on each. S1 keeps a port in several numbers at once: `configured` holds the
 numbers each port is in, and every pass a stage runs ends in `check_the_ledger`, which
-holds the ledger to two invariants of its own: every number a port is configured in has a
-row naming it, and an allocation is released only when no row names it.
+checks the rows and the allocations against the calls driven.
 
-Two invariants of the steps themselves:
+Three invariants of the steps themselves:
 
 - after one save without P1 whose removals succeed, P1 has no `ACTIVE` row, each row's own
   number was removed once, and a removal that failed is owed on its own row;
 - a pending join beside an `ACTIVE` row of P1 on the other allocation is settled by the
-  pass that meets it: owed from its own number, or released when P1 holds that number.
+  pass that meets it: owed from its own number, or released when P1 holds that number;
+- a row that owes the removal of a landed join goes on owing it, judged by its own number,
+  whatever reason a removal is refused for, until a removal succeeds.
 """
 
 import uuid
@@ -24,7 +25,17 @@ from datetime import datetime, timedelta, timezone
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
+from app.services.l2_membership_service import (
+    LANDED_JOIN_PENDING_REMOVAL,
+    record_l2_membership_active,
+)
+from app.services.nats_consumer import (
+    WIRING_PACKAGE_UNLOADABLE_PREFIX,
+    WIRING_UNRESOLVABLE_REASON,
+    wiring_field_data_withheld_reason,
+    wiring_template_missing_reason,
+)
+from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy import select
 
 from tests._held_allocation_stage import P1
@@ -33,6 +44,14 @@ from tests._moved_join_stage import ACTIVE, OWED, PENDING, MovedJoinStage
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 # Which of P1's two rows is the older one.
 ORDERS = ("n0_first", "n1_first")
+# The pinned reason a removal on S1 records for each cause S1 cannot be driven for: every
+# one a release of an L2 row can meet (`wiring_switch_read_failure`, `_wiring_load_failure`).
+PINNED = {
+    "package_broken": lambda s1: f"{WIRING_PACKAGE_UNLOADABLE_PREFIX}DriverPackageError",
+    "template_missing": lambda s1: wiring_template_missing_reason("l2", s1),
+    "field_data_withheld": lambda s1: wiring_field_data_withheld_reason("l2", s1),
+    "switch_not_found": lambda s1: f"{WIRING_UNRESOLVABLE_REASON}: L2 switch {s1} not found",
+}
 
 
 class PortRowsStage(MovedJoinStage):
@@ -40,6 +59,8 @@ class PortRowsStage(MovedJoinStage):
         super().__init__(sessions, vlan, older_vlan)
         # (action, number) pairs the switch refuses, beside `refuse`.
         self.refuse_numbers: set[tuple[str, int]] = set()
+        # Why S1 cannot be driven, a key of PINNED, or None.
+        self.undrivable: str | None = None
         # Every login and logout, which a pass that has nothing to drive must not make.
         self.sessions_opened = 0
         # The switches as driven: the numbers each (switch, port) is configured in.
@@ -59,6 +80,26 @@ class PortRowsStage(MovedJoinStage):
             (on_port.add if action == "add_to_vlan" else on_port.discard)(number)
         return answer
 
+    def pin(self, cause: str | None) -> None:
+        """S1 cannot be driven for `cause` from now on; None mends it."""
+        self.undrivable = cause
+        self.broken = {self.s1} if cause == "package_broken" else set()
+
+    async def _device(self, device_id, client=None):
+        device = await super()._device(device_id, client)
+        if str(device_id) != self.s1:
+            return device
+        if self.undrivable == "switch_not_found":
+            return None
+        if self.undrivable == "field_data_withheld":
+            return {**device, "field_data_withheld": True}
+        if self.undrivable == "template_missing":
+            return {**device, "template_id": "gone"}
+        return device
+
+    async def _template(self, template_id):
+        return None if template_id == "gone" else await super()._template(template_id)
+
     async def _run(self, wires, body) -> list[tuple]:
         async with self.sessions() as s:
             before = await s.scalars(
@@ -70,9 +111,9 @@ class PortRowsStage(MovedJoinStage):
         return calls
 
     async def check_the_ledger(self, released: set[uuid.UUID] = frozenset()) -> None:
-        """Every number a port is configured in has a row naming it that is not RELEASED, and
-        no such row names an allocation released since `released` was read. Rows of any
-        reservation count."""
+        """The rows and allocations agree with the calls driven: a row that is not RELEASED
+        stands for each number added to a port and not removed, and no such row names an
+        allocation released since `released` was read."""
         async with self.sessions() as s:
             rows = await s.execute(
                 select(
@@ -96,8 +137,8 @@ class PortRowsStage(MovedJoinStage):
         """The numbers P1 is configured in on S1."""
         return self.configured.get((self.s1, P1), set())
 
-    async def another_reservation_joins(self) -> int:
-        """Another reservation's join of P1 on S1 is recorded, in a number of its own."""
+    async def a_second_number_on_the_port(self) -> int:
+        """Record an ACTIVE row of P1 on S1 on a fresh allocation; answers its number."""
         number = self.vlan + 500
         async with self.sessions() as s:
             allocation = VlanAssignment(
@@ -131,11 +172,32 @@ class PortRowsStage(MovedJoinStage):
         await self.two_rows(ACTIVE, PENDING, "n0_first")
         self.configured[self.s1, P1] = {self.older_vlan, self.vlan}
 
+    async def a_join_that_lands_after_its_row_was_parked(self) -> None:
+        """A retry holds P1's pending join on N1 while a save joins P1 on N0 and parks that
+        row; the retry's add then succeeds and is recorded."""
+        await self.seed()
+        row = await self.seed_row(P1, status="FAILED", last_error="add_to_vlan failed: boom")
+        self.join_components()
+        claims = WiringRowClaims()
+        async with self.sessions() as s:
+            assert await claims.claim(s, L2PortAssignment, row, intended="ACTIVE")
+        await self.save(P1, self.far)
+        self.configured[self.s1, P1].add(self.vlan)
+        async with self.sessions() as s:
+            await record_l2_membership_active(
+                s, self.a, self.n1, self.s1, P1, row_id=row, claims=claims
+            )
+
     async def check_only(self, numbers: set[int]) -> None:
         """A has no row of P1 left, N1 is RELEASED, and P1 is in `numbers` alone."""
         assert await self.state() == {}
         assert await self.allocation_status(self.n1) == "RELEASED"
         assert self.on_the_port() == numbers
+
+    async def settle_by_hand(self, row_id, number: int) -> None:
+        """P1 was removed from `number` at the switch, and its row is RELEASED."""
+        self.on_the_port().discard(number)
+        await self.set_row(row_id, status="RELEASED", last_error=None)
 
     async def two_rows(self, on_n0, on_n1, order: str, **n1_values) -> tuple[uuid.UUID, uuid.UUID]:
         """Seed P1's rows in the given (status, intended) states; their ids, N0's first."""
@@ -347,8 +409,8 @@ async def the_two_allocations_hold_one_number(stage: PortRowsStage, by: str):
 
 async def a_settled_join_that_landed(stage: PortRowsStage, then: str):
     """A tick settles a pending join that had landed. The port then leaves, by a save or
-    because the reservation ends, and another reservation joins it in a number of its own
-    before the next tick: the removal from N1's number is driven all the same."""
+    because the reservation ends, and a row on a second number is recorded on it before the
+    next tick: the removal from N1's number is driven all the same."""
     await stage.a_join_that_landed_beside_the_active_row()
     await stage.tick(P1, stage.far)
     if then == "the_reservation_ends":
@@ -357,10 +419,10 @@ async def a_settled_join_that_landed(stage: PortRowsStage, then: str):
     else:
         await stage.save(stage.far)
         assert await stage.state() == {stage.n1: OWED}
-    joined = await stage.another_reservation_joins()
+    second = await stage.a_second_number_on_the_port()
     await stage.tick(stage.far)
     assert stage.port_calls().count(("remove_from_vlan", stage.vlan)) == 1
-    await stage.check_only({joined})
+    await stage.check_only({second})
 
 
 async def a_settled_join_whose_removal_is_refused(stage: PortRowsStage, then: str):
@@ -387,7 +449,8 @@ async def a_settled_join_whose_removal_is_refused(stage: PortRowsStage, then: st
 
 async def a_dropped_port_s_landed_join_whose_removal_is_refused(stage: PortRowsStage, then: str):
     """The save that drops the port removes it from N0, and the switch refuses its removal
-    from N1. The row goes on owing it, whoever joins the port before the next pass."""
+    from N1. The row goes on owing it, and the next pass drives it, also with a row on a
+    second number recorded on the port in between."""
     await stage.a_join_that_landed_beside_the_active_row()
     stage.refuse_numbers = {("remove_from_vlan", stage.vlan)}
     await stage.save(stage.far)
@@ -396,9 +459,130 @@ async def a_dropped_port_s_landed_join_whose_removal_is_refused(stage: PortRowsS
     if then == "the_reservation_ends":
         await stage.freeze()
         await stage.teardown()
-    joined = await stage.another_reservation_joins()
+    second = await stage.a_second_number_on_the_port()
     await stage.tick(stage.far)
-    await stage.check_only({joined})
+    await stage.check_only({second})
+
+
+# --- a removal refused with a pinned reason (WIRE-LEDGER-16) ---
+
+
+async def _settled(stage: PortRowsStage, landed: bool) -> None:
+    await stage.a_join_that_landed_beside_the_active_row()
+    if not landed:
+        stage.configured[stage.s1, P1] = {stage.older_vlan}
+    await stage.tick(P1, stage.far)
+
+
+# How P1's row on N1 came to owe a landed join's removal, beside the ACTIVE row on N0.
+LANDED_STARTS = {
+    "timed_out_and_landed": lambda stage: _settled(stage, landed=True),
+    "timed_out_not_landed": lambda stage: _settled(stage, landed=False),
+    "landed_after_the_park": lambda stage: stage.a_join_that_lands_after_its_row_was_parked(),
+}
+
+
+async def _refused_with(stage: PortRowsStage, cause: str) -> None:
+    """P1's row on N1 owes its removal under `cause`'s reason followed by its own, and
+    neither a tick nor a manual retry drives it or changes a column of it."""
+    row = (await stage.rows_of())[stage.n1]
+    assert (row.status, row.intended) == OWED
+    assert row.last_error == f"{PINNED[cause](stage.s1)}; {LANDED_JOIN_PENDING_REMOVAL}"
+    before, driven = await stage.columns(row.id), stage.port_calls()
+    await stage.tick(P1, stage.far)
+    await stage.manual_retry(P1, stage.far)
+    assert await stage.columns(row.id) == before
+    assert stage.port_calls() == driven
+
+
+async def a_removal_refused_with_a_pinned_reason(
+    stage: PortRowsStage, cause: str, start: str, end: str
+):
+    """A tick's removal of P1 from N1 is refused with a pinned reason. The cause is mended,
+    before the reservation ends or after. The end drives the removal when it can. When the
+    end is refused too, and a re-drive before the mend, the row keeps both reasons; after the
+    mend, with a row on a second number recorded on the port, a tick selects nothing and the
+    re-drive removes P1 from N1. A row whose switch was not found is not re-driven
+    (WIRE-RETRY-21), and the terminal event delivered again removes P1."""
+    await LANDED_STARTS[start](stage)
+    stage.pin(cause)
+    await stage.tick(P1, stage.far)
+    await _refused_with(stage, cause)
+    if end == "after_the_mend":
+        stage.pin(None)
+        await _refused_with(stage, cause)
+    stage.drives.clear()
+    await stage.freeze()
+    await stage.teardown()
+    removal = ("remove_from_vlan", stage.vlan)
+    if end == "after_the_mend":
+        assert stage.port_calls().count(removal) == 1
+        second = await stage.a_second_number_on_the_port()
+        await stage.tick()
+        assert await stage.redrive() == []
+        await stage.check_only({second})
+        return
+    # The ACTIVE row on N0 owes an ordinary removal now, under the pinned reason alone.
+    await _refused_with(stage, cause)
+    await stage.redrive()
+    await _refused_with(stage, cause)
+    assert stage.port_calls() == []
+    n0_row = (await stage.rows_of())[stage.n0]
+    assert n0_row.last_error == PINNED[cause](stage.s1)
+    await stage.settle_by_hand(n0_row.id, stage.older_vlan)
+    stage.pin(None)
+    second = await stage.a_second_number_on_the_port()
+    assert await stage.tick() == []
+    await stage.redrive()
+    if cause == "switch_not_found":
+        assert stage.port_calls() == []
+        await _refused_with(stage, cause)
+        await stage.teardown()
+    assert stage.port_calls() == [removal]
+    await stage.check_only({second})
+
+
+async def a_dropped_port_refused_with_a_pinned_reason(stage: PortRowsStage, cause: str):
+    """The save that drops P1 is refused with a pinned reason: both of its rows owe a
+    removal. The cause is mended and the reservation ends: its end removes P1 from N1, whose
+    join landed, and the re-drive removes P1 from N0."""
+    await stage.a_join_that_landed_beside_the_active_row()
+    stage.pin(cause)
+    await stage.save(stage.far)
+    await _refused_with(stage, cause)
+    assert await stage.state() == {stage.n0: OWED, stage.n1: OWED}
+    stage.pin(None)
+    await stage.freeze()
+    await stage.teardown()
+    assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
+    assert await stage.state() == {stage.n0: OWED}
+    if cause == "switch_not_found":
+        return
+    await stage.redrive()
+    await stage.check_only(set())
+
+
+async def a_pinned_removal_past_the_cap(stage: PortRowsStage):
+    """The row is at the attempts cap when its removal is refused with a pinned reason. The
+    end of the reservation drives it with its attempts back at 0; the switch refuses that
+    call, which leaves the row's own reason alone on it, and the next tick drives it."""
+    await stage.a_join_that_landed_beside_the_active_row()
+    await stage.tick(P1, stage.far)
+    row = (await stage.rows_of())[stage.n1]
+    await stage.set_row(row.id, attempts=1_000)
+    stage.pin("package_broken")
+    await stage.manual_retry(P1, stage.far)
+    await _refused_with(stage, "package_broken")
+    stage.pin(None)
+    stage.refuse_numbers = {("remove_from_vlan", stage.vlan)}
+    await stage.freeze()
+    await stage.teardown()
+    row = (await stage.rows_of())[stage.n1]
+    assert row.last_error == LANDED_JOIN_PENDING_REMOVAL
+    assert 0 < row.attempts < 1_000
+    stage.refuse_numbers = set()
+    await stage.tick()
+    await stage.check_only(set())
 
 
 SEQUENCES = {
@@ -447,4 +631,21 @@ SEQUENCES = {
         )
         for then in ends
     },
+    **{
+        f"pinned_{cause}_{start}_ends_{end}": (
+            lambda stage, c=cause, s=start, e=end: a_removal_refused_with_a_pinned_reason(
+                stage, c, s, e
+            )
+        )
+        for cause in PINNED
+        for start in LANDED_STARTS
+        for end in ("after_the_mend", "before_the_mend")
+    },
+    **{
+        f"pinned_{cause}_dropped_port": (
+            lambda stage, c=cause: a_dropped_port_refused_with_a_pinned_reason(stage, c)
+        )
+        for cause in PINNED
+    },
+    "pinned_past_the_cap": a_pinned_removal_past_the_cap,
 }

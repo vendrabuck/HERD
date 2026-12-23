@@ -284,6 +284,10 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
         row's switch>)` (issue #1842), driven once an admin has replaced the
         field_data (a switch still withheld is pinned again, undriven).
 
+    An L2 row that owes a landed join's removal carries the reason followed by
+    `l2_membership_service.PINNED_LANDED_JOIN_ENDING` (issue #2176); the reason before it
+    is the one matched.
+
     Every other pinned reason stays excluded: a switch that was not found (since issue
     #1203 only an inventory 404 records that; a row written before it may carry it from
     a refused read, which the text cannot tell apart, and stays excluded too), a hop
@@ -293,6 +297,7 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     build row (intended ACTIVE) is never re-driven, pinned or not: the re-drive only
     removes. `layer` is "l1", "l2", or "l3"; the L3 switch is the row's `device_id`.
     """
+    from app.services.l2_membership_service import PINNED_LANDED_JOIN_ENDING
     from app.services.nats_consumer import (
         WIRING_PACKAGE_UNLOADABLE_PREFIX,
         wiring_field_data_withheld_reason,
@@ -302,6 +307,8 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     if row.status != "FAILED" or row.intended != "RELEASED":
         return False
     reason = row.last_error or ""
+    if layer == "l2":
+        reason = reason.removesuffix(PINNED_LANDED_JOIN_ENDING)
     if reason.startswith(WIRING_PACKAGE_UNLOADABLE_PREFIX):
         return True
     switch_id = row.device_id if layer == "l3" else row.switch_device_id
