@@ -23,7 +23,7 @@ export function LayerEdge({
 }: EdgeProps<LayerEdgeType>) {
   const layer = data?.layer ?? "L2";
   const baseStyle = ownValue(LAYER_STYLES, layer) ?? LAYER_STYLES.L2;
-  const isProposal = data?.isProposal === true;
+  const isGhost = data?.isProposal === true || data?.isPreview === true;
   const diffStatus = data?.diffStatus;
 
   // Physical reachability is the only authority; applies at every layer
@@ -37,13 +37,13 @@ export function LayerEdge({
   // the layer badge keeps the layer's color whatever the status.
   const label = resolveLayerEdgeLabel(data);
   const { stroke, statusLabel, statusTitle } = label;
-  // Proposals always render dashed in the proposal-edge color so they are
+  // Proposals and a previewed version's lines always render dashed so they are
   // visually distinct from committed edges even when the same L1/L2/L3 style
   // would otherwise apply; a removed-in-diff edge dashes too, since it no
   // longer exists on the compare side.
   const strokeDasharray =
-    isProposal || diffStatus === "removed" ? "4 3" : baseStyle.strokeDasharray;
-  const edgeOpacity = isProposal ? 0.6 : 1;
+    isGhost || diffStatus === "removed" ? "4 3" : baseStyle.strokeDasharray;
+  const edgeOpacity = isGhost ? 0.6 : 1;
 
   // Issue #1784: a stored port name that is not text is not drawn.
   const sourceName = typeof data?.source_port_name === "string" ? data.source_port_name : undefined;

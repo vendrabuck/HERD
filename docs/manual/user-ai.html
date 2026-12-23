@@ -108,7 +108,7 @@
 
     <h2 class="sec" id="ghost">Trust, but verify</h2>
     <p class="sectitle">Reviewing the proposal</p>
-    <p>The plan renders as <strong>ghost nodes</strong> &mdash; dashed, semi-transparent, tagged <span class="badge" style="background:#faf5ff;color:var(--proposal)">PROPOSED</span>. A proposal bar floats above the canvas with the summary. Nothing is saved yet.</p>
+    <p>The plan renders as <strong>ghost nodes</strong> &mdash; dashed, semi-transparent, tagged <span class="badge" style="background:#faf5ff;color:var(--proposal)">PROPOSED</span>. A proposal bar floats above the canvas with the summary. Nothing is saved yet, and until you choose <b>Modify</b> a save, a live edit's draft, and the Reserve button all leave the ghosts out, with any line you drew to one.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -198,7 +198,7 @@
 
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
-      <div><span class="ttl">"Apply device configs" needs admin or a manage grant</span><p>Pushing configs needs admin rights or a manage grant on each device. Without them the topology and reservation are still created; only the config push fails, and the toast names each device whose config failed to apply, with the reason. It also names a device whose push got no answer in time (it may have been configured, so check it) and a device the commit's configuration time limit (five minutes by default) passed before reaching.</p></div>
+      <div><span class="ttl">"Apply device configs" needs admin or a manage grant</span><p>Pushing configs needs admin rights or a manage grant on each device. Without them the topology and reservation are still created; only the config push fails, and the toast names each device whose config failed to apply, with the reason. It also names a device whose push could not be confirmed (it may have been configured, so check it) and a device the commit's configuration time limit (five minutes by default) passed before reaching.</p></div>
     </div>
 
     <h2 class="sec" id="tips">Getting better results</h2>

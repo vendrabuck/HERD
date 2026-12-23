@@ -166,19 +166,6 @@ export interface OwnerDeviceAccessResponse {
   device_ids?: string[] | null;
 }
 
-// GET /reservations/{id}/devices/{device_id}/cable-peer-names (issue #2141,
-// RES-VIEW-9): the far ends of one reservation device's cables, by name only.
-export interface CablePeerName {
-  device_id: string;
-  name: string;
-}
-
-export interface CablePeerNamesResponse {
-  reservation_id: string;
-  device_id: string;
-  peers: CablePeerName[];
-}
-
 // One device of GET /reservations/{id}/activity (issue #1944, RES-ACTIVITY-8).
 export interface DeviceActivity {
   device_id: string;

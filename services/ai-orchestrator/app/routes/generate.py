@@ -5,8 +5,6 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
 from herd_common.auth import make_auth_dependencies
-from herd_common.reservation_window import check_duration, check_start_bounds
-from herd_common.timeutil import to_utc_instant
 from herd_common.validation_errors import extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +22,7 @@ from app.services.availability_client import (
     AvailabilityUnavailableError,
     AvailabilityWindowRefusedError,
 )
+from app.services.booking_window import booking_window
 from app.services.extractor import (
     LIMIT_REFUSAL_CHARGE_TOKENS,
     ExtractionBusy,
@@ -127,8 +126,6 @@ def _window_inventory_provider(
 
 
 WINDOW_HALF_GIVEN_DETAIL = "start_time and end_time must be given together"
-WINDOW_ORDER_DETAIL = "end_time must be after start_time"
-UTC_RANGE_TEXT = "0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z"
 
 
 def _request_window(
@@ -136,40 +133,16 @@ def _request_window(
 ) -> GenerateWindow | None:
     """The request's window as UTC instants, None without one, or a 422 (AI-GEN-1).
 
-    Both times or neither; each converted with `to_utc_instant` (no offset taken as
-    UTC), a value with no UTC equivalent refused with reservations' wording; the end
-    strictly after the start. Then what a reservation create refuses, in its order and
-    with its sentences, judged against `now` with reservations' settings read from the
-    same variables: a start older than now minus RESERVATION_START_GRACE_SECONDS, a
-    start later than now plus RESERVATION_MAX_START_AHEAD_SECONDS, and a window longer
-    than RESERVATION_MAX_DURATION_SECONDS (`herd_common.reservation_window`, the checks
-    reservations itself runs). Reads nothing, so a refused window makes no inventory
-    or availability call.
+    Both times or neither; then what a reservation create refuses for the window, judged
+    against `now` by `booking_window`, the check `POST /commit` makes too. Reads nothing,
+    so a refused window makes no inventory or availability call.
     """
     if start_time is None and end_time is None:
         return None
     if start_time is None or end_time is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, WINDOW_HALF_GIVEN_DETAIL)
-    instants: dict[str, datetime] = {}
-    for field, value in (("start_time", start_time), ("end_time", end_time)):
-        try:
-            instants[field] = to_utc_instant(value)
-        except OverflowError:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                f"{field} must fall between {UTC_RANGE_TEXT} once converted to UTC",
-            ) from None
-    start, end = instants["start_time"], instants["end_time"]
-    if end <= start:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, WINDOW_ORDER_DETAIL)
     try:
-        check_start_bounds(
-            start,
-            now,
-            grace_seconds=settings.reservation_start_grace_seconds,
-            max_start_ahead_seconds=settings.reservation_max_start_ahead_seconds,
-        )
-        check_duration(start, end, max_duration_seconds=settings.reservation_max_duration_seconds)
+        start, end = booking_window(start_time, end_time, now)
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(e)) from None
     return GenerateWindow(start_time=start, end_time=end)

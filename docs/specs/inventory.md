@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation), reservations (the names of a reservation device's cable far ends that are switches: name and connection type), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1013,7 +1013,9 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
-  `dut_only` on, so a granted non-Management device is not listed. \
+  `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
+  device cabled to a visible device under test (INV-LIST-3) reaches them with the cable,
+  not from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
@@ -1139,9 +1141,10 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
-  `Management` package. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
+  `Management` package: HERD's one definition of a device under test, which cabling's
+  cable list judges by too (`topology.md`, TOPO-CONN-15). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`); `services/common/herd_common/connection_types.py` (`DUT_CONNECTION_TYPES`, `connection_type_is_dut`) \
+  Pinned by: `services/inventory/tests/test_dut_connection_types.py` (`test_every_connection_type_is_classified`, `test_the_shared_set_is_exactly_the_dut_members`, `test_dut_only_keeps_exactly_the_devices_the_shared_judgment_calls_duts`); `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
@@ -1167,11 +1170,31 @@ filter pages through the device templates instead of stopping at the first 500
   omitted, and an old object holding only `search` still loads. \
   Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`, `serializeInventoryFilter`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`persists every field, merges the search write with the filters, and round-trips`, `an old saved { search } object keeps working`, `restores saved filters into the controls and the first request`)
-- **INV-LIST-8.** A saved status or topology outside the known values, or a saved
-  template id that is not among the loaded device templates, falls back to All and is
-  never sent; the device query waits while a saved template id is being checked. \
-  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`)
+- **INV-LIST-8.** A saved status or topology outside the known values falls back to All
+  and is never sent. A saved template id is checked against the device templates, and only
+  a read of that list that succeeded counts (issue #2226): when the list read does not have
+  the id, the filter falls back to All, the id is not sent, and the next save of the
+  page's filters leaves it out. While the list is loading or its read has failed, the id is
+  not sent either, but every save of the page's filters keeps it. While the list loads, the
+  device query waits and the page shows its loading state and no device, not even one
+  fetched before the preferences arrived, so nothing can be selected. When the read failed, the page asks for the devices without the
+  Template filter and shows, beside that filter, `Could not load templates.` with the
+  reason and Retry (`LoadError`), and, when a template is saved, `Your saved Template
+  filter is not applied until the templates load.` The error stays until the list is read:
+  while a Retry, or a return to the window, reads it again, the button reads `Retrying...`
+  and keeps the focus. Any other filter changed meanwhile is asked for at once. In both states the select shows the
+  saved choice, not All, as `Loading name` or `Unknown template`, and Clear filters is
+  offered, so an explicit All or Clear filters erases the saved template at any moment.
+  When a later read succeeds and has the template, the filter applies and the list goes
+  back to its first page. Rendering alone never saves a filter. While a request for a
+  changed filter or another page is out, the previous view's devices stay, dimmed
+  (`aria-busy`), under a `Loading devices...` status only a screen reader gets; their
+  selection boxes are `aria-disabled` and ignore a click, so one with the focus keeps it,
+  and Delete Selected is not offered. An empty previous view is not dimmed (INV-LIST-19).
+  A background read of the same view (a return to the window) dims nothing and keeps the
+  selection. \
+  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `stays failed with its reason while a failed list is read again, until it is read`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live`, `a return to the window that reads a failed list again never removes the error`, `while the list loads, rows fetched before are not shown under another filter`, `while the list loads, no row can be selected and no bulk action is offered`, `after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected`, `while a changed filter's rows load, a status says so and a focused %s box keeps the focus`, `a background read of the same view dims nothing and keeps the selection`, `an empty previous view says it is loading, undimmed, not that nothing matches`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
   preferences finish loading is held until they arrive and then saved merged over the
@@ -1194,7 +1217,8 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`); `frontend/src/test/pages/InventoryPage.test.tsx` (`prunes expansion and clears selection when a filter changes the list`, `keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`)
 - **INV-LIST-13.** An expanded row lists the device's ports and, per port, the device
-  and port it is cabled to, matched by port name. When the ports fetch fails, the row
+  and port it is cabled to, matched by port name and drawn as TOPO-CONN-16 says
+  (`topology.md`). When the ports fetch fails, the row
   shows `Could not load this device's ports.` and the server's reason with Retry in place
   of the list, never `No ports configured`; a device whose ports fetch answered empty
   shows `No ports configured` whatever its connections fetch did. For a device with

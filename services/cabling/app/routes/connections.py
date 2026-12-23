@@ -19,7 +19,9 @@ from app.schemas.connection import (
     ConnectionResponse,
     ConnectionsByPortResponse,
     ConnectionUpdate,
+    ListedConnectionResponse,
     PaginatedConnectionResponse,
+    PaginatedListedConnectionResponse,
     SharingChainResponse,
 )
 from app.services.connection_service import (
@@ -30,6 +32,7 @@ from app.services.connection_service import (
     get_connection,
     list_connections,
 )
+from app.services.device_types import answered_name, fetch_cable_ends
 from app.services.link_sharing import (
     INVENTORY_UNAVAILABLE_DETAIL,
     DeviceTypesUnavailable,
@@ -56,7 +59,7 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
     return authorization.removeprefix("Bearer ").strip() if authorization else None
 
 
-@router.get("", response_model=PaginatedConnectionResponse)
+@router.get("", response_model=PaginatedListedConnectionResponse)
 async def list_connections_endpoint(
     device_id: uuid.UUID | None = Query(None, description="Filter by device on either side"),
     skip: int = Query(0, ge=0),
@@ -79,6 +82,15 @@ async def list_connections_endpoint(
     answer, since a broken visibility check must never fall back to an
     unfiltered list. An empty visible set is a legitimate "sees nothing" and
     short-circuits to an empty page without querying the database.
+
+    Each cable carries the NAME of the device at each end and whether the caller may read
+    that device (issue #2154, TOPO-CONN-15). A device they may not read is named only when
+    the other end is a device under test they may read (`answered_name`), so a regular
+    user reads what their device is cabled to without any wider device visibility. Only
+    the ends of the rows being answered are named, after the visibility filter has chosen
+    them: no id the caller sends is ever named by itself. A name that is withheld or
+    cannot be read is null and never costs the caller the cable. No pooled database
+    connection is held during the name read.
     """
     visible_ids = await resolve_caller_visibility(
         payload,
@@ -87,17 +99,34 @@ async def list_connections_endpoint(
             "Could not verify device visibility; connections were not returned. Retry the request."
         ),
     )
-    if visible_ids is None:
-        items, total = await list_connections(db, device_id=device_id, skip=skip, limit=limit)
-        return PaginatedConnectionResponse(items=items, total=total, skip=skip, limit=limit)
+    if visible_ids is not None and not visible_ids:
+        return PaginatedListedConnectionResponse(items=[], total=0, skip=skip, limit=limit)
 
-    if not visible_ids:
-        return PaginatedConnectionResponse(items=[], total=0, skip=skip, limit=limit)
-
-    items, total = await list_connections(
+    rows, total = await list_connections(
         db, device_id=device_id, skip=skip, limit=limit, visible_device_ids=visible_ids
     )
-    return PaginatedConnectionResponse(items=items, total=total, skip=skip, limit=limit)
+    # `close()` expunges the rows without expiring them, so they stay readable.
+    await db.close()
+    ids = dict.fromkeys(end for row in rows for end in (row.device_a_id, row.device_b_id))
+    ends = await fetch_cable_ends(list(ids))
+
+    def visible(device: uuid.UUID) -> bool:
+        return visible_ids is None or device in visible_ids
+
+    def name(device: uuid.UUID, other: uuid.UUID) -> str | None:
+        return answered_name(ends.get(device), visible(device), ends.get(other), visible(other))
+
+    items = [
+        ListedConnectionResponse(
+            **ConnectionResponse.model_validate(row).model_dump(),
+            device_a_name=name(row.device_a_id, row.device_b_id),
+            device_a_visible=visible(row.device_a_id),
+            device_b_name=name(row.device_b_id, row.device_a_id),
+            device_b_visible=visible(row.device_b_id),
+        )
+        for row in rows
+    ]
+    return PaginatedListedConnectionResponse(items=items, total=total, skip=skip, limit=limit)
 
 
 @router.get("/internal", response_model=PaginatedConnectionResponse)
