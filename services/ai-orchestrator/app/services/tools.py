@@ -43,7 +43,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1793,8 +1793,13 @@ class ToolDispatcher:
             raise ToolError(f"refusing to write password-typed fields: {sorted(rejected)}")
 
         url = f"{settings.inventory_service_url.rstrip('/')}/devices/{device_id}/config-versions"
-        resp = await self._post_write(
-            "propose_config_change", url, {"config": payload, "description": description}
+        resp = await _write_answer(
+            "propose_config_change",
+            self._http.post(
+                url,
+                json={"config": payload, "description": description},
+                headers=self._auth_headers,
+            ),
         )
         if resp.status_code == 403:
             raise ToolError(
@@ -1870,7 +1875,9 @@ class ToolDispatcher:
             "dry_run": dry_run,
             "reservation_id": str(self._reservation_id),
         }
-        resp = await self._post_write("schedule_config_apply", url, body)
+        resp = await _write_answer(
+            "schedule_config_apply", self._http.post(url, json=body, headers=self._auth_headers)
+        )
         if resp.status_code in (403, 409, 422):
             # A 409 driver_cannot_configure detail (issue #839) is a structured
             # dict, not a string: `_refusal_text` takes its plain-English `message`,
@@ -1932,25 +1939,6 @@ class ToolDispatcher:
         if unread is not None:
             result |= {"answer_unreadable": unread, "note": DRY_RUN_SCHEDULED_UNREAD_NOTE}
         return result
-
-    async def _post_write(self, tool_name: str, url: str, body: dict[str, Any]) -> httpx.Response:
-        """POST a write tool's one write, and answer inventory's response.
-
-        A failure that says nothing of whether inventory took the write is the fixed
-        WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a transport error
-        after the request may have been sent, and a 5xx other than a 503, which is how
-        inventory refuses before it writes. A request that was never sent raises its own
-        httpx error, as any other call does."""
-        try:
-            resp = await self._http.post(url, json=body, headers=self._auth_headers)
-        except PUSH_NOT_SENT_ERRORS:
-            raise
-        except httpx.HTTPError as exc:
-            _log_tool_failure(tool_name, exc)
-            raise ToolError(_write_outcome_unknown(tool_name, type(exc).__name__)) from exc
-        if resp.status_code >= 500 and resp.status_code != 503:
-            raise ToolError(_write_outcome_unknown(tool_name, f"HTTP {resp.status_code}"))
-        return resp
 
     # --- Helpers ---
 
@@ -2093,6 +2081,26 @@ def _write_outcome_unknown(tool_name: str, cause: str) -> str:
     """WRITE_OUTCOME_UNKNOWN_ERROR for one write tool; `cause` is a status or a class."""
     what, where = WRITE_SUBJECTS[tool_name]
     return WRITE_OUTCOME_UNKNOWN_ERROR.format(tool=tool_name, cause=cause, what=what, where=where)
+
+
+async def _write_answer(tool_name: str, request: Awaitable[httpx.Response]) -> httpx.Response:
+    """Inventory's answer to a write tool's one write, `request` being its POST.
+
+    A failure that says nothing of whether inventory took the write is the fixed
+    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a transport error
+    after the request may have been sent, and a 5xx other than a 503, which is how
+    inventory refuses before it writes. A request that was never sent raises its own
+    httpx error, as any other call does."""
+    try:
+        resp = await request
+    except PUSH_NOT_SENT_ERRORS:
+        raise
+    except httpx.HTTPError as exc:
+        _log_tool_failure(tool_name, exc)
+        raise ToolError(_write_outcome_unknown(tool_name, type(exc).__name__)) from exc
+    if resp.status_code >= 500 and resp.status_code != 503:
+        raise ToolError(_write_outcome_unknown(tool_name, f"HTTP {resp.status_code}"))
+    return resp
 
 
 def _on_hypervisor(row: dict[str, Any]) -> bool:
