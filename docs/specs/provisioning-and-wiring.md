@@ -1674,9 +1674,21 @@ goes, the port leaves it.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_derive_l2_memberships`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_derive_dut_to_l2_joins_switch_port`, `test_derive_l2_to_l2_trunk_contributes_nothing`, `test_derive_through_l1_joins_only_l2_side`, `test_derive_dedups_shared_membership`); `services/execution/tests/test_protected_port_wiring.py` (`test_a_protected_port_is_never_a_member_whatever_is_at_the_far_end`)
 - **WIRE-L2-2.** The reconcile adds the intended members that are not ACTIVE and removes
-  the ACTIVE members that are not intended. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_joins_member_and_allocates_vlan`, `test_reconcile_move_a_port_moves_membership_same_vlan`); `tests/integration/test_l2_reconcile.py` (`test_l2_membership_provisions_then_releases_on_fork_save`, `test_l2_membership_moves_to_new_port_same_vlan`)
+  the ACTIVE members that are not intended. The removals are built from the rows, not
+  from the ports (#2203): a port the save does not name gets one removal for each ACTIVE
+  row it has, from that row's own number (WIRE-L2-4), also when the port has an ACTIVE
+  row on each of two allocations (WIRE-LEDGER-3), oldest row first (`created_at`, then
+  `id`; `active_memberships_for_reservation`). So after one save without the port whose
+  removals succeed, the reservation has no ACTIVE row for it. A removal that fails is
+  owed on its own row (`FAILED` intended `RELEASED`), and the port's other row is settled
+  by its own removal. Two rows whose allocations hold one number are each removed, the
+  second call a repeat of the first. A pending join of the dropped port on another
+  allocation than its ACTIVE row's is settled in the same save too, after the ACTIVE
+  rows' removals, under the rule for stale joins (WIRE-STALE-2). A save that names the
+  port, whichever allocation its join would resolve, adds nothing and removes nothing for
+  a port that is ACTIVE, and changes neither of two ACTIVE rows (section 13). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`); `services/execution/app/services/l2_membership_service.py` (`active_memberships_for_reservation`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_joins_member_and_allocates_vlan`, `test_reconcile_move_a_port_moves_membership_same_vlan`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_save_that_keeps_the_port_changes_neither_of_its_active_rows`, `test_two_active_rows_of_one_number_are_each_removed`, `test_a_switch_that_cannot_be_driven_owes_both_removals_each_on_its_row`, `test_a_dropped_port_s_pending_join_is_settled_in_the_same_save`, `test_a_dropped_port_s_pending_join_with_no_number_is_released_undriven`, `test_a_dropped_port_s_pinned_pending_join_is_left_as_it_is`, `test_active_rows_are_read_oldest_first_whatever_order_they_were_written_in`); `tests/integration/test_l2_reconcile.py` (`test_l2_membership_provisions_then_releases_on_fork_save`, `test_l2_membership_moves_to_new_port_same_vlan`)
 - **WIRE-L2-3.** Per switch: one `login`, `remove_from_vlan` (`port`, `vlan_id`) for each
   removal still believed live, `add_to_vlan` (`port`, `vlan_id`, `tag` `tagged`) for each
   addition not already ACTIVE, then one `logout`. A member is believed live when its row
@@ -2381,8 +2393,10 @@ switch.
   left as it stands, its claim included. With no such holder the row is parked as
   above, a row under a live build claim with that claim cleared, as before. A
   membership in another number, on a released allocation, not `ACTIVE`, or on another
-  port does not count. The reservation's own ACTIVE row on the port shares the stale
-  row's key, so that key is not stale and is not checked. The check runs at the row's
+  port does not count. A stale join whose port the reservation is also `ACTIVE` on,
+  through another allocation, is settled in the same way (#2203), after that row's own
+  removal (WIRE-L2-2); only an `ACTIVE` row on the join's own allocation keeps it from
+  being stale. The check runs at the row's
   own step, after the reconcile's read and, on a switch the pass drives, after its
   login (on a switch whose driver cannot load, or whose login failed, it runs at the
   park that precedes the failure write), so a holder committed before that step counts;
@@ -3935,7 +3949,7 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   release"). A retry's add that was in flight on the parked row's allocation when the
   row was parked and then succeeds records the row `ACTIVE` there again, so the port has
   an `ACTIVE` row on each allocation, which no pass changes while the port stays wired;
-  saves without the port, one row each, or the end of the reservation remove it from both
+  one save without the port (WIRE-L2-2) or the end of the reservation removes it from both
   (the #1481 limit). Recorded in the docstrings of `_pending_join_elsewhere` and
   `_park_moved_join`.
 - An empty fork answer (cabling 404) converges a reservation's wiring to nothing

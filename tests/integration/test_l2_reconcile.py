@@ -39,6 +39,9 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
   save after it resolves the older allocation. The port's row on the younger one owes the
   removal beside the new join's row, and the retry drives that removal once the switch
   answers.
+- Every row of a port (WIRE-L2-2): a second ACTIVE row of a joined port, on another
+  allocation of the reservation, is written in the database; one save without the port
+  drives a removal from each number and leaves no row of the port ACTIVE.
 
 Requires a running stack with NATS reachable from the host; without either it skips or
 errors at connect time, which is expected. Live-gated at review.
@@ -48,6 +51,7 @@ import asyncio
 import io
 import tarfile
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,6 +62,7 @@ from ._device_teardown import delete_device_checked
 from ._nats_helpers import probe_nats
 from ._topology_teardown import delete_topology_checked
 from ._wiring_retry import poll_wiring_retry
+from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -925,3 +930,118 @@ async def test_l2_owed_removal_is_driven_after_a_cable_moves_the_ports_join(
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
         await delete_device_checked(admin_client, sw_a["id"])
         await delete_device_checked(admin_client, sw_b["id"])
+
+
+def _written(result, what: str) -> None:
+    assert result.returncode == 0, f"{what}: {result.stderr}"
+
+
+def _seed_row_on_a_second_allocation(
+    reservation_id: str, switch_id: str, port: str, *, vlan: int, status: str
+) -> tuple[str, str]:
+    """Write in the database what no API call leaves on purpose: a second live row of the
+    port, `status` in the join direction, on another allocation of the reservation that
+    holds `vlan` and has no other member. Answers (allocation id, row id)."""
+    allocation, row = str(uuid.uuid4()), str(uuid.uuid4())
+    switches = f'["{switch_id}"]'
+    _written(
+        _psql(
+            "INSERT INTO execution.vlan_assignments (id, reservation_id, fabric_id, vlan_id, "
+            "switch_device_ids, defined_switch_ids, created_switch_ids, status, created_at) "
+            f"VALUES ('{allocation}', '{reservation_id}', '{uuid.uuid4()}', {vlan}, "
+            f"'{switches}', '{switches}', '[]', 'ACTIVE', now())"
+        ),
+        "seeding the second allocation",
+    )
+    error = "NULL" if status == "ACTIVE" else "'add_to_vlan failed: seeded'"
+    _written(
+        _psql(
+            "INSERT INTO execution.l2_port_assignments (id, reservation_id, "
+            "vlan_assignment_id, switch_device_id, port, status, intended, attempts, "
+            f"last_error, created_at) VALUES ('{row}', '{reservation_id}', '{allocation}', "
+            f"'{switch_id}', '{port}', '{status}', 'ACTIVE', 0, {error}, now())"
+        ),
+        "seeding the port's second row",
+    )
+    return allocation, row
+
+
+async def _poll_allocation_released(allocation_id: str, *, timeout=30.0) -> None:
+    deadline = asyncio.get_event_loop().time() + timeout
+    status = None
+    while asyncio.get_event_loop().time() < deadline:
+        read = _psql(
+            f"SELECT status FROM execution.vlan_assignments WHERE id = '{allocation_id}'",
+            tuples_only=True,
+        )
+        _written(read, "reading the allocation")
+        status = read.stdout.strip()
+        if status == "RELEASED":
+            return
+        await asyncio.sleep(0.5)
+    pytest.fail(f"allocation {allocation_id} was not released (last status {status})")
+
+
+@asynccontextmanager
+async def _one_port_joined(admin_client, fresh_devices, template_id: str):
+    """One reservation of two DUTs on one switch, wired and saved: port 1 is ACTIVE. Yields
+    (reservation id, switch id, port 1's row, the save function)."""
+    d1, d2 = await fresh_devices(2)
+    switch = await _create_switch(admin_client, template_id, {"model": "test"})
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        connections.append(await _connect(admin_client, d1["id"], "eth0", switch["id"], "1"))
+        connections.append(await _connect(admin_client, d2["id"], "eth0", switch["id"], "2"))
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        rid = (await _reserve(admin_client, [d1["id"], d2["id"], switch["id"]], topology_id))["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+
+        async def save(*, wired: bool) -> None:
+            canvas = _canvas_edge(d1["id"], d2["id"]) if wired else {"nodes": [], "edges": []}
+            saved = await _save_fork(admin_client, rid, canvas)
+            assert saved.status_code == 200, saved.text
+            await _poll_applied(admin_client, rid, saved.json()["version_number"])
+
+        await save(wired=True)
+        (joined,) = await _l2_rows(admin_client, rid, "1")
+        assert joined["status"] == "ACTIVE", joined
+        yield rid, switch["id"], joined, save
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], [switch])
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, switch["id"])
+
+
+def _another_number(vlan: int) -> int:
+    return vlan + 1 if vlan < 4000 else vlan - 1
+
+
+# Two fork saves and a seeded row: past the suite's 30 s default on a loaded host.
+@pytest.mark.timeout(180)
+async def test_l2_one_save_removes_a_port_from_both_of_its_allocations(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """Port 1 has an ACTIVE row on each of two allocations (issue #2203, WIRE-L2-2). One
+    save without the port drives a removal from each number, and no row stays ACTIVE."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    async with _one_port_joined(admin_client, fresh_devices, l2_switch_template["id"]) as stage:
+        rid, switch_id, joined, save = stage
+        second = _another_number(joined["vlan"])
+        allocation, _row = _seed_row_on_a_second_allocation(
+            rid, switch_id, "1", vlan=second, status="ACTIVE"
+        )
+        await save(wired=False)
+        rows = await _l2_rows(admin_client, rid, "1")
+        assert [r["status"] for r in rows] == ["RELEASED", "RELEASED"], rows
+        removals = [
+            r for r in await _runs(admin_client, rid, "remove_from_vlan") if r["port_a"] == "1"
+        ]
+        assert sorted(map(_vlan_of, removals)) == sorted([joined["vlan"], second]), removals
+        await _poll_allocation_released(allocation)

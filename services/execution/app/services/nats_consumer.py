@@ -4519,7 +4519,9 @@ async def _reconcile_l2_memberships(
     heal, or gap): two hops can imply the same (switch, port) membership, so a released
     hop alone cannot prove a membership should leave; only the intended set can. Derives
     the intended memberships (option C), diffs against this reservation's ACTIVE
-    memberships, and drives removes-then-adds through the shared _apply_l2_memberships. The
+    memberships, and drives removes-then-adds through the shared _apply_l2_memberships. A
+    port that left the intended set gets one removal per ACTIVE row it has, oldest row
+    first, each from its row's own number (issue #2203, WIRE-L2-2). The
     L1 reconcile keeps its verbatim delta semantics untouched; this runs after it so L2
     removes land after L1 builds (Decision 4 ordering).
 
@@ -4548,8 +4550,13 @@ async def _reconcile_l2_memberships(
     async with get_db_session() as db:
         active_rows = await active_memberships_for_reservation(db, reservation_id)
         failed_rows = await failed_memberships_for_reservation(db, reservation_id)
-    current: dict[tuple[str, str], object] = {
-        (str(row.switch_device_id), row.port): row for row in active_rows
+    # The ports this reservation is joined on, for the add side. The remove side is built
+    # from the rows themselves (issue #2203): a port may hold an ACTIVE row on each of two
+    # allocations (WIRE-LEDGER-3), and each row's own number is removed.
+    current = {(str(row.switch_device_id), row.port) for row in active_rows}
+    leaving = [row for row in active_rows if (str(row.switch_device_id), row.port) not in intended]
+    active_keys = {
+        (str(row.switch_device_id), row.port, row.vlan_assignment_id) for row in active_rows
     }
 
     # Stale-build widening (issue #491): FAILED intended-ACTIVE memberships whose
@@ -4567,17 +4574,18 @@ async def _reconcile_l2_memberships(
         if row.intended != "ACTIVE":
             continue
         key = (str(row.switch_device_id), row.port)
-        if key in intended or key in current:
+        # Issue #2203: an ACTIVE row covers only the FAILED row of its own allocation; a
+        # pending join on another one is settled in this save, beside that row's removal.
+        if key in intended or (*key, row.vlan_assignment_id) in active_keys:
             continue
         nil_alloc = row.vlan_assignment_id is None or row.vlan_assignment_id == _nil
         if not nil_alloc and (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
             continue
         stale_rows.append(row)
 
-    add_keys = intended - set(current.keys())
-    remove_keys = set(current.keys()) - intended
+    add_keys = intended - current
 
-    if not add_keys and not remove_keys and not stale_rows:
+    if not add_keys and not leaving and not stale_rows:
         # The reservation-wide check (issue #1497): an allocation an earlier, raised
         # pass left with no member is released here too, delta or not. It runs BEFORE
         # the scope refresh and the define step below, which read only ACTIVE
@@ -4638,24 +4646,24 @@ async def _reconcile_l2_memberships(
             }
         )
 
-    remove_alloc_ids = {current[key].vlan_assignment_id for key in remove_keys}
+    remove_alloc_ids = {row.vlan_assignment_id for row in leaving}
     remove_alloc_ids.update(
         row.vlan_assignment_id
         for row in stale_rows
         if row.vlan_assignment_id is not None and row.vlan_assignment_id != _nil
     )
     vlan_by_alloc = await _vlan_ids_for(remove_alloc_ids, get_db_session)
-    removes: list[dict] = []
-    for switch_id, port in remove_keys:
-        row = current[(switch_id, port)]
-        removes.append(
-            {
-                "switch_device_id": switch_id,
-                "port": port,
-                "vlan_assignment_id": row.vlan_assignment_id,
-                "vlan_id": vlan_by_alloc.get(row.vlan_assignment_id, 0),
-            }
-        )
+    # One removal per row, oldest row first on each switch (the read's order), each naming
+    # its row's own allocation, so its release or its failure is written on that row.
+    removes: list[dict] = [
+        {
+            "switch_device_id": str(row.switch_device_id),
+            "port": row.port,
+            "vlan_assignment_id": row.vlan_assignment_id,
+            "vlan_id": vlan_by_alloc.get(row.vlan_assignment_id, 0),
+        }
+        for row in leaving
+    ]
 
     # Settle stale failed builds (issue #491). A row whose allocation resolves rides
     # the normal remove path: its direction is flipped (the park) at its own step in

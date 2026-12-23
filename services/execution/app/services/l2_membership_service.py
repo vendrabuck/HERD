@@ -2041,13 +2041,17 @@ async def active_memberships_for_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
 ) -> list[L2PortAssignment]:
-    """Return this reservation's ACTIVE membership rows (the applied L2 set)."""
+    """Return this reservation's ACTIVE membership rows (the applied L2 set), oldest first
+    (`created_at`, then `id`): the order the passes that remove them drive the calls in,
+    also for a port with a row on each of two allocations (issue #2203)."""
     res_uuid = _as_uuid(reservation_id)
     result = await db.execute(
-        select(L2PortAssignment).where(
+        select(L2PortAssignment)
+        .where(
             L2PortAssignment.reservation_id == res_uuid,
             L2PortAssignment.status == "ACTIVE",
         )
+        .order_by(L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
     )
     return list(result.scalars().all())
 
