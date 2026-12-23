@@ -1,14 +1,14 @@
 import { useState, useMemo } from "react";
-import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 import { usePorts, useCreatePort, useCreatePortsBulk, useDeletePort } from "@/api/ports";
 import { useTemplates } from "@/api/templates";
 import { useDeviceConnections } from "@/api/connections";
-import { useAllDeviceNames } from "@/api/inventory";
+import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
+import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
@@ -51,21 +51,8 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
 
   const connectionsQuery = useDeviceConnections(deviceId);
   const { data: connections } = connectionsQuery;
-  const { data: deviceNameMap } = useAllDeviceNames();
 
-  const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
-    if (!connections) return map;
-    for (const conn of connections) {
-      const isA = conn.device_a_id === deviceId;
-      const thisPort = isA ? conn.port_a : conn.port_b;
-      const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
-      const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
-    }
-    return map;
-  }, [connections, deviceId, deviceNameMap]);
+  const farEnds = useMemo(() => cableFarEndsByPort(connections, deviceId), [connections, deviceId]);
 
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
@@ -265,16 +252,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                   {p.field_data_withheld === true && <ValuesWithheldBadge />}
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">
-                  {connectionMap.get(p.name) ? (
-                    <Link
-                      to={`/inventory/${connectionMap.get(p.name)!.deviceId}`}
-                      className="text-blue-600 hover:text-blue-800 hover:underline"
-                    >
-                      {connectionMap.get(p.name)!.deviceName}, {connectionMap.get(p.name)!.portName}
-                    </Link>
-                  ) : (
-                    "-"
-                  )}
+                  {farEnds.has(p.name) ? <CableFarEnds ends={farEnds.get(p.name)!} /> : "-"}
                 </td>
                 {isAdmin && (
                   <td className="px-3 py-1.5">

@@ -5,24 +5,26 @@ Before #2141 a regular user's reservation screens named devices from the walk of
 switch granted to their group was shown as the first 8 characters of its id on the
 calendar's row, on a Routes tab hop and route card, and on the Inventory tab's
 `Connected To` column. The screens now complete the walk with one batch read of the
-ids it lacks (RES-VIEW-5, RES-VIEW-8, RES-CAL-6), and the Inventory tab names the far
-end of a cable that read does not name, a switch the user may not see, from the
-reservation-scoped read of the device's cable far ends (RES-VIEW-9): by name, as plain
-text, not a link to a page they could not open. No part of any id is shown. A second
-regular user in the same group, who does not own the reservation, opens it from the
-calendar: their Inventory tab never sends the scoped read, and the switch neither of
-them may see reads `Hidden device`, never its name and never its id.
+ids it lacks (RES-VIEW-5, RES-VIEW-8, RES-CAL-6).
+
+The far end of a cable is named by the cable itself (issue #2154, TOPO-CONN-15): the
+cable list answers the name of each end of the cables it returns, so the device page's
+Ports table, the Inventory list's expanded row, and the reservation's Inventory tab all
+name the switch the user may not see, as plain text and not as a link to a page they
+could not open, while the granted switch stays a link. No part of any id is shown. A
+second regular user in the same group reads the same names on the reservation they do not
+own, since they may read the same cables.
 
 Self-seeds, as the admin: a mock L1 driver and template with two switches, a bare
 Management driver and template with two DUTs and a port template, a port on each DUT,
 cables (DUT A eth0 and DUT B eth0 to the granted switch, DUT A eth1 to the other), a
 fresh role="user" account and a second one (self-registered; auth has no user delete,
 so the marker-named accounts persist), and a user group holding both and a device group
-granting it the two DUTs and the first switch. The first user books all three for the
-coming hour, with no topology, and reads the calendar, then the reservation's Routes and
-Inventory tabs; then the second user reads the Inventory tab.
-Each read waits for the batch request it depends on before it asserts. Teardown follows
-the contract: cancel the reservation, then delete the cables, the devices, and the rest.
+granting it the two DUTs and the first switch (the `names_lab` fixture). One test reads
+the Inventory list and the device page. The other books all three for the coming hour,
+with no topology, and reads the calendar, then the reservation's Routes and Inventory
+tabs, and the second user reads the Inventory tab. Teardown follows the contract: cancel
+the reservation, then delete the cables, the devices, and the rest.
 """
 
 import io
@@ -32,6 +34,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -41,12 +44,9 @@ from .conftest import HOST_BASE_URL, pw_api, pw_login
 
 _MOCK_L1_DIR = Path(__file__).resolve().parents[2] / "drivers" / "mock_l1"
 
-# The words for a device the viewer may not see (frontend/src/lib/deviceLabels.ts):
-# never shown on the owner's Inventory tab while the reservation-scoped read answers,
-# and what anyone else's tab shows for the switch neither may see.
-HIDDEN_DEVICE = "Hidden device"
-
-CABLE_PEER_NAMES = "/cable-peer-names"
+# The words a screen shows where a device has no name to show
+# (frontend/src/lib/deviceLabels.ts): never beside a cable whose name was read.
+NO_NAME_WORDS = ("Hidden device", "Unknown device", "Unnamed device")
 
 
 def _mock_l1_tarball() -> bytes:
@@ -138,22 +138,28 @@ def _is_batch(response) -> bool:
     )
 
 
-def _is_scoped(reservation_id: str, device_id: str):
-    path = f"/api/reservations/{reservation_id}/devices/{device_id}/cable-peer-names"
+def _expect_far_ends(place, lab) -> None:
+    """`place` names both far ends of DUT A's cables: the granted switch as a link to its
+    page, the one the user may not see as text and no link; no words for a missing name,
+    and no part of any id."""
+    link = place.get_by_role("link", name=f"{lab.granted['name']}, p1", exact=True)
+    expect(link).to_be_visible()
+    expect(link).to_have_attribute("href", f"/inventory/{lab.granted['id']}")
+    expect(place.get_by_text(f"{lab.ungranted['name']}, p1", exact=True)).to_be_visible()
+    expect(
+        place.get_by_role("link", name=re.compile(re.escape(lab.ungranted["name"])))
+    ).to_have_count(0)
+    expect(place.locator(f"a[href*='{lab.ungranted['id']}']")).to_have_count(0)
+    for words in NO_NAME_WORDS:
+        expect(place).not_to_contain_text(words)
+    for short in lab.short_ids:
+        expect(place).not_to_contain_text(short)
 
-    def match(response) -> bool:
-        return (
-            response.request.method == "GET"
-            and response.url.endswith(path)
-            and response.status == 200
-        )
 
-    return match
-
-
-def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs(
-    pw_page, pw_contexts
-):
+@pytest.fixture
+def names_lab(pw_page, pw_contexts):
+    """The devices, cables, groups, and two signed-in regular users of the module
+    docstring; a test appends each reservation it books to `reservations`."""
     admin = pw_page
     pw_login(admin)
     suffix = uuid.uuid4().hex[:8]
@@ -162,7 +168,7 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
 
     created: dict = {"devices": [], "connections": [], "templates": [], "drivers": []}
     user = stranger = None
-    reservation_id = None
+    reservations: list[str] = []
     try:
         # --- Seed, as the admin ---
         files = {"file": ("mock_l1.tar.gz", _mock_l1_tarball(), "application/gzip")}
@@ -272,112 +278,20 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
         listed = pw_api(user, "GET", "/inventory/devices?limit=500").json()["items"]
         assert granted["id"] not in {d["id"] for d in listed}
 
-        now = datetime.now(timezone.utc)
-        purpose = f"pw-device-names-{suffix}"
-        reservation_id = pw_api(
-            user,
-            "POST",
-            "/reservations/",
-            json={
-                "device_ids": [dut_a["id"], dut_b["id"], granted["id"]],
-                "purpose": purpose,
-                "start_time": now.isoformat(),
-                "end_time": (now + timedelta(hours=1)).isoformat(),
-            },
-        ).json()["id"]
-        ids = [d["id"][:8] for d in (granted, ungranted, dut_a, dut_b)]
-
-        # --- The calendar: the granted switch's row carries its name ---
-        with user.expect_response(_is_batch):
-            user.goto(f"{HOST_BASE_URL}/reservations/calendar")
-        timeline = user.locator(".min-w-\\[800px\\]")
-        expect(timeline.get_by_text(granted["name"], exact=True)).to_be_visible()
-        expect(timeline.get_by_title(granted["name"], exact=True)).to_have_count(1)
-        for short in ids:
-            expect(timeline).not_to_contain_text(short)
-
-        # --- The reservation's Routes tab: the hop through the granted switch ---
-        user.goto(f"{HOST_BASE_URL}/reservations")
-        row = user.locator("tr", has_text=purpose)
-        expect(row).to_be_visible()
-        row.click()
-        dialog = user.locator("dialog[open]")
-        expect(dialog).to_have_accessible_name("Reservation")
-        # The Devices list and the Activity table both name the switch.
-        expect(dialog.get_by_role("listitem").filter(has_text=granted["name"])).to_have_count(1)
-        expect(dialog.get_by_role("cell", name=granted["name"], exact=True)).to_be_visible()
-        # The Routes tab asks the shared source for the same ids the dialog already
-        # had named (the booked devices; the only hop is the switch), so it is named
-        # from the cached batch answer with no new request.
-        batch_posts: list[str] = []
-        user.on(
-            "request",
-            lambda request: (
-                batch_posts.append(request.url)
-                if request.method == "POST" and request.url.endswith("/api/inventory/devices/batch")
-                else None
-            ),
+        yield SimpleNamespace(
+            admin=admin,
+            user=user,
+            stranger=stranger,
+            granted=granted,
+            ungranted=ungranted,
+            dut_a=dut_a,
+            dut_b=dut_b,
+            short_ids=[d["id"][:8] for d in (granted, ungranted, dut_a, dut_b)],
+            suffix=suffix,
+            reservations=reservations,
         )
-        dialog.get_by_role("button", name="Routes", exact=True).click()
-        expect(dialog.get_by_text("Possible routes between these devices")).to_be_visible()
-        # The switch heads the cards of its pairs and is the hop between the DUTs.
-        expect(dialog.get_by_text(granted["name"], exact=True).first).to_be_visible()
-        assert dialog.get_by_text(granted["name"], exact=True).count() >= 2
-        assert batch_posts == []
-        for short in ids:
-            expect(dialog).not_to_contain_text(short)
-
-        # --- The Inventory tab: DUT A's cables name the granted switch as a link, and
-        # the switch the user may not see by name from the reservation-scoped read, as
-        # text with no link; never Hidden device, never an id ---
-        dialog.get_by_role("button", name="Inventory", exact=True).click()
-        dut_a_row = dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"])))
-        with user.expect_response(_is_scoped(reservation_id, dut_a["id"])):
-            dut_a_row.click()
-        expect(dialog.get_by_role("link", name=f"{granted['name']}, p1")).to_be_visible()
-        expect(dialog.get_by_text(f"{ungranted['name']}, p1", exact=True)).to_be_visible()
-        expect(
-            dialog.get_by_role("link", name=re.compile(re.escape(ungranted["name"])))
-        ).to_have_count(0)
-        expect(dialog).not_to_contain_text(HIDDEN_DEVICE)
-        for short in ids:
-            expect(dialog).not_to_contain_text(short)
-        # The switch is still one the user may not read: the name is all they got.
-        assert (
-            pw_api(
-                user, "GET", f"/inventory/devices/{ungranted['id']}", allow_errors=True
-            ).status_code
-            == 404
-        )
-
-        # --- The second user, who does not own the reservation, opens it from the
-        # calendar: their Inventory tab never sends the scoped read, and the switch
-        # neither user may see reads Hidden device, never its name, never an id ---
-        scoped_asked: list[str] = []
-        stranger.on(
-            "request",
-            lambda request: (
-                scoped_asked.append(request.url) if CABLE_PEER_NAMES in request.url else None
-            ),
-        )
-        with stranger.expect_response(_is_batch):
-            stranger.goto(f"{HOST_BASE_URL}/reservations/calendar")
-        stranger_timeline = stranger.locator(".min-w-\\[800px\\]")
-        stranger_timeline.get_by_title(re.compile(re.escape(f": {purpose}") + "$")).first.click()
-        stranger_dialog = stranger.locator("dialog[open]")
-        expect(stranger_dialog).to_have_accessible_name("Reservation")
-        stranger_dialog.get_by_role("button", name="Inventory", exact=True).click()
-        stranger_dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"]))).click()
-        expect(stranger_dialog.get_by_role("link", name=f"{granted['name']}, p1")).to_be_visible()
-        expect(stranger_dialog.get_by_text(f"{HIDDEN_DEVICE}, p1", exact=True)).to_be_visible()
-        # Time for a read the tab would send once the batch read had answered.
-        stranger.wait_for_timeout(1500)
-        assert scoped_asked == []
-        expect(stranger_dialog).not_to_contain_text(ungranted["name"])
-        for short in ids:
-            expect(stranger_dialog).not_to_contain_text(short)
     finally:
-        if reservation_id and user is not None:
+        for reservation_id in reservations:
             pw_api(user, "DELETE", f"/reservations/{reservation_id}", allow_errors=True)
         for connection_id in created["connections"]:
             pw_api(admin, "DELETE", f"/cabling/connections/{connection_id}", allow_errors=True)
@@ -396,3 +310,125 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
             )
         if created.get("user_group"):
             pw_api(admin, "DELETE", f"/auth/groups/{created['user_group']}", allow_errors=True)
+
+
+def test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page(
+    names_lab,
+):
+    """Issue #2154: both places used to show the first 8 characters of the switch's id,
+    as a link to a page the user cannot open."""
+    lab = names_lab
+    user = lab.user
+    device_lists: list[str] = []
+    user.on(
+        "request",
+        lambda request: (
+            device_lists.append(request.url)
+            if request.method == "GET" and "/api/inventory/devices?" in request.url
+            else None
+        ),
+    )
+
+    # --- The Inventory list's expanded row ---
+    user.goto(f"{HOST_BASE_URL}/inventory")
+    row = user.locator("tbody tr", has_text=lab.dut_a["name"])
+    expect(row).to_be_visible()
+    row.get_by_role("button", name=re.compile("^Expand")).click()
+    ports = user.locator("table table", has_text="Connected To")
+    expect(ports).to_be_visible()
+    _expect_far_ends(ports, lab)
+
+    # --- The device page's Ports table ---
+    device_lists.clear()
+    user.goto(f"{HOST_BASE_URL}/inventory/{lab.dut_a['id']}")
+    ports = user.locator("table", has_text="Connected To")
+    expect(ports).to_be_visible()
+    _expect_far_ends(ports, lab)
+    # The names came with the cables: the page walked no device list for them.
+    assert device_lists == []
+
+    # The name is all they got: the switch itself is still not theirs to read.
+    hidden = pw_api(user, "GET", f"/inventory/devices/{lab.ungranted['id']}", allow_errors=True)
+    assert hidden.status_code == 404
+
+    # The granted switch's link opens its page.
+    ports.get_by_role("link", name=f"{lab.granted['name']}, p1", exact=True).click()
+    expect(user.get_by_role("heading", name=lab.granted["name"])).to_be_visible()
+
+
+def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs(names_lab):
+    lab = names_lab
+    user, stranger = lab.user, lab.stranger
+    granted, dut_a, dut_b = lab.granted, lab.dut_a, lab.dut_b
+    now = datetime.now(timezone.utc)
+    purpose = f"pw-device-names-{lab.suffix}"
+    lab.reservations.append(
+        pw_api(
+            user,
+            "POST",
+            "/reservations/",
+            json={
+                "device_ids": [dut_a["id"], dut_b["id"], granted["id"]],
+                "purpose": purpose,
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(hours=1)).isoformat(),
+            },
+        ).json()["id"]
+    )
+
+    # --- The calendar: the granted switch's row carries its name ---
+    with user.expect_response(_is_batch):
+        user.goto(f"{HOST_BASE_URL}/reservations/calendar")
+    timeline = user.locator(".min-w-\\[800px\\]")
+    expect(timeline.get_by_text(granted["name"], exact=True)).to_be_visible()
+    expect(timeline.get_by_title(granted["name"], exact=True)).to_have_count(1)
+    for short in lab.short_ids:
+        expect(timeline).not_to_contain_text(short)
+
+    # --- The reservation's Routes tab: the hop through the granted switch ---
+    user.goto(f"{HOST_BASE_URL}/reservations")
+    row = user.locator("tr", has_text=purpose)
+    expect(row).to_be_visible()
+    row.click()
+    dialog = user.locator("dialog[open]")
+    expect(dialog).to_have_accessible_name("Reservation")
+    # The Devices list and the Activity table both name the switch.
+    expect(dialog.get_by_role("listitem").filter(has_text=granted["name"])).to_have_count(1)
+    expect(dialog.get_by_role("cell", name=granted["name"], exact=True)).to_be_visible()
+    # The Routes tab asks the shared source for the same ids the dialog already
+    # had named (the booked devices; the only hop is the switch), so it is named
+    # from the cached batch answer with no new request.
+    batch_posts: list[str] = []
+    user.on(
+        "request",
+        lambda request: (
+            batch_posts.append(request.url)
+            if request.method == "POST" and request.url.endswith("/api/inventory/devices/batch")
+            else None
+        ),
+    )
+    dialog.get_by_role("button", name="Routes", exact=True).click()
+    expect(dialog.get_by_text("Possible routes between these devices")).to_be_visible()
+    # The switch heads the cards of its pairs and is the hop between the DUTs.
+    expect(dialog.get_by_text(granted["name"], exact=True).first).to_be_visible()
+    assert dialog.get_by_text(granted["name"], exact=True).count() >= 2
+    assert batch_posts == []
+    for short in lab.short_ids:
+        expect(dialog).not_to_contain_text(short)
+
+    # --- The Inventory tab: the far ends as the device page names them ---
+    dialog.get_by_role("button", name="Inventory", exact=True).click()
+    dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"]))).click()
+    _expect_far_ends(dialog, lab)
+
+    # --- The second user, who does not own the reservation, opens it from the calendar
+    # and reads the same cables of a device they may see, so the same names ---
+    with stranger.expect_response(_is_batch):
+        stranger.goto(f"{HOST_BASE_URL}/reservations/calendar")
+    stranger_timeline = stranger.locator(".min-w-\\[800px\\]")
+    stranger_timeline.get_by_title(re.compile(re.escape(f": {purpose}") + "$")).first.click()
+    stranger_dialog = stranger.locator("dialog[open]")
+    expect(stranger_dialog).to_have_accessible_name("Reservation")
+    stranger_dialog.get_by_role("button", name="Inventory", exact=True).click()
+    stranger_dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"]))).click()
+    _expect_far_ends(stranger_dialog, lab)

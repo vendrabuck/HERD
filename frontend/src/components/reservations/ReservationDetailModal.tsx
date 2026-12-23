@@ -24,7 +24,6 @@ import {
   canDeclareLongRunningAs,
   canEditAs,
   canEditForkAs,
-  canReadCablePeerNamesAs,
   canReleaseAs,
   canViewAsBuiltAs,
   reservationReadAs,
@@ -518,11 +517,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* Inventory tab */}
         {shownTab === "inventory" && (
-          <ReservationInventoryTab
-            reservationId={reservation.id}
-            deviceIds={reservation.device_ids}
-            canReadCablePeerNames={canReadCablePeerNamesAs(reservation, user)}
-          />
+          <ReservationInventoryTab deviceIds={reservation.device_ids} />
         )}
 
         {/* Routes tab */}

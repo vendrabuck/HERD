@@ -69,6 +69,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     LdapSyncRunStart: ["auth.SyncRunStartResponse"],
     // cabling
     Connection: ["cabling.ConnectionResponse"],
+    ListedConnection: ["cabling.ListedConnectionResponse"],
     SharingChain: ["cabling.SharingChainResponse"],
     PathHop: ["cabling.PathHop"],
     PathfindResponse: ["cabling.PathfindResponse"],
@@ -172,10 +173,6 @@ export const API_TYPE_MAP: ApiTypeMap = {
     // GET /reservations/{id}/activity (issue #1944), read by the detail modal.
     ReservationActivity: ["reservations.ReservationActivity"],
     DeviceActivity: ["reservations.DeviceActivity"],
-    // GET /reservations/{id}/devices/{device_id}/cable-peer-names (issue #2141),
-    // read by the Inventory tab.
-    CablePeerNamesResponse: ["reservations.CablePeerNamesResponse"],
-    CablePeerName: ["reservations.CablePeerName"],
     // POST /reservations/availability (issue #1939). The UI reads a
     // non-admin's shape for every caller; an admin's extra holder field is
     // listed under unmappedSchemas below.
@@ -205,6 +202,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "auth.PaginatedSyncRunResponse",
       "auth.PaginatedUserResponse",
       "cabling.PaginatedConnectionResponse",
+      "cabling.PaginatedListedConnectionResponse",
       "cabling.PaginatedTemplateResponse",
       "cabling.PaginatedTopologyResponse",
       "cabling.PaginatedTopologyVersionResponse",

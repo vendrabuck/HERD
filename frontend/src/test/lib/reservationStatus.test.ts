@@ -6,7 +6,6 @@ import {
   canDeclareLongRunningAs,
   canEditAs,
   canEditForkAs,
-  canReadCablePeerNamesAs,
   canRelease,
   canReleaseAs,
   canViewAsBuiltAs,
@@ -105,38 +104,6 @@ describe("canDeclareLongRunningAs", () => {
         expect(canDeclareLongRunningAs(reservation, { id: "other", role })).toBe(false);
       }
       expect(canDeclareLongRunningAs(reservation, null)).toBe(false);
-    },
-  );
-});
-
-// Issue #2141, RES-VIEW-9: the route names switches only while the reservation
-// holds its devices, and only for the owner or an admin. Every status is listed,
-// so a new one fails until it is placed (the reservations service's own test
-// classifies the same statuses the same way).
-describe("canReadCablePeerNamesAs", () => {
-  const NAMES_ANSWERED_IN: Record<ReservationStatus, boolean> = {
-    PENDING: false,
-    PENDING_PROVISION: true,
-    ACTIVE: true,
-    COMPLETED: false,
-    CANCELLED: false,
-    FAILED: false,
-  };
-
-  it("classifies every status", () => {
-    expect(Object.keys(NAMES_ANSWERED_IN).sort()).toEqual([...RESERVATION_STATUSES].sort());
-  });
-
-  it.each(Object.entries(NAMES_ANSWERED_IN) as [ReservationStatus, boolean][])(
-    "%s: the owner and an admin ask exactly when names are answered (%s), anyone else never",
-    (status, answered) => {
-      const reservation = { status, user_id: "owner-1" };
-      expect(canReadCablePeerNamesAs(reservation, { id: "owner-1", role: "user" })).toBe(answered);
-      for (const role of ["admin", "superadmin"]) {
-        expect(canReadCablePeerNamesAs(reservation, { id: "other", role })).toBe(answered);
-      }
-      expect(canReadCablePeerNamesAs(reservation, { id: "other", role: "user" })).toBe(false);
-      expect(canReadCablePeerNamesAs(reservation, null)).toBe(false);
     },
   );
 });

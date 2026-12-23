@@ -18,6 +18,19 @@ export interface Connection {
   updated_at: string | null;
 }
 
+/**
+ * One cable of GET /cabling/connections, with the name of the device at each end
+ * (issue #2154, TOPO-CONN-15): null when it could not be read or there is no such
+ * device. `device_a_visible` and `device_b_visible` say whether the caller may
+ * read that device, so whether its page opens for them.
+ */
+export interface ListedConnection extends Connection {
+  device_a_name: string | null;
+  device_a_visible: boolean;
+  device_b_name: string | null;
+  device_b_visible: boolean;
+}
+
 // A transit hop through a device outside a non-admin caller's device-group
 // visibility comes back redacted (issue #763): device_id null, hidden true, and
 // no port names. The hop keeps its place in the path, so hop_count and

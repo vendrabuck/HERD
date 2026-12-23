@@ -288,7 +288,7 @@ run on.
   device set, applied in SQL so `total` is the filtered count; an empty visible set
   answers an empty page without a query. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/connection_service.py` (`list_connections`) \
-  Pinned by: `services/cabling/tests/test_connections.py` (`test_non_admin_sees_only_connections_touching_visible_device`, `test_non_admin_visible_set_total_matches_filtered_count`, `test_admin_list_connections_never_calls_inventory`, `test_non_admin_empty_visible_set_returns_empty_page`)
+  Pinned by: `services/cabling/tests/test_connections.py` (`test_non_admin_sees_only_connections_touching_visible_device`, `test_non_admin_visible_set_total_matches_filtered_count`, `test_admin_list_connections_never_calls_the_visibility_lookup`, `test_non_admin_empty_visible_set_returns_empty_page`)
 - **TOPO-CONN-7.** When the visibility lookup fails for a non-admin, the list answers 503
   and returns nothing (fail closed). \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`) \
