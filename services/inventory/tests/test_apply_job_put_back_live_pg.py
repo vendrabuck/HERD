@@ -494,7 +494,7 @@ async def test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finis
                 created_by=uuid.uuid4(),
                 **mine,
             )
-            rows += [other, job]
+            rows += [job, other]  # stored in the wrong order, so only an ORDER BY helps
             goes_first = due == "before" or due.endswith("lower id")
             ahead = one_device and goes_first and not other_dry and not dry
             held = ahead and status in ("pending", "running")
