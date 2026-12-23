@@ -1,19 +1,19 @@
 import { useState, useMemo } from "react";
-import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 import { usePorts, useCreatePort, useCreatePortsBulk, useDeletePort } from "@/api/ports";
 import { useTemplates } from "@/api/templates";
 import { useDeviceConnections } from "@/api/connections";
-import { useAllDeviceNames } from "@/api/inventory";
+import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
+import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
-import { LoadError } from "@/components/ui/LoadError";
-import { loadState, noEntries } from "@/lib/loadState";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { loadState, noEntries, type LoadState } from "@/lib/loadState";
 import { definedFieldTypes, fieldValueText } from "@/lib/untypedFieldKeys";
 import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
@@ -26,6 +26,17 @@ interface PortsSectionProps {
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the port may have been deleted. Check the list before trying again.";
+
+/**
+ * What Connected To reads for a port with no cable in hand. `-` says the port is
+ * not cabled, so only an answered connections read may say it (issue #2154).
+ */
+const NO_CABLE_TEXT: Record<LoadState, string> = {
+  loading: "Loading ports...",
+  error: "Could not load",
+  empty: "-",
+  loaded: "-",
+};
 
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
@@ -51,21 +62,9 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
 
   const connectionsQuery = useDeviceConnections(deviceId);
   const { data: connections } = connectionsQuery;
-  const { data: deviceNameMap } = useAllDeviceNames();
+  const connectionsState = loadState(connectionsQuery);
 
-  const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
-    if (!connections) return map;
-    for (const conn of connections) {
-      const isA = conn.device_a_id === deviceId;
-      const thisPort = isA ? conn.port_a : conn.port_b;
-      const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
-      const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
-    }
-    return map;
-  }, [connections, deviceId, deviceNameMap]);
+  const farEnds = useMemo(() => cableFarEndsByPort(connections, deviceId), [connections, deviceId]);
 
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
@@ -211,14 +210,23 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
         />
       )}
 
-      {/* A failed connections fetch would leave every Connected To cell
-          reading "-", as if nothing were cabled (issue #1320). */}
-      {portsState === "loaded" && loadState(connectionsQuery) === "error" && (
+      {/* A failed connections fetch is said here and in every Connected To
+          cell, which never reads "-" for it (issue #1320). */}
+      {portsState === "loaded" && connectionsState === "error" && (
         <LoadError
           what="this device's connections"
           error={connectionsQuery.error}
           onRetry={() => void connectionsQuery.refetch()}
           retrying={connectionsQuery.isFetching}
+          className="mb-2"
+        />
+      )}
+
+      {/* A failed connections refresh keeps the far ends it already read. */}
+      {portsState === "loaded" && (
+        <LoadErrorNotice
+          what="this device's connections"
+          query={connectionsQuery}
           className="mb-2"
         />
       )}
@@ -265,16 +273,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                   {p.field_data_withheld === true && <ValuesWithheldBadge />}
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">
-                  {connectionMap.get(p.name) ? (
-                    <Link
-                      to={`/inventory/${connectionMap.get(p.name)!.deviceId}`}
-                      className="text-blue-600 hover:text-blue-800 hover:underline"
-                    >
-                      {connectionMap.get(p.name)!.deviceName}, {connectionMap.get(p.name)!.portName}
-                    </Link>
-                  ) : (
-                    "-"
-                  )}
+                  {farEnds.has(p.name) ? <CableFarEnds ends={farEnds.get(p.name)!} /> : NO_CABLE_TEXT[connectionsState]}
                 </td>
                 {isAdmin && (
                   <td className="px-3 py-1.5">

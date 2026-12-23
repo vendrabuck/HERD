@@ -788,7 +788,7 @@ async def test_non_admin_visible_set_total_matches_filtered_count(admin_client, 
 
 
 @pytest.mark.asyncio
-async def test_admin_list_connections_never_calls_inventory(admin_client):
+async def test_admin_list_connections_never_calls_the_visibility_lookup(admin_client):
     """Admins stay unfiltered and the visibility lookup is never invoked."""
     await admin_client.post("/connections", json=_connection_body())
     fetch = AsyncMock(return_value=set())

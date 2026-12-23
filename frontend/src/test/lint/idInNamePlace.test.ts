@@ -54,8 +54,6 @@ const OTHER_ISSUES: Record<string, string> = {
   "/src/pages/TopologyTemplatesPage.tsx: t.created_by": "issue #2151",
   "/src/components/device-config/DeviceConfigSection.tsx: v.created_by": "issue #2151",
   "/src/components/device-config/ApplyJobsPanel.tsx: j.created_by": "issue #2151",
-  "/src/components/devices/PortsSection.tsx: otherDeviceId": "issue #2154",
-  "/src/pages/InventoryPage.tsx: otherDeviceId": "issue #2154",
 };
 
 const LIST_CALLS = new Set(
