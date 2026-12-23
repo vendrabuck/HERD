@@ -2997,7 +2997,7 @@ The calls other services make to inventory are section 7.
 | `INTERNAL_API_TOKEN` | empty | Shared service token; empty refuses every internal call (INV-INT-1) and makes the delete guard answer 503 (INV-DEL-5) |
 | `AUTH_SERVICE_URL`, `RESERVATIONS_SERVICE_URL`, `CABLING_SERVICE_URL`, `SECRETS_SERVICE_URL` | the compose service names | Upstreams of section 10 |
 | `HERD_FAULT_INJECTION` | unset | Enables the status-write fault seam (INV-STATUS-6); set only by `docker-compose.override.yml` |
-| `APPLY_SCHEDULER_ENABLED`, `APPLY_SCHEDULER_INTERVAL_SECONDS`, `APPLY_JOB_MAX_HORIZON_DAYS`, `EXECUTION_SERVICE_URL`, `ACL_SERVICE_URL` | see [ENV_VARS.md](../ENV_VARS.md) | Device configuration (`device-configuration.md`) |
+| `APPLY_SCHEDULER_ENABLED`, `APPLY_SCHEDULER_INTERVAL_SECONDS`, `APPLY_JOB_MAX_HORIZON_DAYS`, `APPLY_JOB_CHECK_RETRY_SECONDS`, `EXECUTION_SERVICE_URL`, `ACL_SERVICE_URL` | see [ENV_VARS.md](../ENV_VARS.md) | Device configuration (`device-configuration.md`) |
 
 ## 12. Test coverage map
 
