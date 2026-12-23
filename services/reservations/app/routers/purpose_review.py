@@ -12,9 +12,10 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from herd_common.column_text import ColumnText
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
+from app.database import AsyncSessionLocal, get_db
 from app.dependencies.auth import require_admin
 from app.models.reservation import Reservation
 from app.schemas.reservation import (
@@ -230,13 +231,16 @@ async def trigger_purpose_classify(
     if outcome == "feature_off":
         raise HTTPException(status_code=503, detail=CLASSIFICATION_DISABLED_DETAIL)
 
-    # classify_purpose_one committed through its own session(s); refresh
-    # this request's copy rather than trusting the identity map's pre-call
-    # values (the same stale-read hazard documented for cabling's
-    # _load_fork(..., refresh=True), issue #626).
-    await db.refresh(reservation)
+    # classify_purpose_one committed through its own session(s), so the suggestion is
+    # read again rather than taken from the row loaded before the call, and in a
+    # session of its own: this request's may be unusable, when ending its transaction
+    # failed on a lost connection (RES-POOL-1).
+    async with AsyncSessionLocal() as own:
+        suggestion = await own.scalar(
+            select(Reservation.purpose_suggestion).where(Reservation.id == reservation_id)
+        )
     return PurposeClassifyTriggerResponse(
         reservation_id=reservation_id,
         outcome=outcome,
-        purpose_suggestion=reservation.purpose_suggestion,
+        purpose_suggestion=suggestion,
     )

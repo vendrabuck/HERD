@@ -2747,7 +2747,8 @@ async def _end_read_transaction(db: AsyncSession) -> None:
 
     Raises no `Exception`: the writes are committed, so a connection lost since they
     were must not skip a step the caller still owes or change its answer. The failure
-    is logged at WARNING with its class name.
+    is logged at WARNING with its class name. It leaves the session unusable, so the
+    caller sends no further statement on it.
     """
     try:
         await db.commit()

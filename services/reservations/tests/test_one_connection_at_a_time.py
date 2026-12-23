@@ -36,6 +36,7 @@ from app.models.reservation import (
     ReservationStatus,
     TopologyType,
 )
+from app.routers import purpose_review
 from app.routers.reservations import bearer_scheme
 from app.services import purpose_service
 from app.services import reservation_service as svc
@@ -120,6 +121,7 @@ def sessions(monkeypatch):
     seen = Sessions()
     monkeypatch.setattr(svc, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(purpose_service, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
+    monkeypatch.setattr(purpose_review, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(svc, "AsyncSession", seen._recorded(AsyncSession))
     monkeypatch.setattr(svc, "_holding_windows", seen._recorded_lookup(svc._holding_windows))
     monkeypatch.setattr(settings, "internal_api_token", TOKEN)
@@ -140,13 +142,19 @@ def client(sessions):
 
 class Inventory:
     """D shared on the first read and exclusive after, every other device exclusive;
-    the batch read of a user's writer and the per-device read of the provision result."""
+    the batch read of a user's writer and the per-device read of the provision result.
+    `d_again` holds whether the request's session was in a transaction at each read of D
+    alone after the first: the report's read again."""
 
-    def __init__(self):
+    def __init__(self, sessions):
+        self.sessions = sessions
         self.reads = 0
+        self.d_again: list[bool] = []
 
     async def __call__(self, ids, token=None):
         self.reads += 1
+        if self.reads > 1 and [str(d) for d in ids] == [str(D)]:
+            self.d_again.append(self.sessions.request.in_transaction())
         return [
             {
                 "id": str(d),
@@ -160,9 +168,9 @@ class Inventory:
 
 
 @pytest.fixture(autouse=True)
-def peers():
+def peers(sessions):
     """Inventory and cabling faked at reservations' own call helpers."""
-    inventory = Inventory()
+    inventory = Inventory(sessions)
     with (
         patch(f"{SVC}._fetch_devices", new=inventory),
         patch(f"{SVC}._fetch_devices_best_effort", new=inventory),
@@ -171,7 +179,7 @@ def peers():
         patch(f"{SVC}._validate_dynamic_requests", new=AsyncMock()),
         patch(f"{SVC}._create_reservation_fork", new=AsyncMock(return_value=1)),
     ):
-        yield
+        yield inventory
 
 
 async def _insert(devices, start, end, *, status=ReservationStatus.PENDING, dynamic=False, **kw):
@@ -319,6 +327,17 @@ async def test_a_writer_is_in_no_transaction_when_the_reports_lookup_runs(
 
 
 @pytest.mark.parametrize("writer", WRITERS)
+async def test_a_writer_is_in_no_transaction_when_the_report_reads_the_devices_again(
+    writer, client, peers
+):
+    """The transaction ends before the read again, not only before the lookup after it:
+    that read waits on inventory, and the connection is back in the pool meanwhile."""
+    resp, code, _, _, _ = await writer(client)
+    assert resp.status_code == code, resp.text
+    assert peers.d_again == [False]
+
+
+@pytest.mark.parametrize("writer", WRITERS)
 async def test_a_writer_is_in_no_transaction_whenever_another_session_is_opened(
     writer, client, sessions
 ):
@@ -411,7 +430,9 @@ async def test_an_on_demand_classification_is_in_no_transaction_when_the_classif
         resp = await client.post(f"/admin/purpose-review/{mine}/classify")
     assert resp.status_code == 200, resp.text
     assert resp.json()["outcome"] == outcome
-    # The answer is read after the classifier committed, in a transaction of its own.
+    # The answer is read after the classifier committed, in a session of the route's own.
     assert resp.json()["purpose_suggestion"] == (suggestion if outcome == "ok" else None)
     second = "classify_purpose_one" if outcome == "ok" else "_bump_purpose_classify_attempts"
-    assert sessions.opened == [("classify_purpose_one", False), (second, False)]
+    openers = ["classify_purpose_one", second, "trigger_purpose_classify"]
+    assert sessions.opened == [(name, False) for name in openers]
+    assert sessions.at_the_end is False

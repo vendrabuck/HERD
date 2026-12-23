@@ -16,19 +16,26 @@ its own, the suite's connections that `pg_stat_activity` shows idle in a transac
 and a second barrier lets them all go on together. The count must be 0, every writer
 must log its overlap, and no step may fail. N = 1 on a pool of one connection is the
 same rule with no concurrency: a writer that needed a second one could never finish.
-The other case ends the writer's connection on the server just before the writer gives
-it back: the answer, the later steps, and the report all stand.
+The other cases end the request's connection on the server just before the request gives
+it back: a writer's answer, later steps, and report all stand, and so do the two other
+request paths that take such a step, a fork read that creates the fork and Classify now.
 
 The outcome is decided by those records, never by a clock. One bound on time is
 asserted as well, half of the engine's `pool_timeout`, from the last meeting to the
 last answer: a run that waited out the timeout is over it, and the lookups alone take
 milliseconds. No sleep.
 
-Gate-ledger scoping follows test_reservation_booking_race_live_pg.py (issue #819):
-random owners and devices, a bystander's rows seeded first and compared whole, every
-other reservation's hold snapshotted, own rows deleted in a finally. Two cases must write
-rows that are ACTIVE now, so their outbox events are written already published: a
-running relay never sends one for a device that does not exist.
+Used ledger (issue #819 and docs/specs/TESTING.md): the writers must commit rows a
+stack's sweep acts on at its next tick (ACTIVE with a topology and no fork, or holding a
+pending fork-prune marker) and events its relay sends. So every test runs in a scratch
+schema of its own, created and committed for the test and dropped after, whose tables
+are built from the models. No service reads that schema, so no row of this suite is ever
+visible to a sweep, a relay, or a consumer of the stack whose database the gate names,
+also when a run is killed (the schema is then left behind, and still no service reads
+it). The suite writes nothing to the reservations schema: its only statements there are
+the scratch schemas' CREATE and DROP, the schema check, and a read after each test that
+none of its owners has a row there. A bystander's rows are seeded first and compared
+whole.
 """
 
 from __future__ import annotations
@@ -43,16 +50,20 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from app.config import settings
+from app.database import Base
 from app.models.reservation import (
     Reservation,
     ReservationDynamicRequest,
     ReservationStatus,
     TopologyType,
 )
+from app.routers import purpose_review, reservations
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
+from app.services import purpose_service
 from app.services import reservation_service as svc
+from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -68,6 +79,7 @@ def _fail_when_pg_live_cannot_run():
 
 
 SVC = "app.services.reservation_service"
+STACK_SCHEMA = "reservations"
 H = timedelta(hours=1)
 POOL_TIMEOUT_SECONDS = 6.0
 BURST_BOUND_SECONDS = POOL_TIMEOUT_SECONDS / 2
@@ -77,12 +89,12 @@ OVERLAP = "reservation_exclusive_hold_overlap"
 ENDED_LATE = "read_transaction_end_failed"
 
 
-def _make_engine(application_name: str, **pool):
+def _make_engine(schema: str, application_name: str, **pool):
     return create_async_engine(
         PG_DSN,
         connect_args={
             "server_settings": {
-                "search_path": "reservations",
+                "search_path": schema,
                 "application_name": application_name,
             }
         },
@@ -91,31 +103,48 @@ def _make_engine(application_name: str, **pool):
 
 
 @pytest.fixture
-async def admin():
-    """The test's own sessions: seeding, observing, and cleaning up, never a writer's."""
-    engine = _make_engine("one-connection-admin")
-    await assert_connected_schema(engine, "reservations")
+async def scratch():
+    """The name of a schema of this test's own, holding the models' tables."""
+    name = f"one_connection_{uuid.uuid4().hex[:12]}"
+    stack = _make_engine(STACK_SCHEMA, "one-connection-stack")
+    await assert_connected_schema(stack, STACK_SCHEMA)
+    async with stack.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{name}"'))
+    engine = _make_engine(name, "one-connection-create")
+    try:
+        await assert_connected_schema(engine, name)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield name
+    finally:
+        await engine.dispose()
+        async with stack.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA "{name}" CASCADE'))
+        await stack.dispose()
+
+
+@pytest.fixture
+async def admin(scratch):
+    """The test's own sessions: seeding and observing, never a writer's."""
+    engine = _make_engine(scratch, "one-connection-admin")
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 
 
-# A running sweep may stamp a stranger's row while this suite runs, so a stranger's
-# rows are compared by what a booking writer could change, the bystander's whole.
-WHOLE = "r::text"
-HOLD = "r.user_id, r.status::text, r.start_time, r.end_time, r.purpose"
-
-
-async def _snapshot(admin, columns, where, params):
+async def _snapshot(admin, who):
+    """Every row `who` owns, whole, and its devices."""
     async with admin() as s:
         rows = await s.execute(
-            text(f"SELECT r.id, {columns} FROM reservations r WHERE {where} ORDER BY r.id"), params
+            text("SELECT r.id, r::text FROM reservations r WHERE r.user_id = :who ORDER BY r.id"),
+            {"who": who},
         )
         members = await s.execute(
             text(
                 "SELECT d.reservation_id, d.device_id FROM reservation_devices d "
-                f"JOIN reservations r ON r.id = d.reservation_id WHERE {where} ORDER BY 1, 2"
+                "JOIN reservations r ON r.id = d.reservation_id WHERE r.user_id = :who "
+                "ORDER BY 1, 2"
             ),
-            params,
+            {"who": who},
         )
         return [tuple(r) for r in rows], [tuple(m) for m in members]
 
@@ -123,8 +152,9 @@ async def _snapshot(admin, columns, where, params):
 class Burst:
     """N writers, each with its own owner and device, and what the test observed."""
 
-    def __init__(self, admin, n):
+    def __init__(self, admin, schema_name, n):
         self.admin = admin
+        self.schema_name = schema_name
         self.n = n
         self.name = f"one-connection-{uuid.uuid4().hex[:12]}"
         self.owners = [uuid.uuid4() for _ in range(n)]
@@ -224,55 +254,29 @@ class Burst:
                 )
             )
 
-    async def delete_own_rows(self):
-        async with self.admin() as s:
-            ids = list(
-                await s.scalars(
-                    select(Reservation.id).where(Reservation.user_id.in_(self.everyone))
-                )
-            )
-            for table in ("reservation_devices", "reservation_dynamic_requests"):
-                await s.execute(
-                    text(f"DELETE FROM {table} WHERE reservation_id = ANY(:ids)"), {"ids": ids}
-                )
-            await s.execute(
-                text("DELETE FROM fork_wiring_ledger WHERE reservation_id = ANY(:ids)"),
-                {"ids": ids},
-            )
-            await s.execute(
-                text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                {"ids": [str(i) for i in ids]},
-            )
-            await s.execute(text("DELETE FROM reservations WHERE id = ANY(:ids)"), {"ids": ids})
-            await s.commit()
-
 
 @pytest.fixture
-async def make_burst(admin):
-    """A burst of n writers over seeded foreign rows, which must come through whole."""
+async def make_burst(admin, scratch):
+    """A burst of n writers over the bystander's rows, which must come through whole."""
     made: list[Burst] = []
 
-    async def strangers(burst):
-        where = "r.user_id <> ALL(:mine)"
-        return await _snapshot(admin, HOLD, where, {"mine": burst.everyone})
-
-    async def bystanders(burst):
-        return await _snapshot(admin, WHOLE, "r.user_id = :who", {"who": burst.bystander})
-
     async def make(n):
-        burst = Burst(admin, n)
+        burst = Burst(admin, scratch, n)
         made.append(burst)
         await burst.seed()
-        burst.before = (await strangers(burst), await bystanders(burst))
+        burst.before = await _snapshot(admin, burst.bystander)
         return burst
 
-    try:
-        yield make
-        for burst in made:
-            assert (await strangers(burst), await bystanders(burst)) == burst.before
-    finally:
-        for burst in made:
-            await burst.delete_own_rows()
+    yield make
+    for burst in made:
+        assert await _snapshot(admin, burst.bystander) == burst.before
+        async with admin() as s:
+            assert not await s.scalar(
+                text(
+                    f"SELECT count(*) FROM {STACK_SCHEMA}.reservations WHERE user_id = ANY(:mine)"
+                ),
+                {"mine": burst.everyone},
+            )
 
 
 # --- the writers: each returns its row, driven through the real service function -----
@@ -356,6 +360,7 @@ async def _run(burst, writer, monkeypatch):
     the app's engine is built otherwise. Returns their rows and the seconds from the
     last meeting to the last answer."""
     engine = _make_engine(
+        burst.schema_name,
         burst.name,
         pool_size=burst.n,
         max_overflow=0,
@@ -364,7 +369,7 @@ async def _run(burst, writer, monkeypatch):
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     writers_sessions = set()
-    real_lookup, real_enqueue = svc._holding_windows, svc.enqueue_event
+    real_lookup = svc._holding_windows
 
     async def lookup(db, *args, **kwargs):
         if db not in writers_sessions:
@@ -381,11 +386,6 @@ async def _run(burst, writer, monkeypatch):
         await burst.meet("prune")
         return httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
 
-    async def enqueue(session, model, subject, payload, **kwargs):
-        event_id = await real_enqueue(session, model, subject, payload, **kwargs)
-        (await session.get(model, event_id)).published_at = datetime.now(timezone.utc)
-        return event_id
-
     async def one(i):
         async with sessions() as session:
             writers_sessions.add(session)
@@ -398,7 +398,6 @@ async def _run(burst, writer, monkeypatch):
         with (
             patch(f"{SVC}.AsyncSessionLocal", new=sessions),
             patch(f"{SVC}._holding_windows", new=lookup),
-            patch(f"{SVC}.enqueue_event", new=enqueue),
             patch(f"{SVC}._fetch_devices", new=burst.fetch_devices),
             patch(f"{SVC}._fetch_devices_best_effort", new=burst.fetch_devices),
             patch(f"{SVC}._update_device_statuses", new=AsyncMock()),
@@ -449,14 +448,9 @@ async def test_a_burst_of_writers_as_large_as_the_pool_reports_every_overlap(
     assert seconds < BURST_BOUND_SECONDS
 
 
-@pytest.mark.parametrize("writer, steps, status, events", WRITERS)
-async def test_a_writer_whose_connection_died_after_its_commit_answers_and_reports(
-    writer, steps, status, events, make_burst, monkeypatch, caplog
-):
-    """The server ends the writer's connection once its writes are committed, before
-    the writer gives it back. On a pool of one, the later steps get a new connection,
-    the overlap is reported, and the answer is read from the row as it was loaded."""
-    burst = await make_burst(1)
+def _connection_ended_by_the_server(burst):
+    """The pids ended, and a stand-in for `_end_read_transaction` that ends the burst's
+    connection on the server the first time and then runs the real one."""
     real_end = svc._end_read_transaction
     ended: list[int] = []
 
@@ -478,6 +472,19 @@ async def test_a_writer_whose_connection_died_after_its_commit_answers_and_repor
                     )
         await real_end(db)
 
+    return ended, end_after_the_connection_died
+
+
+@pytest.mark.parametrize("writer, steps, status, events", WRITERS)
+async def test_a_writer_whose_connection_died_after_its_commit_answers_and_reports(
+    writer, steps, status, events, make_burst, monkeypatch, caplog
+):
+    """The server ends the writer's connection once its writes are committed, before
+    the writer gives it back. On a pool of one, the later steps get a new connection,
+    the overlap is reported, and the answer is read from the row as it was loaded."""
+    burst = await make_burst(1)
+    ended, end_after_the_connection_died = _connection_ended_by_the_server(burst)
+
     with (
         patch(f"{SVC}._end_read_transaction", new=end_after_the_connection_died),
         caplog.at_level(logging.WARNING, logger=svc.logger.name),
@@ -486,3 +493,85 @@ async def test_a_writer_whose_connection_died_after_its_commit_answers_and_repor
     assert len(ended) == 1
     assert ENDED_LATE in {r.action for r in _actions(caplog)}
     await _assert_every_writer_reported_and_did_its_steps(burst, answers, status, events, caplog)
+
+
+# --- the two other request paths, each through its route function --------------------
+
+
+async def _fork_read(burst, session):
+    """Finds no fork, creates it, and so clears the refusal stored before."""
+    mine = await burst.insert(
+        burst.owners[0],
+        [burst.held[0]],
+        burst.now,
+        burst.now + 5 * H,
+        status=ReservationStatus.ACTIVE,
+        wiring_refusal_record={"reason": "port_claimed", "ports": [], "ports_omitted": 0},
+    )
+    fork = {"version_number": 1}
+    reads = AsyncMock(side_effect=[httpx.Response(404), httpx.Response(200, json=fork)])
+    created = AsyncMock(return_value=httpx.Response(201, json=fork))
+    with (
+        patch("app.routers.reservations._cabling_fork_call", new=reads),
+        patch(f"{SVC}._cabling_fork_call", new=created),
+    ):
+        answer = await reservations.get_reservation_fork(
+            mine,
+            session,
+            {"sub": str(burst.owners[0])},
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials="t"),
+        )
+    assert answer == fork
+    assert await burst.staged_events(mine) == ["herd.reservations.wiring_unblocked"]
+
+
+async def _classify_now(burst, session):
+    """Answers with the suggestion the classifier has just stored."""
+    mine = await burst.insert(
+        burst.owners[0],
+        [burst.held[0]],
+        burst.now - 3 * H,
+        burst.now - H,
+        status=ReservationStatus.COMPLETED,
+        purpose_classify_requested_at=burst.now,
+    )
+    suggestion = {"top_category": "training"}
+    answered = AsyncMock(return_value=httpx.Response(200, json=suggestion))
+    with patch("app.services.purpose_service.call_service", new=answered):
+        answer = await purpose_review.trigger_purpose_classify(mine, session, {})
+    assert (answer.outcome, answer.purpose_suggestion) == ("ok", suggestion)
+
+
+@pytest.mark.parametrize(
+    "path, router",
+    [
+        pytest.param(_fork_read, reservations, id="fork_read"),
+        pytest.param(_classify_now, purpose_review, id="classify_now"),
+    ],
+)
+async def test_a_request_whose_connection_died_before_its_own_session_step_answers_the_same(
+    path, router, make_burst, monkeypatch, caplog
+):
+    """The server ends the request's connection before the request gives it back, on a
+    pool of one: the step runs on a new connection and the answer holds its outcome."""
+    burst = await make_burst(1)
+    ended, end_after_the_connection_died = _connection_ended_by_the_server(burst)
+    engine = _make_engine(
+        burst.schema_name,
+        burst.name,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=POOL_TIMEOUT_SECONDS,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    for module in (svc, purpose_service, purpose_review):
+        monkeypatch.setattr(module, "AsyncSessionLocal", sessions)
+    monkeypatch.setattr(router, "_end_read_transaction", end_after_the_connection_died)
+    try:
+        with caplog.at_level(logging.WARNING, logger=svc.logger.name):
+            async with sessions() as session:
+                await path(burst, session)
+    finally:
+        await engine.dispose()
+    assert len(ended) == 1
+    assert [r.action for r in _actions(caplog)] == [ENDED_LATE]
