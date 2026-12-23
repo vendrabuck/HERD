@@ -31,8 +31,25 @@ from app.services.llm_provider import (
 )
 from app.services.tools import ToolDispatcher
 
-from tests.test_assistant_deep_tool_input_route import _post, _sse, _stored, _use, get_ai_client
-from tests.test_tools_peer_answers import CALLS, JOB, MARKER, VERSION, Peers, _body
+from tests.test_assistant_deep_tool_input_route import (
+    RESERVATION_ID,
+    _post,
+    _sse,
+    _stored,
+    _use,
+    get_ai_client,
+)
+from tests.test_tools_peer_answers import (
+    CALLS,
+    DEVICE,
+    JOB,
+    JOB_ROW,
+    MARKER,
+    VERSION,
+    Peers,
+    _body,
+    _without,
+)
 
 ANSWER = "Done; look at the device's page."
 CREATE, SCHEDULE = "propose_config_change", "schedule_config_apply"
@@ -110,6 +127,10 @@ def turn(monkeypatch):
     real_init = ToolDispatcher.__init__
 
     async def run(path: str, script: _Script, peers: Peers) -> dict:
+        # `_post` asks about its own module's reservation.
+        reservation = {"id": str(RESERVATION_ID), "device_ids": [DEVICE]}
+        peers.bad["reservation"] = json.dumps(reservation).encode()
+
         def init(self, **kwargs):
             client = httpx.AsyncClient(transport=httpx.MockTransport(peers))
             real_init(self, **{**kwargs, "http_client": client})
@@ -178,6 +199,17 @@ async def test_a_job_whose_answer_is_read_still_opens_the_dialog(turn, path):
     answer = await turn(path, _Script(CREATE, SCHEDULE), Peers())
     pending = answer["pending_apply"]
     assert (pending["job_id"], pending["version_id"], pending["dry_run"]) == (JOB, VERSION, True)
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize(
+    "job", [{**JOB_ROW, "status": None}, _without(JOB_ROW, "status")], ids=["null", "absent"]
+)
+async def test_a_job_without_a_usable_status_opens_the_dialog(turn, path, job):
+    """AI-TURN-3: the dialog goes by the job's id, which is known."""
+    answer = await turn(path, _Script(SCHEDULE), Peers(schedule=json.dumps(job).encode()))
+    assert answer["pending_apply"]["job_id"] == JOB
+    assert [(c["name"], c["error"]) for c in answer["tool_calls"]] == [(SCHEDULE, None)]
 
 
 @BOTH_ROUTES

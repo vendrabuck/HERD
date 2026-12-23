@@ -50,7 +50,11 @@ from typing import Any
 
 import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
-from herd_common.field_masking import keys_treated_as_password, password_field_keys
+from herd_common.field_masking import (
+    any_case_match,
+    keys_treated_as_password,
+    password_field_keys,
+)
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
@@ -564,7 +568,8 @@ def _flatten_password_keys_present(payload: Any, password_keys: set[str]) -> set
     """Find any password-typed template field keys present in the payload.
 
     Recursively walks dicts and lists (non-containers are leaves) and returns
-    the set of keys from password_keys that appear anywhere in payload. Used
+    the payload's keys, at any depth, that are one of password_keys without regard
+    to case (`any_case_match`, the comparison AI-TOOL-4 uses). Used
     to reject AI writes (propose_config_change) targeting password-typed
     template fields before they reach the inventory service. The AI should
     never write credentials; if it tries, this rejects the whole write so the
@@ -575,11 +580,12 @@ def _flatten_password_keys_present(payload: Any, password_keys: set[str]) -> set
     if not password_keys:
         return set()
     found: set[str] = set()
+    is_password_key = any_case_match(password_keys)
 
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
             for k, v in node.items():
-                if k in password_keys:
+                if is_password_key(k):
                     found.add(k)
                 _walk(v)
         elif isinstance(node, list):
@@ -958,22 +964,18 @@ def _validation_entry_text(entry: Any) -> str:
 
 
 def _sections_usable(sections: Any) -> bool:
-    """Whether a template's `sections` say which fields it defines: a list of at least
-    one section, as inventory stores it (INV-TPL-4), each an object with a list of
-    fields, each an object with a non-empty text `key`. A field's missing or unknown
-    `type` is usable: the shared rule counts it as a password field."""
-    return (
-        isinstance(sections, list)
-        and len(sections) > 0
+    """Whether a template's `sections` say which fields it defines: a list of sections,
+    each an object with a list of fields, each an object with a non-empty text `key`. An
+    empty list says that it defines none. A field's missing or unknown `type` is usable:
+    the shared rule counts it as a password field."""
+    return isinstance(sections, list) and all(
+        isinstance(section, dict)
+        and isinstance(section.get("fields"), list)
         and all(
-            isinstance(section, dict)
-            and isinstance(section.get("fields"), list)
-            and all(
-                isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
-                for field in section["fields"]
-            )
-            for section in sections
+            isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
+            for field in section["fields"]
         )
+        for section in sections
     )
 
 
@@ -1187,8 +1189,13 @@ class ToolDispatcher:
             status_code = resp.status_code
             if status_code != 200:
                 raise ValueError("non-200 answer")
-            raw_ids = read_json_body(resp, expect=dict).get("device_ids")
-            if not isinstance(raw_ids, list) or not all(_is_uuid_text(raw) for raw in raw_ids):
+            reservation = read_json_body(resp, expect=dict)
+            raw_ids = reservation.get("device_ids")
+            if (
+                _uuid_key(reservation.get("id")) != str(self._reservation_id)
+                or not isinstance(raw_ids, list)
+                or not all(_is_uuid_text(raw) for raw in raw_ids)
+            ):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             return frozenset(uuid.UUID(raw) for raw in raw_ids)
         except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
@@ -1265,6 +1272,8 @@ class ToolDispatcher:
         detail_resp.raise_for_status()
         try:
             detail = read_json_body(detail_resp, expect=dict)
+            if _uuid_key(detail.get("id")) != str(version_id):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
         except UpstreamBodyUnusable as exc:
             _log_unread_answer("config_version", exc, detail_resp.status_code)
             detail = None
@@ -1354,7 +1363,9 @@ class ToolDispatcher:
         connection_type = template.get("connection_type", 0)
         driver_id = template.get("driver_id")
         # Null (no driver bound) is an answer; a missing or mistyped key is not one.
-        if not isinstance(connection_type, str | None):
+        if _uuid_key(template.get("id")) != _uuid_key(template_id) or not isinstance(
+            connection_type, str | None
+        ):
             raise UpstreamBodyUnusable(WRONG_FIELD)
 
         if not connection_type:
@@ -1884,9 +1895,10 @@ class ToolDispatcher:
             # so the model can tell the user why, rather than a Python dict repr.
             raise ToolError(_refusal_text(resp))
         resp.raise_for_status()
-        # The job is stored: from here on nothing may report the write as failed. When
-        # the answer cannot be read, the job's id and status are not known, and its mode
-        # and time are the ones asked for.
+        # The job is stored: from here on nothing may report the write as failed. An
+        # answer without the job's id is taken for none of its fields. With the id, each
+        # other field stands on its own: a mode or a time that cannot be used is the one
+        # asked for, and a status that cannot be used is null.
         job_id: str | None = None
         unread: str | None = None
         result: dict[str, Any] = {
@@ -1897,24 +1909,22 @@ class ToolDispatcher:
         }
         try:
             data = read_json_body(resp, expect=dict)
-            at = _iso_time(data.get("scheduled_for"))
-            if (
-                not _is_uuid_text(data.get("id"))
-                or not isinstance(data.get("dry_run"), bool)
-                or at is None
-                or not isinstance(data.get("status"), str)
-            ):
+            if not _is_uuid_text(data.get("id")):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
-            job_id, dry_run, scheduled_for = data["id"], data["dry_run"], at
-            result = {
-                "job_id": job_id,
-                "dry_run": dry_run,
-                "scheduled_for": data["scheduled_for"],
-                "status": data["status"],
-            }
+            job_id = result["job_id"] = data["id"]
+            at = _iso_time(data.get("scheduled_for"))
+            if at is not None:
+                scheduled_for, result["scheduled_for"] = at, data["scheduled_for"]
+            if isinstance(data.get("dry_run"), bool):
+                dry_run = result["dry_run"] = data["dry_run"]
+            if isinstance(data.get("status"), str):
+                result["status"] = data["status"]
+            if at is None or dry_run is not data.get("dry_run") or result["status"] is None:
+                raise UpstreamBodyUnusable(WRONG_FIELD)
         except UpstreamBodyUnusable as exc:
             _log_unread_answer("scheduled_apply_job", exc, resp.status_code)
-            unread = exc.reason
+            # The note is for a job whose id is not known; the dialog opens by the id.
+            unread = exc.reason if job_id is None else None
 
         # Record the side effect for the route handler to surface as
         # `pending_apply` on the response. The frontend uses this to render
@@ -1956,10 +1966,10 @@ class ToolDispatcher:
 
     async def _template_fields(self, template_id: Any) -> tuple[Any, str | None] | None:
         """The template's sections and type, or None if the template cannot be
-        read (callers fail closed): the request failed, or the answer does not say which
-        fields it defines (`_sections_usable`). A row with no template id has no
-        template: no sections and no type, so every stored key of it is treated as
-        password-typed.
+        read (callers fail closed): the request failed, or the answer does not carry the
+        id asked for or say which fields it defines (`_sections_usable`). A row with no
+        template id has no template: no sections and no type, so every stored key of it is
+        treated as password-typed.
         """
         if template_id is None:
             return (None, None)
@@ -1973,7 +1983,9 @@ class ToolDispatcher:
             resp = await self._http.get(url, headers=self._auth_headers)
             resp.raise_for_status()
             template = read_json_body(resp, expect=dict)
-            if not _sections_usable(template.get("sections")):
+            if _uuid_key(template.get("id")) != key or not _sections_usable(
+                template.get("sections")
+            ):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
         except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
             logger.warning(
@@ -2010,8 +2022,8 @@ class ToolDispatcher:
     async def _strip_password_fields(self, obj: dict[str, Any], template_id: Any) -> dict[str, Any]:
         """Drop from a device's or port's field_data every key
         `herd_common.field_masking.keys_treated_as_password` names for its template;
-        when the template cannot be read, or field_data is not an object, drop the whole
-        field_data block."""
+        when the template cannot be read or has no section to check the keys against, or
+        field_data is not an object, drop the whole field_data block."""
         result = dict(obj)
         if result.get("field_data") is None:
             return result
@@ -2020,8 +2032,8 @@ class ToolDispatcher:
             result["_field_data_stripped"] = "field_data unreadable; closed-by-default"
             return result
         fields = await self._template_fields(template_id)
-        if fields is None:
-            # Template fetch failed; closed-by-default: drop field_data wholesale.
+        if fields is None or fields[0] == []:
+            # No fields to check the keys against; closed-by-default: drop it wholesale.
             result["field_data"] = {}
             result["_field_data_stripped"] = "template fetch failed; closed-by-default"
             return result

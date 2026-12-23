@@ -1025,9 +1025,10 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   (TOPO-PATH-7), each naming its pair, with a boolean `reachable` and an `error` that is
   text or null (issue #2249), stops generation with 503
   `Could not verify cabling paths; no topology was generated. Retry the request.`;
-  reachability is never assumed, and a result left out is never read as "not reachable". \
+  reachability is never assumed, and a result left out is never read as "not reachable".
+  A transport error is logged by its class name only. \
   Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_pathfind_batch`, `_chunk_results`, `CablingUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`CABLING_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_the_paths_are_answered_in_the_order_asked`, `test_an_unusable_batch_of_paths_is_no_answer`, `test_generate_answers_the_cabling_503`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`, `test_a_failed_pathfind_request_is_logged_by_class`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_the_paths_are_answered_in_the_order_asked`, `test_an_unusable_batch_of_paths_is_no_answer`, `test_generate_answers_the_cabling_503`)
 - **AI-RESOLVE-7.** Pairs are sent in chunks of 200 per request with the caller's JWT and a
   20 second timeout. The chunks of one batch share one deadline, `PATHFIND_DEADLINE_SECONDS`
   (60; issue #2016). A proposal has no maximum number of roles, so at t seconds a chunk
@@ -1426,9 +1427,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (AI-PURPOSE-6). It asks reservations `GET /internal/{id}` with the internal token once
   per reservation per cycle, 8 at a time, after its read transaction ends, and fails
   closed: a transport error, a missing token, a non-200 other than 404, a malformed body
-  (not JSON, nested too deep to parse, not an object, a `status` that is not text, or a
-  pending flag that is not a boolean; issue #2249), or an unknown status keeps the
-  conversation and logs `conversation_retention_lookup_failed`; a 404 releases it. One
+  (not JSON, nested too deep to parse, not an object, without the id
+  asked about, a `status` that is not text, or a pending flag that is not a boolean;
+  issue #2249), or an unknown status keeps the conversation and logs `conversation_retention_lookup_failed`; a 404 releases it. One
   reservation's answer never stops the cycle for the others. With either flag off no
   lookup is made and AI-CONV-9 applies unchanged (issue #1039). \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/services/transcript_retention.py` (`reservation_keeps_transcript`, `transcripts_owed_to_classifier`) \
@@ -1648,7 +1649,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   or execution. The device list is reservations `GET /{id}` read with the caller's JWT
   once per turn, on the first call that carries a device argument; it fails closed: a
   non-200 answer, a transport error, or a body that is not JSON, is nested too deep to
-  parse, or has no list of UUIDs written as text under `device_ids` refuses every device-scoped call with `the reservation's device list could not be read`,
+  parse, does not carry the reservation's id, or has no list of UUIDs written as text
+  under `device_ids` refuses every device-scoped call with `the reservation's device list could not be read`,
   and a failed read is retried on the next call rather than cached. A malformed id is
   refused by AI-TOOL-10 before the read; a call with no device argument (for example
   `list_executions_for_reservation` with no filter) reads nothing (issue #1054). \
@@ -1668,12 +1670,13 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   case (`herd_common.field_masking.any_case_match`: the same key under `str.upper` or
   under `str.casefold`, the comparison inventory and execution use). A row with no template id has every key dropped, on any template type; when the
   template cannot be read, `field_data` is emptied entirely. A template cannot be read
-  when its request fails, or when its answer does not say which fields it defines:
-  `sections` must be a list of at least one object (INV-TPL-4), each with a list of
+  when its request fails, or when its answer does not carry the id asked for or does not
+  say which fields it defines: `sections` must be a list of objects, each with a list of
   `fields`, each an object with a non-empty text `key` (`_sections_usable`, issue #2249).
-  `field_data` that is not an object is emptied too. \
+  An empty `sections` can be read and defines no field; `field_data` is emptied for it, as
+  it is when `field_data` is not an object. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`, `_sections_usable`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_template_that_cannot_be_read_empties_field_data`, `test_a_row_that_cannot_be_checked_has_its_field_data_emptied`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_template_that_cannot_be_read_empties_field_data`, `test_a_template_without_a_section_empties_field_data`, `test_a_row_that_cannot_be_checked_has_its_field_data_emptied`)
 - **AI-TOOL-5.** `get_device_current_config` answers the configuration version last
   applied to the device: the version inventory's current-config pointer names, which
   only a successful real apply moves (`device-configuration.md`, CFG-VER-17), never the
@@ -1762,7 +1765,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   every one the stored record or upstream envelope carried is removed and the tool
   writes its own, every time, FIRST in the result, so the char cap of AI-TOOL-3 never
   cuts them off (`_with_markers`). Masking fails closed, the way AI-TOOL-4 empties `field_data`: a version detail
-  whose `config` is not an object, that is not JSON or is nested too deep to parse, or whose
+  whose `config` is not an object, that does not carry the id asked for, that is not JSON or is nested too deep to parse, or whose
   masking raises is answered
   with its masked metadata (the listing's item for the same version when the detail is
   not an object), no
@@ -1959,8 +1962,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   AI-TOOL-17) or the tool is a write (AI-WRITE-2, AI-WRITE-5, AI-WRITE-6), the call is a tool
   error in one fixed sentence that names the tool and the reader's fixed reason:
   `<tool> could not read what another HERD service answered (<reason>); what was asked is
-  not known, so never report it as empty, missing, or not found`. The device a tool asks
-  for by id must carry that id, and a device's ports are a list of objects. The log lines
+  not known, so never report it as empty, missing, or not found`. A record a
+  tool asks for by id (the reservation, a device, a template, a configuration version)
+  must carry that id, and a device's ports are a list of objects. The log lines
   carry the reason, never the body or a decoder's text. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `UNREADABLE_ANSWER_ERROR`, `_fetch_device`, `_tool_get_device_ports`, `_log_tool_failure`, `_log_unread_answer`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_every_tool_works_on_the_answers_the_services_send`, `test_the_table_names_every_tool`, `test_a_read_that_cannot_be_used_is_one_fixed_sentence`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_read_that_cannot_be_used_reaches_the_model_as_fixed_text`); `tests/unit/test_upstream_json_reads.py` (`test_a_peers_json_is_read_only_through_the_shared_helper`)
@@ -1971,7 +1975,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`get_active_tool_definitions`, `dispatch`, `WRITE_TOOL_NAMES`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_get_active_tool_definitions_flag_off_omits_write_tools`, `test_get_active_tool_definitions_flag_on_includes_write_tools`, `test_propose_config_change_blocked_when_flag_off`, `test_schedule_config_apply_blocked_when_flag_off`, `test_read_only_tool_dispatches_when_flag_off`)
 - **AI-WRITE-2.** `propose_config_change` refuses a payload containing any of the
-  template's password field keys at any depth, and refuses, with no write request, when it
+  template's password field keys at any depth (keys are compared without regard to case,
+  as AI-TOOL-4 compares them), and refuses, with no write request, when it
   cannot read the template it checks the fields against (AI-TOOL-4 says when; the device's
   answer must name it) with `could not load device template; refusing to write`, or when the
   device has none with `the device has no template to check the payload against; refusing to
@@ -1980,7 +1985,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `{validation: errors, detail}` result, its `detail` as AI-WRITE-6 says, and a 403 as a
   tool error; success records a `config_version_created` side effect. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_password_keys_of_device`, `_sections_usable`, `_flatten_password_keys_present`) \
-  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
+  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`, `test_a_payload_key_is_compared_without_regard_to_case`, `test_a_payload_key_that_differs_by_more_than_case_is_written`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
 - **AI-WRITE-3.** `schedule_config_apply` always schedules a dry run, whatever the
   arguments say, `delay_seconds` (5 to 600, default 30) from now and tagged with the
   route's reservation id; a 403, 409, or 422 becomes a tool error carrying the refusal's
@@ -2001,23 +2006,25 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_propose_config_change_refuses_a_payload_holding_the_redacted_marker`)
 - **AI-WRITE-5.** A write inventory answered with a 2xx is done, whatever its body
   (issue #2249). When that body cannot be used (not JSON, nested too deep to parse, not an
-  object, or without the fields the tool returns: a version's UUID `id` and `version_number`
-  of 1 or more; a job's UUID `id`, boolean `dry_run`, ISO 8601 `scheduled_for`, and text
-  `status`), the answer is taken for none of its fields, and the call is still a success:
-  `is_error` false, no `error` in `tool_calls`, and the side effect of AI-WRITE-2 or
+  object, or without what the tool goes by: a version's UUID `id` and `version_number`
+  of 1 or more; a job's UUID `id`), the answer is taken for none of its fields, and the
+  call is still a success: `is_error` false, no `error` in `tool_calls`, and the side effect of AI-WRITE-2 or
   AI-WRITE-3 recorded, so AI-TURN-6 keeps the turn. The result carries null for what only the
   answer held (`version_id` and `version_number`; `job_id` and `status`), `dry_run` and
   `scheduled_for` as they were asked for, `answer_unreadable` with the reader's fixed reason,
   and a fixed `note` (`VERSION_STORED_UNREAD_NOTE`, `DRY_RUN_SCHEDULED_UNREAD_NOTE`) that
   says the write is done, tells the model not to repeat it, and says where on the device's
   page the person finds it. A job whose id is not known leaves `pending_apply` null
-  (AI-TURN-3). When the tool cannot know whether inventory took the write (a transport error
+  (AI-TURN-3). A job whose id is known sets it, whatever else its answer lacks: a `dry_run`
+  that is not a boolean or a `scheduled_for` that is not ISO 8601 text is the one asked for,
+  a `status` that is not text is null, and the result carries neither `answer_unreadable`
+  nor a `note`. When the tool cannot know whether inventory took the write (a transport error
   after the request may have been sent, or a 5xx other than a 503, which inventory answers
   before it writes), the call is a tool error that says exactly that
   (`WRITE_OUTCOME_UNKNOWN_ERROR`), and no side effect is recorded. A request that was never
   sent, a 503, and a 4xx are plain failures. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_tool_schedule_config_apply`, `_write_answer`, `_write_outcome_unknown`, `WRITE_SUBJECTS`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_the_note_says_the_write_is_done_and_not_to_repeat_it`, `test_every_write_tool_has_its_outcome_words_and_its_cases`, `test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_write_that_landed_is_never_told_as_failed`, `test_a_turn_that_fails_after_an_unread_write_is_kept`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_job_whose_id_is_known_keeps_it_whatever_else_cannot_be_used`, `test_the_note_says_the_write_is_done_and_not_to_repeat_it`, `test_every_write_tool_has_its_outcome_words_and_its_cases`, `test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_write_that_landed_is_never_told_as_failed`, `test_a_turn_that_fails_after_an_unread_write_is_kept`, `test_a_job_without_a_usable_status_opens_the_dialog`)
 - **AI-WRITE-6.** The text of a refusal a write tool relays is inventory's words for a
   person, by one rule for both tools (`_refusal_text`, issue #2249): a `detail` that is
   text; the `message` of a structured `detail`; the paths and messages of a validation list

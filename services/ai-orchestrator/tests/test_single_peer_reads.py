@@ -335,12 +335,15 @@ async def test_the_first_turn_answers_the_seeds_503(monkeypatch, tables, path, p
 
 ENDED = {"status": "COMPLETED", "purpose_classification_pending": False}
 BAD_STATUSES = _bodies(
-    {"status": None},
-    {"status": ["COMPLETED"]},
-    {"status": {MARKER: 1}},
-    {"status": "COMPLETED"},
-    {**ENDED, "purpose_classification_pending": 0},
-    {**ENDED, "purpose_classification_pending": MARKER},
+    {"id": B, "status": None},
+    {"id": B, "status": ["COMPLETED"]},
+    {"id": B, "status": {MARKER: 1}},
+    {"id": B, "status": "COMPLETED"},
+    {**ENDED, "id": B, "purpose_classification_pending": 0},
+    {**ENDED, "id": B, "purpose_classification_pending": MARKER},
+    ENDED,
+    {**ENDED, "id": A},
+    {**ENDED, "id": 5},
 )
 
 
@@ -356,11 +359,8 @@ async def test_one_unusable_answer_keeps_its_conversation_and_no_other(
     monkeypatch, tables, caplog, _classifier_reads_transcripts, body, reason
 ):
     """One cycle of the sweep: the conversations the good answers release are deleted."""
-    ended = json.dumps(ENDED).encode()
-    _peers(
-        monkeypatch,
-        {f"/internal/{A}": ended, f"/internal/{B}": _body(body), f"/internal/{OTHER}": ended},
-    )
+    answers = {f"/internal/{i}": json.dumps({**ENDED, "id": i}).encode() for i in (A, OTHER)}
+    _peers(monkeypatch, {**answers, f"/internal/{B}": _body(body)})
     async with _Session() as db:
         for reservation in (A, B, OTHER):
             conversation = await conversation_repo.create(
@@ -380,5 +380,6 @@ async def test_one_unusable_answer_keeps_its_conversation_and_no_other(
 async def test_the_retention_lookup_asks_for_a_known_status(
     monkeypatch, _classifier_reads_transcripts
 ):
-    _peers(monkeypatch, {f"/internal/{A}": b'{"status": "SOMETHING_NEW"}'})
+    answer = json.dumps({"id": A, "status": "SOMETHING_NEW"}).encode()
+    _peers(monkeypatch, {f"/internal/{A}": answer})
     assert await transcript_retention.reservation_keeps_transcript(uuid.UUID(A)) is True

@@ -253,6 +253,7 @@ async def test_get_device_ports_strips_passwords_using_port_template_cache():
             return httpx.Response(
                 200,
                 json={
+                    "id": str(TEMPLATE_PORT),
                     "sections": [
                         {
                             "fields": [
@@ -260,7 +261,7 @@ async def test_get_device_ports_strips_passwords_using_port_template_cache():
                                 {"key": "snmp_community", "type": "password"},
                             ]
                         }
-                    ]
+                    ],
                 },
             )
         return httpx.Response(404)
@@ -681,7 +682,9 @@ async def test_get_device_config_schema_names_no_template_id_when_the_template_i
         if request.url.path.endswith(f"/devices/{DEVICE_A}"):
             return httpx.Response(200, json={"id": str(DEVICE_A), "template_id": template_id})
         if request.url.path.endswith(f"/{RESERVATION_ID}"):
-            return httpx.Response(200, json={"device_ids": [str(DEVICE_A)]})
+            return httpx.Response(
+                200, json={"id": str(RESERVATION_ID), "device_ids": [str(DEVICE_A)]}
+            )
         return httpx.Response(404, json={"detail": "Template not found"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

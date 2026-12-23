@@ -79,7 +79,7 @@ async def reservation_keeps_transcript(reservation_id: uuid.UUID) -> bool:
     except UpstreamBodyUnusable as exc:
         return _lookup_failed(reservation_id, "malformed", body_reason=exc.reason)
     status = body.get("status")
-    if not isinstance(status, str):
+    if body.get("id") != str(reservation_id) or not isinstance(status, str):
         return _lookup_failed(reservation_id, "malformed", body_reason=WRONG_FIELD)
     if status in LIVE_STATUSES:
         return True

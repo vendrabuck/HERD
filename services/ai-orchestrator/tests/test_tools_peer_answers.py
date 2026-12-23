@@ -208,6 +208,13 @@ def test_the_table_names_every_tool():
 # --- a read tool whose answer cannot be used (AI-TOOL-18) ---------------------------------
 
 BAD_DEVICES = ({"id": OTHER, "name": MARKER}, {"id": 5}, {"name": MARKER})
+
+
+def _wrong_ids(row: dict) -> tuple[dict, ...]:
+    """An otherwise usable record with another id, an id of another type, or no id."""
+    return ({**row, "id": OTHER}, {**row, "id": 5}, {**row, "id": [row["id"]]}, _without(row, "id"))
+
+
 BAD_READS = [
     ("get_device", "device", BAD_DEVICES),
     ("get_device_config_schema", "device", BAD_DEVICES),
@@ -219,7 +226,11 @@ BAD_READS = [
     (
         "get_device_config_schema",
         "template",
-        (_without(TEMPLATE_ROW, "connection_type"), {**TEMPLATE_ROW, "connection_type": [MARKER]}),
+        (
+            _without(TEMPLATE_ROW, "connection_type"),
+            {**TEMPLATE_ROW, "connection_type": [MARKER]},
+            *_wrong_ids(TEMPLATE_ROW),
+        ),
     ),
     ("list_device_config_history", "listing", ({"items": None}, {"items": MARKER})),
     ("list_executions_for_reservation", "runs", ({"items": None}, {"items": {MARKER: 1}})),
@@ -274,7 +285,14 @@ async def test_a_read_that_cannot_be_used_is_one_fixed_sentence(caplog, tool, re
 
 
 @pytest.mark.parametrize(
-    "body,reason", _bodies({"device_ids": None}, {"device_ids": [5]}, {"device_ids": [MARKER]})
+    "body,reason",
+    _bodies(
+        *(
+            {**ANSWERS["reservation"], "device_ids": device_ids}
+            for device_ids in (None, [5], [MARKER])
+        ),
+        *_wrong_ids(ANSWERS["reservation"]),
+    ),
 )
 @pytest.mark.parametrize("tool", ["get_device", "propose_config_change", "schedule_config_apply"])
 async def test_an_unreadable_device_list_refuses_the_call(caplog, tool, body, reason):
@@ -291,7 +309,7 @@ async def test_an_unreadable_device_list_refuses_the_call(caplog, tool, body, re
 async def test_a_device_id_sent_as_a_number_is_no_device_of_the_reservation():
     """`str()` of an integer of 32 digits reads as a UUID; a JSON number is not one."""
     number = 10**31
-    peers = Peers(reservation=json.dumps({"device_ids": [number]}).encode())
+    peers = Peers(reservation=json.dumps({"id": RESERVATION, "device_ids": [number]}).encode())
     result, _ = await _call(peers, "get_device", device_id=str(uuid.UUID(str(number))))
     assert result["content"]["message"] == DEVICE_SET_UNAVAILABLE_ERROR
 
@@ -308,7 +326,9 @@ async def test_an_unreadable_listing_does_not_say_what_was_applied(caplog, body,
         assert [r.reason for r in caplog.records if hasattr(r, "read")] == [reason]
 
 
-@pytest.mark.parametrize("body,reason", _bodies({"config": MARKER}))
+@pytest.mark.parametrize(
+    "body,reason", _bodies({"config": MARKER}, *_wrong_ids(ANSWERS["version"]))
+)
 async def test_an_unreadable_version_is_the_withheld_result(body, reason):
     """AI-TOOL-12: the version's metadata from the listing, and no configuration."""
     result, _ = await _call(Peers(version=_body(body)), "get_device_current_config")
@@ -358,7 +378,6 @@ async def test_a_template_with_no_driver_is_an_answer():
 
 BAD_SECTIONS = [
     None,
-    [],
     {},
     MARKER,
     [MARKER],
@@ -379,6 +398,7 @@ def _bad_templates(template_type: str) -> list:
         {"template_type": template_type},
         _without(row, "sections"),
         *({**row, "sections": sections} for sections in BAD_SECTIONS),
+        *_wrong_ids(row),
     )
 
 
@@ -393,6 +413,17 @@ async def test_a_template_that_cannot_be_read_empties_field_data(caplog, tool, b
     assert row["name"] in ("sw-a", "p1")
     (record,) = [r for r in caplog.records if r.getMessage() == "tools_template_fetch_failed"]
     assert (record.error_class, record.reason) == ("UpstreamBodyUnusable", reason)
+
+
+@pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
+@pytest.mark.parametrize("template_type", ["device", "dynamic"])
+async def test_a_template_without_a_section_empties_field_data(tool, template_type):
+    """AI-TOOL-4: `sections` is `[]`, which defines no field to check a key against."""
+    template = {**TEMPLATE_ROW, "template_type": template_type, "sections": []}
+    result, _ = await _call(Peers(template=json.dumps(template).encode()), tool)
+    assert result["is_error"] is False
+    row = result["content"][0] if tool == "get_device_ports" else result["content"]
+    assert row["field_data"] == {}
 
 
 @pytest.mark.parametrize("tool,read", [("get_device", "device"), ("get_device_ports", "ports")])
@@ -449,18 +480,58 @@ async def test_no_write_for_a_device_without_a_template():
 
 
 @pytest.mark.parametrize(
-    "fields",
-    [[], [{"key": "vlan", "type": "number"}]],
-    ids=["a section without fields", "no password field"],
+    "sections",
+    [
+        [],
+        [{"name": "a", "fields": []}],
+        [{"name": "a", "fields": [{"key": "vlan", "type": "number"}]}],
+    ],
+    ids=["no section", "a section without fields", "no password field"],
 )
-async def test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through(fields):
+async def test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through(sections):
     """The honest path of AI-WRITE-2."""
-    template = {**TEMPLATE_ROW, "sections": [{"name": "a", "fields": fields}]}
+    template = {**TEMPLATE_ROW, "sections": sections}
     peers = Peers(template=json.dumps(template).encode())
     result, dispatcher = await _call(peers, "propose_config_change")
     assert result["content"]["validation"] == "ok"
     assert peers.writes == ["create"]
     assert len(dispatcher.side_effects) == 1
+
+
+# A template field key and a payload key that differ only by case, by either comparison
+# of `any_case_match`: `str.upper` joins the dotless i, `str.casefold` the Kelvin sign.
+SAME_KEY = [("pw", "PW"), ("Pw", "pW"), ("pin", "p\u0131n"), ("key", "\u212aey")]
+
+
+def _password_template(key: str) -> bytes:
+    fields = [{"key": key, "type": "password"}, {"key": "vlan", "type": "number"}]
+    return json.dumps({**TEMPLATE_ROW, "sections": [{"name": "a", "fields": fields}]}).encode()
+
+
+@pytest.mark.parametrize("field_key,payload_key", SAME_KEY)
+@pytest.mark.parametrize(
+    "nest",
+    [
+        lambda part: part,
+        lambda part: {"vlan": 3, "snmp": part},
+        lambda part: {"users": [{"list": [part]}]},
+    ],
+    ids=["top level", "nested", "in lists"],
+)
+async def test_a_payload_key_is_compared_without_regard_to_case(field_key, payload_key, nest):
+    """AI-WRITE-2: refused, naming the key as the payload has it, with no write request."""
+    peers = Peers(template=_password_template(field_key))
+    message = await _refused_before_the_write(peers, nest({payload_key: "x"}))
+    assert message == f"refusing to write password-typed fields: {[payload_key]}"
+
+
+@pytest.mark.parametrize("payload_key", ["pw2", "p_w", "p", "Vlan", "xPW"])
+async def test_a_payload_key_that_differs_by_more_than_case_is_written(payload_key):
+    peers = Peers(template=_password_template("pw"))
+    payload = {payload_key: 1, "nested": [{payload_key: 1}]}
+    result, _ = await _call(peers, "propose_config_change", config_payload=payload)
+    assert result["content"]["validation"] == "ok"
+    assert peers.writes == ["create"]
 
 
 # --- the text of a refusal (AI-WRITE-6) ---------------------------------------------------
@@ -574,12 +645,10 @@ async def test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done(
 @pytest.mark.parametrize(
     "body,reason",
     _bodies(
-        *(_without(JOB_ROW, key) for key in JOB_ROW),
+        _without(JOB_ROW, "id"),
+        {**JOB_ROW, "id": None},
+        {**JOB_ROW, "id": 5},
         {**JOB_ROW, "id": MARKER},
-        {**JOB_ROW, "dry_run": "true"},
-        {**JOB_ROW, "scheduled_for": MARKER},
-        {**JOB_ROW, "scheduled_for": 5},
-        {**JOB_ROW, "status": [MARKER]},
     ),
 )
 async def test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done(
@@ -610,6 +679,44 @@ async def test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_do
     }
     (record,) = [r for r in caplog.records if r.getMessage() == "ai_tool_answer_unreadable"]
     assert (record.read, record.reason) == ("scheduled_apply_job", reason)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("status", None),
+        ("status", [MARKER]),
+        ("dry_run", None),
+        ("dry_run", "true"),
+        ("scheduled_for", None),
+        ("scheduled_for", MARKER),
+        ("scheduled_for", 5),
+        ("status", "absent"),
+        ("dry_run", "absent"),
+        ("scheduled_for", "absent"),
+    ],
+)
+async def test_a_job_whose_id_is_known_keeps_it_whatever_else_cannot_be_used(caplog, field, value):
+    """A `status` that cannot be used is null, a mode or a time the one asked for, and
+    every other field is the answer's."""
+    job = _without(JOB_ROW, field) if value == "absent" else {**JOB_ROW, field: value}
+    result, dispatcher = await _call(
+        Peers(schedule=json.dumps(job).encode()), "schedule_config_apply"
+    )
+    assert result["is_error"] is False
+    (effect,) = dispatcher.side_effects
+    assert (effect["job_id"], effect["dry_run"]) == (JOB, True)
+    expected = {**_without(JOB_ROW, "id"), "job_id": JOB}
+    if field == "status":
+        expected["status"] = None
+    if field == "scheduled_for":
+        expected["scheduled_for"] = effect["scheduled_for"]
+        assert effect["scheduled_for"] != "2027-01-01T00:00:00+00:00"
+    else:
+        assert effect["scheduled_for"] == "2027-01-01T00:00:00+00:00"
+    assert result["content"] == expected
+    (record,) = [r for r in caplog.records if r.getMessage() == "ai_tool_answer_unreadable"]
+    assert (record.read, record.reason) == ("scheduled_apply_job", "wrong_field")
 
 
 @pytest.mark.parametrize(
