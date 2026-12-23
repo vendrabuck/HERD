@@ -757,8 +757,8 @@ async def _heal_wiring_staging(
     For each ACTIVE reservation, compares cabling's latest fork_version against the
     fork_wiring_ledger's last_staged_fork_version (a missing row counts as 0). A latest
     strictly greater than the ledger is a missed staging (the save-then-stage crash
-    gap, Decision 2): stage a delta-less heal event (released/built None, the
-    load-bearing full-reconcile marker) carrying that version and advance the ledger,
+    gap, Decision 2): stage a delta-less heal event (released/built None:
+    nothing is known of the change it stands for) carrying that version and advance the ledger,
     atomically per reservation, exactly as the save path does. In-sync forks stage
     nothing.
 

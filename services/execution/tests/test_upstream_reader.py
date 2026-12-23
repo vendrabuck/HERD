@@ -501,7 +501,7 @@ async def test_stub_kind_without_a_table_runs_the_real_read_over_its_client():
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/internal/forks/res-1"
-        return httpx.Response(200, json={"connections": [wire]})
+        return httpx.Response(200, json={"wires_keyed_by_line": True, "connections": [wire]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         stub = StubUpstreamReader(devices=always(None), client=client)
