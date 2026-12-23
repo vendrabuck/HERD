@@ -15,9 +15,13 @@ flipping its status to `running`, then resolved in one of four ways:
 - `failed` for any other outcome (HTTP error, non-2xx, malformed payload).
 - back to `pending`, to be tried at a later tick, when one of the two checks above
   could not be answered (issue #2254): a service that decides it was unreachable or
-  gave no usable answer. Nothing was sent, so nothing is applied twice. A job still
-  without an answer `settings.apply_job_check_retry_seconds` after the first such try
-  ends `skipped`, with a reason that says the check could not be made.
+  gave no usable answer. This claim sent nothing. A job still without an answer at a
+  try `settings.apply_job_check_retry_seconds` or more after the first such try ends
+  `skipped`, with a reason that says the check could not be made.
+
+The applies of one device are claimed in the order they were due (`_in_turn`): a job
+waits while one due before it is not finished. A dry run changes no device and has no
+turn to keep.
 
 The loop authenticates to execution via INTERNAL_API_TOKEN at
 `/execute/internal`; the reservations and ACL checks use the same token
@@ -39,8 +43,9 @@ from herd_common.acl import (
 )
 from herd_common.device_config import connection_type_supports_configure
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from app.config import settings
 from app.models.device import Device
@@ -71,12 +76,10 @@ DRIVER_CANNOT_CONFIGURE_ERROR = (
 # was established: the first of each pair, that the services answered no; the second
 # (issue #2254), that they did not answer for as long as the job was kept.
 RESERVATION_INACTIVE_ERROR = "reservation not currently active"
-RESERVATION_UNCHECKED_ERROR = (
-    "could not check in time whether the reservation is active; nothing was applied"
-)
+RESERVATION_UNCHECKED_ERROR = "could not check in time whether the reservation is active"
 CREATOR_UNAUTHORIZED_ERROR = "creator no longer authorized for this device"
 CREATOR_UNCHECKED_ERROR = (
-    "could not check in time whether the creator is authorized for this device; nothing was applied"
+    "could not check in time whether the creator is authorized for this device"
 )
 
 
@@ -87,6 +90,42 @@ class _ReservationNotKnown(Exception):
 def _utc_now() -> datetime:
     """The scheduler's one clock."""
     return datetime.now(timezone.utc)
+
+
+_Earlier = aliased(DeviceConfigApplyJob)
+
+# How an apply due earlier is still ahead of a later one of its device. For a claim, as
+# long as it is not finished. The listing leaves out a job behind one that is running or
+# waits for an answer, which would only take a place of the tick; it keeps a job behind
+# one not tried yet, since the tick fires both, one after the other.
+_NOT_FINISHED = _Earlier.status.in_(("pending", "running"))
+_RUNNING_OR_WAITING = or_(
+    _Earlier.status == "running",
+    and_(_Earlier.status == "pending", _Earlier.check_unanswered_at.is_not(None)),
+)
+
+
+def _in_turn(ahead):
+    """The job may go: it is a dry run, or no apply of its device due before it is still
+    `ahead` (issue #2254, CFG-SCHED-2).
+
+    So a configuration is never sent after one of the same device that was due later. Two
+    jobs due at the same instant go by id, the tie rule of the job list (CFG-JOB-8). A dry
+    run sends nothing to the device (docs/DRIVERS.md, "Dry-run support"), so it neither
+    waits nor is waited for. That order is total, so the first unfinished apply of a
+    device never waits for another. A finished job never becomes unfinished again, so a
+    claim that finds none ahead stays right for every job recorded by then.
+    """
+    return or_(
+        DeviceConfigApplyJob.dry_run.is_(True),
+        ~exists().where(
+            _Earlier.device_id == DeviceConfigApplyJob.device_id,
+            _Earlier.dry_run.is_(False),
+            tuple_(_Earlier.scheduled_for, _Earlier.id)
+            < tuple_(DeviceConfigApplyJob.scheduled_for, DeviceConfigApplyJob.id),
+            ahead,
+        ),
+    )
 
 
 async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[DeviceConfigApplyJob]:
@@ -105,17 +144,20 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
     Jobs never put back come first, oldest `scheduled_for` first; then those put back
     because a check could not be answered, the one tried longest ago first (issue
     #2254). So jobs that wait for an answer take only the places a tick has left, and
-    each of them comes round.
+    each of them comes round. A job behind an earlier apply of its device that is running
+    or waits for an answer is left out (`_in_turn`).
     """
     rows = await db.execute(
         select(DeviceConfigApplyJob)
         .where(
             DeviceConfigApplyJob.status == "pending",
             DeviceConfigApplyJob.scheduled_for <= now,
+            _in_turn(_RUNNING_OR_WAITING),
         )
         .order_by(
             DeviceConfigApplyJob.check_unanswered_at.asc().nulls_first(),
             DeviceConfigApplyJob.scheduled_for.asc(),
+            DeviceConfigApplyJob.id.asc(),
         )
         .limit(limit)
         .with_for_update(skip_locked=True)
@@ -401,12 +443,12 @@ async def _put_back(
     """Return a claimed job to the queue because a check could not be answered, or end
     it when it has been kept long enough (issue #2254, CFG-SCHED-11).
 
-    Called only before anything was sent to execution, so a later try never repeats an
-    apply. The wait is measured between claims, from the first one whose check was not
-    answered (`check_unanswered_since`), not from `scheduled_for`: a job claimed late
-    after an outage of the scheduler itself still gets its whole wait. Putting it back
-    is a compare-and-swap on this claim, like the crash write; a job this claim no
-    longer holds is left as it is.
+    Called only before this claim sent anything to execution. The wait is measured
+    between claims, from the first one whose check was not answered
+    (`check_unanswered_since`), not from `scheduled_for`: a job claimed late, after an
+    outage of the scheduler itself or behind an earlier apply of its device, still gets
+    its whole wait. Putting it back is a compare-and-swap on this claim, like the crash
+    write; a job this claim no longer holds is left as it is.
     """
     since = _as_utc(job.check_unanswered_since or claimed_at)
     kept = settings.apply_job_check_retry_seconds
@@ -455,10 +497,13 @@ async def fire_job(
     when one of its two checks could not be answered (`_put_back`, issue #2254).
 
     The claim step is a conditional UPDATE: only flip to `running` if the row
-    is still `pending`. If another replica raced us and won the lock, the
-    UPDATE affects 0 rows and we return without firing. This is the canonical
-    optimistic-concurrency claim; the claim, not the FOR UPDATE SKIP LOCKED in
-    `_due_jobs`, is what keeps two schedulers off one job.
+    is still `pending` and its turn has come (`_in_turn`). If another replica raced
+    us and won the lock, or an earlier apply of the device is not finished, the
+    UPDATE affects 0 rows and we return without firing; a job that waits its turn
+    keeps its row as it is. This is the canonical optimistic-concurrency claim; the
+    claim, not the FOR UPDATE SKIP LOCKED in `_due_jobs`, is what keeps two schedulers
+    off one job, and the applies of one device in order: an earlier one may have been
+    put back, or claimed by another scheduler, since the listing.
 
     The claim writes `claimed_at` (the caller's value, so the crash path in
     `_fire_jobs` can name the claim it made; now when none is given), and every
@@ -474,12 +519,18 @@ async def fire_job(
         .where(
             DeviceConfigApplyJob.id == job_id,
             DeviceConfigApplyJob.status == "pending",
+            _in_turn(_NOT_FINISHED),
         )
         .values(status="running", claimed_at=claimed_at)
+        .execution_options(synchronize_session=False)
     )
     await db.commit()
     if claim.rowcount == 0:
-        logger.info("apply job %s already claimed by another scheduler; skipping", job_id)
+        logger.info(
+            "apply job %s not claimed: it is no longer pending, or an earlier apply of its "
+            "device is not finished",
+            job_id,
+        )
         return
     # Read back: a job goes with its device (ON DELETE CASCADE), and another request
     # may have deleted the device since the claim's commit (issue #1829). There is
@@ -583,7 +634,8 @@ async def _fire_jobs(
     connection, expired instances, row locks), and that session is closed, which
     rolls it back, before the crash is recorded and before the next job is
     touched. So one job's failure never fails another job's claim, and the crash
-    write never waits on a lock that session held. The job id and the claim time
+    write never waits on a lock that session held. (A job left `pending` or `running`
+    holds back the later applies of its own device: `_in_turn`.) The job id and the claim time
     are fixed before anything that can raise.
     """
     for job_id in job_ids:

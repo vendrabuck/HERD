@@ -3,7 +3,9 @@
 
 Invariant: at its due time a job is fired, or refused for a reason a service gave, or
 kept for a later tick, within a bound; "nobody answered" is never recorded as "not
-authorized" or "not active".
+authorized" or "not active". And the applies of one device are sent in the order they
+were due, whichever of them is answered first (CFG-SCHED-2;
+`test_apply_job_put_back_live_pg.py` enumerates it on PostgreSQL).
 
 Every test drives the real loop (`run_scheduler_loop`) on a fake clock: the loop's sleep
 moves the clock on by the seconds it was asked to wait and ends the run after the ticks
@@ -65,6 +67,8 @@ class Lab:
         self.sessions = sessions
         self.now = START
         self.executed: list[str] = []
+        self.sent: list[tuple[float, uuid.UUID]] = []  # seconds after START, and the job
+        self.job_of_version: dict[str, uuid.UUID] = {}
         self.requests: Counter = Counter()
         # Per peer read: a bool (the flag it answers), or a callable giving a response
         # or an exception, called with the request.
@@ -88,7 +92,10 @@ class Lab:
         host, path = request.url.host, request.url.path
         assert request.headers["x-internal-token"] == "test-token"
         if host == "execution":
-            self.executed.append(json.loads(request.content)["device_id"])
+            body = json.loads(request.content)
+            self.executed.append(body["device_id"])
+            sent_at = (self.now - START).total_seconds()
+            self.sent.append((sent_at, self.job_of_version[body["config_version_id"]]))
             answer = self.execute(request)
         else:
             name, key = {
@@ -102,11 +109,19 @@ class Lab:
             raise answer
         return answer
 
-    async def job(self, *, due: datetime = START, reservation: bool = False, **values) -> uuid.UUID:
+    async def job(
+        self,
+        *,
+        due: datetime = START,
+        reservation: bool = False,
+        device_id: uuid.UUID | None = None,
+        version_number: int = 1,
+        **values,
+    ) -> uuid.UUID:
         async with self.sessions() as db:
             version = DeviceConfigVersion(
-                device_id=uuid.uuid4(),
-                version_number=1,
+                device_id=device_id or uuid.uuid4(),
+                version_number=version_number,
                 connection_type="Management",
                 config={"vlan": 100},
                 created_by=uuid.uuid4(),
@@ -120,10 +135,20 @@ class Lab:
                 reservation_id=uuid.uuid4() if reservation else None,
                 status="pending",
                 created_by=values.pop("created_by", None) or uuid.uuid4(),
+                **values,
             )
             db.add(job)
             await db.commit()
+            self.job_of_version[str(version.id)] = job.id
             return job.id
+
+    async def two_applies(self, *, apart: int, first_due: datetime = START, **later) -> tuple:
+        """Two versions of one device, the second due `apart` seconds after the first."""
+        device_id = uuid.uuid4()
+        first = await self.job(device_id=device_id, due=first_due)
+        due = first_due + timedelta(seconds=apart)
+        second = await self.job(device_id=device_id, due=due, version_number=2, **later)
+        return first, second
 
     async def ticks(self, count: int) -> None:
         """Run `count` ticks of the real loop, each followed by its real wait."""
@@ -198,9 +223,8 @@ def test_the_reasons_are_fixed_and_say_what_was_established():
         "creator no longer authorized for this device",
     )
     assert (RESERVATION_UNCHECKED_ERROR, CREATOR_UNCHECKED_ERROR) == (
-        "could not check in time whether the reservation is active; nothing was applied",
-        "could not check in time whether the creator is authorized for this device; "
-        "nothing was applied",
+        "could not check in time whether the reservation is active",
+        "could not check in time whether the creator is authorized for this device",
     )
 
 
@@ -354,6 +378,117 @@ async def test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked
         asked.clear()
         await lab.ticks(3)
         assert len(set(asked)) == 25, "three ticks did not reach every waiting job"
+
+
+def _down(_request):
+    return httpx.ConnectError("down")
+
+
+@pytest.mark.asyncio
+async def test_a_later_apply_first_tried_when_acl_is_back_waits_for_the_earlier(lab):
+    """The second apply comes due with the peers back up. Untried jobs go first in a tick,
+    so without its turn it would be sent before the one that waited."""
+    lab.acl, lab.owner = _down, False
+    first, second = await lab.two_applies(apart=300)
+    await lab.ticks(10)
+    assert (lab.now, lab.sent) == (START + timedelta(seconds=300), [])
+    lab.acl = True
+    await lab.ticks(3)
+    assert lab.sent == [(300, first), (330, second)]
+
+
+@pytest.mark.asyncio
+async def test_a_later_apply_whose_own_check_is_answered_waits_for_the_earlier(lab):
+    """The second creator owns a reservation, so their check needs no acl; the first
+    creator holds a grant, and acl is out."""
+    owner = uuid.uuid4()
+    lab.acl = _down
+    lab.owner = lambda request: _json({"owns_active": request.url.params["user_id"] == str(owner)})
+    first, second = await lab.two_applies(apart=120, created_by=owner)
+    await lab.ticks(14)
+    assert lab.sent == []
+    # It was never claimed: waiting for its turn is not an unanswered try.
+    async with lab.sessions() as db:
+        waits = await db.get(DeviceConfigApplyJob, second)
+        assert (waits.status, waits.claimed_at) == ("pending", None)
+        assert (waits.check_unanswered_since, waits.check_unanswered_at) == (None, None)
+    lab.acl = True
+    await lab.ticks(3)
+    assert lab.sent == [(420, first), (450, second)]
+
+
+@pytest.mark.asyncio
+async def test_one_missed_answer_does_not_turn_two_applies_of_one_tick_around(lab):
+    """Both are listed in one tick, and acl misses only the first request: the second is
+    not claimed behind an apply that was just put back."""
+    answers = iter([httpx.ConnectError("down")])
+    lab.acl, lab.owner = lambda _request: next(answers, _json({"allowed": True})), False
+    first, second = await lab.two_applies(apart=15, first_due=START - timedelta(seconds=20))
+    await lab.ticks(4)
+    assert lab.sent == [(30, first), (60, second)]
+
+
+@pytest.mark.asyncio
+async def test_two_applies_of_one_device_due_in_one_tick_both_fire_in_it(lab):
+    """Nothing waits when every check is answered."""
+    first, second = await lab.two_applies(apart=15, first_due=START - timedelta(seconds=20))
+    await lab.ticks(1)
+    assert lab.sent == [(0, first), (0, second)]
+
+
+@pytest.mark.asyncio
+async def test_an_apply_behind_one_that_ends_at_its_bound_has_its_own_wait(lab):
+    """The later apply is tried once the earlier one ended without an answer, and is then
+    kept for the whole bound from its own first unanswered try."""
+    lab.acl, lab.owner = _down, False
+    first, second = await lab.two_applies(apart=INTERVAL)
+    await lab.ticks(BOUND // INTERVAL + 1)
+    ended = START + timedelta(seconds=BOUND)
+    assert await lab.outcome(first) == ("skipped", CREATOR_UNCHECKED_ERROR, ended)
+    await lab.ticks(BOUND // INTERVAL)
+    assert await lab.outcome(second) == ("pending", None, None)
+    await lab.ticks(1)
+    ended += timedelta(seconds=INTERVAL + BOUND)
+    assert await lab.outcome(second) == ("skipped", CREATOR_UNCHECKED_ERROR, ended)
+    assert lab.sent == []
+
+
+@pytest.mark.asyncio
+async def test_applies_that_wait_their_turn_leave_the_places_of_a_tick(lab):
+    """Twelve applies behind one that waits: a job of another device, due after them all,
+    is tried at its first tick."""
+    device_id, checkable = uuid.uuid4(), uuid.uuid4()
+    lab.acl = _down
+    lab.owner = lambda request: _json(
+        {"owns_active": request.url.params["user_id"] == str(checkable)}
+    )
+    await lab.job(device_id=device_id)
+    await lab.ticks(1)
+    for n in range(12):
+        due = START + timedelta(seconds=n)
+        await lab.job(device_id=device_id, due=due, version_number=n + 2)
+    other = await lab.job(due=lab.now, created_by=checkable)
+    await lab.ticks(1)
+    assert lab.sent == [(30, other)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry", ["the earlier", "the later"])
+async def test_a_dry_run_has_no_turn_to_wait_for_or_to_give(lab, dry):
+    """It sends nothing to the device: the later of the two is sent while the earlier one
+    waits for its answer."""
+    owner, device_id = uuid.uuid4(), uuid.uuid4()
+    lab.acl = _down
+    lab.owner = lambda request: _json({"owns_active": request.url.params["user_id"] == str(owner)})
+    first = await lab.job(
+        device_id=device_id, dry_run=dry == "the earlier", due=START - timedelta(seconds=5)
+    )
+    second = await lab.job(
+        device_id=device_id, dry_run=dry == "the later", version_number=2, created_by=owner
+    )
+    await lab.ticks(1)
+    assert lab.sent == [(0, second)]
+    assert (await lab.outcome(first))[0] == "pending"
 
 
 @pytest.mark.asyncio

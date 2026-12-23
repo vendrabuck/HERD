@@ -19,6 +19,20 @@ Postgres connection, and a writer that must wait on another's row lock is seen w
     otherwise, SQLite first), then the one tried longest ago, and rows another scheduler
     has locked are passed over.
 
+A second invariant (CFG-SCHED-2): for one device, configurations are sent to execution in
+the order they were due (`scheduled_for`, then the job's id), whatever the checks answer. A
+dry run sends none, so it has no turn. Its space:
+
+  - the rule itself, for the listing and for the claim: every state of the other job,
+    each of the two a dry run or not, due before, after, or at the same instant with a
+    lower or a higher id, on the same device or on another;
+  - two schedulers running the real loop side by side over three applies of one device:
+    every pair of outcomes of the first two (answered at once or later, refused, never
+    answered, failed, cancelled while it waits, its scheduler dead during the check) when
+    all are due in one tick, and a part of the pairs a tick apart and at one instant;
+  - a later apply that a second scheduler tries while the first still checks the earlier
+    one, or while a claim the stale sweep took back is still out in its execute call.
+
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
 its own, created and committed for the test and dropped after, whose tables are built from
 the models and which already holds another device's jobs in every status, asserted
@@ -34,6 +48,7 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -79,6 +94,11 @@ def _engine(schema: str, application_name: str = "herd_put_back"):
                 "lock_timeout": "10s",
                 "idle_in_transaction_session_timeout": "30000",
                 "application_name": application_name,
+                # Without them the planner may read the due jobs from the index on
+                # (status, scheduled_for), and an ORDER BY that forgot `scheduled_for`
+                # would still come out in its order.
+                "enable_indexscan": "off",
+                "enable_bitmapscan": "off",
             }
         },
     )
@@ -94,8 +114,10 @@ class _Lab:
         self.executed: list[uuid.UUID] = []
         self.version_id: uuid.UUID
         self.device_id: uuid.UUID
+        self.foreign_device_id: uuid.UUID
 
     async def add_device(self) -> None:
+        """A new device, with one version, that the jobs added from here on belong to."""
         async with self.sf() as s:
             template = DeviceTemplate(name=f"put-back-{uuid.uuid4().hex[:8]}", sections=[])
             s.add(template)
@@ -125,7 +147,7 @@ class _Lab:
             job = DeviceConfigApplyJob(
                 device_id=self.device_id,
                 version_id=self.version_id,
-                scheduled_for=datetime.now(timezone.utc) + due,
+                scheduled_for=values.pop("scheduled_for", datetime.now(timezone.utc) + due),
                 created_by=uuid.uuid4(),
                 **values,
             )
@@ -140,7 +162,9 @@ class _Lab:
     async def foreign(self) -> dict:
         async with self.sf() as s:
             found = await s.execute(
-                select(DeviceConfigApplyJob).where(DeviceConfigApplyJob.device_id != self.device_id)
+                select(DeviceConfigApplyJob).where(
+                    DeviceConfigApplyJob.device_id == self.foreign_device_id
+                )
             )
             return {
                 j.id: (j.status, j.claimed_at, j.fired_at, j.error, j.check_unanswered_at)
@@ -166,6 +190,7 @@ async def lab(monkeypatch):
             # None is due: the pending one lies ahead, the running one was just claimed.
             claimed = datetime.now(timezone.utc) if status == "running" else None
             await lab.job(due=timedelta(hours=1), status=status, claimed_at=claimed)
+        lab.foreign_device_id = lab.device_id
         await lab.add_device()
         before = await lab.foreign()
         assert len(before) == len(STATUSES)
@@ -357,7 +382,12 @@ async def test_a_claim_another_scheduler_took_over_puts_nothing_back(lab, monkey
 async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab):
     now = datetime.now(timezone.utc)
 
+    async def untried(due: int):
+        await lab.add_device()  # a device each: the jobs of one device wait for each other
+        return await lab.job(due=timedelta(seconds=due))
+
     async def waiting(seconds_ago: int, due: int):
+        await lab.add_device()
         tried = now - timedelta(seconds=seconds_ago)
         return await lab.job(
             due=timedelta(seconds=due), check_unanswered_since=tried, check_unanswered_at=tried
@@ -365,8 +395,8 @@ async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab
 
     recent = await waiting(10, due=-900)
     longest = await waiting(90, due=-300)
-    untried_new = await lab.job(due=timedelta(seconds=-5))
-    untried_old = await lab.job(due=timedelta(seconds=-50))
+    untried_new = await untried(due=-5)
+    untried_old = await untried(due=-50)
     order = [untried_old, untried_new, longest, recent]
     assert await apply_scheduler._list_due_job_ids(lab.sf, now) == order
 
@@ -375,3 +405,387 @@ async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab
         # The three rows are locked by this session: a second listing passes over them.
         async with lab.sf() as other:
             assert [j.id for j in await apply_scheduler._due_jobs(other, now)] == [recent]
+
+
+# The other job's status, and whether a check of it went unanswered.
+OTHER_JOB = [
+    ("pending", False),
+    ("pending", True),
+    ("running", False),
+    ("running", True),
+    ("success", True),
+    ("failed", False),
+    ("skipped", True),
+    ("cancelled", True),
+]
+OTHER_IS_DUE = [
+    "before",
+    "at the same instant, lower id",
+    "at the same instant, higher id",
+    "after",
+]
+
+
+async def test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finished(lab):
+    """Every pair of jobs: what the listing and the claim make of the second one. The
+    claim refuses it behind an apply that is not finished. The listing leaves it out behind
+    one that runs or waits for an answer, and lists it after one not tried yet."""
+    now = datetime.now(timezone.utc)
+    at = now - timedelta(seconds=60)
+    lab.answer = False  # a job that is claimed ends `skipped` and frees nothing else
+    cases = list(
+        itertools.product(
+            OTHER_JOB, OTHER_IS_DUE, *[(False, True)] * 4
+        )  # other a dry run, job a dry run, job tried before, one device
+    )
+    rows, pairs = [], []
+    async with lab.sf() as s:
+        template = DeviceTemplate(name=f"pairs-{uuid.uuid4().hex[:8]}", sections=[])
+        s.add(template)
+        await s.flush()
+
+        async def device_with_version() -> dict:
+            device_id, version_id = uuid.uuid4(), uuid.uuid4()
+            s.add(
+                Device(
+                    id=device_id,
+                    name=str(device_id),
+                    template_id=template.id,
+                    topology_type=TopologyType.PHYSICAL,
+                    status=DeviceStatus.AVAILABLE,
+                    field_data={},
+                )
+            )
+            await s.flush()
+            s.add(
+                DeviceConfigVersion(
+                    id=version_id,
+                    device_id=device_id,
+                    version_number=1,
+                    connection_type="Management",
+                    config={},
+                    created_by=uuid.uuid4(),
+                )
+            )
+            return {"device_id": device_id, "version_id": version_id}
+
+        for (status, unanswered), due, other_dry, dry, tried, one_device in cases:
+            low, high = sorted([uuid.uuid4(), uuid.uuid4()])
+            other_id, job_id = (high, low) if due.endswith("higher id") else (low, high)
+            theirs = await device_with_version()
+            mine = theirs if one_device else await device_with_version()
+            seconds = {"before": -10, "after": 10}.get(due, 0)
+            other = DeviceConfigApplyJob(
+                id=other_id,
+                scheduled_for=at + timedelta(seconds=seconds),
+                status=status,
+                claimed_at=now if status == "running" else None,
+                check_unanswered_at=now if unanswered else None,
+                dry_run=other_dry,
+                created_by=uuid.uuid4(),
+                **theirs,
+            )
+            job = DeviceConfigApplyJob(
+                id=job_id,
+                scheduled_for=at,
+                status="pending",
+                check_unanswered_at=now if tried else None,
+                dry_run=dry,
+                created_by=uuid.uuid4(),
+                **mine,
+            )
+            rows += [other, job]
+            goes_first = due == "before" or due.endswith("lower id")
+            ahead = one_device and goes_first and not other_dry and not dry
+            held = ahead and status in ("pending", "running")
+            listed = not (held and (status == "running" or unanswered))
+            pairs.append((other_id, job_id, held, listed))
+        await s.flush()
+        s.add_all(rows)
+        await s.commit()
+    assert len(pairs) == 512 and sum(held for _, _, held, _ in pairs) == 16
+
+    async with lab.sf() as s:
+        listing = [j.id for j in await apply_scheduler._due_jobs(s, now, limit=5000)]
+    place = {job_id: n for n, job_id in enumerate(listing)}
+    for case, (other_id, job_id, held, listed) in zip(cases, pairs, strict=True):
+        assert (job_id in place) == listed, case
+        if held and listed:
+            assert place[other_id] < place[job_id], case
+
+    for case, (_, job_id, held, _) in zip(cases, pairs, strict=True):
+        async with lab.sf() as s:
+            job = await s.get(DeviceConfigApplyJob, job_id)
+            before = (job.claimed_at, job.check_unanswered_since, job.check_unanswered_at)
+            await apply_scheduler.fire_job(s, job, client=None)
+        job = await lab.row(job_id)
+        if held:  # left as it was: it was not tried
+            assert job.status == "pending", case
+            after = (job.claimed_at, job.check_unanswered_since, job.check_unanswered_at)
+            assert after == before, case
+        else:
+            assert (job.status, job.error) == (
+                "skipped",
+                apply_scheduler.CREATOR_UNAUTHORIZED_ERROR,
+            ), case
+
+
+TICK = timedelta(seconds=30)
+# Per outcome of an apply: what its creator check answers, try after try (the last answer
+# stands), and how the job ends. "dead" is a scheduler that stops in the middle of the
+# check: the row stays `running` under a claim old enough for the stale sweep.
+OUTCOMES = {
+    "yes": ([True], "success"),
+    "yes at the second try": ([None, True], "success"),
+    "yes at the third try": ([None, None, True], "success"),
+    "no": ([False], "skipped"),
+    "no at the second try": ([None, False], "skipped"),
+    "never answered": ([None], "skipped"),
+    "yes, and execution fails": ([True], "failed"),
+    "cancelled while it waits": ([None], "cancelled"),
+    "its scheduler dies": (["dead", True], "success"),
+}
+
+
+class _TwoSchedulers:
+    """Two real loops, each on connections of its own, on one fake clock that moves a tick
+    on when both have finished theirs. Every reading of the clock is a little later than
+    the last, so no two claims have the same time."""
+
+    def __init__(self, lab: _Lab, monkeypatch):
+        self.lab = lab
+        self.start = self.now = datetime.now(timezone.utc)
+        self.jobs: dict[uuid.UUID, str] = {}
+        self.tries: dict[uuid.UUID, int] = {}
+        self.real_sleep = asyncio.sleep
+        monkeypatch.setattr(apply_scheduler, "_utc_now", self.clock)
+        monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", self.creator_check)
+        monkeypatch.setattr(apply_scheduler, "_post_internal_execute", self.execute)
+        monkeypatch.setattr(settings, "apply_scheduler_interval_seconds", 30)
+        monkeypatch.setattr(settings, "apply_job_check_retry_seconds", 60)
+        self.monkeypatch = monkeypatch
+
+    def clock(self) -> datetime:
+        self.now += timedelta(microseconds=1)
+        return self.now
+
+    async def creator_check(self, job):
+        answers, _ = OUTCOMES[self.jobs[job.id]]
+        nth = self.tries[job.id] = self.tries.get(job.id, 0) + 1
+        answer = answers[min(nth, len(answers)) - 1]
+        await self.real_sleep(0.001)  # let the other scheduler in
+        if answer == "dead":
+            long_ago = self.now - timedelta(seconds=301)
+            async with self.lab.sf() as s:
+                await s.execute(
+                    update(DeviceConfigApplyJob)
+                    .where(DeviceConfigApplyJob.id == job.id)
+                    .values(claimed_at=long_ago)
+                )
+                await s.commit()
+            raise AuthorityNotKnown  # the put-back finds another claim time: no write
+        if answer is None:
+            raise AuthorityNotKnown
+        return answer
+
+    async def execute(self, client, job, config):
+        self.lab.executed.append(job.id)
+        await self.real_sleep(0.001)
+        if self.jobs[job.id] == "yes, and execution fails":
+            return "failed", None, "execution failed"
+        return "success", uuid.uuid4(), None
+
+    async def unfinished(self) -> list[DeviceConfigApplyJob]:
+        async with self.lab.sf() as s:
+            return list(
+                await s.scalars(
+                    select(DeviceConfigApplyJob).where(
+                        DeviceConfigApplyJob.id.in_(self.jobs),
+                        DeviceConfigApplyJob.status.in_(("pending", "running")),
+                    )
+                )
+            )
+
+    async def run(self, most_ticks: int) -> None:
+        """Tick until every job is finished; fail after `most_ticks`."""
+        both, ticks, left = asyncio.Barrier(2), 0, [1]
+
+        async def sleep(seconds):
+            nonlocal ticks, left
+            assert seconds == TICK.total_seconds(), "a tick failed"
+            if await both.wait() == 0:
+                for job in await self.unfinished():
+                    if self.jobs[job.id] == "cancelled while it waits" and job.status == "pending":
+                        async with self.lab.sf() as s:
+                            await cancel_apply_job(job.id, payload=ADMIN, db=s)
+                left, ticks = await self.unfinished(), ticks + 1
+                self.now = self.start + ticks * TICK
+            await both.wait()
+            if not left or ticks == most_ticks:
+                raise asyncio.CancelledError
+
+        async with _Writer(self.lab) as one, _Writer(self.lab) as two:
+            with self.monkeypatch.context() as patched:
+                patched.setattr(apply_scheduler.asyncio, "sleep", sleep)
+                loops = [
+                    asyncio.create_task(apply_scheduler.run_scheduler_loop(w.sf))
+                    for w in (one, two)
+                ]
+                ended = await asyncio.wait_for(asyncio.gather(*loops, return_exceptions=True), 60)
+        assert [type(e) for e in ended] == [asyncio.CancelledError] * 2, ended
+        assert left == [], f"not finished after {ticks} ticks"
+
+
+@pytest.mark.parametrize("apart", [5, 30, 0], ids=["one tick", "a tick apart", "one instant"])
+async def test_two_schedulers_send_the_applies_of_a_device_in_the_order_they_were_due(
+    lab, monkeypatch, apart
+):
+    """Three applies of one device; the third is a plain yes. Due in one tick: every pair of
+    outcomes of the first two. Else: every outcome of the first before a second that is
+    answered at once or never. Three devices at a time, so a tick's ten places hold every
+    job."""
+    schedulers = _TwoSchedulers(lab, monkeypatch)
+    pairs = list(itertools.product(OUTCOMES, OUTCOMES if apart == 5 else ["yes", "never answered"]))
+    for some in itertools.batched(pairs, 3):
+        schedulers.jobs.clear()
+        schedulers.now = schedulers.start = datetime.now(timezone.utc)
+        lab.executed.clear()
+        devices = []
+        for first, second in some:
+            await lab.add_device()
+            ids = sorted(uuid.uuid4() for _ in range(3))
+            due = [schedulers.start + timedelta(seconds=apart * n - 10) for n in range(3)]
+            # Stored last first, so neither the insert order nor `created_at` helps.
+            for n, outcome in reversed(list(enumerate((first, second, "yes")))):
+                schedulers.jobs[ids[n]] = outcome
+                await lab.job(id=ids[n], scheduled_for=due[n])
+            devices.append(ids)
+
+        await schedulers.run(most_ticks=9)
+
+        for ids in devices:
+            outcomes = [schedulers.jobs[job_id] for job_id in ids]
+            rows = [await lab.row(job_id) for job_id in ids]
+            assert [r.status for r in rows] == [OUTCOMES[o][1] for o in outcomes], outcomes
+            reached_execution = [
+                job_id
+                for job_id, r in zip(ids, rows, strict=True)
+                if r.status in ("success", "failed")
+            ]
+            sent = [job_id for job_id in lab.executed if job_id in ids]
+            assert sent == reached_execution, outcomes
+
+
+async def test_a_later_apply_waits_while_another_scheduler_checks_the_earlier(lab, monkeypatch):
+    """The earlier apply is at its first try, so nothing says yet that it will be put back.
+    A second scheduler neither lists the later one nor claims it."""
+    earlier = await lab.job(due=timedelta(seconds=-50))
+    later = await lab.job(due=timedelta(seconds=-5))
+    asked, answered = asyncio.Event(), asyncio.Event()
+
+    async def creator_check(job):
+        if job.id == earlier and not answered.is_set():
+            asked.set()
+            await answered.wait()
+            raise AuthorityNotKnown
+        return True
+
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+    async with _Writer(lab) as one, _Writer(lab) as two:
+        first = asyncio.create_task(apply_scheduler._fire_jobs(one.sf, [earlier], client=None))
+        await asyncio.wait_for(asked.wait(), timeout=10)
+        assert await apply_scheduler._list_due_job_ids(two.sf, datetime.now(timezone.utc)) == []
+        await apply_scheduler._fire_jobs(two.sf, [later], client=None)
+        assert ((await lab.row(later)).status, lab.executed) == ("pending", [])
+        answered.set()
+        await asyncio.wait_for(first, timeout=10)
+        assert (await lab.row(earlier)).check_unanswered_at is not None
+
+        await apply_scheduler._fire_jobs(two.sf, [later], client=None)
+        assert ((await lab.row(later)).status, lab.executed) == ("pending", [])
+        await apply_scheduler._fire_jobs(two.sf, [earlier, later], client=None)
+    assert lab.executed == [earlier, later]
+
+
+@pytest.mark.parametrize("claimed_again", [False, True])
+async def test_a_later_apply_waits_for_a_claim_the_sweep_took_back(lab, monkeypatch, claimed_again):
+    """The earlier apply's execute call outlasts the stale sweep. The later one waits until
+    the earlier has an outcome: from that call, or from the scheduler that claimed it since
+    (which sends it once more, CFG-STATE-7)."""
+    earlier = await lab.job(due=timedelta(seconds=-50))
+    later = await lab.job(due=timedelta(seconds=-5))
+    lab.answer = True
+
+    async def execute(client, job, config):
+        lab.executed.append(job.id)
+        if lab.executed == [earlier]:
+            async with lab.sf() as other:
+                await apply_scheduler._resweep_stale_running(other, datetime.now(timezone.utc))
+            assert (await lab.row(earlier)).status == "pending"
+            await apply_scheduler._fire_jobs(lab.sf, [later], client=None)
+            assert (await lab.row(later)).status == "pending"
+            if claimed_again:
+                await apply_scheduler._fire_jobs(lab.sf, [earlier, later], client=None)
+        return "success", uuid.uuid4(), None
+
+    monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute)
+    async with lab.sf() as db:
+        job = await db.get(DeviceConfigApplyJob, earlier)
+        stale = datetime.now(timezone.utc) - timedelta(seconds=400)
+        await apply_scheduler.fire_job(db, job, client=None, claimed_at=stale)
+    await apply_scheduler._fire_jobs(lab.sf, [later], client=None)
+    assert lab.executed == [earlier] * (2 if claimed_again else 1) + [later]
+
+
+@pytest.mark.parametrize("raises", ["in its claim", "after its claim"])
+async def test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_crash(
+    lab, monkeypatch, raises
+):
+    """A job whose claim raised is still `pending` and goes first at the next tick; one
+    that crashed after its claim is `failed`, and the later one goes on."""
+    earlier = await lab.job(due=timedelta(seconds=-50))
+    later = await lab.job(due=timedelta(seconds=-5))
+    real, crashes = apply_scheduler.fire_job, [1]
+
+    async def creator_check(job):
+        if job.id == earlier and crashes:
+            crashes.pop()
+            raise RuntimeError("the check crashed")
+        return True
+
+    async def fire(db, job, client, *, claimed_at):
+        if job.id == earlier and crashes and raises == "in its claim":
+            crashes.pop()
+            raise RuntimeError("the claim failed")
+        await real(db, job, client, claimed_at=claimed_at)
+
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+    monkeypatch.setattr(apply_scheduler, "fire_job", fire)
+    await apply_scheduler._fire_jobs(lab.sf, [earlier, later], client=None)
+    if raises == "after its claim":
+        assert ((await lab.row(earlier)).status, lab.executed) == ("failed", [later])
+        return
+    assert ((await lab.row(earlier)).status, lab.executed) == ("pending", [])
+    due = await apply_scheduler._list_due_job_ids(lab.sf, datetime.now(timezone.utc))
+    assert due == [earlier, later]
+    await apply_scheduler._fire_jobs(lab.sf, due, client=None)
+    assert lab.executed == [earlier, later]
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+async def test_applies_that_wait_their_turn_take_no_place_in_a_tick(lab, status):
+    """Twelve applies behind one that waits, or that a scheduler is firing, leave the ten
+    places of a tick to other devices."""
+    now = datetime.now(timezone.utc)
+    ahead = await lab.job(
+        due=timedelta(seconds=-90),
+        status=status,
+        claimed_at=now if status == "running" else None,
+        check_unanswered_at=now if status == "pending" else None,
+    )
+    for n in range(12):
+        await lab.job(due=timedelta(seconds=n - 60))
+    await lab.add_device()
+    other = await lab.job()
+    expected = [other, ahead] if status == "pending" else [other]
+    assert await apply_scheduler._list_due_job_ids(lab.sf, now) == expected
