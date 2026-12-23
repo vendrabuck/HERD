@@ -16,7 +16,7 @@ package-lock.json diff with no package.json change. The fix pins a floor:
 instead of silently drifting the lockfile. ci.yml installs a compliant npm
 before `npm ci` and, at the end of the frontend job, reruns `npm install`
 and fails on any resulting `package-lock.json` diff (the frontend twin of
-the backend job's `uv lock --check`).
+the backend-guards job's `uv lock --check`).
 
 The frontend Docker image is deliberately exempt: `frontend/Dockerfile`
 copies only `package.json`/`package-lock.json` into the build stage before
