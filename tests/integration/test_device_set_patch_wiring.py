@@ -325,3 +325,112 @@ async def test_patch_add_wires_nothing_until_fork_save_and_remove_releases(
         for connection in connections:
             await admin_client.delete(f"/cabling/connections/{connection['id']}")
         await delete_device_checked(admin_client, switch["id"])
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("saves_the_fork_first", [True, False], ids=["live_edit", "patch_alone"])
+async def test_a_device_the_topology_names_can_leave_an_active_reservation(
+    admin_client, patch_l1_template, fresh_devices, saves_the_fork_first
+):
+    """RES-PATCH-8 (issue #2240): once the reservation has its fork, the topology it was
+    booked from no longer decides whether a device may leave. Book A and B on a topology
+    that draws both with a line. `live_edit` sends what a Commit sends, the fork saved
+    without B and then the device set; `patch_alone` sends what Edit Resources sends.
+    Either way: 200, the pair is disconnected, B is AVAILABLE, the fork no longer names
+    B, and the topology is as it was."""
+    suffix = uuid.uuid4().hex[:8]
+    switch = await _create_device(admin_client, patch_l1_template["id"], f"mock-l1-rm-{suffix}")
+    dut_a, dut_b = await fresh_devices(2)
+    connections = []
+    topology_id = reservation_id = None
+    try:
+        connections.append(await _connect(admin_client, dut_a["id"], switch["id"], "p1"))
+        connections.append(await _connect(admin_client, dut_b["id"], switch["id"], "p2"))
+        topology_id = await _create_topology(
+            admin_client, _canvas([dut_a["id"], dut_b["id"]], [(dut_a["id"], dut_b["id"])])
+        )
+        before = (await admin_client.get(f"/cabling/topologies/{topology_id}")).json()
+        reservation = await _reserve(admin_client, [dut_a["id"], dut_b["id"]], topology_id)
+        reservation_id = reservation["id"]
+        assert await _poll_active(admin_client, reservation_id), "reservation never activated"
+        assert await _poll_runs(admin_client, reservation_id, "connect_ports"), (
+            "the booked line was never wired"
+        )
+
+        if saves_the_fork_first:
+            save = await admin_client.post(
+                f"/reservations/{reservation_id}/fork/save",
+                json={"canvas_data": _canvas([dut_a["id"]], [])},
+            )
+            assert save.status_code == 200, save.text
+
+        resp = await admin_client.patch(
+            f"/reservations/{reservation_id}", json={"device_ids": [dut_a["id"]]}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["device_ids"] == [dut_a["id"]]
+
+        disconnects = await _poll_runs(admin_client, reservation_id, "disconnect_ports")
+        assert disconnects, "the removed device's pair was never disconnected"
+        kw = disconnects[0]["input_params"]["method_kwargs"]
+        assert {kw["port_a"], kw["port_b"]} == {"p1", "p2"}
+
+        device_b = await admin_client.get(f"/inventory/devices/{dut_b['id']}")
+        assert device_b.json()["status"] == "AVAILABLE"
+
+        fork = (await admin_client.get(f"/reservations/{reservation_id}/fork")).json()
+        assert fork["connections"] == []
+        assert [n["data"]["device"]["id"] for n in fork["canvas_data"]["nodes"]] == [dut_a["id"]]
+
+        after = (await admin_client.get(f"/cabling/topologies/{topology_id}")).json()
+        assert after["canvas_data"] == before["canvas_data"]
+        assert after["revision"] == before["revision"]
+    finally:
+        if reservation_id is not None:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        if topology_id is not None:
+            await delete_topology_checked(admin_client, topology_id)
+        for connection in connections:
+            await admin_client.delete(f"/cabling/connections/{connection['id']}")
+        await delete_device_checked(admin_client, switch["id"])
+
+
+async def test_a_device_the_topology_names_cannot_leave_a_pending_reservation(
+    admin_client, fresh_devices
+):
+    """RES-PATCH-8: a PENDING reservation has no fork yet, and activation will copy the
+    topology, so the topology still judges its device set: 400 naming the device, and
+    nothing changes."""
+    dut_a, dut_b = await fresh_devices(2)
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    topology_id = reservation_id = None
+    try:
+        topology_id = await _create_topology(admin_client, _canvas([dut_a["id"], dut_b["id"]], []))
+        created = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [dut_a["id"], dut_b["id"]],
+                "topology_id": topology_id,
+                "purpose": "a pending device set is judged by its topology",
+                "start_time": start.isoformat(),
+                "end_time": (start + timedelta(hours=1)).isoformat(),
+            },
+        )
+        created.raise_for_status()
+        reservation_id = created.json()["id"]
+
+        resp = await admin_client.patch(
+            f"/reservations/{reservation_id}", json={"device_ids": [dut_a["id"]]}
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["detail"] == {
+            "error": "topology_device_not_member",
+            "device_ids": [dut_b["id"]],
+        }
+        row = (await admin_client.get(f"/reservations/{reservation_id}")).json()
+        assert sorted(row["device_ids"]) == sorted([dut_a["id"], dut_b["id"]])
+    finally:
+        if reservation_id is not None:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        if topology_id is not None:
+            await delete_topology_checked(admin_client, topology_id)

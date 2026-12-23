@@ -529,11 +529,11 @@ async def _validate_topology_connectivity(
 
     ``check_routes=False`` (R11 review fix, ADR 0014 phase 1, issue #34) passes
     ``l3=0`` to cabling's validate/internal, skipping its L3 routing-intent pass
-    entirely: the ACTIVE device-set PATCH path (the #701 membership check in
-    ``update_reservation``) uses this, since a device-set edit judges only
-    physical connectivity for the revised membership, and the topology's routing
-    intent was already judged valid at create time. The create path leaves this
-    True.
+    entirely: the device-set PATCH of a reservation without a fork (the #701
+    membership check in ``update_reservation``) uses this, since a device-set edit
+    judges only physical connectivity for the revised membership, and the topology's
+    routing intent was already judged valid at create time. The create path leaves
+    this True.
 
     Authenticated as a service-to-service call via X-Internal-Token rather than
     forwarding the booking user's JWT: the booking user does not necessarily
@@ -564,7 +564,47 @@ async def _validate_topology_connectivity(
         return
     if resp.status_code >= 400:
         raise answered("Cabling validation", resp.status_code)
+    _judge_validation_answer(_read_validation_answer(resp), device_ids)
 
+
+async def _validate_fork_connectivity(
+    reservation_id: uuid.UUID, device_ids: list[uuid.UUID], *, adds_devices: bool
+) -> bool:
+    """Judge a device-set change of an ACTIVE reservation by its fork (issue #2240,
+    RES-PATCH-8). True when the reservation has a fork; False when cabling answers that
+    it has none (404), and the parent topology, which the fork will still be copied
+    from, is then the one to ask.
+
+    Raises UpstreamUnavailable (503) when cabling cannot be asked, answers any other
+    error, or answers a body that cannot be used: whether a fork exists is then not
+    known, and the edit is refused rather than judged by neither canvas.
+
+    An edit that only takes devices off passes whatever the lines say: the fork save or
+    the prune takes their lines off, and nothing about the devices kept has changed. One
+    that adds is refused when a line the fork wires between two devices of the new set
+    has lost its cable, as the parent check refuses it. Cabling leaves out the devices
+    outside ``device_ids``, so one being removed is never the reason, and the lines the
+    fork holds no wiring for, which a save accepts and leaves unwired.
+    """
+    resp = await _cabling_fork_call(
+        "POST",
+        f"/internal/forks/{reservation_id}/validate",
+        json_body={"member_device_ids": [str(d) for d in device_ids]},
+        timeout=_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS,
+    )
+    if resp.status_code == 404:
+        return False
+    if resp.status_code >= 400:
+        raise answered("Cabling validation", resp.status_code)
+    body = _read_validation_answer(resp)
+    if adds_devices:
+        _judge_validation_answer(body, device_ids)
+    return True
+
+
+def _read_validation_answer(resp: httpx.Response) -> dict:
+    """The body of a cabling validation answer, of a topology or of a fork, or
+    UpstreamAnswerUnusable (503) for one that cannot be read (issue #1577)."""
     try:
         body = read_json_body(resp, expect=dict)
         if not _usable_validation_answer(body):
@@ -572,7 +612,13 @@ async def _validate_topology_connectivity(
     except UpstreamBodyUnusable as exc:
         _log_unusable_answer("cabling_validation_unusable", exc)
         raise UpstreamAnswerUnusable(CABLING_VALIDATION_ANSWER_UNUSABLE) from None
+    return body
 
+
+def _judge_validation_answer(body: dict, device_ids: list[uuid.UUID]) -> None:
+    """Refuse a device set by a usable validation answer: TopologyDeviceNotMember for a
+    canvas device outside it, else a ValueError naming the lines or routes cabling
+    reports invalid."""
     booked_ids = {str(d) for d in device_ids}
     canvas_device_ids = set(body.get("device_ids") or [])
     offending = sorted(canvas_device_ids - booked_ids)
@@ -1784,9 +1830,10 @@ async def _cabling_fork_call(
     would 403 against cabling's fork routes.
 
     `timeout` defaults to 10s, plenty for GET/PUT/archive/restore, none of which
-    fan out to inventory. The save forward is the one caller that needs more
-    (issue #759): it passes `_FORK_SAVE_TIMEOUT_SECONDS` explicitly, matching
-    `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`'s headroom over cabling's L3 pass budget.
+    fan out to inventory. The save forward needs more (issue #759): it passes
+    `_FORK_SAVE_TIMEOUT_SECONDS` explicitly, matching
+    `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`'s headroom over cabling's L3 pass budget. The
+    fork validation of a device-set PATCH passes the latter, the parent check's own.
 
     `on_behalf_of` (issue #1008) is the acting user's ``Bearer <token>``, sent beside
     the internal token on the user-facing fork READ only, so cabling redacts hops on
@@ -4190,6 +4237,7 @@ class ReservationStatusChanged(LookupError):
         )
 
 
+# The editor compares this sentence to offer a retry (frontend `deviceSetAfterSave.ts`).
 RESERVATION_CHANGED_DURING_EDIT = (
     "Reservation was changed by another edit during the update; nothing was changed"
 )
@@ -4773,27 +4821,33 @@ async def update_reservation(
                     f"Found: {', '.join(topology_types)}"
                 )
 
-            # Re-validate topology connectivity, and (issue #701 phase 2) device
-            # membership, when the device set changes on a reservation that
-            # references a topology. The cabling service walks the canvas edges
-            # against the physical Connection graph and raises if any edge is
-            # unreachable, so an edit that strands part of the topology is
-            # rejected here rather than silently breaking a live reservation; the
-            # membership check against the NEW device set (data.device_ids) closes
-            # the same bypass the create-path check closes, since PATCHing a
-            # device out from under a topology's canvas would otherwise be the one
-            # remaining way to leave a foreign device wired. Runs before any
-            # inventory status mutation below, so a failure aborts with no side
-            # effects to unwind. Reservations without a topology are unaffected.
-            # check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34):
-            # a device-set edit judges only physical connectivity for the revised
-            # membership; the topology's L3 routing intent was already judged at
-            # create time and is unrelated to which devices this booking now
-            # includes, so this must never refuse (or 503) on it.
+            # Judge the new device set against the canvas that decides the wiring
+            # (RES-PATCH-8), before any inventory write, so a refusal has nothing to
+            # unwind. A reservation without a topology is judged by neither canvas.
+            #
+            # Once an ACTIVE reservation has its fork, that is the fork (issue #2240):
+            # a removed device is pruned from it, so the parent topology still drawing
+            # it is no reason to refuse. Before that, on a PENDING reservation or an
+            # ACTIVE one whose fork does not exist yet, activation or the sweep will
+            # copy the parent, so the parent judges, and a canvas device outside the
+            # new set is refused (issue #701 phase 2). A fork never goes away, so one
+            # created between this read and the commit only means the stricter check
+            # ran. check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a
+            # device-set edit judges only physical connectivity; the routing intent was
+            # judged at create time.
             if reservation.topology_id is not None:
-                await _validate_topology_connectivity(
-                    reservation.topology_id, data.device_ids, check_routes=False
-                )
+                has_fork = False
+                if observed_status == ReservationStatus.ACTIVE:
+                    # Nothing is written yet, so this commit only ends the reads'
+                    # transaction: no pooled connection waits on cabling.
+                    await db.commit()
+                    has_fork = await _validate_fork_connectivity(
+                        reservation.id, data.device_ids, adds_devices=bool(added_ids)
+                    )
+                if not has_fork:
+                    await _validate_topology_connectivity(
+                        reservation.topology_id, data.device_ids, check_routes=False
+                    )
 
             # Check added exclusive devices are available and have no conflicts
             if added_ids:

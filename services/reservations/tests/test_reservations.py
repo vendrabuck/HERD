@@ -2968,6 +2968,10 @@ async def test_update_reservation_device_change_breaks_topology_rejected(client)
             new=AsyncMock(return_value=[make_device_response(d) for d in new_ids]),
         ),
         patch(
+            "app.services.reservation_service._validate_fork_connectivity",
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
             "app.services.reservation_service._validate_topology_connectivity",
             new=AsyncMock(side_effect=ValueError("Topology has unreachable edges")),
         ),
@@ -2985,7 +2989,8 @@ async def test_update_reservation_device_change_breaks_topology_rejected(client)
 @pytest.mark.asyncio
 async def test_update_reservation_device_change_valid_topology_succeeds(client):
     """A device change that keeps the topology connected passes re-validation
-    and the validator is invoked once with the reservation's topology id."""
+    and the validator is invoked once with the reservation's topology id (the
+    reservation has no fork yet)."""
     topo_id = str(uuid.uuid4())
     resp = await _create_test_reservation(client, device_ids=[DEVICE_A], topology_id=topo_id)
     assert resp.status_code == 201
@@ -2997,6 +3002,10 @@ async def test_update_reservation_device_change_valid_topology_succeeds(client):
         patch(
             "app.services.reservation_service._fetch_devices",
             new=AsyncMock(return_value=[make_device_response(d) for d in new_ids]),
+        ),
+        patch(
+            "app.services.reservation_service._validate_fork_connectivity",
+            new=AsyncMock(return_value=False),
         ),
         patch(
             "app.services.reservation_service._validate_topology_connectivity",
@@ -4629,7 +4638,7 @@ async def test_patch_topology_membership_break_is_400_with_the_structured_body(s
     `{"error": "topology_device_not_member", "device_ids": [...]}` naming the
     devices the membership check named, after one validation call with the
     routing pass skipped; the stored device set is unchanged and no device status
-    is written."""
+    is written. An ACTIVE row here has no fork yet, so the topology still judges it."""
     topo_id = str(uuid.uuid4())
     foreign = [str(uuid.uuid4()), str(uuid.uuid4())]
     rid = await _insert_editable_row(status, [DEVICE_A], topology_id=topo_id)
@@ -4637,9 +4646,13 @@ async def test_patch_topology_membership_break_is_400_with_the_structured_body(s
     visible_mock, fetch, validate, statuses = _patch_mocks(
         visible={DEVICE_A, DEVICE_B}, validate=validate_mock
     )
+    no_fork = patch(
+        "app.services.reservation_service._validate_fork_connectivity",
+        new=AsyncMock(return_value=False),
+    )
     try:
         async with _client_as(CALLER_ID, "user") as ac:
-            with visible_mock, fetch, validate, statuses as statuses_mock:
+            with visible_mock, fetch, validate, no_fork, statuses as statuses_mock:
                 resp = await ac.patch(f"/{rid}", json={"device_ids": [DEVICE_A, DEVICE_B]})
     finally:
         app.dependency_overrides.clear()

@@ -871,7 +871,7 @@ async def test_update_reservation_remove_device_fetch_failure_assumes_exclusive(
 
 @pytest.mark.asyncio
 async def test_update_reservation_device_change_revalidates_topology():
-    """A device-set change on a reservation that references a topology
+    """A device-set change on a reservation that references a topology and has no fork
     re-validates connectivity before any inventory mutation, with check_routes
     =False (R11 review fix, ADR 0014 phase 1, issue #34): a device-set PATCH
     judges only physical connectivity for the revised membership, never L3
@@ -884,6 +884,10 @@ async def test_update_reservation_device_change_revalidates_topology():
             patch(
                 "app.services.reservation_service._fetch_devices",
                 new=AsyncMock(return_value=[_make_device(DEVICE_A), _make_device(DEVICE_B)]),
+            ),
+            patch(
+                "app.services.reservation_service._validate_fork_connectivity",
+                new=AsyncMock(return_value=False),
             ),
             patch(
                 "app.services.reservation_service._validate_topology_connectivity",
