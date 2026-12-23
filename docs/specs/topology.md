@@ -1848,18 +1848,34 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/components/unknownCanvasTypes.test.tsx` (`a stored node of any shape draws (issue #1784)`, `a stored line of any shape draws (issue #1784)`, `withDrawableLabel (issue #1784)`, `what each node and line type draws with no data or a null name (issue #1784)`, `what a placeholder draws for each stored count and template name (issue #1784)`, `renaming a network element (issue #1784)`, `a stored top-level node or line field React Flow reads (issue #1784)`, `withDrawableNodeFields and withDrawableEdgeFields (issue #1784)`); `frontend/src/test/lib/canvasValues.test.ts` (`canvasRecord`, `canvasText`, `canvasPosition`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`TopologyEditorPage stored nodes and lines of any shape (issue #1784)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`the save toast names each device as the canvas draws it, one stored with no name included (issue #1784)`); `frontend/src/test/pages/TopologyEditorPage.L3Routing.test.tsx` (`the Routing panel names a device stored with no name as the canvas draws it (issue #1784)`, `marks a node with a blocking route problem and hands React Flow a usable copy of its stored fields (issue #1784)`); `frontend/src/test/components/RoutingPanel.test.tsx` (`RoutingPanel names the device as the canvas draws it (issue #1784)`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`TopologyEditorPage reservation prefill from stored placeholders (issue #1784)`); `frontend/src/test/stores/topologyStore.test.ts` (`setNetworkElementLabel keeps every other stored value of the node, its data, and its element (issue #1784)`); `frontend/src/test/lib/canvasPlacement.test.ts` (`findFreeCanvasPosition over a stored position React Flow cannot use (issue #1784)`); `frontend/src/test/lib/canvasConnect.test.ts` (`nodeDisplayName reads a stored node of any shape`, `facingHandles (issue #1323: a Connect selected line joins facing sides)`); `frontend/src/test/lib/canvasNodes.test.ts` (`canvasNodeLabel reads only text`)
 - **TOPO-UI-3.** The palette lists only `dut_only` devices, hides devices already on the
   canvas, can hide exclusive `RESERVED` devices, refuses to drag an unavailable device,
-  and offers dynamic templates and the four network element types as separate sections. \
-  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`) \
-  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
+  and offers dynamic templates and the four network element types as separate sections. In
+  live edit, for an admin or superadmin on another user's `ACTIVE` reservation, it marks
+  each device the draft's autosave and Commit would be refused for because the
+  reservation's owner cannot see it (`reservations.md`, RES-FORK-4, RES-PATCH-7, issue
+  #2169): one that is not on the reservation and is outside the ids of RES-PATCH-16's
+  answer. A marked card starts no drag and its title is
+  `<owner_name> cannot see this device` (`The owner cannot see this device` for an empty
+  or blank name, never any part of an id), before any `Not available: <status>`. Marking
+  hides no card. While the answer is loading nothing is marked and nothing is said; after
+  the read failed nothing is marked and the line `Could not check which devices
+  <owner_name> can see. The save checks it.` stands above the list. The marks are as of
+  the last read, as in Edit Resources (RES-PATCH-14). Outside live edit, for the
+  owner, and on a reservation that is not `ACTIVE` or `PENDING`, nothing is read, marked,
+  or said. \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerDeviceAccess`, `ownerCannotSeeText`); `frontend/src/hooks/useOwnerDeviceAccess.ts` (`useOwnerDeviceAccess`); `frontend/src/pages/TopologyEditorPage.tsx` (`ownerAccess`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`marks for an %s exactly the devices the owner cannot see and the reservation does not hold`, `marks nothing when the owner is an admin`, `%s asks nothing and marks nothing`); `frontend/src/test/components/EquipmentBrowser.test.tsx` (`marks exactly the devices outside the answer that are not on the reservation`, `starts no drag of a marked card, and says why on it`, `while the answer is %s, marks nothing, and shows the line only for a failure`, `marks nothing and shows no line when nothing is judged, or outside live edit`, `excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
 - **TOPO-UI-4.** Dropping a device already on the canvas adds nothing; a dynamic template
   adds one placeholder per template (a re-drop is a no-op, and none in live edit); a
   network element always adds a new node with a fresh element id. A drop places its node
   exactly at the pointer, even onto another node (only an "Add to canvas" press searches
   for a free slot), and a template re-drop toasts nothing. A drop during a plain
   topology's version preview adds nothing, as on a read-only canvas. A drop and an "Add to
-  canvas" press go through the same placement function (TOPO-UI-15). \
+  canvas" press go through the same placement function (TOPO-UI-15), which also refuses a
+  device the palette marks for the reservation's owner (TOPO-UI-3, issue #2169), with the
+  toast `<owner_name> cannot see this device`, so a drag begun before the answer came, or
+  in another window, places nothing. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`, `placeCanvasItem`, `isPaletteLocked`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`refuses a drop of a marked device with the reason, and takes the others`, `while %s, takes every device, and shows the line only after a failure`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
 - **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder,
   when both ends are network elements, or when two devices differ in topology type; a
   device-to-element line opens the attach dialog instead of the wiring dialog. One
@@ -2200,7 +2216,9 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   template, network element) carries an "Add to canvas" button named
   `Add to canvas: <name>`; pressing it asks the editor to place that item. An unavailable
   device's button stays focusable but `aria-disabled`, is described by
-  `Not available: <status>`, and sends nothing; every add button is disabled until the
+  `Not available: <status>`, and sends nothing, and so is the button of a device the
+  palette marks for the reservation's owner (TOPO-UI-3), described by
+  `<owner_name> cannot see this device`; every add button is disabled until the
   canvas is ready; a read-only canvas (an archived fork, a fork history preview or diff)
   and a plain topology's version preview (Save is off there and Exit restores the canvas
   from before it, so an add would be lost) render no add button, and the footer hint stays
@@ -2208,7 +2226,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   moves to the add button now at that card's position, else the last card's, else the
   search field; an add the editor refused arms no later focus move (issue #1323). \
   Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `AddToCanvasButton`); `frontend/src/lib/canvasAdd.ts` (`addToCanvasLabel`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
-  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`offers one named add button per device, dynamic template, and network element row`, `renders no add button at all without onAddToCanvas (a read-only canvas)`, `an unavailable device's button stays focusable, says why, and sends nothing`, `addDisabled disables every add button`, `when the canvas refuses the add, the row stays and focus stays on its button`, `a refused add never moves focus later, when that device leaves the list some other way`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`an archived fork offers no Add to canvas and no Connect selected (issue #1323)`, `an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`offers the add handler on an editable canvas, enabled once the canvas is ready`, `a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`, `before the canvas is ready the add buttons are disabled and Connect selected is aria-disabled and inert; both open up once it is`)
+  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`offers one named add button per device, dynamic template, and network element row`, `renders no add button at all without onAddToCanvas (a read-only canvas)`, `an unavailable device's button stays focusable, says why, and sends nothing`, `marks exactly the devices outside the answer that are not on the reservation`, `addDisabled disables every add button`, `when the canvas refuses the add, the row stays and focus stays on its button`, `a refused add never moves focus later, when that device leaves the list some other way`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`an archived fork offers no Add to canvas and no Connect selected (issue #1323)`, `an editable fork offers both, a fork history preview withdraws them, and exiting brings them back (issue #1323)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`offers the add handler on an editable canvas, enabled once the canvas is ready`, `a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`, `before the canvas is ready the add buttons are disabled and Connect selected is aria-disabled and inert; both open up once it is`)
 - **TOPO-UI-15.** An "Add to canvas" press places its item through the drop's own rules
   (TOPO-UI-4: one node per device, one placeholder per template and none in live edit,
   a new element every time), at a position computed without a pointer: a 160 by 110 box
@@ -2613,7 +2631,12 @@ reservation's fork opens read-only.
   with the canvas (TOPO-UIFORK-2); the add's PATCH, sent by an admin on another user's
   reservation, adds only devices the owner can see (`reservations.md`, RES-PATCH-7), and
   the draft's autosave (`PUT /reservations/{id}/fork/canvas`) names only such devices
-  too (RES-FORK-4). The debounce sends no second PUT for a draft the server refused with
+  too (RES-FORK-4). The palette marks the devices those two would refuse; a drop, an
+  "Add to canvas" press, and Modify on an AI proposal place none that is marked
+  (TOPO-UI-3, TOPO-UI-4, AI-UI-5, issue #2169). A refused draft therefore holds a device
+  placed while the marks were not in hand, one of an AI proposal still under review
+  (its ghosts are part of the draft), one a restored fork version brought back, or one
+  taken from the owner's view since the marks were read. The debounce sends no second PUT for a draft the server refused with
   403 (an edit sends the next one; leaving the editor or opening a history view sends an
   unsaved draft once, as it does any); while the canvas it refused is on screen the live-edit bar reads
   `Draft not saved: <the server's sentence>. Remove the devices the owner cannot see from the canvas to save the draft.`

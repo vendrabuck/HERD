@@ -10,6 +10,12 @@ import { ADD_TO_CANVAS_HINT, addToCanvasLabel, type CanvasAddRequest } from "@/l
 import { isAdminRole } from "@/lib/roles";
 import { useAuthStore } from "@/stores/authStore";
 import { NoDevicesMessage } from "@/components/devices/NoDevicesMessage";
+import { OwnerAccessNotice } from "@/components/devices/OwnerDeviceAccess";
+import {
+  NO_OWNER_JUDGEMENT,
+  ownerCannotSeeText,
+  type OwnerDeviceAccess,
+} from "@/lib/ownerDeviceAccess";
 import {
   ALL_MATCHING_ON_CANVAS_TEXT,
   ALL_ON_CANVAS_TEXT,
@@ -72,11 +78,21 @@ function TemplateIcon({ device }: { device: Device }) {
   return <span className="inline-block w-5 h-5 bg-gray-300 rounded" />;
 }
 
-function DeviceCard({ device, onAdd, disabled, index }: { device: Device; index: number } & AddProps) {
-  const isAvailable = device.status === "AVAILABLE";
+function DeviceCard({
+  device,
+  ownerReason,
+  onAdd,
+  disabled,
+  index,
+}: { device: Device; ownerReason?: string; index: number } & AddProps) {
+  // The owner's reason stands before the status (issue #2169): a device the
+  // reservation's owner cannot see stays refused once it is available.
+  const unavailableReason =
+    ownerReason ?? (device.status === "AVAILABLE" ? undefined : `Not available: ${device.status}`);
+  const canAdd = unavailableReason === undefined;
 
   const onDragStart = (e: React.DragEvent) => {
-    if (!isAvailable) {
+    if (!canAdd) {
       e.preventDefault();
       return;
     }
@@ -91,15 +107,15 @@ function DeviceCard({ device, onAdd, disabled, index }: { device: Device; index:
 
   return (
     <div
-      draggable={isAvailable}
+      draggable={canAdd}
       onDragStart={onDragStart}
       className={`
         flex items-center gap-2 p-2 rounded border cursor-grab active:cursor-grabbing
         hover:shadow-sm transition-shadow select-none
         ${topologyColor}
-        ${device.status !== "AVAILABLE" ? "opacity-50 cursor-not-allowed" : ""}
+        ${canAdd ? "" : "opacity-50 cursor-not-allowed"}
       `}
-      title={device.status !== "AVAILABLE" ? `Not available: ${device.status}` : "Drag onto canvas"}
+      title={unavailableReason ?? "Drag onto canvas"}
     >
       <TemplateIcon device={device} />
       <div className="flex-1 min-w-0">
@@ -124,7 +140,7 @@ function DeviceCard({ device, onAdd, disabled, index }: { device: Device; index:
         onAdd={onAdd}
         disabled={disabled}
         index={index}
-        unavailableReason={isAvailable ? undefined : `Not available: ${device.status}`}
+        unavailableReason={unavailableReason}
       />
     </div>
   );
@@ -240,12 +256,16 @@ interface EquipmentBrowserProps {
   onAddToCanvas?: (request: CanvasAddRequest) => boolean;
   // True while the canvas cannot take a node yet: every add button is disabled.
   addDisabled?: boolean;
+  // Issue #2169: in live edit, which devices the reservation's owner cannot see,
+  // so an admin's save would refuse them. Absent outside live edit.
+  ownerAccess?: OwnerDeviceAccess;
 }
 
 export function EquipmentBrowser({
   canvasDeviceIds = [],
   onAddToCanvas,
   addDisabled = false,
+  ownerAccess = NO_OWNER_JUDGEMENT,
 }: EquipmentBrowserProps) {
   const [templateFilter, setTemplateFilter] = useState("");
   const [topoFilter, setTopoFilter] = useState<TopologyType | "">("");
@@ -373,6 +393,11 @@ export function EquipmentBrowser({
         </label>
       </div>
 
+      <OwnerAccessNotice
+        access={ownerAccess}
+        className="px-3 py-2 border-b border-gray-200 bg-white"
+      />
+
       {/* Device list */}
       <div ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {isLoading && (
@@ -396,6 +421,9 @@ export function EquipmentBrowser({
           <DeviceCard
             key={device.id}
             device={device}
+            ownerReason={
+              ownerAccess.refuses(device.id) ? ownerCannotSeeText(ownerAccess.ownerName) : undefined
+            }
             index={index}
             onAdd={onAddToCanvas ? () => addDevice(device, index) : undefined}
             disabled={addDisabled}

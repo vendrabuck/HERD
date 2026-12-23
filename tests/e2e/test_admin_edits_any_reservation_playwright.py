@@ -5,18 +5,22 @@ reservation its owner may, on any user's reservation, through the same screens
 (RES-PATCH-2, RES-RELEASE-2, RES-CANCEL-6, RES-FORK-19, TOPO-UIFORK-11), and that a
 regular user who does not own it sees no edit control.
 
-Self-seeds, as the admin: a bare Management driver and template, two DUTs, two fresh
+Self-seeds, as the admin: a bare Management driver and template, three DUTs, two fresh
 role="user" accounts (self-registered; auth has no user delete, so the marker-named
-accounts persist), and a user group holding both and a device group granting it the
-two DUTs. The first user draws a topology holding DUT A and books it for the coming
-two hours; the booking is ACTIVE at once and its fork exists.
+accounts persist), and a user group holding both and a device group granting it
+DUTs A and B; DUT C is in no device group, so the first user cannot see it. The first
+user draws a topology holding DUT A and books it for the coming two hours; the booking is
+ACTIVE at once and its fork exists.
 
 - The second regular user opens the reservation from the calendar and sees no Edit
   topology, Edit Resources, Release, or Cancel, and no Edit Schedule on the Schedule tab.
 - The admin opens it from the Reservations page's All reservations view and sees all
   four. On the Schedule tab they shorten the end time; in the editor, opened from Edit
   topology, they commit the fork; in Edit Resources they add DUT B. Each change is read
-  back through the owner's own `GET /reservations/{id}`.
+  back through the owner's own `GET /reservations/{id}`. In the editor's palette and in
+  Edit Resources, DUT C is marked with the reason and cannot be added, and DUT B can be
+  (issue #2169, RES-PATCH-14, TOPO-UI-14).
+- The owner opens Edit Resources on the same reservation and sees no mark.
 
 Teardown follows the contract: the reservation is cancelled before the topology is
 deleted through the checked helper, then the devices, templates, driver, and groups go.
@@ -25,6 +29,7 @@ deleted through the checked helper, then the devices, templates, driver, and gro
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 import time
 import uuid
@@ -159,7 +164,7 @@ def test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cann
             },
         ).json()["id"]
         created["templates"].append(template)
-        dut_a, dut_b = (
+        dut_a, dut_b, dut_c = (
             pw_api(
                 admin,
                 "POST",
@@ -172,9 +177,9 @@ def test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cann
                     "field_data": {"model": "test"},
                 },
             ).json()
-            for tag in ("a", "b")
+            for tag in ("a", "b", "c")
         )
-        created["devices"] += [dut_a["id"], dut_b["id"]]
+        created["devices"] += [dut_a["id"], dut_b["id"], dut_c["id"]]
 
         owner = pw_contexts.new(ignore_https_errors=True).new_page()
         pw_login(owner, email, password)
@@ -306,6 +311,18 @@ def test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cann
                 "Only the reservation's owner or an admin can commit from this editor"
             )
         ).to_have_count(0)
+        # The palette marks DUT C, which the owner cannot see, and only it (issue #2169).
+        admin.get_by_label("Search devices", exact=True).fill(suffix)
+        marked = admin.get_by_role("button", name=f"Add to canvas: {dut_c['name']}", exact=True)
+        expect(marked).to_have_attribute("aria-disabled", "true", timeout=WAIT_MS)
+        expect(marked).to_have_accessible_description(
+            re.compile(rf"{re.escape(me['username'])}.? cannot see this device$")
+        )
+        expect(admin.locator('[draggable="false"]', has_text=dut_c["name"])).to_be_visible()
+        addable = admin.get_by_role("button", name=f"Add to canvas: {dut_b['name']}", exact=True)
+        expect(addable).to_be_visible()
+        expect(addable).not_to_have_attribute("aria-disabled", "true")
+        expect(admin.get_by_test_id("owner-access-notice")).to_have_count(0)
         with admin.expect_response(
             lambda r: (
                 r.request.method == "POST" and r.url.endswith(f"/reservations/{rid}/fork/save")
@@ -325,7 +342,14 @@ def test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cann
         dialog = _open_from_all_reservations(admin, reservation)
         dialog.get_by_role("button", name="Edit Resources", exact=True).click()
         editor = admin.locator("dialog[open]").filter(has_text="Edit Reservation Devices")
-        editor.get_by_label("Search available devices").fill(dut_b["name"])
+        # Both free DUTs match the search; the one the owner cannot see is a marked row.
+        editor.get_by_label("Search available devices").fill(suffix)
+        reason = f"{me['username']} cannot see this device"
+        row = editor.get_by_role("button", name=f"{dut_c['name']}: {reason}", exact=True)
+        expect(row).to_be_visible(timeout=WAIT_MS)
+        expect(row).to_have_attribute("aria-disabled", "true")
+        expect(editor.get_by_role("button", name=f"Add {dut_c['name']}")).to_have_count(0)
+        expect(editor.get_by_test_id("owner-access-notice")).to_have_count(0)
         editor.get_by_role("button", name=f"Add {dut_b['name']}").click()
         with admin.expect_response(_is_patch_of(rid), timeout=WAIT_MS) as patched:
             editor.get_by_role("button", name="Save Changes", exact=True).click()
@@ -334,6 +358,27 @@ def test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cann
         assert set(stored["device_ids"]) == {dut_a["id"], dut_b["id"]}
         assert stored["user_id"] == me["id"]
         assert stored["modified_by"] == pw_api(admin, "GET", "/auth/me").json()["id"]
+
+        # --- The owner, on the same reservation: their own list never holds DUT C, no row
+        # is marked, and the page does not ask what they can see ---
+        asked: list[str] = []
+        owner.on(
+            "request",
+            lambda r: asked.append(r.url) if r.url.endswith("/owner-device-access") else None,
+        )
+        owner.goto(f"{HOST_BASE_URL}/reservations")
+        open_name = f"{rid[:8]}, open reservation: {purpose}"
+        owner.get_by_role("button", name=open_name, exact=True).click()
+        owner.locator("dialog[open]").get_by_role(
+            "button", name="Edit Resources", exact=True
+        ).click()
+        editor = owner.locator("dialog[open]").filter(has_text="Edit Reservation Devices")
+        expect(editor.get_by_text("Selected Devices (2)")).to_be_visible(timeout=WAIT_MS)
+        editor.get_by_label("Search available devices").fill(suffix)
+        expect(editor.get_by_text("No available devices found")).to_be_visible(timeout=WAIT_MS)
+        expect(editor.get_by_text("cannot see this device")).to_have_count(0)
+        expect(editor.get_by_test_id("owner-access-notice")).to_have_count(0)
+        assert asked == []
     finally:
         if reservation is not None and owner is not None:
             pw_api(owner, "DELETE", f"/reservations/{reservation['id']}", allow_errors=True)
