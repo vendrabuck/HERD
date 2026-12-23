@@ -659,6 +659,25 @@ describe("ReservationCalendarPage", () => {
       },
     );
 
+    it("a deleted device's row is named, and sorted, by the name its latest booking kept (issue #2150)", async () => {
+      const older = { ...booking("h", HIDDEN), created_at: "2026-01-01T00:00:00Z" };
+      const later = { ...booking("i", HIDDEN), created_at: "2026-02-01T00:00:00Z" };
+      server.use(
+        http.get("/api/inventory/devices", () => devicesPage([{ id: ALPHA, name: "alpha" }])),
+        batchRead({}),
+        http.get("/api/reservations/calendar", () =>
+          HttpResponse.json([
+            { ...later, device_names: { [HIDDEN]: "aardvark-vm" } },
+            { ...older, device_names: { [HIDDEN]: "zebra-vm" } },
+            { ...booking("a", ALPHA), device_names: { [ALPHA]: "alpha-before-rename" } },
+          ]),
+        ),
+      );
+      renderPage();
+      await screen.findByRole("button", { name: "owner-h" });
+      expect(rowLabels()).toEqual(["aardvark-vm", "alpha"]);
+    });
+
     it("a new window waits for its own rows' names, so its rows are drawn once too", async () => {
       const bodies: string[][] = [];
       const batch = gate();

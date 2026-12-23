@@ -40,10 +40,20 @@ export interface DeviceLabel {
  * space; for a non-admin, `Hidden device` once the batch read answered without
  * it (a device they may not see, or one that no longer exists: the batch cannot
  * tell them apart); for an admin, whose reads hold every device that exists,
- * `Unknown device` then, as after a failed read. No part of the id is ever the
- * text.
+ * `Unknown device` then, as after a failed read. In those last cases the name
+ * the reservation kept (`keptName`, issue #2150, RES-VIEW-10) stands in for the
+ * words when there is one: the server answers it only for a reservation that
+ * has ended, to its owner and admins. No part of the id is ever the text.
  */
-export function reservationDeviceLabel(state: DeviceNameState, isAdmin: boolean): DeviceLabel {
+export function reservationDeviceLabel(
+  state: DeviceNameState,
+  isAdmin: boolean,
+  keptName?: string,
+): DeviceLabel {
+  const kept = usableName(keptName);
+  if (kept !== undefined && (state.kind === "withheld" || state.kind === "failed")) {
+    return { text: kept, named: true };
+  }
   switch (state.kind) {
     case "named":
       return { text: state.name, named: true };

@@ -698,6 +698,9 @@ _FORK_ID = str(uuid.uuid4())
 BAD_FORK_LISTINGS = {
     **EVERY_BAD_BODY,
     **objects(
+        {},
+        {"total": 0},
+        {"forks": None, "total": 0},
         {"forks": "x"},
         {"forks": {"reservation_id": _FORK_ID}},
         {"forks": [MARKER]},

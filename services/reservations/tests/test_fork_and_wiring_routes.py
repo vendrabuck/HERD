@@ -64,6 +64,7 @@ from tests._harness import TestSessionLocal, override_bearer, override_get_db
 from tests._route_table import otherwise_valid_request, path_segments, routes_where
 from tests._upstream_bodies import MARKER, NOT_AN_OBJECT, UNPARSEABLE, assert_nothing_leaked
 from tests._upstream_bodies import answer as bad_answer
+from tests.test_purpose_suggestion_depth import _nested
 
 OWNER_ID = str(uuid.uuid4())
 OTHER_ID = str(uuid.uuid4())
@@ -678,3 +679,72 @@ async def test_a_deep_cabling_error_body_is_relayed_like_any_body_that_does_not_
     else:
         assert resp.status_code == 409
         assert resp.json() == {"detail": "Cabling request failed"}
+
+
+# --- Issue #2033: a relayed value must be renderable again ---------------------------
+
+# The deepest 2xx each upstream's relay takes, written out so a change of either bound
+# fails here: cabling's fork answers hold a canvas of up to 64 levels one level down;
+# execution's wiring answers take the shared 63.
+RELAY_DEPTH_BOUND = {"cabling": 65, "execution": 63}
+
+
+@pytest.mark.asyncio
+@EVERY_UPSTREAM_ROUTE
+async def test_an_upstream_2xx_at_its_depth_bound_is_relayed_unchanged(network, method, route):
+    target = await _insert_reservation(owner=OWNER_ID, status=ReservationStatus.ACTIVE)
+    body = _nested(RELAY_DEPTH_BOUND[_upstream_of(method, route)[0]])
+    network.route().mock(return_value=httpx.Response(200, json=body))
+    async with _client_as(OWNER_ID, "user") as ac:
+        resp = await ac.request(method, **_request_for(route, target.id))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("past", [1, 900], ids=["one-past", "far-past"])
+@EVERY_UPSTREAM_ROUTE
+async def test_an_upstream_2xx_past_its_depth_bound_is_503_with_fixed_wording(
+    network, caplog, method, route, past
+):
+    """A value the decoder reads and FastAPI's encoder cannot walk answered 500 before
+    #2033 (the far-past case); now any value past the bound is the 503 of one that does
+    not parse, the save route with its own wording, logged as `too_deep`."""
+    target = await _insert_reservation(owner=OWNER_ID, status=ReservationStatus.ACTIVE)
+    service = _upstream_of(method, route)[0]
+    body = json.dumps(_nested(RELAY_DEPTH_BOUND[service] + past)).encode()
+    network.route().mock(return_value=bad_answer(200, body))
+    caplog.set_level("DEBUG")
+    async with _client_as(OWNER_ID, "user") as ac:
+        resp = await ac.request(method, **_request_for(route, target.id))
+    assert resp.status_code == 503
+    is_save = (method, route.path) == SAVE_ROUTE
+    assert resp.json() == {
+        "detail": UNREADABLE_SAVE_DETAIL if is_save else UNREADABLE_2XX_DETAIL[service]
+    }
+    [record] = [r for r in caplog.records if getattr(r, "action", "") == "relayed_answer_unusable"]
+    assert record.reason == "too_deep"
+    async with TestSessionLocal() as db:
+        assert (await db.execute(select(OutboxEvent))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [409, 502])
+@EVERY_UPSTREAM_ROUTE
+async def test_an_error_detail_is_relayed_at_the_bound_and_fixed_wording_past_it(
+    network, method, route, status
+):
+    """The error relay holds the shared bound (63 levels, the whole error body) on both
+    sides: at it a 4xx detail and a cabling 5xx detail are relayed as sent, one level
+    deeper each takes the wording of a body that does not parse."""
+    target = await _insert_reservation(owner=OWNER_ID, status=ReservationStatus.ACTIVE)
+    service = _upstream_of(method, route)[0]
+    fixed = UNREADABLE_2XX_DETAIL[service] if status == 502 else NOT_JSON_4XX_DETAIL[service]
+    relayed = status == 409 or service == "cabling"
+    for levels in (62, 63):
+        detail = _nested(levels)
+        network.route().mock(return_value=httpx.Response(status, json={"detail": detail}))
+        async with _client_as(OWNER_ID, "user") as ac:
+            resp = await ac.request(method, **_request_for(route, target.id))
+        assert resp.status_code == (503 if status == 502 else 409)
+        assert resp.json() == {"detail": detail if relayed and levels == 62 else fixed}

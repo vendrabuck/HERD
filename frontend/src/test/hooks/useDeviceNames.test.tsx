@@ -215,6 +215,25 @@ describe("useDeviceNames", () => {
     },
   );
 
+  it("labels a device by its kept name only where the reads have none, and never as a read name (issue #2150)", async () => {
+    server.use(listing([{ id: DUT, name: "dut-now" }]), batch({ [SWITCH]: "sw-now" }));
+    const kept = { [DUT]: "dut-old", [SWITCH]: "sw-old", [GONE]: "vm-1" };
+    const { result } = renderHook(() => useDeviceNames([DUT, SWITCH, GONE, INSTANCE], { kept }), {
+      wrapper: wrapper(),
+    });
+    await waitFor(() => expect(result.current.settled).toBe(true));
+    expect([DUT, SWITCH, GONE, INSTANCE].map(result.current.text)).toEqual([
+      "dut-now",
+      "sw-now",
+      "vm-1",
+      "Hidden device",
+    ]);
+    expect(result.current.label(GONE).named).toBe(true);
+    expect(result.current.state(GONE)).toEqual({ kind: "withheld" });
+    expect(result.current.nameOf(GONE)).toBeUndefined();
+    expect(result.current.known.has(GONE)).toBe(false);
+  });
+
   it("an id it was not asked for has no name to be had", async () => {
     server.use(listing([]), batch({}));
     const { result } = renderHook(() => useDeviceNames([DUT]), { wrapper: wrapper() });

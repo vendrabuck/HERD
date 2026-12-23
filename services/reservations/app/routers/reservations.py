@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from herd_common.reservation_names import (
     NAMES_PATH,
     ReservationName,
@@ -19,7 +20,11 @@ from herd_common.reservation_names import (
     purpose_as_name,
 )
 from herd_common.timeutil import to_utc_instant
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    UpstreamBodyUnusable,
+    read_json_body,
+    read_relayed_body,
+)
 from herd_common.validation_errors import (
     FORWARD_ENVELOPE_BYTES,
     LARGE_JSON_BODY_BYTES,
@@ -390,7 +395,8 @@ async def get_calendar_reservations(
     the client wrote; a bound with no UTC equivalent is a 422 before any lookup.
 
     The only route that answers other users' reservations to a non-admin, so it
-    withholds each one's `wiring_refusal` (RES-FORK-21, `_withhold_wiring_refusal`).
+    withholds each one's `wiring_refusal` (RES-FORK-21) and `device_names`
+    (RES-VIEW-10), through `_withhold_from_other_users`.
     """
     range_start = _as_utc(range_start, "range_start")
     range_end = _as_utc(range_end, "range_end")
@@ -416,24 +422,26 @@ async def get_calendar_reservations(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    return _withhold_wiring_refusal(
+    return _withhold_from_other_users(
         [ReservationResponse.model_validate(r) for r in reservations],
         user_id,
         is_admin=role in ("admin", "superadmin"),
     )
 
 
-def _withhold_wiring_refusal(
+def _withhold_from_other_users(
     answers: list[ReservationResponse], caller_id: uuid.UUID, *, is_admin: bool
 ) -> list[ReservationResponse]:
-    """Null the `wiring_refusal` of every answer the caller does not own, unless the
-    caller is an admin (RES-FORK-21): the refusal is the owner's and an admin's, like
-    the fork itself (RES-FORK-4). Every other route that answers a reservation
-    answers only the owner or an admin."""
+    """Take out of every answer the caller does not own, unless the caller is an admin,
+    what only the owner and an admin may read: the `wiring_refusal` (RES-FORK-21), like
+    the fork itself (RES-FORK-4), and the stored `device_names` (RES-VIEW-10), which the
+    owner could read when they booked and this caller perhaps never could. Every other
+    route that answers a reservation answers only the owner or an admin."""
     if not is_admin:
         for answer in answers:
             if answer.user_id != caller_id:
                 answer.wiring_refusal = None
+                answer.device_names = {}
     return answers
 
 
@@ -667,9 +675,9 @@ async def get_utilization_report_csv(
         fleet_devices = await fetch_fleet_devices(auth_header)
         if fleet_devices is None:
             raise HTTPException(status_code=503, detail="Inventory service is unreachable")
-    elif section == "activity":
-        # The activity section names its devices from inventory and fails soft: an
-        # inventory that cannot answer leaves the device names empty (OPS-REPORT-14).
+    elif section in ("activity", "device", "device_purpose"):
+        # The sections with device rows name them from inventory and fail soft: when it
+        # cannot answer, a row takes the name the reservations kept (OPS-REPORT-14).
         device_names = device_names_from_fleet(await fetch_fleet_devices(auth_header))
     try:
         report = await build_utilization_report(
@@ -1375,14 +1383,24 @@ FORK_SAVE_ANSWER_UNREADABLE = (
 )
 
 
-def _relay_success_body(resp: httpx.Response, *, unreadable_detail: str) -> Any:
+# How deep a relayed cabling 2xx may nest (issue #2033): a fork or version answer holds
+# the canvas one level down, and cabling accepts and answers a canvas nested 64 levels
+# (its `MAX_CANVAS_DEPTH`, TOPO-SHAPE-2), so an honest answer nests up to 65, past the
+# shared `JSON_OBJECT_MAX_DEPTH`. tests/unit/test_fork_relay_depth.py fails when the two
+# drift apart. Execution's wiring answers nest three levels and take the shared bound.
+FORK_ANSWER_MAX_DEPTH = 65
+
+
+def _relay_success_body(resp: httpx.Response, *, unreadable_detail: str, max_depth: int) -> Any:
     """The JSON of a relayed 2xx, or 503 `unreadable_detail` when it does not parse
-    (issue #1577). Any parsed JSON value passes through unchanged: the proxy routes
-    declare no response model."""
+    (issue #1577) or nests deeper than `max_depth` levels (issue #2033). Any other JSON
+    value passes through unchanged: the proxy routes declare no response model, so
+    FastAPI's encoder walks the value in Python frames, and one it cannot walk would
+    answer 500."""
     if resp.status_code == 204 or not resp.content:
         return None
     try:
-        return read_json_body(resp, expect=object)
+        return read_relayed_body(resp, max_depth=max_depth)
     except UpstreamBodyUnusable as exc:
         logger.warning(
             "A relayed 2xx answer could not be read (%s)",
@@ -1411,7 +1429,8 @@ def _relay_cabling_fork_response(
     valid JSON at all (a raw proxy error page, an empty body, or one nested deeper
     than the decoder's recursion limit, issue #1577).
 
-    A 2xx whose body does not parse answers 503 `unreadable_detail` (issue #1577);
+    A 2xx whose body does not parse (issue #1577), or nests deeper than
+    `FORK_ANSWER_MAX_DEPTH` levels (issue #2033), answers 503 `unreadable_detail`;
     the save route passes its own wording, since its save most likely committed.
     """
     if resp.status_code >= 500:
@@ -1425,7 +1444,9 @@ def _relay_cabling_fork_response(
             status_code=resp.status_code,
             detail=_cabling_detail(resp, fallback=CABLING_REQUEST_FAILED),
         )
-    return _relay_success_body(resp, unreadable_detail=unreadable_detail)
+    return _relay_success_body(
+        resp, unreadable_detail=unreadable_detail, max_depth=FORK_ANSWER_MAX_DEPTH
+    )
 
 
 def _relay_execution_response(resp: httpx.Response) -> Any:
@@ -1435,8 +1456,9 @@ def _relay_execution_response(resp: httpx.Response) -> Any:
     503; a 4xx (execution's 409 frozen refusal, its 503-mapped upstream) keeps its
     status and relays its JSON detail, so the structured detail reaches the user
     unchanged; a 4xx body that is not JSON answers the fixed `EXECUTION_REQUEST_FAILED`,
-    never its text. A 2xx whose body does not parse answers 503 `Execution service is
-    unavailable` (issue #1577).
+    never its text. A 2xx whose body does not parse (issue #1577), or nests deeper than
+    `JSON_OBJECT_MAX_DEPTH` levels (issue #2033), answers 503 `Execution service is
+    unavailable`.
     """
     if resp.status_code >= 500:
         raise HTTPException(status_code=503, detail=EXECUTION_UNAVAILABLE)
@@ -1445,7 +1467,9 @@ def _relay_execution_response(resp: httpx.Response) -> Any:
             status_code=resp.status_code,
             detail=_cabling_detail(resp, fallback=EXECUTION_REQUEST_FAILED),
         )
-    return _relay_success_body(resp, unreadable_detail=EXECUTION_UNAVAILABLE)
+    return _relay_success_body(
+        resp, unreadable_detail=EXECUTION_UNAVAILABLE, max_depth=JSON_OBJECT_MAX_DEPTH
+    )
 
 
 def _cabling_detail(resp: httpx.Response, *, fallback: Any = CABLING_REQUEST_FAILED) -> Any:
@@ -1458,11 +1482,11 @@ def _cabling_detail(resp: httpx.Response, *, fallback: Any = CABLING_REQUEST_FAI
     body; the 5xx relay passes
     ``fallback=None`` so it can keep its own generic "Cabling service is
     unavailable" message instead of surfacing a raw proxy error page as if it
-    were a structured detail. A body nested deeper than the decoder's recursion
-    limit is "not valid JSON" here too (issue #1577).
+    were a structured detail. A body nested deeper than `JSON_OBJECT_MAX_DEPTH` levels
+    is "not valid JSON" here too (issues #1577 and #2033).
     """
     try:
-        body = read_json_body(resp, expect=object)
+        body = read_relayed_body(resp)
     except UpstreamBodyUnusable:
         return fallback
     if isinstance(body, dict) and "detail" in body:

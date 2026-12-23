@@ -11,7 +11,12 @@ import logging
 
 import httpx
 import pytest
-from app.services.apply_outcome import refusal_error, unreachable_error
+from app.services.apply_outcome import (
+    MALFORMED_ANSWER_ERROR,
+    judge_success_answer,
+    refusal_error,
+    unreachable_error,
+)
 
 _SECRET_URL = "http://execution:8000/execute/internal"
 
@@ -80,3 +85,26 @@ def test_refusal_error_non_json_body_is_status_only_and_logged(caplog):
         text = refusal_error(resp)
     assert text == "execution answered HTTP 502"
     assert any("bad gateway from the proxy" in r.getMessage() for r in caplog.records)
+
+
+# Execution's text is stored on the job row and answered by both apply paths (issue
+# #2033), so a body whose text no response can render again, or that the decoder cannot
+# read, gives none. Each raised, or answered 500 later, before.
+_DEEP = 100_000
+_UNRELAYABLE = {
+    "past-the-decoder": b'{"detail": ' + b"[" * _DEEP + b"]" * _DEEP + b"}",
+    "lone-surrogate": b'{"status": "FAILED", "error": "x \\ud800", '
+    b'"detail": {"message": "x \\ud800"}}',
+    "nan": b'{"status": "FAILED", "error": "x", "output": NaN, "detail": {"message": "x"}}',
+}
+
+
+@pytest.mark.parametrize("body", _UNRELAYABLE.values(), ids=_UNRELAYABLE.keys())
+def test_an_answer_that_cannot_be_rendered_again_gives_no_text(body):
+    assert refusal_error(httpx.Response(409, content=body)) == "execution answered HTTP 409"
+    outcome = judge_success_answer(httpx.Response(200, content=body))
+    assert (outcome.succeeded, outcome.run_status, outcome.error) == (
+        False,
+        "failed",
+        MALFORMED_ANSWER_ERROR,
+    )

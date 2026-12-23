@@ -9,6 +9,7 @@ import {
   type DeviceNameState,
 } from "@/lib/deviceLabels";
 import type { DeviceNameLookup } from "@/lib/errors";
+import { ownValue } from "@/lib/ownValue";
 
 /** What `useDeviceNames` answers for the ids it was given. */
 export interface DeviceNames {
@@ -36,6 +37,13 @@ export interface UseDeviceNamesOptions {
    * walks the listing itself (`useAllDeviceNames`, shared with every page).
    */
   names?: ReadonlyMap<string, string>;
+  /**
+   * The names the reservations on screen kept (`Reservation.device_names`, issue
+   * #2150), by device id. `label` and `text` show one where the reads answered
+   * without the device or failed; a name a read answers always wins, and
+   * `state`, `nameOf`, and `known` never hold a kept one.
+   */
+  kept?: Readonly<Record<string, string>>;
 }
 
 const NO_NAMES: ReadonlyMap<string, string> = new Map();
@@ -57,6 +65,7 @@ export function useDeviceNames(
 ): DeviceNames {
   const enabled = options.enabled ?? true;
   const given = options.names;
+  const kept = options.kept;
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   const walk = useAllDeviceNames({ enabled: enabled && given === undefined });
   const base = given ?? walk.data ?? NO_NAMES;
@@ -95,7 +104,7 @@ export function useDeviceNames(
       if (batchFailed) return { kind: "failed" };
       return { kind: "pending" };
     };
-    const label = (id: string) => reservationDeviceLabel(state(id), isAdmin);
+    const label = (id: string) => reservationDeviceLabel(state(id), isAdmin, kept && ownValue(kept, id));
     return {
       state,
       nameOf: (id: string) => known.get(id),
@@ -104,5 +113,5 @@ export function useDeviceNames(
       known,
       settled: baseSettled && (missing.length === 0 || batchData !== undefined || batchFailed),
     };
-  }, [base, batchData, batchFailed, baseSettled, missing, isAdmin]);
+  }, [base, batchData, batchFailed, baseSettled, missing, isAdmin, kept]);
 }
