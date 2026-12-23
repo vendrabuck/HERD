@@ -2909,7 +2909,8 @@ reservation's fork opens read-only.
   restore is not sent during one (TOPO-UIFORK-6). The state ends once a later restore
   lands; one that is refused leaves it. It ends too when the editor is left: opened again,
   with or without a reload, the editor reads the stored fork first and shows nothing
-  editable until it has (TOPO-UIFORK-16) (issue #2241). \
+  editable until it has (TOPO-UIFORK-16). A restore the server stores only after that read
+  is not seen by the page: the fork has no revision to tell it (issue #2241). \
   Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`unsettledRestore`); `frontend/src/pages/TopologyEditorPage.tsx` (`isHeldByRestore`, `handleCommitToReservation`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`restoreUnsettledText`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`a restore %s, from %s: the restore ends, and no draft and no Commit carries the canvas from before it`, `after a restore with no answer, restoring again brings editing and Commit back on the restored canvas`, `a proposal under review does not hide why the canvas is held`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and says why, with no word on the draft, after a restore no answer settled (issue #2241)`); `tests/e2e/test_version_view_writes_playwright.py` (`test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
 - **TOPO-UIFORK-16.** The live editor never lets a person edit, autosave, or Commit from a
