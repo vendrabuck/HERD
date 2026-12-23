@@ -2623,8 +2623,8 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts`, specified with the pages that use it
-(`inventory.md`, `topology.md`, `reservations.md`).
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12 and OPS-PREF-13), its use
+specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
 
@@ -2720,8 +2720,39 @@ are stored on the server, so they follow the user between browsers.
   (`GET /preferences` or the internal read) leaves it as it was. \
   Enforced in: `services/user-profile/app/models/preferences.py` (`UserPreferences`) \
   Pinned by: `services/user-profile/tests/test_preferences_row.py` (`test_a_row_created_with_only_its_user_id_holds_three_empty_objects`, `test_the_table_refuses_a_row_whose_object_is_sql_null`, `test_the_create_stamps_updated_at`, `test_a_write_that_changes_the_row_sets_updated_at_to_its_time`, `test_a_read_leaves_updated_at_as_it_was`)
+- **OPS-PREF-12.** The browser saves nothing over preferences it never read (issue
+  #2253). "Not read" is a state of its own, apart from "read, and nothing stored": it
+  holds while no read has succeeded for the signed-in account, so while the first read is
+  out, after a read that failed, and after an answer that lacks any of the three objects
+  (OPS-PREF-1). In that state the pages work with their defaults and every change shows
+  at once, but none is sent. The first read that succeeds sends one PATCH with all of
+  them: a page's filter object, which a PATCH replaces whole (OPS-PREF-3), is the stored
+  one with only the fields the user changed put over it, or the user's alone after Clear
+  filters, which chooses every field; a page size or a sort is one value under its own
+  key and wins over the stored one. The page that is open takes the stored value of
+  every control the user has not changed, and goes back to its first page when that
+  changes what its list shows. Changes not yet sent are lost on a reload and on a
+  sign-out. The preferences store belongs to one account: it is cleared, and read again,
+  when the signed-in account changes (IAM-UI-15). Changes not yet sent are then dropped,
+  the open page starts anew, and an answer to a read begun before the change, or before
+  a sign-out, is ignored. New tokens of the same account change nothing. \
+  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergePreLoadFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`when the first account's read was %s`, `starts anew with the new account's stored filters`, `keeps what the person typed when the same account gets new tokens`); `frontend/src/test/components/AppLayout.test.tsx` (`reads the preferences again when the signed-in user becomes another one`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`)
+- **OPS-PREF-13.** After a failed read the browser reads the preferences again on each
+  change of page and each time the browser tab, having been hidden, becomes visible
+  again (going to another window beside it and back is no such time), one read at a time
+  and never on a timer, until one succeeds; it then reads them no more for that signed-in
+  account, so a later failure cannot replace the values held. A read whose request has
+  no answer after 15 s (`PREFERENCES_TIMEOUT_MS`) is given up and is a failed read. From
+  the first failure to the first success one strip under the header, on every page, says
+  `Could not load your saved list settings.` with the reason, `Lists open with the default filters, sorting, and rows per page.
+  Changes you make now are kept for this visit and saved once your settings load.`, and
+  Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
+  tried again on a page change is not announced. \
+  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
 
-**Out of scope.** Which keys each page stores and the browser's debounce and load merge
+**Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
 
 ### 8.14 Reporting and analytics
@@ -2846,8 +2877,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   by `utilization_pct` (rounded to two decimals), highest first, then by `name` in code
   point order; devices equal in both keep inventory's order. The device fetch stops after
   a page shorter than 500, or, when the page carries a `total`, after the page that
-  brings the devices held to at least `total`; with no `total` only the short page stops
-  it. A `total` that is present must be a non-negative JSON integer (a number written
+  brings the distinct devices held to at least `total`; with no `total` only the short
+  page stops it. Each device is listed once (issue #2021): inventory lists newest first
+  (`created_at` descending, then `id`), so a device created during the walk pushes the
+  rest back and an honest later page repeats one, which is dropped and not counted while
+  the walk goes on. An inventory that ignores `skip` and answers its first page again
+  never brings the count to a `total` past that page and is a null fleet at the page
+  bound below. An
+  entry without a usable id is not counted either. A `total` that is present must be a non-negative JSON integer (a number written
   without a fraction or exponent, at least 0, and not a boolean); any other (a boolean,
   a negative number, `500.0`, a string, `null`) makes the page unusable (OPS-REPORT-11)
   rather than end the walk early (issue #1977). So a fleet whose size is an exact
@@ -2863,8 +2900,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   are null. An honest fleet of 1,000 devices is two pages. A walk not finished by then
   is cancelled and the fleet is null as if inventory could not answer, never the
   devices of the pages read. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`, `FLEET_DEVICE_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`, `test_the_fleet_walk_deadline_is_twenty_seconds`, `test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read`, `test_a_fleet_walk_under_its_deadline_is_unchanged`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_fleet_device_id`, `_build_fleet_section`, `FLEET_DEVICE_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`, `test_the_fleet_walk_deadline_is_twenty_seconds`, `test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read`, `test_a_fleet_walk_under_its_deadline_is_unchanged`, `test_an_inventory_that_repeats_its_first_page_is_a_null_fleet`, `test_devices_created_during_the_walk_repeat_none_and_hide_none`, `test_an_entry_without_a_usable_id_is_kept_but_not_counted_toward_total`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`, `test_an_inventory_that_repeats_its_first_page_is_a_null_fleet_and_a_503_fleet_csv`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or

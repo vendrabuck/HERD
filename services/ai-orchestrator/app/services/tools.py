@@ -43,22 +43,28 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Awaitable, Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
-from herd_common.field_masking import keys_treated_as_password, password_field_keys
+from herd_common.field_masking import (
+    any_case_match,
+    keys_treated_as_password,
+    password_field_keys,
+)
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 from app.services import docs_sources, docs_web
+from app.services.committer import PUSH_NOT_SENT_ERRORS
 from app.services.docs_sources import DocsLookupError
 from app.services.inventory_client import DEVICE_BATCH_MAX_IDS, fetch_devices_batch
 from app.services.llm_provider import ContentBlock, ToolUseBlock
+from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +146,52 @@ ASKER_DESCRIPTION = "the person asking"
 OTHER_USER_DESCRIPTION = "another user"
 OTHER_ADMIN_DESCRIPTION = "an administrator"
 UNNAMED_USER_DESCRIPTION = "a user HERD could not name"
+
+# Issue #2249 (AI-TOOL-18): what a tool answers when another HERD service's 2xx body
+# cannot be used. Fixed text around the tool's name and the reader's fixed reason, never
+# anything the body held.
+UNREADABLE_ANSWER_ERROR = (
+    "{tool} could not read what another HERD service answered ({reason}); what was asked "
+    "is not known, so never report it as empty, missing, or not found"
+)
+
+# propose_config_change refuses when it cannot read the template it checks the fields
+# against, or when the device has none (AI-WRITE-2).
+TEMPLATE_UNREADABLE_REFUSAL = "could not load device template; refusing to write"
+NO_TEMPLATE_REFUSAL = "the device has no template to check the payload against; refusing to write"
+
+# The outcome of a write inventory answered, or may have taken, in a way the tool cannot
+# read (AI-WRITE-5). A 2xx means the write is done, whatever its body.
+VERSION_STORED_UNREAD_NOTE = (
+    "Inventory stored this configuration version, but HERD could not read its answer, so "
+    "the version's id and number are not known here. The write is done: do not call "
+    "propose_config_change again for it. Tell the user it was saved and is listed under "
+    "Configuration history on the device's page. To schedule it, find its id by its "
+    "description with list_device_config_history."
+)
+DRY_RUN_SCHEDULED_UNREAD_NOTE = (
+    "Inventory scheduled this dry run, but HERD could not read its answer, so the job's "
+    "id is not known here and no confirmation dialog will open. The dry run is scheduled: "
+    "do not call schedule_config_apply again for it. Tell the user it is listed under "
+    "Scheduled applies on the device's page, and that nothing is applied for real until "
+    "they apply the version there."
+)
+WRITE_OUTCOME_UNKNOWN_ERROR = (
+    "inventory did not confirm this {tool} call ({cause}), so it is not known whether "
+    "{what}. Do not repeat the call: tell the user to look under {where} on the device's "
+    "page first"
+)
+WRITE_SUBJECTS = {
+    "propose_config_change": (
+        "the configuration version was stored",
+        "Configuration history",
+    ),
+    "schedule_config_apply": ("the dry run was scheduled", "Scheduled applies"),
+}
+# What stands in for the text of a refusal that cannot be read (AI-WRITE-6).
+REFUSAL_UNREADABLE_TEXT = (
+    "inventory refused this (HTTP {status}) and its reason could not be read ({reason})"
+)
 
 
 class ToolError(Exception):
@@ -517,7 +569,8 @@ def _flatten_password_keys_present(payload: Any, password_keys: set[str]) -> set
     """Find any password-typed template field keys present in the payload.
 
     Recursively walks dicts and lists (non-containers are leaves) and returns
-    the set of keys from password_keys that appear anywhere in payload. Used
+    the payload's keys, at any depth, that are one of password_keys without regard
+    to case (`any_case_match`, the comparison AI-TOOL-4 uses). Used
     to reject AI writes (propose_config_change) targeting password-typed
     template fields before they reach the inventory service. The AI should
     never write credentials; if it tries, this rejects the whole write so the
@@ -528,11 +581,12 @@ def _flatten_password_keys_present(payload: Any, password_keys: set[str]) -> set
     if not password_keys:
         return set()
     found: set[str] = set()
+    is_password_key = any_case_match(password_keys)
 
     def _walk(node: Any) -> None:
         if isinstance(node, dict):
             for k, v in node.items():
-                if k in password_keys:
+                if is_password_key(k):
                     found.add(k)
                 _walk(v)
         elif isinstance(node, list):
@@ -857,8 +911,8 @@ def _http_error_message(exc: httpx.HTTPError) -> str:
 
 
 def _log_tool_failure(tool_name: str, exc: Exception) -> None:
-    """Log a failed tool call by shape only: tool name, exception class, and
-    status when there is one (issue #1036)."""
+    """Log a failed tool call by shape only: tool name, exception class, status when
+    there is one (issue #1036), and the fixed reason of a body that cannot be used."""
     status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
     logger.warning(
         "ai_tool_call_failed",
@@ -866,8 +920,94 @@ def _log_tool_failure(tool_name: str, exc: Exception) -> None:
             "tool": tool_name,
             "error_class": type(exc).__name__,
             "status_code": status_code,
+            "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
         },
     )
+
+
+def _log_unread_answer(what: str, exc: UpstreamBodyUnusable, status_code: int) -> None:
+    """Log an answer a tool could not read but has a documented way on from, by the
+    read's fixed name, the reader's fixed reason, and the status (issue #2249)."""
+    logger.warning(
+        "ai_tool_answer_unreadable",
+        extra={"read": what, "reason": exc.reason, "status_code": status_code},
+    )
+
+
+def _refusal_text(resp: httpx.Response) -> str:
+    """The words of a refusal inventory wrote for a person, or fixed words (AI-WRITE-6).
+
+    THE one rule for upstream refusal text a tool hands the model: a `detail` that is
+    text; the `message` of a structured one; the field paths and messages of a FastAPI
+    validation list, never the input it may quote. The text is cut to
+    SENTENCE_MAX_LENGTH, the bound of the AI commit's relayed sentences. Any other body,
+    whatever is wrong with it, is REFUSAL_UNREADABLE_TEXT."""
+    try:
+        detail = read_json_body(resp, expect=dict).get("detail")
+        if isinstance(detail, dict):
+            detail = detail.get("message")
+        elif isinstance(detail, list):
+            detail = "; ".join(_validation_entry_text(entry) for entry in detail)
+        if not isinstance(detail, str) or not detail.strip():
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        return bounded(detail, SENTENCE_MAX_LENGTH)
+    except UpstreamBodyUnusable as exc:
+        _log_unread_answer("refusal", exc, resp.status_code)
+        return REFUSAL_UNREADABLE_TEXT.format(status=resp.status_code, reason=exc.reason)
+
+
+def _validation_entry_text(entry: Any) -> str:
+    """One entry of a FastAPI validation list as `<path>: <message>`; each part of the
+    path is text or a whole number (no boolean), the two types FastAPI writes."""
+    loc = entry.get("loc") if isinstance(entry, dict) else None
+    msg = entry.get("msg") if isinstance(entry, dict) else None
+    if (
+        not isinstance(loc, list)
+        or not all(type(part) in (str, int) for part in loc)
+        or not isinstance(msg, str)
+    ):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return f"{'.'.join(str(part) for part in loc)}: {msg}"
+
+
+def _sections_usable(sections: Any) -> bool:
+    """Whether a template's `sections` say which fields it defines: a list of at least one
+    section (INV-TPL-4), each an object with a list of fields, each an object with a
+    non-empty text `key`. A field's missing or unknown `type` is usable: the shared rule
+    counts it as a password field."""
+    return (
+        isinstance(sections, list)
+        and len(sections) > 0
+        and all(
+            isinstance(section, dict)
+            and isinstance(section.get("fields"), list)
+            and all(
+                isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
+                for field in section["fields"]
+            )
+            for section in sections
+        )
+    )
+
+
+def _is_count(value: Any, *, least: int = 0) -> bool:
+    """Whether a value is a JSON integer (no boolean) of at least `least`."""
+    return type(value) is int and value >= least
+
+
+def _iso_time(value: Any) -> str | None:
+    """A time written as ISO 8601 text, in the form `datetime.isoformat` writes, which
+    the response model always reads; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    offset = at.utcoffset()
+    if offset is not None and offset.total_seconds() % 60:
+        return None  # the response model reads an offset of whole minutes only
+    return at.isoformat()
 
 
 class ToolDispatcher:
@@ -994,6 +1134,12 @@ class ToolDispatcher:
             error = _http_error_message(exc)
             _log_tool_failure(tool_name, exc)
             content = {"is_error": True, "message": error}
+        except UpstreamBodyUnusable as exc:
+            # Issue #2249 (AI-TOOL-18): a read's answer that cannot be used. A write
+            # tool never raises it once its write was sent.
+            error = UNREADABLE_ANSWER_ERROR.format(tool=tool_name, reason=exc.reason)
+            _log_tool_failure(tool_name, exc)
+            content = {"is_error": True, "message": error}
         except Exception as exc:  # noqa: BLE001
             error = f"tool failed ({type(exc).__name__})"
             _log_tool_failure(tool_name, exc)
@@ -1058,15 +1204,23 @@ class ToolDispatcher:
             status_code = resp.status_code
             if status_code != 200:
                 raise ValueError("non-200 answer")
-            body = resp.json()
-            raw_ids = body.get("device_ids") if isinstance(body, dict) else None
-            if not isinstance(raw_ids, list):
-                raise ValueError("device_ids missing")
-            return frozenset(uuid.UUID(str(raw)) for raw in raw_ids)
-        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            reservation = read_json_body(resp, expect=dict)
+            raw_ids = reservation.get("device_ids")
+            if (
+                _uuid_key(reservation.get("id")) != str(self._reservation_id)
+                or not isinstance(raw_ids, list)
+                or not all(_is_uuid_text(raw) for raw in raw_ids)
+            ):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            return frozenset(uuid.UUID(raw) for raw in raw_ids)
+        except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
             logger.warning(
                 "ai_tool_device_scope_unavailable",
-                extra={"error_class": type(exc).__name__, "status_code": status_code},
+                extra={
+                    "error_class": type(exc).__name__,
+                    "status_code": status_code,
+                    "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
+                },
             )
             raise ToolError(DEVICE_SET_UNAVAILABLE_ERROR) from exc
 
@@ -1084,8 +1238,9 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
-        payload = resp.json()
-        ports = payload["items"] if isinstance(payload, dict) and "items" in payload else payload
+        ports = read_json_body(resp, expect=list)
+        if not all(isinstance(port, dict) for port in ports):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         stripped: list[dict[str, Any]] = []
         for port in ports:
             stripped.append(await self._strip_password_fields(port, port.get("template_id")))
@@ -1106,13 +1261,17 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
-        listing = resp.json()
-        if not isinstance(listing, dict) or "current_config_version_id" not in listing:
+        try:
+            listing = read_json_body(resp, expect=dict)
+        except UpstreamBodyUnusable as exc:
+            _log_unread_answer("config_versions", exc, resp.status_code)
+            raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR) from exc
+        if "current_config_version_id" not in listing:
             raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
         pointer = listing["current_config_version_id"]
         if pointer is None:
             saved = listing.get("total")
-            if type(saved) is not int or saved < 0:
+            if not _is_count(saved):
                 raise ToolError(CURRENT_VERSION_UNKNOWN_ERROR)
             return {"has_config": False, "saved_versions": saved, "note": NOT_APPLIED_NOTE}
         if not _is_uuid_text(pointer):
@@ -1127,8 +1286,11 @@ class ToolDispatcher:
             raise ToolError(CURRENT_VERSION_GONE_ERROR.format(version_id=version_id))
         detail_resp.raise_for_status()
         try:
-            detail = detail_resp.json()
-        except ValueError:
+            detail = read_json_body(detail_resp, expect=dict)
+            if _uuid_key(detail.get("id")) != str(version_id):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            _log_unread_answer("config_version", exc, detail_resp.status_code)
             detail = None
         # The listing item stands in for the metadata of a detail that is not an
         # object only when it is the same version (AI-TOOL-12's withheld result).
@@ -1150,10 +1312,10 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
-        listing = resp.json()
-        items = listing.get("items", []) if isinstance(listing, dict) else listing
+        listing = read_json_body(resp, expect=dict)
+        items = listing.get("items")
         if not isinstance(items, list):
-            raise ToolError("inventory answered the config history in an unexpected shape")
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         masked, masked_any, withheld = _mask_items(
             "list_device_config_history", items, _mask_record
         )
@@ -1162,7 +1324,7 @@ class ToolDispatcher:
         # pointer is an id inventory writes, never stored text: it is relayed when it
         # is null or a UUID and left out otherwise, never turned into a null that
         # would read as "never applied".
-        if isinstance(listing, dict) and "current_config_version_id" in listing:
+        if "current_config_version_id" in listing:
             pointer = listing["current_config_version_id"]
             if pointer is None:
                 result["current_config_version_id"] = None
@@ -1185,8 +1347,11 @@ class ToolDispatcher:
             return cached
 
         device = await self._fetch_device(device_id)
-        template_id = device.get("template_id")
-        if not template_id:
+        # Null is an answer (no template); a missing or mistyped id is not one.
+        template_id = device.get("template_id", "")
+        if template_id is not None and not _is_uuid_text(template_id):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        if template_id is None:
             response: dict[str, Any] = {
                 "connection_type": None,
                 "schema": None,
@@ -1209,9 +1374,14 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError("the device's template could not be found")
         resp.raise_for_status()
-        template = resp.json()
-        connection_type = template.get("connection_type")
+        template = read_json_body(resp, expect=dict)
+        connection_type = template.get("connection_type", 0)
         driver_id = template.get("driver_id")
+        # Null (no driver bound) is an answer; a missing or mistyped key is not one.
+        if _uuid_key(template.get("id")) != _uuid_key(template_id) or not isinstance(
+            connection_type, str | None
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
 
         if not connection_type:
             response = {
@@ -1291,20 +1461,26 @@ class ToolDispatcher:
         unreachable published-schema path must not break the tool, since the
         registry fallback is always correct.
         """
-        if not driver_id:
+        if not _is_uuid_text(driver_id):
             return None
         url = f"{settings.inventory_service_url.rstrip('/')}/drivers/{driver_id}/config-schema"
         try:
             resp = await self._http.get(url, headers=self._auth_headers)
             if resp.status_code != 200:
                 return None
-            body = resp.json()
-        except (httpx.HTTPError, ValueError):
+            body = read_json_body(resp, expect=dict)
+        except httpx.HTTPError:
             return None
-        if not isinstance(body, dict):
+        except UpstreamBodyUnusable as exc:
+            _log_unread_answer("driver_config_schema", exc, resp.status_code)
             return None
-        if body.get("source") == "driver" and isinstance(body.get("schema"), dict):
-            return body["schema"]
+        schema = body.get("schema")
+        if (
+            body.get("source") == "driver"
+            and isinstance(schema, dict)
+            and isinstance(schema.get("properties", {}), dict)
+        ):
+            return schema
         return None
 
     async def _tool_find_path(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1319,9 +1495,19 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError("device(s) not found in cabling topology")
         resp.raise_for_status()
-        return await self._name_path_hops(resp.json())
+        body = read_json_body(resp, expect=dict)
+        paths = body.get("paths")
+        if (
+            not isinstance(body.get("reachable"), bool)
+            or not _is_count(body.get("hop_count"))
+            or not isinstance(paths, list)
+            or not all(isinstance(path, list) for path in paths)
+            or not all(isinstance(hop, dict) for path in paths for hop in path)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        return await self._name_path_hops(body)
 
-    async def _name_path_hops(self, body: Any) -> Any:
+    async def _name_path_hops(self, body: dict[str, Any]) -> dict[str, Any]:
         """Name each hop of a pathfind answer (issue #2149, AI-TOOL-16).
 
         Every hop that carries a device id gains `device_name`, read with ONE batch
@@ -1332,16 +1518,14 @@ class ToolDispatcher:
         with its id and ports null. A hop the read does not name, or every hop when the
         read fails, gets UNNAMED_HOP_DESCRIPTION; the read has its own timeout,
         PATH_NAMES_TIMEOUT_SECONDS, and a failed read is logged by class and status and
-        the call still answers. A body of another shape is answered as cabling sent it.
+        the call still answers. `_tool_find_path` has checked the answer's shape.
         """
-        paths = body.get("paths") if isinstance(body, dict) else None
-        if not isinstance(paths, list) or not all(isinstance(p, list) for p in paths):
-            return body
+        paths = body["paths"]
         # Distinct ids in path order, in one spelling (a UUID's lower-case text).
         found: dict[str, None] = {}
         for path in paths:
             for hop in path:
-                if isinstance(hop, dict) and not hop.get("hidden"):
+                if not hop.get("hidden"):
                     device_id = _uuid_key(hop.get("device_id"))
                     if device_id is not None:
                         found[device_id] = None
@@ -1353,10 +1537,7 @@ class ToolDispatcher:
             await self._read_device_names(wanted, names, timeout=PATH_NAMES_TIMEOUT_SECONDS)
         except (httpx.HTTPError, UpstreamBodyUnusable, ValueError) as exc:
             _log_name_lookup_failure("ai_tool_path_names_unavailable", exc)
-        named_paths = [
-            [_named_hop(hop, names) if isinstance(hop, dict) else hop for hop in path]
-            for path in paths
-        ]
+        named_paths = [[_named_hop(hop, names) for hop in path] for path in paths]
         return {**body, "paths": named_paths}
 
     async def _read_device_names(
@@ -1526,10 +1707,10 @@ class ToolDispatcher:
         if resp.status_code == 403:
             raise ToolError("execution runs require reservation ownership or admin role")
         resp.raise_for_status()
-        body = resp.json()
-        items = body.get("items") if isinstance(body, dict) else None
+        body = read_json_body(resp, expect=dict)
+        items = body.get("items")
         if not isinstance(items, list):
-            raise ToolError("execution answered the run list in an unexpected shape")
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         masked, masked_any, withheld = _mask_items(
             "list_executions_for_reservation", items, _mask_record
         )
@@ -1632,19 +1813,19 @@ class ToolDispatcher:
         # iter-2 strip helper: instead of dropping password keys on read, refuse
         # the whole write if any are present. The AI should never set
         # credentials; if it tries, fail loudly so the model can apologise.
-        device = await self._fetch_device(device_id)
-        password_keys = await self._password_keys_for_template(device.get("template_id"))
-        if password_keys is None:
-            raise ToolError("could not load device template; refusing to write")
+        password_keys = await self._password_keys_of_device(device_id)
         rejected = _flatten_password_keys_present(payload, password_keys)
         if rejected:
             raise ToolError(f"refusing to write password-typed fields: {sorted(rejected)}")
 
         url = f"{settings.inventory_service_url.rstrip('/')}/devices/{device_id}/config-versions"
-        resp = await self._http.post(
-            url,
-            json={"config": payload, "description": description},
-            headers=self._auth_headers,
+        resp = await _write_answer(
+            "propose_config_change",
+            self._http.post(
+                url,
+                json={"config": payload, "description": description},
+                headers=self._auth_headers,
+            ),
         )
         if resp.status_code == 403:
             raise ToolError(
@@ -1653,13 +1834,22 @@ class ToolDispatcher:
         if resp.status_code == 422:
             # Validation errors return as a soft tool result so the model can
             # retry with a corrected payload in the same conversation.
-            try:
-                detail = resp.json().get("detail")
-            except ValueError:
-                detail = resp.text
-            return {"validation": "errors", "detail": detail}
+            return {"validation": "errors", "detail": _refusal_text(resp)}
         resp.raise_for_status()
-        body = resp.json()
+        # The version is stored: from here on nothing may report the write as failed.
+        version_id: str | None = None
+        version_number: int | None = None
+        unread: str | None = None
+        try:
+            body = read_json_body(resp, expect=dict)
+            if not _is_uuid_text(body.get("id")) or not _is_count(
+                body.get("version_number"), least=1
+            ):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            version_id, version_number = body["id"], body["version_number"]
+        except UpstreamBodyUnusable as exc:
+            _log_unread_answer("created_config_version", exc, resp.status_code)
+            unread = exc.reason
         # Record the durable write before returning (issue #903) so a later
         # timeout or provider failure in the same turn persists the turn
         # (issue #871) instead of rolling back a config version that exists.
@@ -1670,15 +1860,18 @@ class ToolDispatcher:
                 "kind": "config_version_created",
                 "tool": "propose_config_change",
                 "device_id": str(device_id),
-                "version_id": str(body["id"]),
-                "version_number": body["version_number"],
+                "version_id": version_id,
+                "version_number": version_number,
             }
         )
-        return {
+        result = {
             "validation": "ok",
-            "version_id": body["id"],
-            "version_number": body["version_number"],
+            "version_id": version_id,
+            "version_number": version_number,
         }
+        if unread is not None:
+            result |= {"answer_unreadable": unread, "note": VERSION_STORED_UNREAD_NOTE}
+        return result
 
     async def _tool_schedule_config_apply(self, args: dict[str, Any]) -> dict[str, Any]:
         device_id = _require_uuid(args, "device_id")
@@ -1708,20 +1901,45 @@ class ToolDispatcher:
             "dry_run": dry_run,
             "reservation_id": str(self._reservation_id),
         }
-        resp = await self._http.post(url, json=body, headers=self._auth_headers)
+        resp = await _write_answer(
+            "schedule_config_apply", self._http.post(url, json=body, headers=self._auth_headers)
+        )
         if resp.status_code in (403, 409, 422):
-            try:
-                detail = resp.json().get("detail", str(resp.status_code))
-            except ValueError:
-                detail = str(resp.status_code)
             # A 409 driver_cannot_configure detail (issue #839) is a structured
-            # dict, not a string: surface its plain-English `message` so the
-            # model can tell the user why, rather than a Python dict repr.
-            if isinstance(detail, dict) and "message" in detail:
-                detail = detail["message"]
-            raise ToolError(str(detail))
+            # dict, not a string: `_refusal_text` takes its plain-English `message`,
+            # so the model can tell the user why, rather than a Python dict repr.
+            raise ToolError(_refusal_text(resp))
         resp.raise_for_status()
-        data = resp.json()
+        # The job is stored: from here on nothing may report the write as failed. An
+        # answer without the job's id is taken for none of its fields. With the id, each
+        # other field stands on its own: a mode or a time that cannot be used is the one
+        # asked for, and a status that cannot be used is null.
+        job_id: str | None = None
+        unread: str | None = None
+        result: dict[str, Any] = {
+            "job_id": None,
+            "dry_run": dry_run,
+            "scheduled_for": scheduled_for,
+            "status": None,
+        }
+        try:
+            data = read_json_body(resp, expect=dict)
+            if not _is_uuid_text(data.get("id")):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            job_id = result["job_id"] = data["id"]
+            at = _iso_time(data.get("scheduled_for"))
+            if at is not None:
+                scheduled_for, result["scheduled_for"] = at, data["scheduled_for"]
+            if isinstance(data.get("dry_run"), bool):
+                dry_run = result["dry_run"] = data["dry_run"]
+            if isinstance(data.get("status"), str):
+                result["status"] = data["status"]
+            if at is None or dry_run is not data.get("dry_run") or result["status"] is None:
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            _log_unread_answer("scheduled_apply_job", exc, resp.status_code)
+            # The note is for a job whose id is not known; the dialog opens by the id.
+            unread = exc.reason if job_id is None else None
 
         # Record the side effect for the route handler to surface as
         # `pending_apply` on the response. The frontend uses this to render
@@ -1730,25 +1948,22 @@ class ToolDispatcher:
         # landed side effect in the closing message if the mid-dispatch
         # cancellation gap (see ToolDispatcher.dispatch's docstring, and
         # answer_reservation_question_with_tools's gather call) meant this
-        # iteration was never persisted.
+        # iteration was never persisted. A `job_id` of None (the answer could not
+        # be read) makes `pending_apply` null: the modal polls the job by its id.
         self.side_effects.append(
             {
                 "kind": "scheduled_apply",
                 "tool": "schedule_config_apply",
-                "job_id": data["id"],
+                "job_id": job_id,
                 "version_id": str(version_id),
                 "device_id": str(device_id),
-                "dry_run": data["dry_run"],
-                "scheduled_for": data["scheduled_for"],
+                "dry_run": dry_run,
+                "scheduled_for": scheduled_for,
             }
         )
-
-        return {
-            "job_id": data["id"],
-            "dry_run": data["dry_run"],
-            "scheduled_for": data["scheduled_for"],
-            "status": data["status"],
-        }
+        if unread is not None:
+            result |= {"answer_unreadable": unread, "note": DRY_RUN_SCHEDULED_UNREAD_NOTE}
+        return result
 
     # --- Helpers ---
 
@@ -1759,59 +1974,81 @@ class ToolDispatcher:
         if resp.status_code == 404:
             raise ToolError(f"device {device_id} not found")
         resp.raise_for_status()
-        return resp.json()
+        device = read_json_body(resp, expect=dict)
+        if _uuid_key(device.get("id")) != str(device_id):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        return device
 
-    async def _template_fields(self, template_id: str | None) -> tuple[Any, str | None] | None:
+    async def _template_fields(self, template_id: Any) -> tuple[Any, str | None] | None:
         """The template's sections and type, or None if the template cannot be
-        fetched (callers fail closed). A row with no template id has no template:
-        no sections and no type, so every stored key of it is treated as
-        password-typed.
+        read (callers fail closed): the request failed, or the answer does not carry the
+        id asked for or say which fields it defines (`_sections_usable`). A row with no
+        template id has no template: no sections and no type, so every stored key of it is
+        treated as password-typed.
         """
-        if not template_id:
+        if template_id is None:
             return (None, None)
-        key = str(template_id)
+        key = _uuid_key(template_id)
+        if key is None:
+            return None
         if key in self._template_cache:
             return self._template_cache[key]
-        url = f"{settings.inventory_service_url.rstrip('/')}/templates/{template_id}"
+        url = f"{settings.inventory_service_url.rstrip('/')}/templates/{key}"
         try:
             resp = await self._http.get(url, headers=self._auth_headers)
             resp.raise_for_status()
-            template = resp.json()
-        except httpx.HTTPError as exc:
+            template = read_json_body(resp, expect=dict)
+            if _uuid_key(template.get("id")) != key or not _sections_usable(
+                template.get("sections")
+            ):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
             logger.warning(
                 "tools_template_fetch_failed",
-                extra={"template_id": key, "error": str(exc)},
+                extra={
+                    "template_id": key,
+                    "error_class": type(exc).__name__,
+                    "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
+                },
             )
             self._template_cache[key] = None
             return None
-        if not isinstance(template, dict):
-            self._template_cache[key] = None
-            return None
-        fields = (template.get("sections"), template.get("template_type"))
+        fields = (template["sections"], template.get("template_type"))
         self._template_cache[key] = fields
         return fields
 
-    async def _password_keys_for_template(self, template_id: str | None) -> set[str] | None:
-        """Return the set of password-typed field keys for a template, or
-        None if the template cannot be fetched.
-        """
+    async def _password_keys_of_device(self, device_id: uuid.UUID) -> set[str]:
+        """The password-typed field keys of the device's template, for a write's check.
+
+        The tool refuses, with a ToolError, when it cannot read the template it checks the
+        fields against, or when the device has none (AI-WRITE-2)."""
+        try:
+            template_id = (await self._fetch_device(device_id)).get("template_id", "")
+        except UpstreamBodyUnusable as exc:
+            _log_tool_failure("propose_config_change", exc)
+            raise ToolError(TEMPLATE_UNREADABLE_REFUSAL) from exc
+        if template_id is None:
+            raise ToolError(NO_TEMPLATE_REFUSAL)
         fields = await self._template_fields(template_id)
         if fields is None:
-            return None
+            raise ToolError(TEMPLATE_UNREADABLE_REFUSAL)
         return password_field_keys(fields[0])
 
-    async def _strip_password_fields(
-        self, obj: dict[str, Any], template_id: str | None
-    ) -> dict[str, Any]:
+    async def _strip_password_fields(self, obj: dict[str, Any], template_id: Any) -> dict[str, Any]:
         """Drop from a device's or port's field_data every key
         `herd_common.field_masking.keys_treated_as_password` names for its template;
-        when the template cannot be fetched, drop the whole field_data block."""
+        when the template cannot be read, or field_data is not an object, drop the whole
+        field_data block."""
         result = dict(obj)
-        if "field_data" not in result or not isinstance(result["field_data"], dict):
+        if result.get("field_data") is None:
+            return result
+        if not isinstance(result["field_data"], dict):
+            result["field_data"] = {}
+            result["_field_data_stripped"] = "field_data unreadable; closed-by-default"
             return result
         fields = await self._template_fields(template_id)
         if fields is None:
-            # Template fetch failed; closed-by-default: drop field_data wholesale.
+            # No fields to check the keys against; closed-by-default: drop it wholesale.
             result["field_data"] = {}
             result["_field_data_stripped"] = "template fetch failed; closed-by-default"
             return result
@@ -1865,6 +2102,32 @@ _HERD_RUN_USERS = {
     "wiring": WIRING_USER_DESCRIPTION,
     "health_poll": HEALTH_POLL_USER_DESCRIPTION,
 }
+
+
+def _write_outcome_unknown(tool_name: str, cause: str) -> str:
+    """WRITE_OUTCOME_UNKNOWN_ERROR for one write tool; `cause` is a status or a class."""
+    what, where = WRITE_SUBJECTS[tool_name]
+    return WRITE_OUTCOME_UNKNOWN_ERROR.format(tool=tool_name, cause=cause, what=what, where=where)
+
+
+async def _write_answer(tool_name: str, request: Awaitable[httpx.Response]) -> httpx.Response:
+    """Inventory's answer to a write tool's one write, `request` being its POST.
+
+    A failure that says nothing of whether inventory took the write is the fixed
+    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a transport error
+    after the request may have been sent, and a 5xx other than a 503, which is how
+    inventory refuses before it writes. A request that was never sent raises its own
+    httpx error, as any other call does."""
+    try:
+        resp = await request
+    except PUSH_NOT_SENT_ERRORS:
+        raise
+    except httpx.HTTPError as exc:
+        _log_tool_failure(tool_name, exc)
+        raise ToolError(_write_outcome_unknown(tool_name, type(exc).__name__)) from exc
+    if resp.status_code >= 500 and resp.status_code != 503:
+        raise ToolError(_write_outcome_unknown(tool_name, f"HTTP {resp.status_code}"))
+    return resp
 
 
 def _on_hypervisor(row: dict[str, Any]) -> bool:

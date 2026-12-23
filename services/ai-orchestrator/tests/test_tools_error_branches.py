@@ -5,10 +5,8 @@ already covered in test_write_tools.py at the dispatch boundary). They are the
 remaining uncovered branches:
 
 - get_device_config_schema on a device with no template_id (lines 464-475)
-- propose_config_change 422 whose body is not JSON, so detail falls back to
-  resp.text (lines 645-646)
-- schedule_config_apply 403/422 whose body is not JSON, so detail falls back to
-  the status code string (lines 688-689)
+- propose_config_change 422 whose body is not JSON, answered in fixed words
+- schedule_config_apply 403/422 whose body is not JSON, answered in fixed words
 
 All downstream HTTP is stubbed via httpx.MockTransport; no real service runs.
 """
@@ -23,7 +21,7 @@ from app.services.tools import ToolDispatcher
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE_ID = uuid.UUID("33333333-3333-3333-3333-333333333333")
-TEMPLATE_ID = "tpl-fw"
+TEMPLATE_ID = "70000000-0000-4000-8000-000000000001"
 VERSION_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 
 
@@ -133,10 +131,10 @@ async def test_config_schema_no_template_id_is_cached():
     assert calls["device"] == 1
 
 
-# --- propose_config_change: 422 with a non-JSON body falls back to text (645-646) ---
+# --- propose_config_change: 422 with a non-JSON body is fixed words (issue #2249) ---
 
 
-async def test_propose_config_change_422_non_json_body_uses_text():
+async def test_propose_config_change_422_non_json_body_is_fixed_words():
     routes = [
         (
             lambda r: r.method == "GET" and r.url.path.endswith(f"/devices/{DEVICE_ID}"),
@@ -166,13 +164,15 @@ async def test_propose_config_change_422_non_json_body_uses_text():
     assert result["is_error"] is False
     body = json.loads(result["content"])
     assert body["validation"] == "errors"
-    assert body["detail"] == "plain text validation failure"
+    assert body["detail"] == (
+        "inventory refused this (HTTP 422) and its reason could not be read (not_json)"
+    )
 
 
-# --- schedule_config_apply: 403/422 with a non-JSON body uses status code (688-689) ---
+# --- schedule_config_apply: 403/422 with a non-JSON body is fixed words (issue #2249) ---
 
 
-async def test_schedule_config_apply_403_non_json_body_uses_status_code():
+async def test_schedule_config_apply_403_non_json_body_is_fixed_words():
     routes = [
         (
             lambda r: (
@@ -193,8 +193,9 @@ async def test_schedule_config_apply_403_non_json_body_uses_status_code():
         )
     assert result["is_error"] is True
     body = json.loads(result["content"])
-    # Non-JSON 403 body: detail falls back to the bare status code string.
-    assert body["message"] == "403"
+    assert body["message"] == (
+        "inventory refused this (HTTP 403) and its reason could not be read (not_json)"
+    )
 
 
 # --- schedule_config_apply: 409 driver_cannot_configure (issue #839) ---

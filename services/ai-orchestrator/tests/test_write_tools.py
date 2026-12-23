@@ -24,7 +24,7 @@ from app.services.tools import (
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE_ID = uuid.UUID("33333333-3333-3333-3333-333333333333")
-TEMPLATE_ID = "tpl-fw"
+TEMPLATE_ID = "70000000-0000-4000-8000-000000000001"
 VERSION_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 JOB_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
 

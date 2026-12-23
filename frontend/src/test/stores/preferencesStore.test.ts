@@ -36,18 +36,13 @@ describe("preferencesStore", () => {
       extras: { theme: "dark" },
       updated_at: "2026-04-20",
     });
+    usePreferencesStore.getState().clear();
     await usePreferencesStore.getState().load();
     const s = usePreferencesStore.getState();
     expect(s.loaded).toBe(true);
     expect(s.savedFilters).toEqual({ inventory: { search: "router" } });
     expect(s.pageSizes).toEqual({ inventory: 25 });
     expect(s.extras).toEqual({ theme: "dark" });
-  });
-
-  it("load marks loaded even on failure", async () => {
-    mockedGet.mockRejectedValue(new Error("nope"));
-    await usePreferencesStore.getState().load();
-    expect(usePreferencesStore.getState().loaded).toBe(true);
   });
 
   it("setSavedFilter updates state and queues a debounced patch", () => {
@@ -288,20 +283,6 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
     expect(payload.extras).toEqual({ "sort:reservations": { sortBy: "status", sortDir: "desc" } });
   });
 
-  it("a failed load still lets the held writes through, merged over the defaults", async () => {
-    const pending = deferredGet();
-    const loading = usePreferencesStore.getState().load();
-    usePreferencesStore.getState().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
-    pending.reject(new Error("down"));
-    await loading;
-    expect(usePreferencesStore.getState().loaded).toBe(true);
-    _flushPendingPatchForTest();
-    expect(mockedPatch).toHaveBeenCalledTimes(1);
-    expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
-      inventory: { status: "OFFLINE" },
-    });
-  });
-
   it("a load with no writes made while it was pending sends nothing", async () => {
     mockedGet.mockResolvedValue(prefs({ saved_filters: { inventory: { search: "foo" } } }));
     await usePreferencesStore.getState().load();
@@ -324,6 +305,179 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
     usePreferencesStore.getState().clear();
     pending.resolve(prefs());
     await loading;
+    _flushPendingPatchForTest();
+    expect(mockedPatch).not.toHaveBeenCalled();
+  });
+});
+
+// Issue #2253: "could not be read" is a state of its own. Nothing is sent from
+// it, and what the user changed meanwhile is saved merged by a later read.
+describe("preferencesStore when the read fails (issue #2253)", () => {
+  const STORED = {
+    user_id: "u",
+    saved_filters: {
+      inventory: { search: "foo", template_id: "t-1", topology_type: "CLOUD" },
+      topologies: { search: "lab" },
+    },
+    page_sizes: { inventory: 25, topologies: 10 },
+    extras: { "sort:reservations": { sortBy: "start_time", sortDir: "asc" }, theme: "dark" },
+    updated_at: "",
+  };
+  const store = () => usePreferencesStore.getState();
+  const FAILED = new Error("down");
+
+  /** Every way a read ends without saying what is stored. */
+  const UNREADABLE: [string, () => void][] = [
+    ["an error", () => mockedGet.mockRejectedValueOnce(FAILED)],
+    ["no body", () => mockedGet.mockResolvedValueOnce(undefined)],
+    ["null", () => mockedGet.mockResolvedValueOnce(null)],
+    ["a list", () => mockedGet.mockResolvedValueOnce([])],
+    ["text", () => mockedGet.mockResolvedValueOnce("ok")],
+    ["an empty object", () => mockedGet.mockResolvedValueOnce({})],
+    ...["saved_filters", "page_sizes", "extras"].flatMap((key): [string, () => void][] => [
+      [`no ${key}`, () => mockedGet.mockResolvedValueOnce({ ...STORED, [key]: undefined })],
+      [`a null ${key}`, () => mockedGet.mockResolvedValueOnce({ ...STORED, [key]: null })],
+      [`a list as ${key}`, () => mockedGet.mockResolvedValueOnce({ ...STORED, [key]: [] })],
+    ]),
+  ];
+
+  beforeEach(() => {
+    mockedGet.mockReset();
+    mockedPatch.mockReset();
+    mockedPatch.mockResolvedValue(STORED);
+    store().clear();
+  });
+
+  it("tells could-not-be-read from read-and-nothing-stored", async () => {
+    expect(store()).toMatchObject({ loaded: false, loadFailure: null });
+    mockedGet.mockRejectedValueOnce(FAILED);
+    await store().load();
+    expect(store()).toMatchObject({ loaded: false, loadFailure: { error: FAILED } });
+    mockedGet.mockResolvedValueOnce({ ...STORED, saved_filters: {}, page_sizes: {}, extras: {} });
+    await store().load();
+    expect(store()).toMatchObject({ loaded: true, loadFailure: null, savedFilters: {} });
+  });
+
+  it.each(UNREADABLE)(
+    "after %s nothing is sent, and a later read saves every change once, merged",
+    async (_what, answer) => {
+      answer();
+      await store().load();
+      expect(store().loaded).toBe(false);
+      expect(store().loadFailure).not.toBeNull();
+
+      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+      store().setPageSize("inventory", 100);
+      store().setSortState("reservations", { sortBy: "status", sortDir: "desc" });
+      _flushPendingPatchForTest();
+      expect(mockedPatch).not.toHaveBeenCalled();
+      // The change itself is on screen at once.
+      expect(store().savedFilters.inventory).toEqual({ search: "", status: "OFFLINE" });
+      expect(store().getPageSize("inventory", 50)).toBe(100);
+
+      mockedGet.mockResolvedValueOnce(STORED);
+      await store().load();
+      _flushPendingPatchForTest();
+      expect(mockedPatch.mock.calls).toEqual([
+        [
+          {
+            saved_filters: { inventory: { ...STORED.saved_filters.inventory, status: "OFFLINE" } },
+            page_sizes: { inventory: 100 },
+            extras: { "sort:reservations": { sortBy: "status", sortDir: "desc" } },
+          },
+        ],
+      ]);
+      expect(store().savedFilters.topologies).toEqual({ search: "lab" });
+      expect(store().pageSizes).toEqual({ inventory: 100, topologies: 10 });
+      expect(store().extras.theme).toBe("dark");
+    },
+  );
+
+  it("a change held through several failed reads is still saved once", async () => {
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    for (let i = 0; i < 3; i++) {
+      mockedGet.mockRejectedValueOnce(FAILED);
+      await store().load();
+    }
+    store().setSavedFilter("inventory", { search: "typed", status: "OFFLINE" });
+    _flushPendingPatchForTest();
+    expect(mockedPatch).not.toHaveBeenCalled();
+    mockedGet.mockResolvedValueOnce(STORED);
+    await store().load();
+    _flushPendingPatchForTest();
+    expect(mockedPatch).toHaveBeenCalledTimes(1);
+    expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
+      inventory: { ...STORED.saved_filters.inventory, search: "typed", status: "OFFLINE" },
+    });
+  });
+
+  it("a filter saved whole leaves no stored field behind, nor does a change after it", async () => {
+    store().setSavedFilter("inventory", { search: "" }, true);
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    mockedGet.mockResolvedValueOnce(STORED);
+    await store().load();
+    _flushPendingPatchForTest();
+    expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
+      inventory: { search: "", status: "OFFLINE" },
+    });
+  });
+
+  it("asks again after a failure, never twice at once, and not at all after a success", async () => {
+    mockedGet.mockRejectedValueOnce(FAILED);
+    await Promise.all([store().load(), store().load(), store().load()]);
+    expect(mockedGet).toHaveBeenCalledTimes(1);
+    mockedGet.mockResolvedValueOnce(STORED);
+    await store().load();
+    expect(mockedGet).toHaveBeenCalledTimes(2);
+    // A read that would fail now cannot replace the values held.
+    mockedGet.mockRejectedValue(FAILED);
+    await store().load();
+    expect(mockedGet).toHaveBeenCalledTimes(2);
+    expect(store()).toMatchObject({ loaded: true, loadFailure: null });
+    expect(store().savedFilters).toEqual(STORED.saved_filters);
+  });
+
+  it.each(["answers", "fails"])(
+    "a read begun before a sign-out that %s after it is not the next account's",
+    async (ends) => {
+      let end!: () => void;
+      mockedGet.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          end = () => (ends === "answers" ? resolve(STORED) : reject(FAILED));
+        }),
+      );
+      const first = store().load();
+      store().clear();
+      let answerSecond!: (value: unknown) => void;
+      mockedGet.mockReturnValueOnce(new Promise((resolve) => (answerSecond = resolve)));
+      const second = store().load();
+      expect(mockedGet).toHaveBeenCalledTimes(2);
+
+      end();
+      await first;
+      expect(store()).toMatchObject({ loaded: false, loadFailure: null, savedFilters: {} });
+      // Still one read out: the first one's end did not free the second's place.
+      void store().load();
+      expect(mockedGet).toHaveBeenCalledTimes(2);
+      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+
+      answerSecond({ ...STORED, saved_filters: { inventory: { search: "bob" } } });
+      await second;
+      _flushPendingPatchForTest();
+      expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
+        inventory: { search: "bob", status: "OFFLINE" },
+      });
+    },
+  );
+
+  it("sign-out drops the failure and the writes held through it", async () => {
+    mockedGet.mockRejectedValueOnce(FAILED);
+    await store().load();
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    store().clear();
+    expect(store()).toMatchObject({ loaded: false, loadFailure: null });
+    mockedGet.mockResolvedValueOnce(STORED);
+    await store().load();
     _flushPendingPatchForTest();
     expect(mockedPatch).not.toHaveBeenCalled();
   });
