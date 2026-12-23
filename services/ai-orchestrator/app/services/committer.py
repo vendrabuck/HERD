@@ -172,6 +172,12 @@ class BookingMayBeRunning(CommitError):
     not committed yet."""
 
 
+class BookingNotSent(CommitError):
+    """The booking's request never left, so nothing was booked. The topology is deleted, and
+    the answer says so when it could not be: cabling asks reservations before a delete and
+    refuses one it cannot check (TOPO-DEL-3), and reservations was just out of reach."""
+
+
 # Issues #2197 and #2224 (AI-COMMIT-21): what stands in for a refusal's text that holds an
 # id which is not one of the commit's own devices, and for a refusal with no sentence.
 REASON_NOT_SHOWN_TEXT = "the reason cannot be shown here (HTTP {status})"
@@ -646,6 +652,10 @@ BOOKING_NOT_SENT_TEXT = (
     "Failed to create reservation: reservations could not be reached. Nothing was booked; "
     "you can commit again."
 )
+TOPOLOGY_LEFT_TEXT = (
+    " The new topology could not be deleted and may be left in your topologies; you can "
+    "delete it there."
+)
 BOOKING_NO_ANSWER_TEXT = (
     "The reservation may have been booked: no clear answer came from reservations, and the "
     "booking may still be running. The topology was kept. Wait a minute, then look on the "
@@ -979,10 +989,11 @@ async def _create_reservation(
     """Book the reservation: reservations' answer to a create it ended without refusing it,
     a success or a 500, which the caller reads outside the rollback (`_booked_id`).
 
-    Raises CommitError when nothing was booked: the request was never sent, or reservations
+    Raises BookingNotSent when the request was never sent, and CommitError when reservations
     refused it (any other status but a 5xx, and 503, which it answers for a booking it could
-    not make). Raises BookingMayBeRunning when the request may have been sent and no answer
-    came, or a 5xx reservations itself does not send: the create may still commit.
+    not make): no live reservation was or will be made. Raises BookingMayBeRunning when the
+    request may have been sent and no answer came, or a 5xx reservations itself does not
+    send: the create may still commit.
     """
     url = f"{settings.reservations_service_url.rstrip('/')}/"
     body = {
@@ -999,7 +1010,7 @@ async def _create_reservation(
             "ai_commit_booking_not_sent",
             extra={"topology_id": topology_id, "error_class": type(exc).__name__},
         )
-        raise CommitError(502, BOOKING_NOT_SENT_TEXT) from exc
+        raise BookingNotSent(502, BOOKING_NOT_SENT_TEXT) from exc
     except Exception as exc:
         logger.warning(
             "ai_commit_booking_no_answer",
@@ -1284,6 +1295,11 @@ async def commit_proposal(
             booked = await _create_reservation(client, headers, req, topology_id)
         except BookingMayBeRunning:
             raise
+        except BookingNotSent as exc:
+            deleted = await _delete_topology(client, headers, topology_id)
+            if deleted is not None and deleted.status_code == 204:
+                raise
+            raise CommitError(exc.status_code, exc.message + TOPOLOGY_LEFT_TEXT) from exc
         except CommitError:
             # Canvas save or wireability validate failed, or nothing was booked:
             # delete the empty topology so the user does not end up with a

@@ -166,16 +166,18 @@ If anything during the commit fails after the topology is created:
 
 - Canvas save fails: topology deleted, error surfaced.
 - Wireability check fails (an unwireable edge, or cabling could not answer): topology deleted, error surfaced.
-- Reservation create is refused, or reservations could not be reached: topology deleted, error
-  surfaced.
+- Reservation create is refused: topology deleted, error surfaced.
+- Reservations could not be reached: nothing was booked, and the topology's delete is sent.
+  Cabling checks with reservations before a delete and refuses one it cannot check, so while
+  reservations is down the topology is left, and the 502 says so.
 - Reservation create gets no answer (a timeout, a dropped connection): the booking may still be
   running, so no delete is sent (#2260). The topology is kept, and the 502 says that the
   reservation may have been booked and to look on the Reservations page after a minute. If no
-  reservation appears there, delete the topology.
+  reservation appears there, or it reads FAILED, delete the topology.
 - Reservation create answers with a success whose body cannot be read, or with a 500: the
   topology's delete is sent, which cabling refuses with 409 `topology_in_use` while a
-  reservation holds it (#977), and the 502 says which of three things followed. Cabling refused it for a reservation: the
-  reservation was booked, and both are kept. The topology was deleted: nothing was booked.
+  reservation holds it (#977), and the 502 says which of three things followed. Cabling
+  refused it for a reservation: the reservation was booked, and both are kept. The topology was deleted: nothing was booked.
   Anything else: the reservation may have been booked.
 - Config apply fails (per-device): **no rollback**; the topology and reservation persist, the failure is recorded in the response.
 

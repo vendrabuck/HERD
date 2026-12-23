@@ -6,6 +6,8 @@ reservation was or will be made with it. A booking that may still be running kee
 cabling's delete guard cannot see a reservation that is not committed yet.
 """
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -46,6 +48,8 @@ def _one_record(caplog, event: str) -> dict:
     [record] = [r for r in caplog.records if r.msg == event]
     assert record.exc_info is None
     assert "internal-host" not in caplog.text
+    # The service's log lines carry a record's extra fields, which `caplog.text` leaves out.
+    assert "internal-host" not in str(vars(record))
     return vars(record)
 
 
@@ -75,19 +79,53 @@ async def test_a_booking_that_may_still_be_running_keeps_the_topology_and_says_s
     assert (record["topology_id"], record["error_class"]) == (TOPOLOGY_ID, error.__name__)
 
 
+async def test_a_commit_cancelled_while_it_books_sends_no_delete():
+    """A service that stops cancels its requests; the booking may still be running."""
+    deletes: list[str] = []
+
+    def _cancelled():
+        raise asyncio.CancelledError
+
+    def _delete():
+        deletes.append("rollback")
+        return 204, None
+
+    # The logging middleware raises RuntimeError for a request that ends with no answer.
+    with pytest.raises(RuntimeError, match="No response returned"):
+        await commit({"book": _cancelled, "rollback": _delete})
+    assert deletes == []
+
+
+# Cabling asks reservations before it deletes (TOPO-DEL-3), so with reservations down the
+# rollback of a booking that was never sent is itself refused.
+_UNCHECKED = (503, {"detail": "Could not verify topology is not in use"})
+
+
+@pytest.mark.parametrize(
+    ("deleted", "left"),
+    [((204, None), False), (_UNCHECKED, True), (httpx.ReadTimeout(_INTERNAL), True)],
+    ids=["deleted", "refused", "no answer"],
+)
 @pytest.mark.parametrize("error", UNSENT, ids=lambda e: e.__name__)
-async def test_a_booking_that_was_never_sent_is_rolled_back(caplog, error):
+async def test_a_booking_that_was_never_sent_is_rolled_back(caplog, error, deleted, left):
     with caplog.at_level("WARNING"):
-        resp, called = await commit({"book": error(_INTERNAL)})
+        resp, called = await commit({"book": error(_INTERNAL), "rollback": deleted})
     assert resp.status_code == 502, resp.text
     assert resp.json() == {
         "detail": (
             "Failed to create reservation: reservations could not be reached. Nothing was "
             "booked; you can commit again."
         )
+        + (
+            " The new topology could not be deleted and may be left in your topologies; you "
+            "can delete it there."
+            if left
+            else ""
+        )
     }
     assert called == ["ports", "create", "save", "validate", "book", "rollback"]
-    record = _one_record(caplog, "ai_commit_booking_not_sent")
+    [record] = [vars(r) for r in caplog.records if r.msg == "ai_commit_booking_not_sent"]
+    assert "internal-host" not in resp.text
     assert (record["topology_id"], record["error_class"]) == (TOPOLOGY_ID, error.__name__)
 
 
@@ -163,6 +201,8 @@ class _Lab:
 
     def __init__(self, commits: str, answer) -> None:
         self.commits, self.answer = commits, answer
+        # A connection reservations refused the commit is refused to cabling's guard too.
+        self.reservations_is_up = not isinstance(answer, httpx.ConnectError)
         self.topology_exists, self.reservation_exists = True, False
 
     def book(self):
@@ -172,6 +212,8 @@ class _Lab:
         return self.answer
 
     def delete(self):
+        if not self.reservations_is_up:
+            return _UNCHECKED
         if self.reservation_exists:
             return _HELD
         self.topology_exists = False
@@ -210,6 +252,8 @@ async def test_no_order_of_events_leaves_a_reservation_whose_topology_is_gone(co
         assert "Reservations page" in said
     elif not lab.topology_exists:
         assert said.startswith("Failed to create reservation: ")
+    if lab.topology_exists:
+        assert "topology" in said
 
 
 # --- The topology create (issue #2259) ----------------------------------------------
