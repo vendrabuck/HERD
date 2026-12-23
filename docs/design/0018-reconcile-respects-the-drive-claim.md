@@ -71,6 +71,14 @@ checked against the merged code or the specification on main, not against this r
   live build claim (section 13 of the wiring specification), so "Checks the claim" in
   its row of that table is still "no"; a stale park of a row another pass holds in the
   release direction now answers None and the reconcile leaves that row alone.
+- Issue #2283 (PR #2268) made the wiring_changed reconcile's L1 pass a full reconcile at
+  every version, as L2 and L3 were. The path that applied an event's own `released` and
+  `built` lists when the version was one above the last applied is gone, and the L1 traces
+  in this record rest on it. On L1 the reconcile now also respects the drive claim: it holds
+  the row of a pair it connects, drives nothing for a pair a retry pass holds, and leaves
+  the version unstamped when that pass drives the pair the other way (WIRE-CLAIM-11). So on
+  L1 "Checks the claim" in its row of that table is "yes", and the items above that say its
+  park clears a retry pass's live build claim hold for L2 and L3 alone.
 
 Line-number citations in the body are as of `821eed1c`.
 
