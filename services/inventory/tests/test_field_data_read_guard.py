@@ -270,8 +270,8 @@ def test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasse
     cases = {
         "builder skips the rule": (
             devices,
-            "field_data = redact_row_field_data(device.template, field_data)",
-            "field_data = field_data",
+            "field_data, unnamed = redact_row_field_data(device.template, field_data)",
+            "unnamed = False",
         ),
         "a route builds its own answer": (
             devices,
@@ -328,8 +328,8 @@ def test_the_scan_fails_on_a_builder_that_skips_the_rule_or_a_route_that_bypasse
         ),
         "the redaction skips the decision": (
             redaction,
-            "return redact_field_data(stored, masked_field_keys(template, stored))",
-            "return redact_field_data(stored, set())",
+            "masked = masked_field_keys(template, stored)",
+            "masked = set()",
         ),
     }
     for case, (path, old, new) in cases.items():

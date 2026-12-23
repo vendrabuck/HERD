@@ -709,9 +709,12 @@ def _build_recipe_context(
     from app.services.driver_sandbox import DriverContext
 
     context: dict = {}
-    for section in template.get("sections", []):
-        for field in section.get("fields", []):
-            key = field.get("key")
+    sections = template.get("sections")
+    # A section or a field of another shape is skipped, and the good ones are kept.
+    for section in sections if isinstance(sections, list) else []:
+        fields = section.get("fields") if isinstance(section, dict) else None
+        for field in fields if isinstance(fields, list) else []:
+            key = field.get("key") if isinstance(field, dict) else None
             if key is None:
                 continue
             context[f"HERD_{key}"] = field.get("default")

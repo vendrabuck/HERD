@@ -460,14 +460,14 @@ During an upgrade that runs the new execution beside an older inventory (one wit
 
 ### The template list or a device's port list answers 500
 
-A record holds a JSON null where inventory needs a value. Before issue #1654 an update that sent `null` for a template's `sections` or a port's `field_data` was accepted and stored a JSON null, which every read of that record then fails on. A template with a null `sections` breaks `GET /templates/{id}` and the whole `GET /templates` list; a port with a null `field_data` breaks `GET /ports/{id}` and `GET /devices/{id}/ports`. Since #1654 such an update answers 422, but a record damaged earlier stays damaged until it is repaired. Find the damaged records (run these in `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`; under `make prod` add `-f docker-compose.yml` after `docker compose`):
+A record holds a JSON null where inventory needs a value. Before issue #1654 an update that sent `null` for a template's `sections` or a port's `field_data` was accepted and stored a JSON null. A template with a null `sections` is listed and opened with no section, and until it is repaired users who are not admins see `Values withheld` on its devices and ports; a port with a null `field_data` breaks `GET /ports/{id}` and `GET /devices/{id}/ports`. Since #1654 such an update answers 422, but a record damaged earlier stays damaged until it is repaired. Find the damaged records (run these in `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`; under `make prod` add `-f docker-compose.yml` after `docker compose`):
 
 ```sql
 SELECT id, name FROM inventory.device_templates WHERE sections::text = 'null';
 SELECT id, name, device_id FROM inventory.ports WHERE field_data::text = 'null';
 ```
 
-Repair each one as an admin through inventory's API (under `/api/inventory` at the gateway): a `PUT /templates/{id}` with a valid `sections` list repairs a template, and a `PUT /ports/{id}` with a valid `field_data` object (`{}` when the port template has no required field) repairs a port. Neither update uses the stored value it replaces, so both work on a damaged record; `test_a_port_whose_field_data_is_a_json_null_is_repaired_by_a_put` in `services/inventory/tests/test_ports.py` pins the port repair.
+Repair each one as an admin through inventory's API (under `/api/inventory` at the gateway): a `PUT /templates/{id}` with a valid `sections` list repairs a template (its Edit page in the user interface sends the same request; define every field its devices and ports store, each with its type, `password` for a password; the save is refused with 409 and the list of fields still missing until each one is defined), and a `PUT /ports/{id}` with a valid `field_data` object (`{}` when the port template has no required field) repairs a port. Neither update needs the stored value it replaces, so both work on a damaged record; `test_a_port_whose_field_data_is_a_json_null_is_repaired_by_a_put` in `services/inventory/tests/test_ports.py` pins the port repair.
 
 ### Palette is empty but Inventory list has devices
 

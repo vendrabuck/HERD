@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from herd_common.connection_types import DUT_CONNECTION_TYPES
+from herd_common.field_masking import sections_name_their_fields
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -111,11 +112,13 @@ def validate_field_data(
     as a client sends it back (`_same_json`): the template changed after the value
     was written, and the update keeps it, writing the stored value, not the sent
     spelling, into `field_data`. An update that leaves such a key out removes it.
+    A template whose stored sections do not name its fields (INV-TPL-34) defines none.
     """
     all_fields: dict[str, dict] = {}
-    for section in template.sections:
-        for field in section["fields"]:
-            all_fields[field["key"]] = field
+    if sections_name_their_fields(template.sections):
+        for section in template.sections:
+            for field in section["fields"]:
+                all_fields[field["key"]] = field
 
     # Check for unknown keys
     if not allow_unknown:

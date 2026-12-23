@@ -74,7 +74,7 @@ const SECTIONS: SectionDefinition[] = [
 const ADMIN_SAVE_TEXT =
   "Saving this device replaces the stored field data with the values this page holds, so the values left out are deleted.";
 const ADMIN_DRIVER_TEXT = "No driver runs against this device until its fields are saved again.";
-const USER_DRIVER_TEXT = "No driver runs against this device until an admin saves its fields again.";
+const USER_ASK_TEXT = "Ask an admin to check the device and its template.";
 
 function device(fieldData: Record<string, unknown>, withheld: boolean | undefined) {
   const answer: Record<string, unknown> = {
@@ -309,15 +309,37 @@ describe("DevicePage on a device answered with field_data withheld (INV-DEV-20)"
     expect(sent).toHaveLength(1);
   });
 
-  it("tells a user who cannot edit that an admin must save, with no Edit and no saving sentence", async () => {
+  it("tells a user who cannot edit to ask an admin, with no Edit and no saving sentence", async () => {
     setRole("user");
     serve(true);
     renderPage();
     await screen.findByText("10.0.0.1");
     const notice = screen.getByTestId("field-data-withheld-notice");
-    expect(notice).toHaveTextContent(USER_DRIVER_TEXT);
+    expect(notice).toHaveTextContent(USER_ASK_TEXT);
     expect(notice).not.toHaveTextContent(ADMIN_SAVE_TEXT);
+    expect(notice).not.toHaveTextContent(ADMIN_DRIVER_TEXT);
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("shows a user the notice on a device answered with no field value and a template with no section (INV-RED-6)", async () => {
+    setRole("user");
+    serve(true);
+    server.use(
+      http.get(`/api/inventory/devices/${DEVICE_ID}`, () => HttpResponse.json(device({}, true))),
+      http.get("/api/inventory/templates/tmpl-withheld", () =>
+        HttpResponse.json({
+          id: "tmpl-withheld",
+          name: "Edge",
+          template_type: "device",
+          sections: [],
+        }),
+      ),
+    );
+    renderPage();
+    const notice = await screen.findByTestId("field-data-withheld-notice");
+    expect(notice).toHaveTextContent(USER_ASK_TEXT);
+    expect(screen.getAllByText("edge-07").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Access")).toBeNull();
   });
 
   it.each([
