@@ -240,7 +240,8 @@ function ReservationRow({
           type="checkbox"
           checked={selected}
           onChange={onToggleSelected}
-          disabled={locked || !selectable}
+          disabled={locked}
+          aria-disabled={!selectable || undefined}
           aria-label={`Select reservation ${shortId}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -598,18 +599,22 @@ export function ReservationsPage() {
   const allSelected = pageCount > 0 && selectedRows.length === pageCount;
   const setSelectedIds = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
 
+  // Outdated rows ignore their checkboxes (see InventoryPage).
   const toggleRow = (id: string) => {
+    if (rowsOutdated) return;
     const next = new Set(selectedIds);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     setSelectedIds(next);
   };
-  const toggleAll = () =>
+  const toggleAll = () => {
+    if (rowsOutdated) return;
     setSelectedIds(
       allSelected
         ? NO_SELECTION
         : new Set((reservations ?? []).filter((r) => !locks.isLocked(r.id)).map((r) => r.id)),
     );
+  };
 
   const partitions = {
     cancel: partitionSelection("cancel", selectedRows, user, locks.isLocked),
@@ -774,11 +779,13 @@ export function ReservationsPage() {
 
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
           <LoadErrorNotice what="reservations" query={reservationsQuery} className="m-4" />
-          {listLoading && (
-            <p role="status" aria-live="polite" className="text-sm text-gray-400 text-center py-8">
-              Loading reservations...
-            </p>
-          )}
+          <div role="status" aria-live="polite">
+            {(listLoading || rowsOutdated) && (
+              <p className={listLoading ? "text-sm text-gray-400 text-center py-8" : "sr-only"}>
+                Loading reservations...
+              </p>
+            )}
+          </div>
           {!categoryPending && loadState(reservationsQuery) === "error" && (
             <LoadError
               what="reservations"
@@ -820,7 +827,7 @@ export function ReservationsPage() {
                         if (el) el.indeterminate = selectedRows.length > 0 && !allSelected;
                       }}
                       onChange={toggleAll}
-                      disabled={rowsOutdated}
+                      aria-disabled={rowsOutdated || undefined}
                       aria-label="Select all reservations on this page"
                       className="h-4 w-4 rounded border-gray-300"
                     />

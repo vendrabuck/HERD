@@ -53,6 +53,8 @@ interface CheckedPage {
   rowsPath: string;
   row: object;
   rowText: string;
+  /** What the page says while rows are on their way. */
+  rowsLoadingText: string;
   /** Where the row's text stands; a closed confirm dialog may hold it too. */
   rowSelector: string;
   searchLabel: string;
@@ -102,6 +104,7 @@ const PAGES: CheckedPage[] = [
       updated_at: "2026-01-01T00:00:00Z",
     },
     rowText: "dev-a",
+    rowsLoadingText: "Loading devices...",
     rowSelector: "td *",
     searchLabel: "Search devices",
     selectAllLabel: "Select all devices on this page",
@@ -139,6 +142,7 @@ const PAGES: CheckedPage[] = [
       purpose: "purpose one",
     },
     rowText: "purpose one",
+    rowsLoadingText: "Loading reservations...",
     rowSelector: "td span",
     searchLabel: "Search reservations",
     selectAllLabel: "Select all reservations on this page",
@@ -255,6 +259,8 @@ const isLoadingRows = (status: HTMLElement) =>
 const row = (page: CheckedPage) => screen.queryByText(page.rowText, { selector: page.rowSelector });
 const selectAll = (page: CheckedPage) =>
   screen.queryByRole("checkbox", { name: page.selectAllLabel }) as HTMLInputElement | null;
+/** The box the previous view's rows stand in, dimmed and busy while they are out of date. */
+const rowsBox = (page: CheckedPage) => row(page)?.closest("[aria-busy]");
 const bulk = (page: CheckedPage) => screen.queryByRole("button", { name: page.bulkAction });
 const retryButton = (page: CheckedPage) =>
   panel().getByRole("button", { name: `Retry loading ${page.what}` });
@@ -453,7 +459,7 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
     expect(panel().getByRole("alert")).toBe(alert);
   });
 
-  // The rows on screen answer the filters shown, or the page says it is loading.
+  // The rows on screen answer the filters applied, or the page says it is loading.
   describe("rows and the bulk selection", () => {
     /** The page as it stands when the preferences arrive after its first, unfiltered rows. */
     async function openThenLoadPreferences() {
@@ -509,17 +515,94 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
       expect(String(served.rows[1])).not.toBe(String(served.rows[0]));
       expect(served.rows[1].has(page.field)).toBe(false);
 
-      expect(row(page)?.closest("[aria-busy]")).toHaveAttribute("aria-busy", "true");
+      expect(rowsBox(page)).toHaveAttribute("aria-busy", "true");
+      expect(rowsBox(page)).toHaveClass("opacity-50");
       const boxes = within(screen.getByRole("table")).getAllByRole("checkbox");
       expect(boxes).toHaveLength(2);
-      for (const box of boxes) expect(box).toBeDisabled();
+      for (const box of boxes) {
+        expect(box).toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(box);
+        expect(box).not.toBeChecked();
+      }
       expect(bulk(page)).not.toBeInTheDocument();
 
       await act(async () => served.list.releaseRows());
-      await waitFor(() => expect(selectAll(page)).toBeEnabled());
-      expect(row(page)?.closest("[aria-busy]")).toHaveAttribute("aria-busy", "false");
+      await waitFor(() => expect(selectAll(page)).not.toHaveAttribute("aria-disabled"));
+      expect(rowsBox(page)).toHaveAttribute("aria-busy", "false");
+      expect(rowsBox(page)).not.toHaveClass("opacity-50");
       expect(selectAll(page)).not.toBeChecked();
       expect(panel().getByRole("alert")).toHaveTextContent(page.notApplied);
+    });
+
+    /** Opens the page with its list loaded and its row on screen. */
+    async function openLoaded() {
+      const served = serve(page, "loaded");
+      open(page);
+      await screen.findByText(page.rowText, { selector: page.rowSelector });
+      return served;
+    }
+
+    it.each([
+      ["select-all", 0],
+      ["row", 1],
+    ])("while a changed filter's rows load, a status says so and a focused %s box keeps the focus", async (_box, index) => {
+      const served = await openLoaded();
+      expect(screen.queryByText(page.rowsLoadingText)).not.toBeInTheDocument();
+      const box = within(screen.getByRole("table")).getAllByRole("checkbox")[index];
+      box.focus();
+      served.list.rowsHeld = true;
+      pick(page.others[1][0], page.others[1][1]);
+      await waitFor(() => expect(rowsBox(page)).toHaveAttribute("aria-busy", "true"));
+      expect(document.activeElement).toBe(box);
+      // A browser takes the focus from a disabled box; jsdom does not.
+      expect(box).toBeEnabled();
+      const status = screen.getByText(page.rowsLoadingText);
+      expect(status.closest('[role="status"]')).not.toBeNull();
+      // Outside the busy rows, whose changes assistive technology may hold back.
+      expect(status.closest("[aria-busy]")).toBeNull();
+      expect(status).toHaveClass("sr-only");
+
+      await act(async () => served.list.releaseRows());
+      await waitFor(() => expect(screen.queryByText(page.rowsLoadingText)).not.toBeInTheDocument());
+      expect(document.activeElement).toBe(box);
+    });
+
+    it("a background read of the same view dims nothing and keeps the selection", async () => {
+      const served = await openLoaded();
+      fireEvent.click(selectAll(page)!);
+      served.list.rowsHeld = true;
+      const before = served.rows.length;
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await waitFor(() => expect(served.rows).toHaveLength(before + 1));
+      expect(String(served.rows.at(-1))).toBe(String(served.rows[0]));
+      expect(rowsBox(page)).toHaveAttribute("aria-busy", "false");
+      expect(rowsBox(page)).not.toHaveClass("opacity-50");
+      for (const box of within(screen.getByRole("table")).getAllByRole("checkbox")) {
+        expect(box).toBeEnabled();
+        expect(box).not.toHaveAttribute("aria-disabled");
+        expect(box).toBeChecked();
+      }
+      expect(bulk(page)).toBeInTheDocument();
+      expect(screen.queryByText(page.rowsLoadingText)).not.toBeInTheDocument();
+      await act(async () => served.list.releaseRows());
+    });
+
+    it("an empty previous view says it is loading, undimmed, not that nothing matches", async () => {
+      const served = await openLoaded();
+      pick(page.others[0][0], page.others[0][1]);
+      await screen.findByText(/match the current filters/);
+      served.list.rowsHeld = true;
+      pick(page.others[1][0], page.others[1][1]);
+      const loading = await screen.findByText(page.rowsLoadingText);
+      expect(loading.closest('[role="status"]')).not.toBeNull();
+      expect(loading.closest(".opacity-50")).toBeNull();
+      expect(loading.closest('[aria-busy="true"]')).toBeNull();
+      expect(loading).not.toHaveClass("sr-only");
+      expect(screen.queryByText(/match the current filters/)).not.toBeInTheDocument();
+      await act(async () => served.list.releaseRows());
     });
   });
 
