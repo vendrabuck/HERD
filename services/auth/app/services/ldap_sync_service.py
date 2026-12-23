@@ -37,6 +37,9 @@ Postgres, a session-scoped advisory lock so scaled-out auth replicas cannot
 execute concurrent directory-wide writes. The advisory key is the single
 constant below; changing it would let two builds sync concurrently across a
 rolling deploy, so it is part of the cross-replica contract, not a tunable.
+Postgres drops that lock when its connection is lost, so a run asks whether it
+still holds it before each mapping, before the sweep, and before the sweep's
+writes, and stops there when it does not (_ensure_lock_held, issue #2193).
 
 _run_deactivation_sweep runs after the mapping loop, gated on its own
 settings.ldap_sync_deactivation_enabled: proves presence via ONE paged
@@ -883,9 +886,15 @@ async def _run_deactivation_sweep(
     unread_member_ids (IAM-SWEEP-11): the LDAP members of the mapped groups
     this run could not read; their deactivation is held back
     (_hold_unread_groups). Reactivations are unaffected.
+
+    Raises SyncLockLost, with no account changed, when the run no longer holds
+    its lock at the start or, after the directory reads, right before the flips
+    (IAM-SERIAL-5). A disabled sweep and one with nothing to flip write nothing,
+    so they do not ask.
     """
     if not settings.ldap_sync_deactivation_enabled:
         return
+    await _ensure_lock_held("sweep")
 
     try:
         present = await ldap_service.present_emails(run_holder=run_holder)
@@ -958,10 +967,13 @@ async def _run_deactivation_sweep(
     # in the tally only AFTER the commit succeeds and only when the
     # database reports the row actually changed: a failed commit must
     # never leave an audit row claiming flips that were rolled back.
+    if aborted:
+        to_deactivate = []
+    if to_deactivate or to_reactivate:
+        # The enumeration above can take minutes, long enough to lose the lock.
+        await _ensure_lock_held("sweep_writes")
     applied_deactivated, applied_reactivated = await _apply_sweep_flips(
-        db,
-        to_deactivate=[] if aborted else to_deactivate,
-        to_reactivate=to_reactivate,
+        db, to_deactivate=to_deactivate, to_reactivate=to_reactivate
     )
     for user_id, email in applied_deactivated:
         tally.record_deactivated(user_id, email)
@@ -1151,6 +1163,10 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
     takes precedence over "aborted" too, since it means something broke
     after the sweep already ran).
 
+    A run that finds its lock gone (SyncLockLost, IAM-SERIAL-5) stops there and
+    ends "failed" with the fixed LOCK_LOST_ERROR, also over a tripped breaker.
+    What it did before stays, and stays counted.
+
     A task cancellation (asyncio.CancelledError, e.g. the phase 5 interval
     loop's task being cancelled mid-tick during service shutdown) is the one
     exception to "not re-raised": CancelledError is a BaseException, not an
@@ -1226,6 +1242,7 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         # round-3 item 2).
         async with ldap_service.run_connection() as run_holder:
             for mapping_id, group_dn, herd_group_id, directory_name in mappings:
+                await _ensure_lock_held("mapping")
                 desired_ids = await _reconcile_mapping(
                     db,
                     mapping_id=mapping_id,
@@ -1264,6 +1281,18 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         error = "cancelled during service shutdown"
         pending_cancel = exc
         raise
+    except SyncLockLost as exc:
+        await db.rollback()
+        error = LOCK_LOST_ERROR
+        logger.warning(
+            "LDAP sync run lost its lock; it stops before its next write",
+            extra={
+                "action": "ldap_sync_run_lock_lost",
+                "run_id": str(run_id),
+                "step": exc.step,
+                "error_class": exc.error_class,
+            },
+        )
     except Exception as exc:
         await db.rollback()
         error = str(exc)
@@ -1484,7 +1513,23 @@ async def _reap_stale_running_runs_on_own_session() -> int:
 # docstring, issue #513 item 5).
 _ADVISORY_LOCK_KEY = "herd_ldap_group_sync"
 
+# The bound on one "do I still hold it" read (_SyncSlot.ensure_held), the value of
+# execution's WIRING_PASS_HELD_READ_DEADLINE_SECONDS: a read with no answer within it
+# counts as a lost lock, so a run whose database stopped answering stops.
+LOCK_HELD_READ_DEADLINE_SECONDS = 5
+
+# The run row's error when the run stopped because its lock was gone (IAM-SERIAL-5).
+# The LDAP Sync page shows it as it is, so no exception text is ever added.
+LOCK_LOST_ERROR = (
+    "stopped early: the run lost its database lock; changes already made are kept, "
+    "and the next run does the rest"
+)
+
 _sync_lock = asyncio.Lock()
+# The slot this process holds: set and cleared together with _sync_lock, so there is
+# at most one. execute_run asks it through _ensure_lock_held, which no caller of
+# execute_run can forget to pass on.
+_current_slot: "_SyncSlot | None" = None
 # Strong references so a scheduled run is never garbage-collected mid-flight.
 _background_tasks: set[asyncio.Task] = set()
 
@@ -1498,6 +1543,26 @@ class SyncBusyError(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"LDAP sync busy: {reason}")
+
+
+class SyncLockLost(Exception):
+    """The run's advisory lock is no longer held (issue #2193): its connection was
+    lost and Postgres freed the lock with it, so another replica can start a run.
+    .step is what the run was about to do ("mapping", "sweep", "sweep_writes");
+    .error_class is the class name of what the read raised, None when it answered
+    that the lock is not held."""
+
+    def __init__(self, step: str, error_class: str | None = None) -> None:
+        self.step = step
+        self.error_class = error_class
+        super().__init__(step)
+
+
+async def _ensure_lock_held(step: str) -> None:
+    """Raise SyncLockLost unless the run still holds its lock. Asks nothing when no
+    slot is held (execute_run called on its own, as some unit tests do)."""
+    if _current_slot is not None:
+        await _current_slot.ensure_held(step)
 
 
 class _SyncSlot:
@@ -1526,6 +1591,7 @@ class _SyncSlot:
         self._handed_off = False
 
     async def __aenter__(self) -> "_SyncSlot":
+        global _current_slot
         if _sync_lock.locked():
             raise SyncBusyError("in_process")
         # No await sits between the locked() check and this acquire, and an
@@ -1565,10 +1631,30 @@ class _SyncSlot:
             # cancellation) still owns the asyncio lock.
             _sync_lock.release()
             raise
+        _current_slot = self
         return self
 
     def hand_off(self) -> None:
         self._handed_off = True
+
+    async def ensure_held(self, step: str) -> None:
+        """Raise SyncLockLost unless the lock connection's backend still holds the
+        advisory lock, judged as execution's WiringPassSlot.ensure_held judges it
+        (WIRE-LAG-4): a read that raises counts as lost, and so does one with no
+        answer within LOCK_HELD_READ_DEADLINE_SECONDS. A cancellation from outside
+        passes through unchanged: asyncio.timeout turns only its own deadline's
+        cancellation into TimeoutError. No SQL without a lock connection (a
+        database that is not Postgres)."""
+        if self.lock_conn is None:
+            return
+        error_class = None
+        try:
+            async with asyncio.timeout(LOCK_HELD_READ_DEADLINE_SECONDS):
+                held = await advisory_lock.session_lock_held(self.lock_conn, _ADVISORY_LOCK_KEY)
+        except Exception as exc:
+            held, error_class = False, type(exc).__name__
+        if not held:
+            raise SyncLockLost(step, error_class)
 
     async def release(self) -> None:
         """Release the advisory lock (on the SAME connection that acquired it;
@@ -1586,6 +1672,7 @@ class _SyncSlot:
         always happens in the outermost finally, regardless of how this method
         exits.
         """
+        global _current_slot
         lock_conn, self.lock_conn = self.lock_conn, None
         unlocked = False
         try:
@@ -1607,6 +1694,7 @@ class _SyncSlot:
             if not isinstance(exc, Exception):
                 raise
         finally:
+            _current_slot = None
             _sync_lock.release()
 
     async def __aexit__(self, exc_type, exc, tb) -> None:

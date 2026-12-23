@@ -6,21 +6,30 @@ by an object that says it is Postgres and refuses `connect()`, and
 `advisory_lock.dedicated_connection` by a fake that records whether the connection is
 open and how its block ended. What Postgres makes of it is
 test_ldap_sync_service_live_pg.py's subject.
+
+The second half is the run that asks whether it still holds the lock (issue #2193,
+IAM-SERIAL-5): the real run_sync over a fake directory (_sync_directory.py), with the
+read answered by the fake lock.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import types
 from unittest.mock import AsyncMock
 
 import pytest
 from app import database
+from app.config import settings
+from app.models.ldap_sync_run import LdapSyncRun
 from app.services import ldap_sync_service
 from herd_common import advisory_lock
+from sqlalchemy import select
 
 from tests._harness import TestSessionLocal
+from tests._sync_directory import SyncDirectory
 
 
 class _PooledConnectRefused:
@@ -40,6 +49,7 @@ class _FakeLock:
         self.acquired = True
         self.unlock_error: BaseException | None = None
         self.close_error: BaseException | None = None
+        self.held = AsyncMock(return_value=True)
         self.open = False
         self.conn = types.SimpleNamespace(commit=AsyncMock())
         monkeypatch.setattr(database, "engine", self.engine)
@@ -47,6 +57,7 @@ class _FakeLock:
         monkeypatch.setattr(advisory_lock, "dedicated_connection", self.dedicated_connection)
         monkeypatch.setattr(advisory_lock, "session_try_lock", self.session_try_lock)
         monkeypatch.setattr(advisory_lock, "session_unlock", self.session_unlock)
+        monkeypatch.setattr(advisory_lock, "session_lock_held", self.held)
 
     @contextlib.asynccontextmanager
     async def dedicated_connection(self, engine):
@@ -211,3 +222,263 @@ async def test_a_failed_close_is_logged_as_the_close_and_not_as_the_unlock(lock,
     assert lock.events == ["try-lock", "unlock", f"close failed: {type(error).__name__}"]
     assert _actions(caplog) == ["ldap_sync_lock_connection_close_failed"]
     assert not ldap_sync_service._sync_lock.locked()
+
+
+# ---------------------------------------------------------------------------
+# A run asks whether it still holds the lock (issue #2193, IAM-SERIAL-5).
+# ---------------------------------------------------------------------------
+
+LOST_TEXT = (
+    "stopped early: the run lost its database lock; changes already made are kept, "
+    "and the next run does the rest"
+)
+SECRET = "password=hunter2 at 10.0.0.9"
+
+
+class _Timeline:
+    """What a run did, in order: "ask" for each held read, and each directory call.
+    The ask at index `lose_at` is answered by `answer`."""
+
+    def __init__(self, lock: _FakeLock, directory: SyncDirectory) -> None:
+        self.events: list[str] = []
+        self.lose_at: int | None = None
+        self.answer = None
+        directory.during = self._directory_call
+        lock.held.side_effect = self._held
+
+    async def _directory_call(self, name: str) -> None:
+        self.events.append(name)
+
+    async def _held(self, conn, key) -> bool:
+        assert key == "herd_ldap_group_sync"
+        position = self.events.count("ask")
+        self.events.append("ask")
+        if position == self.lose_at:
+            return await self.answer()
+        return True
+
+
+@pytest.fixture
+def directory(lock, monkeypatch):
+    return SyncDirectory(monkeypatch, TestSessionLocal)
+
+
+@pytest.fixture
+def timeline(lock, directory):
+    return _Timeline(lock, directory)
+
+
+async def _run() -> LdapSyncRun:
+    async with TestSessionLocal() as db:
+        run = await ldap_sync_service.run_sync(db)
+    async with TestSessionLocal() as db:
+        stored = (await db.execute(select(LdapSyncRun))).scalars().all()
+    assert [row.id for row in stored] == [run.id]
+    return stored[0]
+
+
+def _run_log(caplog, action: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "action", None) == action]
+
+
+@pytest.mark.parametrize("mapped", [0, 1, 3])
+async def test_a_run_asks_before_each_mapping_before_the_sweep_and_before_its_writes(
+    lock, directory, timeline, mapped
+):
+    await directory.seed(mapped)
+    run = await _run()
+    each_mapping = [event for i in range(mapped) for event in ("ask", f"group{i}")]
+    assert timeline.events == [*each_mapping, "ask", "listing", "ask"]
+    assert all(call.args[0] is lock.conn for call in lock.held.await_args_list)
+    assert (run.status, run.error, run.members_added) == ("success", None, mapped)
+    await directory.assert_rows(synced=mapped, swept=True)
+
+
+async def test_a_run_with_the_sweep_off_asks_before_each_mapping_only(
+    directory, timeline, monkeypatch
+):
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False)
+    await directory.seed(2)
+    run = await _run()
+    assert timeline.events == ["ask", "group0", "ask", "group1"]
+    assert run.status == "success"
+    await directory.assert_rows(synced=2, swept=False)
+
+
+async def test_a_sweep_with_nothing_to_write_does_not_ask_a_second_time(directory, timeline):
+    await directory.seed(1)
+    async with TestSessionLocal() as db:
+        await ldap_sync_service.run_sync(db)
+    timeline.events.clear()
+    async with TestSessionLocal() as db:
+        run = await ldap_sync_service.run_sync(db)
+    assert timeline.events == ["ask", "group0", "ask", "listing"]
+    assert (run.status, run.users_deactivated, run.users_reactivated) == ("success", 0, 0)
+
+
+async def _not_held() -> bool:
+    return False
+
+
+async def _raises() -> bool:
+    raise ConnectionError(SECRET)
+
+
+async def _never_answers() -> bool:
+    await asyncio.Event().wait()
+    raise AssertionError("unreachable")
+
+
+LOSSES = pytest.mark.parametrize(
+    ("answer", "error_class"),
+    [(_not_held, None), (_raises, "ConnectionError"), (_never_answers, "TimeoutError")],
+    ids=["not-held", "raises", "never-answers"],
+)
+
+
+@LOSSES
+@pytest.mark.parametrize(
+    ("lose_at", "step", "synced", "calls"),
+    [
+        (0, "mapping", 0, []),
+        (1, "mapping", 1, ["group0"]),
+        (2, "sweep", 2, ["group0", "group1"]),
+        (3, "sweep_writes", 2, ["group0", "group1", "listing"]),
+    ],
+    ids=["first-mapping", "second-mapping", "sweep", "sweep-writes"],
+)
+async def test_a_run_that_lost_its_lock_stops_before_its_next_write(
+    lock,
+    directory,
+    timeline,
+    monkeypatch,
+    caplog,
+    answer,
+    error_class,
+    lose_at,
+    step,
+    synced,
+    calls,
+):
+    """The outer timeout only stops a hang: without the bound the read never ends."""
+    assert ldap_sync_service.LOCK_HELD_READ_DEADLINE_SECONDS == 5
+    if answer is _never_answers:
+        monkeypatch.setattr(ldap_sync_service, "LOCK_HELD_READ_DEADLINE_SECONDS", 0.05)
+    await directory.seed(2)
+    timeline.lose_at, timeline.answer = lose_at, answer
+    with caplog.at_level(logging.INFO, logger=ldap_sync_service.__name__):
+        async with asyncio.timeout(30):
+            run = await _run()
+
+    assert timeline.events[-1] == "ask" and directory.calls == calls
+    await directory.assert_rows(synced=synced, swept=False)
+    assert (run.status, run.error) == ("failed", LOST_TEXT)
+    assert run.finished_at is not None
+    assert (run.members_added, run.users_deactivated, run.users_reactivated) == (synced, 0, 0)
+    assert run.detail == {}
+    (record,) = _run_log(caplog, "ldap_sync_run_lock_lost")
+    assert (record.levelname, record.run_id, record.step, record.error_class) == (
+        "WARNING",
+        str(run.id),
+        step,
+        error_class,
+    )
+    assert record.exc_info is None
+    assert _run_log(caplog, "ldap_sync_run_failed") == []
+    assert "hunter2" not in caplog.text
+    assert lock.events == ["try-lock", "unlock", "closed"]
+    assert not ldap_sync_service._sync_lock.locked()
+
+
+async def test_a_lost_lock_outranks_a_tripped_breaker(directory, timeline, monkeypatch):
+    """The breaker still lets reactivations through, so there is a write to stop."""
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_max_percent", 0)
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_min_count", 0)
+    await directory.seed(0)
+    timeline.lose_at, timeline.answer = 1, _not_held
+    run = await _run()
+    assert timeline.events == ["ask", "listing", "ask"]
+    assert (run.status, run.error) == ("failed", LOST_TEXT)
+    assert [note["reason"] for note in run.detail["sweep"]] == ["breaker_tripped"]
+    await directory.assert_rows(synced=0, swept=False)
+
+
+async def test_sync_now_stops_the_same_way_and_the_next_run_does_the_rest(
+    lock, directory, timeline
+):
+    await directory.seed(2)
+    timeline.lose_at, timeline.answer = 1, _raises
+    first = await ldap_sync_service.start_background_run("manual")
+    await _drain()
+    await directory.assert_rows(synced=1, swept=False)
+    second = await ldap_sync_service.start_background_run("manual")
+    await _drain()
+    await directory.assert_rows(synced=2, swept=True)
+    async with TestSessionLocal() as db:
+        rows = {run.id: run for run in (await db.execute(select(LdapSyncRun))).scalars()}
+    assert (rows[first].status, rows[first].error) == ("failed", LOST_TEXT)
+    assert (rows[second].status, rows[second].error) == ("success", None)
+
+
+async def test_a_slow_read_that_answers_within_the_bound_does_not_stop_the_run(directory, timeline):
+    async def slow() -> bool:
+        await asyncio.sleep(0.1)
+        return True
+
+    await directory.seed(2)
+    timeline.lose_at, timeline.answer = 1, slow
+    run = await _run()
+    assert (run.status, run.error) == ("success", None)
+    await directory.assert_rows(synced=2, swept=True)
+
+
+async def test_a_cancellation_during_the_held_read_stays_a_cancellation(
+    lock, directory, timeline, caplog
+):
+    asking = asyncio.Event()
+
+    async def wait_forever() -> bool:
+        asking.set()
+        return await _never_answers()
+
+    await directory.seed(2)
+    timeline.lose_at, timeline.answer = 1, wait_forever
+    task = asyncio.create_task(_run())
+    async with asyncio.timeout(30):
+        await asking.wait()
+    task.cancel()
+    await asyncio.wait({task}, timeout=30)
+    assert task.cancelled()
+    async with TestSessionLocal() as db:
+        (run,) = (await db.execute(select(LdapSyncRun))).scalars()
+    assert (run.status, run.error) == ("failed", "cancelled during service shutdown")
+    assert run.members_added == 1
+    assert _run_log(caplog, "ldap_sync_run_lock_lost") == []
+    assert lock.events == ["try-lock", "unlock", "closed"]
+    assert not ldap_sync_service._sync_lock.locked()
+
+
+async def test_a_run_without_a_lock_connection_asks_nothing(lock, directory, monkeypatch):
+    """SQLite: the slot has only its in-process half, which cannot be lost."""
+    sqlite = types.SimpleNamespace(dialect=types.SimpleNamespace(name="sqlite"))
+    monkeypatch.setattr(database, "engine", sqlite)
+    lock.held.return_value = False
+    await directory.seed(2)
+    run = await _run()
+    assert (run.status, run.error) == ("success", None)
+    await directory.assert_rows(synced=2, swept=True)
+    lock.held.assert_not_awaited()
+    assert lock.events == []
+
+
+async def test_the_slot_a_run_asks_is_cleared_with_the_in_process_lock(lock):
+    """So a later execute_run outside any slot does not ask a slot that is gone."""
+    assert ldap_sync_service._current_slot is None
+    async with ldap_sync_service._SyncSlot() as slot:
+        assert ldap_sync_service._current_slot is slot
+        with pytest.raises(ldap_sync_service.SyncBusyError):
+            async with ldap_sync_service._SyncSlot():
+                pytest.fail("the slot is held here")
+        assert ldap_sync_service._current_slot is slot, "a refused slot replaces nothing"
+        lock.unlock_error = RuntimeError("connection is closed")
+    assert ldap_sync_service._current_slot is None

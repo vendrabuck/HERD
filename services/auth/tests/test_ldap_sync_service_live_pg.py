@@ -1,6 +1,7 @@
 """Real-Postgres coverage for the LDAP sync's run slot (_SyncSlot): the
-cross-replica advisory lock (ADR 0011 phase 3/5, issue #572) and the connection
-it is held on (issue #2175).
+cross-replica advisory lock (ADR 0011 phase 3/5, issue #572), the connection
+it is held on (issue #2175), and the run that stops when that connection is lost
+(issue #2193).
 
 The other _SyncSlot tests run on an in-memory SQLite engine, where
 herd_common.advisory_lock.is_postgres_dialect skips the whole Postgres block of
@@ -26,7 +27,11 @@ Two parts:
   does), build auth's tables there, and drop it. The reap is an UPDATE over the
   whole runs table and the counts below are over every session and advisory lock
   of the database, so neither may meet anyone else's. No directory is contacted:
-  the database has no group mapping and the deactivation sweep is off.
+  the database has no group mapping and the deactivation sweep is off, or, in the
+  tests of a lost lock, a fake directory answers (_sync_directory.py).
+
+A lock is lost by ending its backend, whose pid is read first, as the one holder
+of an advisory lock in the test's own database, and then ended by that number.
 
 No sleep decides an outcome. The service engine's pool timeout is short, so a
 run that needs a second pooled connection fails in seconds, not in 30.
@@ -57,6 +62,8 @@ from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import event, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._sync_directory import SyncDirectory
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -518,17 +525,25 @@ async def test_a_task_cancelled_before_the_loop_runs_it_again_releases_the_slot(
 
 class _Phase:
     """Where in the slot's life the code is: "opening" (the lock's connection and the
-    try-lock), "held", "unlocking", or "closing" (the connection, after the unlock)."""
+    try-lock), "held", "asking" (whether it is still held), "unlocking", or "closing"
+    (the connection, after the unlock)."""
 
     def __init__(self, monkeypatch) -> None:
         self.now = "opening"
         try_lock, unlock = advisory_lock.session_try_lock, advisory_lock.session_unlock
+        held = advisory_lock.session_lock_held
 
         async def session_try_lock(conn, key):
             self.now = "opening"
             acquired = await try_lock(conn, key)
             self.now = "held"
             return acquired
+
+        async def session_lock_held(conn, key):
+            self.now = "asking"
+            answer = await held(conn, key)
+            self.now = "held"
+            return answer
 
         async def session_unlock(conn, key):
             self.now = "unlocking"
@@ -537,6 +552,7 @@ class _Phase:
 
         monkeypatch.setattr(advisory_lock, "session_try_lock", session_try_lock)
         monkeypatch.setattr(advisory_lock, "session_unlock", session_unlock)
+        monkeypatch.setattr(advisory_lock, "session_lock_held", session_lock_held)
 
 
 async def _cancelled_at(coro, position: int, suspensions: list[str], phase: _Phase):
@@ -684,22 +700,249 @@ async def test_another_replica_stays_out_while_a_run_holds_the_lock(
         await other.engine.dispose()
 
 
-async def test_a_lock_connection_lost_mid_run_lets_the_run_finish_and_the_slot_go(
-    replica, observer, monkeypatch, caplog
+# ---------------------------------------------------------------------------
+# A run whose lock is lost stops before its next write (issue #2193, IAM-SERIAL-5).
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def directory(replica, monkeypatch):
+    return SyncDirectory(monkeypatch, replica.sessions)
+
+
+async def _lose_the_lock(observer) -> None:
+    (lock_pid,) = await observer.lock_pids()
+    await observer.terminate(lock_pid)
+    assert await observer.lock_pids() == set(), "another replica can start here"
+
+
+def _after_the_first_mapping(monkeypatch, then) -> None:
+    """Await `then()` once, between the first mapping's last write and what follows."""
+    real = ldap_sync_service._reconcile_mapping
+    finished = []
+
+    async def wrapped(*args, **kwargs):
+        credited = await real(*args, **kwargs)
+        finished.append(kwargs["group_dn"])
+        if len(finished) == 1:
+            await then()
+        return credited
+
+    monkeypatch.setattr(ldap_sync_service, "_reconcile_mapping", wrapped)
+
+
+def _logged(caplog, action: str) -> list:
+    return [r for r in caplog.records if getattr(r, "action", "") == action]
+
+
+@PATHS
+async def test_a_run_whose_lock_backend_ends_between_two_mappings_stops_there(
+    path, replica, observer, directory, monkeypatch, caplog
 ):
-    """What a dropped lock connection does today (nothing checks for it): Postgres
-    frees the lock at once, the run goes on to its end, and the release logs the
-    failed unlock and frees the in-process lock."""
-    after_the_loss = []
+    """The second mapping and the sweep write nothing, the row says why, nothing is
+    left of the lock, and the next run starts and does the rest."""
+    corpse = await _seed_corpse(replica)
+    await directory.seed(2)
+    _after_the_first_mapping(monkeypatch, lambda: _lose_the_lock(observer))
 
-    async def lose_the_lock(_db):
-        (lock_pid,) = await observer.lock_pids()
-        await observer.terminate(lock_pid)
-        after_the_loss.append(await observer.lock_pids())
-
-    _around_execute_run(monkeypatch, lose_the_lock)
-    await _run_directly(replica)
-    assert after_the_loss == [set()], "another replica could start here"
-    assert [status for _, status, _ in (await _runs(replica)).values()] == ["success"]
-    assert "ldap_sync_advisory_unlock_failed" in [getattr(r, "action", "") for r in caplog.records]
+    await path(replica)
+    assert directory.calls == ["group0"]
+    await directory.assert_rows(synced=1, swept=False)
+    runs = await _runs(replica)
+    assert runs.pop(corpse) == ("interval", "failed", ldap_sync_service.STALE_RUN_ERROR)
+    ((stopped, row),) = runs.items()
+    assert row == ("manual", "failed", ldap_sync_service.LOCK_LOST_ERROR)
+    async with replica.sessions() as session:
+        run = await session.get(LdapSyncRun, stopped)
+    assert (run.members_added, run.users_deactivated, run.users_reactivated) == (1, 0, 0)
+    assert run.finished_at is not None
+    (record,) = _logged(caplog, "ldap_sync_run_lock_lost")
+    assert (record.run_id, record.step) == (str(stopped), "mapping")
+    assert record.error_class, "the read raised: its backend was gone"
     await observer.assert_nothing_left(replica)
+
+    await path(replica)
+    await directory.assert_rows(synced=2, swept=True)
+    runs = await _runs(replica)
+    assert runs.pop(stopped) == row and runs.pop(corpse)
+    assert list(runs.values()) == [("manual", "success", None)]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_an_admin_reads_why_a_run_that_lost_its_lock_stopped(
+    replica, observer, directory, monkeypatch
+):
+    """Sync-now and the run read, through the routes the LDAP Sync page calls."""
+    admin_id = uuid.uuid4()
+    async with replica.sessions() as session:
+        session.add(
+            User(
+                id=admin_id, email="a@test.com", username="a", role=Role.SUPERADMIN, is_active=True
+            )
+        )
+        await session.commit()
+
+    async def request_session():
+        async with replica.sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, request_session)
+    await directory.seed(2)
+    _after_the_first_mapping(monkeypatch, lambda: _lose_the_lock(observer))
+    token = create_access_token({"sub": str(admin_id), "role": "superadmin"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as client:
+        started = await client.post("/admin/ldap-sync/run")
+        assert started.status_code == 202, started.text
+        await _drain_background()
+        run = (await client.get(f"/admin/ldap-sync/runs/{started.json()['run_id']}")).json()
+    assert (run["status"], run["error"], run["members_added"], run["detail"]) == (
+        "failed",
+        "stopped early: the run lost its database lock; changes already made are kept, "
+        "and the next run does the rest",
+        1,
+        {},
+    )
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_run_that_lost_its_lock_writes_nothing_beside_another_replicas_run(
+    own_database, replica, observer, directory, monkeypatch
+):
+    """What the lost lock lets happen: another replica runs to its end between two
+    mappings of the first run, which then stops."""
+    other = _Replica(own_database[1])
+    await directory.seed(2)
+
+    async def another_replica_runs() -> None:
+        await _lose_the_lock(observer)
+        with pytest.MonkeyPatch.context() as patched:
+            other.become_this_process(patched)
+            patched.setattr(ldap_sync_service, "_sync_lock", asyncio.Lock())
+            patched.setattr(ldap_sync_service, "_current_slot", None)
+            await _run_directly(other)
+        directory.calls.append("the other run ended")
+
+    _after_the_first_mapping(monkeypatch, another_replica_runs)
+    try:
+        await _run_directly(replica)
+        other_runs = ["group0", "group1", "listing"]
+        assert directory.calls == ["group0", *other_runs, "the other run ended"]
+        await directory.assert_rows(synced=2, swept=True)
+        runs = (await _runs(replica)).values()
+        assert sorted((status, error) for _, status, error in runs) == [
+            ("failed", ldap_sync_service.LOCK_LOST_ERROR),
+            ("success", None),
+        ]
+        await observer.assert_nothing_left(replica, other)
+    finally:
+        await other.engine.dispose()
+
+
+async def test_a_lock_lost_while_the_directory_is_listed_stops_the_sweeps_writes(
+    replica, observer, directory, caplog
+):
+    async def lose_it_in_the_listing(name):
+        if name == "listing":
+            await _lose_the_lock(observer)
+
+    directory.during = lose_it_in_the_listing
+    await directory.seed(1)
+    await _run_directly(replica)
+    assert directory.calls == ["group0", "listing"]
+    await directory.assert_rows(synced=1, swept=False)
+    ((_, status, error),) = (await _runs(replica)).values()
+    assert (status, error) == ("failed", ldap_sync_service.LOCK_LOST_ERROR)
+    assert [r.step for r in _logged(caplog, "ldap_sync_run_lock_lost")] == ["sweep_writes"]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_lock_lost_in_the_last_mapping_lets_the_run_finish_and_the_slot_go(
+    replica, observer, directory, monkeypatch, caplog
+):
+    """The limit IAM-SERIAL-5 states: a lock lost inside a mapping is noticed before
+    the next step, and with the sweep off there is none. The run ends as it would
+    have, and the release logs the failed unlock and frees the in-process lock."""
+    monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", False)
+
+    async def lose_it_in_the_mapping(_name):
+        await _lose_the_lock(observer)
+
+    directory.during = lose_it_in_the_mapping
+    await directory.seed(1)
+    await _run_directly(replica)
+    await directory.assert_rows(synced=1, swept=False)
+    assert [status for _, status, _ in (await _runs(replica)).values()] == ["success"]
+    assert _logged(caplog, "ldap_sync_advisory_unlock_failed")
+    await observer.assert_nothing_left(replica)
+
+
+def _slow_held_read(monkeypatch, seconds: float) -> None:
+    """The real read, after `seconds` on the server, on the lock's own connection."""
+    real = advisory_lock.session_lock_held
+
+    async def slow(conn, key):
+        await conn.execute(text("SELECT pg_sleep(:seconds)"), {"seconds": seconds})
+        return await real(conn, key)
+
+    monkeypatch.setattr(advisory_lock, "session_lock_held", slow)
+
+
+async def test_a_held_lock_read_slowly_stops_nothing_and_opens_no_transaction(
+    replica, observer, directory, monkeypatch
+):
+    _slow_held_read(monkeypatch, 0.1)
+    states = []
+
+    async def look(_name):
+        (lock_pid,) = await observer.lock_pids()
+        states.append(await observer.state_of(lock_pid))
+
+    directory.during = look
+    await directory.seed(2)
+    await _run_directly(replica)
+    assert states == ["idle"] * 3
+    await directory.assert_rows(synced=2, swept=True)
+    assert list((await _runs(replica)).values()) == [("manual", "success", None)]
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_held_read_the_server_does_not_answer_in_time_stops_the_run(
+    replica, observer, directory, monkeypatch, caplog
+):
+    """The lock is still held here: a read cut off at the bound proves nothing, so the
+    run stops, and its release ends the session and the lock."""
+    monkeypatch.setattr(ldap_sync_service, "LOCK_HELD_READ_DEADLINE_SECONDS", 0.2)
+    _slow_held_read(monkeypatch, 600)
+    await directory.seed(1)
+    async with asyncio.timeout(60):
+        await _run_directly(replica)
+    assert directory.calls == []
+    await directory.assert_rows(synced=0, swept=False)
+    ((_, status, error),) = (await _runs(replica)).values()
+    assert (status, error) == ("failed", ldap_sync_service.LOCK_LOST_ERROR)
+    (record,) = _logged(caplog, "ldap_sync_run_lock_lost")
+    assert (record.step, record.error_class) == ("mapping", "TimeoutError")
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_run_with_a_mapping_cancelled_at_any_await_leaves_nothing(
+    replica, observer, directory, monkeypatch
+):
+    """The reads of the lock's connection between the steps included. One full run
+    first, so that every run after it has nothing to write and the same awaits."""
+    await directory.seed(1)
+    await _run_directly(replica)
+    phase = _Phase(monkeypatch)
+
+    async def run_once(position, suspensions):
+        async with replica.sessions() as db:
+            run = ldap_sync_service.run_sync(db)
+            return await _ends_cancelled(_cancelled_at(run, position, suspensions, phase))
+
+    phases = await _cancel_at_every_await(run_once, observer, replica, phase)
+    assert phases == {"opening", "held", "asking", "unlocking", "closing"}
+    await directory.assert_rows(synced=1, swept=True)
