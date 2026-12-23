@@ -1693,3 +1693,125 @@ async def test_an_instance_device_is_held_by_its_booking_before_its_provision_re
                 headers={"X-Internal-Token": internal_token},
             )
             assert gone.status_code in (204, 404), gone.text
+
+
+async def _utilization(client, **params) -> httpx.Response:
+    now = datetime.now(timezone.utc)
+    path = "/reservations/reports/utilization" + (".csv" if "section" in params else "")
+    resp = await client.get(
+        path,
+        params={
+            "start": (now - timedelta(hours=1)).isoformat(),
+            "end": (now + timedelta(hours=1)).isoformat(),
+            **params,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp
+
+
+async def _calendar_rows(client) -> dict[str, dict]:
+    now = datetime.now(timezone.utc)
+    resp = await client.get(
+        "/reservations/calendar",
+        params={
+            "range_start": (now - timedelta(hours=1)).isoformat(),
+            "range_end": (now + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return {r["id"]: r for r in resp.json()}
+
+
+@pytest.mark.timeout(240)
+async def test_an_ended_reservation_names_its_torn_down_instance_device(
+    admin_client, user_client, gated_dynamic, fresh_devices
+):
+    """Issue #2150 (RES-CREATE-23, RES-VIEW-10, RES-CAL-3, OPS-REPORT-14): a regular
+    user books a physical device plus one instance; the reservation ends and execution
+    deletes the instance device. The owner's reads and the admin's calendar and report
+    still name it. The physical device, renamed meanwhile, keeps in the reservation the
+    name it had when it was booked, while the report shows the name it has now. A user
+    who does not own a reservation is answered no stored name."""
+    first, other = await fresh_devices(2)
+    group = gated_dynamic["device_group_id"]
+    (
+        await admin_client.post(
+            f"/inventory/device-groups/{group}/devices/bulk",
+            json={"device_ids": [first["id"], other["id"]]},
+        )
+    ).raise_for_status()
+    (
+        await admin_client.put(
+            f"/inventory/hypervisors/{gated_dynamic['hypervisor']['id']}",
+            json={"device_group_id": group},
+        )
+    ).raise_for_status()
+
+    reservation = await _reserve_dynamic(user_client, first["id"], gated_dynamic["template"]["id"])
+    rid = reservation["id"]
+    instance_id = admins_id = None
+    try:
+        active = await _poll_reservation_status(user_client, rid, "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        instance_id = _dynamic_device_id(active, first["id"])
+        seen = await user_client.get(f"/inventory/devices/{instance_id}")
+        assert seen.status_code == 200, seen.text
+        instance_name = seen.json()["name"]
+        # While it is live inventory names every device, so nothing stored is answered.
+        assert active["device_names"] == {}
+
+        renamed = f"{first['name']}-renamed"
+        put = await admin_client.put(f"/inventory/devices/{first['id']}", json={"name": renamed})
+        assert put.status_code == 200, put.text
+
+        released = await user_client.put(f"/reservations/{rid}/release")
+        assert released.status_code == 200, released.text
+        assert await _poll_device_gone(admin_client, instance_id), "the instance was not deleted"
+
+        kept = {first["id"]: first["name"], instance_id: instance_name}
+        read = await user_client.get(f"/reservations/{rid}")
+        assert read.json()["device_names"] == kept
+        listed = await user_client.get("/reservations/", params={"id": rid})
+        assert [r["device_names"] for r in listed.json()["items"]] == [kept]
+
+        # The calendar: the admin's row carries the names; the owner's own calendar leaves
+        # the row out, as before, since one of its devices is not visible to them.
+        assert (await _calendar_rows(admin_client))[rid]["device_names"] == kept
+        assert rid not in await _calendar_rows(user_client)
+
+        # The admin's own ended booking of a device the user may see: the user's calendar
+        # shows the row, and no stored name with it.
+        booked = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [other["id"]],
+                "purpose": "deleted device names, another owner",
+                "start_time": datetime.now(timezone.utc).isoformat(),
+                "end_time": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert booked.status_code == 201, booked.text
+        admins_id = booked.json()["id"]
+        done = await admin_client.put(f"/reservations/{admins_id}/release")
+        assert done.status_code == 200, done.text
+        assert done.json()["device_names"] == {other["id"]: other["name"]}
+        assert (await _calendar_rows(user_client))[admins_id]["device_names"] == {}
+
+        # The report: the stored name where inventory has none, the current one where it does.
+        report = (await _utilization(admin_client)).json()
+        for section in ("by_device", "by_device_purpose"):
+            names = {b["device_id"]: b["device_name"] for b in report[section]}
+            assert names[instance_id] == instance_name
+            assert names[first["id"]] == renamed
+        for section in ("device", "device_purpose"):
+            text = (await _utilization(admin_client, section=section)).text
+            header, *rows = [line.split(",") for line in text.splitlines()]
+            assert header[0] == "device_id" and header[-1] == "device_name"
+            names = {row[0]: row[-1] for row in rows}
+            assert names[instance_id] == instance_name
+            assert names[first["id"]] == renamed
+    finally:
+        await _cancel_and_drain(admin_client, rid, instance_id)
+        if admins_id is not None:
+            await admin_client.delete(f"/reservations/{admins_id}")
