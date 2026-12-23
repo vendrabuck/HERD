@@ -32,7 +32,7 @@ interface PreferencesState {
   loaded: boolean;
   /** Why the latest read failed, while none has succeeded; null otherwise. */
   loadFailure: { error: unknown } | null;
-  /** Read the stored preferences once per sign-in. Does nothing once a read
+  /** Read the stored preferences once per account signed in. Does nothing once a read
    * succeeded, and joins a read already out, so any caller may ask again. */
   load: () => Promise<void>;
   /** `whole` says the person chose every field of `filter` (Clear filters), so
@@ -130,8 +130,9 @@ function resetPreLoadWrites() {
   preLoadExtras = {};
 }
 
-// The read in flight, and a count of the sign-ins this store was reset for: an
-// answer to a read begun before a reset belongs to the previous account.
+// The read in flight, and a count of the resets, one for each sign-out or
+// change of the signed-in account (`resetOnSignOut`): an answer to a read begun
+// before a reset belongs to the previous account.
 let readInFlight: Promise<void> | null = null;
 let resets = 0;
 
