@@ -108,10 +108,13 @@ one time.
 6. **Reserve it.** Click **Reserve Topology (2 devices)**. In the **Create
    Reservation** dialog, set **Start time** and **End time**, optionally fill in
    **Purpose**, and click **Create**.
-7. **Watch it go ACTIVE.** The reservation starts `PENDING_PROVISION` and flips
-   to `ACTIVE` within a few seconds once the fork's routing intent is applied.
-   Open the reservation's detail modal and its **Wiring** tab: under **L3 route
-   pins**, the `nos-lab-frr` row reads status `ACTIVE`, "1 route".
+7. **Watch the route go in.** The reservation becomes `ACTIVE` as soon as its
+   devices are held; the wiring is applied after that, so an `ACTIVE` reservation
+   does not yet mean that the route is on the router. Open the reservation's detail
+   modal and its **Wiring** tab: within a few seconds the `nos-lab-frr` row under
+   **L3 route pins** reads status `ACTIVE`, "1 route". A route the router refused
+   leaves that row `FAILED` with the router's own words, and the reservation stays
+   `ACTIVE`.
 8. **Verify on the real box.**
 
    ```bash
@@ -186,8 +189,8 @@ driver's context dict, so the driver's own docstring refers to them as
 | Knob | Effect | Worked example |
 |---|---|---|
 | `mock_fail_actions` | Comma-separated action names that return `success: False` instead of succeeding. Drives the FAILED-row path. | Set `field_data.mock_fail_actions` to `add_to_vlan` on an L2 switch device, then reconcile a fork that wires a port into a VLAN: the membership lands as a FAILED row (`tests/integration/test_l2_reconcile.py`'s `test_l2_failed_add_surfaces_and_manual_retry_recovers`). Clear the field back to an empty string and retry; it converges to ACTIVE. |
-| `mock_raise_actions` | Comma-separated action names that raise an exception instead of returning a result. Drives the transient-NAK path, and on exhaustion, the DLQ. | Set `field_data.mock_raise_actions` to `configure_route` on an L3 switch device before a fork save that provisions a route: the execution consumer NAKs and redelivers instead of recording a clean failure, which is what the DLQ-retention integration tests exercise. |
-| `mock_sleep_ms` | Per-call sleep, in milliseconds, before the driver call returns. Exercises the sandbox's own action timeout. | Set `field_data.mock_sleep_ms` to a value larger than the execution service's configured action timeout on any mock driver's device to prove a slow driver call is killed and reported rather than hanging the consumer. |
+| `mock_raise_actions` | Comma-separated action names that raise an exception instead of returning a result. On a switch the action is tried three times and then lands a FAILED row whose error is `driver raised RuntimeError`, the class name only; the event is not redelivered for it. On `mock_hypervisor` a raising `login` or `create_instance` fails the create, so the event is redelivered and, when its deliveries run out, sent to the DLQ. | Set `field_data.mock_raise_actions` to `connect_ports` on an L1 switch device, then reserve a pair cabled through it: the cross-connect lands as a FAILED row, and cancelling the reservation still drives `disconnect_ports` for that pair (`tests/integration/test_failed_teardown.py`). |
+| `mock_sleep_ms` | Per-call sleep, in milliseconds, before the driver call returns. Exercises the sandbox's own action timeout. | Set `field_data.mock_sleep_ms` to a value larger than the execution service's configured action timeout (`EXECUTION_TIMEOUT_SECONDS`, 30 seconds by default; 10 for `status`) on any mock driver's device to prove a slow driver call is killed and reported rather than hanging the consumer. |
 | `mock_present_vlans` (`mock_l2` only) | Comma-separated VLAN ids, or `*` for every id, that `create_vlan` treats as already on the switch: it answers `created: false` for them and `created: true` for any other id (a dry run answers neither). HERD deletes a VLAN at release only where `create_vlan` answered `created: true` (issue #1769). | Set `field_data.mock_present_vlans` to `*` on one switch of a two-switch chain and leave it empty on the other: cancelling the reservation drives `delete_vlan` only on the switch left empty (`tests/integration/test_vlan_assignment.py`'s `test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on`). |
 
 ### 3.2 How the integration tests use them
@@ -198,12 +201,13 @@ are the reference callers: each uploads its own throwaway copy of `mock_l2` or
 `driver_metadata.json` straight from the `drivers/` directory, so the test always
 exercises the real checked-in package, never a stale copy), creates a template
 whose sections include the knob fields it uses, then a device whose `field_data`
-starts with every knob empty. A test that wants a failure `PATCH`es the device's
-`field_data` to set `mock_fail_actions` (or `mock_raise_actions`) immediately
-before the action it wants to fail, then clears it again afterward so later
-tests in the same session are unaffected. This is why the pattern is PATCH,
-provoke, clear, not a separate device per failure mode: field_data is mutable
-and the driver reads it fresh on every subprocess invocation.
+starts with every knob empty. A test that wants a failure sends the device's
+`field_data` with `mock_fail_actions` set (`PUT /api/inventory/devices/{id}`; the
+`field_data` sent replaces the stored one whole) immediately before the action it
+wants to fail, then clears it again afterward so later tests in the same session are
+unaffected. This is why the pattern is set, provoke, clear, not a separate device per
+failure mode: field_data is mutable and the driver reads it fresh on every subprocess
+invocation.
 
 ## 4. Running the test tiers
 
@@ -211,8 +215,8 @@ and the driver reads it fresh on every subprocess invocation.
 |---|---|---|
 | What it runs | The four dialect suites (`tests/nos_lab/test_nos_lab_live.py`, `test_frr_l3_driver_live.py`, `test_frr_mgmt_driver_live.py`, `test_srl_l2_driver_live.py`): one driver against one lab node over SSH, no HERD stack involved. | The two via-stack suites (`test_frr_l3_via_stack_live.py`, `test_srl_l2_via_stack_live.py`): a real device driven through HERD's reservation, fork, and execution path. |
 | Needs | The lab (`make nos-up`, boots it automatically if not already up); no running HERD stack. | A running HERD stack (`make up`) plus the lab, attached; it runs `make seed-nos` itself. |
-| Credential gotcha | None; these suites talk to the lab nodes directly. | Reads `SUPERADMIN_EMAIL`/`SUPERADMIN_PASSWORD` (or `SEED_EMAIL`/`SEED_PASSWORD`) from the **shell environment**, not from `.env`. A bare `make nos-test-feature` fails all four tests at the precondition with "the stack rejected the seed credentials". Export first: `export SUPERADMIN_EMAIL=$(grep -E '^SUPERADMIN_EMAIL=' .env | cut -d= -f2-)` and the same for `SUPERADMIN_PASSWORD`. |
-| Runtime and output tail (observed) | 28 tests, about 110 seconds. Tail: `======================== 28 passed in 109.41s (0:01:49) ========================` | Not run in this session (would seed the lab devices into the live gate stack); nightly-only per the Makefile's own gating. |
+| Credential gotcha | None; these suites talk to the lab nodes directly. | Reads `SUPERADMIN_EMAIL`/`SUPERADMIN_PASSWORD` (or `SEED_EMAIL`/`SEED_PASSWORD`) from the **shell environment**, not from `.env`. A bare `make nos-test-feature` fails all five tests at the precondition with "the stack rejected the seed credentials". Export first: `export SUPERADMIN_EMAIL=$(grep -E '^SUPERADMIN_EMAIL=' .env | cut -d= -f2-)` and the same for `SUPERADMIN_PASSWORD`. |
+| Size | 34 tests. A run took about 110 seconds when there were 28. | 5 tests. No time is recorded here. |
 | Where it runs in CI | Every pull request, the advisory `nos-dialect` job in `.github/workflows/ci.yml`. Advisory: the ruleset on main requires only `backend`, `frontend`, and `integration`, so a red run does not block the merge button; the merge policy still waits for every check. | `nightly.yml` only, after the seeded e2e pass and before the locust load test (both hold reservations over the same lab devices). |
 | Local gates | `make everything` runs it as its own phase, after the live-LDAP and live OIDC phases. `make master` does not run it. | Neither local gate runs it; it needs a running stack plus the lab together, a heavier local ask than the dialect tier. |
 
