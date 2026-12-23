@@ -12,6 +12,7 @@ Each entry is a few lines and links its issue when one is open.
 
 ## Now
 
+No item is in this group today.
 
 ## Next
 
@@ -19,6 +20,8 @@ Each entry is a few lines and links its issue when one is open.
 - **Audit logging.** A tamper-evident record of who did what in the lab, which answers the README's second founding question (what was done, by whom, on what, for how long). The transactional outbox already emits the lifecycle events a trail would record. It needs an ADR before any build work.
 - **Published images.** Every deployer builds the service images from a clone today. Planned: images published for each release tag, so an install or an upgrade pulls instead of builds. It has no design yet.
 - **Release workflow on the tag.** No workflow runs on a tag today; the release gate (`make everything`) runs by hand on the release commit. Planned: a workflow triggered by a version tag that runs the gate on the tagged commit and then publishes the images and the release.
+
+- **Four named stacks on one host.** Production, development, sandbox, and gate stacks side by side, so that debugging and gate runs never touch the stack that serves users. Extra stacks on their own ports already run (`make stack-up`); the rest is tracked in issue #1748.
 
 ## Later
 
@@ -30,10 +33,15 @@ Security:
 
 Product direction:
 
+- **Equivalent free devices.** A refused booking, extension, or device change says which devices are busy and until when. Planned: it also offers free devices of the same template and says what differs (issue #1947), and an AI commit refused for a conflict offers the same (issue #1948).
+- **Administration landing page.** A page of cards, grouped and shaped by role, in place of the Administration dropdown (issue #2059).
+- **Assistant conversation export.** Export, print, or email a conversation with the reservation assistant (issue #2062).
+- **Operator limits on VLAN numbers.** HERD chooses each reservation's VLAN number from 2 to 4094, and an operator cannot narrow that range. It needs a design (issue #1768).
+- **IPMI driver.** A generic IPMI 2.0 over LAN driver for out-of-band power, chassis, boot device, and event log control of lab devices. It needs a design, since a HERD device has one driver today (issue #1767).
 - **SAML 2.0 single sign-on.** ADR 0016 covers OIDC only and defers SAML to a follow-up. A SAML provider would be a fourth authentication method beside local, LDAP, and OIDC. No issue yet.
 - **Multi-tenancy and team workspaces.** Organizational isolation so independent teams share one instance without seeing each other's resources, building on the shipped group-based access grants. It would add a tenant identifier to every service's schema and has no design yet.
 - **General extension system.** A broader surface for third-party or internal add-ons: custom validators, workflow automations, and integrations beyond device drivers. Webhooks, notification channels, and driver-published schemas have shipped; no first extension point has been chosen.
-- **Trunk ports and link aggregation on a reservation's own ports.** A reservation cannot ask for a port that carries several VLANs with tags, or for several ports joined into one aggregated link (LACP), and no shipped driver configures either. Planned: both, so a reservation can test VLAN tagging and port aggregation. It has no design yet and no issue.
+- **Trunk ports and link aggregation on a reservation's own ports.** A reservation cannot ask for a port that carries several VLANs with tags, or for several ports joined into one aggregated link (LACP), and no shipped driver configures link aggregation. Planned: both, so a reservation can test VLAN tagging and port aggregation. It has no design yet and no issue.
 - **Federated labs.** Connect several HERD instances into one searchable view. Its first dependency does not exist: the `/api/v1` facade serves reservations and webhooks only, with no inventory, calendar, or topology read.
 - **Mobile views.** Dedicated mobile layouts for the topology and reservation flows. Tables scroll horizontally instead of reflowing and the Administration menu is built for hover (it also opens on a tap), so this is a project of its own and not a first issue.
 

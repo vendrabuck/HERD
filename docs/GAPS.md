@@ -3,7 +3,7 @@
 Tracking doc for test coverage not yet implemented. Shipped work lives under
 the usual service test directories; this file is the backlog.
 
-Last audit: 2026-05-04, refreshed 2026-11-13. When you close a gap, delete the
+Last audit: 2026-05-04, refreshed 2026-12-23. When you close a gap, delete the
 entry. When a new one surfaces, add it with a severity tag (CRITICAL, HIGH,
 MEDIUM, LOW) and a concrete target file path.
 
@@ -23,7 +23,7 @@ MEDIUM, LOW) and a concrete target file path.
   folders, so a type declared elsewhere (`OidcExchangeResult` in `frontend/src/lib/sso.ts`),
   an inline anonymous type on a call (the token refresh in `frontend/src/api/client.ts`),
   and a nested inline object (`PurposePreviewRequest.dynamic_requests`) are not compared;
-  request bodies the UI builds inline are not compared at all (33 of the 61 schemas in the
+  request bodies the UI builds inline are not compared at all (33 of the 63 schemas in the
   map's two request-body groups are bodies the UI sends, such as `auth.SetRoleRequest` and
   `cabling.PathfindRequest`); it checks each type against the schema the map names, not
   which type a call uses for which route (the snapshots record no route-to-schema link and
@@ -71,18 +71,23 @@ MEDIUM, LOW) and a concrete target file path.
 
 ## NATS and background workers
 
-- **[MEDIUM] Execution consumer: inventory/cabling 5xx during fetch.** Covered
-  in principle by the existing transient-error NAK test, but no concrete test
-  drives an HTTP 5xx from `_fetch_device` / `_fetch_fork_intended_wires`
-  through to NAK and then DLQ after max-deliver. Target: extend
-  `services/execution/tests/test_nats_consumer.py`.
+- **[LOW] Execution consumer: inventory/cabling 5xx during fetch.** Each half is
+  tested on its own: a 5xx from `_fetch_device` raises `TransientUpstreamError`
+  (`test_fetch_device_raises_on_5xx`), and a transient error is NAKed up to the fourth
+  delivery and dead-lettered at the fifth
+  (`services/execution/tests/test_nats_consumer_delivery_policy.py`). No one test drives
+  an HTTP 5xx from `_fetch_device` or `_fetch_fork_intended_wires` through to the NAK and
+  the DLQ, and no test gives `_fetch_fork_intended_wires` a 5xx.
+  Target: extend `services/execution/tests/test_nats_consumer.py`.
 
 ## AI orchestrator
 
-- **[MEDIUM] committer.py rollback edge cases.** `test_commit.py` covers the
-  canvas-save-fail and reservation-fail rollback paths. Not covered: rollback
-  when the rollback DELETE itself fails (what does the user see?), and
-  rollback when the /execute admin-required path is hit on a partial commit.
+- **[LOW] committer.py: a rollback that fails after a refused step.** What the person is
+  told when the DELETE of the new topology fails is tested for a booking whose answer
+  could not be read (`services/ai-orchestrator/tests/test_commit_peer_answers.py`). After
+  a failed canvas save or a refused booking, the failed DELETE is tested only as a log
+  line (`services/ai-orchestrator/tests/test_committer_error_paths.py`), not through the
+  route.
 - **[LOW] Malformed model output: a proposal missing required keys.**
   `services/ai-orchestrator/app/services/extractor.py` reads uploaded files and
   never sees model output, so it is not where this gap lives. A forced
@@ -91,10 +96,7 @@ MEDIUM, LOW) and a concrete target file path.
   in `generator.py`, which answers 502 `AI returned a response that did not match
   the expected schema`. The only test of that branch,
   `test_generate_schema_violation_never_leaks_offending_input` in `test_generate.py`,
-  sends a wrongly typed `purpose` with every key present; no test omits a key. What
-  `test_ai_client.py` covers on the `ai_client.py` side is an empty content list and
-  a text block that is not JSON (`AI did not return a tool_use block`), both asserted
-  as a bare `AIError` without the message.
+  sends a wrongly typed `purpose` with every key present; no test omits a key.
 - **[LOW] The unconfigured stack.** Every stack that decides a result runs on the AI
   mock (issue #1408), so no stack-level test now proves that compose's default (no
   provider) yields a disabled stack; the unit tests named in AI-PROV-1, AI-PROV-2, and
@@ -114,103 +116,56 @@ to call out as missing: device drop, element attach, AI-proposal edge mapping,
 version-history preview/restore, save-as-template, and pathfind-status reconcile.
 ADR 0014 phase 2 (issue #34) added a fourth, `TopologyEditorPage.L3Routing`,
 covering the Routing panel's editor-level wiring (badge, validation toasts, the
-unsaved-routing-changes warning). `TopologyEditorPage.tsx` itself is now at 96.7% lines.
+unsaved-routing-changes warning). `TopologyEditorPage.tsx` itself was at 98.2% lines at the v0.9.2 gate.
 
-- [HIGH] `frontend/src/pages/ReservationCalendarPage.tsx`: its suite
-  (`ReservationCalendarPage.test.tsx`, issue #1000) pins only the could-not-load
-  state on a 503 and the empty-range message. Calendar rendering, month navigation,
-  and reservation-click handling are still untested.
+Measured frontend coverage at the v0.9.2 release gate is 97.66% lines (96.37% statements, 93.77% branches, 95.45% functions; 9,942 tests, 297 test files).
+Measured backend line coverage at the same gate is 96.9% over the 13 backend suites, with every service at 91.6% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
+That gate passed 45,718 tests in the backend phase (the 13 suites, the repo-root suite, the restarter, and the AI mock), 469 cross-service integration tests, and 466 browser tests on the seeded stack.
 
-Measured frontend coverage at the v0.9.0 release gate is 97.64% lines (96.32% statements, 93.51% branches, 95.41% functions; 9,653 tests, 293 test files).
-Measured backend line coverage at the same gate is 96.9% (38,305 statements, 1,189 missed), with every service at 91.6% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
-Suite sizes the README carried until 2026-12-07, last counted on 2026-11-30: over 22,000 backend unit tests across the 13 backend suites and the repo-root suite, over 3,500 frontend tests, 364 cross-service integration tests, and 373 end-to-end browser tests across Selenium and Playwright.
-The per-file percentages below date from the 2026-09-09 refresh or the issue named beside them and were not updated for v0.7.0, v0.8.0, or v0.9.0; the v0.9.0 gate's per-file report puts several of them above 85% (for example `ConfigPage.tsx` at 92.5% and `UserManagementTable.tsx` at 100%), so treat the list as stale until it is re-measured.
-The files below 85% lines, all predating v0.2.0, grouped by area with a note on
-what a test would still need to cover:
+The files below 85% lines in that gate's per-file report, with what is not run:
 
-- [MEDIUM] `frontend/src/pages/ConfigPage.tsx` (30.6%): has a suite covering
-  initial render, but the save-and-restart flow (compose-project self-check plus
-  restart confirmation) is untested.
-- [LOW] `frontend/src/App.tsx`: `src/test/App.test.tsx` (issue #942) now mounts it
-  and pins the `Toaster` placement. `ErrorBoundary` and the per-route
-  `RouteErrorBoundary` (issue #1344) have suites of their own, and `routes.test.tsx`
-  walks the route table without rendering it. `src/test/lazyRoutes.test.tsx` (issue
-  #1340) renders the real route table through a data router, with the pages it opens
-  replaced by stubs; the real pages under the real table are still exercised only
-  through the browser suites.
-- [LOW] Device-config panels: `frontend/src/components/device-config/DeviceConfigSection.tsx`
-  (82.4% of lines since issue #1098, which added the Apply dialog and Restore refusal
-  tests) and `frontend/src/components/device-config/ApplyJobsPanel.tsx` (100%, its own
-  suite `ApplyJobsPanel.test.tsx` since #1098). The view and diff modals' loading
-  states are the untested remainder; the browser journey stays with the E2E section
-  below.
-- [MEDIUM] AI assistant tab: `frontend/src/components/reservations/AIAssistantTab.tsx`
-  (77.8% before issue #1338, has a suite). Issue #1338 made it the only assistant UI
-  and deleted the single-shot form; its suite gained the
-  pre-stream status map, the expired-conversation reset, and the per-reservation
-  conversation id across a remount. The coverage figure was not re-measured.
-- [LOW] Topology editor and canvas dialogs: `frontend/src/components/topology-editor/AIDialog.tsx`
-  (52.6%, has a suite), `frontend/src/components/topology-editor/VersionDiffDialog.tsx`
-  (63.6%, has a suite), `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx`
-  (77.8%, no suite of its own, exercised only through the `TopologyEditorPage`
-  suites that mount it), and `frontend/src/components/ui/FloatingPanel.tsx`
-  (40.6%, same: no direct suite).
-- [LOW] `frontend/src/components/devices/PortsSection.tsx` (68.4%) and
-  `frontend/src/components/devices/DynamicFieldRenderer.tsx` (83.3%): both have a
-  targeted suite; validation and edge-case branches are the remainder.
-- [MEDIUM] `frontend/src/components/admin/UserManagementTable.tsx` (0%):
-  `UsersPage.test.tsx` mocks it out entirely rather than rendering it, so its
-  fetch, sort, and promote/demote actions have no test at all.
-- [LOW] `frontend/src/components/NotificationBell.tsx` (76.2% since issue #1076,
-  which added mark read, delete, and keyboard tests) and
-  `frontend/src/components/ui/BulkImportExport.tsx` (83.3%): both have a
-  targeted suite; the outside-click close, the Settings link, and the
-  export-format branches are the remainder.
+- [LOW] `frontend/src/components/ui/FloatingPanel.tsx` (40.6%, no suite of its own):
+  dragging the panel by its title bar, and Collapse.
+- [LOW] `frontend/src/components/topology-editor/VersionDiffDialog.tsx` (63.6%, has a
+  suite): the removed-node, removed-edge, and modified-edge rows.
+- [LOW] `frontend/src/components/devices/PortsSection.tsx` (74.5%, has a suite): the bulk
+  port create.
+- [LOW] `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (77.8%, has a
+  suite): the description and the restore-name checkbox.
+- [LOW] `frontend/src/components/reservations/WiringRefusalNotice.tsx` (83.3%) and
+  `frontend/src/components/admin/connections/ShareableChainsPanel.tsx` (84.2%): neither
+  has a suite of its own; the pages that mount them exercise them.
+- [LOW] `frontend/src/lib/topLevelNavigation.ts` (0%): one line, replaced in tests because
+  jsdom does not implement navigation.
 
-A file with no test importing it (`App.tsx`, and effectively
-`UserManagementTable.tsx`) now shows 0% rather than being omitted from the report:
-PR #658 switched the vitest coverage config to include-based reporting, so an
-untested file surfaces at 0% instead of staying invisible.
-
-`CreateReservationModal`, `ReservationDetailModal`, `AIProposalBar`,
-`AICommitDialog`, `EditDevicesModal`, `AppLayout`, and `FieldRow` all carry
-targeted suites above the 85% line-coverage threshold; no gap. The dead `TopologyEditor`
-component was deleted in issue #489, and the dead `DeviceDetailModal` component
-was deleted in PR #600; device detail is rendered by `DevicePage.tsx` as a full
-page, not a modal.
+A file with no test importing it shows 0% rather than being left out of the report, since
+the vitest coverage config includes every source file (PR #658).
 
 ## Frontend: API clients
 
-Tests live under `frontend/src/test/api/`; every client under `frontend/src/api/`
-now has a test file (the 2026-08-30 batch added `recipes.ts`, now 100%). Four
-clients have a suite but stay below 85% lines on error and edge-case branches:
-
-- [MEDIUM] `api/deviceConfig.ts` (71.4%), `api/notifications.ts` (72.4%).
-- [LOW] `api/config.ts` (80.0%), `api/reporting.ts` (82.6%).
+Tests live under `frontend/src/test/api/`. At the v0.9.2 gate every client under
+`frontend/src/api/` is above 85% lines; no gap.
 
 ## Frontend: stores and hooks
 
 - All four stores under `frontend/src/stores/` (`authStore`, `configStore`,
   `preferencesStore`, `topologyStore`) now carry tests; no gap.
-- The four hooks under `frontend/src/hooks/` carry tests: `useForkAutosave`,
-  `useForkVersionPreview`, and `usePurposeSuggestion` in `frontend/src/test/hooks/`,
-  and `useRouteTitle` (issue #1317) through `AppLayout.test.tsx`; no gap.
+- The hooks under `frontend/src/hooks/` have suites in `frontend/src/test/hooks/` or are
+  exercised through the pages that use them, and none is below 85% lines; no gap.
 
 ## E2E
 
-`tests/e2e/` has 93 test files and 468 tests across Selenium and Playwright (the
-three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and
-skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 passed, 63 skipped, 1 failed; the v0.7.0 release gate ran 206: 148 passed and 58 skipped unseeded, 202 passed and 4 exempt skips seeded; the v0.8.0 release gate ran the 11 tests marked for the empty stack unseeded, all passed, and 443 passed and 7 exempt skips seeded; the v0.9.0 release gate ran the same 11 unseeded, all passed, and 461 passed and 7 exempt skips seeded; see README.md's Testing section; since issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass the whole suite, docs/specs/TESTING.md). Remaining UI gaps:
+`tests/e2e/` has 102 test files and 496 tests across Selenium and Playwright (the
+three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and skip as
+exempt elsewhere). The v0.9.2 release gate ran the 11 tests marked for the empty stack
+unseeded, all passed, and then the whole suite seeded: 466 passed and 7 exempt skips. Since
+issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass
+the whole suite (docs/specs/TESTING.md). Remaining UI gaps:
 
-- [HIGH] AI Generate generate-to-commit flow. `tests/e2e/test_ai_generate_dialog.py`
-  covers opening the dialog, the empty-prompt disabled state, and escape-to-close,
-  but submitting a prompt, accepting the proposal, and committing is not driven in a
-  browser. Since issue #1408 the gate, CI, and nightly stacks answer the LLM call from
-  the scripted AI mock (`docker-compose.ai-mock.yml`), so the flow can now be written
-  against a fixed proposal; the integration tests in
-  `tests/integration/test_ai_generate_uploads.py` drive `/generate` on that stack, and
-  `tests/integration/test_ai_status.py::test_ai_generate_succeeds_when_provider_configured`
-  on any stack with a provider.
+- [MEDIUM] AI Generate: the commit itself. `tests/e2e/test_ai_generate_window_playwright.py`
+  submits a prompt on the AI mock stack, accepts the proposal, and reads the commit dialog,
+  then cancels it. No browser test presses the dialog's commit button and reads back the
+  topology and the reservation it creates.
 - [LOW] Device-config apply UI flow, remainder. `tests/e2e/test_device_config_apply_playwright.py`
   (issue #1100) drives Apply now, Schedule (watched in the Scheduled applies panel
   until the scheduler fires it), Cancel from the panel, and the dry-run review's
@@ -219,8 +174,9 @@ skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 pas
   to a device with no `HERD_ip`; the live push is `docs/MANUAL_TESTING.md` M1), the
   review's Cancel dry-run button, and a refused confirm (both pinned by
   `frontend/src/test/components/AIApplyConfirmModal.test.tsx`).
-- [MEDIUM] Pathfind UI: "Find Path" button, result rendering, dedup display.
-- [MEDIUM] Device detail modal edit workflows (not the passive view already tested).
+- [MEDIUM] Editing a device on its page. `tests/e2e/test_device_untyped_field_values_playwright.py`
+  opens the page's edit form for fields whose stored value has the wrong type; no browser
+  test changes an ordinary device's name or fields and reads the change back.
 
 ## Load tests
 
@@ -274,8 +230,8 @@ Missing coverage:
   and the wiring retry.
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated
   save of one unchanged canvas, versions) beyond the bulk export path.
-- [MEDIUM] Drivers: list, upload, download.
-- [LOW] Reporting, pathfinding, AI.
+- [MEDIUM] Drivers: upload and file replacement (the list and the download are covered).
+- [LOW] Pathfinding, AI. Reporting has one request, a year of utilization.
 
 ## Suites that never run in GitHub CI
 
@@ -303,6 +259,11 @@ nightly say nothing about them.
   ADR 0016 phase 5b) and ci.yml's integration job boots it too, but neither runs
   this suite. Target: a `make test-auth-oidc` step
   in `.github/workflows/nightly.yml` after the existing `make oidc-up` step.
+- **[LOW] Real-model assistant tests and the generation measurement, by decision.** The
+  tests marked `ai_model` run only through `make test-integration-ai`, and the
+  measurement under `tests/ai_eval/` only through `make ai-eval`; both need a stack with a
+  real provider. The nightly deselects the first (`-m "not ai_model"`), and no gate calls
+  either.
 - **[LOW] Live OpenAI-compatible provider smoke.**
   `services/ai-orchestrator/tests/integration/test_vllm_live.py` (2 tests) skips
   through its module `pytestmark` unless `HERD_VLLM_BASE_URL` is set; no workflow,

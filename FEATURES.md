@@ -18,6 +18,11 @@ one per area; all ten areas are written.
 
 - **Local authentication** (Shipped): email and password sign-in with bcrypt-hashed
   passwords and JWT issuance with refresh-token rotation.
+- **Sign-in attempt limit** (Shipped): auth counts password attempts per source address
+  and answers 429 with `Retry-After` once a source has used its allowance
+  (`AUTH_LOGIN_MAX_ATTEMPTS` over `AUTH_LOGIN_WINDOW_SECONDS`, 60 over 60 seconds by
+  default; IAM-LOGIN-7 in
+  [docs/specs/identity-and-access.md](docs/specs/identity-and-access.md)).
 - **LDAP / Active Directory authentication** (Shipped): pluggable via `AUTH_METHOD=ldap`.
   Users JIT-provision on first successful bind. The seeded superadmin account stays
   a local account, and a local account cannot log in while `AUTH_METHOD=ldap`; see
@@ -145,6 +150,17 @@ one per area; all ten areas are written.
 
 ## Topology
 
+- **Cable records** (Shipped): an admin records which device ports are cabled together on
+  the Connections page (`/admin/connections`), by drawing lines between two devices'
+  ports and creating up to 200 at once, or one pair at a time. Pathfinding, validation,
+  and wiring all run on these records. While `ENFORCE_DEVICE_GROUP_BOUNDARIES` is on
+  (the default), two devices whose device groups share none cannot be cabled together.
+  The device page and the Inventory list show what each port is cabled to; a regular
+  user reads the name of the device at the far end of their own device's cable, also
+  when they cannot open that device (issue #2154).
+- **Topologies list** (Shipped): search by name, an All or Mine owner filter, sorting by
+  name, owner, created, and updated, and clone, delete, and bulk delete. The search, the
+  filter, and the sort are saved per user.
 - **Drag-and-drop topology editor** (Shipped): floating equipment palette with search,
   template, and topology-type filters, plus a dynamic-templates section whose entries
   drop onto the canvas as count-carrying placeholder nodes that prefill a
@@ -166,12 +182,13 @@ one per area; all ten areas are written.
   and a toolbar "Connect selected" opens the wiring dialog for the two selected nodes.
   Line labels meet the WCAG 4.5:1 text contrast, and the layer badge keeps its layer
   color.
-- **Physical and cloud topology separation** (Shipped): physical and cloud devices
-  cannot be mixed in a single topology, enforced at database, service, and UI
-  layers.
-- **Topology versioning and history** (Shipped): every save creates a version with
-  preview, diff, and restore. Restore is blocked while an active reservation
-  references the topology.
+- **Physical and cloud topology separation** (Shipped): the topology editor refuses a
+  line between a physical and a cloud device, and a booking whose devices mix the two is
+  refused. Dynamic instances are the intended exception: a physical booking may carry
+  them (see Dynamic resources below).
+- **Topology versioning and history** (Shipped): every save that changes the canvas creates a
+  version with preview, diff, and restore. Restore is refused while a pending,
+  provisioning, or active reservation references the topology.
 - **Unsaved-changes prompts and the save precondition** (Shipped, issues #1342 and
   #1813): the topology editor and the device template editor ask `Leave without saving?`
   before an in-app navigation throws unsaved work away, and the browser asks before a
@@ -300,6 +317,10 @@ one per area; all ten areas are written.
   expiry.
 - **Automatic expiration** (Shipped): pending reservations activate and active
   reservations complete on schedule.
+- **Reservations list search and filters** (Shipped, issue #959): a search over the
+  purpose text or the first 8 or more characters of a reservation's id, and Status, Category, and Period
+  (upcoming, current, past) filters, saved per user. Admins can switch the list from
+  their own reservations to everyone's.
 - **Reservations list sorting** (Shipped, issues #844 and #902): the Owner, Status,
   Period (start time), and Purpose headings sort the Reservations list server-side
   (ascending, then descending, then back to the default newest-first order), and the
@@ -331,13 +352,19 @@ one per area; all ten areas are written.
   joined to a reservation's VLAN, and a cross-connect that names one is recorded
   failed and not driven. Deprovisioning on cancel or completion releases from
   the per-layer wiring ledgers (ADR 0009).
-- **Live editing** (Shipped): modify device lists, extend end times, and update
-  purpose on an active reservation. An edit commits only if the reservation's status
+- **Live editing** (Shipped): the owner or an admin can modify the device list, the end
+  time, and the purpose of a pending or active reservation. When an admin edits a regular
+  user's reservation, each device that user cannot see is marked and not offered
+  (issue #2169). An edit commits only if the reservation's status
   did not change while it ran (409 otherwise, issue #994), a new end time is held to
   the same maximum duration as a new booking (issue #995), and a device added to a
   pending reservation only has to be free in that reservation's window (issue #999). A device added to the device list wires
   nothing by itself: its connections are built when a topology commit draws them
   (ADR 0009 Decision 6); removing a device releases its wiring via the fork prune.
+- **Names kept for deleted devices** (Shipped, issue #2150): an ended reservation keeps
+  the name each of its devices had when it joined, so the reservation dialog, an admin's
+  calendar, and the utilization report still name a device that was deleted since,
+  dynamic instances included. Only the reservation's owner and admins read a kept name.
 - **Calendar view** (Shipped): Gantt-style timeline with day, week, and month views,
   status filters, and click-to-view details. A non-admin sees only reservations on
   devices they can see, and the calendar refuses with 503 rather than show unfiltered
@@ -449,6 +476,16 @@ one per area; all ten areas are written.
   network elements (VLAN segment, subnet, external cloud, patch trunk) and
   attach devices to them, with the committer choosing the actual device port
   on commit (issue #632).
+- **Proposals under review are never saved** (Shipped, issue #2228): until **Modify**
+  makes them ordinary, an AI proposal's devices and lines stay out of Save, live edit's
+  autosaved draft, and a booking made from the editor.
+- **Template identity suggestion** (Shipped): on the template editor an admin can ask the
+  AI for a device template's likely vendor, model, and part number (**Suggest with AI**);
+  nothing is stored until the template is saved.
+- **Daily token quota** (Shipped): `AI_DAILY_TOKEN_QUOTA` caps the AI tokens each user may
+  spend in a UTC day (0, the default, sets no cap and records no usage). A user at the cap
+  gets 429 before the model is called; `GET /api/ai/quota` answers a user's own standing
+  and `GET /api/ai/usage` lists everyone's daily use for admins. No page shows either yet.
 - **AI generation evaluation harness** (Shipped, issue #826): an opt-in, scored
   measurement (`make ai-eval`, skipped unless `HERD_AI_EVAL=1`) of how often a generated
   proposal resolves to a wireable set of devices on a seeded stack with a configured
@@ -502,7 +539,9 @@ one per area; all ten areas are written.
 - **Scheduled config apply** (Shipped): schedule a config push to fire at a set
   time. A job may name a reservation; that reservation must already be active, hold
   the device, and, for a non-admin, be the caller's (issue #1104), and the job is
-  skipped if the reservation is no longer active when it fires. The job's creator
+  skipped if the reservation is no longer active when it fires. When the services that
+  decide this do not answer at the due time, the job waits and is tried again for
+  `APPLY_JOB_CHECK_RETRY_SECONDS` (600 by default) before it is skipped (issue #2254). The job's creator
   or an admin can cancel it while pending. Optional
   dry-run mode runs the driver in simulation, captures the commands it would
   have emitted, and returns them via `GET /api/execution/runs/{id}/commands`
@@ -571,7 +610,8 @@ one per area; all ten areas are written.
   or in-app. An upcoming-expiry reminder fires once within a configurable lead window
   of a reservation's end time, the owner of a reservation that fails is told
   (issue #1077), and so is the owner of an active reservation whose wiring HERD
-  could not set up, once per refusal. Per-channel and per-event opt-outs live in user
+  could not set up, once per refusal, and again when HERD starts setting that wiring up
+  after all (issue #2135). Per-channel and per-event opt-outs live in user
   preferences; outbound channels default off. Bidirectional chat (slash commands,
   replies) and per-user channel credentials remain out of scope.
 - **Durable event delivery** (Shipped): reservation lifecycle and device-health
@@ -595,6 +635,11 @@ one per area; all ten areas are written.
   config service logs plain text through the Python standard library
   with no handler of its own, so only its WARNING and higher lines reach the container
   log.
+- **Request limits and browser security headers** (Shipped): every service refuses a
+  request body over `MAX_REQUEST_BODY_BYTES` (256 KiB by default, with room added on the
+  routes that take a canvas, a configuration, or a file) with 413 before parsing it, and
+  the gateway sends the headers [SECURITY.md](SECURITY.md) lists, a
+  Content-Security-Policy on the web app's pages among them.
 - **Paginated lists** (Shipped): the main list endpoints return one page of rows with the
   total count. Most take a `limit` from 1 to 500, default 50; the notifications list
   and the purpose review queue cap it at 200, and cabling's internal active-fork list
