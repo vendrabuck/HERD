@@ -4226,12 +4226,12 @@ path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes ther
 
 ### Open defects
 
-- A shortened poll interval has no effect before the device's next poll, which keeps the
-  time it had (OPS-POLL-3). Recorded in issue #2276.
-- A health row put off before its device got a poll interval keeps that time, although a
-  registry read lists the device sooner (OPS-POLL-4). Recorded in issue #2277.
-- With `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` at 300 or more, a tick can poll a device a
-  peer has just claimed (OPS-POLL-4). Recorded in issue #2278.
+- Issue #2276: a shortened poll interval has no effect before the device's next poll,
+  which keeps the time it had (OPS-POLL-3).
+- Issue #2277: a health row put off before its device got a poll interval keeps that
+  time, although a registry read lists the device sooner (OPS-POLL-4).
+- Issue #2278: with `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` at 300 or more, a tick can poll
+  a device a peer has just claimed (OPS-POLL-4).
 
 (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 by
 OPS-POLL-4.)
