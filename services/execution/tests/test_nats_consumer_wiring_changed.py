@@ -1248,6 +1248,7 @@ async def test_unresolvable_hop_lands_failed_with_pinned_reason():
     failed = await _assignments("FAILED")
     assert len(failed) == 1
     assert failed[0].last_error == WIRING_UNRESOLVABLE_REASON
+    assert failed[0].intended == "ACTIVE"
     # Verbatim apply, no re-route: no driver port op fired for the stranded hop.
     assert [c for c in calls if c[0] in ("connect_ports", "disconnect_ports")] == []
     assert await _last_applied() == 1
@@ -1433,11 +1434,13 @@ async def test_fork_fetch_422_raises_transient():
 
 @pytest.mark.asyncio
 async def test_fork_fetch_404_still_means_empty():
-    """A genuine 404 (no fork yet) still reads as the empty intended set: the ONLY
-    non-200 the reconcile may converge toward empty from."""
+    """Cabling's own 404 (no fork yet) still reads as the empty intended set: the ONLY
+    non-200 the reconcile may converge toward empty from. Every other 404 is
+    `test_fork_answer_that_is_not_the_forks.py`."""
     from app.services.wiring.upstream import _fetch_fork_intended_wires
 
-    assert await _fetch_fork_intended_wires(RES_ID, _StubClient(404)) == []
+    no_fork = _StubClient(404, {"detail": "Fork not found"})
+    assert await _fetch_fork_intended_wires(RES_ID, no_fork) == []
 
 
 @pytest.mark.asyncio
@@ -1496,7 +1499,7 @@ async def test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call(re
             devices=_device_lookup(),
             templates=always(TEMPLATE_DATA),
             protected_ports=always(frozenset()),
-            client=_StubClient(200, {"connections": connections, "l3_routes": []}),
+            client=_StubClient(200, {"wires_keyed_by_line": True, "connections": connections}),
         )
         load, sandbox = _patches(execute_fn)
         with load, sandbox:

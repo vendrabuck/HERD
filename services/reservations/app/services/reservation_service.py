@@ -1445,8 +1445,9 @@ async def _create_reservation_fork_best_effort(
 # Outcomes of one prune call (issue #459/#462). CONVERGED means the marker may clear
 # for the pruned ids: the release landed (and staged, or the sweep heal covers the
 # staging gap), there was nothing to release, or the fork is ARCHIVED (terminal
-# teardown owns the release). NO_FORK means cabling 404ed; whether that converges
-# depends on whether a fork can still appear (see the best-effort wrapper).
+# teardown owns the release). NO_FORK means cabling answered that it has no fork
+# (`_says_no_fork`); whether that converges depends on whether a fork can still appear
+# (see the best-effort wrapper).
 _PRUNE_OUTCOME_CONVERGED = "converged"
 _PRUNE_OUTCOME_NO_FORK = "no_fork"
 
@@ -1470,19 +1471,20 @@ async def _prune_removed_devices_from_fork(
     staged all the same. A pure release builds nothing and checks no port claims, so a
     concurrent draft can no longer 409 the release (issue #462's no-outage trigger).
 
-    Returns _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK (404: PENDING, or
-    Case A before lazy-create, or a failed activation-time fork create). A 409 is
-    ARCHIVED-only for this endpoint and converges: the reservation ended and the
-    terminal teardown releases from execution's ledgers. Raises on transport/5xx so
-    the callers' retry loops can see it. Idempotent: a replay releases nothing,
-    reports changed false, and stages nothing.
+    Returns _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK (cabling's own "no fork",
+    `_says_no_fork`: PENDING, or Case A before lazy-create, or a failed activation-time
+    fork create). A 409 is ARCHIVED-only for this endpoint and converges: the reservation
+    ended and the terminal teardown releases from execution's ledgers. Raises on a
+    transport failure and on every other error answer, another 404 included, so the
+    callers' retry loops can see it: such an answer says nothing about the fork.
+    Idempotent: a replay releases nothing, reports changed false, and stages nothing.
     """
     resp = await _cabling_fork_call(
         "POST",
         f"/internal/forks/{reservation_id}/prune-devices",
         json_body={"device_ids": [str(d) for d in removed_device_ids]},
     )
-    if resp.status_code == 404:
+    if _says_no_fork(resp):
         return _PRUNE_OUTCOME_NO_FORK
     if resp.status_code == 409:
         logger.info(
@@ -1753,14 +1755,14 @@ async def _stamp_pending_prune_attempt(reservation_id: uuid.UUID, attempted_at: 
 
 
 async def _fork_may_still_appear(reservation_id: uuid.UUID) -> bool:
-    """Whether a cabling 404 on the fork is temporary for this reservation.
+    """Whether cabling's "no fork" is temporary for this reservation.
 
     An ACTIVE reservation WITH a parent topology can still grow a fork without user
     action: the sweep's missing-fork backstop (or a lazy-create) will build it from
     the parent canvas, removed devices included, so the pending prune must survive to
     scrub them once it exists. Without a topology only an empty lazy-created fork can
     ever appear (ADR 0001 Case A), which holds nothing for a removed device, so the
-    404 is final and the marker may clear. Fails closed (True) on a DB error: keeping
+    answer is final and the marker may clear. Fails closed (True) on a DB error: keeping
     the marker one tick longer is idempotent, dropping it wrongly is issue #462.
     """
     try:
@@ -1793,10 +1795,10 @@ async def _prune_removed_devices_from_fork_best_effort(
     path: on a converged outcome it clears those ids from the marker; on exhausted
     retries the marker stays and the expiration sweep's pending-prune reconciler
     retries every tick until cabling converges or the reservation goes terminal
-    (where ledger teardown owns the release and the sweep drops the marker). A 404
+    (where ledger teardown owns the release and the sweep drops the marker). "No fork"
     keeps the marker only while a fork can still appear for this reservation (the
     missing-fork backstop builds it from the parent canvas, removed devices
-    included); otherwise the 404 is final and the ids clear.
+    included); otherwise that is final and the ids clear.
 
     The committed edit is never unwound by a cabling outage, mirroring
     _create_reservation_fork_best_effort.

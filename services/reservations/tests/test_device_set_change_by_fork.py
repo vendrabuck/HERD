@@ -30,7 +30,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from tests._upstream_bodies import EVERY_BAD_BODY, answer, objects
+from tests._upstream_bodies import EVERY_BAD_BODY, OTHER_404S, answer, objects
 
 Session = async_sessionmaker(engine, expire_on_commit=False)
 SVC = "app.services.reservation_service"
@@ -326,16 +326,6 @@ async def test_a_saved_canvas_that_cannot_be_read_does_not_refuse_a_removal(peer
     assert resp.status_code == 200, resp.text
     assert peers.asked == ["fork"]
     assert await _stored(rid) == ({A}, [B], ["herd.reservations.updated"])
-
-
-OTHER_404S = {
-    "no such route": {"json": {"detail": "Not Found"}},
-    "a version": {"json": {"detail": "Version not found"}},
-    "a gateway": {"text": "404 page not found\n"},
-    "a page": {"html": "<html><body>Fork not found</body></html>"},
-    "a list": {"json": ["Fork not found"]},
-    "empty": {},
-}
 
 
 @pytest.mark.asyncio
