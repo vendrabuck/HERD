@@ -9,7 +9,11 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx2
+import jsonschema
+import openai
 import pytest
+from app.services.ai_client import TOPOLOGY_TOOL
 from app.services.llm_provider import (
     AIError,
     Message,
@@ -406,6 +410,156 @@ def test_response_raises_on_empty_choices():
 )
 def test_stop_reason_normalization(raw, expected):
     assert _stop_reason_from_openai(raw) == expected
+
+
+# What a reply that holds a tool call stops on, by its finish_reason (issue #1983): the
+# mapping above, except that `stop` is `tool_use`.
+_REASON_WITH_A_CALL = {
+    "stop": "tool_use",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "content_filter": "other",
+    "something_new": "other",
+    "": "other",
+    None: "other",
+}
+
+
+@pytest.mark.parametrize("text", [None, "narration"])
+@pytest.mark.parametrize("raw", list(_REASON_WITH_A_CALL))
+def test_a_reply_holding_a_call_stops_on_tool_use_only_over_end_turn(raw, text):
+    completion = _sdk_completion(
+        content=text, tool_calls=[_sdk_tool_call("call_1", "t", {"a": 1})], finish_reason=raw
+    )
+    resp = _response_from_openai(completion, "m")
+    assert resp.stop_reason == _REASON_WITH_A_CALL[raw]
+    assert [b.input for b in resp.content if isinstance(b, ToolUseBlock)] == [{"a": 1}]
+
+
+@pytest.mark.parametrize("tool_calls", [None, []])
+@pytest.mark.parametrize("raw", list(_REASON_WITH_A_CALL))
+def test_a_reply_holding_no_call_keeps_the_mapped_reason(raw, tool_calls):
+    completion = _sdk_completion(content="text", tool_calls=tool_calls, finish_reason=raw)
+    resp = _response_from_openai(completion, "m")
+    assert resp.stop_reason == _stop_reason_from_openai(raw)
+
+
+# --- A forced call as it comes over the wire (issue #1983) ---
+#
+# tests/integration/test_vllm_live.py::test_vllm_returns_tool_use, which no gate runs,
+# asks a real endpoint for a forced propose_topology call and asserts three things: a
+# call is there, the reply stops on `tool_use`, and the call's input is valid under the
+# tool's schema. Here the real SDK reads a body of each shape an endpoint can send, so
+# each case says which of the three that shape would fail, if any.
+
+_PROPOSAL = {
+    "purpose": "two routers",
+    "devices": [
+        {"role": "r1", "template_name": "Generic Router"},
+        {"role": "r2", "template_name": "Generic Router"},
+    ],
+    "edges": [{"source_role": "r1", "target_role": "r2", "layer": "L3"}],
+}
+
+
+async def _forced_call_over_the_wire(message: dict, finish_reason: str | None):
+    body = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {"role": "assistant", **message},
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    transport = httpx2.MockTransport(lambda _request: httpx2.Response(200, json=body))
+    provider = OpenAICompatProvider(api_key="sk-test", base_url=None, model="m")
+    provider._client = openai.AsyncOpenAI(
+        api_key="sk-test",
+        base_url="http://wire.test/v1",
+        http_client=httpx2.AsyncClient(transport=transport),
+        max_retries=0,
+    )
+    return await provider.call(
+        system="s",
+        messages=[Message(role="user", content=[TextBlock(text="q")])],
+        tools=[TOPOLOGY_TOOL],
+        tool_choice=ToolChoiceTool(name="propose_topology"),
+        max_tokens=64,
+        timeout_s=None,
+    )
+
+
+def _wire_call(arguments, **overrides) -> dict:
+    function = {"name": "propose_topology", "arguments": arguments}
+    return {"id": "call_1", "type": "function", "function": function, **overrides}
+
+
+_GOOD = json.dumps(_PROPOSAL)
+_NO_ID = {k: v for k, v in _wire_call(_GOOD).items() if k != "id"}
+_OFF_SCHEMA = json.dumps({**_PROPOSAL, "edges": [{"source_role": "r1", "target_role": "r2"}]})
+# Each case: the message, its finish_reason, and which of (a call, `tool_use`, a valid
+# input) the reply gives.
+_WIRE_CASES = {
+    "null content": ({"content": None, "tool_calls": [_wire_call(_GOOD)]}, "stop", (1, 1, 1)),
+    "empty content": ({"content": "", "tool_calls": [_wire_call(_GOOD)]}, "stop", (1, 1, 1)),
+    "no content key": ({"tool_calls": [_wire_call(_GOOD)]}, "stop", (1, 1, 1)),
+    "reasoning beside the call": (
+        {"content": None, "reasoning_content": "hm", "tool_calls": [_wire_call(_GOOD)]},
+        "stop",
+        (1, 1, 1),
+    ),
+    "a call without an id": ({"content": None, "tool_calls": [_NO_ID]}, "stop", (1, 1, 1)),
+    "arguments as an object": (
+        {"content": None, "tool_calls": [_wire_call(_PROPOSAL)]},
+        "stop",
+        (1, 1, 0),
+    ),
+    "arguments encoded twice": (
+        {"content": None, "tool_calls": [_wire_call(json.dumps(_GOOD))]},
+        "stop",
+        (1, 1, 0),
+    ),
+    "malformed arguments": (
+        {"content": None, "tool_calls": [_wire_call(_GOOD[:-5])]},
+        "stop",
+        (1, 1, 0),
+    ),
+    "arguments off the schema": (
+        {"content": None, "tool_calls": [_wire_call(_OFF_SCHEMA)]},
+        "stop",
+        (1, 1, 0),
+    ),
+    "cut at the token cap": (
+        {"content": None, "tool_calls": [_wire_call(_GOOD[:-5])]},
+        "length",
+        (1, 0, 0),
+    ),
+    "the call written as text": ({"content": _GOOD, "tool_calls": []}, "stop", (0, 0, 0)),
+    "the call in the legacy field": (
+        {"content": None, "function_call": {"name": "propose_topology", "arguments": _GOOD}},
+        "function_call",
+        (0, 1, 0),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_WIRE_CASES))
+async def test_a_forced_call_over_the_wire(case):
+    message, finish_reason, expected = _WIRE_CASES[case]
+
+    resp = await _forced_call_over_the_wire(message, finish_reason)
+
+    calls = [b for b in resp.content if isinstance(b, ToolUseBlock)]
+    schema = jsonschema.Draft202012Validator(TOPOLOGY_TOOL.input_schema)
+    valid = bool(calls) and schema.is_valid(calls[0].input)
+    assert (len(calls), resp.stop_reason == "tool_use", valid) == expected
 
 
 # --- Tool call ID round-trip (the most critical correctness test) ---
