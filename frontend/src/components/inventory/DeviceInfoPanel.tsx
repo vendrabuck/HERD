@@ -1,8 +1,17 @@
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
+import { loadState, noEntries } from "@/lib/loadState";
 import { resolvedGroupLabel } from "@/lib/nameLabels";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { useDeviceGroupsForDevice } from "@/api/deviceGroups";
 import type { Device } from "@/types/device.types";
 import { DeviceHealthBadge } from "./DeviceHealthBadge";
+
+// The panel is a narrow column, so its two load strips stack the text over
+// Retry. The width bound keeps them inside the Device page's 240px card and
+// keeps a long reason from widening the panel in the Inventory list's row; a
+// reason with a long unbroken word breaks inside the strip.
+const STRIP_CLASS = `flex-col items-start gap-2 max-w-52 px-3 py-2 text-xs ${BREAK_ANYWHERE_CLASS}`;
 
 function formatDate(iso: string): string {
   const d = new Date(iso);
@@ -10,7 +19,11 @@ function formatDate(iso: string): string {
 }
 
 export function DeviceInfoPanel({ device }: { device: Device }) {
-  const { data: memberships, isLoading } = useDeviceGroupsForDevice(device.id);
+  const groupsQuery = useDeviceGroupsForDevice(device.id);
+  const { data: memberships } = groupsQuery;
+  // `None` says the device is in no group, so only a successful empty answer
+  // may show it (issue #2192, INV-GRP-21).
+  const groupsState = loadState(groupsQuery, noEntries);
 
   const vendor = device.template_vendor;
   const model = device.template_model;
@@ -66,13 +79,26 @@ export function DeviceInfoPanel({ device }: { device: Device }) {
       </div>
       <div>
         <h4 className="text-xs font-medium text-gray-500 uppercase mb-1">Device Groups</h4>
-        {isLoading ? (
-          <p className="text-gray-400">Loading...</p>
-        ) : !memberships || memberships.length === 0 ? (
-          <p className="text-gray-400">None</p>
-        ) : (
+        <LoadErrorNotice
+          what="this device's groups"
+          query={groupsQuery}
+          isEmpty={noEntries}
+          className={`${STRIP_CLASS} mb-2`}
+        />
+        {groupsState === "error" && (
+          <LoadError
+            what="this device's groups"
+            error={groupsQuery.error}
+            onRetry={() => void groupsQuery.refetch()}
+            retrying={groupsQuery.isFetching}
+            className={STRIP_CLASS}
+          />
+        )}
+        {groupsState === "loading" && <p className="text-gray-400">Loading...</p>}
+        {groupsState === "empty" && <p className="text-gray-400">None</p>}
+        {groupsState === "loaded" && (
           <ul className="space-y-1.5">
-            {memberships.map((m) => (
+            {memberships?.map((m) => (
               <li key={m.id}>
                 <span className="font-medium text-gray-900">{m.name}</span>
                 {m.user_groups.length > 0 && (
