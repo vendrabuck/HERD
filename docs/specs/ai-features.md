@@ -2543,13 +2543,19 @@ plain sentences.
   fallback. \
   Enforced in: `frontend/src/lib/errors.ts` (`topologyUnconnectableDetail`, `formatUnconnectableDetail`) \
   Pinned by: `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for a different status carrying the same body`, `returns null for a plain-string detail`, `returns null when pairs is not an array`, `renders one 'source to target' line per pair under the message`, `the AI narrowers check every entry they format (issue #1406)`)
-- **AI-UI-4.** A new proposal first removes any earlier ghost nodes, and is discarded with a
-  toast when a role has no resolved device or a resolved device is already on the canvas;
+- **AI-UI-4.** A new proposal first ends a version preview or diff on screen
+  (`topology.md`, TOPO-UI-40) and removes any earlier ghost nodes with every line on them,
+  and is discarded with a
+  toast when a role has no resolved device or a resolved device is on the canvas at that
+  moment, whenever Generate was pressed;
   otherwise devices and elements are drawn as ghost nodes and edges marked `isProposal`. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleAIProposal`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`rejects any stale proposal before rendering a new one`, `discards the proposal with a toast when a role has no resolved device`, `discards the proposal with a toast when a proposed device duplicates one already on the canvas (mixed-node canvas)`, `renders a ghost element node and a device-sourced ghost attachment edge`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`rejects any stale proposal before rendering a new one`, `discards the proposal with a toast when a role has no resolved device`, `discards the proposal with a toast when a proposed device duplicates one already on the canvas (mixed-node canvas)`, `renders a ghost element node and a device-sourced ghost attachment edge`); `frontend/src/test/pages/TopologyEditorProposalNotSaved.test.tsx` (`a proposal is judged against the canvas as it is when it arrives, not when Generate was pressed`, `a proposal that arrives over a preview opened since ends the preview and lands on the live canvas`)
 - **AI-UI-5.** In the proposal bar, Accept opens the commit dialog, Modify turns the ghosts
-  into ordinary canvas items and closes the bar, and Reject removes them; a successful
+  into ordinary canvas items and closes the bar, and Reject removes them with every line on
+  them. Until Modify nothing the editor sends holds any of them, and a review is no unsaved
+  change (`topology.md`, TOPO-UI-39, issue #2228); the bar is hidden while a version
+  preview or diff is on screen. A successful
   commit removes the ghosts and navigates to the new topology. In live edit of another
   user's reservation, Modify leaves out each proposed device the palette marks at that
   moment (`topology.md`, TOPO-UI-3, issue #2169), with every line on it, and places the
@@ -2562,7 +2568,7 @@ plain sentences.
   proposal is not judged when it arrives, nor on Accept, which books a reservation of the
   caller's own. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleProposalAccept`, `handleProposalModify`, `handleProposalReject`); `frontend/src/stores/topologyStore.ts` (`acceptProposalNodes`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerCannotSeeProposedText`); `frontend/src/components/topology-editor/AIProposalBar.tsx` (`AIProposalBar`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`Modify leaves a proposal's marked devices out, names them, and places the rest`, `Modify places a proposal whose devices the owner can see, with no refusal`, `Modify places every device of a proposal while %s`); `frontend/src/test/lib/ownerDeviceAccess.test.ts` (`names every device left out of a proposal, with words for a name it lacks`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`accept opens the AI commit dialog with the pending proposal`, `modify accepts the ghost nodes for editing, shows a toast, and clears the proposal bar`, `reject removes the ghost nodes and clears the proposal bar`, `committing the AI proposal clears the proposal, rejects the ghost nodes, and navigates to the new topology`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`Modify leaves a proposal's marked devices out, names them, and places the rest`, `Modify places a proposal whose devices the owner can see, with no refusal`, `Modify places every device of a proposal while %s`); `frontend/src/test/lib/ownerDeviceAccess.test.ts` (`names every device left out of a proposal, with words for a name it lacks`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`accept opens the AI commit dialog with the pending proposal`, `modify accepts the ghost nodes for editing, shows a toast, and clears the proposal bar`, `reject removes the ghost nodes and clears the proposal bar`, `committing the AI proposal clears the proposal, rejects the ghost nodes, and navigates to the new topology`); `frontend/src/test/pages/TopologyEditorProposalNotSaved.test.tsx` (`Modify makes the next draft hold the items, without the mark`, `a line drawn to a proposed device is not sent, and Reject takes it off with the device`)
 - **AI-UI-6.** The commit dialog defaults the name to `AI: <purpose> (<time>)`, refuses an
   end time not after the start time, and sends the proposal's elements and their
   attachment edges. The name input takes at most 100 UTF-16 units (`maxLength`), so never

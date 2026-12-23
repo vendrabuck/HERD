@@ -3,15 +3,15 @@ import type { LayerEdgeData } from "@/types/topology.types";
 
 /**
  * True for an edge that is a read-only annotation rather than real committed
- * wiring: an AI ghost proposal (`isProposal`) or a fork version diff overlay
- * edge (`diffStatus`, issue #622). Shared by groupEdgesForRender's own
+ * wiring: an AI ghost proposal (`isProposal`), a version preview's line
+ * (`isPreview`), or a fork version diff overlay edge (`diffStatus`, issue #622). Shared by groupEdgesForRender's own
  * bundling exclusion below and by TopologyEditorPage's pathfind/validity
  * logic, so a diff overlay edge (which carries `diffStatus` but not
  * `isProposal`) is excluded everywhere a proposal edge already was, not just
  * here.
  */
 export function isAnnotationEdge(data: LayerEdgeData | undefined): boolean {
-  return !!data?.isProposal || !!data?.diffStatus;
+  return !!data?.isProposal || !!data?.isPreview || !!data?.diffStatus;
 }
 
 export interface BundledEdgeData extends Record<string, unknown> {

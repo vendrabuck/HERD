@@ -17,7 +17,7 @@ import type {
   NetworkElementNodeData,
 } from "@/types/topology.types";
 import { genId } from "@/lib/id";
-import { isDeviceNode } from "@/lib/canvasNodes";
+import { isDeviceNode, splitProposalItems } from "@/lib/canvasNodes";
 import { canvasRecord } from "@/lib/canvasValues";
 import { useAuthStore } from "@/stores/authStore";
 
@@ -141,6 +141,7 @@ interface TopologyState {
   // Turns the proposal's ghosts into ordinary nodes and lines. The nodes named
   // in `leftOut` are removed with their lines instead (issue #2169).
   acceptProposalNodes: (leftOut?: ReadonlySet<string>) => void;
+  // Removes the proposal's ghosts, and every line on one (issue #2228).
   rejectProposalNodes: () => void;
 }
 
@@ -290,10 +291,10 @@ export const useTopologyStore = create<TopologyState>()((set) => ({
     })),
 
   rejectProposalNodes: () =>
-    set((state) => ({
-      nodes: state.nodes.filter((n) => !n.data?.isProposal),
-      edges: state.edges.filter((e) => !e.data?.isProposal),
-    })),
+    set((state) => {
+      const { nodes, edges } = splitProposalItems(state);
+      return { nodes, edges };
+    }),
 }));
 
 // Issue #1315: a canvas never outlives the session that loaded it. Any path
