@@ -64,6 +64,7 @@ never a second resolve or a second gate call.
 """
 
 import asyncio
+import hashlib
 import heapq
 import logging
 import uuid
@@ -118,10 +119,11 @@ class WireSpec:
     port_b: str
     layer: str
     physical_connection_id: uuid.UUID | None = None
-    # The React Flow canvas edge id this hop was resolved from (issue #345 P3b).
-    # Carried through resolve to persistence so the execution consumer can group the
-    # hops of one canvas edge. Deliberately absent from the identity helpers below, so
-    # a re-save that changes only the edge id reconciles as unchanged, not release+build.
+    # The key of the line this hop serves (``line_keys``: its canvas edge id, issue
+    # #345 P3b). Carried through resolve to persistence so the execution consumer can
+    # group the hops of one line. Deliberately absent from the identity helpers below,
+    # so a line drawn again over the same cables reconciles as unchanged, not
+    # release+build; the save then writes the new id on the rows it keeps (#2283).
     edge_key: str | None = None
 
 
@@ -169,10 +171,10 @@ class ForkSaveResult:
 class ForkPruneResult:
     """The device-prune outcome (ADR 0009 Decision 6 REMOVE half, issue #459).
 
-    ``changed`` is True iff wiring or Layer 3 routing intent (ADR 0014 phase 1,
-    issue #34) was released and a fork_versions row appended; a no-op replay
-    (nothing left to release on either front) returns the current latest version
-    with ``changed`` False so the caller stages nothing.
+    ``changed`` is True iff a fork_versions row was appended: wiring or Layer 3
+    routing intent (ADR 0014 phase 1, issue #34) was released, or the rows had to be
+    grouped into their lines again (issue #2283). A no-op replay returns the current
+    latest version with ``changed`` False so the caller stages nothing.
     """
 
     fork_id: uuid.UUID
@@ -325,6 +327,58 @@ def link_identity(
     return _cable_key(source, source_port, target, target_port)
 
 
+def device_lines(canvas: dict | None) -> list[tuple[int, tuple]]:
+    """The lines of a canvas that ask for wiring, in canvas order: each committed (not a
+    proposal) edge between two device nodes, as its position in ``edges`` and its info
+    ``(source device, target device, source port, target port, edge id)``. An edge that
+    ends on a network element, or on no known device, is not one. The one reading of
+    this shared by the resolver and by everything that matches a stored wire to a line."""
+    canvas = canvas or {}
+    node_to_device = node_to_device_map(canvas)
+    node_to_element = node_to_element_map(canvas)
+    lines: list[tuple[int, tuple]] = []
+    for idx, edge in enumerate(canvas.get("edges") or []):
+        if (edge.get("data") or {}).get("isProposal"):
+            continue
+        if classify_element_edge(edge, node_to_device, node_to_element) is not None:
+            continue
+        source = node_to_device.get(edge.get("source"))
+        target = node_to_device.get(edge.get("target"))
+        if source is None or target is None:
+            continue
+        # Per-edge port constraints (issue #531), read through the helper the
+        # validator shares (issue #1007) so the two judges cannot drift.
+        source_port, target_port = edge_port_constraints(edge)
+        edge_id = str(edge["id"]) if edge.get("id") is not None else None
+        lines.append((idx, (source, target, source_port, target_port, edge_id)))
+    return lines
+
+
+def _made_line_key(identity: tuple) -> str:
+    """The key of a line whose edge id cannot serve as one (see ``line_keys``)."""
+    text = "|".join(part for end in identity for part in end)
+    return f"line:{hashlib.sha256(text.encode()).hexdigest()[:40]}"
+
+
+def line_keys(lines: list[tuple[int, tuple]]) -> dict[tuple, str]:
+    """The key each line of a canvas gives its wiring rows (``edge_key``), by the line's
+    ``link_identity``: the id of its first edge, so execution can group the hops of one
+    line. A line drawn with no id, or whose id another line of the canvas already uses,
+    gets a key made from its identity instead, so no two lines share a group."""
+    keys: dict[tuple, str] = {}
+    used: set[str] = set()
+    for _idx, info in lines:
+        identity = link_identity(*info[:4])
+        if identity in keys:
+            continue
+        edge_id = info[4]
+        keys[identity] = (
+            edge_id if edge_id is not None and edge_id not in used else _made_line_key(identity)
+        )
+        used.add(keys[identity])
+    return keys
+
+
 def _hops_of(path: list[PathHop]) -> tuple[Hop, ...]:
     return tuple(
         (first.device_id, first.port_out, second.device_id, second.port_in)
@@ -468,8 +522,11 @@ class ForkPathContext:
         wires carry no edge id (rows written before migration 0008, or a line drawn
         with no id), or, for a link whose own wires carry a stale id, a route whose
         wires carry a stale id too (both lines deleted and drawn again under the old
-        code); a tie goes to the smaller port names. The version the save writes
-        stores the paths, so this runs at most once per fork."""
+        code); a tie goes to the smaller port names. The version a save writes stores the
+        paths, so a save runs this at most once per fork; the fork read, the prune, and the
+        device-set check (``load_fork_lines``) run it each time until then. On a canvas of
+        hundreds of lines it is most of the fork read's time (measured 2026-12-23, SQLite,
+        one switch, 400 lines: 514 ms, against 41 ms once the paths are stored)."""
         adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]] = {}
         for da, pa, db_dev, pb, edge_key in self.old_rows:
             if (da, pa, db_dev, pb) not in phys_index:
@@ -707,38 +764,106 @@ async def load_fork_path_context(
             link_paths=link_paths,
         )
 
-    previous_links: dict[tuple, set[str]] = {}
     previous = await readable_canvas_or_none(
         latest.canvas_data, kind="fork_version", row_id=fork_id
     )
-    if previous:
-        node_to_device = node_to_device_map(previous)
-        node_to_element = node_to_element_map(previous)
-        for edge in previous.get("edges") or []:
-            if (edge.get("data") or {}).get("isProposal"):
-                continue
-            if classify_element_edge(edge, node_to_device, node_to_element) is not None:
-                continue
-            source = node_to_device.get(edge.get("source"))
-            target = node_to_device.get(edge.get("target"))
-            if source is None or target is None:
-                continue
-            source_port, target_port = edge_port_constraints(edge)
-            edge_ids = previous_links.setdefault(
-                link_identity(source, target, source_port, target_port), set()
-            )
-            if edge.get("id") is not None:
-                edge_ids.add(str(edge["id"]))
     return ForkPathContext(
         fork_id=fork_id,
         held=frozenset(held),
         old_identities=old_identities,
         link_paths=None,
-        old_rows=tuple(
-            (r.device_a_id, r.port_a, r.device_b_id, r.port_b, r.edge_key) for r in own_rows
-        ),
-        previous_links={k: frozenset(v) for k, v in previous_links.items()},
+        old_rows=_rows_with_ids(own_rows),
+        previous_links=_ids_by_line(device_lines(previous)),
     )
+
+
+def _rows_with_ids(rows) -> tuple[tuple[uuid.UUID, str, uuid.UUID, str, str | None], ...]:
+    return tuple((r.device_a_id, r.port_a, r.device_b_id, r.port_b, r.edge_key) for r in rows)
+
+
+def _ids_by_line(lines: list[tuple[int, tuple]]) -> dict[tuple, frozenset[str]]:
+    """Every edge id each line of a canvas is drawn with (empty for one drawn with none)."""
+    ids: dict[tuple, set[str]] = {}
+    for _idx, info in lines:
+        of_line = ids.setdefault(link_identity(*info[:4]), set())
+        if info[4] is not None:
+            of_line.add(info[4])
+    return {identity: frozenset(of_line) for identity, of_line in ids.items()}
+
+
+@dataclass(frozen=True)
+class ForkLines:
+    """Which line each wiring row of a fork serves (issue #2283, TOPO-FORK-27).
+
+    A row and a line are matched by the line's identity (``link_identity``) through
+    ``paths``, the cables each wired line of the latest saved version runs over, never
+    by the row's stored ``edge_key``: the editor gives a line that is drawn again a new
+    id, and a row written before #2283 kept the old one. ``paths`` is the version's own
+    ``link_paths``; for a version that stored none it is read from the rows once, the way
+    path choice reads it (``ForkPathContext.legacy_kept_paths``, the only use of the
+    stored ids); None when that version holds no canvas that can be read either.
+    """
+
+    lines: tuple[tuple[int, tuple], ...]
+    paths: dict[tuple, tuple[Hop, ...]] | None
+
+    def cables_of(self, identities) -> set[tuple]:
+        """The connection identities on the paths of the given lines."""
+        return {
+            connection_identity(*hop, "L1")
+            for identity in identities
+            for hop in (self.paths or {}).get(identity, ())
+        }
+
+    def key_by_cable(self) -> dict[tuple, str]:
+        """The key of the line each cable serves, by connection identity. A cable two
+        lines share goes to the first in canvas order, as the resolver records it."""
+        keys = line_keys(list(self.lines))
+        out: dict[tuple, str] = {}
+        for identity in [*keys, *sorted(set(self.paths or {}) - set(keys))]:
+            for hop in (self.paths or {}).get(identity, ()):
+                out.setdefault(
+                    connection_identity(*hop, "L1"), keys.get(identity) or _made_line_key(identity)
+                )
+        return out
+
+    def key_of(self, row: ForkConnection, keys: dict[tuple, str]) -> str | None:
+        """The key ``row`` has now: its line's, or the stored one when no line is known."""
+        return keys.get(_row_identity(row), row.edge_key)
+
+
+async def load_fork_lines(
+    canvas: dict | None, stored_link_paths, rows: list[ForkConnection]
+) -> ForkLines:
+    """``ForkLines`` of a fork whose latest version holds ``stored_link_paths`` and
+    ``canvas``: None when it holds none, or one that failed the shape check. Without a
+    canvas and without stored paths no line is known, which is not the same as a canvas
+    with no lines (issue #2283)."""
+    lines = device_lines(canvas)
+    paths = link_paths_from_json(stored_link_paths)
+    if paths is None and canvas is not None:
+        context = ForkPathContext(
+            fork_id=None,
+            held=frozenset(),
+            old_identities=frozenset(),
+            link_paths=None,
+            old_rows=_rows_with_ids(rows),
+            previous_links=_ids_by_line(lines),
+        )
+        cables = {
+            end
+            for da, pa, db_dev, pb, _edge_key in context.old_rows
+            for end in ((da, pa, db_dev, pb), (db_dev, pb, da, pa))
+        }
+        found = await asyncio.to_thread(
+            context.legacy_kept_paths, [info for _idx, info in lines], cables
+        )
+        paths = {}
+        for (_idx, info), path in zip(lines, found):
+            if path is not None:
+                identity = link_identity(*info[:4])
+                paths.setdefault(identity, _link_hops(path, info, identity))
+    return ForkLines(lines=tuple(lines), paths=paths)
 
 
 async def resolve_canvas_wiring(
@@ -763,9 +888,8 @@ async def resolve_canvas_wiring(
     order among equal paths, BB-PATH-4) and records every hop as an L1
     WireSpec carrying its backing physical connection id. Multi-hop paths (an
     off-canvas patch panel between the endpoints) yield one WireSpec per cable, and two
-    edges sharing a hop de-duplicate on the path-orientation key so the same cable is
-    not emitted twice. Save-time normalization (see connection_identity) collapses any
-    remaining opposite-orientation duplicates.
+    edges sharing a hop de-duplicate on its ``connection_identity``, whichever way each
+    crosses it, so the same cable is not emitted twice.
 
     Port-aware resolution (issue #531): when an edge carries
     ``data.source_port_name``/``data.target_port_name`` (the multi-port wiring dialog,
@@ -812,7 +936,6 @@ async def resolve_canvas_wiring(
         return CanvasWiringResolution(specs=[])
 
     node_to_device = node_to_device_map(canvas)
-    node_to_element = node_to_element_map(canvas)
     if graph is None:
         graph = await build_adjacency_graph(db, device_ids=set(node_to_device.values()))
 
@@ -842,54 +965,30 @@ async def resolve_canvas_wiring(
         phys_index[(db_dev, pb, da, pa)] = conn_id
 
     specs: list[WireSpec] = []
-    seen: set[tuple[uuid.UUID, str, uuid.UUID, str, str]] = set()
-    element_attachments_skipped = 0
+    seen: set[tuple] = set()
     constrained_edges_skipped: list[SkippedConstrainedEdge] = []
 
-    # First pass: classify every edge and resolve its endpoints and ports, without
-    # choosing any path yet. `edge_infos` is positional (one slot per edge in
-    # `edges`, None meaning "not resolvable, skip"), so the hop-building pass walks
-    # `edges` in their original order whatever order the paths were chosen in.
+    # First pass: the lines that ask for wiring (``device_lines``), without choosing any
+    # path yet. `edge_infos` is positional (one slot per edge in `edges`, None meaning
+    # "not resolvable, skip"), so the hop-building pass walks `edges` in their original
+    # order whatever order the paths were chosen in. An element edge the validator
+    # rejects takes the same silent, uncounted skip a genuinely broken edge takes.
     edge_infos: list[tuple[uuid.UUID, uuid.UUID, str | None, str | None, str | None] | None] = [
         None
     ] * len(edges)
-    # The edge's id as text (empty when it has none) and its drawn layer, for an
-    # unwireable edge's report (the same fields validation reports).
-    edge_meta: list[tuple[str, str | None]] = [("", None)] * len(edges)
-
-    for idx, edge in enumerate(edges):
-        edge_data = edge.get("data") or {}
-        if edge_data.get("isProposal"):
-            continue
-        edge_source = edge.get("source")
-        edge_target = edge.get("target")
-        classification = classify_element_edge(edge, node_to_device, node_to_element)
-        if classification == "attachment":
-            element_attachments_skipped += 1
-            continue
-        if classification in ("element_to_element", "element_edge_no_port"):
-            # Not a shape the validator accepts either; fall through to the same
-            # silent skip a genuinely broken non-element edge takes, uncounted.
-            continue
-        source_device = node_to_device.get(edge_source)
-        target_device = node_to_device.get(edge_target)
-        if source_device is None or target_device is None:
-            continue
-
-        # The canvas edge id, carried onto every hop this edge resolves to so the
-        # consumer can group them (issue #345 P3b). Coerced to str for the String(255)
-        # column; a missing id leaves the hops ungrouped (NULL). A hop shared by two
-        # edges de-duplicates on the path-orientation ``seen`` key below, so it keeps
-        # the edge id of whichever edge claimed it first.
-        raw_edge_id = edge.get("id")
-        edge_key = str(raw_edge_id) if raw_edge_id is not None else None
-
-        # Per-edge port constraints (issue #531), read through the helper the
-        # validator shares (issue #1007) so the two judges cannot drift.
-        source_port, target_port = edge_port_constraints(edge)
-
-        edge_infos[idx] = (source_device, target_device, source_port, target_port, edge_key)
-        edge_meta[idx] = (str(raw_edge_id or ""), edge_data.get("layer"))
+    lines = device_lines(canvas)
+    for idx, info in lines:
+        edge_infos[idx] = info
+    # Carried onto every hop a line resolves to so the consumer can group them (issue
+    # #345 P3b). A hop two lines share de-duplicates on ``seen`` below, so it keeps the
+    # key of whichever line claimed it first.
+    keys = line_keys(lines)
+    node_to_element = node_to_element_map(canvas)
+    element_attachments_skipped = sum(
+        not (edge.get("data") or {}).get("isProposal")
+        and classify_element_edge(edge, node_to_device, node_to_element) == "attachment"
+        for edge in edges
+    )
 
     # Second pass. A link (BB-PATH-2) is its two devices and its chosen ports. With
     # a fork's context, the links the fork already wires keep their present path
@@ -969,14 +1068,13 @@ async def resolve_canvas_wiring(
             )
             is not None
         ):
-            edge_id_text, layer = edge_meta[idx]
             unwireable.append(
                 UnwireableEdge(
                     index=idx,
-                    edge_id=edge_id_text,
+                    edge_id=str(edges[idx].get("id") or ""),
                     source_device_id=source_device,
                     target_device_id=target_device,
-                    layer=layer,
+                    layer=(edges[idx].get("data") or {}).get("layer"),
                 )
             )
     unwireable_indices = {edge.index for edge in unwireable}
@@ -985,7 +1083,7 @@ async def resolve_canvas_wiring(
         info = edge_infos[idx]
         if info is None:
             continue
-        source_device, target_device, source_port, target_port, edge_key = info
+        source_device, target_device, source_port, target_port, edge_id = info
         path = chosen[idx]
         if path is None:
             if idx in unwireable_indices:
@@ -1003,7 +1101,7 @@ async def resolve_canvas_wiring(
                 )
                 constrained_edges_skipped.append(
                     SkippedConstrainedEdge(
-                        edge_id=edge_key,
+                        edge_id=edge_id,
                         source_device_id=source_device,
                         target_device_id=target_device,
                         source_port_name=source_port,
@@ -1012,6 +1110,7 @@ async def resolve_canvas_wiring(
                 )
             continue
 
+        edge_key = keys[link_identity(*info[:4])]
         for first, second in zip(path, path[1:]):
             da = first.device_id
             pa = first.port_out
@@ -1019,10 +1118,10 @@ async def resolve_canvas_wiring(
             pb = second.port_in
             if pa is None or pb is None:
                 continue
-            key = (da, pa, db_dev, pb, "L1")
-            if key in seen:
+            identity = connection_identity(da, pa, db_dev, pb, "L1")
+            if identity in seen:
                 continue
-            seen.add(key)
+            seen.add(identity)
             specs.append(
                 WireSpec(
                     device_a_id=da,
@@ -1137,7 +1236,8 @@ def reconcile_connection_sets(
     Returns ``(to_release_rows, to_build_specs, unchanged_count)``. ``to_release`` are
     the existing rows whose identity is absent from the new set (deleted first);
     ``to_build`` are the new specs whose identity is absent from the old set (inserted
-    second); ``unchanged`` is the intersection, left untouched. A wire that moves
+    second); ``unchanged`` is the intersection, whose cables stay as they are (the save
+    writes each one's present line key on its row). A wire that moves
     (ports or layer) has its old identity in ``to_release`` and its new identity in
     ``to_build``, so the move is a release plus a build across the same physical port
     pair, never an in-place mutation.
@@ -1549,8 +1649,18 @@ async def save_fork(
 
         # Release before build: delete and flush the freed rows first so a moved wire
         # cannot collide with its own prior row on the unique constraint.
-        for row in to_release:
-            await db.delete(row)
+        # A cable stored twice, once each way round (an activation wrote that before
+        # #2283), goes with both its rows.
+        released_ids = {_row_identity(row) for row in to_release}
+        present_keys = {_spec_identity(spec): spec.edge_key for spec in new_specs}
+        for row in old_rows:
+            identity = _row_identity(row)
+            if identity in released_ids:
+                await db.delete(row)
+            else:
+                # Issue #2283: a cable the save keeps may serve a line that was drawn
+                # again, or another line, and execution groups a line's hops by this key.
+                row.edge_key = present_keys[identity]
         await db.flush()
         for spec in to_build:
             db.add(
@@ -1647,72 +1757,75 @@ async def save_fork(
 
 def prune_canvas_for_devices(
     canvas: dict | None, removed_ids: set[str]
-) -> tuple[dict | None, bool, set[str], set[str]]:
+) -> tuple[dict | None, bool]:
     """Remove the given devices' nodes and incident edges from a canvas.
 
-    Returns ``(pruned_canvas, changed, remaining_edge_ids, pruned_edge_ids)``. Node
-    device resolution mirrors node_to_device_map (node.data.device.id), so a node this
-    helper keeps is exactly a node the save resolver would keep. The two edge-id sets
-    partition the canvas's identifiable edges: ``pruned_edge_ids`` are edges incident
-    to a removed device's node, ``remaining_edge_ids`` are everything else. A None or
-    empty canvas prunes to itself with empty sets.
-    """
+    Returns ``(pruned_canvas, changed)``. A None or empty canvas prunes to itself."""
     if not canvas:
-        return canvas, False, set(), set()
+        return canvas, False
     nodes = canvas.get("nodes") or []
     edges = canvas.get("edges") or []
-    pruned_node_ids = {
-        node.get("id")
-        for node in nodes
-        if str(((node.get("data") or {}).get("device") or {}).get("id")) in removed_ids
-    }
-    kept_nodes = [n for n in nodes if n.get("id") not in pruned_node_ids]
-    kept_edges: list[dict] = []
-    dropped_edges: list[dict] = []
-    for edge in edges:
-        if edge.get("source") in pruned_node_ids or edge.get("target") in pruned_node_ids:
-            dropped_edges.append(edge)
-        else:
-            kept_edges.append(edge)
-    changed = len(kept_nodes) != len(nodes) or bool(dropped_edges)
-    pruned = {**canvas, "nodes": kept_nodes, "edges": kept_edges}
-    remaining_edge_ids = {str(e.get("id")) for e in kept_edges if e.get("id") is not None}
-    pruned_edge_ids = {str(e.get("id")) for e in dropped_edges if e.get("id") is not None}
-    return pruned, changed, remaining_edge_ids, pruned_edge_ids
+
+    def is_removed(node: dict) -> bool:
+        try:
+            # However the canvas spells the id, as ``node_to_device_map`` reads it.
+            device_id = uuid.UUID(((node.get("data") or {}).get("device") or {}).get("id"))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return str(device_id) in removed_ids
+
+    pruned_node_ids = {node.get("id") for node in nodes if is_removed(node)}
+    kept_nodes = [n for n in nodes if not is_removed(n)]
+    kept_edges = [e for e in edges if not pruned_node_ids & {e.get("source"), e.get("target")}]
+    changed = len(kept_nodes) != len(nodes) or len(kept_edges) != len(edges)
+    return {**canvas, "nodes": kept_nodes, "edges": kept_edges}, changed
 
 
 def _rows_released_by_prune(
-    rows: list[ForkConnection],
-    removed: set[str],
-    remaining_edge_ids: set[str],
-    pruned_edge_ids: set[str],
+    rows: list[ForkConnection], removed: set[str], lines: ForkLines
 ) -> list[ForkConnection]:
-    """Select the fork_connections a device removal releases (issue #459).
+    """Select the fork_connections a device removal releases (issue #459, TOPO-PRUNE-1).
 
-    The intended set is ``fork_connections`` (the last saved wiring), never the draft
-    canvas, and the edge-id sets come from the last SAVED canvas. A row releases when:
+    The intended set is ``fork_connections`` (the last saved wiring) and the lines are
+    those of the last SAVED version (``ForkLines``), never the draft canvas. With the
+    lines known, a row:
 
-    - its edge_key belongs to a PRUNED saved edge (an edge whose endpoint device was
-      removed): every hop of that edge releases, including far hops that do not touch
-      the removed device (a multi-hop path's remote cable); or
-    - it touches a removed device and its edge_key is NOT a REMAINING saved edge. A
-      row whose edge_key IS a remaining edge is a through-hop: the removed device sits
-      mid-path on an edge between devices still held, and that wiring stays. A NULL or
-      stale edge_key on a row touching a removed device cannot prove a remaining edge
-      is served, so it releases (the pre-#345 ungrouped rows and the loose-draft
-      divergence case both land here).
+    - stays when its cable serves a line that does not end on a removed device: the
+      removed device, if the cable touches it, sits mid-path between devices still held;
+    - otherwise releases when its cable serves a line that ends on a removed device
+      (every hop of the line, far ones too), or when it touches a removed device.
+
+    With no line known (a version that stored no paths and holds no canvas that can be
+    read) a row releases when it touches a removed device, and so does every row that shares
+    its stored ``edge_key``.
     """
-    released: list[ForkConnection] = []
-    for row in rows:
-        edge_key = str(row.edge_key) if row.edge_key is not None else None
-        if edge_key is not None and edge_key in pruned_edge_ids:
-            released.append(row)
-            continue
-        if str(row.device_a_id) not in removed and str(row.device_b_id) not in removed:
-            continue
-        if edge_key is None or edge_key not in remaining_edge_ids:
-            released.append(row)
-    return released
+
+    def touches(row: ForkConnection) -> bool:
+        return str(row.device_a_id) in removed or str(row.device_b_id) in removed
+
+    if lines.paths is None:
+        cut = {row.edge_key for row in rows if row.edge_key is not None and touches(row)}
+        return [row for row in rows if touches(row) or row.edge_key in cut]
+    ending = {line for line in lines.paths if any(device in removed for device, _port in line)}
+    going = lines.cables_of(ending)
+    staying = lines.cables_of(set(lines.paths) - ending)
+    return [
+        row
+        for row in rows
+        if _row_identity(row) not in staying and (_row_identity(row) in going or touches(row))
+    ]
+
+
+def _grouped_otherwise(
+    rows: list[ForkConnection], keys: dict[tuple, str], lines: ForkLines
+) -> bool:
+    """Whether grouping ``rows`` by their stored ``edge_key`` gives other lines than the
+    canvas draws. A line only drawn again changes its id on all its rows alike, so its
+    group is the same one and this is False."""
+    pairs = {(row.edge_key, lines.key_of(row, keys)) for row in rows}
+    return len({old for old, _new in pairs}) != len(pairs) or (
+        len({new for _old, new in pairs}) != len(pairs)
+    )
 
 
 def _link_paths_after_prune(
@@ -1743,14 +1856,15 @@ async def prune_fork_devices(
     """Release removed devices' wiring from the fork's INTENDED set (issue #459).
 
     The ADR 0009 Decision 6 REMOVE half, redesigned to never read the draft canvas as
-    wiring intent: the release is computed set-arithmetically from ``fork_connections``
-    (the last saved wiring) plus the last SAVED canvas's edge incidence, so an unsaved
-    draft edit can neither be built nor released by a device removal. Three effects in
-    one transaction:
+    wiring intent: the release is computed from ``fork_connections`` (the last saved
+    wiring) and the lines of the last SAVED version (``ForkLines``), so an unsaved
+    draft edit can neither be built nor released by a device removal. Effects in one
+    transaction:
 
     - the released rows are deleted (their cross-reservation port claims free with
       them; a pure release computes no ``to_build``, so unlike a save this can never
       409 on a port claim, issue #462's deterministic trigger);
+    - every row that stays takes its line's present key (issue #2283);
     - the stored DRAFT canvas is scrubbed of the removed devices' nodes and incident
       edges, leaving every other draft edit untouched (unsaved edges between remaining
       devices survive, un-built and un-released), so a later user save cannot rebuild
@@ -1765,6 +1879,12 @@ async def prune_fork_devices(
     replaced the draft). Idempotent: a replay finds nothing to release and returns
     ``changed`` False with no version appended (a draft-only scrub earns no version;
     drafts are cheap and fork_versions must only snapshot saved states).
+
+    One prune that releases nothing does append a version: of a fork whose rows, grouped
+    by their stored ``edge_key``, are not the lines its canvas draws, which a save before
+    #2283 left behind. Execution paired those hops wrongly then, and only a new version
+    makes it apply the fork again (WIRE-ORDER-3). The rows take their keys in it, so the
+    replay finds them right.
     """
     removed = {str(d) for d in device_ids}
     fork_id = fork.id
@@ -1807,14 +1927,48 @@ async def prune_fork_devices(
             .all()
         )
 
-    async def _saved_canvas(version: ForkVersion | None) -> dict | None:
-        # A saved canvas that fails the shape check is read as none: no edge is
-        # known to remain, so every row touching a removed device releases, and
-        # the appended version's canvas is null.
-        if version is None:
-            return None
-        return await readable_canvas_or_none(
-            version.canvas_data, kind="fork_version", row_id=version.id
+    async def _plan(
+        version: ForkVersion | None, rows: list[ForkConnection]
+    ) -> tuple[dict | None, list[ForkConnection], dict[uuid.UUID, str | None], bool]:
+        """The saved canvas without the removed devices, the rows that release, the key
+        of each row that stays, and whether the rows are grouped otherwise. A saved canvas
+        that fails the shape check is read as none, and the version appended holds null."""
+        stored = version.canvas_data if version is not None else None
+        saved = (
+            await readable_canvas_or_none(stored, kind="fork_version", row_id=version.id)
+            if version is not None
+            else None
+        )
+        lines = await load_fork_lines(
+            saved,
+            version.link_paths if version is not None else None,
+            rows,
+        )
+        released = _rows_released_by_prune(rows, removed, lines)
+        gone = {row.id for row in released}
+        staying = [row for row in rows if row.id not in gone]
+        # The lines that end on a removed device leave the canvas with it, so what they
+        # shared with another line is that line's now.
+        left = ForkLines(
+            lines=tuple(
+                (idx, info)
+                for idx, info in lines.lines
+                if str(info[0]) not in removed and str(info[1]) not in removed
+            ),
+            paths=None
+            if lines.paths is None
+            else {
+                line: hops
+                for line, hops in lines.paths.items()
+                if not any(device in removed for device, _port in line)
+            },
+        )
+        keys = left.key_by_cable()
+        return (
+            prune_canvas_for_devices(saved, removed)[0],
+            released,
+            {row.id: left.key_of(row, keys) for row in staying},
+            _grouped_otherwise(staying, keys, left),
         )
 
     async def _pruned_draft(draft: dict | None) -> tuple[dict | None, bool]:
@@ -1823,20 +1977,15 @@ async def prune_fork_devices(
         readable = await readable_canvas_or_none(draft, kind="fork", row_id=fork_id)
         if readable is None:
             return draft, False
-        pruned, changed, _, _ = prune_canvas_for_devices(readable, removed)
-        return pruned, changed
+        return prune_canvas_for_devices(readable, removed)
 
     latest = await _latest_version()
     current_version = latest.version_number if latest is not None else 0
-    saved_canvas = await _saved_canvas(latest)
-    _, _, remaining_edge_ids, pruned_edge_ids = prune_canvas_for_devices(saved_canvas, removed)
-    to_release = _rows_released_by_prune(
-        await _current_rows(), removed, remaining_edge_ids, pruned_edge_ids
-    )
+    _saved, to_release, _keys, grouped_otherwise = await _plan(latest, await _current_rows())
     l3_to_release_precheck = await _current_l3_rows()
     pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data)
 
-    if not to_release and not l3_to_release_precheck:
+    if not to_release and not l3_to_release_precheck and not grouped_otherwise:
         if draft_changed:
             fork.canvas_data = pruned_draft
             await db.commit()
@@ -1861,19 +2010,16 @@ async def prune_fork_devices(
         fork.canvas_data = (await _pruned_draft(committed_draft))[0]
 
         latest_now = await _latest_version()
-        pruned_saved, _, remaining_now, pruned_now = prune_canvas_for_devices(
-            await _saved_canvas(latest_now), removed
-        )
-        snapshot.canvas_data = pruned_saved
-
-        release_rows = _rows_released_by_prune(
-            await _current_rows(), removed, remaining_now, pruned_now
-        )
+        rows_now = await _current_rows()
+        snapshot.canvas_data, release_rows, keys_now, _ = await _plan(latest_now, rows_now)
         snapshot.link_paths = _link_paths_after_prune(
             latest_now.link_paths if latest_now is not None else None, removed, release_rows
         )
         for row in release_rows:
             await db.delete(row)
+        for row in rows_now:
+            if row.id in keys_now:
+                row.edge_key = keys_now[row.id]
 
         # ADR 0014 phase 1 (issue #34): release the removed devices' L3 routing
         # intent in the same transaction. Re-read fresh (mirroring the wiring
@@ -1911,6 +2057,7 @@ async def prune_fork_devices(
 
 __all__ = [
     "CanvasWiringResolution",
+    "ForkLines",
     "ForkPruneResult",
     "ForkSaveResult",
     "WireSpec",
@@ -1921,6 +2068,8 @@ __all__ = [
     "gate_l3_intent",
     "l3_intent_changed",
     "l3_row_from_spec",
+    "line_keys",
+    "load_fork_lines",
     "lock_port_claims",
     "node_to_device_map",
     "node_to_element_map",
