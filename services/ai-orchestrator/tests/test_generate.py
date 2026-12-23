@@ -2397,6 +2397,20 @@ async def test_pathfind_batch_fails_closed_when_cabling_cannot_answer(
     assert str(excinfo.value) == message
 
 
+async def test_a_failed_pathfind_request_is_logged_by_class(monkeypatch, caplog):
+    """The exception's own text can name the internal address, so it is not logged."""
+    from app.services import cabling_client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"refused by {request.url}", request=request)
+
+    _patch_cabling_transport(monkeypatch, handler)
+    with pytest.raises(CablingUnavailableError):
+        await cabling_client.fetch_pathfind_batch("caller-jwt", [("s0", "t0")])
+    (line,) = [m for m in caplog.messages if m.startswith("pathfind_batch_")]
+    assert line == "pathfind_batch_transport_error: ConnectError"
+
+
 @pytest.mark.parametrize(
     ("detail", "refusal", "charged"),
     [

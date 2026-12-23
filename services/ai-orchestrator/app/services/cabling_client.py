@@ -84,7 +84,7 @@ async def fetch_pathfind_batch(
                 async with asyncio.timeout_at(deadline):
                     resp = await client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
-                logger.warning("pathfind_batch_transport_error: %s", e)
+                logger.warning("pathfind_batch_transport_error: %s", type(e).__name__)
                 raise CablingUnavailableError("pathfind request failed") from e
             except TimeoutError:
                 logger.warning("pathfind_batch_deadline_passed")
