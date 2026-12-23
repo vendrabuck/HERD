@@ -964,18 +964,22 @@ def _validation_entry_text(entry: Any) -> str:
 
 
 def _sections_usable(sections: Any) -> bool:
-    """Whether a template's `sections` say which fields it defines: a list of sections,
-    each an object with a list of fields, each an object with a non-empty text `key`. An
-    empty list says that it defines none. A field's missing or unknown `type` is usable:
-    the shared rule counts it as a password field."""
-    return isinstance(sections, list) and all(
-        isinstance(section, dict)
-        and isinstance(section.get("fields"), list)
+    """Whether a template's `sections` say which fields it defines: a list of at least one
+    section (INV-TPL-4), each an object with a list of fields, each an object with a
+    non-empty text `key`. A field's missing or unknown `type` is usable: the shared rule
+    counts it as a password field."""
+    return (
+        isinstance(sections, list)
+        and len(sections) > 0
         and all(
-            isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
-            for field in section["fields"]
+            isinstance(section, dict)
+            and isinstance(section.get("fields"), list)
+            and all(
+                isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
+                for field in section["fields"]
+            )
+            for section in sections
         )
-        for section in sections
     )
 
 
@@ -2022,8 +2026,8 @@ class ToolDispatcher:
     async def _strip_password_fields(self, obj: dict[str, Any], template_id: Any) -> dict[str, Any]:
         """Drop from a device's or port's field_data every key
         `herd_common.field_masking.keys_treated_as_password` names for its template;
-        when the template cannot be read or has no section to check the keys against, or
-        field_data is not an object, drop the whole field_data block."""
+        when the template cannot be read, or field_data is not an object, drop the whole
+        field_data block."""
         result = dict(obj)
         if result.get("field_data") is None:
             return result
@@ -2032,7 +2036,7 @@ class ToolDispatcher:
             result["_field_data_stripped"] = "field_data unreadable; closed-by-default"
             return result
         fields = await self._template_fields(template_id)
-        if fields is None or fields[0] == []:
+        if fields is None:
             # No fields to check the keys against; closed-by-default: drop it wholesale.
             result["field_data"] = {}
             result["_field_data_stripped"] = "template fetch failed; closed-by-default"

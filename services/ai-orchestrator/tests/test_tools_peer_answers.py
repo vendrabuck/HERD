@@ -418,7 +418,8 @@ async def test_a_template_that_cannot_be_read_empties_field_data(caplog, tool, b
 @pytest.mark.parametrize("tool", ["get_device", "get_device_ports"])
 @pytest.mark.parametrize("template_type", ["device", "dynamic"])
 async def test_a_template_without_a_section_empties_field_data(tool, template_type):
-    """AI-TOOL-4: `sections` is `[]`, which defines no field to check a key against."""
+    """AI-TOOL-4: an answer whose `sections` is `[]` is not one the tool can check a key
+    against."""
     template = {**TEMPLATE_ROW, "template_type": template_type, "sections": []}
     result, _ = await _call(Peers(template=json.dumps(template).encode()), tool)
     assert result["is_error"] is False
@@ -457,6 +458,17 @@ async def test_no_write_without_a_template_to_check_the_fields_against(body, rea
     assert await _refused_before_the_write(peers, payload) == UNREADABLE
 
 
+@pytest.mark.parametrize("payload", [{"vlan": 3}, {"pw": "x"}, {}])
+@pytest.mark.parametrize("template_type", ["device", "dynamic"])
+async def test_a_template_without_a_section_refuses_with_no_write_request(template_type, payload):
+    """AI-WRITE-2: an answer whose `sections` is `[]` is not one the tool can check fields
+    against."""
+    template = {**TEMPLATE_ROW, "template_type": template_type, "sections": []}
+    peers = Peers(template=json.dumps(template).encode())
+    assert await _refused_before_the_write(peers, payload) == UNREADABLE
+    assert "template" in peers.seen
+
+
 @pytest.mark.parametrize(
     "body,reason",
     _bodies(
@@ -482,11 +494,10 @@ async def test_no_write_for_a_device_without_a_template():
 @pytest.mark.parametrize(
     "sections",
     [
-        [],
         [{"name": "a", "fields": []}],
         [{"name": "a", "fields": [{"key": "vlan", "type": "number"}]}],
     ],
-    ids=["no section", "a section without fields", "no password field"],
+    ids=["a section without fields", "no password field"],
 )
 async def test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through(sections):
     """The honest path of AI-WRITE-2."""

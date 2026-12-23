@@ -1671,10 +1671,11 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   under `str.casefold`, the comparison inventory and execution use). A row with no template id has every key dropped, on any template type; when the
   template cannot be read, `field_data` is emptied entirely. A template cannot be read
   when its request fails, or when its answer does not carry the id asked for or does not
-  say which fields it defines: `sections` must be a list of objects, each with a list of
-  `fields`, each an object with a non-empty text `key` (`_sections_usable`, issue #2249).
-  An empty `sections` can be read and defines no field; `field_data` is emptied for it, as
-  it is when `field_data` is not an object. \
+  say which fields it defines: `sections` must be a list of at least one object
+  (INV-TPL-4), each with a list of `fields`, each an object with a non-empty text `key`
+  (`_sections_usable`, issue #2249). An answer whose `sections` is missing, null, empty, or
+  malformed is not one the tool can check fields against. `field_data` is emptied too when
+  it is not an object. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`, `_sections_usable`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_template_that_cannot_be_read_empties_field_data`, `test_a_template_without_a_section_empties_field_data`, `test_a_row_that_cannot_be_checked_has_its_field_data_emptied`)
 - **AI-TOOL-5.** `get_device_current_config` answers the configuration version last
@@ -1977,15 +1978,16 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-WRITE-2.** `propose_config_change` refuses a payload containing any of the
   template's password field keys at any depth (keys are compared without regard to case,
   as AI-TOOL-4 compares them), and refuses, with no write request, when it
-  cannot read the template it checks the fields against (AI-TOOL-4 says when; the device's
-  answer must name it) with `could not load device template; refusing to write`, or when the
+  cannot read the template it checks the fields against (AI-TOOL-4 says when, an answer whose
+  `sections` is missing, null, empty, or malformed among them; the device's answer must name
+  the template) with `could not load device template; refusing to write`, or when the
   device has none with `the device has no template to check the payload against; refusing to
   write`; otherwise it creates a config version through inventory with the
   description cut to 500 characters. A 422 comes back as a soft
   `{validation: errors, detail}` result, its `detail` as AI-WRITE-6 says, and a 403 as a
   tool error; success records a `config_version_created` side effect. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_password_keys_of_device`, `_sections_usable`, `_flatten_password_keys_present`) \
-  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`, `test_a_payload_key_is_compared_without_regard_to_case`, `test_a_payload_key_that_differs_by_more_than_case_is_written`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
+  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_a_template_without_a_section_refuses_with_no_write_request`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`, `test_a_payload_key_is_compared_without_regard_to_case`, `test_a_payload_key_that_differs_by_more_than_case_is_written`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
 - **AI-WRITE-3.** `schedule_config_apply` always schedules a dry run, whatever the
   arguments say, `delay_seconds` (5 to 600, default 30) from now and tagged with the
   route's reservation id; a 403, 409, or 422 becomes a tool error carrying the refusal's
