@@ -222,6 +222,21 @@ async def list_devices(
     return list(result.unique().scalars().all()), total
 
 
+def resolve_poll_interval(own: int | None, inherited: int | None) -> int | None:
+    """A device's poll interval: its own value, else its template's, else none. THE one
+    resolution (INV-POLL-3): the registry route, the device reads, and the internal batch
+    answer all take it from here, so no two of them can name different intervals for one
+    device (issue #2216). A stored value is given as it is, one below the floor included
+    (only a direct database change leaves one); execution skips such a value."""
+    return own if own is not None else inherited
+
+
+def resolved_poll_interval(device: Device) -> int | None:
+    """`resolve_poll_interval` of a loaded device, whose template is loaded with it."""
+    inherited = device.template.poll_interval_seconds if device.template else None
+    return resolve_poll_interval(device.poll_interval_seconds, inherited)
+
+
 async def get_device(db: AsyncSession, device_id: uuid.UUID) -> Device | None:
     result = await db.execute(select(Device).where(Device.id == device_id))
     return result.unique().scalar_one_or_none()

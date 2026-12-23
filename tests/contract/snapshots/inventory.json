@@ -932,11 +932,13 @@
         "connection_type": "anyOf",
         "id": "string",
         "name": "string",
+        "resolved_poll_interval_seconds": "anyOf",
         "status": "#/components/schemas/DeviceStatus"
       },
       "required": [
         "id",
         "name",
+        "resolved_poll_interval_seconds",
         "status"
       ],
       "type": "object"
