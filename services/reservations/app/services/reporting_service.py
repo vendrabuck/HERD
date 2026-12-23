@@ -839,9 +839,8 @@ def _build_fleet_section(
     total_reserved = 0.0
     idle = 0
     for d in fleet_devices:
-        try:
-            device_id = uuid.UUID(str(d["id"]))
-        except (KeyError, ValueError, TypeError):
+        device_id = _fleet_device_id(d)
+        if device_id is None:
             # Issue #1577: the entry's type only, never its text (an upstream value).
             logger.warning(
                 "fleet report skipping inventory device with unusable id (a %s)",
@@ -874,6 +873,16 @@ def _build_fleet_section(
     )
 
 
+def _fleet_device_id(entry: object) -> uuid.UUID | None:
+    """The id of one entry of inventory's device list, or None when it has no usable
+    one: the one reading the fleet walk counts distinct devices by and the fleet
+    section keys its rows by."""
+    try:
+        return uuid.UUID(str(entry["id"]))  # type: ignore[index]
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     """Fetch the full device list from inventory for the fleet section.
 
@@ -893,10 +902,19 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
     not reach `total`, it returns None. A walk not finished within
     `FLEET_DEVICE_WALK_DEADLINE_SECONDS` is cancelled and returns None too (issue
     #2016), never the devices read so far.
+
+    Each device is returned once, and only distinct device ids count toward `total`
+    (issue #2021). Inventory lists newest first (`created_at` descending, then `id`), so
+    a device created during the walk shifts the rows after it and an honest later page
+    repeats one: a device already read is dropped and the walk goes on, reading the
+    pushed rows on the pages that follow. An inventory that answers its first page
+    again for every `skip` never reaches `total` and is None at the page bound. An entry
+    without a usable id is kept but not counted.
     """
     if not auth_header:
         return None
     devices: list[dict] = []
+    seen: set[uuid.UUID] = set()
     skip = 0
     limit = 500
     # Read when the walk starts, so the log line names the deadline in force.
@@ -932,15 +950,21 @@ async def fetch_fleet_devices(auth_header: str | None) -> list[dict] | None:
                         extra={"action": "fleet_inventory_answer_unusable", "reason": exc.reason},
                     )
                     return None
-                devices.extend(items)
+                for item in items:
+                    device_id = _fleet_device_id(item)
+                    if device_id is not None:
+                        if device_id in seen:
+                            continue
+                        seen.add(device_id)
+                    devices.append(item)
                 skip += limit
-                if len(items) < limit or (has_total and len(devices) >= total):
+                if len(items) < limit or (has_total and len(seen) >= total):
                     break
             else:
                 # The page bound (LIST_WALK_MAX_PAGES pages of 500, 100,000 devices;
                 # issue #1991): a fleet this large means something is wrong (or
                 # reporting needs a server-side aggregation rethink).
-                logger.warning("fleet report device fetch aborted after %s devices", len(devices))
+                logger.warning("fleet report device fetch aborted after %s devices", len(seen))
                 return None
     except httpx.HTTPError as exc:
         logger.warning(

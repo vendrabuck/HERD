@@ -782,7 +782,7 @@ _UPSTREAM_ERRORS = {
     "list-detail": (422, b'{"detail": [{"msg": "bad"}]}', [{"msg": "bad"}]),
     "object-without-detail": (500, b'{"message": "boom"}', {"message": "boom"}),
     "json-list-body": (400, b'["a", "b"]', ["a", "b"]),
-    "plain-text": (502, b"bad gateway from the proxy", "bad gateway from the proxy"),
+    "plain-text": (502, b"bad gateway from the proxy", "Upstream error"),
     "empty-body": (503, b"", "Upstream error"),
     "forbidden": (403, b'{"detail": "Not your reservation"}', "Not your reservation"),
 }
@@ -797,8 +797,9 @@ async def test_every_route_answers_an_upstream_error_with_its_status_and_detail(
 ):
     """INTEG-FACADE-12 and -13 on every forwarding route: a non-2xx upstream answer
     is the same status, and the `detail` is the upstream JSON `detail` when the body
-    is an object holding one, else the whole JSON body, else the raw text, else
-    `Upstream error` for an empty body. No route answers a 2xx for it."""
+    is an object holding one, else the whole JSON body, else the fixed `Upstream error`
+    for a body that is not JSON (its text is never answered) or is empty. No route
+    answers a 2xx for it."""
     status, raw, detail = _UPSTREAM_ERRORS[case]
 
     def handler(method_, url, headers, json, params):
@@ -1464,3 +1465,65 @@ async def test_a_wiring_status_at_the_bound_is_relayed_verbatim(monkeypatch, cap
     assert resp.status_code == 200, resp.text
     assert resp.json() == body
     assert _unusable_reasons(caplog) == []
+
+
+# --- an upstream error body the facade cannot render again (INTEG-FACADE-13, issue #2033) ---
+
+# (raw error body, the reason the facade logs it by). A body holding text carries _MARKER.
+_UNRELAYABLE_ERRORS = {
+    "past-the-decoder": (b'{"detail": ' + b"[" * _DEPTH + b"]" * _DEPTH + b"}", "too_deep"),
+    "a-thousand-levels": (json.dumps({"detail": _nested(1000)}).encode(), "too_deep"),
+    "one-past-the-bound": (
+        json.dumps({"detail": _nested(JSON_OBJECT_MAX_DEPTH), "x": _MARKER}).encode(),
+        "too_deep",
+    ),
+    "lone-surrogate": (f'{{"detail": "{_MARKER} \\ud800"}}'.encode(), "not_json"),
+    "lone-surrogate-key": (f'{{"detail": {{"\\udc00": "{_MARKER}"}}}}'.encode(), "not_json"),
+    "nan": (f'{{"detail": {{"a": NaN, "b": "{_MARKER}"}}}}'.encode(), "not_json"),
+    "infinity": (f'{{"detail": [-Infinity, 1e999, "{_MARKER}"]}}'.encode(), "not_json"),
+    "not-json": (f"<html>{_MARKER} proxy page</html>".encode(), "not_json"),
+    "not-utf8": (b'{"detail": "' + _MARKER.encode() + b'\xff"}', "not_json"),
+}
+
+
+@pytest.mark.parametrize(
+    "method,template", _FORWARDING_ROUTES, ids=[f"{m} {t}" for m, t in _FORWARDING_ROUTES]
+)
+@pytest.mark.parametrize("case", list(_UNRELAYABLE_ERRORS))
+async def test_every_route_answers_an_error_body_it_cannot_relay_with_the_fixed_detail(
+    monkeypatch, caplog, method, template, case
+):
+    """INTEG-FACADE-13: a non-2xx whose body does not parse, or parses to a value no
+    response can render again, keeps its status with `Upstream error`. A too-deep body, a
+    lone surrogate, and `NaN` each answered 500 before issue #2033. Nothing upstream sent
+    is in the answer or the log, which names the fixed reason."""
+    raw, reason = _UNRELAYABLE_ERRORS[case]
+    caplog.set_level("DEBUG")
+
+    def handler(method_, url, headers, json, params):
+        return httpx.Response(409, content=raw, headers={"content-type": "application/json"})
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call(method, template)
+
+    assert (resp.status_code, resp.json()) == (409, {"detail": "Upstream error"})
+    assert _MARKER not in caplog.text
+    [record] = [
+        r
+        for r in caplog.records
+        if getattr(r, "action", None) == "v1_reservations_error_body_unusable"
+    ]
+    assert (record.levelno, record.reason) == (logging.WARNING, reason)
+
+
+async def test_an_error_body_at_the_bound_is_relayed_unchanged(monkeypatch):
+    """The other side of the bound: an error body nested exactly `JSON_OBJECT_MAX_DEPTH`
+    levels (its `detail` one fewer) is relayed as sent."""
+    detail = _nested(JSON_OBJECT_MAX_DEPTH - 1)
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(409, json={"detail": detail})
+
+    _install_handler(monkeypatch, handler)
+    resp = await _call("GET", "/reservations/{rid}")
+    assert (resp.status_code, resp.json()) == (409, {"detail": detail})

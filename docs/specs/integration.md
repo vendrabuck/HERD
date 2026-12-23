@@ -272,16 +272,21 @@ the web interface's API does.
   Pinned by: `tests/contract/test_openapi_schema.py` (`test_openapi_signature_matches_snapshot`)
 - **INTEG-FACADE-12.** An upstream answer that is not 2xx is answered with the same
   status, and its `detail` is the upstream JSON `detail` when the body is an object that
-  has one. An unknown `purpose_category` is relayed as reservations' string detail
+  has one and can be relayed (INTEG-FACADE-13). An unknown `purpose_category` is relayed as reservations' string detail
   `Unknown purpose_category; allowed: <list>`, which does not hold the submitted value
   (RES-PURPOSE-1 in `reservations.md`). \
   Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`) \
   Pinned by: `services/integration/tests/test_facade.py` (`test_upstream_error_is_propagated`, `test_an_unknown_purpose_category_relays_the_detail_without_the_value`, `test_every_route_answers_an_upstream_error_with_its_status_and_detail`); `tests/integration/test_v1_facade.py` (`test_v1_propagates_not_found`); `tests/integration/test_purpose_category_flow.py` (`test_purpose_category_unknown_value_rejected_through_facade`)
 - **INTEG-FACADE-13.** When the upstream error body is JSON without a `detail` key, the
-  whole body becomes the `detail`; when it is not JSON, the raw text does, or `Upstream
-  error` when the text is empty. \
-  Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_an_upstream_error_with_its_status_and_detail`)
+  whole body becomes the `detail`. A body the facade cannot relay keeps the upstream
+  status with the fixed `detail` `Upstream error`, never the body's text and never a 500
+  (issue #2033; a body that is not JSON was relayed as its raw text before). Such a
+  body is empty, not JSON, not UTF-8, holds `NaN`, `Infinity`, or a lone surrogate, or
+  nests deeper than `JSON_OBJECT_MAX_DEPTH` (63) levels, itself being level 1; it is
+  logged at WARNING with action `v1_reservations_error_body_unusable` and the helper's
+  reason code alone (`not_json`, `too_deep`). \
+  Enforced in: `services/integration/app/routers/reservations.py` (`_propagate_if_error`, `UPSTREAM_ERROR_DETAIL`); `services/common/herd_common/upstream_body.py` (`read_relayed_body`) \
+  Pinned by: `services/integration/tests/test_facade.py` (`test_every_route_answers_an_upstream_error_with_its_status_and_detail`, `test_every_route_answers_an_error_body_it_cannot_relay_with_the_fixed_detail`, `test_an_error_body_at_the_bound_is_relayed_unchanged`)
 - **INTEG-FACADE-14.** A transport error or a timeout reaching reservations answers 503
   `Reservations service unavailable`, fail closed. The timeout is
   `RESERVATIONS_TIMEOUT_SECONDS` (10 seconds by default) for each phase of the forward:
@@ -1630,7 +1635,7 @@ page's Webhook toggle, which is the unrelated notification channel (section 8.13
 | 503 | `Secrets service unavailable` | a webhook registration whose signing key the secrets service did not store, or a webhook delete whose key it did not confirm removed for any reason but a 409 `secret_in_use` (every 404 but its own `Secret not found` included); the subscription is kept with `delete_pending` true | INTEG-HOOK-24, INTEG-HOOK-25 |
 | 404 | `Notification not found` | unknown or foreign notification on mark read or delete | INTEG-INAPP-6, INTEG-INAPP-9 |
 | 422 | validation list, each item exactly `{type, loc, msg}` | a facade body that fails `V1ReservationRequest`; a facade reservation id that is not a UUID; a webhook body with a bad URL, unknown or empty event types, or an over-long field; a webhook PATCH body that is not exactly a boolean `is_active`; a facade list or notification list parameter out of range | INTEG-FACADE-4, INTEG-FACADE-6, INTEG-FACADE-15, INTEG-HOOK-2, INTEG-HOOK-3, INTEG-HOOK-9, INTEG-INAPP-3 |
-| upstream status | upstream `detail`, body, or text | reservations refused a facade call | INTEG-FACADE-12, INTEG-FACADE-13 |
+| upstream status | upstream `detail` or JSON body, else `Upstream error` | reservations refused a facade call | INTEG-FACADE-12, INTEG-FACADE-13 |
 | 503 | `Reservations service unavailable` | reservations unreachable or slower than 10 seconds, or a 2xx body the facade cannot use | INTEG-FACADE-14, INTEG-FACADE-16 |
 | 503 | `user-profile unreachable` | user-profile unreachable on a preferences read or write | INTEG-PREFS-3 |
 | 503 | `user-profile error: <status>` | user-profile answered 400 or above | INTEG-PREFS-3 |

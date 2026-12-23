@@ -604,7 +604,8 @@ async def test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_int
     the value it returns when inventory cannot answer; when the 200th page is short, or
     reaches `total`, it returns every device. Either way it makes exactly 200 requests
     (a 201st raises _RunawayPaging)."""
-    page = [_inventory_device(uuid.uuid4(), f"dev-{i:03d}") for i in range(500)]
+    held = (MAX_PAGES - 1) * 500 + last_page_size
+    devices = [_inventory_device(uuid.UUID(int=i + 1), f"dev-{i}") for i in range(held)]
     with respx.mock(assert_all_called=False) as router:
         requests: list[httpx.Request] = []
 
@@ -612,7 +613,8 @@ async def test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_int
             requests.append(request)
             if len(requests) > MAX_PAGES:
                 raise _RunawayPaging(f"request {len(requests)} for the fleet")
-            body = {"items": page if len(requests) < MAX_PAGES else page[:last_page_size]}
+            skip = int(request.url.params["skip"])
+            body: dict = {"items": devices[skip : skip + 500]}
             if total != "absent":
                 body["total"] = total
             return httpx.Response(200, json=body)
@@ -624,7 +626,68 @@ async def test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_int
     if nulled:
         assert result is None
     else:
-        assert result == page * (MAX_PAGES - 1) + page[:last_page_size]
+        assert result == devices
+
+
+# --- issue #2021: the walk counts distinct devices ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [1000, "absent"], ids=["two-pages", "absent"])
+async def test_an_inventory_that_repeats_its_first_page_is_a_null_fleet(caplog, total):
+    """OPS-REPORT-10: an inventory that ignores `skip` and answers page 1 again, with a
+    `total` of two pages, used to end the walk with page 1 listed twice and page 2 never
+    read. A repeat is dropped and never counted toward `total`, so the walk never ends
+    by it, and the fleet is None at the page bound."""
+    page = [_inventory_device(uuid.uuid4(), f"dev-{i:03d}") for i in range(500)]
+    body: dict = {"items": page}
+    if total != "absent":
+        body["total"] = total
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(url__startswith=INVENTORY_DEVICES_URL).mock(
+            return_value=httpx.Response(200, json=body)
+        )
+        assert await fetch_fleet_devices(CALLER_BEARER) is None
+    assert route.call_count == MAX_PAGES
+    assert "aborted after 500 devices" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [700, 1000, 1200], ids=["short-page", "two-full", "three-pages"])
+@pytest.mark.parametrize("created", [1, 3, 500], ids=["one", "three", "a-whole-page"])
+async def test_devices_created_during_the_walk_repeat_none_and_hide_none(held, created):
+    """Why a repeat is dropped, not refused: inventory lists newest first, so devices
+    created between two pages push the rest back and the next page repeats rows. Every
+    device held when the walk began is listed, once, in order; before issue #2021 the
+    pushed ones were listed twice."""
+    devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(held)]
+    newer = [_inventory_device(uuid.uuid4(), f"new-{i:04d}") for i in range(created)]
+    asked = 0
+
+    def _page(request: httpx.Request) -> httpx.Response:
+        nonlocal asked
+        asked += 1
+        assert asked <= 6, "the walk did not end"
+        now = devices if asked == 1 else newer + devices
+        skip = int(request.url.params["skip"])
+        return httpx.Response(200, json={"items": now[skip : skip + 500], "total": len(now)})
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(url__startswith=INVENTORY_DEVICES_URL).mock(side_effect=_page)
+        assert await fetch_fleet_devices(CALLER_BEARER) == devices
+
+
+@pytest.mark.asyncio
+async def test_an_entry_without_a_usable_id_is_kept_but_not_counted_toward_total():
+    """OPS-REPORT-10's lenient entries: 499 devices and one entry with no usable id are a
+    full page with a `total` of 500. The walk has read 499 distinct ids, so it asks once
+    more, and hands every entry on for the section to skip and warn about."""
+    devices = [_inventory_device(uuid.uuid4(), f"dev-{i:04d}") for i in range(499)]
+    devices.insert(7, {"id": None, "name": "odd"})
+    with respx.mock(assert_all_called=False) as router:
+        requests = _fake_inventory(router, devices, 500)
+        assert await fetch_fleet_devices(CALLER_BEARER) == devices
+    assert len(requests) == 2
 
 
 # Issue #1977: a `total` that is present but is not a non-negative JSON integer. Each
@@ -1164,13 +1227,16 @@ def _slow_inventory(router, delay: float, full_pages: int) -> list[httpx.Request
     import asyncio
 
     seen: list[httpx.Request] = []
-    page = [_inventory_device(uuid.UUID(int=i + 1), f"dev-{i:03d}") for i in range(500)]
     last = [_inventory_device(uuid.UUID(int=10**9), "dev-last")]
 
     async def _page(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         await asyncio.sleep(delay)
         index = int(request.url.params["skip"]) // 500
+        page = [
+            _inventory_device(uuid.UUID(int=index * 500 + i + 1), f"dev-{index}-{i:03d}")
+            for i in range(500)
+        ]
         return httpx.Response(200, json={"items": page if index < full_pages else last})
 
     router.get(url__startswith=INVENTORY_DEVICES_URL).mock(side_effect=_page)
