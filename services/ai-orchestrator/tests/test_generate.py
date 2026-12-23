@@ -2311,7 +2311,9 @@ async def test_pathfind_batch_chunks_at_200_with_the_callers_jwt(monkeypatch):
         pairs = _json.loads(request.content)["pairs"]
         sizes.append(len(pairs))
         auth.append(request.headers["Authorization"])
-        return httpx.Response(200, json={"results": [{"reachable": True} for _ in pairs]})
+        return httpx.Response(
+            200, json={"results": [{**pair, "reachable": True} for pair in pairs]}
+        )
 
     real_client = httpx.AsyncClient
 
@@ -2375,8 +2377,8 @@ def _pathfind_no_results(request):
     [
         (_pathfind_connect_error, "pathfind request failed"),
         (_pathfind_503, "pathfind returned HTTP 503"),
-        (_pathfind_non_json, "pathfind returned a non-JSON body"),
-        (_pathfind_no_results, "pathfind returned no results list"),
+        (_pathfind_non_json, "pathfind returned an unusable body"),
+        (_pathfind_no_results, "pathfind returned an unusable body"),
     ],
     ids=["transport-error", "non-200", "non-json-body", "missing-results-list"],
 )
@@ -2393,6 +2395,20 @@ async def test_pathfind_batch_fails_closed_when_cabling_cannot_answer(
     with pytest.raises(CablingUnavailableError) as excinfo:
         await cabling_client.fetch_pathfind_batch("caller-jwt", [("s0", "t0")])
     assert str(excinfo.value) == message
+
+
+async def test_a_failed_pathfind_request_is_logged_by_class(monkeypatch, caplog):
+    """AI-RESOLVE-6: a transport error is logged by its class name only."""
+    from app.services import cabling_client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"refused by {request.url}", request=request)
+
+    _patch_cabling_transport(monkeypatch, handler)
+    with pytest.raises(CablingUnavailableError):
+        await cabling_client.fetch_pathfind_batch("caller-jwt", [("s0", "t0")])
+    (line,) = [m for m in caplog.messages if m.startswith("pathfind_batch_")]
+    assert line == "pathfind_batch_transport_error: ConnectError"
 
 
 @pytest.mark.parametrize(
@@ -3371,7 +3387,9 @@ def _slow_pathfind(delay: float, asked: list[int]):
         pairs = json.loads(request.content)["pairs"]
         asked.append(len(pairs))
         await asyncio.sleep(delay)
-        return httpx.Response(200, json={"results": [{"reachable": True} for _ in pairs]})
+        return httpx.Response(
+            200, json={"results": [{**pair, "reachable": True} for pair in pairs]}
+        )
 
     return handler
 

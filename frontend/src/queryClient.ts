@@ -23,7 +23,13 @@ export const queryClient = createQueryClient({
  * logout in another tab arriving as a storage event, a refused refresh, a
  * whole-storage clear, or a switch to another account) the query cache is
  * emptied and the preferences store reset, so the next account to sign in in
- * this tab never sees the previous account's data. Returns the unsubscribe.
+ * this tab never sees the previous account's data.
+ *
+ * The signed-in account can also change with no such edge, when `setTokens`
+ * replaces one account's tokens with another's (issue #2253). Both are then
+ * cleared as well. The app's layout stays mounted, so the queries in use are
+ * reset, which also asks for them again, where `clear` would leave their
+ * observers on the old answers. Returns the unsubscribe.
  *
  * No import cycle: this module imports the two stores, and nothing under
  * src/stores or src/api imports it; only main.tsx (and tests) do.
@@ -33,6 +39,9 @@ export function resetOnSignOut(client: QueryClient): () => void {
     if (previous.isAuthenticated && !state.isAuthenticated) {
       client.clear();
       usePreferencesStore.getState().clear();
+    } else if (previous.isAuthenticated && previous.lastSubject !== state.lastSubject) {
+      usePreferencesStore.getState().clear();
+      void client.resetQueries();
     }
   });
 }
