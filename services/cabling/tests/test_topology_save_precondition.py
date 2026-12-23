@@ -508,7 +508,5 @@ async def test_the_precondition_409_and_the_edit_lock_409_are_told_apart(client)
         lookup.assert_awaited_once()
     assert locked.status_code == 409
     assert "error" not in locked.json()["detail"]
-    assert locked.json()["detail"]["reservations"] == [
-        {"id": "r1", "status": "ACTIVE", "end_time": None}
-    ]
+    assert locked.json()["detail"]["reservations"] == [{"status": "ACTIVE"}]
     assert (await _stored(topology_id))[:2] == (2, CANVAS_2)

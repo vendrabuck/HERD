@@ -236,6 +236,8 @@ describe("forkConflictDetail checks the holder fields (issue #2068)", () => {
   it.each([
     ["a named holder", { ...GOOD, ...HOLDER }],
     ["a named holder with an empty owner name", { ...GOOD, ...HOLDER, owner_name: "" }],
+    ["a named holder with a purpose", { ...GOOD, ...HOLDER, purpose: "soak" }],
+    ["a named holder with a null purpose", { ...GOOD, ...HOLDER, purpose: null }],
     ["no holder fields", GOOD],
   ])("accepts %s", (_name, conflict) => {
     expect(forkConflictDetail(err409(conflict))?.conflicts).toEqual([conflict]);
@@ -245,6 +247,8 @@ describe("forkConflictDetail checks the holder fields (issue #2068)", () => {
     ["an owner name with no window", { ...GOOD, owner_name: "Pat Lee" }],
     ["a window with no owner name", { ...GOOD, start_time: HOLDER.start_time, end_time: HOLDER.end_time }],
     ["a missing end", { ...GOOD, owner_name: "Pat Lee", start_time: HOLDER.start_time }],
+    ["a purpose with no owner or window", { ...GOOD, purpose: "soak" }],
+    ["an object purpose", { ...GOOD, ...HOLDER, purpose: { a: 1 } }],
     ["a numeric owner name", { ...GOOD, ...HOLDER, owner_name: 7 }],
     ["a null owner name", { ...GOOD, ...HOLDER, owner_name: null }],
     ["a start that names no instant", { ...GOOD, ...HOLDER, start_time: "soon" }],

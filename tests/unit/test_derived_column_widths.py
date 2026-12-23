@@ -122,6 +122,11 @@ CUT_TO_FIT: dict[Column, tuple[str, str]] = {
         "services/notifications/tests/test_event_router_health.py",
         "test_every_device_name_length_gives_a_title_within_the_column",
     ),
+    # A reservation's purpose (up to 2000 characters) in a notification's body (#2153).
+    (_NOTIFICATION, "Notification", "body"): (
+        "services/notifications/tests/test_reservation_purpose_in_text.py",
+        "test_the_longest_purpose_leaves_a_body_its_column_holds",
+    ),
 }
 
 

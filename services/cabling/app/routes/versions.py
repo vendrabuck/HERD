@@ -16,7 +16,10 @@ from app.schemas.topology import (
 )
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import require_readable_canvas
-from app.services.reservation_guard import find_blocking_reservations
+from app.services.reservation_guard import (
+    blocking_reservations_for_caller,
+    find_blocking_reservations,
+)
 from app.services.version_diff import diff_canvas
 from app.services.version_service import commit_with_new_version
 
@@ -157,14 +160,9 @@ async def restore_version(
                 status_code=409,
                 detail={
                     "message": "Topology has active reservations; restore blocked",
-                    "reservations": [
-                        {
-                            "id": str(b.get("id")),
-                            "status": b.get("status"),
-                            "end_time": b.get("end_time"),
-                        }
-                        for b in blocking
-                    ],
+                    "reservations": await blocking_reservations_for_caller(
+                        blocking, payload, authorization
+                    ),
                 },
             )
 

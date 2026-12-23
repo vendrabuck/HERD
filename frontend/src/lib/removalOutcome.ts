@@ -1,4 +1,4 @@
-import toast from "react-hot-toast";
+import toast, { type ToastOptions } from "react-hot-toast";
 import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { errorDetail, responseStatus } from "@/lib/errors";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
@@ -68,15 +68,18 @@ export function removalFailureText(
  * taken effect shows `lostText` in a toast that stays until dismissed. The
  * caller's hook reads the list again whatever the outcome, and does not make
  * the failure wait for that read, so the message comes first and the list
- * then shows what is stored.
+ * then shows what is stored. `refusalOptions` go to the refusal's toast, for a
+ * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`).
  */
 export function toastRemovalFailure(
   err: unknown,
   lostText: string,
   refusal: RefusalText,
   rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+  refusalOptions?: ToastOptions,
 ): void {
   if (rule(err)) toastErrorUntilDismissed(lostText);
+  else if (refusalOptions) toast.error(refusalText(err, refusal), refusalOptions);
   else toast.error(refusalText(err, refusal));
 }
 

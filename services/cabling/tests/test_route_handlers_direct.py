@@ -853,7 +853,7 @@ async def test_topology_update_canvas_blocked_by_other_users_reservation():
                     db=db,
                 )
     assert exc.value.status_code == 409
-    assert exc.value.detail["reservations"][0]["id"] == "r1"
+    assert exc.value.detail["reservations"] == [{"status": "ACTIVE"}]
 
 
 @pytest.mark.asyncio
@@ -1181,7 +1181,7 @@ async def test_versions_restore_blocked_by_active_reservation():
                     db=db,
                 )
     assert exc.value.status_code == 409
-    assert exc.value.detail["reservations"][0]["id"] == "r1"
+    assert exc.value.detail["reservations"] == [{"status": "ACTIVE"}]
 
 
 @pytest.mark.asyncio

@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from fastapi.routing import RouteContext
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.enums import TopologyType
+from herd_common.reservation_names import ReservationNamesRequest
 from httpx import ASGITransport, AsyncClient
 
 from tests._harness import TestSessionLocal, override_bearer, override_get_db
@@ -673,6 +674,7 @@ async def _insert_reservation_row(
     topology_id: uuid.UUID | None = None,
     user_id: str = USER_ID,
     device_ids: tuple[str, ...] = (DEVICE_A,),
+    purpose: str | None = "internal-status-test",
 ) -> str:
     """Insert a reservation row directly, bypassing the create router.
 
@@ -692,7 +694,7 @@ async def _insert_reservation_row(
                 device_ids=list(device_ids),
                 topology_id=topology_id,
                 topology_type=TopologyType.PHYSICAL,
-                purpose="internal-status-test",
+                purpose=purpose,
                 start_time=now + start_offset,
                 end_time=now + end_offset,
                 status=status,
@@ -924,6 +926,52 @@ async def test_internal_by_device_bad_token_rejected(internal_client):
         f"/internal/by-device/{DEVICE_A}", headers={"X-Internal-Token": "wrong-token"}
     )
     assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_internal_names_answers_what_names_each_reservation_and_who_may_read_it(
+    internal_client,
+):
+    """Issue #2153: the read behind a notification's and a refusal's names, whoever owns
+    the rows; the purpose is already one bounded line, and an unknown id is left out."""
+    plain = await _insert_reservation_row(purpose="Core\nsoak")
+    long = await _insert_reservation_row(purpose="p" * 2000)
+    blank = await _insert_reservation_row(purpose=None)
+    unasked = await _insert_reservation_row(purpose="unasked")
+    resp = await internal_client.post(
+        "/internal/names",
+        json={"reservation_ids": [plain, long, blank, plain, str(uuid.uuid4())]},
+        headers={"X-Internal-Token": INTERNAL_TOKEN},
+    )
+    assert resp.status_code == 200
+    rows = {r["id"]: r for r in resp.json()}
+    assert {rid: r["purpose"] for rid, r in rows.items()} == {
+        plain: "Core soak",
+        long: "p" * 117 + "...",
+        blank: None,
+    }
+    assert unasked not in resp.text
+    async with TestSessionLocal() as db:
+        stored = await db.get(Reservation, uuid.UUID(plain))
+        assert rows[plain] == {
+            "id": plain,
+            "user_id": str(stored.user_id),
+            "owner_name": stored.owner_name or "",
+            "purpose": "Core soak",
+            "device_ids": [str(d) for d in stored.device_ids],
+        }
+        assert rows[plain]["device_ids"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [[], ["r1"], [str(uuid.uuid4()) for _ in range(101)]])
+async def test_internal_names_refuses_no_ids_too_many_and_a_malformed_one(internal_client, ids):
+    resp = await internal_client.post(
+        "/internal/names",
+        json={"reservation_ids": ids},
+        headers={"X-Internal-Token": INTERNAL_TOKEN},
+    )
+    assert resp.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -1245,7 +1293,10 @@ async def test_active_users_lists_only_owners_whose_window_contains_now(internal
 # token is not supplied, so such a route fails on the error list rather than
 # with a hint.
 
-INTERNAL_BODIES = {ProvisionResultRequest: {"succeeded": True, "device_ids": [], "error": None}}
+INTERNAL_BODIES = {
+    ProvisionResultRequest: {"succeeded": True, "device_ids": [], "error": None},
+    ReservationNamesRequest: {"reservation_ids": [str(uuid.uuid4())]},
+}
 KNOWN_INTERNAL_ROUTES = {
     ("GET", "/internal/{reservation_id}"),
     ("GET", "/internal/active"),
@@ -1253,6 +1304,7 @@ KNOWN_INTERNAL_ROUTES = {
     ("GET", "/internal/held-devices"),
     ("GET", "/internal/by-topology/{topology_id}"),
     ("GET", "/internal/by-device/{device_id}"),
+    ("POST", "/internal/names"),
     ("POST", "/internal/{reservation_id}/provision-result"),
 }
 

@@ -1,12 +1,12 @@
-"""The fork save's port-claim 409 names each holder the caller may see (issue #2068).
+"""The fork save's port-claim 409 names each holder the caller may see (issues #2068, #2153).
 
 Cabling answers a cross-reservation port claim with `conflicts`, each naming the
-holding reservation by id. Reservations adds the holder's `owner_name`, `start_time`,
-and `end_time` under the calendar's rule (RES-CAL-1, RES-CAL-3): every holder for an
-admin; for a non-admin, a holder they own or one all of whose devices are visible to
-them, and none of another user's when visibility cannot be read or is empty. Nothing
-cabling sent is removed or changed, and a failure while naming leaves cabling's 409 as it
-was. The cabling call and the visibility lookup are stubbed.
+holding reservation by id. Reservations adds the holder's `purpose` (one bounded line),
+`owner_name`, `start_time`, and `end_time` under the calendar's rule (RES-CAL-1,
+RES-CAL-3): every holder for an admin; for a non-admin, a holder they own or one all of
+whose devices are visible to them, and none of another user's when visibility cannot be
+read or is empty. Nothing cabling sent is removed or changed, and a failure while naming
+leaves cabling's 409 as it was. The cabling call and the visibility lookup are stubbed.
 """
 
 import logging
@@ -43,7 +43,9 @@ def _client_as(sub: str, role: str) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
-async def _insert(owner: str, owner_name: str, devices: list[uuid.UUID], start, end) -> uuid.UUID:
+async def _insert(
+    owner: str, owner_name: str, devices: list[uuid.UUID], start, end, purpose: str | None = "p"
+) -> uuid.UUID:
     async with TestSessionLocal() as db:
         res = Reservation(
             user_id=uuid.UUID(owner),
@@ -51,7 +53,7 @@ async def _insert(owner: str, owner_name: str, devices: list[uuid.UUID], start, 
             device_ids=[str(d) for d in devices],
             topology_id=None,
             topology_type=TopologyType.PHYSICAL,
-            purpose="p",
+            purpose=purpose,
             start_time=start,
             end_time=end,
             status=ReservationStatus.ACTIVE,
@@ -78,7 +80,7 @@ async def scene():
     shared, other = uuid.uuid4(), uuid.uuid4()
     start, end = now - timedelta(hours=1), now + timedelta(hours=3)
     mine = await _insert(CALLER_ID, "caller", [shared], start, end)
-    holder = await _insert(HOLDER_OWNER_ID, "Pat Lee", [shared, other], start, end)
+    holder = await _insert(HOLDER_OWNER_ID, "Pat Lee", [shared, other], start, end, "Firmware soak")
     return {
         "mine": mine,
         "holder": holder,
@@ -102,6 +104,7 @@ def _entry(scene: dict, port: str = "eth3") -> dict:
 def _named(scene: dict, port: str = "eth3") -> dict:
     return {
         **_entry(scene, port),
+        "purpose": "Firmware soak",
         "owner_name": "Pat Lee",
         "start_time": _iso(scene["start"]),
         "end_time": _iso(scene["end"]),
@@ -142,6 +145,27 @@ async def test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entr
         resp = await _save(CALLER_ID, "user", _conflict_409(_entry(scene)), scene["mine"])
     assert resp.status_code == 409
     assert resp.json() == {"detail": {"message": MESSAGE, "conflicts": [_entry(scene)]}}
+    assert "Firmware soak" not in resp.text and "Pat Lee" not in resp.text
+
+
+@pytest.mark.parametrize(
+    ("stored", "answered"),
+    [
+        (None, None),
+        (" \n ", None),
+        ("Soak\nof\tcores", "Soak of cores"),
+        ("p" * 2000, "p" * 117 + "..."),
+    ],
+)
+async def test_the_holders_purpose_is_one_bounded_line_or_null(scene, stored, answered):
+    rid = await _insert(
+        HOLDER_OWNER_ID, "Pat Lee", [scene["shared"]], scene["start"], scene["end"], stored
+    )
+    entry = {**_entry(scene), "reservation_id": str(rid)}
+    resp = await _save(str(uuid.uuid4()), "admin", _conflict_409(entry), scene["mine"])
+    (conflict,) = resp.json()["detail"]["conflicts"]
+    assert conflict["purpose"] == answered
+    assert conflict["owner_name"] == "Pat Lee"
 
 
 async def test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read(scene):
@@ -163,6 +187,7 @@ async def test_a_user_sees_their_own_holding_reservation_without_a_visibility_lo
     assert resp.json()["detail"]["conflicts"] == [
         {
             **entry,
+            "purpose": "p",
             "owner_name": "caller",
             "start_time": _iso(scene["start"]),
             "end_time": _iso(scene["end"]),
@@ -178,6 +203,7 @@ async def test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_
     entry = {"reservation_id": str(empty), "device_id": str(scene["shared"]), "port": "eth2"}
     named = {
         **entry,
+        "purpose": "p",
         "owner_name": "Pat Lee",
         "start_time": _iso(scene["start"]),
         "end_time": _iso(scene["end"]),

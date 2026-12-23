@@ -644,8 +644,10 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
         told = await _poll_for_wiring_refused_notification(admin_client, waiting, 15.0)
         assert told is not None, "the owner was not notified of the refused wiring"
         assert told["title"] == "Wiring not set up"
+        # The reservation by its purpose, then its short id (issue #2153).
+        named = f'Reservation "{refused["purpose"]}" ({waiting[:8]})'
         assert told["body"] == (
-            f"Reservation {waiting[:8]} is active, but its wiring was not set up: a port it "
+            f"{named} is active, but its wiring was not set up: a port it "
             "needs is in use by another active booking. HERD keeps trying in the background. "
             "When the ports it needs are free, HERD starts setting up its wiring by itself "
             "and tells you. You have nothing to do."
@@ -675,7 +677,7 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
         assert cleared is not None, "the owner was not told the wiring is no longer blocked"
         assert cleared["title"] == "Wiring no longer blocked"
         assert cleared["body"] == (
-            f"Reservation {waiting[:8]} is no longer blocked: HERD is now setting up its "
+            f"{named} is no longer blocked: HERD is now setting up its "
             "wiring. Its Wiring tab shows the progress."
         )
         assert {k: v for k, v in cleared["data"].items() if k != "event_id"} == {
@@ -748,6 +750,7 @@ async def test_a_fork_save_refused_by_a_port_claim_names_the_holder(admin_client
         for conflict in conflicts:
             assert conflict["reservation_id"] == holder
             assert conflict["owner_name"] == held["owner_name"]
+            assert conflict["purpose"] == held["purpose"]
             assert _instant(conflict["start_time"]) == _instant(held["start_time"])
             assert _instant(conflict["end_time"]) == _instant(held["end_time"])
         assert {c["device_id"] for c in conflicts} <= {s1_id, s2_id}

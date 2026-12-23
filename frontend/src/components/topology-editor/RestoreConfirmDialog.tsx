@@ -1,8 +1,20 @@
 import { useState } from "react";
 
 import { Modal } from "@/components/ui/Modal";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import type { TopologyVersion } from "@/types/topology.types";
+
+/** A reservation that blocks the restore; only its status where the viewer may not see it (issue #2153). */
+export interface BlockingReservation {
+  id?: string;
+  status: string;
+  end_time?: string;
+  purpose?: string;
+  owner_name?: string;
+}
 
 interface RestoreConfirmDialogProps {
   open: boolean;
@@ -10,7 +22,7 @@ interface RestoreConfirmDialogProps {
   onClose: () => void;
   onConfirm: (opts: { description: string; restoreName: boolean }) => void;
   isPending?: boolean;
-  blockingReservations?: Array<{ id: string; status: string; end_time?: string }>;
+  blockingReservations?: BlockingReservation[];
 }
 
 export function RestoreConfirmDialog({
@@ -23,6 +35,7 @@ export function RestoreConfirmDialog({
 }: RestoreConfirmDialogProps) {
   const [description, setDescription] = useState("");
   const [restoreName, setRestoreName] = useState(false);
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
 
   if (!version) return null;
 
@@ -45,9 +58,9 @@ export function RestoreConfirmDialog({
           <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800">
             <p className="font-medium">Restore blocked by active reservations:</p>
             <ul className="mt-1 text-xs list-disc pl-4">
-              {blockingReservations!.map((r) => (
-                <li key={r.id}>
-                  {r.id} ({r.status})
+              {blockingReservations!.map((r, i) => (
+                <li key={r.id ?? i} className={BREAK_ANYWHERE_CLASS}>
+                  {refusedByReservationLabel(r, isAdmin)}, {r.status}
                 </li>
               ))}
             </ul>

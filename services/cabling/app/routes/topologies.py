@@ -28,7 +28,11 @@ from app.services.canvas_nodes import (
     strip_device_nodes,
 )
 from app.services.canvas_shape import require_readable_canvas
-from app.services.reservation_guard import assert_topology_deletable, find_blocking_reservations
+from app.services.reservation_guard import (
+    assert_topology_deletable,
+    blocking_reservations_for_caller,
+    find_blocking_reservations,
+)
 from app.services.topology_validation import run_full_topology_validation
 from app.services.version_service import TopologySaveRefused, commit_topology_save
 from app.services.visible_devices import resolve_caller_visibility
@@ -314,14 +318,9 @@ async def update_topology(
                             "Topology is in use by an active reservation owned by "
                             "another user; editing its wiring is blocked"
                         ),
-                        "reservations": [
-                            {
-                                "id": str(b.get("id")),
-                                "status": b.get("status"),
-                                "end_time": b.get("end_time"),
-                            }
-                            for b in others
-                        ],
+                        "reservations": await blocking_reservations_for_caller(
+                            others, payload, authorization
+                        ),
                     },
                 )
 
