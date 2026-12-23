@@ -114,11 +114,11 @@ claimed by a conditional `UPDATE` that pushes `next_poll_at` five minutes ahead 
 while it is still due, so concurrent schedulers and replicas poll disjoint rows
 (OPS-POLL-5). The removal of a deleted device's row is one statement guarded on that same
 `next_poll_at` value, so it never acts on a row another writer rescheduled since
-(OPS-POLL-15). A row whose due time a tick gives back is guarded so that a peer's claim
-or poll stands (OPS-POLL-4). The registry refresh makes far-off rows of devices outside the registry
-due under `FOR UPDATE SKIP LOCKED`, so it never waits for a tier write's row locks
-(OPS-POLL-16). Tier writes are absolute updates and are idempotent on redelivery
-(OPS-TIER-4).
+(OPS-POLL-15). A row whose due time a tick gives back is guarded so that a peer's poll
+stands, and a peer's claim within the limit OPS-POLL-4 states. The registry refresh makes
+far-off rows of devices outside the registry due under `FOR UPDATE SKIP LOCKED`, so it
+never waits for a tier write's row locks (OPS-POLL-16). Tier writes are absolute updates
+and are idempotent on redelivery (OPS-TIER-4).
 
 **Rules.** The state rules are in sections 8.8 and 8.10.
 
@@ -1838,11 +1838,18 @@ INV-POLL-3); the event in section 6.
   that is put off before its device gets an interval keeps that time, at most one refresh
   period ahead. When inventory does not answer (OPS-POLL-15), when giving the due time
   back fails (OPS-POLL-14), or when the poller stops in between, the row stays one
-  refresh period ahead. \
+  refresh period ahead. The row of a device booked and released again while inventory is
+  asked keeps the time the booking wrote, if it wrote one: one in-use interval after the
+  booking, and sooner than that refresh period. \
   The due time is given back by one statement and one commit per device, only to a row
-  that was not polled since and still holds the time the tick wrote, or a closer one a
-  booking wrote meanwhile (OPS-TIER-3), so a row a peer has claimed or polled is left to
-  it. \
+  that was not polled since, whose time is later than that due time, and that still holds
+  the time the tick wrote or, on the `in_use` tier, one at most one in-use interval
+  ahead, as a booking writes it (OPS-TIER-3). So a row a peer has polled is left to it,
+  and so is an `idle` row a peer has claimed (OPS-POLL-5). An `in_use` row a peer has
+  claimed is left to it while `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` is less than what
+  remains of the claim, which ends five minutes after the peer's tick began. At 300 or
+  more it is not: the row gets its due time back, and the device can be polled a second
+  time beside the peer's poll (issue #2278). \
   Until the registry has been read once since the service started, a tick takes no row
   outside it and polls nothing: the empty registry lacks every device, and the tick
   would ask about the whole fleet. While later registry reads fail and the batch read
@@ -1864,7 +1871,7 @@ INV-POLL-3); the event in section 6.
   rows at the defaults. Past that each row waits its turn, so it is asked about less than
   once a refresh; polls of registered devices do not wait. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_due_ids`, `_due_rows`, `UNREGISTERED_ROWS_PER_TICK`, `run_tick`, `_usable_intervals`, `_make_due_again`); `services/execution/app/services/device_absence.py` (`ask_inventory_about`, `DevicesAnswer`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_a_tick_leaves_the_rows_a_peer_took_after_its_read`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`); `services/execution/tests/test_health_first_poll.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_a_row_put_off_before_the_device_got_its_interval_is_put_off_no_further`, `test_an_older_registry_puts_off_no_later_poll_either`, `test_a_device_with_no_interval_is_asked_about_at_most_once_a_refresh`, `test_a_usable_interval_registers_the_device_and_polls_it_in_the_same_tick`, `test_an_interval_a_registry_read_would_not_keep_puts_the_row_off`, `test_an_inventory_that_predates_the_field_changes_nothing`, `test_polls_go_on_while_the_registry_route_fails_and_the_batch_route_answers`, `test_before_the_first_registry_read_no_row_is_asked_about`, `test_a_learned_row_keeps_its_place_among_the_due_rows`, `test_a_new_device_waits_for_the_rows_asked_about_before_it_and_no_longer`, `test_a_booking_while_inventory_answers_does_not_delay_the_first_poll`, `test_a_row_another_poller_has_meanwhile_is_left_to_it`); `services/execution/tests/test_health_first_poll_live_pg.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_two_pollers_at_once_poll_each_new_device_once_and_lose_no_row`, `test_a_due_time_given_back_behind_a_booking_leaves_the_row_due`, `test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking`, `test_no_row_lock_is_held_while_inventory_is_asked`); `tests/integration/test_health_first_poll.py` (`test_a_booked_device_with_a_new_interval_is_polled_in_the_next_tick`)
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_a_tick_leaves_the_rows_a_peer_took_after_its_read`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`); `services/execution/tests/test_health_first_poll.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_a_row_put_off_before_the_device_got_its_interval_is_put_off_no_further`, `test_an_older_registry_puts_off_no_later_poll_either`, `test_a_device_with_no_interval_is_asked_about_at_most_once_a_refresh`, `test_a_usable_interval_registers_the_device_and_polls_it_in_the_same_tick`, `test_an_interval_a_registry_read_would_not_keep_puts_the_row_off`, `test_an_inventory_that_predates_the_field_changes_nothing`, `test_polls_go_on_while_the_registry_route_fails_and_the_batch_route_answers`, `test_before_the_first_registry_read_no_row_is_asked_about`, `test_a_learned_row_keeps_its_place_among_the_due_rows`, `test_a_new_device_waits_for_the_rows_asked_about_before_it_and_no_longer`, `test_a_booking_while_inventory_answers_does_not_delay_the_first_poll`, `test_a_row_another_poller_has_meanwhile_is_left_to_it`, `test_a_claimed_idle_row_is_left_to_the_peer_whatever_the_in_use_interval`, `test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time`); `services/execution/tests/test_health_first_poll_live_pg.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_two_pollers_at_once_poll_each_new_device_once_and_lose_no_row`, `test_a_due_time_given_back_behind_a_booking_leaves_the_row_due`, `test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking`, `test_no_row_lock_is_held_while_inventory_is_asked`); `tests/integration/test_health_first_poll.py` (`test_a_booked_device_with_a_new_interval_is_polled_in_the_next_tick`)
 - **OPS-POLL-5.** A poll first claims its row with a conditional update that moves
   `next_poll_at` five minutes ahead only while the row is still due; a lost claim skips
   the poll, so concurrent ticks and replicas poll each device once. \
@@ -4219,8 +4226,15 @@ path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes ther
 
 ### Open defects
 
-None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14;
-#2216 by OPS-POLL-4.)
+- A shortened poll interval has no effect before the device's next poll, which keeps the
+  time it had (OPS-POLL-3). Recorded in issue #2276.
+- A health row put off before its device got a poll interval keeps that time, although a
+  registry read lists the device sooner (OPS-POLL-4). Recorded in issue #2277.
+- With `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` at 300 or more, a tick can poll a device a
+  peer has just claimed (OPS-POLL-4). Recorded in issue #2278.
+
+(#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 by
+OPS-POLL-4.)
 
 ### Limits by decision
 

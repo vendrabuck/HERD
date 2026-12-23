@@ -548,12 +548,19 @@ async def _make_due_again(
 
     `taken` maps each device to its row's `next_poll_at` and `last_polled_at` when the
     tick took it. The old due time, not the present, keeps the row's place among the due
-    rows. The row must still hold the time the tick put there, or one a booking pulled
-    closer since (at most one in-use interval from now, on the in-use tier): the booking
-    saw the tick's time and not the due one, and it never delays a row that is due
-    (OPS-TIER-3). Any other row, one polled since included, is left to its schedule. One
-    statement and one commit per device, and a failure that stops nothing else, for the
-    reasons `_remove_rows_of_absent_devices` gives; a row it fails on stays put off.
+    rows. The row must still hold the time the tick put there or, on the in-use tier, one
+    at most one in-use interval from now, as a booking writes: the booking saw the tick's
+    time and not the due one, and it never delays a row that is due (OPS-TIER-3). A row
+    polled since, one made due earlier still, and any other is left to its schedule.
+
+    Only that distance tells a booking's time from a peer's claim, which ends five
+    minutes after the peer's tick began. A claimed idle row is left to the peer. A claimed
+    in-use row is too while the in-use interval is shorter than what remains of the
+    claim; from 300 seconds on it never is, so the row passes and this tick can poll the
+    device a second time beside the peer's poll (issue #2278).
+
+    One statement and one commit per device, and a failure that stops nothing else, for
+    the reasons `_remove_rows_of_absent_devices` gives; a row it fails on stays put off.
     """
     in_use_interval = timedelta(seconds=settings.health_poll_in_use_interval_seconds)
     for device_id, (due, last_polled_at) in taken.items():
