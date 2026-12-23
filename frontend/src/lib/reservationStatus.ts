@@ -222,20 +222,3 @@ export function canDeclareLongRunningAs(
     (reservation.status === "PENDING" || reservation.status === "ACTIVE")
   );
 }
-
-/**
- * Whether the reservation dialog's Inventory tab asks the reservation-scoped
- * cable far-end names (issue #2141, RES-VIEW-9), matching the backend:
- * `get_cable_peer_names` (services/reservations/app/routers/reservations.py)
- * answers only the owner or an admin (anyone else gets a 404), and names
- * switches only while the reservation holds its devices, PENDING_PROVISION or
- * ACTIVE (`_DEVICE_HOLDING_STATUSES`); in any other status it answers no
- * names, so the tab does not ask.
- */
-export function canReadCablePeerNamesAs(
-  reservation: Pick<Reservation, "status" | "user_id">,
-  user: Caller,
-): boolean {
-  if (reservation.status !== "PENDING_PROVISION" && reservation.status !== "ACTIVE") return false;
-  return actsOnReservationAs(reservation, user);
-}
