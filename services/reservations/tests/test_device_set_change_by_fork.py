@@ -38,7 +38,7 @@ INV = settings.inventory_service_url
 CAB = settings.cabling_service_url
 TOKEN = "internal-token-2240"
 OWNER = uuid.uuid4()
-A, B, C = (str(uuid.UUID(int=n)) for n in (0xA, 0xB, 0xC))
+A, B, C, D = (str(uuid.UUID(int=n)) for n in (0xA, 0xB, 0xC, 0xD))
 TOPOLOGY = uuid.uuid4()
 
 ACTIVE, PENDING = ReservationStatus.ACTIVE, ReservationStatus.PENDING
@@ -250,9 +250,10 @@ async def test_without_a_fork_a_broken_line_of_the_topology_refuses_an_add(peers
     rid = await _insert(status)
     resp = await _patch(rid, [A, B, C])
     assert resp.status_code == 400
-    assert resp.json()["unreachable_edges"] == [
-        {"source_device_id": A, "target_device_id": B, "reason": "no_path"}
-    ]
+    assert resp.json() == {
+        "detail": "Topology has unreachable edges in the cabling graph: e1 (no_path)",
+        "unreachable_edges": [{"source_device_id": A, "target_device_id": B, "reason": "no_path"}],
+    }
     await _assert_unchanged(rid, peers)
 
 
@@ -263,11 +264,30 @@ async def test_a_broken_line_of_the_fork_refuses_an_add(peers):
     resp = await _patch(rid, [A, B, C])
     assert resp.status_code == 400
     assert resp.json() == {
-        "detail": "Topology has unreachable edges in the cabling graph: e1 (no_path)",
+        "detail": "The reservation's wiring has unreachable edges in the cabling graph: "
+        "e1 (no_path)",
         "unreachable_edges": [{"source_device_id": A, "target_device_id": B, "reason": "no_path"}],
+        "wiring_of": "reservation",
     }
     assert peers.asked == ["fork"]
     await _assert_unchanged(rid, peers)
+
+
+@pytest.mark.asyncio
+async def test_a_replace_is_judged_as_an_add(peers):
+    """D takes the place of C. A and B are kept, so the broken line between them is
+    judged and the whole change is refused."""
+    peers.fork.mock(return_value=_broken_line(A, B, A, B))
+    rid = await _insert(ACTIVE)
+    async with Session() as s:
+        row = await s.get(Reservation, rid)
+        row.device_ids = [A, B, C]
+        await s.commit()
+    resp = await _patch(rid, [A, B, D])
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["wiring_of"] == "reservation"
+    assert json.loads(peers.fork.calls.last.request.content) == {"member_device_ids": [A, B, D]}
+    assert await _stored(rid) == ({A, B, C}, None, [])
 
 
 # --- a fork that cannot be read --------------------------------------------------------
@@ -279,8 +299,11 @@ BAD_ANSWERS = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("new_set", [[A], [A, B, C]], ids=["remove", "add"])
-@pytest.mark.parametrize("status_code", [403, 409, 422, 500, 503])
+@pytest.mark.parametrize(
+    "status_code, new_set",
+    [(code, ids) for code in (403, 422, 500, 503) for ids in ([A], [A, B, C])]
+    + [(409, [A, B, C]), (409, [A, C])],
+)
 async def test_an_error_status_for_the_fork_is_503_and_changes_nothing(peers, status_code, new_set):
     peers.fork.mock(return_value=httpx.Response(status_code, json={"detail": "cabling's words"}))
     rid = await _insert(ACTIVE)
@@ -288,6 +311,45 @@ async def test_an_error_status_for_the_fork_is_503_and_changes_nothing(peers, st
     assert (resp.status_code, resp.json()) == (
         503,
         {"detail": f"Cabling validation returned {status_code}"},
+    )
+    assert peers.asked == ["fork"]
+    await _assert_unchanged(rid, peers)
+
+
+@pytest.mark.asyncio
+async def test_a_saved_canvas_that_cannot_be_read_does_not_refuse_a_removal(peers):
+    """Cabling's 409: there is a fork, and an edit that adds nothing asks no more. The
+    prune copes with such a canvas (TOPO-PRUNE-1)."""
+    peers.fork.mock(return_value=httpx.Response(409, json={"detail": "cabling's words"}))
+    rid = await _insert(ACTIVE)
+    resp = await _patch(rid, [A])
+    assert resp.status_code == 200, resp.text
+    assert peers.asked == ["fork"]
+    assert await _stored(rid) == ({A}, [B], ["herd.reservations.updated"])
+
+
+OTHER_404S = {
+    "no such route": {"json": {"detail": "Not Found"}},
+    "a version": {"json": {"detail": "Version not found"}},
+    "a gateway": {"text": "404 page not found\n"},
+    "a page": {"html": "<html><body>Fork not found</body></html>"},
+    "a list": {"json": ["Fork not found"]},
+    "empty": {},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_set", [[A], [A, B, C]], ids=["remove", "add"])
+@pytest.mark.parametrize("body", OTHER_404S.values(), ids=OTHER_404S.keys())
+async def test_only_cablings_own_404_means_no_fork(peers, body, new_set):
+    """Read as "no fork", each would send the edit to the topology: a removal refused for
+    a device the topology draws, an add judged by the wrong canvas or by none."""
+    peers.fork.mock(return_value=httpx.Response(404, **body))
+    rid = await _insert(ACTIVE)
+    resp = await _patch(rid, new_set)
+    assert (resp.status_code, resp.json()) == (
+        503,
+        {"detail": "Cabling validation returned 404"},
     )
     assert peers.asked == ["fork"]
     await _assert_unchanged(rid, peers)

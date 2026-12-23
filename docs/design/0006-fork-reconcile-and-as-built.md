@@ -714,15 +714,18 @@ had lost its cable, even one the fork no longer drew.
 - **Which canvas judges.** A `PENDING` reservation, and an `ACTIVE` one with no fork yet, is
   still judged by its topology. An `ACTIVE` reservation with a fork is judged by the fork.
   Whether it has one is cabling's answer to the new
-  `POST /internal/forks/{reservation_id}/validate`: 404 is "no fork", and any other failure
-  refuses the edit with 503. A fork is never deleted, so an answer that there is one cannot
-  go stale before the edit commits.
+  `POST /internal/forks/{reservation_id}/validate`: a 404 whose detail is `Fork not found`
+  is "no fork". Any other failure, another 404 included (a gateway's page, a cabling
+  without the route), refuses the edit with 503, with one exception: a 409, a fork whose
+  saved canvas cannot be read, refuses an add and not a removal. A fork is never deleted,
+  so an answer that there is one cannot go stale before the edit commits.
 - **What is judged.** Membership needs no comparison: a save refuses a canvas naming a
   device outside the reservation, and a removed device is recorded for pruning in the
   edit's own transaction. A removal alone is therefore never refused for a canvas. An add
   keeps the connectivity check it had, against the fork's last saved canvas: a line the
   fork wires between two devices of the new set must still have a path. Lines the save
-  accepted and left unwired are not judged, since the fork save itself allows them.
+  accepted and left unwired are not judged, since the fork save itself allows them. Which
+  lines are wired is read by the line, never by its id (the next amendment).
 - **What is not changed.** The editor still sends two requests, the fork save and the PATCH,
   in the order issue #701 fixed. The PATCH after a save can still be refused for another
   reason (the reservation ended, a kept device is no longer visible to the caller, a
@@ -732,3 +735,36 @@ had lost its cable, even one the fork no longer drew.
 
 **Rules.** `docs/specs/reservations.md` RES-PATCH-8; `docs/specs/topology.md` TOPO-FORK-26
 and TOPO-UIFORK-2.
+
+
+## Amendment: a wire is matched to its line, never to an edge id (2026-12-23, issue #2283)
+
+Each wire row carries the id of the canvas edge it was built for, so that execution can
+group the cables of one line. The editor gives a line that is deleted and drawn again a new
+id, and Decision 3 keeps a row whose cable is still wanted as it is, its old id included. So
+a row's id could name a line the canvas no longer draws, or one it now draws elsewhere, and
+every reader that matched by it could go wrong: execution could not pair a line whose far
+end had moved, and the prune and the check of an add could miss a line that had been drawn
+again, or take another one for it.
+
+- **Decided.** A line is its two devices and its chosen ports, the identity path choice
+  already uses (ADR 0019, BB-PATH-2). A row serves the line whose stored path holds its
+  cable. One matcher in cabling answers which lines a fork wires, which cables a line has,
+  and which key a row has now; path choice, the fork read, the device-set check, and the
+  prune use it. A line drawn again on the same ports is the same line. A line moved to
+  other ports is another line: the save releases what the old one alone used and builds
+  what the new one lacks.
+- **The stored id is a cache.** A save, an activation, and a prune write each row's present
+  key; the fork read answers it whatever is stored. The id stays outside the identity of a
+  wire (Decision 3), so a line drawn again still disconnects nothing.
+- **Rows stored before.** No migration. They read right at once, through the paths the
+  latest version stores or, for a version older than those, through the fallback path
+  choice has for it. Execution applied some of them wrongly, though, and applies a fork
+  again only for a newer version. The next save gives it one. So does the next device
+  removal, which appends a version when the stored ids group the rows into other lines than
+  the canvas draws, even when it has no cable to release.
+- **A line with no id**, or with one another line has, gets a key made from the line, so
+  execution never sees two lines as one group.
+
+**Rules.** `docs/specs/topology.md` TOPO-FORK-19, TOPO-FORK-26, TOPO-FORK-27, TOPO-FVER-4,
+and TOPO-PRUNE-1.

@@ -214,7 +214,7 @@ class RefusalNamingIds(ValueError):
     device that was not found is deleted or only hidden from the caller.
     """
 
-    def __init__(self, sentence: str, **beside: list):
+    def __init__(self, sentence: str, **beside: list | str):
         super().__init__(sentence)
         self.beside = beside
 
@@ -567,22 +567,29 @@ async def _validate_topology_connectivity(
     _judge_validation_answer(_read_validation_answer(resp), device_ids)
 
 
+# Cabling's 404 detail on a fork route of a reservation with no fork
+# (`services/cabling/app/routes/forks.py`, `_load_fork`).
+CABLING_NO_FORK_DETAIL = "Fork not found"
+
+
 async def _validate_fork_connectivity(
     reservation_id: uuid.UUID, device_ids: list[uuid.UUID], *, adds_devices: bool
 ) -> bool:
     """Judge a device-set change of an ACTIVE reservation by its fork (issue #2240,
     RES-PATCH-8). True when the reservation has a fork; False when cabling answers that
-    it has none (404), and the parent topology, which the fork will still be copied
-    from, is then the one to ask.
+    it has none (`_says_no_fork`), and the parent topology, which the fork will still be
+    copied from, is then the one to ask.
 
     Raises UpstreamUnavailable (503) when cabling cannot be asked, answers any other
-    error, or answers a body that cannot be used: whether a fork exists is then not
-    known, and the edit is refused rather than judged by neither canvas.
+    error, another 404 included, or answers a body that cannot be used: whether a fork
+    exists is then not known, and the edit is refused rather than judged by neither
+    canvas. The one exception is its 409, a fork whose saved canvas cannot be read: that
+    says there is a fork, which is all an edit that adds nothing asks.
 
     An edit that only takes devices off passes whatever the lines say: the fork save or
     the prune takes their lines off, and nothing about the devices kept has changed. One
     that adds is refused when a line the fork wires between two devices of the new set
-    has lost its cable, as the parent check refuses it. Cabling leaves out the devices
+    no longer has a cable path, as the parent check refuses it. Cabling leaves out the devices
     outside ``device_ids``, so one being removed is never the reason, and the lines the
     fork holds no wiring for, which a save accepts and leaves unwired.
     """
@@ -592,14 +599,28 @@ async def _validate_fork_connectivity(
         json_body={"member_device_ids": [str(d) for d in device_ids]},
         timeout=_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS,
     )
-    if resp.status_code == 404:
+    if _says_no_fork(resp):
         return False
+    if resp.status_code == 409 and not adds_devices:
+        return True
     if resp.status_code >= 400:
         raise answered("Cabling validation", resp.status_code)
     body = _read_validation_answer(resp)
     if adds_devices:
-        _judge_validation_answer(body, device_ids)
+        _judge_validation_answer(body, device_ids, of_the_reservation=True)
     return True
+
+
+def _says_no_fork(resp: httpx.Response) -> bool:
+    """Whether cabling answered that the reservation has no fork: its own 404, by its
+    detail. A 404 of a gateway, or of a cabling without the route, says nothing about the
+    fork."""
+    if resp.status_code != 404:
+        return False
+    try:
+        return read_json_body(resp, expect=dict).get("detail") == CABLING_NO_FORK_DETAIL
+    except UpstreamBodyUnusable:
+        return False
 
 
 def _read_validation_answer(resp: httpx.Response) -> dict:
@@ -615,10 +636,14 @@ def _read_validation_answer(resp: httpx.Response) -> dict:
     return body
 
 
-def _judge_validation_answer(body: dict, device_ids: list[uuid.UUID]) -> None:
+def _judge_validation_answer(
+    body: dict, device_ids: list[uuid.UUID], *, of_the_reservation: bool = False
+) -> None:
     """Refuse a device set by a usable validation answer: TopologyDeviceNotMember for a
     canvas device outside it, else a ValueError naming the lines or routes cabling
-    reports invalid."""
+    reports invalid. ``of_the_reservation`` says the lines are its fork's, not the
+    topology's: the sentence and ``wiring_of`` beside it then say so, since the repair is
+    a live edit and not an edit of the topology."""
     booked_ids = {str(d) for d in device_ids}
     canvas_device_ids = set(body.get("device_ids") or [])
     offending = sorted(canvas_device_ids - booked_ids)
@@ -658,8 +683,9 @@ def _judge_validation_answer(body: dict, device_ids: list[uuid.UUID]) -> None:
 
     sentences: list[str] = []
     if edge_summaries:
+        subject = "The reservation's wiring" if of_the_reservation else "Topology"
         sentences.append(
-            "Topology has unreachable edges in the cabling graph: " + _summarize(edge_summaries)
+            f"{subject} has unreachable edges in the cabling graph: " + _summarize(edge_summaries)
         )
     if route_summaries:
         sentences.append("Topology has invalid routing intent: " + _summarize(route_summaries))
@@ -684,6 +710,7 @@ def _judge_validation_answer(body: dict, device_ids: list[uuid.UUID]) -> None:
             }
             for entry in invalid
         ],
+        **({"wiring_of": "reservation"} if of_the_reservation else {}),
     )
 
 
@@ -1428,8 +1455,9 @@ async def _prune_removed_devices_from_fork(
     removed devices from the stored draft (all other draft content survives), bumps
     the fork version with a snapshot of the pruned SAVED canvas, and returns the
     released delta, which is staged via stage_wiring_changed (atomic outbox+ledger)
-    so the release rides the normal delta/full reconcile apply with release-direction
-    retryable rows. A pure release builds nothing and checks no port claims, so a
+    so the release rides the normal reconcile apply with release-direction
+    retryable rows. A prune may append a version and release nothing (TOPO-FVER-4); it is
+    staged all the same. A pure release builds nothing and checks no port claims, so a
     concurrent draft can no longer 409 the release (issue #462's no-outage trigger).
 
     Returns _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK (404: PENDING, or
@@ -2079,10 +2107,10 @@ def _wiring_changed_payload(
 
     released/built are the per-wire dicts cabling returned from the save (each carrying
     device_a_id, port_a, device_b_id, port_b, layer, physical_connection_id, and the
-    nullable edge_key added for per-edge hop grouping, issue #345 P3b), passed through
-    verbatim. A heal event (ADR 0007 Decision 2) carries them as None, NOT empty
-    lists: absent delta is the load-bearing marker that routes the consumer to a full
-    reconcile rather than applying an empty delta and silently advancing the version.
+    nullable edge_key, the key of the line the wire served), passed through verbatim as
+    the record of what the save changed. A heal event (ADR 0007 Decision 2) carries them
+    as None: nothing is known of the change it stands for. The consumer reads neither; it
+    reconciles against the fork's intended set at every new version (issue #2283).
     enqueue_event stamps event_id.
     """
     return {
