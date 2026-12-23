@@ -155,6 +155,9 @@ class HeldStage:
             "field_data": {},
         }
 
+    async def _template(self, template_id):
+        return TEMPLATE
+
     def wires(self, *ports) -> list[dict]:
         """One recorded hop per port; a port is a name on S1 or a (switch, name) pair."""
         out = []
@@ -178,7 +181,7 @@ class HeldStage:
         calls it drove, in their first order."""
         self._calls = []
         reader = StubUpstreamReader(
-            devices=self._device, templates=always(TEMPLATE), fork_intents=always(wires)
+            devices=self._device, templates=self._template, fork_intents=always(wires)
         )
         with ExitStack() as stack:
             for target, fake in (
