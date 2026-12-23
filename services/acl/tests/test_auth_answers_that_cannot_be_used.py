@@ -1,9 +1,10 @@
 """What acl answers when auth's 200 for a user's groups cannot be used (issue #2256).
 
 The invariant: only a JSON list of objects, each with a UUID `id`, names a user's
-groups. Any other 200 body is no groups (IAM-ACL-9, IAM-ACL-12): never a 500, and never
-a grant. Each body below meets a database where every group it could be taken to name
-holds `manage`, so a body read as membership would answer `allowed`.
+groups. Any other 200 body leaves them not known (IAM-ACL-9, IAM-ACL-12): the read raises
+`GroupsUnavailable` and the route answers 503, never a 500, never "not allowed", and
+never a grant. Each body below meets a database where every group it could be taken to
+name holds `manage`, so a body read as membership would answer `allowed`.
 """
 
 import contextlib
@@ -19,7 +20,12 @@ from app.database import Base, get_db
 from app.main import app
 from app.models.grant import ResourceGrant
 from app.routers.grants import bearer_scheme, get_current_user_payload
-from app.services.auth_client import fetch_user_groups, fetch_user_groups_internal
+from app.services.auth_client import (
+    GROUPS_UNAVAILABLE_DETAIL,
+    GroupsUnavailable,
+    fetch_user_groups,
+    fetch_user_groups_internal,
+)
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
@@ -36,6 +42,11 @@ GROUP_OF_NUMBER = uuid.UUID(str(NUMBER))
 DEVICE = uuid.uuid4()
 
 G = {"id": str(GROUP), "name": MARKER}
+
+
+def _group_with(raw_value: bytes) -> bytes:
+    """One usable group beside a value, written raw, that the reader refuses."""
+    return b'[{"id": "%s", "extra": %s}]' % (str(GROUP).encode(), raw_value)
 
 
 def _nested_past_the_parser() -> bytes:
@@ -55,6 +66,11 @@ def _nested_past_the_parser() -> bytes:
 UNUSABLE: dict[str, tuple[object, str]] = {
     "not_json": (f"<html>{MARKER}</html>".encode(), "not_json"),
     "empty": (b"", "not_json"),
+    "not_utf8": (_group_with(b'"\xff"'), "not_json"),
+    "nan": (_group_with(b"NaN"), "not_json"),
+    "number_past_the_float_range": (_group_with(b"1e400"), "not_json"),
+    "integer_past_the_digit_limit": (_group_with(b"1" * 5_000), "not_json"),
+    "lone_surrogate": (_group_with(b'"\\ud800"'), "not_json"),
     "too_deep": (None, "too_deep"),
     "null": (b"null", "wrong_type"),
     "object": ({"items": [G], "allowed": True}, "wrong_type"),
@@ -90,12 +106,16 @@ async def _auth_answers(content: bytes) -> AsyncIterator[None]:
 
 @pytest.mark.parametrize("fetch", [fetch_user_groups, fetch_user_groups_internal])
 @pytest.mark.parametrize(("body", "reason"), UNUSABLE.values(), ids=UNUSABLE)
-async def test_a_body_that_cannot_be_used_is_no_groups(fetch, body, reason, caplog):
+async def test_a_body_that_cannot_be_used_is_not_known(fetch, body, reason, caplog):
     caplog.set_level(logging.DEBUG)
     async with _auth_answers(_content(body)):
-        assert await fetch("http://auth:8000", USER, "token") == []
+        with pytest.raises(GroupsUnavailable) as failed:
+            await fetch("http://auth:8000", USER, "token")
+    assert failed.value.reason == reason
     [line] = [r for r in caplog.records if r.name == "app.services.auth_client"]
-    assert (line.levelname, line.reason, line.user_id) == ("WARNING", reason, str(USER))
+    assert (line.levelname, line.action) == ("WARNING", "user_groups_unavailable")
+    assert f"({reason})" in line.getMessage()
+    assert line.user_id == str(USER)
     assert line.exc_info is None
     assert MARKER not in caplog.text + repr([vars(r) for r in caplog.records])
 
@@ -153,16 +173,11 @@ async def _every_answer(client: AsyncClient) -> dict[str, tuple[int, object]]:
 
 
 @pytest.mark.parametrize("body", [b for b, _ in UNUSABLE.values()], ids=UNUSABLE)
-async def test_no_route_reads_such_a_body_as_a_grant(client, body):
+async def test_every_route_answers_503_on_such_a_body(client, body):
     async with _auth_answers(_content(body)):
         answers = await _every_answer(client)
-    denied = {"allowed": False, "grants": []}
-    assert answers == {
-        "check": (200, denied),
-        "batch": (200, {"results": {str(DEVICE): False}}),
-        "resources": (200, []),
-        "internal": (200, denied),
-    }
+    not_known = (503, {"detail": GROUPS_UNAVAILABLE_DETAIL})
+    assert answers == dict.fromkeys(("check", "batch", "resources", "internal"), not_known)
 
 
 async def test_the_same_grant_is_answered_from_a_usable_body(client):

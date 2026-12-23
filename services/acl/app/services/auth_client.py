@@ -1,7 +1,19 @@
+"""Acl's reads of a user's group ids from the auth service.
+
+Each read has two outcomes. It returns the user's groups, an empty list when auth
+answered that the user has none or that the account is refused; or it raises
+`GroupsUnavailable` when auth did not answer that question (issue #2254), a 200 whose
+body cannot be used included (issue #2256). A route turns the second into a 503
+(`groups_unavailable`), never into "no grant", so a caller that can ask again
+(inventory's apply scheduler) can tell the two apart. Every other caller in HERD reads
+any status but 200 as "no grant".
+"""
+
 import logging
 import uuid
 
 import httpx
+from fastapi import HTTPException
 from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
 from herd_common.upstream_body import (
     WRONG_FIELD,
@@ -14,106 +26,102 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Pinned: tests match on this exact string.
+GROUPS_UNAVAILABLE_DETAIL = (
+    "Could not read the user's groups, so the permission was not checked. Retry the request."
+)
 
-def _group_ids(resp: httpx.Response) -> list[uuid.UUID]:
-    """The group ids of auth's 200 answer, a list of objects each with a UUID `id`.
 
-    Raises `UpstreamBodyUnusable` for any other body. One group without a usable id
-    makes the whole answer unusable: a membership that cannot be read is no membership.
+class GroupsUnavailable(Exception):
+    """Auth did not say which groups the user is in. `reason` is HERD's own text."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"user groups unavailable: {reason}")
+        self.reason = reason
+
+
+def groups_unavailable() -> HTTPException:
+    """The 503 every permission route answers when the groups could not be read."""
+    return HTTPException(status_code=503, detail=GROUPS_UNAVAILABLE_DETAIL)
+
+
+async def _read_groups(
+    auth_service_url: str,
+    path: str,
+    user_id: uuid.UUID,
+    auth: ForwardedAuth | InternalTokenAuth,
+    *,
+    refused_status: int,
+) -> list[uuid.UUID]:
+    """The group ids auth answers at `path`, bounded by AUTH_TIMEOUT_SECONDS.
+
+    `refused_status` is the one status by which that route says the account itself is
+    refused: no groups. A transport error, any other status, and a 200 body that cannot
+    be used raise `GroupsUnavailable`: one `read_json_body` refuses (not JSON, nested too
+    deep, not a list), or a list with one entry that is not an object with a UUID `id` in
+    the canonical spelling (`is_uuid_text`).
     """
-    groups = read_json_body(resp, expect=list)
-    if not all(isinstance(g, dict) and is_uuid_text(g.get("id")) for g in groups):
-        raise UpstreamBodyUnusable(WRONG_FIELD)
-    return [uuid.UUID(g["id"]) for g in groups]
-
-
-def _log_unusable(user_id: uuid.UUID, exc: UpstreamBodyUnusable) -> None:
-    """One line with the reader's fixed reason, never the body."""
+    try:
+        resp = await call_service(
+            auth_service_url, "GET", path, timeout=settings.auth_timeout_seconds, auth=auth
+        )
+    except httpx.HTTPError as exc:
+        reason = type(exc).__name__
+    else:
+        if resp.status_code == refused_status:
+            return []
+        if resp.status_code != 200:
+            reason = f"status {resp.status_code}"
+        else:
+            try:
+                rows = read_json_body(resp, expect=list)
+                if not all(isinstance(row, dict) and is_uuid_text(row.get("id")) for row in rows):
+                    raise UpstreamBodyUnusable(WRONG_FIELD)
+                return [uuid.UUID(row["id"]) for row in rows]
+            except UpstreamBodyUnusable as exc:
+                reason = exc.reason
     logger.warning(
-        "Auth service answered a user groups lookup with an unusable body (%s): user_id=%s",
-        exc.reason,
+        "Could not read a user's groups from the auth service (%s): user_id=%s",
+        reason,
         user_id,
-        extra={"user_id": str(user_id), "reason": exc.reason},
+        extra={"action": "user_groups_unavailable", "user_id": str(user_id)},
     )
+    raise GroupsUnavailable(reason)
 
 
 async def fetch_user_groups(
     auth_service_url: str, user_id: uuid.UUID, token: str
 ) -> list[uuid.UUID]:
-    """Fetch group IDs that a user belongs to from the auth service.
+    """Group ids of a user, asked with the caller's own JWT.
 
-    Forwards the caller's JWT; bounded by AUTH_TIMEOUT_SECONDS. Closed by default: a
-    transport failure, a non-200, or a 200 whose body `_group_ids` cannot use returns an
-    empty list, no grant possible.
+    Auth's `GET /groups/user/{user_id}` answers 401 when the caller's account is
+    inactive or gone, or its token is refused: no groups.
     """
-    try:
-        resp = await call_service(
-            auth_service_url,
-            "GET",
-            f"/groups/user/{user_id}",
-            timeout=settings.auth_timeout_seconds,
-            auth=ForwardedAuth(authorization=f"Bearer {token}"),
-        )
-        if resp.status_code == 200:
-            return _group_ids(resp)
-        logger.warning(
-            "Auth service returned %d for user groups lookup: user_id=%s",
-            resp.status_code,
-            user_id,
-        )
-        return []
-    except UpstreamBodyUnusable as exc:
-        _log_unusable(user_id, exc)
-        return []
-    except httpx.HTTPError as exc:
-        logger.error(
-            "Failed to fetch user groups from auth service: %s",
-            exc,
-            extra={"user_id": str(user_id)},
-        )
-        return []
+    return await _read_groups(
+        auth_service_url,
+        f"/groups/user/{user_id}",
+        user_id,
+        ForwardedAuth(authorization=f"Bearer {token}"),
+        refused_status=401,
+    )
 
 
 async def fetch_user_groups_internal(
     auth_service_url: str, user_id: uuid.UUID, internal_token: str
 ) -> list[uuid.UUID]:
-    """Fetch group IDs for a user via auth's internal-token-guarded route.
+    """Group ids of a user, asked with the internal token.
 
-    Sibling to fetch_user_groups above, for a caller with no user JWT to
-    forward: POST /internal/check (issue #704) resolves group membership
-    this way when a background job's authority is re-checked at fire time
-    with only the job creator's user_id, not a bearer token.
-
-    Closed-by-default: a missing token, a transport failure, a non-200
-    response, or a 200 whose body `_group_ids` cannot use returns an empty
-    list, which check_permission already treats as "no grant possible"
-    rather than raising.
+    For a caller with no user JWT to forward: POST /internal/check (issue #704), where
+    a background job's authority is checked with only its creator's user_id. Auth's
+    `GET /internal/users/{user_id}/groups` answers 404 for an unknown or inactive
+    account: no groups. Without a token nothing is asked, so the groups are unavailable.
     """
     if not internal_token:
-        return []
-    try:
-        resp = await call_service(
-            auth_service_url,
-            "GET",
-            f"/internal/users/{user_id}/groups",
-            timeout=settings.auth_timeout_seconds,
-            auth=InternalTokenAuth(token=internal_token),
-        )
-        if resp.status_code == 200:
-            return _group_ids(resp)
-        logger.warning(
-            "Auth service returned %d for internal user groups lookup: user_id=%s",
-            resp.status_code,
-            user_id,
-        )
-        return []
-    except UpstreamBodyUnusable as exc:
-        _log_unusable(user_id, exc)
-        return []
-    except httpx.HTTPError as exc:
-        logger.error(
-            "Failed to fetch user groups from auth service (internal): %s",
-            exc,
-            extra={"user_id": str(user_id)},
-        )
-        return []
+        raise GroupsUnavailable("no internal token configured")
+    return await _read_groups(
+        auth_service_url,
+        f"/internal/users/{user_id}/groups",
+        user_id,
+        InternalTokenAuth(token=internal_token),
+        refused_status=404,
+    )

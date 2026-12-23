@@ -34,6 +34,7 @@ from app.services import (
 from app.services.device_delete_guard import UNVERIFIABLE_DETAIL
 from app.services.port_cabling_guard import PORT_UNVERIFIABLE_DETAIL
 from fastapi import HTTPException
+from herd_common.acl import AuthorityNotKnown
 from httpx import ASGITransport
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -275,7 +276,8 @@ BAD_STATUS_READS = _with_fields(
 async def test_scheduling_and_firing_fail_closed_on_an_unusable_status_body(
     peers, caplog, body, reason
 ):
-    """The schedule answers its 503; the fire-time gate says not active."""
+    """The schedule answers its 503; the fire-time gate says not known, so the job is
+    neither fired nor recorded as tied to an inactive reservation (issue #2254)."""
     peers["/internal/"] = body
     with pytest.raises(HTTPException) as failed:
         await apply_jobs._validate_reservation_for_job(
@@ -286,7 +288,8 @@ async def test_scheduling_and_firing_fail_closed_on_an_unusable_status_body(
         apply_jobs.RESERVATION_UNAVAILABLE_ERROR,
     )
     async with httpx.AsyncClient() as client:
-        assert await apply_scheduler._reservation_active(client, uuid.UUID(A)) is False
+        with pytest.raises(apply_scheduler._ReservationNotKnown):
+            await apply_scheduler._reservation_active(client, uuid.UUID(A))
     assert caplog.text.count(reason) == 2
     _no_leak(caplog)
 
@@ -415,11 +418,14 @@ async def test_every_config_write_answers_its_403_on_an_unusable_flag_answer(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body,_reason", BAD_FLAGS)
-async def test_a_due_jobs_creator_check_says_no_on_an_unusable_flag_answer(peers, body, _reason):
-    """`fire_job` then skips the job with CREATOR_UNAUTHORIZED_ERROR."""
+async def test_a_due_jobs_creator_check_is_not_known_on_an_unusable_flag_answer(
+    peers, body, _reason
+):
+    """`fire_job` then keeps the job for a later tick (CFG-SCHED-11, issue #2254)."""
     _answer_flags(peers, body)
     job = SimpleNamespace(created_by=uuid.UUID(A), device_id=uuid.UUID(B))
-    assert await apply_scheduler._creator_still_authorized(job) is False
+    with pytest.raises(AuthorityNotKnown):
+        await apply_scheduler._creator_still_authorized(job)
 
 
 @pytest.mark.asyncio

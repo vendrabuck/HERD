@@ -695,8 +695,7 @@ async def test_health(admin_client):
 @pytest.mark.asyncio
 @patch("app.routers.grants.fetch_user_groups", new_callable=AsyncMock)
 async def test_check_auth_service_returns_empty_groups(mock_fetch, user_client):
-    """When fetch_user_groups returns empty (e.g., auth service unreachable),
-    check returns allowed: false."""
+    """A user in no group: check returns allowed: false."""
     mock_fetch.return_value = []
     resp = await user_client.post(
         "/check",
@@ -789,7 +788,7 @@ async def test_batch_check_duplicate_resource_ids(mock_fetch, user_client):
 @pytest.mark.asyncio
 @patch("app.routers.grants.fetch_user_groups", new_callable=AsyncMock)
 async def test_check_fetch_user_groups_returns_empty_allows_false(mock_fetch, user_client):
-    """When fetch_user_groups returns empty (auth error), check returns allowed:false."""
+    """A user in no group is denied although another group holds the grant."""
     mock_fetch.return_value = []
     await _seed_grant(group_id=_group_id_1, permission="manage")
     resp = await user_client.post(

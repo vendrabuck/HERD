@@ -300,16 +300,54 @@ describe("CreateReservationModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
     // Review fix F8/round-2 G3 (issue #34): the toast argument itself must
-    // be a STRING. The mocked toastError here is a plain vi.fn(), so it
-    // would happily accept a raw object and this test would pass unchanged
-    // even if the old hand-extracted, object-shaped `detail` were passed
-    // straight to toast.error again; only asserting the argument type
-    // catches that regression.
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.any(String)));
+    // be a STRING, never the raw object, which throws inside the Toaster.
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError.mock.calls[0][0]).toEqual(expect.any(String));
     // The narrowing is on `error`, never message text: a different
     // structured `error` value must not be mistaken for the routing-intent
     // refusal shape.
     expect(onRoutingIntentInvalid).not.toHaveBeenCalled();
+  });
+
+  it("names the topology's device a refused booking leaves out, by the listing and then by the caller's lookup (issue #2242)", async () => {
+    const listed = [...DEVICE_IDS, "d-8"].map((id) => ({
+      id,
+      name: `listed-${id}`,
+      topology_type: "PHYSICAL",
+      status: "AVAILABLE",
+    }));
+    server.use(
+      http.get("/api/inventory/devices", () =>
+        HttpResponse.json({ items: listed, total: listed.length, skip: 0, limit: 500 }),
+      ),
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          { detail: { error: "topology_device_not_member", device_ids: ["d-8", "d-9", "d-10"] } },
+          { status: 422 },
+        ),
+      ),
+    );
+    renderWithProviders(
+      <CreateReservationModal
+        open
+        deviceIds={DEVICE_IDS}
+        onClose={() => {}}
+        topologyDeviceName={(id) => ({ "d-8": "stored-8", "d-9": "stored-9" })[id]}
+      />,
+    );
+    fillTimes("2026-06-01T10:00", "2026-06-01T12:00");
+    // The refusal is written with the names held when it arrives: ask again until the
+    // listing has.
+    await waitFor(() => {
+      const create = screen.queryByRole("button", { name: "Create" });
+      if (create) fireEvent.click(create);
+      expect(toastError).toHaveBeenLastCalledWith(
+        "Reservation refused: the saved topology holds 3 devices this booking leaves out\n" +
+          "\u2068listed-d-8\u2069\n\u2068stored-9\u2069\nUnknown device\n" +
+          "Book them too, or take them off the topology and save it first.",
+        { className: BREAK_ANYWHERE_CLASS },
+      );
+    });
   });
 
   it("invokes onClose when the Cancel button is clicked", () => {

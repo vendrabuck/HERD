@@ -383,7 +383,9 @@ async def test_claim_holds_the_row_first_cancel_answers_409(session_factory, dev
 
 
 async def _pending_jobs(session_factory, device_id, count: int) -> list[uuid.UUID]:
-    """`count` pending jobs on one version of the device, in creation order."""
+    """`count` pending jobs on one version of the device, in creation order. Dry runs, so
+    that none waits for its turn behind another of its device (CFG-SCHED-2): these tests
+    are about the sessions and the locks of a batch."""
     async with session_factory() as s:
         version = _new_version(device_id, 0)
         version.version_number = 1
@@ -395,6 +397,7 @@ async def _pending_jobs(session_factory, device_id, count: int) -> list[uuid.UUI
                 version_id=version.id,
                 scheduled_for=datetime.now(timezone.utc) + LEAD,
                 status="pending",
+                dry_run=True,
                 created_by=uuid.UUID(ADMIN["sub"]),
             )
             for _ in range(count)

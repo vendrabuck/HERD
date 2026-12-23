@@ -62,6 +62,27 @@ describe("LiveEditBar", () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  it("disables commit and reads 'Restoring version...' while a restore is under way (issue #2241)", () => {
+    const { onCommit } = makeBar({ isRestoring: true });
+    const commit = screen.getByRole("button", { name: "Restoring version..." });
+    expect(commit).toBeDisabled();
+    fireEvent.click(commit);
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("disables commit and says why, with no word on the draft, after a restore no answer settled (issue #2241)", () => {
+    const { onCommit } = makeBar({ unsettledRestore: 3, autosaveStatus: "idle" });
+    const commit = screen.getByRole("button", { name: "Commit to reservation" });
+    expect(commit).toBeDisabled();
+    fireEvent.click(commit);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "v3 may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore v3 again.",
+    );
+    expect(screen.queryByText("Draft up to date")).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
   it("disables commit and reads 'Loading fork...' while the fork has not hydrated yet", () => {
     const { onCommit } = makeBar({ forkLoaded: false });
     const commit = screen.getByRole("button", { name: "Loading fork..." });

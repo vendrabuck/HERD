@@ -225,7 +225,8 @@ skip as exempt elsewhere; the 2026-11-12 nightly collected 221 unseeded: 157 pas
 ## Load tests
 
 `tests/load/locustfile.py` covers auth login, reservations, inventory list/detail,
-templates list, ACL check, bulk export (devices/templates/topologies, JSON and CSV,
+reservation edits (`ReservationEditor`: device set and end time, issue #2230), templates
+list, ACL check, bulk export (devices/templates/topologies, JSON and CSV,
 plus a dry-run import), notifications (unread-count, list, preferences write), a
 routed-topology validation task, bulk connection creation (`POST /connections/bulk`),
 and device configuration (`DeviceConfigUser`: config versions, the config-schema
@@ -255,15 +256,22 @@ Busy rows with no budget, judged by nothing but request errors:
 - `POST /api/reservations/ [create]` (5 to 18) and
   `POST /api/reservations/ [create several]` (issue #1351; 8 to 20): under 21 in
   every one of the 15 runs.
-- `POST /api/reservations/availability` (issue #1939): added after every stored run,
-  so no run has recorded it yet (`NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`).
+- The rows added after every stored run (`NOT_IN_THE_DATA` in
+  `tests/load/p95_budgets.py`): no stored run recorded them. Of these only the two
+  edits of `ReservationEditor` are sent often enough for a budget (over 50 a run); the
+  availability check, the activity reads, the 500-row list, the yearly report, and the
+  names reads stay under 21 in most runs.
 
-A row enters the table only with 21 requests in every stored run, so these may stay
-out at the one-minute run length; each refresh of the data
-(`uv run python tests/load/p95_budgets.py`, docs/LOAD_TESTING.md, "Refreshing the
-data") budgets any that reach it.
+Since issue #2230 a row is judged from its own runs: it has a budget once five stored
+runs recorded it, each with at least 21 requests, and one run of 1 to 20 keeps it out
+for good. So the rows above stay out at the one-minute run length and their present
+weights; each refresh of the data (`uv run python tests/load/p95_budgets.py`,
+docs/LOAD_TESTING.md, "Refreshing the data") budgets any that qualify.
 Missing coverage:
 
+- [MEDIUM] Reservation writes other than create, edit, and release: the purpose category,
+  the long-running declaration, the fork's draft save, fork save, and version restore,
+  and the wiring retry.
 - [MEDIUM] Topology write endpoints (update other than `LargeCanvasSaver`'s repeated
   save of one unchanged canvas, versions) beyond the bulk export path.
 - [MEDIUM] Drivers: list, upload, download.

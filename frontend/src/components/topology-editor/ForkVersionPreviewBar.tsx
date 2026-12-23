@@ -10,7 +10,7 @@ interface ForkVersionPreviewBarProps {
 
 // Shown while ForkHistoryPanel's Preview or Diff action has taken over the
 // canvas (issue #622, ADR 0006 addendum). Both are read-only: editing, the
-// wiring dialog, and Save are all disabled while this bar is up (gated
+// wiring dialog, and Commit are all disabled while this bar is up (gated
 // through TopologyEditorPage's isReadOnly, driven by useForkVersionPreview's
 // isActive), and exiting restores the live draft exactly as it was.
 export function ForkVersionPreviewBar({
@@ -42,7 +42,7 @@ export function ForkVersionPreviewBar({
             <span className="text-sm font-medium text-gray-900">{title}</span>
           </div>
           <p className="text-xs text-gray-600 mt-1">
-            Read-only: editing, wiring, and Save are disabled until you exit.
+            Read-only: editing, wiring, and Commit are disabled until you exit.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">

@@ -1010,8 +1010,8 @@ _gate-ai-mock-off:
 #   reservation that has not ended when `_gate-purpose-check` reads, a few
 #   seconds before the switch, ends later and is then classified by
 #   `.env`'s provider: with SEED_FRR=1 the FRR demo's 8-hour reservation, and a
-#   load-phase reservation whose release locust cut off when the run stopped (it
-#   ends 5 minutes after its create). The report's `not ended` count is the number
+#   load-phase reservation of a locust that was killed before it could release it (it
+#   ends 5 to 9 minutes after its create). The report's `not ended` count is the number
 #   of live rows at its reading.
 # `gate-purpose-drain`, by hand, for a gate stack that an older `everything` left up:
 # puts this checkout's gate stack's ai-orchestrator on the mock (the three compose
@@ -2233,6 +2233,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_kept_device_names_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_config_apply_races_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_apply_job_put_back_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
