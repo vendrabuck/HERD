@@ -431,25 +431,26 @@ async def test_a_failed_name_read_leaves_an_admins_refusal_as_it_was(client, nam
 @pytest.mark.asyncio
 async def test_find_blocking_reservations_filters_non_blocking_statuses():
     device_id = uuid.uuid4()
+    ids = [str(uuid.uuid4()) for _ in range(6)]
     payload = [
-        {"id": "r1", "user_id": OTHER_USER_ID, "status": "ACTIVE", "end_time": "t"},
-        {"id": "r2", "user_id": OTHER_USER_ID, "status": "PENDING", "end_time": "t"},
-        {"id": "r3", "user_id": OTHER_USER_ID, "status": "PENDING_PROVISION", "end_time": "t"},
-        {"id": "r4", "user_id": OTHER_USER_ID, "status": "COMPLETED", "end_time": "t"},
-        {"id": "r5", "user_id": OTHER_USER_ID, "status": "CANCELLED", "end_time": "t"},
-        {"id": "r6", "user_id": OTHER_USER_ID, "status": "FAILED", "end_time": "t"},
+        {"id": ids[0], "user_id": OTHER_USER_ID, "status": "ACTIVE", "end_time": "t"},
+        {"id": ids[1], "user_id": OTHER_USER_ID, "status": "PENDING", "end_time": "t"},
+        {"id": ids[2], "user_id": OTHER_USER_ID, "status": "PENDING_PROVISION", "end_time": "t"},
+        {"id": ids[3], "user_id": OTHER_USER_ID, "status": "COMPLETED", "end_time": "t"},
+        {"id": ids[4], "user_id": OTHER_USER_ID, "status": "CANCELLED", "end_time": "t"},
+        {"id": ids[5], "user_id": OTHER_USER_ID, "status": "FAILED", "end_time": "t"},
     ]
 
     class _FakeResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             return payload
 
     with patch(_RESERVATIONS_GET, new=AsyncMock(return_value=_FakeResponse())):
         result = await find_blocking_reservations_for_device(device_id)
 
-    assert {r["id"] for r in result} == {"r1", "r2", "r3"}
+    assert {r["id"] for r in result} == set(ids[:3])
 
 
 @pytest.mark.asyncio
@@ -465,7 +466,7 @@ async def test_find_blocking_reservations_non_200_raises_503():
     class _FakeResponse:
         status_code = 500
 
-        def json(self):
+        def json(self, **_kwargs):
             return []
 
     with patch(_RESERVATIONS_GET, new=AsyncMock(return_value=_FakeResponse())):
@@ -491,7 +492,7 @@ async def test_find_blocking_reservations_unparseable_body_raises_503(body):
     class _FakeResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             if isinstance(body, Exception):
                 raise body
             return body
