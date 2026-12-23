@@ -241,7 +241,7 @@ async def test_apply_handles_non_json_error_body(client):
     class TextOnlyResponse:
         status_code = 502
 
-        def json(self):
+        def json(self, **_kwargs):
             raise ValueError("not json")
 
         @property
@@ -278,7 +278,7 @@ async def test_apply_handles_non_json_success_body(client):
     class TextOnlyResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             raise ValueError("not json")
 
         @property

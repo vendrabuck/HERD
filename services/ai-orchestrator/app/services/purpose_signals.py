@@ -105,13 +105,45 @@ def _device_name(device: dict[str, Any] | None) -> str:
     return name if isinstance(name, str) and name.strip() else UNNAMED_DEVICE
 
 
+def _text(value: object) -> str:
+    """`value` when it is a string, else the empty string: a field of a peer's record
+    that is not text never reaches the prompt (issue #2032)."""
+    return value if isinstance(value, str) else ""
+
+
 def _device_line(device: dict[str, Any]) -> str:
     name = _device_name(device)
-    template = device.get("template_name") or "unknown"
-    vendor = device.get("template_vendor") or ""
-    model = device.get("template_model") or ""
+    template = _text(device.get("template_name")) or "unknown"
+    vendor = _text(device.get("template_vendor"))
+    model = _text(device.get("template_model"))
     identity = f" ({vendor} {model})".rstrip() if vendor or model else ""
     return f"  - {name}: template={template}{identity}"
+
+
+def _objects(value: object) -> list[dict[str, Any]]:
+    """`value` as a list of objects, null or absent being none; `UpstreamBodyUnusable`
+    for anything else (issue #2032)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return value
+
+
+def _object(value: object) -> dict[str, Any]:
+    """`value` as an object, null or absent being an empty one; `UpstreamBodyUnusable`
+    for anything else."""
+    if not isinstance(value, dict | None):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return value or {}
+
+
+def _layer(value: object) -> str:
+    """A wire's layer, null, absent, or empty being `unknown`; `UpstreamBodyUnusable` for
+    anything but a string."""
+    if not isinstance(value, str | None):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return value or "unknown"
 
 
 def _layer_counts_block(layers: list[str]) -> str:
@@ -128,8 +160,8 @@ def _device_ids_from_canvas(canvas_data: dict[str, Any] | None) -> list[str]:
     if not canvas_data:
         return []
     ids: list[str] = []
-    for node in canvas_data.get("nodes") or []:
-        device = (node.get("data") or {}).get("device") or {}
+    for node in _objects(canvas_data.get("nodes")):
+        device = _object(_object(node.get("data")).get("device"))
         device_id = device.get("id")
         if device_id:
             ids.append(str(device_id))
@@ -139,11 +171,10 @@ def _device_ids_from_canvas(canvas_data: dict[str, Any] | None) -> list[str]:
 def _layers_from_canvas(canvas_data: dict[str, Any] | None) -> list[str]:
     if not canvas_data:
         return []
-    layers: list[str] = []
-    for edge in canvas_data.get("edges") or []:
-        layer = (edge.get("data") or {}).get("layer")
-        layers.append(str(layer) if layer else "unknown")
-    return layers
+    return [
+        _layer(_object(edge.get("data")).get("layer"))
+        for edge in _objects(canvas_data.get("edges"))
+    ]
 
 
 async def _bounded_map(
@@ -164,12 +195,23 @@ async def _bounded_map(
     return await asyncio.gather(*(_one(item) for item in items), return_exceptions=True)
 
 
+def _failure_reason(exc: Exception) -> str:
+    """What a log line says of a dropped signal (issue #2032): the shared reader's fixed
+    reason, `status <code>` for a non-2xx, else the class name. Never the exception's
+    text, which for a non-2xx names the internal URL and the record's id."""
+    if isinstance(exc, UpstreamBodyUnusable):
+        return exc.reason
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"status {exc.response.status_code}"
+    return type(exc).__name__
+
+
 def _dropped(result: object, event: str) -> bool:
     """True when `result` is a tolerated fetch failure (logged and dropped).
     Any other exception is re-raised: it is not a signal-fetch failure but a
     defect, and the sequential loops never swallowed those either."""
     if isinstance(result, _TOLERATED_FETCH_ERRORS):
-        logger.warning("%s: %s", event, result)
+        logger.warning("%s: %s", event, _failure_reason(result))
         return True
     if isinstance(result, BaseException):
         raise result
@@ -198,26 +240,26 @@ class _SignalBuilder:
 
 async def _fetch_topology_preview(
     client: httpx.AsyncClient, token: str, topology_id: uuid.UUID
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     base = settings.cabling_service_url.rstrip("/")
     resp = await client.get(
         f"{base}/topologies/{topology_id}",
         headers={"Authorization": f"Bearer {token}"},
     )
     resp.raise_for_status()
-    return resp.json()
+    return read_json_body(resp, expect=dict)
 
 
 async def _fetch_template_preview(
     client: httpx.AsyncClient, token: str, template_id: uuid.UUID
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     base = settings.inventory_service_url.rstrip("/")
     resp = await client.get(
         f"{base}/templates/{template_id}",
         headers={"Authorization": f"Bearer {token}"},
     )
     resp.raise_for_status()
-    return resp.json()
+    return read_json_body(resp, expect=dict)
 
 
 async def _gather_topology_block_preview(
@@ -227,17 +269,23 @@ async def _gather_topology_block_preview(
     topology_id: uuid.UUID | None,
     device_ids: list[uuid.UUID] | None,
 ) -> str | None:
-    canvas_data: dict[str, Any] | None = None
+    canvas_device_ids: list[str] = []
+    layers: list[str] | None = None
     if topology_id is not None:
         try:
             topology = await _fetch_topology_preview(client, token, topology_id)
-            canvas_data = (topology or {}).get("canvas_data")
-        except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("purpose_signal_topology_fetch_failed: %s", exc)
+            canvas_data = topology.get("canvas_data")
+            if canvas_data is not None:
+                canvas_data = _object(canvas_data)
+                # Both are read before either is kept: a canvas is used whole or not at all.
+                canvas_device_ids, layers = (
+                    _device_ids_from_canvas(canvas_data),
+                    _layers_from_canvas(canvas_data),
+                )
+        except _TOLERATED_FETCH_ERRORS as exc:
+            logger.warning("purpose_signal_topology_fetch_failed: %s", _failure_reason(exc))
 
-    all_device_ids = list(
-        dict.fromkeys(_device_ids_from_canvas(canvas_data) + [str(d) for d in (device_ids or [])])
-    )
+    all_device_ids = list(dict.fromkeys(canvas_device_ids + [str(d) for d in (device_ids or [])]))
     if not all_device_ids:
         return None
 
@@ -246,7 +294,7 @@ async def _gather_topology_block_preview(
             client, {"Authorization": f"Bearer {token}"}, all_device_ids
         )
     except _TOLERATED_FETCH_ERRORS as exc:
-        logger.warning("purpose_signal_devices_fetch_failed: %s", exc)
+        logger.warning("purpose_signal_devices_fetch_failed: %s", _failure_reason(exc))
         return None
 
     if not devices:
@@ -254,8 +302,8 @@ async def _gather_topology_block_preview(
 
     lines = ["<topology>", "  devices:"]
     lines.extend(_device_line(d) for d in devices)
-    if canvas_data is not None:
-        lines.append(f"  wiring: {_layer_counts_block(_layers_from_canvas(canvas_data))}")
+    if layers is not None:
+        lines.append(f"  wiring: {_layer_counts_block(layers)}")
     lines.append("</topology>")
     return "\n".join(lines)
 
@@ -286,7 +334,7 @@ async def _gather_dynamic_templates_block(
         if not template:
             continue
         # Issue #2149: a template with no name is "unknown", never its id.
-        name = template.get("name") or UNNAMED_DEVICE
+        name = _device_name(template)
         lines.append(f"  - {name} x{counts[template_id]}")
         any_resolved = True
     if not any_resolved:
@@ -341,7 +389,7 @@ async def _fetch_device_internal(
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
-    return resp.json()
+    return read_json_body(resp, expect=dict)
 
 
 async def _fetch_template_internal(
@@ -355,7 +403,7 @@ async def _fetch_template_internal(
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
-    return resp.json()
+    return read_json_body(resp, expect=dict)
 
 
 async def _fetch_apply_jobs_summary_internal(
@@ -390,7 +438,7 @@ async def _fetch_fork_internal(
     if resp.status_code == 404:
         return None
     resp.raise_for_status()
-    return resp.json()
+    return read_json_body(resp, expect=dict)
 
 
 async def _read_devices_internal(
@@ -465,14 +513,13 @@ async def _gather_config_apply_jobs_block(
 async def _gather_fork_block(client: httpx.AsyncClient, reservation_id: uuid.UUID) -> str | None:
     try:
         fork = await _fetch_fork_internal(client, reservation_id)
-    except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("purpose_signal_fork_fetch_failed: %s", exc)
+        if fork is None:
+            return None
+        layers = [_layer(c.get("layer")) for c in _objects(fork.get("connections"))]
+        versions = _objects(fork.get("versions"))
+    except _TOLERATED_FETCH_ERRORS as exc:
+        logger.warning("purpose_signal_fork_fetch_failed: %s", _failure_reason(exc))
         return None
-    if fork is None:
-        return None
-    connections = fork.get("connections") or []
-    versions = fork.get("versions") or []
-    layers = [c.get("layer") or "unknown" for c in connections]
     return (
         "<fork>\n"
         f"  wiring: {_layer_counts_block(layers)}\n"

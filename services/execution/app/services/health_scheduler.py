@@ -63,6 +63,12 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import HTTPException
 from herd_common.outbox import enqueue_event
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -171,12 +177,26 @@ _registry: dict[uuid.UUID, int] = {}
 _registry_last_refresh: datetime | None = None
 
 
+# The shortest interval a registry row may carry: inventory's own floor,
+# MIN_POLL_INTERVAL_SECONDS (INV-POLL-1), which refuses a shorter one on every write.
+# A constant beside its one reader, not the tick setting, which an operator may lower
+# without lowering the floor. tests/unit/test_poll_floor_parity.py keeps the two equal.
+MIN_REGISTRY_INTERVAL_SECONDS = 30
+
+
 async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | None:
     """Fetch the device-id -> resolved-interval map from inventory.
 
     Returns None on any failure so callers can leave the existing cache
     in place. Closed-default beats wiping the registry on a transient
-    inventory blip.
+    inventory blip. A body `read_json_body` refuses, or that is not a list, is such a
+    failure, and so is a list of rows of which not one is usable, unless each is readable
+    and only its interval is below the floor: read as an empty registry, it would stop
+    every poll (issue #2032). An empty list, and a list of readable rows below the floor,
+    is an honest answer with nothing to poll. A row is usable when it is an object with a
+    UUID `device_id` and a JSON integer `resolved_interval_seconds` at or above
+    MIN_REGISTRY_INTERVAL_SECONDS; every other row of an answer that is taken is skipped
+    and counted in one warning. No log line holds anything the answer held.
     """
     if not settings.internal_api_token:
         logger.warning("health scheduler: INTERNAL_API_TOKEN unset; cannot fetch registry")
@@ -186,23 +206,41 @@ async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | N
     try:
         resp = await client.get(url, headers=headers, timeout=10.0)
     except httpx.HTTPError as exc:
-        logger.warning("health scheduler: registry fetch failed: %s", exc)
+        logger.warning("health scheduler: registry fetch failed (%s)", type(exc).__name__)
         return None
     if resp.status_code != 200:
-        logger.warning("health scheduler: registry fetch %d %s", resp.status_code, resp.text[:200])
+        logger.warning("health scheduler: registry fetch answered %d", resp.status_code)
         return None
     try:
-        data = resp.json()
-    except ValueError:
-        logger.warning("health scheduler: registry returned malformed JSON")
+        rows = read_json_body(resp, expect=list)
+        usable = [row for row in rows if _usable_registry_row(row)]
+        if not usable and not all(_readable_registry_row(row) for row in rows):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning("health scheduler: registry answer unusable (%s)", exc.reason)
         return None
-    out: dict[uuid.UUID, int] = {}
-    for row in data:
-        try:
-            out[uuid.UUID(row["device_id"])] = int(row["resolved_interval_seconds"])
-        except (KeyError, ValueError, TypeError):
-            continue
-    return out
+    if len(usable) < len(rows):
+        logger.warning(
+            "health scheduler: skipped %d of %d registry rows without a usable id or interval",
+            len(rows) - len(usable),
+            len(rows),
+        )
+    return {uuid.UUID(row["device_id"]): row["resolved_interval_seconds"] for row in usable}
+
+
+def _readable_registry_row(row: object) -> bool:
+    """A UUID `device_id` and a JSON integer interval, whatever the integer's size."""
+    if not isinstance(row, dict) or not is_uuid_text(row.get("device_id")):
+        return False
+    interval = row.get("resolved_interval_seconds")
+    return isinstance(interval, int) and not isinstance(interval, bool)
+
+
+def _usable_registry_row(row: object) -> bool:
+    return (
+        _readable_registry_row(row)
+        and row["resolved_interval_seconds"] >= MIN_REGISTRY_INTERVAL_SECONDS
+    )
 
 
 async def _refresh_registry_if_due(

@@ -12,6 +12,7 @@ from herd_common.auth import make_auth_dependencies
 from herd_common.column_text import ColumnText, column_text
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from herd_common.validation_errors import (
     FORWARD_ENVELOPE_BYTES,
     LARGE_JSON_BODY_BYTES,
@@ -187,8 +188,8 @@ async def _assert_execute_reservation(
     A reservation that is not listed, or a non-admin's reservation owned by
     someone else, is 422 with one detail per caller kind (a non-admin cannot tell
     the two apart). The check fails closed: no internal token, a transport error,
-    a non-200, a body that is not JSON, or a body that is not a list of objects
-    with string `id` and `user_id` is 503.
+    a non-200, a body `read_json_body` refuses, or a body that is not a list of
+    objects with string `id` and `user_id` is 503.
     """
     is_admin = payload.get("role") in ("admin", "superadmin")
     mismatch = (
@@ -217,17 +218,21 @@ async def _assert_execute_reservation(
         )
         raise HTTPException(status_code=503, detail=EXECUTE_RESERVATION_UNAVAILABLE_DETAIL)
     try:
-        rows = resp.json()
-    except ValueError:
-        rows = None
-    if not isinstance(rows, list) or not all(
-        isinstance(row, dict)
-        and isinstance(row.get("id"), str)
-        and isinstance(row.get("user_id"), str)
-        for row in rows
-    ):
-        logger.warning("Reservation check for execute on device %s: misshapen body", device_id)
-        raise HTTPException(status_code=503, detail=EXECUTE_RESERVATION_UNAVAILABLE_DETAIL)
+        rows = read_json_body(resp, expect=list)
+        if not all(
+            isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and isinstance(row.get("user_id"), str)
+            for row in rows
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "Reservation check for execute on device %s: unusable body (%s)", device_id, exc.reason
+        )
+        raise HTTPException(
+            status_code=503, detail=EXECUTE_RESERVATION_UNAVAILABLE_DETAIL
+        ) from None
     for row in rows:
         try:
             if uuid.UUID(row["id"]) != reservation_id:
@@ -642,12 +647,16 @@ async def _recover_masked_kwargs(run: ExecutionRun, authorization: str | None) -
         )
         raise HTTPException(status_code=503, detail=RETRY_CONFIG_UNAVAILABLE_DETAIL)
     try:
-        body = resp.json()
-    except ValueError:
-        body = None
-    config = body.get("config") if isinstance(body, dict) else None
-    if not isinstance(config, dict):
-        raise HTTPException(status_code=503, detail=RETRY_CONFIG_UNAVAILABLE_DETAIL)
+        config = read_json_body(resp, expect=dict).get("config")
+        if not isinstance(config, dict):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "Config version read for retry of run %s answered an unusable body (%s)",
+            run.id,
+            exc.reason,
+        )
+        raise HTTPException(status_code=503, detail=RETRY_CONFIG_UNAVAILABLE_DETAIL) from None
     if redact_config(config)[0] != (run.input_params or {}).get("method_kwargs"):
         raise HTTPException(status_code=409, detail=RETRY_CONFIG_NOT_RECOVERED_DETAIL)
     return config

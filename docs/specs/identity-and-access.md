@@ -2050,10 +2050,11 @@ check.
   Enforced in: `services/auth/app/routers/internal.py` (`get_user_groups_internal`) \
   Pinned by: `services/auth/tests/test_internal.py` (`test_internal_user_groups_returns_same_shape_as_groups_user_endpoint`, `test_internal_user_groups_404_for_unknown_user`, `test_internal_user_groups_404_for_inactive_user`)
 - **IAM-HELPER-1.** `user_has_grant` asks acl `POST /check` with the caller's forwarded
-  token and answers false on a transport error, a non-200 answer, or a body it cannot
-  read (fails closed). \
+  token and answers false on a transport error, a non-200 answer, or a body without a
+  JSON boolean `allowed` (fails closed; CFG-AUTH-4 in
+  [device-configuration.md](device-configuration.md)). \
   Enforced in: `services/common/herd_common/acl.py` (`user_has_grant`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`)
+  Pinned by: `services/common/tests/test_acl.py` (`test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`, `test_a_json_boolean_is_the_answer`, `test_any_other_answer_counts_as_no_and_is_logged_by_its_reason`)
 - **IAM-HELPER-2.** The manage check is true when the user holds an explicit device
   `manage` grant (asked only when a bearer token is present) or owns an `ACTIVE`
   reservation containing the device now (asked with the internal token); the

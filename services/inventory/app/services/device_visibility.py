@@ -16,6 +16,12 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -94,11 +100,14 @@ async def _fetch_held_device_ids(user_id: uuid.UUID) -> set[uuid.UUID]:
         )
         return set()
     try:
-        ids = resp.json().get("device_ids")
+        ids = read_json_body(resp, expect=dict).get("device_ids")
+        if not isinstance(ids, list) or not all(is_uuid_text(i) for i in ids):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         return {uuid.UUID(i) for i in ids}
-    except (ValueError, AttributeError, TypeError):
+    except UpstreamBodyUnusable as exc:
         logger.warning(
-            "Reservations answered a misshapen body; the instance-device grant is skipped",
+            "Reservations answered an unusable body (%s); the instance-device grant is skipped",
+            exc.reason,
             extra={"action": "instance_device_grant_unavailable", "reason": "body"},
         )
         return set()
