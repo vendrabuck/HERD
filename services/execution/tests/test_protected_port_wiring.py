@@ -261,10 +261,9 @@ async def test_the_pass_reads_protected_ports_once_before_any_driver_call():
     assert set(reads[0]) == {DUT1, DUT2, SW_L2}
 
 
-async def test_a_carried_delta_pass_reads_its_built_wires_in_the_same_one_read():
-    """WIRE-PROT-1: a carried-delta pass prefetches the devices of the intended set AND
-    of the delta's built wires in one read, so the L1 apply finds the built switch in
-    the reader's cache. Here the built hop's switch is not in the intended set."""
+async def test_the_pass_reads_the_protected_ports_of_the_intended_wires_alone():
+    """WIRE-PROT-1: a wire only the event's delta names is not in the fork any more, so
+    the pass neither reads its devices' ports nor connects it (issue #2283)."""
     async with TestSessionLocal() as s:
         s.add(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), last_applied_fork_version=1))
         await s.commit()
@@ -279,8 +278,8 @@ async def test_a_carried_delta_pass_reads_its_built_wires_in_the_same_one_read()
         )
     reads = reader.reads_of("protected_ports")
     assert len(reads) == 1, reads
-    assert set(reads[0]) == {DUT3, SW_L2, DUT1, SW_L1, DUT2}
-    assert (SW_L1, "connect_ports", {"port_a": "1/1", "port_b": "1/2"}) in sandbox.port_calls()
+    assert set(reads[0]) == {DUT3, SW_L2}
+    assert [a for _d, a, _k in sandbox.port_calls()] == ["add_to_vlan"]
 
 
 @pytest.mark.parametrize(

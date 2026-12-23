@@ -12,8 +12,8 @@ form its id arrives in; the lock takes no connection of the service's pool.
   of its own (`dedicated_connection`, given the session's engine), never on a pooled
   connection of the session, and the session is closed before the lock is taken.
 - The held check: the pass asks `ensure_held` before L1, before L2, before L3, and
-  right before its stamp, in that order, on both the full-reconcile and the carried-
-  delta path; a loss found at any of them stops the pass there, with no later layer
+  right before its stamp, in that order, for a first version and for a next one; a
+  loss found at any of them stops the pass there, with no later layer
   run and no stamp. `ensure_held` itself: held, not held, a read that raises (a gone
   backend), a read with no answer within its bound (counted lost, and inside the pass
   nothing is driven or stamped after it), a cancellation from outside during the read
@@ -350,15 +350,15 @@ async def test_a_cancellation_from_outside_during_the_held_read_stays_a_cancella
     assert caplog.records == []
 
 
-@pytest.mark.parametrize("carried", [False, True], ids=["full-reconcile", "carried-delta"])
+@pytest.mark.parametrize("stamped", [False, True], ids=["first-version", "next-version"])
 @pytest.mark.parametrize("hang_at", ["l1", "l2", "l3", "stamp"])
 async def test_a_pass_whose_held_read_never_answers_drives_and_stamps_nothing_after_it(
-    hang_at, carried
+    hang_at, stamped
 ):
     """The real `ensure_held` inside the pass: every check before `hang_at` answers held,
     the one at `hang_at` never answers; the pass stops there after the bound, with no
     later layer driven and no stamp."""
-    if carried:
+    if stamped:
         async with TestSessionLocal() as s:
             s.add(
                 ReservationWiringState(
@@ -389,7 +389,6 @@ async def test_a_pass_whose_held_read_never_answers_drives_and_stamps_nothing_af
         fork_intents=always([]),
         protected_ports=always(()),
     )
-    released, built = ([], []) if carried else (None, None)
     with (
         _layers(order),
         patch.object(nats_consumer, "WIRING_PASS_HELD_READ_DEADLINE_SECONDS", 0.05),
@@ -397,16 +396,14 @@ async def test_a_pass_whose_held_read_never_answers_drives_and_stamps_nothing_af
         pytest.raises(WiringPassLockLost, match=f"^{hang_at}$"),
     ):
         async with asyncio.timeout(10):
-            await nats_consumer._apply_wiring_changed(
-                CANONICAL, 2, released, built, _sessions, reader, slot=slot
-            )
+            await nats_consumer._apply_wiring_changed(CANONICAL, 2, _sessions, reader, slot=slot)
     assert started.is_set()
     stop = FULL.index(f"check {hang_at}")
     assert _flat(order) == FULL[: stop + 1], "nothing after the read that did not answer"
     assert "stamp" not in order
     async with TestSessionLocal() as s:
         state = await s.get(ReservationWiringState, uuid.UUID(CANONICAL))
-    assert (state.last_applied_fork_version if state else None) == (1 if carried else None)
+    assert (state.last_applied_fork_version if state else None) == (1 if stamped else None)
 
 
 async def test_ensure_held_reads_nothing_without_a_lock_connection():
@@ -464,23 +461,22 @@ def _flat(order):
     return [f"check {e[1]}" if isinstance(e, tuple) else e for e in order]
 
 
-async def _run_pass(order, lose_at, *, carried):
+async def _run_pass(order, lose_at):
     reader = StubUpstreamReader(
         devices=always(None),
         templates=always(None),
         fork_intents=always([]),
         protected_ports=always(()),
     )
-    released, built = ([], []) if carried else (None, None)
     with _layers(order):
         return await nats_consumer._apply_wiring_changed(
-            CANONICAL, 2, released, built, _sessions, reader, slot=_CheckingSlot(order, lose_at)
+            CANONICAL, 2, _sessions, reader, slot=_CheckingSlot(order, lose_at)
         )
 
 
-@pytest.mark.parametrize("carried", [False, True], ids=["full-reconcile", "carried-delta"])
-async def test_the_pass_checks_its_lock_before_each_layer_and_right_before_its_stamp(carried):
-    if carried:
+@pytest.mark.parametrize("stamped", [False, True], ids=["first-version", "next-version"])
+async def test_the_pass_checks_its_lock_before_each_layer_and_right_before_its_stamp(stamped):
+    if stamped:
         async with TestSessionLocal() as s:
             s.add(
                 ReservationWiringState(
@@ -489,16 +485,16 @@ async def test_the_pass_checks_its_lock_before_each_layer_and_right_before_its_s
             )
             await s.commit()
     order: list = []
-    assert await _run_pass(order, None, carried=carried) == WIRING_PASS_APPLIED
+    assert await _run_pass(order, None) == WIRING_PASS_APPLIED
     assert _flat(order) == [*FULL, "stamp"]
 
 
-@pytest.mark.parametrize("carried", [False, True], ids=["full-reconcile", "carried-delta"])
+@pytest.mark.parametrize("stamped", [False, True], ids=["first-version", "next-version"])
 @pytest.mark.parametrize("lose_at", ["l1", "l2", "l3", "stamp"])
 async def test_a_pass_that_lost_its_lock_drives_and_stamps_nothing_after_the_check(
-    lose_at, carried
+    lose_at, stamped
 ):
-    if carried:
+    if stamped:
         async with TestSessionLocal() as s:
             s.add(
                 ReservationWiringState(
@@ -508,13 +504,13 @@ async def test_a_pass_that_lost_its_lock_drives_and_stamps_nothing_after_the_che
             await s.commit()
     order: list = []
     with pytest.raises(WiringPassLockLost):
-        await _run_pass(order, lose_at, carried=carried)
+        await _run_pass(order, lose_at)
     stop = FULL.index(f"check {lose_at}")
     assert _flat(order) == FULL[: stop + 1], "nothing after the check that found the loss"
     assert "stamp" not in order
     async with TestSessionLocal() as s:
         state = await s.get(ReservationWiringState, uuid.UUID(CANONICAL))
-    assert (state.last_applied_fork_version if state else None) == (1 if carried else None)
+    assert (state.last_applied_fork_version if state else None) == (1 if stamped else None)
 
 
 # --- what a loss does upstream -----------------------------------------------------------

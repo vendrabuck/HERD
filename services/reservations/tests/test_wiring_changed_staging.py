@@ -824,13 +824,13 @@ async def test_patch_remove_unchanged_prune_stages_nothing():
 
 @pytest.mark.asyncio
 async def test_patch_remove_no_fork_reports_no_fork_outcome():
-    """A 404 (PENDING, Case A before lazy-create, or a failed activation fork create)
+    """Cabling's "no fork" (PENDING, Case A before lazy-create, or a failed activation fork create)
     stages nothing and reports NO_FORK so the marker logic can decide convergence."""
     rid = uuid.uuid4()
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_fork_resp(404)),
+        new=AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"})),
     ):
         outcome = await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
 
