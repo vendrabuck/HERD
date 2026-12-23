@@ -181,7 +181,7 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-VIS-1 |
+| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-CONN-15, TOPO-VIS-1 |
 | GET | `/connections/{id}` | any signed-in user | 200 | TOPO-CONN-9 |
 | POST | `/connections` | admin | 201 | TOPO-CONN-1 to TOPO-CONN-5, TOPO-BOUND-1 to TOPO-BOUND-3, TOPO-BOUND-6, TOPO-SHARE-1, TOPO-SHARE-8 |
 | POST | `/connections/bulk` | admin | 200 | TOPO-CONN-12, TOPO-CONN-13, TOPO-CONN-14, TOPO-BOUND-4, TOPO-BOUND-5, TOPO-SHARE-8 |
@@ -283,12 +283,12 @@ run on.
 - **TOPO-CONN-5.** `created_by` is the JWT `username` claim, or `unknown` when absent. \
   Enforced in: `services/cabling/app/routes/connections.py` (`create_connection_endpoint`, `create_connections_bulk_endpoint`) \
   Pinned by: `services/cabling/tests/test_connections.py` (`test_create_connection`)
-- **TOPO-CONN-6.** The list is unfiltered for an admin, with no inventory call. For a
+- **TOPO-CONN-6.** The list is unfiltered for an admin, with no visibility lookup. For a
   non-admin it holds only connections with at least one endpoint in the caller's visible
   device set, applied in SQL so `total` is the filtered count; an empty visible set
   answers an empty page without a query. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/connection_service.py` (`list_connections`) \
-  Pinned by: `services/cabling/tests/test_connections.py` (`test_non_admin_sees_only_connections_touching_visible_device`, `test_non_admin_visible_set_total_matches_filtered_count`, `test_admin_list_connections_never_calls_inventory`, `test_non_admin_empty_visible_set_returns_empty_page`)
+  Pinned by: `services/cabling/tests/test_connections.py` (`test_non_admin_sees_only_connections_touching_visible_device`, `test_non_admin_visible_set_total_matches_filtered_count`, `test_admin_list_connections_never_calls_the_visibility_lookup`, `test_non_admin_empty_visible_set_returns_empty_page`)
 - **TOPO-CONN-7.** When the visibility lookup fails for a non-admin, the list answers 503
   and returns nothing (fail closed). \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`) \
@@ -330,6 +330,65 @@ run on.
   accepted row commits nothing. \
   Enforced in: `services/cabling/app/services/connection_service.py` (`create_connections_bulk`) \
   Pinned by: `services/cabling/tests/test_connections_bulk.py` (`test_bulk_single_commit_not_per_row`, `test_bulk_all_rejected_no_commit`)
+- **TOPO-CONN-15.** Each cable `GET /connections` answers carries, for both ends, the
+  device's name (`device_a_name`, `device_b_name`) and whether the caller may read that
+  device (`device_a_visible`, `device_b_visible`: always true for an admin, else whether
+  it is in the visible set that filtered the list). By decision (issue #2154, owner
+  decision 2026-12-22): a device the caller may read is always named; one they may not
+  read is named only when the row's other end is a device under test they may read, so a
+  user reads what their own device under test is cabled to, and a switch they share with
+  others does not name the hidden devices behind it. Whether a device is a device under
+  test is `connection_type_is_dut` of the connection type inventory answers, the
+  definition its `dut_only` filter keeps (`inventory.md`, INV-LIST-3): true for
+  `Management` alone. Every other end withholds the name: a switch of any layer; a
+  `Hypervisor` one, which HERD makes only as a dynamic instance (`inventory.md`,
+  INV-TPL-13), so the virtual machine of the user's own reservation too; one with no
+  driver, which only an old row can be, since a device template can be neither created
+  without a driver nor updated to have none (INV-TPL-9, INV-TPL-16); one of a type HERD
+  does not know. The rule is the row's: a hidden device named on its cable to the
+  user's device under test is null on its cable to a switch they share. A withheld name is
+  null in the answer; the row is answered either way. Of a device the caller may not read, a row carries its id and the
+  port the cable is on, as it did before that decision, the false flag, and its name when
+  the rule gives it, and nothing else about that device. Only the ends of the rows
+  already chosen for the page (TOPO-CONN-6, TOPO-CONN-8) are named, so no id a caller
+  sends is ever named by itself:
+  a `device_id` with no cable the caller may see answers an empty page and asks for no
+  name, and a deleted cable takes its names with it. The names come from inventory's
+  `POST /internal/devices/batch` with the internal token, each distinct device once, at
+  most 500 ids a request, so a page costs one request, or two past 500 devices; only
+  `id`, `name`, and `connection_type` are read, and the last decides the rule and is not
+  answered. A name is answered exactly as inventory holds it, white space
+  included. The name read fails open, for the name only: a missing internal token, a
+  transport error, a status other than 200, a body that cannot be read, or more than 4
+  seconds for the whole page leaves the names not yet read null, logs
+  `cable_device_names_unavailable` with a class name or fixed reason, and answers every
+  cable as before; a device inventory does not return is null too, and a hidden device is
+  not named while the connection type of the row's other end was not read. No pooled
+  database connection is held during it. `GET /connections/{id}`, the writes, and
+  `GET /connections/internal` carry no names. \
+  Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/device_types.py` (`fetch_cable_ends`, `answered_name`, `DEVICE_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/common/herd_common/connection_types.py` (`connection_type_is_dut`, `DUT_CONNECTION_TYPES`); `services/cabling/app/schemas/connection.py` (`ListedConnectionResponse`) \
+  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_hidden_far_end_is_named_only_when_the_near_end_is_a_device_under_test`, `test_with_both_ends_hidden_neither_is_named`, `test_a_cable_between_two_hidden_devices_is_an_admins_only`, `test_one_device_is_named_on_the_dut_s_cable_and_not_on_the_switch_s`, `test_a_kind_that_was_not_answered_withholds_the_hidden_name_only`, `test_a_near_end_whose_batch_failed_withholds_the_hidden_name`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_the_deadline_is_four_seconds_for_every_batch_together`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`, `test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`)
+- **TOPO-CONN-16.** The device page's Ports table, the Inventory list's expanded row, and
+  a reservation's Inventory tab say what a port is connected to from that list alone,
+  through one helper and one component: `<device>, <port>`, the name a link to the
+  device's page when the caller may read it and plain text when they may not. A null name
+  reads `Hidden device` when the caller may not read the device (its name was withheld or
+  not read, or the device is gone: the answer does not tell them apart) and `Unknown
+  device` when they may; a name that is empty or only white space reads `Unnamed device`;
+  each in gray, with the id in the words' tooltip only; the cable's port is still shown, and a
+  device the caller may read keeps its link. No part of an id is ever the text. A port
+  with two cables shows both, and a cable between two ports of the device shows on both.
+  Each table sends one connections read per 500 cables of the device and no read for
+  names. A port is said not to be cabled (`-`, on the Inventory list `Not connected`) only
+  once that read has answered. While it is out, the two expanded rows show
+  `Loading ports...` in place of the table and the device page shows it in the column.
+  When it fails, each place shows the shared load error, on the device page above the
+  table, whose column then reads `Could not load`. When only a refresh fails, `Could not
+  refresh this device's connections.` stands above the far ends already read. Renaming
+  or deleting a device reads the connections again in the browser tab that did it, so its
+  tables do not keep the old name. \
+  Enforced in: `frontend/src/lib/cableFarEnds.ts` (`cableFarEndsByPort`, `farEndLabel`); `frontend/src/components/devices/CableFarEnds.tsx` (`CableFarEnds`); `frontend/src/components/devices/PortsSection.tsx` (`NO_CABLE_TEXT`); `frontend/src/api/inventory.ts` (`useUpdateDevice`, `useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/nameLabels.ts` (`resolvedDeviceLabel`) \
+  Pinned by: `frontend/src/test/components/cableFarEnds.test.tsx` (`a far end the viewer may read is a link to its page, named (far end on side %s)`, `one the viewer may not see is its name as plain text, with no link (far end on side %s)`, `a name of %j reads %s, with the cable's port, and never the id`, `a readable far end whose name could not be read keeps its link, under the words`, `a cable from a cabling service that answers no names reads Unknown device, with no link`, `two cables on one port both show`, `a cable between two ports of the device shows on both`, `forty cables cost one cable read and no name read`, `no port reads as not cabled while the cable read is out`, `no port reads as not cabled when the cable read fails, and the shared error shows`, `a port with no cable reads as not cabled once the cable read has answered`, `a failed refresh keeps the far ends and says so`); `frontend/src/test/api/inventory.test.tsx` (`%s has the cables read again, so no table keeps the old name`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page`, `test_a_shared_switch_does_not_name_the_hidden_devices_behind_it`, `test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **TOPO-CONNINT-1.** `GET /connections/internal` takes the same parameters as the
   user-facing list and answers unfiltered. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_internal`) \
@@ -461,10 +520,12 @@ status (section 8.15) and ai-orchestrator (`ai-features.md`) call them.
   Enforced in: `services/cabling/app/routes/pathfind.py` (`_VISIBILITY_UNAVAILABLE`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_pathfind_non_admin_fails_closed_when_visibility_unavailable`, `test_batch_non_admin_fails_closed_when_visibility_unavailable`)
 - **TOPO-VIS-1.** One helper decides visibility for the connection list, validate,
-  pathfind, and import: an admin or superadmin gets no filter and causes no inventory
-  call; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
+  pathfind, and import: an admin or superadmin gets no filter and causes no visibility
+  lookup; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
   for their own id with their own JWT (5 s); a transport error or a non-200 is a 503 with
-  the route's own wording, and a missing `Authorization` header is a 500. \
+  the route's own wording, and a missing `Authorization` header is a 500. On the
+  connection list the same set, with the connection type of a row's visible end, also
+  decides which device names the row carries (TOPO-CONN-15). \
   Enforced in: `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`, `fetch_visible_device_ids`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_validate_admin_never_calls_the_visibility_lookup`, `test_list_connections_admin_never_calls_the_visibility_lookup`); `services/cabling/tests/test_connections.py` (`test_non_admin_list_connections_missing_authorization_header`)
 
@@ -1733,7 +1794,9 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/api/inventory.test.tsx` (`fills thin nodes with the fetched name, topology_type, and label`, `sets type 'deviceNode' on a typeless device node so it renders, not as a blank box`, `sets type 'deviceNode' even when the device is omitted (typeless stale node)`, `leaves a network element with a stray data.device untouched: not typed deviceNode, not fetched (issue #1653)`, `bounds the batch at 15 seconds, the refresh call's bound`, `a batch that never answers is aborted at HYDRATION_TIMEOUT_MS and every node keeps its stored data, typed deviceNode`, `a batch that answers just before HYDRATION_TIMEOUT_MS hydrates as usual and is not aborted`, `a batch whose 401 waits on a token refresh that never answers settles at HYDRATION_TIMEOUT_MS with the stored data`, `a token refresh that answers after HYDRATION_TIMEOUT_MS sends no second batch`, `passes the caller's signal to every chunk's request, so aborting it aborts them all (issue #1659)`, `without a signal sends the request exactly as before, with no request config`); `frontend/src/test/lib/canvasHydration.test.ts` (`falls back to loading the original canvas when hydrateCanvasNodes rejects`)
 - **TOPO-UI-30.** Every stored canvas the editor puts on screen goes through that one
   load, `hydrateAndLoadCanvas`: the initial load, the live-edit fork load, a plain version
-  preview and restore, and the fork history's preview, diff, and restore. A plain restore
+  preview and restore, and the fork history's preview, diff, and restore. It leaves out the
+  items of an AI proposal the stored canvas still holds, but not a device the reservation
+  holds (TOPO-UI-40). A plain restore
   therefore shows what a reload of the restored topology shows (inventory names,
   statuses, and topology types, every node with a device id typed `deviceNode`), not the
   raw restore answer. A restore whose load resolves after a later preview or an exit
@@ -1747,7 +1810,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   checks as one whose batch answers late: superseded, or after the editor unmounted, it
   writes no canvas (issue #1659). \
   Enforced in: `frontend/src/lib/canvasHydration.ts` (`hydrateAndLoadCanvas`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleRestoreConfirm`, `handlePreviewVersion`, `previewRequestRef`); `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning`, `a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`, `the first load clears Loading canvas... at the bound with every node's stored data, and Save and History work`, `an editor unmounted while its first load waits writes nothing when the bound passes and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`a Restore loads its canvas through hydrateAndLoadCanvas: the restore answer goes in, the hydrated canvas lands`, `a Restore whose hydration resolves after a later preview writes nothing: the preview stays on screen`, `a preview whose hydration resolves after a Restore answered writes nothing: the restored canvas stays, no preview`, `a Restore whose hydration resolves after the editor unmounted writes nothing to the store`, `previews a version through hydrateAndLoadCanvas: the ghosted canvas goes in, the hydrated canvas lands in the store`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `restoreVersion fetches the version's canvas, calls restore, then loads the restored (hydrated) canvas`, `a preview lands at the bound with the version's stored data`, `a diff lands at the bound with the compared version's stored data`, `a restore loads the restored canvas at the bound and settles`); `frontend/src/test/pages/TopologyEditorPage.CanvasIdentity.test.tsx` (`a fork hydration that resolves after leaving live edit never reaches the next editor`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`with an inventory batch that never answers, the fork loads at the hydration bound with its stored data and Commit is enabled`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`the preview lands with the version's stored data once HYDRATION_TIMEOUT_MS passes, not before`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_restore_shows_the_canvas_a_reload_shows_without_a_reload`, `test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning`, `a stored canvas the load rewrote (labels, node type, line status) and React Flow rendered is clean`, `the first load clears Loading canvas... at the bound with every node's stored data, and Save and History work`, `an editor unmounted while its first load waits writes nothing when the bound passes and logs no React error`, `a Restore puts the restored canvas on screen at the bound, toasts once, closes its dialog, and the next dialog offers Restore`, `a Restore cancelled and then superseded by a preview drops its landing at the bound and says so; the preview lands at its own bound`); `frontend/src/test/pages/TopologyEditorPage.preview.test.tsx` (`a Restore loads its canvas through hydrateAndLoadCanvas: the restore answer goes in, the hydrated canvas lands`, `a Restore whose hydration resolves after a later preview writes nothing: the preview stays on screen`, `a preview whose hydration resolves after a Restore answered writes nothing: the restored canvas stays, no preview`, `a Restore whose hydration resolves after the editor unmounted writes nothing to the store`, `previews a version through hydrateAndLoadCanvas: the stored canvas goes in, the hydrated canvas lands in the store as a preview`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`preview loads the fetched version's canvas, ghosted as a preview, hydrated first`, `restoreVersion fetches the version's canvas, calls restore, then loads the restored (hydrated) canvas`, `a preview lands at the bound with the version's stored data`, `a diff lands at the bound with the compared version's stored data`, `a restore loads the restored canvas at the bound and settles`); `frontend/src/test/pages/TopologyEditorPage.CanvasIdentity.test.tsx` (`a fork hydration that resolves after leaving live edit never reaches the next editor`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`with an inventory batch that never answers, the fork loads at the hydration bound with its stored data and Commit is enabled`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`the preview lands with the version's stored data once HYDRATION_TIMEOUT_MS passes, not before`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_restore_shows_the_canvas_a_reload_shows_without_a_reload`, `test_a_batch_that_never_answers_holds_the_load_and_a_restore_only_until_the_bound`)
 - **TOPO-UI-31.** The load drops React Flow's view state from a stored canvas:
   `hydrateAndLoadCanvas` removes `selected`, `dragging`, `resizing`, `measured`, `width`,
   and `height` from every node and `selected`, `animated`, `style`, and `zIndex` from every
@@ -1888,7 +1951,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Enforced in: `frontend/src/components/topology-editor/edges/edgeStatus.ts` (`resolveEdgeStroke`); `frontend/src/api/connections.ts` (`usePathfindPairs`, `PATHFIND_BATCH_LIMIT`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`reconciles pathValid and hopCount from a pathfind response onto matching edges`); `frontend/src/test/api/connections.test.tsx` (`usePathfindPairs issues ONE batch request and maps results by pair`, `usePathfindPairs splits pair lists beyond the batch cap into chunks`)
 - **TOPO-UI-7.** Save sends the canvas without dynamic placeholders (the toast says so
-  when there were some) and with network elements kept. \
+  when there were some), without an AI proposal under review (TOPO-UI-39), and with
+  network elements kept. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleSave`, `persistableCanvas`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`saving the parent topology excludes placeholder nodes from canvas_data`, `saving without placeholders keeps the plain success toast`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`persistableCanvas KEEPS network element nodes and their edges (the placeholder-opposite rule)`)
 - **TOPO-UI-32.** The canvas a plain Save, a fork save, and the fork autosave send carries
@@ -1920,7 +1984,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.L3Routing.test.tsx` (`does not call validate after a save when the canvas carries no data.l3`, `calls validate after a save when the canvas carries data.l3, and toasts the problem count with device[index] reason labels`, `does not toast an error or mark the badge invalid for a duplicate-only validate result`, `names the first three problems of four and counts all four in the toast (issue #1854)`, `the problem toast holds a device name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/l3.test.ts` (`holds a device name with %s inside its isolate, the label around it exact (issue #1854)`)
 - **TOPO-UI-9.** Reserve is enabled for a canvas with devices or placeholders and
   disabled while any line is invalid; it sends placeholders as dynamic requests, count
-  per template. \
+  per template. An AI proposal under review counts for none of it (TOPO-UI-39). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`enables Reserve for a placeholder-only canvas (dynamic-only booking)`, `reserving sends device_ids plus dynamic_requests expanded count-per-template`)
 - **TOPO-UI-10.** Save as Template sends the topology id and name; a failure shows the
@@ -2099,14 +2163,17 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 - **TOPO-UI-24.** The plain editor counts its canvas as unsaved exactly when Save would
   store something the user changed in it: `canvasHasUnsavedEdits` finds the canvas a save
   would send differs from the stored one by a node added or removed (by id); a line added
-  or removed, or its layer or AI proposal flag changed, lines being counted per source,
-  target, port names, layer, and proposal flag (so a line deleted and redrawn on the same
+  or removed, or its layer changed, lines being counted per source,
+  target, port names, and layer (so a line deleted and redrawn on the same
   ports with another layer counts, and one redrawn with the same layer does not); or, on
   a node kept on both sides, a position moved by more than 0.001 flow units on either
-  axis, a network element's label edited, an AI proposal flag cleared, or a route added,
+  axis, a network element's label edited, or a route added,
   removed, or edited (the order of the rows aside; a route listed twice counts twice),
   with routes read whatever the node's `type`. An edit put back the way it was stored
-  reads clean again. By decision (issue #1342) these are not unsaved edits: the selected layer (a tool
+  reads clean again. By decision these are not unsaved edits: an AI proposal under review,
+  which Save does not send, and the items of one that a stored canvas still holds
+  (TOPO-UI-39, TOPO-UI-40, issue #2228; Modify makes its items ordinary, and they count);
+  and (issue #1342) the selected layer (a tool
   setting); React Flow's view fields (`selected`, `dragging`, `measured`, `width`,
   `height`); what the load writes (a device node's label, device, and topology type from
   inventory, a node's `type`) or the editor computes (a line's path and cabling status); a
@@ -2161,16 +2228,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`a node add then %s asks; Keep editing keeps every edit`, `Leave goes once and drops the edits`, `a Save in flight, then a nav click: the question opens, and once the Save lands the user is where they clicked`, `a Save in flight that fails, then a nav click: the question stays open and Keep editing keeps the edit`, `a Save in flight, then a version preview and Back: once the Save lands the user is on the list`); `frontend/src/test/hooks/useUnsavedChangesGuard.test.tsx` (`dirty asks first for %s; Keep editing stays and is asked again next time`, `clean never asks: %s goes at once`, `clean never asks: browser back goes at once`, `Leave goes where the user was going, once, without asking again`, `browser back while dirty asks; Keep editing stays, Leave goes back`, `Escape on the question (the dialog's cancel event) stays and unblocks`, `a hash-only change stays on the page, so it never asks`, `useUnsavedChangesGuard: a held navigation when the page turns clean (issue #1660)`, `Keep editing, with the page turning clean before the router re-renders: it stays, answered once`, `leavesPage (issue #1342)`); `frontend/src/test/AppDataRouter.test.tsx` (`App's data router (issue #1342)`); `tests/e2e/test_unsaved_changes_guard_playwright.py` (`test_a_nav_link_asks_first_and_keep_editing_keeps_the_edit`, `test_a_nav_click_while_a_save_is_in_flight_goes_once_the_save_lands`)
 - **TOPO-UI-27.** A navigation the editor performs itself after a success does not ask:
   after an AI commit it opens the new topology without asking unless edits other than the
-  committed proposal are unsaved on this one, and then it asks; those edits are judged
-  against the same stored canvas the guard compares (TOPO-UI-24), so while a Restore is
-  in flight it is the canvas from before the Restore (`unsavedBaseline`, issue #1659) (the store already holds
-  the canvas without the proposal when the navigation is judged, though the guard's last
-  render has not seen it, so the page lets that one navigation through with
-  `allowNextNavigation`, a permission that lasts until the current task ends; React
-  Router judges a navigate call inside the call). Save, Save as Template, and Reserve navigate nowhere; the editor has
+  committed proposal are unsaved on this one, and then it asks. The page needs no check of
+  its own for that: a proposal is no unsaved edit (TOPO-UI-24), so the guard's last render,
+  made while the proposal was on the canvas, already judged the other edits alone, against
+  the canvas from before the Restore while one is in flight (`unsavedBaseline`, issue
+  #1659). Save, Save as Template, and Reserve navigate nowhere; the editor has
   no Delete (issue #1342). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allowNextNavigation`, `restAtStake`, `unsavedBaseline`); `frontend/src/hooks/useUnsavedChangesGuard.ts` (`allowNextNavigation`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`after an AI commit it opens the new topology without asking, though the proposal made the canvas dirty`, `after an AI commit it still asks when other edits are unsaved here`, `after an AI commit it still asks when a node was moved here`, `an AI commit while a Restore's canvas is held, with nothing else edited, opens the new topology without asking`); `frontend/src/test/hooks/useUnsavedChangesGuard.test.tsx` (`the page's own navigation after a save goes without asking, even though the render still reads dirty`, `allowNextNavigation lets a navigation through only in the same task`)
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `unsavedBaseline`); `frontend/src/lib/forkDiff.ts` (`canvasHasUnsavedEdits`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`after an AI commit it opens the new topology without asking, though the proposal made the canvas dirty`, `after an AI commit it still asks when other edits are unsaved here`, `after an AI commit it still asks when a node was moved here`, `an AI commit while a Restore's canvas is held, with nothing else edited, opens the new topology without asking`)
 - **TOPO-UI-28.** Signing out is never held behind the confirm, by decision (issue #1342):
   a session that ends (the 401 interceptor or a logout, #1316) turns `isAuthenticated`
   false, AuthGuard then renders its redirect instead of the page, which unmounts the editor
@@ -2327,6 +2392,74 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   window that included Save (issue #1908). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`canvasAreaRef`); `frontend/src/components/topology-editor/HistoryPanel.tsx` (`HistoryPanel`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.HistoryPanelPlacement.test.tsx` (`a plain topology's History panel is laid out against the canvas area, which holds no toolbar control`, `a live edit's fork History panel is laid out against the canvas area, which holds no toolbar control`); `tests/e2e/test_topology_version_restore_playwright.py` (`test_a_restore_stored_behind_a_lost_answer_goes_on_screen_and_the_next_save_names_it`)
+- **TOPO-UI-39.** A device, network element, or line of an AI proposal under review is in
+  no canvas and no device list the editor sends, on any path, until Modify makes it an
+  ordinary item (issue #2228). `isProposal` on an item means it belongs to that proposal
+  and to nothing else. One function decides, `splitProposalItems`: a node so marked goes,
+  a line so marked goes, and so does every line with such a node at either end, one the
+  user drew included. `persistableCanvasOf` builds what every path sends from it: the
+  draft autosave, its flush before a history view and on leaving (TOPO-UIFORK-4), the fork
+  save, and a plain Save. The devices a booking or a Commit names, the count on the Reserve
+  button and in the live-edit bar, and the invalid lines that block both are read from that
+  canvas, so they cannot disagree with it. So a proposal on its own is not an edit: it
+  sends no draft and asks nothing on leaving; an edit made during the review is saved
+  without it; Reject, which removes the same items, leaves none stored even while a draft
+  is out. The Equipment panel still marks a proposed device as on the canvas, and a second
+  copy of it is not placed. The one read that can name a proposed device is the path check
+  of a line the user drew to it. \
+  Enforced in: `frontend/src/lib/canvasNodes.ts` (`splitProposalItems`, `canvasDeviceIds`); `frontend/src/lib/canvasPersist.ts` (`persistableCanvasOf`); `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `allDeviceIds`, `drawnDeviceIds`, `invalidEdges`); `frontend/src/stores/topologyStore.ts` (`rejectProposalNodes`) \
+  Pinned by: `frontend/src/test/lib/canvasNodes.test.ts` (`splitProposalItems: THE rule for a proposal's items (issue #2228)`); `frontend/src/test/lib/canvasPersist.test.ts` (`leaves out the items of a proposal under review, with every line on them (issue #2228)`, `keeps an item whose proposal mark Modify cleared (issue #2228)`); `frontend/src/test/stores/topologyStore.test.ts` (`rejectProposalNodes takes a line a person drew to a proposed node off with it (issue #2228)`); `frontend/src/test/pages/TopologyEditorProposalNotSaved.test.tsx` (`an edit made during the review is saved without the proposal`, `a proposal on its own is not an edit: no draft past the delay, and none on leaving`, `leaving during a review sends the edit alone`, `a line drawn to a proposed device is not sent, and Reject takes it off with the device`, `Reject while a draft PUT is out leaves no proposed item stored`, `Modify makes the next draft hold the items, without the mark`, `a proposal is not an unsaved change, Save leaves it out and the review goes on, and Modify is a change`, `the Reserve count, the booking, and the check of its lines leave the proposal out; the palette does not`, `a second copy of a proposed device is not placed`); `tests/e2e/test_live_edit_proposal_not_saved_playwright.py` (`test_a_proposal_under_review_is_neither_in_the_draft_nor_in_a_commit`)
+- **TOPO-UI-40.** No stored canvas opens with an item shown as proposed. A canvas stored
+  before TOPO-UI-39 can hold items marked as a proposal's; the load settles them by the
+  same function, before it asks inventory. By default it leaves them out with every line
+  on them, and does not read their devices. A canvas of a reservation is the exception for
+  one kind of item: its fork's draft, a version it previews, compares, or restores, and its
+  as-built record. There a marked DEVICE that is in the reservation's device set is booked,
+  so it opens as an ordinary device, the mark cleared, with every unmarked line on it; the
+  next save stores it so. Left out, the next Commit would release its live wires, and an
+  as-built record would lose it. A user who does not want it takes it off as any other
+  device. A marked line is left out everywhere, also between two such devices, because
+  cabling never wired one; a marked network element is left out too. \
+  The device set is read from the reservation for that load, not taken from a cached copy,
+  when the fork's canvas or a version to restore holds a marked device, and the canvas is
+  not shown until it answers. If it cannot be read, or its answer holds no list of ids, the
+  editor shows `Could not load this reservation's devices.` with the reason and Retry in
+  place of the canvas, and a restore is not sent. A preview and a diff, which save nothing,
+  use the set the page has. The plain editor has no reservation and leaves every marked
+  item out. \
+  Every comparison of stored and shown canvases settles them the same way (TOPO-UI-24,
+  TOPO-UIFORK-8). Opening such a canvas therefore reads clean and sends nothing by itself,
+  and the next save stores what is shown. When the load of a topology or a fork, a Restore,
+  or a Reload left something out, a toast that stays until dismissed names it: `Left off the
+  canvas, with every line on them: <name>, <name>.` for devices and elements (`which held
+  nothing else` in place of `with every line on them` when no node is left), and `Lines left
+  off the canvas: <name> to <name>.` for marked lines whose two ends stayed; then `They were
+  marked as part of an AI proposal that was never accepted.` Each of the two lists names its
+  first ten entries, then `, and <n> more`. It says `marked as` because a canvas saved
+  over a version preview before issue #2228 carries the same mark on every item. Then,
+  on a topology, `Add back any you want to keep, and save the topology before you
+  reserve it, or before a reservation you already have of it starts. If you cannot save
+  it, clone it, then save and reserve the clone.`: a booking is refused while the stored
+  topology names a device it leaves out (`reservations.md`, RES-TOPO-2); a reservation
+  that has not started gets its fork from the canvas stored when it starts, so a
+  topology saved without a device the reservation holds starts it without that device's
+  lines; a user may open a topology they may not save (TOPO-EDIT-1, TOPO-EDIT-4), and a
+  clone copies the marks but is theirs to save. On a live fork, `Add back any you want
+  to keep before the next Commit, which stores the canvas as shown.`; on an as-built
+  record nothing more. A device kept because it is booked is not mentioned. One such
+  toast stands at a time, that of the canvas opened last: a load that left nothing out
+  takes the one before it down, and so does leaving the editor. A preview or a diff says
+  nothing, and nor does a load that lands after its editor is gone. \
+  A version shown by a preview is marked `isPreview`, never `isProposal`: it draws dashed
+  and faded with no `PROPOSED` tag, its lines are not checked or bundled, and a save's
+  filter, Modify, and Reject do not touch it. The mark is only ever on screen: every canvas
+  the editor sends goes through `persistableCanvasOf`, which drops it, and the load drops a
+  stored one, so its item opens as an ordinary one. While a version or a diff is on screen
+  the proposal bar is hidden; Exit puts the canvas back as it was, the review and its bar
+  included. A proposal that arrives while a version is on screen ends that view first and is
+  placed on the live canvas (issue #2228). \
+  Enforced in: `frontend/src/lib/canvasHydration.ts` (`hydrateAndLoadCanvas`); `frontend/src/lib/leftOutProposal.ts` (`leftOutProposalText`, `toastLeftOutProposal`, `dismissLeftOutProposal`, `LEFT_OUT_SHOWN`); `frontend/src/lib/canvasNodes.ts` (`splitProposalItems`, `holdsProposedDevice`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`); `frontend/src/lib/forkDiff.ts` (`diffForkCanvases`, `canvasHasUnsavedEdits`); `frontend/src/lib/canvasPersist.ts` (`previewCanvasOf`, `withoutPreviewMark`, `persistableCanvasOf`, `withoutViewState`); `frontend/src/pages/TopologyEditorPage.tsx` (`readHeldDeviceIds`, `heldReadFailure`, `isVersionOnScreen`, `endVersionViewRef`, `liveCanvas`); `frontend/src/hooks/useForkVersionPreview.ts` (`liveCanvas`, `heldDeviceIds`, `restoreVersion`) \
+  Pinned by: `frontend/src/test/lib/canvasHydration.test.ts` (`leaves a stored proposal's items and every line on them out, and asks inventory for none of them (batch %s)`, `loads a marked device the reservation holds as an ordinary one, with the line drawn to it (issue #2228)`); `frontend/src/test/lib/canvasNodes.test.ts` (`a marked device the reservation holds stays, ordinary, with the unmarked lines on it; a marked line goes and is told apart`, `holdsProposedDevice asks only about devices, whatever the node's type`); `frontend/src/test/lib/leftOutProposal.test.ts` (`leftOutProposalText: what a load says it left out (issue #2228)`); `frontend/src/test/lib/forkDiff.test.ts` (`an AI proposal under review is not an edit, stored or on screen, until Modify makes its items ordinary (issue #2228)`, `a stored proposed device the reservation holds is the ordinary device on the other side (issue #2228)`); `frontend/src/test/lib/canvasPersist.test.ts` (`keeps a previewed version whole and drops its mark: no canvas sent carries isPreview (issue #2228)`, `drops a stored preview mark, so the item opens as an ordinary one (issue #2228)`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`exit puts the canvas on screen back, and a diff against 'current' reads the draft of it`, `a restored version that holds a proposal's items loads without them and says so (issue #2228)`, `a version with a proposed device the reservation holds`); `frontend/src/test/components/DeviceNode.test.tsx` (`draws %s as a ghost; only a proposal is tagged PROPOSED`); `frontend/src/test/components/NetworkElementNode.test.tsx` (`draws a previewed version's element as a ghost with no PROPOSED tag (issue #2228)`); `frontend/src/test/components/LayerEdge.test.tsx` (`draws a line marked %s as a ghost: dashed and faded (issue #2228)`); `frontend/src/test/pages/TopologyEditorProposalNotSaved.test.tsx` (`a stored draft with a proposed device the reservation does not hold opens without it, says so, and Commit books and stores none of it`, `a proposed device the reservation holds opens as an ordinary one with the line drawn to it, and a Commit changes nothing`, `the canvas waits for the reservation's device set, however late it answers, and the next draft holds the booked device`, `a cached reservation read before the device was booked does not decide`, `a device set that cannot be read opens nothing and saves nothing until Retry reads it`, `a proposed line between two devices the reservation holds is left out and named, and the devices stay`, `a Restore in live edit keeps a proposed device the reservation holds`, `an as-built record keeps a proposed device the reservation held, with the line drawn to it`, `a stored preview mark opens as an ordinary item`, `a Commit after a Restore from a preview, before inventory answers, stores no preview mark`, `an Overwrite pressed after a preview landed stores no preview mark`, `each open replaces the message instead of stacking another`, `the message goes when its editor is left, and when a canvas that left nothing out takes its place`, `an admin opening another user's reservation gets its device set, and the held device opens as an ordinary one`, `a version preview keeps a proposed device by the set the page has, and reads nothing for it`, `an as-built record with proposed items opens without them and says so, with nothing to do`, `a stored topology with proposed items opens without them, says so, reads clean, and Save stores it without them`, `a canvas a %s puts on screen is loaded the same way`, `a stored canvas with nothing proposed says nothing`, `a version preview opened and left during a review keeps the review, its bar, and the draft`, `a version preview opened and left during a review keeps the review and its bar`, `a diff with the current draft during a review compares the draft, not the proposal and not an empty canvas`, `a proposal that arrives over a preview opened since ends the preview and lands on the live canvas`); `frontend/src/test/api/reservations.test.tsx` (`readReservationDeviceIds reads again over a fresh cached copy and refreshes it`, `readReservationDeviceIds fails on an answer with no list of ids: %j`); `tests/e2e/test_live_edit_proposal_not_saved_playwright.py` (`test_a_booked_device_stored_as_proposed_keeps_its_wire_through_a_commit`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2383,8 +2516,8 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`connect 1:1 in order pairs free ports top to bottom, skipping session-wired`, `connect 1:1 in order respects each column's active filter (review item 7)`, `connect 1:1 in order shows the blunt error when nothing can pair`, `existing canvas-wired ports are excluded from Connect 1:1 in order`)
 - **TOPO-WIRE-6.** Two or more edges between one unordered device pair render as one
-  bundled line with a count; the store keeps every edge, and proposal and diff-overlay
-  edges are never bundled. \
+  bundled line with a count; the store keeps every edge, and proposal, previewed, and
+  diff-overlay edges are never bundled. \
   Enforced in: `frontend/src/components/topology-editor/edges/groupEdgesForRender.ts` (`groupEdgesForRender`, `isAnnotationEdge`) \
   Pinned by: `frontend/src/test/components/BundledEdge.test.tsx` (`two or more edges sharing an unordered device pair collapse into one bundledEdge`, `does not mutate or drop the underlying edges: grouping is render-only`, `keeps proposal edges and edges for other device pairs rendered individually`); `frontend/src/test/components/groupEdgesForRender.test.tsx` (`excludes a diff overlay edge from bundling even when it shares a pair with another diff edge`)
 - **TOPO-WIRE-7.** A bundle is selected when any member is, turns red when any member is
@@ -2535,7 +2668,8 @@ reservation's fork opens read-only.
   line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
   edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
   other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
-  the path answers included. \
+  the path answers included, but nothing of an AI proposal under review, which on its own
+  sends no PUT (TOPO-UI-39). \
   Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
   Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed, renders
@@ -2566,12 +2700,13 @@ reservation's fork opens read-only.
   Enforced in: `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`, `FORK_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_4XX_ONLY`) \
   Pinned by: `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
-  canvas, and exit restores the live draft; closing the panel exits the preview, and a
+  canvas (marked `isPreview`, TOPO-UI-40), and exit restores the live canvas, an AI
+  proposal under review and its bar included; closing the panel exits the preview, and a
   failed fetch exits with a toast. The panel's close button and the toolbar's History
   button close it through the same handler, so closing it either way ends a preview or a
   diff and leaves the live draft editable (issue #1908). \
   Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`useForkVersionPreview`); `frontend/src/pages/TopologyEditorPage.tsx` (`closeForkHistory`) \
-  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a proposal, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`, `closing the history panel by $route while a $view is up ends it and unlocks the canvas (issue #1908)`)
+  Pinned by: `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`startPreview flushes the autosave before hijacking the canvas store`, `preview loads the fetched version's canvas, ghosted as a preview, hydrated first`, `exit restores the preserved live draft and resets to idle`, `a failed preview fetch exits back to idle and shows an error toast`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`closing the history panel while previewing also exits the preview (issue #622 review)`, `closing the history panel by $route while a $view is up ends it and unlocks the canvas (issue #1908)`)
 - **TOPO-UIFORK-8.** The fork diff matches lines by source node, target node, and both
   port names (not the edge id) with multiset counting, and compares routes as raw text. In
   the diff lists a line's port names (`<layer>: <port> - <port>`, or the one name it has;
@@ -2634,9 +2769,9 @@ reservation's fork opens read-only.
   too (RES-FORK-4). The palette marks the devices those two would refuse; a drop, an
   "Add to canvas" press, and Modify on an AI proposal place none that is marked
   (TOPO-UI-3, TOPO-UI-4, AI-UI-5, issue #2169). A refused draft therefore holds a device
-  placed while the marks were not in hand, one of an AI proposal still under review
-  (its ghosts are part of the draft), one a restored fork version brought back, or one
-  taken from the owner's view since the marks were read. The debounce sends no second PUT for a draft the server refused with
+  placed while the marks were not in hand, one a restored fork version brought back, or
+  one taken from the owner's view since the marks were read; never one of an AI proposal
+  still under review, which is in no draft (TOPO-UI-39). The debounce sends no second PUT for a draft the server refused with
   403 (an edit sends the next one; leaving the editor or opening a history view sends an
   unsaved draft once, as it does any); while the canvas it refused is on screen the live-edit bar reads
   `Draft not saved: <the server's sentence>. Remove the devices the owner cannot see from the canvas to save the draft.`
@@ -3303,6 +3438,7 @@ Calls into this area are in section 7. Cabling publishes no event.
 | Out | inventory | `POST /devices/resolve-by-name` (internal token, 10 s) | import name resolution | Fail closed: 503 for the whole import (TOPO-BULK-9) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call) | device type for the routing pass | Fail closed: 503 `l3_config_unavailable` (TOPO-L3-11) |
 | Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 4 s per call) | latest switch config for the routing pass | A 404 means unconfigured; anything else fails closed with 503 (TOPO-L3-7, TOPO-L3-11) |
+| Out | inventory | `POST /internal/devices/batch` (internal token, 500 ids a call, 4 s in all) | the names and connection types of the devices at the ends of the cables `GET /connections` answers | Fail open: the names are null, the cables are answered (TOPO-CONN-15) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call, 500 ids a call) | device types for the sharing chain and for path choice where two pairs meet | Fail closed: 503 (TOPO-SHARE-4, TOPO-PCHOICE-4) |
 | Out | execution | `POST /internal/wiring/unreleased-ports` (internal token, 4 s per call, 40 ports a call) | wiring rows not released on a chain about to be shared (ADR 0019 contract) | Fail closed: 503, nothing changed (TOPO-SHARE-4) |
 | Out | reservations | `GET /internal/by-topology/{topology_id}` (internal token, 5 s) | edit lock on PUT, version restore, and import | Fail open: treated as no reservation (TOPO-EDIT-6) |

@@ -39,7 +39,9 @@ from pathlib import Path
 
 import pytest
 
+from drivers.layer2_contract import REMOVAL_CHECKS, Layer2Bench
 from tests.nos_lab._lab_ssh import open_lab_session
+from tests.nos_lab._srl_info import port_own_lines
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DRIVER_PATH = _REPO_ROOT / "drivers" / "srl_l2" / "driver.py"
@@ -516,6 +518,54 @@ def test_remove_from_vlan_on_an_absent_membership_is_idempotent():
     # Still absent, and the call created nothing on its way through.
     assert _info(subif_path).strip() == "", _info(subif_path)
     assert _info(net_path).strip() == "", _info(net_path)
+
+
+# ---------------------------------------------------------------------------
+# Issue #2202: a removal touches only the VLAN it names (docs/DRIVERS.md).
+# The checks are the ones any Layer 2 driver can be run through
+# (drivers/layer2_contract.py); the real node plays the switch, and the port's
+# memberships are read through docker exec, never through the driver.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("check", REMOVAL_CHECKS, ids=lambda c: c.__name__)
+def test_a_removal_touches_only_the_vlan_it_names(check):
+    vlan_a, vlan_b = random.sample(range(2000, 3000), 2)
+    port = "ethernet-1/1"
+
+    def memberships(port):
+        """Of the two VLANs, those whose mac-vrf binds the port's subinterface, each
+        with that subinterface's configuration and the port's own settings."""
+        found = {}
+        own_lines = port_own_lines(_info(f"/interface {port}"))
+        # The baseline sets it, so a read without it saw no settings to compare.
+        assert "vlan-tagging true" in own_lines, own_lines
+        for vlan_id in (vlan_a, vlan_b):
+            subif_info = _info(f"/interface {port} subinterface {vlan_id}").strip()
+            bound = f"interface {port}.{vlan_id}" in _info(f"/network-instance vlan{vlan_id}")
+            if bound and subif_info:
+                found[vlan_id] = (subif_info, own_lines)
+        return found
+
+    try:
+        check(
+            Layer2Bench(lambda: Driver(_context()), memberships),
+            port=port,
+            vlan_a=vlan_a,
+            vlan_b=vlan_b,
+        )
+    finally:
+        driver = Driver(_context())
+        try:
+            for vlan_id in (vlan_a, vlan_b):
+                driver.remove_from_vlan(port=port, vlan_id=vlan_id)
+                driver.delete_vlan(vlan_id)
+        finally:
+            driver.logout()
+
+    for vlan_id in (vlan_a, vlan_b):
+        assert _info(f"/interface {port} subinterface {vlan_id}").strip() == ""
+        assert _info(f"/network-instance vlan{vlan_id}").strip() == ""
 
 
 # ---------------------------------------------------------------------------

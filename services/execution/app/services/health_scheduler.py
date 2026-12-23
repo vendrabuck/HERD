@@ -24,8 +24,10 @@ multi-replica guard (issue #24): concurrent pollers against one schema
 each win a disjoint set of rows, so poller replicas scale horizontally.
 
 Fleet-scale bounds (issue #24): each tick claims at most
-`health_poll_batch_size` due rows and runs at most
-`health_poll_max_concurrency` polls (driver subprocesses) at once.
+`health_poll_batch_size` due rows of devices in the registry and runs at most
+`health_poll_max_concurrency` polls (driver subprocesses) at once. Rows of devices
+outside the registry are never polled and take none of that batch: a tick takes up to
+`UNREGISTERED_ROWS_PER_TICK` of them beside it (issue #2189).
 Devices carry a persisted polling tier ("idle" or "in_use") flipped by
 the reservation lifecycle events the NATS consumer already processes;
 `health_poll_in_use_interval_seconds` / `health_poll_idle_interval_seconds`
@@ -61,7 +63,13 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import HTTPException
 from herd_common.outbox import enqueue_event
-from sqlalchemy import case, delete, func, select, update
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -71,6 +79,7 @@ from app.models.device_health_status import DeviceHealthStatus
 from app.models.execution_run import RunInitiator
 from app.models.outbox import OutboxEvent
 from app.services.device_absence import devices_absent_from_inventory
+from app.services.device_names import INVENTORY_BATCH_MAX_IDS
 from app.services.execution_service import (
     fetch_device,
     fetch_template,
@@ -98,6 +107,13 @@ CLAIM_WINDOW = timedelta(minutes=5)
 
 # Rows one transaction of `_make_unregistered_rows_due` takes.
 MAKE_DUE_CHUNK = 500
+
+# Ids one locking statement of `_due_rows` names.
+DUE_ROWS_CHUNK = 500
+
+# Due rows of devices outside the registry one tick takes, apart from
+# `health_poll_batch_size` (issue #2189): what one request to inventory can ask about.
+UNREGISTERED_ROWS_PER_TICK = INVENTORY_BATCH_MAX_IDS
 
 
 def _default_executor_cap() -> int:
@@ -161,12 +177,26 @@ _registry: dict[uuid.UUID, int] = {}
 _registry_last_refresh: datetime | None = None
 
 
+# The shortest interval a registry row may carry: inventory's own floor,
+# MIN_POLL_INTERVAL_SECONDS (INV-POLL-1), which refuses a shorter one on every write.
+# A constant beside its one reader, not the tick setting, which an operator may lower
+# without lowering the floor. tests/unit/test_poll_floor_parity.py keeps the two equal.
+MIN_REGISTRY_INTERVAL_SECONDS = 30
+
+
 async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | None:
     """Fetch the device-id -> resolved-interval map from inventory.
 
     Returns None on any failure so callers can leave the existing cache
     in place. Closed-default beats wiping the registry on a transient
-    inventory blip.
+    inventory blip. A body `read_json_body` refuses, or that is not a list, is such a
+    failure, and so is a list of rows of which not one is usable, unless each is readable
+    and only its interval is below the floor: read as an empty registry, it would stop
+    every poll (issue #2032). An empty list, and a list of readable rows below the floor,
+    is an honest answer with nothing to poll. A row is usable when it is an object with a
+    UUID `device_id` and a JSON integer `resolved_interval_seconds` at or above
+    MIN_REGISTRY_INTERVAL_SECONDS; every other row of an answer that is taken is skipped
+    and counted in one warning. No log line holds anything the answer held.
     """
     if not settings.internal_api_token:
         logger.warning("health scheduler: INTERNAL_API_TOKEN unset; cannot fetch registry")
@@ -176,23 +206,41 @@ async def _fetch_registry(client: httpx.AsyncClient) -> dict[uuid.UUID, int] | N
     try:
         resp = await client.get(url, headers=headers, timeout=10.0)
     except httpx.HTTPError as exc:
-        logger.warning("health scheduler: registry fetch failed: %s", exc)
+        logger.warning("health scheduler: registry fetch failed (%s)", type(exc).__name__)
         return None
     if resp.status_code != 200:
-        logger.warning("health scheduler: registry fetch %d %s", resp.status_code, resp.text[:200])
+        logger.warning("health scheduler: registry fetch answered %d", resp.status_code)
         return None
     try:
-        data = resp.json()
-    except ValueError:
-        logger.warning("health scheduler: registry returned malformed JSON")
+        rows = read_json_body(resp, expect=list)
+        usable = [row for row in rows if _usable_registry_row(row)]
+        if not usable and not all(_readable_registry_row(row) for row in rows):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning("health scheduler: registry answer unusable (%s)", exc.reason)
         return None
-    out: dict[uuid.UUID, int] = {}
-    for row in data:
-        try:
-            out[uuid.UUID(row["device_id"])] = int(row["resolved_interval_seconds"])
-        except (KeyError, ValueError, TypeError):
-            continue
-    return out
+    if len(usable) < len(rows):
+        logger.warning(
+            "health scheduler: skipped %d of %d registry rows without a usable id or interval",
+            len(rows) - len(usable),
+            len(rows),
+        )
+    return {uuid.UUID(row["device_id"]): row["resolved_interval_seconds"] for row in usable}
+
+
+def _readable_registry_row(row: object) -> bool:
+    """A UUID `device_id` and a JSON integer interval, whatever the integer's size."""
+    if not isinstance(row, dict) or not is_uuid_text(row.get("device_id")):
+        return False
+    interval = row.get("resolved_interval_seconds")
+    return isinstance(interval, int) and not isinstance(interval, bool)
+
+
+def _usable_registry_row(row: object) -> bool:
+    return (
+        _readable_registry_row(row)
+        and row["resolved_interval_seconds"] >= MIN_REGISTRY_INTERVAL_SECONDS
+    )
 
 
 async def _refresh_registry_if_due(
@@ -347,37 +395,45 @@ async def _fetch_template_cached(template_id: str, now: datetime) -> dict:
 # --- Tick: pick due rows, claim, fire ---
 
 
-async def _due_rows(
-    db: AsyncSession, now: datetime, limit: int | None = None
-) -> list[DeviceHealthStatus]:
-    """SELECT ... FOR UPDATE SKIP LOCKED for due polling rows.
+async def _due_ids(db: AsyncSession, now: datetime) -> list[uuid.UUID]:
+    """The device ids of every due row, oldest due first, read without a lock.
 
-    Same pattern as inventory.apply_scheduler._due_jobs. SQLite ignores
-    FOR UPDATE; the conditional UPDATE in _claim_row is the actual
-    race-safety guard. The LIMIT (health_poll_batch_size, issue #24) bounds
-    how many rows one tick even considers; rows past it stay due for later
-    ticks or for another poller replica.
+    The registry is in this process and not in the database, so the tick sorts the due
+    rows into registered and not here, before any limit applies (issue #2189).
     """
-    if limit is None:
-        limit = settings.health_poll_batch_size
-    rows = await db.execute(
-        select(DeviceHealthStatus)
+    result = await db.execute(
+        select(DeviceHealthStatus.device_id)
         .where(DeviceHealthStatus.next_poll_at <= now)
         .order_by(DeviceHealthStatus.next_poll_at.asc())
-        .limit(limit)
-        .with_for_update(skip_locked=True)
     )
-    return list(rows.scalars().all())
+    return list(result.scalars().all())
 
 
-async def _due_count(db: AsyncSession, now: datetime) -> int:
-    """Total due rows, unbounded by the batch limit (tick observability)."""
-    result = await db.execute(
-        select(func.count())
-        .select_from(DeviceHealthStatus)
-        .where(DeviceHealthStatus.next_poll_at <= now)
-    )
-    return int(result.scalar() or 0)
+async def _due_rows(
+    db: AsyncSession, now: datetime, device_ids: list[uuid.UUID], limit: int
+) -> list[DeviceHealthStatus]:
+    """Lock up to `limit` still-due rows of `device_ids`, given oldest due first.
+
+    SELECT ... FOR UPDATE SKIP LOCKED, the pattern of inventory.apply_scheduler._due_jobs.
+    SQLite ignores FOR UPDATE; the conditional UPDATE in _claim_row is the actual
+    race-safety guard of a poll. A row a peer replica holds or has already moved is
+    passed over for the next one, so two ticks at once take different rows while there
+    are enough of them. Rows past the limit stay due for later ticks or for a peer.
+    """
+    rows: list[DeviceHealthStatus] = []
+    for start in range(0, len(device_ids), DUE_ROWS_CHUNK):
+        if len(rows) >= limit:
+            break
+        found = await db.execute(
+            select(DeviceHealthStatus)
+            .where(DeviceHealthStatus.device_id.in_(device_ids[start : start + DUE_ROWS_CHUNK]))
+            .where(DeviceHealthStatus.next_poll_at <= now)
+            .order_by(DeviceHealthStatus.next_poll_at.asc())
+            .limit(limit - len(rows))
+            .with_for_update(skip_locked=True)
+        )
+        rows.extend(found.scalars().all())
+    return rows
 
 
 async def _claim_row(db: AsyncSession, device_id: uuid.UUID, now: datetime) -> bool:
@@ -825,8 +881,8 @@ async def run_tick(
 ) -> dict:
     """One scheduler tick: refresh registry if due, claim, fire, report.
 
-    At most `health_poll_batch_size` due rows are considered and at most
-    `health_poll_max_concurrency` polls run at once (issue #24). The claim is
+    At most `health_poll_batch_size` due rows of registered devices are considered and
+    at most `health_poll_max_concurrency` polls run at once (issue #24). The claim is
     taken only AFTER the semaphore is acquired, so a row never sits claimed
     while waiting for a slot: the five-minute CLAIM_WINDOW only has to outlive
     one in-flight poll (bounded by the per-action driver timeouts, well under
@@ -835,37 +891,45 @@ async def run_tick(
     awaits every poll before returning, so a single replica never overlaps
     its own ticks. A due row whose device is not in the registry is not polled:
     it is deferred one registry refresh, and removed when inventory says the
-    device does not exist (OPS-POLL-4, OPS-POLL-15).
+    device does not exist (OPS-POLL-4, OPS-POLL-15). A tick takes up to
+    `UNREGISTERED_ROWS_PER_TICK` of those, outside the batch, so their number
+    never makes a poll wait for a later tick (issue #2189). It takes none until the
+    registry has been read once: an empty registry then says nothing about a device,
+    and deferring its row would put off a poll that is due.
 
     Returns the tick stats that are also emitted as the `health_tick`
-    structured log: rows_due (total due, unbounded by the batch),
-    rows_claimed, polls_fired, and polls_deferred (polls that found the
-    semaphore full and had to wait).
+    structured log: rows_due (total due, unbounded by either limit),
+    rows_unregistered (those of them outside the registry), rows_claimed,
+    polls_fired, and polls_deferred (polls that found the semaphore full and had to
+    wait).
     """
     now = datetime.now(timezone.utc)
     async with session_factory() as db:
         await _refresh_registry_if_due(client, now, db)
 
-    stats = {"rows_due": 0, "rows_claimed": 0, "polls_fired": 0, "polls_deferred": 0}
+    stats = {
+        "rows_due": 0,
+        "rows_unregistered": 0,
+        "rows_claimed": 0,
+        "polls_fired": 0,
+        "polls_deferred": 0,
+    }
     to_fire: list[tuple[uuid.UUID, int]] = []
     unregistered: list[uuid.UUID] = []
     deferred_until = now + timedelta(seconds=settings.health_poll_registry_refresh_seconds)
     async with session_factory() as db:
-        due = await _due_rows(db, now)
-        # rows_due stays exact either way: a partial batch means the LIMIT did
-        # not bind, so len(due) IS the total; only a full batch needs the
-        # unbounded COUNT, so a backed-up fleet is visible without paying an
-        # O(backlog) count on every healthy tick.
-        if len(due) < settings.health_poll_batch_size:
-            stats["rows_due"] = len(due)
-        else:
-            stats["rows_due"] = await _due_count(db, now)
-        for row in due:
-            interval = _registry.get(row.device_id)
-            if interval is None:
-                unregistered.append(row.device_id)
-                continue
-            to_fire.append((row.device_id, _effective_interval(interval, row.poll_tier)))
+        due = await _due_ids(db, now)
+        intervals = {d: _registry[d] for d in due if d in _registry}
+        outside = [d for d in due if d not in intervals]
+        stats["rows_due"] = len(due)
+        stats["rows_unregistered"] = len(outside)
+        for row in await _due_rows(db, now, list(intervals), settings.health_poll_batch_size):
+            to_fire.append(
+                (row.device_id, _effective_interval(intervals[row.device_id], row.poll_tier))
+            )
+        if _registry_last_refresh is not None:
+            taken = await _due_rows(db, now, outside, UNREGISTERED_ROWS_PER_TICK)
+            unregistered = [row.device_id for row in taken]
         if unregistered:
             # Not in the registry: no interval, or deleted. Don't poll it. Push
             # next_poll_at far enough out that the row doesn't reappear every
@@ -915,6 +979,7 @@ async def run_tick(
         extra={
             "action": "health_tick",
             "rows_due": stats["rows_due"],
+            "rows_unregistered": stats["rows_unregistered"],
             "rows_claimed": stats["rows_claimed"],
             "polls_fired": stats["polls_fired"],
             "polls_deferred": stats["polls_deferred"],
@@ -930,8 +995,8 @@ async def run_health_scheduler_loop(
     """Long-running poll loop. Cancellable via task.cancel().
 
     Each tick refreshes the registry if due, then claims up to
-    `health_poll_batch_size` due rows and fires them under the
-    `health_poll_max_concurrency` semaphore (see run_tick). Tick-level
+    `health_poll_batch_size` due rows of registered devices and fires them under
+    the `health_poll_max_concurrency` semaphore (see run_tick). Tick-level
     failures (e.g. DB unreachable) back off exponentially up to a cap; a
     healthy tick resets to the base interval.
 

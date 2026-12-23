@@ -22,7 +22,7 @@ from app.services import health_scheduler
 from app.services.health_scheduler import (
     SYSTEM_POLL_USER_ID,
     _claim_row,
-    _due_rows,
+    _due_ids,
     _next_poll_at,
     fire_poll,
 )
@@ -66,19 +66,17 @@ async def _seed_health_row(
     return row
 
 
-# --- _due_rows ---
+# --- _due_ids ---
 
 
 @pytest.mark.asyncio
-async def test_due_rows_returns_only_rows_in_the_past():
+async def test_due_ids_returns_only_rows_in_the_past():
     async with TestSessionLocal() as db:
         now = datetime.now(timezone.utc)
         due = await _seed_health_row(db, next_poll_at=now - timedelta(seconds=10))
         await _seed_health_row(db, next_poll_at=now + timedelta(minutes=5))
 
-        rows = await _due_rows(db, now)
-        assert len(rows) == 1
-        assert rows[0].device_id == due.device_id
+        assert await _due_ids(db, now) == [due.device_id]
 
 
 # --- _claim_row ---

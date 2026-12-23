@@ -56,6 +56,12 @@ from datetime import datetime, timezone
 
 import httpx
 from herd_common import advisory_lock
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import and_, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,6 +91,33 @@ _MAX_ASSIGN_RETRIES = 5
 _ALLOCATION_LOCK_KEY = advisory_lock.advisory_key_from_string("herd-execution-vlan-allocation")
 
 
+class NoFreeVlanNumber(PermanentEventError):
+    """Every number of the component is in use or held (WIRE-VLAN-3).
+
+    A PermanentEventError, so a reconcile's event is dead-lettered on its first
+    delivery. A retry pass records `row_reason` on the pending joins that needed the
+    number and goes on (WIRE-RETRY-8, issue #2190). The reason is fixed text, and it is
+    retryable (outside nats_consumer.NON_RETRYABLE_REASON_PREFIXES): a number may be
+    freed before a later tick.
+    """
+
+    row_reason = "no free VLAN number in the switch's cabling component"
+
+
+class VlanAllocationContended(RuntimeError):
+    """The insert lost to another writer's on every one of _MAX_ASSIGN_RETRIES attempts
+    (WIRE-VLAN-2). A plain RuntimeError, so a reconcile's event is redelivered; a retry
+    pass records `row_reason` on the pending joins, as for NoFreeVlanNumber."""
+
+    row_reason = "VLAN allocation lost to concurrent writers"
+
+
+# What find_or_assign_allocation raises when it assigns no number for ONE reservation in
+# one component. An unanswered fabric lookup (TransientUpstreamError) and a database
+# error are neither.
+ALLOCATION_REFUSALS = (NoFreeVlanNumber, VlanAllocationContended)
+
+
 def _derive_vlan_id(reservation_id: str) -> int:
     """Derive a preferred VLAN ID (2-4094) from a reservation UUID."""
     return (uuid.UUID(reservation_id).int % (VLAN_MAX - VLAN_MIN + 1)) + VLAN_MIN
@@ -93,8 +126,9 @@ def _derive_vlan_id(reservation_id: str) -> int:
 async def fetch_fabric_id(device_id: str) -> uuid.UUID:
     """Fetch a device's CURRENT fabric id (connected-component key) from cabling.
 
-    Raises TransientUpstreamError on any non-200 answer, a transport error, or an
-    unparseable body (issue #1003, fail closed): there is no stand-in fabric, so an
+    Raises TransientUpstreamError on any non-200 answer, a transport error, or a body
+    that is not a JSON object with a UUID `fabric_id` (issue #1003, fail closed; its
+    text ends with `read_json_body`'s reason): there is no stand-in fabric, so an
     unanswerable lookup defers the allocation instead of guessing a scope.
     """
     url = f"{settings.cabling_service_url}/fabric/internal"
@@ -112,9 +146,12 @@ async def fetch_fabric_id(device_id: str) -> uuid.UUID:
     if resp.status_code != 200:
         raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
     try:
-        return uuid.UUID(str(resp.json()["fabric_id"]))
-    except (ValueError, KeyError, TypeError) as exc:
-        raise TransientUpstreamError(f"{what}: unparseable answer") from exc
+        fabric_id = read_json_body(resp, expect=dict).get("fabric_id")
+        if not is_uuid_text(fabric_id):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        raise TransientUpstreamError(f"{what}: unparseable answer ({exc.reason})") from None
+    return uuid.UUID(fabric_id)
 
 
 class FabricResolver:
@@ -679,7 +716,7 @@ async def find_or_assign_allocation(
        row of another reservation still owes a removal on (_owed_removal_allocations),
        take the preferred number derived from the reservation id if free, else the
        lowest free one, and insert a new ACTIVE allocation. When all VLAN_MIN to
-       VLAN_MAX are in use, PermanentEventError (WIRE-VLAN-3).
+       VLAN_MAX are in use, NoFreeVlanNumber, a PermanentEventError (WIRE-VLAN-3).
 
     Concurrency: the read-choose-insert runs under one transaction-scoped advisory
     lock (_ALLOCATION_LOCK_KEY), which releases on commit or rollback. The fabric
@@ -687,7 +724,9 @@ async def find_or_assign_allocation(
     under the lock only the switches of an allocation inserted meanwhile, or of a row
     that came to owe a removal meanwhile, are looked up.
     The partial-unique index on (fabric_id, vlan_id) stays as a backstop: an insert
-    that trips it rolls back and retries, at most _MAX_ASSIGN_RETRIES times.
+    that trips it rolls back and retries, at most _MAX_ASSIGN_RETRIES times, then raises
+    VlanAllocationContended. Either refusal (ALLOCATION_REFUSALS) leaves the session
+    rolled back and usable, with nothing inserted.
     """
     reservation_uuid = uuid.UUID(reservation_id)
     preferred = _derive_vlan_id(reservation_id)
@@ -721,7 +760,7 @@ async def find_or_assign_allocation(
                 # NATS redelivery would recompute the identical empty free set.
                 # Raise a permanent error so the consumer DLQs on first delivery
                 # instead of burning the full max_deliver backoff schedule.
-                raise PermanentEventError(
+                raise NoFreeVlanNumber(
                     f"No free VLAN IDs in fabric {fabric_id} (all {VLAN_MAX - VLAN_MIN + 1} in use)"
                 )
 
@@ -752,7 +791,7 @@ async def find_or_assign_allocation(
         )
         return assignment.id, vlan_id
 
-    raise RuntimeError(
+    raise VlanAllocationContended(
         f"Could not assign a VLAN in fabric {fabric_id} after {_MAX_ASSIGN_RETRIES} "
         "attempts due to persistent contention"
     )

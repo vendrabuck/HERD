@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation), reservations (the names of a reservation device's cable far ends that are switches: name and connection type), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1013,7 +1013,9 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
-  `dut_only` on, so a granted non-Management device is not listed. \
+  `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
+  device cabled to a visible device under test (INV-LIST-3) reaches them with the cable,
+  not from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
@@ -1043,11 +1045,11 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   (`reservations.md`, RES-INTERNAL-8). Physical devices never gain visibility this way.
   Reservations is asked only when an instance device exists outside the caller's group
   visibility; a lookup that cannot be answered (no internal token, transport error,
-  non-200, misshapen body) grants nothing and logs `instance_device_grant_unavailable`.
+  non-200, a body that is not an object holding a list of UUID strings) grants nothing and logs `instance_device_grant_unavailable`.
   Every read gated by `_resolve_visible_device_ids`, `GET /device-groups/visible-devices`
   included, carries the grant (issue #1030). \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`, `_fetch_held_device_ids`); `services/inventory/app/routers/device_groups.py` (`get_visible_devices_endpoint`) \
-  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`)
+  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_unusable_held_devices_answer_grants_nothing`)
 - **INV-RED-1.** Every non-admin device and port read (list, batch, single device, port
   list, single port) replaces with `********` the value of each stored key treated as
   password-typed (INV-RED-4), keeping the key. Every answer that carries a stored
@@ -1139,9 +1141,10 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
-  `Management` package. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
+  `Management` package: HERD's one definition of a device under test, which cabling's
+  cable list judges by too (`topology.md`, TOPO-CONN-15). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`); `services/common/herd_common/connection_types.py` (`DUT_CONNECTION_TYPES`, `connection_type_is_dut`) \
+  Pinned by: `services/inventory/tests/test_dut_connection_types.py` (`test_every_connection_type_is_classified`, `test_the_shared_set_is_exactly_the_dut_members`, `test_dut_only_keeps_exactly_the_devices_the_shared_judgment_calls_duts`); `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
@@ -1167,11 +1170,31 @@ filter pages through the device templates instead of stopping at the first 500
   omitted, and an old object holding only `search` still loads. \
   Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`, `serializeInventoryFilter`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`persists every field, merges the search write with the filters, and round-trips`, `an old saved { search } object keeps working`, `restores saved filters into the controls and the first request`)
-- **INV-LIST-8.** A saved status or topology outside the known values, or a saved
-  template id that is not among the loaded device templates, falls back to All and is
-  never sent; the device query waits while a saved template id is being checked. \
-  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`)
+- **INV-LIST-8.** A saved status or topology outside the known values falls back to All
+  and is never sent. A saved template id is checked against the device templates, and only
+  a read of that list that succeeded counts (issue #2226): when the list read does not have
+  the id, the filter falls back to All, the id is not sent, and the next save of the
+  page's filters leaves it out. While the list is loading or its read has failed, the id is
+  not sent either, but every save of the page's filters keeps it. While the list loads, the
+  device query waits and the page shows its loading state and no device, not even one
+  fetched before the preferences arrived, so nothing can be selected. When the read failed, the page asks for the devices without the
+  Template filter and shows, beside that filter, `Could not load templates.` with the
+  reason and Retry (`LoadError`), and, when a template is saved, `Your saved Template
+  filter is not applied until the templates load.` The error stays until the list is read:
+  while a Retry, or a return to the window, reads it again, the button reads `Retrying...`
+  and keeps the focus. Any other filter changed meanwhile is asked for at once. In both states the select shows the
+  saved choice, not All, as `Loading name` or `Unknown template`, and Clear filters is
+  offered, so an explicit All or Clear filters erases the saved template at any moment.
+  When a later read succeeds and has the template, the filter applies and the list goes
+  back to its first page. Rendering alone never saves a filter. While a request for a
+  changed filter or another page is out, the previous view's devices stay, dimmed
+  (`aria-busy`), under a `Loading devices...` status only a screen reader gets; their
+  selection boxes are `aria-disabled` and ignore a click, so one with the focus keeps it,
+  and Delete Selected is not offered. An empty previous view is not dimmed (INV-LIST-19).
+  A background read of the same view (a return to the window) dims nothing and keeps the
+  selection. \
+  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `stays failed with its reason while a failed list is read again, until it is read`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live`, `a return to the window that reads a failed list again never removes the error`, `while the list loads, rows fetched before are not shown under another filter`, `while the list loads, no row can be selected and no bulk action is offered`, `after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected`, `while a changed filter's rows load, a status says so and a focused %s box keeps the focus`, `a background read of the same view dims nothing and keeps the selection`, `an empty previous view says it is loading, undimmed, not that nothing matches`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
   preferences finish loading is held until they arrive and then saved merged over the
@@ -1194,7 +1217,8 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`); `frontend/src/test/pages/InventoryPage.test.tsx` (`prunes expansion and clears selection when a filter changes the list`, `keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`)
 - **INV-LIST-13.** An expanded row lists the device's ports and, per port, the device
-  and port it is cabled to, matched by port name. When the ports fetch fails, the row
+  and port it is cabled to, matched by port name and drawn as TOPO-CONN-16 says
+  (`topology.md`). When the ports fetch fails, the row
   shows `Could not load this device's ports.` and the server's reason with Retry in place
   of the list, never `No ports configured`; a device whose ports fetch answered empty
   shows `No ports configured` whatever its connections fetch did. For a device with
@@ -1388,22 +1412,25 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   cabling's by-port lookup (TOPO-CONNINT-2) for (device, current name) and answers 409
   `{"error": "port_cabled", "connection_count", "connection_ids"}` (the true count and
   the sorted, capped id sample), or 503 `Could not verify port is not cabled` when
-  cabling is unreachable, answers non-200, or answers a body missing or mistyping either
-  key. The port is untouched on both refusals. An unknown port is 404 without asking
+  cabling is unreachable, answers non-200, or answers a body that cannot be used:
+  `read_json_body` refuses it (not JSON, nested past the decoder's recursion limit, or
+  not an object), or it lacks or mistypes `connection_count` (a JSON integer at or above
+  0, never a boolean) or `connection_ids` (a list of UUID strings). The log carries the
+  fixed reason, never the body (issue #2032). The port is untouched on both refusals. An unknown port is 404 without asking
   cabling. There is no cascade and no force flag; the admin removes the cables first. \
   Enforced in: `services/inventory/app/services/port_service.py` (`delete_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`, `find_connections_naming_port`) \
-  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_delete_cabled_port_is_409_and_port_survives`, `test_delete_when_cabling_down_is_503_and_port_survives`, `test_delete_uncabled_port_is_204`, `test_delete_unknown_port_is_404_without_asking_cabling`, `test_cabled_port_is_409_port_cabled_with_true_count_and_sorted_ids`, `test_transport_failure_is_503`, `test_non_200_is_503`, `test_unparseable_body_is_503_never_uncabled`, `test_non_json_body_is_503`); `services/inventory/tests/test_ports.py` (`test_delete_port`, `test_delete_port_not_found`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_delete_cabled_port_is_409_and_port_survives`, `test_delete_when_cabling_down_is_503_and_port_survives`, `test_delete_uncabled_port_is_204`, `test_delete_unknown_port_is_404_without_asking_cabling`, `test_cabled_port_is_409_port_cabled_with_true_count_and_sorted_ids`, `test_transport_failure_is_503`, `test_non_200_is_503`, `test_unparseable_body_is_503_never_uncabled`, `test_non_json_body_is_503`); `services/inventory/tests/test_ports.py` (`test_delete_port`, `test_delete_port_not_found`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_port_delete_and_a_rename_answer_503_on_an_unusable_cabling_body`)
 - **INV-PORT-9.** Port names need not be unique on a device; nothing checks for a
   repeat. \
   Enforced in: `services/inventory/app/models/port.py` (`Port`) \
   Pinned by: none
 - **INV-PORT-10.** A port update that changes the name is refused exactly as INV-PORT-8
-  refuses a delete (409 `port_cabled` or 503, asked about the CURRENT name, the one
+  refuses a delete (409 `port_cabled` or 503, an unusable body included, asked about the CURRENT name, the one
   cables reference), and the name stays as it was. An update that repeats the current
   name or changes only `field_data` never asks cabling, so a cabled port stays editable.
   The guard runs after the `field_data` validation. \
   Enforced in: `services/inventory/app/services/port_service.py` (`update_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`) \
-  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_port_delete_and_a_rename_answer_503_on_an_unusable_cabling_body`)
 - **INV-PORT-11.** The ports section of the device page shows each port's
   `field_data` as `key: value` entries, and a value in clear only when the port's
   template defines that exact key as a field of a known type that is not `password`
@@ -1603,6 +1630,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   except in the two transfer lists, which show the words alone (issue #2152). \
   Enforced in: `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`DeviceGroupDetailPage`); `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/nameLabels.ts` (`groupLabel`, `resolvedGroupLabel`, `resolvedDeviceLabel`) \
   Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `reads Unknown device in the table and in the transfer list`); `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`says Deleted group, with the id in the tooltip only, for a group auth no longer lists (issue #2152)`)
+- **INV-GRP-21.** The device panel (the device page and the Inventory list's expanded row)
+  says `None` under Device Groups only when the last answer to its by-device lookup is an
+  empty list. Before any answer it says `Loading...` while the lookup, or a Retry of it,
+  is out. A lookup that failed with no earlier answer, or an answer that is not a list,
+  shows `Could not load this device's groups.` and the reason with Retry in place of the
+  groups. When a lookup fails after an answer that was a list, what that answer gave (the
+  groups, or `None`) stays, under `Could not refresh this device's groups.` with the
+  reason and Retry (issue #2192). \
+  Enforced in: `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/loadState.ts` (`loadState`, `noEntries`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`shows Loading... and never None while the first read is out`, `shows the load error with Retry, and never None, when the read failed`, `reads again on Retry and shows the groups once the read succeeds`, `shows None, and no error, when the answer is an empty list`, `renders group memberships with nested user group names`, `shows the load error, never None, when the answer is %s`, `shows one error strip, and no refresh notice, when the Retry of an unreadable answer fails`, `keeps %s under a refresh notice when a later read fails`); `tests/e2e/test_device_panel_groups_load_error_playwright.py` (`test_a_failed_groups_read_shows_an_error_and_retry_shows_the_group`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls
@@ -2458,17 +2495,21 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
   Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabled_detail_ids_are_sorted_and_count_is_the_true_total`, `test_matrix`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_while_cabled`); `tests/integration/test_device_delete_guard.py` (`test_cabled_unreserved_device_blocks_delete_until_cables_removed`)
 - **INV-DEL-5.** The guard fails closed with 503 `Could not verify device is not in use`
   when reservations or cabling is unreachable or answers non-200, when no internal
-  token is configured, or when cabling's body lacks or mistypes `reservation_ids`,
-  `connection_count`, or `connection_ids`. \
+  token is configured, or when cabling's body cannot be used: `read_json_body` refuses it
+  (not JSON, nested past the decoder's recursion limit, or not an object), or it lacks or
+  mistypes `reservation_ids` or `connection_ids` (each a list of UUID strings) or
+  `connection_count` (a JSON integer at or above 0, never a boolean). The log carries the
+  fixed reason, never the body or an exception's text (issue #2032). \
   Enforced in: `services/inventory/app/services/device_delete_guard.py` (`assert_device_deletable`, `find_cabling_dependents_for_device`, `UNVERIFIABLE_DETAIL`) \
-  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabling_non_200_is_503`, `test_cabling_unparseable_body_is_503`, `test_missing_internal_token_is_503`, `test_old_cabling_build_without_new_keys_blocks_delete_with_503`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_reservation_upstream_unreachable_503`)
-- **INV-DEL-6.** A 200 from reservations whose body is not a JSON list of objects is
-  unverifiable like a non-200 answer: the delete answers the 503 of INV-DEL-5 and the
+  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabling_non_200_is_503`, `test_cabling_unparseable_body_is_503`, `test_missing_internal_token_is_503`, `test_old_cabling_build_without_new_keys_blocks_delete_with_503`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_reservation_upstream_unreachable_503`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_device_delete_answers_503_on_an_unusable_cabling_body`, `test_usable_empty_answers_let_the_writes_through`)
+- **INV-DEL-6.** A 200 from reservations whose body is not a JSON list of objects, each
+  with a UUID `id` and a string `status` (an entry whose status cannot be read is not
+  "not blocking", issue #2032), is unverifiable like a non-200 answer: the delete answers the 503 of INV-DEL-5 and the
   device is not deleted. The config-version restore, which asks the same lookup, answers
   503 `reservations service returned an unparseable body while checking active
   reservations`. \
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
-  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_reservations_unparseable_body_blocks_delete_with_503`); `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_unparseable_body_raises_503`)
+  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_reservations_unparseable_body_blocks_delete_with_503`); `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_unparseable_body_raises_503`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_device_delete_and_a_restore_answer_503_on_an_unusable_reservations_body`)
 - **INV-DEL-7.** With both answers empty the device is deleted (204). There is no force
   flag. A device already gone when the delete runs, after the guard passed, answers 404
   `Device not found`. \
@@ -2687,10 +2728,11 @@ the poller cannot honor.
   `MIN_POLL_INTERVAL_SECONDS` (30); a smaller value answers 422 on create and update. \
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`, `_validate_poll_interval`); `services/inventory/app/schemas/template.py` (`TemplateCreate`, `TemplateUpdate`) \
   Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_poll_interval_below_minimum_rejected_on_device`, `test_poll_interval_below_minimum_rejected_on_template`)
-- **INV-POLL-2.** The floor equals execution's default scheduler tick, and a unit test
-  fails when the two drift. \
+- **INV-POLL-2.** The floor equals execution's default scheduler tick and the shortest
+  interval execution takes from a registry row (OPS-POLL-2), and a unit test fails when
+  either drifts. \
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`) \
-  Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`)
+  Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`); `tests/unit/test_poll_floor_parity.py` (`test_executions_registry_floor_matches_inventorys_floor`)
 - **INV-POLL-3.** A device's resolved interval is its own value, else its template's,
   else none; the health-config route lists only devices with a resolved interval. \
   Enforced in: `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`) \

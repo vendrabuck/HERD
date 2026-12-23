@@ -12,9 +12,10 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from herd_common.column_text import ColumnText
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
+from app.database import AsyncSessionLocal, get_db
 from app.dependencies.auth import require_admin
 from app.models.reservation import Reservation
 from app.schemas.reservation import (
@@ -32,6 +33,7 @@ from app.services.purpose_service import (
     dismiss_purpose_suggestion,
     list_purpose_review_items,
 )
+from app.services.reservation_service import _end_read_transaction
 
 # The same structured marker classify_purpose_one uses to recognize the
 # orchestrator's flag-off refusal (app/tasks/expiration.py's
@@ -223,17 +225,22 @@ async def trigger_purpose_classify(
     if reservation.purpose_suggestion is not None:
         raise HTTPException(status_code=409, detail={"error": "already_suggested"})
 
+    # The classifier opens sessions of its own (issue #2013).
+    await _end_read_transaction(db)
     outcome = await classify_purpose_one(reservation_id)
     if outcome == "feature_off":
         raise HTTPException(status_code=503, detail=CLASSIFICATION_DISABLED_DETAIL)
 
-    # classify_purpose_one committed through its own session(s); refresh
-    # this request's copy rather than trusting the identity map's pre-call
-    # values (the same stale-read hazard documented for cabling's
-    # _load_fork(..., refresh=True), issue #626).
-    await db.refresh(reservation)
+    # classify_purpose_one committed through its own session(s), so the suggestion is
+    # read again rather than taken from the row loaded before the call, and in a
+    # session of its own: this request's may be unusable, when ending its transaction
+    # failed on a lost connection (RES-POOL-1).
+    async with AsyncSessionLocal() as own:
+        suggestion = await own.scalar(
+            select(Reservation.purpose_suggestion).where(Reservation.id == reservation_id)
+        )
     return PurposeClassifyTriggerResponse(
         reservation_id=reservation_id,
         outcome=outcome,
-        purpose_suggestion=reservation.purpose_suggestion,
+        purpose_suggestion=suggestion,
     )

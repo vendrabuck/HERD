@@ -8,6 +8,9 @@ module imports any provider SDK.
 Stop-reason values are normalized across providers so the orchestrator
 loop can key off `stop_reason == "tool_use"` without caring whether the
 underlying API returned Anthropic's "tool_use" or OpenAI's "tool_calls".
+A finished reply that holds a tool call under a stop reason that maps to
+"end_turn" is "tool_use" from OpenAICompatProvider only; AnthropicProvider
+passes on the endpoint's own value (AI-PROV-14).
 """
 
 from __future__ import annotations

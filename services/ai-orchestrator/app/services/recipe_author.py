@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import httpx
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -231,9 +232,9 @@ def assemble_package_b64(driver_py: str, metadata: dict) -> str:
 async def validate_with_execution(package_b64: str) -> dict:
     """POST the package to execution's internal validate-package endpoint.
 
-    Raises RecipeAuthorError(503) when the validator is unreachable or
-    errors; a draft must never be presented as reviewed when it was not
-    validated.
+    Raises RecipeAuthorError(503) when the validator is unreachable, errors, or
+    answers a report that cannot be used (`_validation_report`); a draft must
+    never be presented as reviewed when it was not validated.
     """
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
@@ -243,12 +244,37 @@ async def validate_with_execution(package_b64: str) -> dict:
                 headers={"X-Internal-Token": settings.internal_api_token},
             )
     except httpx.HTTPError as exc:
-        logger.warning("recipe validator unreachable: %s", exc)
+        logger.warning("recipe validator unreachable (%s)", type(exc).__name__)
         raise RecipeAuthorError(503, RECIPE_VALIDATOR_UNREACHABLE_DETAIL) from exc
     if resp.status_code != 200:
-        logger.warning("recipe validator returned %s: %s", resp.status_code, resp.text[:300])
+        logger.warning("recipe validator returned %s", resp.status_code)
         raise RecipeAuthorError(503, RECIPE_VALIDATOR_UNREACHABLE_DETAIL)
-    return resp.json()
+    try:
+        return _validation_report(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning("recipe validator answered an unusable report (%s)", exc.reason)
+        raise RecipeAuthorError(503, RECIPE_VALIDATOR_UNREACHABLE_DETAIL) from None
+
+
+def _validation_report(resp: httpx.Response) -> dict:
+    """Execution's validation report, with every field this module reads checked, or
+    `UpstreamBodyUnusable` (issue #2032): `valid` a boolean, `structural` and `policy`
+    objects whose `errors` is a list, `dry_run` an object whose `methods` is a list of
+    objects; a section may be null or absent, and the list in it absent."""
+    report = read_json_body(resp, expect=dict)
+    lists = []
+    for section, key in (("structural", "errors"), ("policy", "errors"), ("dry_run", "methods")):
+        part = report.get(section)
+        if not isinstance(part, dict | None):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        lists.append((part or {}).get(key, []))
+    if not isinstance(report.get("valid"), bool) or not all(
+        isinstance(listed, list) for listed in lists
+    ):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    if not all(isinstance(method, dict) for method in lists[2]):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return report
 
 
 def _report_feedback(report: dict) -> str:

@@ -19,6 +19,7 @@ import logging
 import httpx
 
 from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 logger = logging.getLogger(__name__)
 
@@ -26,20 +27,20 @@ _ACL_HTTP_TIMEOUT_SECONDS = 5.0
 
 
 def _json_flag(resp: httpx.Response, key: str) -> bool:
-    """Read a boolean flag from a 200 answer's JSON object, closed by default.
+    """The JSON boolean under `key` of a 200 answer's object, closed by default.
 
-    A body that is not JSON, or JSON that is not an object (a list, string,
-    or number), is an unusable answer and counts as no, like any other
-    failure path (issue #1096); it never raises.
+    A body `read_json_body` refuses, or one whose `key` is missing or not a JSON
+    boolean, is an unusable answer and counts as no, like any other failure path
+    (issues #1096, #2032); it never raises. The log line holds the fixed reason.
     """
     try:
-        body = resp.json()
-    except ValueError:
+        flag = read_json_body(resp, expect=dict).get(key)
+        if not isinstance(flag, bool):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.info("acl_answer_unusable", extra={"flag": key, "reason": exc.reason})
         return False
-    if not isinstance(body, dict):
-        logger.info("acl_answer_not_an_object", extra={"flag": key})
-        return False
-    return bool(body.get(key, False))
+    return flag
 
 
 async def user_has_grant(

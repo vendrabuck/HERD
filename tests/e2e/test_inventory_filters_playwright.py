@@ -16,8 +16,12 @@ with every other session on the same account. The test reads the baseline first,
 waits for the debounced preference PATCH that carries its final choice (a late
 PATCH landing after the restore would poison the next run), and restores the
 baseline in a finally block with a read-back.
+
+A second test fails the template list in the browser and checks that a saved
+Template filter outlives it (issue #2226).
 """
 
+import re
 import uuid
 from urllib.parse import parse_qs, urlparse
 
@@ -280,3 +284,132 @@ def test_inventory_status_and_template_filters(pw_page):
             restored = _read_inventory_pref(pw_page)
             if restored != baseline:
                 pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+# The page's own read of the template list, which the Template filter is checked against.
+TEMPLATE_LIST = re.compile(r"/api/inventory/templates\?")
+
+
+def test_a_saved_template_filter_outlives_a_failed_template_list(pw_page):
+    """Issue #2226: the list is shown unfiltered under the error, a Status change made
+    meanwhile keeps the saved template, and the filter applies again after a Retry and
+    after a reload."""
+    pw_login(pw_page)
+    token = uuid.uuid4().hex[:10]
+    created: list[tuple[str, str]] = []
+    templates = {"down": True}
+    baseline = _read_inventory_pref(pw_page)
+
+    def answer_templates(route):
+        if templates["down"]:
+            route.fulfill(status=503, json={"detail": "templates are down for this test"})
+        else:
+            route.continue_()
+
+    def create(path: str, **kwargs) -> dict:
+        body = pw_api(pw_page, "POST", path, **kwargs).json()
+        created.append((path, body["id"]))
+        return body
+
+    try:
+        driver = create(
+            "/inventory/drivers",
+            files={"file": ("e2e-kept-filter.tar.gz", driver_tarball(), "application/gzip")},
+            data={
+                "name": f"e2e-kept-filter-drv-{token}",
+                "connection_type": "Management",
+                "description": "kept template filter e2e driver",
+            },
+        )
+        template = create(
+            "/inventory/templates",
+            json={
+                "name": f"e2e-kept-filter-tmpl-{token}",
+                "template_type": "device",
+                "vendor": f"E2EVendor{token}",
+                "model": f"M{token}",
+                "driver_id": driver["id"],
+                "sections": [
+                    {
+                        "name": "General",
+                        "fields": [{"key": "model", "label": "Model", "type": "string"}],
+                    }
+                ],
+            },
+        )
+        # Never AVAILABLE, as above: a booked device cannot be deleted at cleanup.
+        device = create(
+            "/inventory/devices",
+            json={
+                "name": f"e2e-kept-filter-{token}",
+                "template_id": template["id"],
+                "topology_type": "PHYSICAL",
+                "status": "MAINTENANCE",
+                "field_data": {"model": "x"},
+            },
+        )
+        saved = {"search": "", "template_id": template["id"]}
+        both = {"template_id": template["id"], "status": "MAINTENANCE"}
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": saved}},
+        )
+
+        pw_page.route(TEMPLATE_LIST, answer_templates)
+        with pw_page.expect_response(lambda r: _is_list_request(r, {})):
+            pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        panel = pw_page.get_by_role("region", name="Filters")
+        template_select = panel.get_by_label("Template", exact=True)
+        status_select = panel.get_by_label("Status", exact=True)
+        error = panel.get_by_role("alert")
+        expect(error).to_contain_text("templates are down for this test")
+        expect(error).to_contain_text(
+            "Your saved Template filter is not applied until the templates load."
+        )
+        # The saved choice, not All: the preferences have arrived.
+        expect(template_select).to_have_value(template["id"])
+
+        with pw_page.expect_response(
+            lambda r: pw_prefs_patch_carries(r, "inventory", {**saved, "status": "MAINTENANCE"})
+        ):
+            with pw_page.expect_response(lambda r: _is_list_request(r, {"status": "MAINTENANCE"})):
+                status_select.select_option("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == {**saved, "status": "MAINTENANCE"}
+
+        templates["down"] = False
+        with pw_page.expect_response(lambda r: _is_list_request(r, both)):
+            panel.get_by_role("button", name="Retry loading templates").click()
+        expect(error).to_have_count(0)
+        only_row = pw_page.locator("tbody tr")
+        expect(only_row).to_have_count(1)
+        expect(only_row).to_contain_text(device["name"])
+
+        with pw_page.expect_response(lambda r: _is_list_request(r, both)):
+            pw_page.reload()
+        expect(template_select).to_have_value(template["id"])
+        expect(status_select).to_have_value("MAINTENANCE")
+        expect(only_row).to_have_count(1)
+        expect(only_row).to_contain_text(device["name"])
+        assert _read_inventory_pref(pw_page) == {**saved, "status": "MAINTENANCE"}
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
+        # Dependency order: the device, then its template, then the driver.
+        for path, created_id in reversed(created):
+            log_cleanup_failure(
+                path,
+                created_id,
+                pw_api(pw_page, "DELETE", f"{path}/{created_id}", allow_errors=True),
+            )
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": baseline}},
+            allow_errors=True,
+        )
+        restored = _read_inventory_pref(pw_page)
+        if restored != baseline:
+            pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")

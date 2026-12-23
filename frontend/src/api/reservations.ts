@@ -12,7 +12,6 @@ import toast from "react-hot-toast";
 import type {
   AvailabilityRequest,
   AvailabilityResponse,
-  CablePeerNamesResponse,
   CalendarQueryParams,
   DeviceAvailability,
   ForkCanvasDraftResult,
@@ -326,6 +325,28 @@ export async function readAdminReservationsByIds(
   return found;
 }
 
+const reservationRead = (id: string, readMode: ReservationReadMode) => ({
+  queryKey: ["reservations", id],
+  queryFn: () => READ_BY_MODE[readMode](id),
+});
+
+/**
+ * The devices a reservation holds now, read again whatever `useReservation` has cached
+ * (a cached copy counts as fresh for 30 seconds and may miss a device added since); the
+ * answer refreshes that cache. For a decision that must not rest on an older set: which
+ * devices of a stored canvas are booked (issue #2228).
+ */
+export async function readReservationDeviceIds(
+  queryClient: QueryClient,
+  id: string,
+  readMode: ReservationReadMode = "owner",
+): Promise<string[]> {
+  const read = await queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 });
+  // An answer with no list of ids is no answer: read as "none held", it would drop them.
+  if (!isStringList(read?.device_ids)) throw new Error("The reservation answer could not be read");
+  return read.device_ids;
+}
+
 export function useReservation(
   id: string | null | undefined,
   options?: { pollWhileInFlight?: boolean; readMode?: ReservationReadMode },
@@ -333,8 +354,7 @@ export function useReservation(
   const queryClient = useQueryClient();
   const readMode = options?.readMode ?? "owner";
   const query = useQuery({
-    queryKey: ["reservations", id ?? ""],
-    queryFn: () => READ_BY_MODE[readMode](id!),
+    ...reservationRead(id ?? "", readMode),
     enabled: !!id,
     refetchInterval: options?.pollWhileInFlight
       ? pollWhileInFlight((reservation: Reservation) => reservationDetailInFlightSince(reservation))
@@ -1000,60 +1020,6 @@ export function useOwnerDeviceAnswer(reservationId: string | null) {
     enabled: reservationId !== null,
     staleTime: 0,
     gcTime: 0,
-  });
-}
-
-// --- The names of a reservation device's cable far ends (issue #2141) ------
-// The far end of a cable on the reservation dialog's Inventory tab is usually a
-// switch a regular user may not read, so no read of theirs names it. This
-// owner-or-admin read, scoped to one device of the reservation, answers the
-// name of each far end that is a switch and nothing else, while the
-// reservation holds its devices (RES-VIEW-9); device visibility is unchanged.
-
-export function cablePeerNamesKey(reservationId: string, deviceId: string): string[] {
-  return ["reservations", reservationId, "cable-peer-names", deviceId];
-}
-
-/**
- * The far ends' names by id. An answer that is not an object with a `peers`
- * list of `{device_id, name}` strings is refused as a failed read, so no
- * field the tab shows is ever something other than text.
- */
-export async function fetchCablePeerNames(
-  reservationId: string,
-  deviceId: string,
-): Promise<ReadonlyMap<string, string>> {
-  const resp = await apiClient.get<CablePeerNamesResponse | null>(
-    `/reservations/${reservationId}/devices/${deviceId}/cable-peer-names`,
-  );
-  // Read as unknown: the answer is checked here, field by field.
-  const peers: unknown = resp.data?.peers;
-  const names = new Map<string, string>();
-  if (!Array.isArray(peers)) throw new Error("cable peer names answer is not readable");
-  for (const p of peers as unknown[]) {
-    const entry = p as { device_id?: unknown; name?: unknown } | null;
-    if (typeof entry?.device_id !== "string" || typeof entry.name !== "string") {
-      throw new Error("cable peer names answer is not readable");
-    }
-    names.set(entry.device_id, entry.name);
-  }
-  return names;
-}
-
-/**
- * The names of one reservation device's cable far ends; asks nothing while
- * `enabled` is false. A failed read is not retried (`retry: false`) and the
- * read is not sent again when the window regains focus
- * (`refetchOnWindowFocus: false`): the tab then shows its words for a name it
- * does not have, so each expanded row sends the read at most once.
- */
-export function useCablePeerNames(reservationId: string, deviceId: string, enabled: boolean) {
-  return useQuery({
-    queryKey: cablePeerNamesKey(reservationId, deviceId),
-    queryFn: () => fetchCablePeerNames(reservationId, deviceId),
-    enabled,
-    retry: false,
-    refetchOnWindowFocus: false,
   });
 }
 

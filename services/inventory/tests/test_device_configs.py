@@ -324,7 +324,7 @@ async def test_apply_success_flips_current_pointer(client):
     class FakeResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             return {"id": "33333333-3333-3333-3333-333333333333", "status": "SUCCESS"}
 
         @property
@@ -361,7 +361,7 @@ async def test_apply_failure_does_not_flip_current_pointer(client):
     class FakeResponse:
         status_code = 200  # execution service responded, but the run itself failed
 
-        def json(self):
+        def json(self, **_kwargs):
             return {
                 "id": "44444444-4444-4444-4444-444444444444",
                 "status": "FAILED",
@@ -406,7 +406,7 @@ async def test_apply_calls_execution_with_method_kwargs(client):
     class FakeResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             return {"id": "11111111-1111-1111-1111-111111111111", "status": "SUCCESS"}
 
         @property
@@ -458,7 +458,7 @@ async def test_apply_reports_execution_403_by_status_only(user_client):
     class FakeResponse:
         status_code = 403
 
-        def json(self):
+        def json(self, **_kwargs):
             return {"detail": "Admin access required"}
 
         @property
@@ -516,7 +516,7 @@ async def test_apply_succeeds_for_non_admin_with_acl_grant(user_client):
     class FakeResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             return {"id": "22222222-2222-2222-2222-222222222222", "status": "SUCCESS"}
 
         @property
@@ -1554,7 +1554,7 @@ def _apply_client_answering(status_code: int, body):
             self.status_code = status_code
             self.text = ""
 
-        def json(self):
+        def json(self, **_kwargs):
             return body
 
     class FakeClient:

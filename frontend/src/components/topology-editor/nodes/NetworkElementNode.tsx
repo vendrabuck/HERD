@@ -19,6 +19,8 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
   const nodeData = canvasRecord(data);
   const element = canvasRecord(nodeData.element);
   const isProposal = !!nodeData.isProposal;
+  // A previewed version draws as a ghost too, but nothing in it is proposed.
+  const isGhost = isProposal || !!nodeData.isPreview;
   const label = canvasText(element.label, UNNAMED_ELEMENT_LABEL);
   // The rename input starts from the stored label only when it is text.
   const storedLabel = canvasText(element.label, "");
@@ -69,7 +71,7 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
         relative rounded-lg border-2 border-dashed border-gray-400 bg-gray-100
         p-3 min-w-[140px] shadow-sm cursor-grab text-gray-700
         ${selected ? "ring-2 ring-offset-1 ring-yellow-400" : ""}
-        ${isProposal ? "opacity-70" : ""}
+        ${isGhost ? "opacity-70" : ""}
       `}
     >
       {isProposal && (

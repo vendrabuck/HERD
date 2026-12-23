@@ -38,7 +38,7 @@ export interface ReservationFilterState {
   search: string;
   status: ReservationStatus | "";
   // A configured category, PURPOSE_CATEGORY_NONE, or "" for All. A configured
-  // category is checked against the server's list by effectivePurposeCategory.
+  // category is checked against the server's list by useCheckedFilter.
   purposeCategory: string;
   period: ReservationPeriod | "";
 }
@@ -76,20 +76,6 @@ export function serializeReservationFilter(
   if (state.purposeCategory) out.purpose_category = state.purposeCategory;
   if (state.period) out.period = state.period;
   return out;
-}
-
-/**
- * The purpose category to send: "none" always, a category only when the server's
- * current list has it, otherwise "" (All). `categories` undefined means the list
- * has not loaded; the page holds its query until it does, so a stale saved
- * category is never sent.
- */
-export function effectivePurposeCategory(
-  value: string,
-  categories: readonly string[] | undefined,
-): string {
-  if (value === PURPOSE_CATEGORY_NONE) return value;
-  return value && categories?.includes(value) ? value : "";
 }
 
 // Query parameters for GET /reservations/ (issue #959). `status` is an array
