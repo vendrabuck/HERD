@@ -117,6 +117,35 @@ describe("hydrateAndLoadCanvas", () => {
     expect(loadCanvas.mock.calls[0][0]).toStrictEqual(withoutView);
   });
 
+  // Issue #2228: a row saved while a proposal was under review can hold its items.
+  it.each(["hydrated", "rejected"])(
+    "leaves a stored proposal's items and every line on them out, and asks inventory for none of them (batch %s)",
+    async (batch) => {
+      const node = (id: string, isProposal?: boolean) => ({
+        id,
+        type: "deviceNode",
+        position: { x: 0, y: 0 },
+        data: { device: { id: `dev-${id}` }, ...(isProposal ? { isProposal } : {}) },
+      });
+      const stored = {
+        nodes: [node("own"), node("ai", true)],
+        edges: [
+          { id: "drawn", source: "own", target: "ai", data: { layer: "L1" } },
+          { id: "loop", source: "own", target: "own", data: { layer: "L1" } },
+        ],
+        selectedEdgeLayer: "L3",
+      } as unknown as CanvasData;
+      hydrateCanvasNodesMock.mockImplementation((c: CanvasData) =>
+        batch === "hydrated" ? Promise.resolve(c) : Promise.reject(new Error("boom")),
+      );
+      const loadCanvas = vi.fn();
+      await hydrateAndLoadCanvas(stored, loadCanvas);
+      const kept = { nodes: [stored.nodes[0]], edges: [stored.edges[1]], selectedEdgeLayer: "L3" };
+      expect(hydrateCanvasNodesMock).toHaveBeenCalledWith(kept);
+      expect(loadCanvas.mock.calls).toEqual([[kept]]);
+    },
+  );
+
   it("never throws even when hydration rejects", async () => {
     hydrateCanvasNodesMock.mockRejectedValue(new Error("network down"));
 

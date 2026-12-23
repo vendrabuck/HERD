@@ -71,11 +71,13 @@ import {
   isDynamicPlaceholder,
   isNetworkElement,
   isDeviceNode,
+  canvasDeviceIds,
   collectCanvasDeviceIds,
   canvasHasL3Intent,
   canvasNodeLabel,
 } from "@/lib/canvasNodes";
-import { persistableCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
+import { persistableCanvasOf, previewCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
+import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import {
   connectionRefusal,
   connectSelectedState,
@@ -469,13 +471,22 @@ function TopologyEditorInner() {
   // single combined memo below would) is wasted work.
   const strippedEdges = useMemo(() => edges.map(stripTransientEdgeFields), [edges]);
 
-  // The live draft canvas as it would be persisted right now. Computed early
-  // (ahead of the read-only/render wiring below) because useForkVersionPreview
-  // needs it as the "current draft" side of a diff and as the snapshot
-  // restored when a history view exits.
+  // The live draft canvas as it would be persisted right now: every canvas this
+  // page sends is this one, and every device list, count, and blocking line it
+  // derives below is read from it, so none can hold an item of an AI proposal
+  // under review that the canvas leaves out (issue #2228). Computed early (ahead
+  // of the read-only/render wiring below) because useForkVersionPreview needs it
+  // as the "current draft" side of a diff.
   const persistableCanvas = useMemo<CanvasData>(
     () => persistableCanvasOf(nodes, strippedEdges, selectedEdgeLayer),
     [nodes, strippedEdges, selectedEdgeLayer],
+  );
+
+  // The canvas on screen, a proposal's ghosts included: what a fork history view
+  // puts back on exit.
+  const liveCanvas = useMemo<CanvasData>(
+    () => ({ nodes, edges, selectedEdgeLayer }),
+    [nodes, edges, selectedEdgeLayer],
   );
 
   // Indirection for autosave.flush (issue #622 review): useForkVersionPreview
@@ -495,6 +506,7 @@ function TopologyEditorInner() {
   const forkPreview = useForkVersionPreview({
     reservationId: isLiveEdit ? reservationId : null,
     currentCanvas: persistableCanvas,
+    liveCanvas,
     loadCanvas: loadCanvasAndClearRouteProblems,
     flushAutosave,
   });
@@ -663,10 +675,14 @@ function TopologyEditorInner() {
   // only. Uses resolveEdgeStroke's own isInvalid (issue #517 review round 3
   // item 12.7) instead of re-deriving the same pathValid/portsCabled
   // precedence inline, so this can never drift from what LayerEdge/
-  // BundledEdge actually render as red.
+  // BundledEdge actually render as red. Read from the canvas a save sends: a
+  // line drawn to a proposed device blocks nothing until Modify (issue #2228).
   const invalidEdges = useMemo(
-    () => edges.filter((e) => !isAnnotationEdge(e.data) && resolveEdgeStroke(e.data).isInvalid),
-    [edges],
+    () =>
+      persistableCanvas.edges.filter(
+        (e) => !isAnnotationEdge(e.data) && resolveEdgeStroke(e.data).isInvalid,
+      ),
+    [persistableCanvas.edges],
   );
   const hasInvalidEdges = invalidEdges.length > 0;
   // Issue #1066: lines only the server's draft check flags (a line the client
@@ -676,13 +692,13 @@ function TopologyEditorInner() {
     () =>
       serverEdgeProblems.size === 0
         ? 0
-        : edges.filter(
+        : persistableCanvas.edges.filter(
             (e) =>
               serverEdgeProblems.has(e.id) &&
               !isAnnotationEdge(e.data) &&
               !resolveEdgeStroke(e.data).isInvalid,
           ).length,
-    [edges, serverEdgeProblems],
+    [persistableCanvas.edges, serverEdgeProblems],
   );
 
   // ADR 0014 phase 2 (issue #34), E3: the Routing panel's gating rule (see
@@ -850,6 +866,10 @@ function TopologyEditorInner() {
   // as it is: its other consumers (dragging, selecting, drawing lines, the
   // routing panel, the edge grouping) keep their plain-preview behavior.
   const isPaletteLocked = isReadOnly || previewVersion !== null;
+  // A stored version (or a fork diff) stands in for the live canvas. The proposal
+  // bar is hidden meanwhile, since the items it decides on are not on screen; they
+  // and it come back on exit (issue #2228).
+  const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
   // Issue #1653 review: a Restore is in flight from its click until the
   // restored canvas is on screen or the restore has failed. The mutation's own
@@ -919,7 +939,8 @@ function TopologyEditorInner() {
   // differs from the topology's stored one by canvasHasUnsavedEdits (a node or
   // line added or removed, a node moved, an element renamed, a line's layer
   // changed, a route changed; not the selected layer or React Flow's view
-  // fields). During a version preview the canvas on screen is the version's;
+  // fields). An AI proposal under review is not an edit: Save does not store it
+  // (issue #2228). During a version preview the canvas on screen is the version's;
   // the edits at stake are the canvas preserved for Exit, so that one is
   // compared. While a Restore is in flight, the stored canvas from before it
   // is the one compared (storedBeforeRestore). A swap of the canvas on screen
@@ -992,7 +1013,12 @@ function TopologyEditorInner() {
         const applyLoad =
           persisted && persisted.nodes
             ? hydrateAndLoadCanvas(persisted, (canvas) => {
-                if (isCurrent()) loadCanvas(canvas);
+                if (!isCurrent()) return;
+                loadCanvas(canvas);
+                toastLeftOutProposal(
+                  persisted,
+                  fork.status === "ARCHIVED" ? "as-built" : "reservation",
+                );
               })
             : Promise.resolve().then(() => {
                 if (isCurrent()) clearTopology();
@@ -1016,9 +1042,11 @@ function TopologyEditorInner() {
       // The revision this canvas was read at: what a Save names (TOPO-UI-37).
       const loadedRevision = topology.revision;
       if (topology.canvas_data) {
-        void hydrateAndLoadCanvas(topology.canvas_data, (canvas) => {
+        const stored = topology.canvas_data;
+        void hydrateAndLoadCanvas(stored, (canvas) => {
           if (canvasLoadRequestRef.current !== token) return;
           loadCanvas(canvas);
+          toastLeftOutProposal(stored, "topology");
           ownedTokenRef.current = token;
           baseRevisionRef.current = loadedRevision;
           canvasLandingRef.current += 1;
@@ -1064,18 +1092,16 @@ function TopologyEditorInner() {
     };
   }, [id, reservationId]);
 
-  // Excludes both placeholders (no device id) and network elements (no
-  // `data.device` at all; reading `.device.id` on one would throw, ADR 0012
-  // "Canvas shape" site :489).
+  // The devices the page books, commits, and counts: those of the canvas a save
+  // sends, so never one of a proposal under review (issue #2228). Placeholders and
+  // network elements hold no device id (isDeviceNode).
   const allDeviceIds = useMemo(
-    () =>
-      [
-        ...new Set(
-          nodes.filter(isDeviceNode).map((n) => (n.data as DeviceNodeData).device.id)
-        ),
-      ],
-    [nodes]
+    () => canvasDeviceIds(persistableCanvas.nodes),
+    [persistableCanvas.nodes],
   );
+  // Every device drawn, a proposal's included, for the palette and the check that
+  // no device is placed twice. Never sent.
+  const drawnDeviceIds = useMemo(() => canvasDeviceIds(nodes), [nodes]);
 
   // One entry per placeholder node: the reserve modal prefills its dynamic
   // requests from these (count expands into repeated {template_id} items).
@@ -1188,7 +1214,7 @@ function TopologyEditorInner() {
       const device = request.device;
 
       // Prevent adding the same device twice
-      if (allDeviceIds.includes(device.id)) return false;
+      if (drawnDeviceIds.includes(device.id)) return false;
 
       // Issue #2169: the palette marks this device and starts no drag of it, but
       // a drag begun before the answer came, or from another window, ends here.
@@ -1219,7 +1245,7 @@ function TopologyEditorInner() {
       canvasReady,
       isLiveEdit,
       addDeviceNode,
-      allDeviceIds,
+      drawnDeviceIds,
       dynamicPrefill,
       ownerAccess,
     ]
@@ -1465,9 +1491,19 @@ function TopologyEditorInner() {
     setPendingElementAttach(null);
   }, []);
 
+  // Ends the version preview or fork history view on screen, if any. A ref, since a
+  // proposal arrives through the callback the dialog held when Generate was pressed,
+  // which knows nothing of a view opened since.
+  const endVersionViewRef = useRef<() => void>(() => {});
+
   const handleAIProposal = useCallback(
     (response: AIGenerateResponse) => {
       if (!canvasReady) return;
+      // A proposal is reviewed on the live canvas, so a version on screen goes first:
+      // placed over it, the ghosts would be lost at its Exit with the bar left
+      // standing (issue #2228). In one commit of its own, so the live canvas is back
+      // before anything is added to it.
+      flushSync(() => endVersionViewRef.current());
       // Reject any stale proposal before rendering the new one. Its ghost nodes go,
       // so the pending proposal goes with them (issue #1948): a new proposal that is
       // then discarded below must not leave the old one's bar and commit dialog
@@ -1485,7 +1521,7 @@ function TopologyEditorInner() {
 
       // Skip any resolved device that is already on the canvas; the resolver
       // cannot see the canvas and could pick a device the user just dropped.
-      const canvasDeviceIdSet = collectCanvasDeviceIds(nodes);
+      const canvasDeviceIdSet = collectCanvasDeviceIds(useTopologyStore.getState().nodes);
       const duplicates = response.devices.filter(
         (d) => d.device && canvasDeviceIdSet.has(d.device.id)
       );
@@ -1562,7 +1598,7 @@ function TopologyEditorInner() {
 
       setPendingProposal(response);
     },
-    [canvasReady, addDeviceNode, addEnrichedEdge, nodes, rejectProposalNodes]
+    [canvasReady, addDeviceNode, addEnrichedEdge, rejectProposalNodes]
   );
 
   const handleProposalAccept = useCallback(() => {
@@ -1984,17 +2020,6 @@ function TopologyEditorInner() {
           toast.error("Version has no canvas data");
           return;
         }
-        const ghostCanvas: CanvasData = {
-          ...canvas,
-          nodes: canvas.nodes.map((n) => ({
-            ...n,
-            data: { ...(n.data as DeviceNodeData), isProposal: true },
-          })),
-          edges: canvas.edges.map((e) => ({
-            ...e,
-            data: { ...((e.data as LayerEdgeData | undefined) ?? { layer: "L1" }), isProposal: true },
-          })),
-        };
         // Route through hydrateAndLoadCanvas (issue #627), not a raw
         // loadCanvas: a version's canvas_data comes straight off the server
         // and can carry thin nodes (`{ device: { id } }` with no name or
@@ -2002,7 +2027,7 @@ function TopologyEditorInner() {
         // mirrors. Hydration is async, so guard the eventual loadCanvas (and
         // the previewVersion flip below) with the token: if this request has
         // since been superseded or exited, its result must be dropped.
-        await hydrateAndLoadCanvas(ghostCanvas, (hydrated) => {
+        await hydrateAndLoadCanvas(previewCanvasOf(canvas), (hydrated) => {
           if (previewRequestRef.current !== token) return;
           // The canvas Exit puts back: the one preserved by a preview already
           // on screen, else the live canvas as it is now, read from the store
@@ -2057,6 +2082,14 @@ function TopologyEditorInner() {
     setPreviewVersion(null);
   }, [preservedBeforePreview, loadCanvasAndClearRouteProblems]);
 
+  const exitForkHistoryView = forkPreview.exit;
+  useEffect(() => {
+    endVersionViewRef.current = () => {
+      if (previewVersion !== null) handleExitPreview();
+      if (isHistoryViewActive) exitForkHistoryView();
+    };
+  }, [previewVersion, handleExitPreview, isHistoryViewActive, exitForkHistoryView]);
+
   // A stored topology a Restore put in place goes on screen (issue #1653): through
   // the same hydration as the initial load, so the restored canvas is the canvas a
   // reload would show. Used for a Restore's answer and, after a lost answer, for
@@ -2090,6 +2123,7 @@ function TopologyEditorInner() {
             // wholesale too; the same clear as Preview/Exit applies.
             loadCanvasAndClearRouteProblems(hydrated);
           });
+          toastLeftOutProposal(updated.canvas_data, "topology");
         });
       }
       // A restore whose landing was dropped (a preview or Exit came first) or
@@ -2235,6 +2269,7 @@ function TopologyEditorInner() {
           setTopologyChanged(null);
           loadCanvasAndClearRouteProblems(canvas);
         });
+        toastLeftOutProposal(stored.canvas_data, "topology");
       };
       if (stored.canvas_data) {
         await hydrateAndLoadCanvas(stored.canvas_data, land);
@@ -2557,7 +2592,7 @@ function TopologyEditorInner() {
                 history view) and a version preview offer no add buttons,
                 as they take no drop. */}
             <EquipmentBrowser
-              canvasDeviceIds={allDeviceIds}
+              canvasDeviceIds={drawnDeviceIds}
               onAddToCanvas={isPaletteLocked ? undefined : handleAddToCanvas}
               addDisabled={!canvasReady}
               ownerAccess={ownerAccess}
@@ -2570,7 +2605,7 @@ function TopologyEditorInner() {
             </FloatingPanel>
           )}
 
-          {pendingProposal && (
+          {pendingProposal && !isVersionOnScreen && (
             <AIProposalBar
               purpose={pendingProposal.purpose}
               deviceCount={pendingProposal.devices.length}
@@ -2601,7 +2636,7 @@ function TopologyEditorInner() {
             <AsBuiltBar deviceCount={allDeviceIds.length} onClose={handleCancelLiveEdit} />
           )}
 
-          {historyViewBannerMode && !pendingProposal && (
+          {historyViewBannerMode && (
             <ForkVersionPreviewBar
               mode={historyViewBannerMode}
               previewVersion={forkPreview.previewVersion}
@@ -2752,21 +2787,9 @@ function TopologyEditorInner() {
           onCommitted={(result) => {
             setPendingProposal(null);
             rejectProposalNodes();
-            // Issue #1342: the committed proposal now lives in the new
-            // topology, so it is not at stake here. Go there without asking
-            // unless edits besides the proposal are unsaved on this one; the
-            // store already holds the canvas without the proposal, which the
-            // guard's last render has not seen yet.
-            const after = useTopologyStore.getState();
-            const restAtStake = canvasHasUnsavedEdits(
-              unsavedBaseline,
-              persistableCanvasOf(
-                after.nodes,
-                after.edges.map(stripTransientEdgeFields),
-                after.selectedEdgeLayer,
-              ),
-            );
-            if (!restAtStake) unsavedGuard.allowNextNavigation();
+            // Issue #1342: go there without asking unless edits are unsaved on this
+            // topology. The proposal is none of them, on the canvas or off it, so
+            // the guard's last render already knows (issue #2228).
             navigate(`/topology/${result.topology_id}`);
           }}
         />

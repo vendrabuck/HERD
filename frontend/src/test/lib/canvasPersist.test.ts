@@ -5,6 +5,7 @@ import {
   EDGE_VIEW_FIELDS,
   NODE_VIEW_FIELDS,
   persistableCanvasOf,
+  previewCanvasOf,
   stripTransientEdgeFields,
   stripTransientNodeFields,
   withoutViewState,
@@ -146,6 +147,37 @@ describe("persistableCanvasOf: the canvas a Save sends (issue #1655)", () => {
     expect(sent.nodes.map((n) => n.id)).toEqual(["n-1", "el"]);
     expect(sent.nodes[1]).not.toHaveProperty("measured");
     expect(sent.edges.map((e) => e.id)).toEqual(["e-1"]);
+  });
+
+  const marked = (id: string) => ({ ...storeNode(), id, data: { ...storeNode().data, isProposal: true } });
+
+  it("leaves out the items of a proposal under review, with every line on them (issue #2228)", () => {
+    const own = { ...storeNode(), id: "n-2" };
+    const proposalLine = { ...storeEdge(), id: "e-ai", source: "ai-1", target: "ai-2", data: { layer: "L1" as const, isProposal: true } };
+    const drawnTo = { ...storeEdge(), id: "e-to", target: "ai-1" };
+    const drawnFrom = { ...storeEdge(), id: "e-from", source: "ai-1" };
+    const markedBetweenOwn = { ...storeEdge(), id: "e-marked", data: { layer: "L1" as const, isProposal: true } };
+    const sent = persistableCanvasOf(
+      [storeNode(), marked("ai-1"), own, marked("ai-2")],
+      [proposalLine, storeEdge(), drawnTo, drawnFrom, markedBetweenOwn],
+      "L2",
+    );
+    expect(sent.nodes.map((n) => n.id)).toEqual(["n-1", "n-2"]);
+    expect(sent.edges.map((e) => e.id)).toEqual(["e-1"]);
+  });
+
+  it("keeps an item whose proposal mark Modify cleared (issue #2228)", () => {
+    const accepted = { ...marked("ai-1"), data: { ...marked("ai-1").data, isProposal: false } };
+    const sent = persistableCanvasOf([accepted], [], "L2");
+    expect(sent.nodes.map((n) => n.id)).toEqual(["ai-1"]);
+  });
+
+  it("keeps a previewed version whole: a preview is not a proposal (issue #2228)", () => {
+    const preview = previewCanvasOf({ nodes: [storeNode()], edges: [storeEdge()], selectedEdgeLayer: "L2" });
+    const sent = persistableCanvasOf(preview.nodes, preview.edges, "L2");
+    expect(sent.nodes.map((n) => n.data)).toEqual([expect.objectContaining({ isPreview: true })]);
+    expect(sent.edges.map((e) => e.data)).toEqual([expect.objectContaining({ isPreview: true })]);
+    expect([...sent.nodes, ...sent.edges].some((item) => "isProposal" in item.data!)).toBe(false);
   });
 });
 

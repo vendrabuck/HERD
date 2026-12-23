@@ -7,7 +7,7 @@ import type {
   LayerEdgeData,
   NetworkElementNodeData,
 } from "@/types/topology.types";
-import { isDeviceShapedNode, l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
+import { isDeviceShapedNode, l3IsMalformed, l3RoutesOf, splitProposalItems } from "@/lib/canvasNodes";
 
 // Pure client-side diff between two canvas_data payloads (issue #622). Mirrors
 // the arithmetic cabling's fork save reconcile does server-side for wires: an
@@ -118,7 +118,9 @@ function diffRoutingChangedNodes(
  * `before`, "removed" means present in `before` but not `after`. A null/
  * undefined canvas is treated as empty (an unloaded or never-saved fork), so
  * diffing against nothing reports everything on the other side as added (or
- * removed), never throwing.
+ * removed), never throwing. Items of an AI proposal nobody accepted, which a canvas
+ * stored before issue #2228 can hold, are on neither side: the editor neither loads
+ * nor saves them.
  */
 export function diffForkCanvases(
   before: CanvasData | null | undefined,
@@ -126,10 +128,8 @@ export function diffForkCanvases(
 ): ForkCanvasDiff {
   if (!before && !after) return EMPTY_DIFF;
 
-  const beforeNodes = before?.nodes ?? [];
-  const afterNodes = after?.nodes ?? [];
-  const beforeEdges = before?.edges ?? [];
-  const afterEdges = after?.edges ?? [];
+  const { nodes: beforeNodes, edges: beforeEdges } = splitProposalItems(before);
+  const { nodes: afterNodes, edges: afterEdges } = splitProposalItems(after);
 
   const beforeNodeIds = new Set(beforeNodes.map((n) => n.id));
   const afterNodeIds = new Set(afterNodes.map((n) => n.id));
@@ -173,12 +173,12 @@ export function canvasHasChanges(
 // reading as an edit.
 const POSITION_TOLERANCE = 1e-3;
 
-// A line's key for the guard: its identity plus its layer and whether it is an
-// AI proposal ghost. A line redrawn on the same ports with another layer is a
-// different key; one redrawn with the same layer is the same.
+// A line's key for the guard: its identity plus its layer. A line redrawn on the
+// same ports with another layer is a different key; one redrawn with the same
+// layer is the same.
 function edgeSaveKey(edge: Edge<LayerEdgeData>): string {
   const data = edge.data as LayerEdgeData | undefined;
-  return `${edgeIdentityKey(edge)}|${data?.layer ?? ""}|${data?.isProposal ? "proposal" : ""}`;
+  return `${edgeIdentityKey(edge)}|${data?.layer ?? ""}`;
 }
 
 // A node's routing intent as the guard compares it: the route keys as a
@@ -205,7 +205,6 @@ function nodeSaveFieldsDiffer(before: Node<CanvasNodeData>, after: Node<CanvasNo
   const dy = Math.abs((after.position?.y ?? 0) - (before.position?.y ?? 0));
   if (dx > POSITION_TOLERANCE || dy > POSITION_TOLERANCE) return true;
   if (elementLabelOf(before) !== elementLabelOf(after)) return true;
-  if (!!before.data?.isProposal !== !!after.data?.isProposal) return true;
   return routeSaveKey(before) !== routeSaveKey(after);
 }
 
@@ -213,12 +212,13 @@ function nodeSaveFieldsDiffer(before: Node<CanvasNodeData>, after: Node<CanvasNo
  * THE unsaved-changes test of the plain topology editor (issue #1342): whether
  * Save would store something the user changed in `after` relative to the
  * stored `before`. True when a node was added or removed (by id), when a line
- * was added or removed or had its layer or AI proposal flag changed (lines are
- * counted per source, target, port names, layer, and proposal flag, so a line
- * redrawn on the same ports with another layer counts), or when a node on both
- * sides was moved, had its network element label edited, had its AI proposal
- * flag cleared, or had its routes changed in any way Save keeps (a route
- * listed twice counts; row order does not).
+ * was added or removed or had its layer changed (lines are counted per source,
+ * target, port names, and layer, so a line redrawn on the same ports with
+ * another layer counts), or when a node on both sides was moved, had its
+ * network element label edited, or had its routes changed in any way Save keeps
+ * (a route listed twice counts; row order does not). An AI proposal under review
+ * is not an edit: its items, and any a canvas stored before issue #2228 holds, are
+ * on neither side, so Modify, which makes them ordinary, adds them.
  *
  * Not compared, by design: what the user cannot change in the editor or what
  * the load rewrites (a device node's `label`, `device`, and `topologyType`,
@@ -235,14 +235,14 @@ export function canvasHasUnsavedEdits(
   before: CanvasData | null | undefined,
   after: CanvasData | null | undefined,
 ): boolean {
-  const beforeNodes = before?.nodes ?? [];
-  const afterNodes = after?.nodes ?? [];
+  const { nodes: beforeNodes, edges: beforeEdges } = splitProposalItems(before);
+  const { nodes: afterNodes, edges: afterEdges } = splitProposalItems(after);
   const beforeById = new Map(beforeNodes.map((n) => [n.id, n]));
   const afterIds = new Set(afterNodes.map((n) => n.id));
   if (beforeById.size !== afterIds.size || beforeNodes.some((n) => !afterIds.has(n.id))) return true;
   // Counting lines per this key also counts them per identity, since the key
   // starts with the identity: equal counts here mean equal counts there.
-  const lines = diffEdgesByKeyCount(before?.edges ?? [], after?.edges ?? [], edgeSaveKey);
+  const lines = diffEdgesByKeyCount(beforeEdges, afterEdges, edgeSaveKey);
   if (lines.addedEdges.length > 0 || lines.removedEdges.length > 0) return true;
   for (const afterNode of afterNodes) {
     const beforeNode = beforeById.get(afterNode.id);

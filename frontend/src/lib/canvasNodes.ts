@@ -1,6 +1,12 @@
-import type { Node } from "@xyflow/react";
+import type { Edge, Node } from "@xyflow/react";
 import type { Device } from "@/types/device.types";
-import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
+import type {
+  CanvasData,
+  CanvasNodeData,
+  DeviceNodeData,
+  L3RouteIntent,
+  LayerEdgeData,
+} from "@/types/topology.types";
 import {
   UNKNOWN_DEVICE_LABEL,
   UNNAMED_DEVICE_LABEL,
@@ -55,6 +61,38 @@ export function hasDeviceObject(data: unknown): boolean {
 // load. It reads no `.device` field; a read of one still needs `isDeviceNode`.
 export const isDeviceShapedNode = (node: Node<CanvasNodeData>) =>
   !isNetworkElement(node) && hasDeviceObject(node.data);
+
+// THE rule for the items of an AI proposal under review (issue #2228): a canvas
+// without them, and the nodes left out. A node marked `isProposal` goes, a line so
+// marked goes, and so does any line with a proposed node at either end, the ones a
+// person drew to it included. What a save sends (`persistableCanvasOf`), what a load
+// puts on screen (`hydrateAndLoadCanvas`), what the canvas comparisons read
+// (lib/forkDiff.ts), and Reject (the store) all take it from here, so none can keep an
+// item another leaves out. A version preview is marked `isPreview`, never `isProposal`,
+// so this leaves a preview whole. `nodes` and `edges` come back as they were given when
+// nothing is marked.
+export function splitProposalItems(canvas: Partial<CanvasData> | null | undefined): {
+  nodes: Node<CanvasNodeData>[];
+  edges: Edge<LayerEdgeData>[];
+  leftOut: Node<CanvasNodeData>[];
+} {
+  const nodes = canvas?.nodes ?? [];
+  const edges = canvas?.edges ?? [];
+  const leftOut = nodes.filter((n) => n.data?.isProposal);
+  const leftOutIds = new Set(leftOut.map((n) => n.id));
+  const goes = (e: Edge<LayerEdgeData>) =>
+    !!e.data?.isProposal || leftOutIds.has(e.source) || leftOutIds.has(e.target);
+  return {
+    nodes: leftOut.length === 0 ? nodes : nodes.filter((n) => !leftOutIds.has(n.id)),
+    edges: edges.some(goes) ? edges.filter((e) => !goes(e)) : edges,
+    leftOut,
+  };
+}
+
+// The devices a canvas holds, each id once, in node order.
+export function canvasDeviceIds(nodes: Node<CanvasNodeData>[]): string[] {
+  return [...new Set(nodes.filter(isDeviceNode).map((n) => (n.data as DeviceNodeData).device.id))];
+}
 
 // Pure helper (unit-testable without mounting the page): the set of
 // inventory device ids for every real device node already on the canvas,

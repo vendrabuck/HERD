@@ -233,7 +233,7 @@ describe("TopologyEditorPage parent-topology preview hydration (issue #627)", ()
     const [ghosted] = hydrateAndLoadCanvasMock.mock.calls[0] as [CanvasData, unknown];
     expect(ghosted.nodes.map((n) => n.id)).toEqual(["v1-node"]);
     expect(
-      ghosted.nodes.every((n) => (n.data as { isProposal?: boolean }).isProposal === true),
+      ghosted.nodes.every((n) => (n.data as { isPreview?: boolean }).isPreview === true),
     ).toBe(true);
 
     await waitFor(() =>

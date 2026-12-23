@@ -1,4 +1,5 @@
 import { hydrateCanvasNodes } from "@/api/inventory";
+import { splitProposalItems } from "@/lib/canvasNodes";
 import { withoutViewState } from "@/lib/canvasPersist";
 import type { CanvasData } from "@/types/topology.types";
 
@@ -25,11 +26,19 @@ import type { CanvasData } from "@/types/topology.types";
  * (`withoutViewState`, issue #1655), so a row saved with a node selected does
  * not open it selected. Exit preview loads the canvas it preserved without
  * this wrapper and keeps the selection it had.
+ *
+ * Items marked as an AI proposal's are left out first (`splitProposalItems`, issue
+ * #2228), so inventory is not asked for their devices: a row stored before saves left
+ * them out can hold some, nobody accepted them, and no stored canvas opens with an item
+ * tagged PROPOSED and no bar to decide on it. A caller that opens the canvas for editing
+ * says what was left out (lib/leftOutProposal.ts).
  */
 export async function hydrateAndLoadCanvas(
-  canvas: CanvasData,
+  stored: CanvasData,
   loadCanvas: (data: CanvasData) => void,
 ): Promise<void> {
+  const { nodes, edges } = splitProposalItems(stored);
+  const canvas: CanvasData = { ...stored, nodes, edges };
   try {
     const hydrated = await hydrateCanvasNodes(canvas);
     loadCanvas(withoutViewState(hydrated));

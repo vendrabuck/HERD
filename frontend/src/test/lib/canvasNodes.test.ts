@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { Node } from "@xyflow/react";
 
 import {
+  canvasDeviceIds,
   canvasNodeLabel,
   collectCanvasDeviceIds,
   hasDeviceObject,
@@ -9,6 +10,7 @@ import {
   isDeviceShapedNode,
   persistableDevice,
   persistableCanvasNodes,
+  splitProposalItems,
 } from "@/lib/canvasNodes";
 import { selectRoutingPanelNode } from "@/lib/l3";
 import type { CanvasNodeData, DeviceNodeData, NetworkElementNodeData } from "@/types/topology.types";
@@ -285,5 +287,56 @@ describe("canvasNodeLabel reads only text", () => {
 
   it("says Unknown device for a node that is not on the canvas, never an id (issue #2152)", () => {
     expect(canvasNodeLabel(undefined)).toBe("Unknown device");
+  });
+});
+
+describe("splitProposalItems: THE rule for a proposal's items (issue #2228)", () => {
+  const line = (id: string, source: string, target: string, isProposal?: boolean) =>
+    ({ id, source, target, data: { layer: "L1", ...(isProposal ? { isProposal } : {}) } }) as never;
+
+  it("splits off marked nodes, and drops marked lines and any line with a marked node at either end", () => {
+    const nodes = [deviceNode("a", "d-a"), deviceNode("p", "d-p", true), deviceNode("b", "d-b")];
+    const split = splitProposalItems({
+      nodes,
+      edges: [line("ab", "a", "b"), line("ap", "a", "p"), line("pb", "p", "b"), line("marked", "a", "b", true)],
+    });
+    expect(split.nodes.map((n) => n.id)).toEqual(["a", "b"]);
+    expect(split.edges.map((e) => e.id)).toEqual(["ab"]);
+    expect(split.leftOut).toEqual([nodes[1]]);
+  });
+
+  it("answers the same lists when nothing is marked, a stored node or line with no data included", () => {
+    const nodes = [deviceNode("a", "d-a"), { id: "x", position: { x: 0, y: 0 }, data: null } as never];
+    const edges = [{ id: "e", source: "a", target: "x", data: null } as never];
+    const split = splitProposalItems({ nodes, edges });
+    expect(split.nodes).toBe(nodes);
+    expect(split.edges).toBe(edges);
+    expect(split.leftOut).toEqual([]);
+  });
+
+  it.each([null, undefined, {}])("reads %j as an empty canvas", (canvas) => {
+    expect(splitProposalItems(canvas)).toEqual({ nodes: [], edges: [], leftOut: [] });
+  });
+
+  it("canvasDeviceIds lists each device once, in node order, and no other node", () => {
+    expect(
+      canvasDeviceIds([deviceNode("a", "d-2"), placeholderNode("ph"), deviceNode("b", "d-1"), deviceNode("c", "d-2")]),
+    ).toEqual(["d-2", "d-1"]);
+  });
+});
+
+describe("the Routing panel and a ghost", () => {
+  const l3Switch = (mark: Record<string, unknown>) => {
+    const node = deviceNode("n", "d");
+    const data = node.data as DeviceNodeData;
+    return { ...node, selected: true, data: { ...data, ...mark, device: { ...data.device, connection_type: "Layer 3 Switch" } } };
+  };
+
+  it.each([
+    ["an ordinary switch", {}, true],
+    ["a proposed switch", { isProposal: true }, false],
+    ["a previewed version's switch (issue #2228)", { isPreview: true }, false],
+  ])("opens for %s: %j, %s", (_label, mark, opens) => {
+    expect(selectRoutingPanelNode([l3Switch(mark)], false) !== null).toBe(opens);
   });
 });

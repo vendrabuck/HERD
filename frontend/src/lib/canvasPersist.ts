@@ -1,5 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
-import { isDynamicPlaceholder, persistableCanvasNodes } from "@/lib/canvasNodes";
+import { isDynamicPlaceholder, persistableCanvasNodes, splitProposalItems } from "@/lib/canvasNodes";
 import { stripServerEdgeProblem } from "@/lib/edgeProblems";
 import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology.types";
 
@@ -50,7 +50,9 @@ export function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerE
   return stripServerEdgeProblem(rest);
 }
 
-// The canvas as a save would send it: dynamic placeholders and the lines
+// The canvas as a save would send it: the items of an AI proposal under review
+// and the lines touching them left out (nobody has accepted them,
+// `splitProposalItems`, issue #2228), dynamic placeholders and the lines
 // touching them left out (they are a reserve-time planning aid, never
 // persisted), React Flow's view fields dropped from every node, and every
 // device node narrowed to what a device node needs. `edges` must already be
@@ -58,10 +60,11 @@ export function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerE
 // keyed on the edges alone (issue #517 review round 3 item 12.6), so a node
 // change does not strip every line again.
 export function persistableCanvasOf(
-  nodes: Node<CanvasNodeData>[],
-  edges: Edge<LayerEdgeData>[],
+  canvasNodes: Node<CanvasNodeData>[],
+  canvasEdges: Edge<LayerEdgeData>[],
   selectedEdgeLayer: CanvasData["selectedEdgeLayer"],
 ): CanvasData {
+  const { nodes, edges } = splitProposalItems({ nodes: canvasNodes, edges: canvasEdges });
   const placeholderIds = new Set(nodes.filter(isDynamicPlaceholder).map((n) => n.id));
   const keptNodes = placeholderIds.size === 0 ? nodes : nodes.filter((n) => !placeholderIds.has(n.id));
   return {
@@ -76,6 +79,18 @@ export function persistableCanvasOf(
         ? edges
         : edges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
     selectedEdgeLayer,
+  };
+}
+
+// A stored version as a preview shows it: every node and line marked `isPreview`, so
+// it draws as a ghost. Not `isProposal`: that mark means the AI proposal under review
+// and nothing else, so nothing that acts on a proposal's items (a save's filter,
+// Modify, Reject) can take a previewed version for one (issue #2228).
+export function previewCanvasOf(canvas: CanvasData): CanvasData {
+  return {
+    ...canvas,
+    nodes: canvas.nodes.map((n) => ({ ...n, data: { ...n.data, isPreview: true } })),
+    edges: canvas.edges.map((e) => ({ ...e, data: { ...(e.data ?? { layer: "L1" }), isPreview: true } })),
   };
 }
 
