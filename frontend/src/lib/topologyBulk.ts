@@ -46,6 +46,21 @@ export function partitionTopologies(
   return { eligible, notYours };
 }
 
+/**
+ * Whether the list's current answer (`items`, undefined when there is none)
+ * still has every topology of `eligible`. The confirmation deletes only then
+ * (issue #2252): an answer can replace the one the dialog was drawn from
+ * before the page draws again, and a topology that left the answer must not be
+ * deleted, nor another set than the one the dialog names.
+ */
+export function allStillListed(
+  eligible: readonly Pick<TopologyListItem, "id">[],
+  items: readonly Pick<TopologyListItem, "id">[] | undefined,
+): boolean {
+  const listed = new Set((items ?? []).map((t) => t.id));
+  return eligible.every((t) => listed.has(t.id));
+}
+
 function plural(n: number): string {
   return `${n} topolog${n === 1 ? "y" : "ies"}`;
 }

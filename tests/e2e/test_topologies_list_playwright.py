@@ -28,6 +28,7 @@ from .conftest import (
     HOST_BASE_URL,
     log_cleanup_failure,
     pw_api,
+    pw_click_for_response,
     pw_login,
     pw_refuse_preference_writes,
 )
@@ -161,6 +162,21 @@ def _search(page, term: str) -> None:
         page.get_by_label("Search topologies", exact=True).fill(term)
 
 
+def _rows_box(page):
+    """The box around the list's table, `aria-busy` while its rows are the previous view's."""
+    return page.locator("[aria-busy]").filter(has=page.get_by_role("table"))
+
+
+def _expect_rows(page, count: int) -> None:
+    """Wait for `count` rows that answer the filters applied, as a person waits to select them.
+
+    The count alone also fits the previous view's rows, which stay, dimmed and
+    not selectable, until the new answer arrives (issue #2252).
+    """
+    expect(_rows_box(page)).to_have_attribute("aria-busy", "false", timeout=WAIT_MS)
+    expect(page.locator("table tbody tr")).to_have_count(count, timeout=WAIT_MS)
+
+
 def _rendered_names(page, prefix: str) -> list[str]:
     cells = page.locator("table tbody tr td:nth-child(2)")
     names = [t.split("\n")[0].strip() for t in cells.all_inner_texts()]
@@ -212,7 +228,7 @@ def test_bulk_delete_removes_exactly_the_selected_topologies(
     prefix, created = seeded_topologies
     _open_page(pw_page)
     _search(pw_page, prefix)
-    expect(pw_page.locator("table tbody tr")).to_have_count(3, timeout=WAIT_MS)
+    _expect_rows(pw_page, 3)
 
     for suffix in ("Alpha", "charlie"):
         pw_page.get_by_role(
@@ -224,6 +240,12 @@ def test_bulk_delete_removes_exactly_the_selected_topologies(
     dialog = pw_page.locator("dialog[open]")
     expect(dialog).to_contain_text("Delete 2 topologies?")
     expect(dialog).to_contain_text("cannot be undone")
+    # It names what will be deleted, in the order of the rows.
+    expect(dialog.get_by_role("listitem")).to_have_count(2)
+    for suffix in ("Alpha", "charlie"):
+        expect(dialog.get_by_role("listitem").filter(has_text=f"{prefix}-{suffix}")).to_have_count(
+            1
+        )
     expect(dialog).not_to_contain_text("skipped")
     dialog.get_by_role("button", name="Delete 2 topologies", exact=True).click()
     _park_pointer(pw_page)
@@ -239,6 +261,89 @@ def test_bulk_delete_removes_exactly_the_selected_topologies(
     assert names == [f"{prefix}-bravo"]
     assert total == 1
     assert _rendered_names(pw_page, prefix) == names
+
+
+def test_rows_that_do_not_answer_the_search_cannot_be_deleted(
+    pw_page, seeded_topologies, admin_prefs
+):
+    """Issue #2252: with a search typed and its answer still out, the previous rows are inert.
+
+    The list request of the second search is held in the browser, so the wait
+    a slow server causes is there for as long as the test looks at it.
+    """
+    prefix, created = seeded_topologies
+    target = created["bravo"]
+    held = []
+
+    def answer_list(route) -> None:
+        # Once released, a repeat of the request passes like any other.
+        if not released and f"search={target['name']}" in route.request.url:
+            held.append(route)
+        else:
+            route.continue_()
+
+    released = False
+    _open_page(pw_page)
+    _search(pw_page, prefix)
+    _expect_rows(pw_page, 3)
+
+    pw_page.route("**/api/cabling/topologies?*", answer_list)
+    _search(pw_page, target["name"])
+    rows = pw_page.locator("table tbody tr")
+    expect(_rows_box(pw_page)).to_have_attribute("aria-busy", "true", timeout=WAIT_MS)
+    expect(rows).to_have_count(3)
+
+    # Try as a person would: with the mouse (forced, since Playwright itself
+    # waits for a control that is not aria-disabled) and with the keyboard.
+    select_all = pw_page.get_by_role(
+        "checkbox", name="Select all topologies on this page", exact=True
+    )
+    first_box = pw_page.get_by_role("checkbox", name=f"Select topology {prefix}-Alpha", exact=True)
+    delete_selected = pw_page.get_by_role("button", name="Delete selected", exact=True)
+    for box in (select_all, first_box):
+        expect(box).to_have_attribute("aria-disabled", "true")
+        box.click(force=True)
+        expect(box).not_to_be_checked()
+        box.press("Space")
+        expect(box).not_to_be_checked()
+        # The box keeps the focus: it is not `disabled`.
+        expect(box).to_be_focused()
+    expect(delete_selected).to_have_count(0)
+    # A row's own Delete is held the same way; the rows may move under the pointer.
+    row_delete = pw_page.get_by_role("button", name=f"Delete topology {prefix}-Alpha", exact=True)
+    expect(row_delete).to_have_attribute("aria-disabled", "true")
+    row_delete.click(force=True)
+    row_delete.press("Enter")
+    expect(pw_page.locator("dialog[open]")).to_have_count(0)
+    assert len(held) == 1, [route.request.url for route in held]
+
+    released = True
+    held.pop().continue_()
+    _expect_rows(pw_page, 1)
+    assert _rendered_names(pw_page, prefix) == [target["name"]]
+    expect(select_all).not_to_be_checked()
+
+    select_all.check()
+    delete_selected.click()
+    dialog = pw_page.locator("dialog[open]")
+    expect(dialog).to_contain_text("Delete 1 topology?")
+    expect(dialog.get_by_role("listitem")).to_have_text([target["name"]])
+    pw_click_for_response(
+        pw_page,
+        dialog.get_by_role("button", name="Delete 1 topology", exact=True),
+        "DELETE",
+        f"/api/cabling/topologies/{target['id']}",
+        status=204,
+    )
+    _park_pointer(pw_page)
+    expect(pw_page.get_by_text("No topologies match these filters.")).to_be_visible(timeout=WAIT_MS)
+
+    # Effect: the one that matched is gone, the two that did not still exist.
+    for suffix, expected in (("bravo", 404), ("Alpha", 200), ("charlie", 200)):
+        resp = pw_api(
+            pw_page, "GET", f"/cabling/topologies/{created[suffix]['id']}", allow_errors=True
+        )
+        assert resp.status_code == expected, (suffix, resp.status_code)
 
 
 def test_non_owner_non_admin_gets_no_delete_action_on_someone_elses_topology(
