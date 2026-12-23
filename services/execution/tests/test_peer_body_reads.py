@@ -199,7 +199,7 @@ async def test_an_unusable_secret_reads_as_no_keys_with_a_warning(peer, caplog, 
     peer["body"] = body
     assert await upstream._fetch_secret_value(A) == {}
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
-        f"fetch secret {A}: unusable body ({reason})"
+        f"recipe credential read as no keys: unusable body ({reason})"
     ]
     _no_leak(caplog)
 

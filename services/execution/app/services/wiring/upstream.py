@@ -450,7 +450,8 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
             if not isinstance(data, dict):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
         except UpstreamBodyUnusable as exc:
-            logger.warning("fetch secret %s: unusable body (%s)", secret_id, exc.reason)
+            # No id here: CodeQL reads the id's name as the credential itself.
+            logger.warning("recipe credential read as no keys: unusable body (%s)", exc.reason)
             return {}
         return data
 
