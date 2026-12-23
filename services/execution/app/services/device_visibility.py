@@ -7,10 +7,10 @@ request, and keeps only what that answer lists. This module is the one place
 execution resolves that answer; a new non-admin device-scoped read must use it.
 
 The lookup fails closed: a missing token, a transport error, a non-200, a body
-that is not JSON, or a body that is not `{"device_ids": [<str>, ...]}` is not an
-answer, and the route answers 503 `VISIBILITY_UNAVAILABLE_DETAIL` with no rows.
-Admins are never filtered and never cause a lookup. The shape follows
-reservations' `_fetch_visible_device_ids_strict`.
+`read_json_body` refuses, or an object that does not hold a list of UUID strings under
+`device_ids` is not an answer, and the route answers 503
+`VISIBILITY_UNAVAILABLE_DETAIL` with no rows. Admins are never filtered and never cause a
+lookup. The shape follows reservations' `_fetch_visible_device_ids_strict`.
 """
 
 from __future__ import annotations
@@ -21,6 +21,12 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.auth import ADMIN_ROLES
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -65,22 +71,15 @@ async def fetch_visible_device_ids(user_id: str, authorization: str | None) -> s
         logger.warning("visible-devices answered %s for user %s", resp.status_code, user_id)
         raise VisibleDevicesUnavailable(f"status {resp.status_code}")
     try:
-        data = resp.json()
-    except ValueError as exc:
-        logger.warning("visible-devices answered a non-JSON body for user %s", user_id)
-        raise VisibleDevicesUnavailable("unparseable body") from exc
-    ids = data.get("device_ids") if isinstance(data, dict) else None
-    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-        logger.warning("visible-devices answered a misshapen body for user %s", user_id)
-        raise VisibleDevicesUnavailable("misshapen body")
-    visible: set[uuid.UUID] = set()
-    for raw in ids:
-        try:
-            visible.add(uuid.UUID(raw))
-        except ValueError as exc:
-            logger.warning("visible-devices answered a non-UUID id for user %s", user_id)
-            raise VisibleDevicesUnavailable("misshapen body") from exc
-    return visible
+        ids = read_json_body(resp, expect=dict).get("device_ids")
+        if not isinstance(ids, list) or not all(is_uuid_text(i) for i in ids):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "visible-devices answered an unusable body for user %s (%s)", user_id, exc.reason
+        )
+        raise VisibleDevicesUnavailable(f"unusable body ({exc.reason})") from None
+    return {uuid.UUID(raw) for raw in ids}
 
 
 async def resolve_caller_visibility(

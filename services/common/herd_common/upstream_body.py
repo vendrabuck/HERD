@@ -43,6 +43,7 @@ decoder message in a row, a response, or a log line.
 from __future__ import annotations
 
 import math
+import uuid
 from typing import Any
 
 from herd_common.validation_errors import holds_lone_surrogate
@@ -118,6 +119,21 @@ def is_page_total(value: object) -> bool:
     caller does with any other value (treat the page as unusable, or ignore the
     field and page until a short page) is the caller's documented choice."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def is_uuid_text(value: object) -> bool:
+    """True when `value` is a JSON string holding a UUID in its canonical form, 32
+    lower-case hex digits with four dashes: THE test of an id field of a peer's answer
+    (issue #2032). Anything but a string is refused before it is parsed: `str()` of a JSON
+    integer of 32 digits would read as a UUID. Every other spelling `uuid.UUID` reads
+    (upper case, braces, `urn:uuid:`, no dashes) is refused too, because callers compare
+    ids as text, and every HERD service sends the canonical form."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def list_walk_pages() -> range:

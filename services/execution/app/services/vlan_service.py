@@ -56,6 +56,12 @@ from datetime import datetime, timezone
 
 import httpx
 from herd_common import advisory_lock
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import and_, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -120,8 +126,9 @@ def _derive_vlan_id(reservation_id: str) -> int:
 async def fetch_fabric_id(device_id: str) -> uuid.UUID:
     """Fetch a device's CURRENT fabric id (connected-component key) from cabling.
 
-    Raises TransientUpstreamError on any non-200 answer, a transport error, or an
-    unparseable body (issue #1003, fail closed): there is no stand-in fabric, so an
+    Raises TransientUpstreamError on any non-200 answer, a transport error, or a body
+    that is not a JSON object with a UUID `fabric_id` (issue #1003, fail closed; its
+    text ends with `read_json_body`'s reason): there is no stand-in fabric, so an
     unanswerable lookup defers the allocation instead of guessing a scope.
     """
     url = f"{settings.cabling_service_url}/fabric/internal"
@@ -139,9 +146,12 @@ async def fetch_fabric_id(device_id: str) -> uuid.UUID:
     if resp.status_code != 200:
         raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
     try:
-        return uuid.UUID(str(resp.json()["fabric_id"]))
-    except (ValueError, KeyError, TypeError) as exc:
-        raise TransientUpstreamError(f"{what}: unparseable answer") from exc
+        fabric_id = read_json_body(resp, expect=dict).get("fabric_id")
+        if not is_uuid_text(fabric_id):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        raise TransientUpstreamError(f"{what}: unparseable answer ({exc.reason})") from None
+    return uuid.UUID(fabric_id)
 
 
 class FabricResolver:

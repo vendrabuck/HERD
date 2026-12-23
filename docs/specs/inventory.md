@@ -1043,11 +1043,11 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   (`reservations.md`, RES-INTERNAL-8). Physical devices never gain visibility this way.
   Reservations is asked only when an instance device exists outside the caller's group
   visibility; a lookup that cannot be answered (no internal token, transport error,
-  non-200, misshapen body) grants nothing and logs `instance_device_grant_unavailable`.
+  non-200, a body that is not an object holding a list of UUID strings) grants nothing and logs `instance_device_grant_unavailable`.
   Every read gated by `_resolve_visible_device_ids`, `GET /device-groups/visible-devices`
   included, carries the grant (issue #1030). \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`, `_fetch_held_device_ids`); `services/inventory/app/routers/device_groups.py` (`get_visible_devices_endpoint`) \
-  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`)
+  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_unusable_held_devices_answer_grants_nothing`)
 - **INV-RED-1.** Every non-admin device and port read (list, batch, single device, port
   list, single port) replaces with `********` the value of each stored key treated as
   password-typed (INV-RED-4), keeping the key. Every answer that carries a stored
@@ -1388,22 +1388,25 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   cabling's by-port lookup (TOPO-CONNINT-2) for (device, current name) and answers 409
   `{"error": "port_cabled", "connection_count", "connection_ids"}` (the true count and
   the sorted, capped id sample), or 503 `Could not verify port is not cabled` when
-  cabling is unreachable, answers non-200, or answers a body missing or mistyping either
-  key. The port is untouched on both refusals. An unknown port is 404 without asking
+  cabling is unreachable, answers non-200, or answers a body that cannot be used:
+  `read_json_body` refuses it (not JSON, nested past the decoder's recursion limit, or
+  not an object), or it lacks or mistypes `connection_count` (a JSON integer at or above
+  0, never a boolean) or `connection_ids` (a list of UUID strings). The log carries the
+  fixed reason, never the body (issue #2032). The port is untouched on both refusals. An unknown port is 404 without asking
   cabling. There is no cascade and no force flag; the admin removes the cables first. \
   Enforced in: `services/inventory/app/services/port_service.py` (`delete_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`, `find_connections_naming_port`) \
-  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_delete_cabled_port_is_409_and_port_survives`, `test_delete_when_cabling_down_is_503_and_port_survives`, `test_delete_uncabled_port_is_204`, `test_delete_unknown_port_is_404_without_asking_cabling`, `test_cabled_port_is_409_port_cabled_with_true_count_and_sorted_ids`, `test_transport_failure_is_503`, `test_non_200_is_503`, `test_unparseable_body_is_503_never_uncabled`, `test_non_json_body_is_503`); `services/inventory/tests/test_ports.py` (`test_delete_port`, `test_delete_port_not_found`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_delete_cabled_port_is_409_and_port_survives`, `test_delete_when_cabling_down_is_503_and_port_survives`, `test_delete_uncabled_port_is_204`, `test_delete_unknown_port_is_404_without_asking_cabling`, `test_cabled_port_is_409_port_cabled_with_true_count_and_sorted_ids`, `test_transport_failure_is_503`, `test_non_200_is_503`, `test_unparseable_body_is_503_never_uncabled`, `test_non_json_body_is_503`); `services/inventory/tests/test_ports.py` (`test_delete_port`, `test_delete_port_not_found`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_port_delete_and_a_rename_answer_503_on_an_unusable_cabling_body`)
 - **INV-PORT-9.** Port names need not be unique on a device; nothing checks for a
   repeat. \
   Enforced in: `services/inventory/app/models/port.py` (`Port`) \
   Pinned by: none
 - **INV-PORT-10.** A port update that changes the name is refused exactly as INV-PORT-8
-  refuses a delete (409 `port_cabled` or 503, asked about the CURRENT name, the one
+  refuses a delete (409 `port_cabled` or 503, an unusable body included, asked about the CURRENT name, the one
   cables reference), and the name stays as it was. An update that repeats the current
   name or changes only `field_data` never asks cabling, so a cabled port stays editable.
   The guard runs after the `field_data` validation. \
   Enforced in: `services/inventory/app/services/port_service.py` (`update_port`); `services/inventory/app/services/port_cabling_guard.py` (`assert_port_uncabled`) \
-  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`)
+  Pinned by: `services/inventory/tests/test_port_cabling_guard.py` (`test_rename_cabled_port_is_409_and_name_unchanged`, `test_rename_when_cabling_down_is_503_and_name_unchanged`, `test_rename_uncabled_port_succeeds`, `test_update_that_is_not_a_rename_never_asks_cabling`); `tests/integration/test_port_cabling_guard.py` (`test_cabled_port_refuses_delete_and_rename_until_the_cable_is_removed`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_port_delete_and_a_rename_answer_503_on_an_unusable_cabling_body`)
 - **INV-PORT-11.** The ports section of the device page shows each port's
   `field_data` as `key: value` entries, and a value in clear only when the port's
   template defines that exact key as a field of a known type that is not `password`
@@ -2468,17 +2471,21 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
   Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabled_detail_ids_are_sorted_and_count_is_the_true_total`, `test_matrix`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_while_cabled`); `tests/integration/test_device_delete_guard.py` (`test_cabled_unreserved_device_blocks_delete_until_cables_removed`)
 - **INV-DEL-5.** The guard fails closed with 503 `Could not verify device is not in use`
   when reservations or cabling is unreachable or answers non-200, when no internal
-  token is configured, or when cabling's body lacks or mistypes `reservation_ids`,
-  `connection_count`, or `connection_ids`. \
+  token is configured, or when cabling's body cannot be used: `read_json_body` refuses it
+  (not JSON, nested past the decoder's recursion limit, or not an object), or it lacks or
+  mistypes `reservation_ids` or `connection_ids` (each a list of UUID strings) or
+  `connection_count` (a JSON integer at or above 0, never a boolean). The log carries the
+  fixed reason, never the body or an exception's text (issue #2032). \
   Enforced in: `services/inventory/app/services/device_delete_guard.py` (`assert_device_deletable`, `find_cabling_dependents_for_device`, `UNVERIFIABLE_DETAIL`) \
-  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabling_non_200_is_503`, `test_cabling_unparseable_body_is_503`, `test_missing_internal_token_is_503`, `test_old_cabling_build_without_new_keys_blocks_delete_with_503`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_reservation_upstream_unreachable_503`)
-- **INV-DEL-6.** A 200 from reservations whose body is not a JSON list of objects is
-  unverifiable like a non-200 answer: the delete answers the 503 of INV-DEL-5 and the
+  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_cabling_non_200_is_503`, `test_cabling_unparseable_body_is_503`, `test_missing_internal_token_is_503`, `test_old_cabling_build_without_new_keys_blocks_delete_with_503`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_reservation_upstream_unreachable_503`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_device_delete_answers_503_on_an_unusable_cabling_body`, `test_usable_empty_answers_let_the_writes_through`)
+- **INV-DEL-6.** A 200 from reservations whose body is not a JSON list of objects, each
+  with a UUID `id` and a string `status` (an entry whose status cannot be read is not
+  "not blocking", issue #2032), is unverifiable like a non-200 answer: the delete answers the 503 of INV-DEL-5 and the
   device is not deleted. The config-version restore, which asks the same lookup, answers
   503 `reservations service returned an unparseable body while checking active
   reservations`. \
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
-  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_reservations_unparseable_body_blocks_delete_with_503`); `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_unparseable_body_raises_503`)
+  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_reservations_unparseable_body_blocks_delete_with_503`); `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_unparseable_body_raises_503`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_device_delete_and_a_restore_answer_503_on_an_unusable_reservations_body`)
 - **INV-DEL-7.** With both answers empty the device is deleted (204). There is no force
   flag. A device already gone when the delete runs, after the guard passed, answers 404
   `Device not found`. \
@@ -2697,10 +2704,11 @@ the poller cannot honor.
   `MIN_POLL_INTERVAL_SECONDS` (30); a smaller value answers 422 on create and update. \
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`, `_validate_poll_interval`); `services/inventory/app/schemas/template.py` (`TemplateCreate`, `TemplateUpdate`) \
   Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_poll_interval_below_minimum_rejected_on_device`, `test_poll_interval_below_minimum_rejected_on_template`)
-- **INV-POLL-2.** The floor equals execution's default scheduler tick, and a unit test
-  fails when the two drift. \
+- **INV-POLL-2.** The floor equals execution's default scheduler tick and the shortest
+  interval execution takes from a registry row (OPS-POLL-2), and a unit test fails when
+  either drifts. \
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`) \
-  Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`)
+  Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`); `tests/unit/test_poll_floor_parity.py` (`test_executions_registry_floor_matches_inventorys_floor`)
 - **INV-POLL-3.** A device's resolved interval is its own value, else its template's,
   else none; the health-config route lists only devices with a resolved interval. \
   Enforced in: `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`) \

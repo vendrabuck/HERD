@@ -342,7 +342,11 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   caller's JWT and a 15 second timeout, so a template the caller cannot see, or beyond the
   first 500, is never offered; a transport error, any non-2xx, or an unreadable body raises
   `InventoryUnavailableError`, which carries the operation, the exception class, and the
-  status but never the upstream text. A template's count is the `/devices` answer's
+  status but never the upstream text. The template list is unreadable when `read_json_body`
+  refuses it (not JSON, nested past the decoder's recursion limit, or not an object), when
+  `items` is missing or not a list of objects with a UUID `id` and a string `name`, or
+  when a `vendor` or `model` is neither a string nor null; the log carries the fixed
+  reason (issue #2032). A template's count is the `/devices` answer's
   `total` only when that is a JSON integer at or above 0 (`is_page_total`, issue #1990);
   an absent one, a boolean, a string, a number with a fraction or an exponent, a
   negative number, or a body that is not a JSON object raises the same error (class
@@ -352,7 +356,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   the browser always sends one (AI-UI-21). The calls together have AI-GEN-21's
   deadline. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary`, `TEMPLATES_PAGE_SIZE`, `InventoryUnavailableError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`, `test_a_device_count_that_is_not_a_json_integer_at_or_above_zero_is_unavailable`, `test_a_device_count_at_or_above_zero_is_the_templates_count`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_503_when_a_device_count_is_not_a_count`)
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_inventory_summary_aggregates_counts`, `test_fetch_inventory_summary_forwards_bearer_header`, `test_fetch_inventory_summary_raises_on_templates_5xx`, `test_fetch_inventory_summary_raises_on_devices_5xx`, `test_fetch_inventory_summary_non_json_body_is_inventory_unavailable`, `test_a_device_count_that_is_not_a_json_integer_at_or_above_zero_is_unavailable`, `test_a_device_count_at_or_above_zero_is_the_templates_count`); `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_without_a_window_the_requests_are_exactly_todays`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_without_a_window_makes_todays_reads_and_echoes_no_window`, `test_generate_503_when_a_device_count_is_not_a_count`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_inventory_list_is_inventory_unavailable`, `test_generate_answers_its_pinned_503`)
 - **AI-GEN-4.** When no template has an available device, the route answers 409
   `No device templates with available devices that you can see. An administrator can add
   devices or give you access to a device group.` without calling the model; the text names
@@ -470,7 +474,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   the planner cannot know when the user will commit. Its cost is the other way: a window starting between
   the grace and the grace plus the margin is offered only `AVAILABLE` devices, never a
   `RESERVED` one that a quick commit could have booked. A device that is `OFFLINE` or
-  `MAINTENANCE` now, or has any other status, is never offered. The count is how many of those reservations'
+  `MAINTENANCE` now, or has any other status, is never offered; a `status` that is neither
+  a string nor null makes the answer unreadable like AI-GEN-3's (issue #2032). The count is how many of those reservations'
   `POST /availability` (RES-AVAIL-2) answers `free`, asked with the caller's JWT in
   requests of at most 200 ids (`AVAILABILITY_CHUNK`) carrying the window's two UTC
   instants and no `exclude_reservation_id`, so a device is counted only when a create
@@ -480,7 +485,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   (UTC).` A template of 300 devices costs two availability requests, so fifty such
   templates cost at most 100. The read as a whole has AI-GEN-21's deadline. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_inventory_summary_for_window`, `_free_devices_of_template`, `offered_for_window`, `plans_as_start_now`, `window_sentence`, `to_prompt_block`, `WINDOW_SCAN_LIMIT`, `WINDOW_STATUSES`, `START_NOW_STATUSES`, `START_NOW_REVIEW_MARGIN_SECONDS`); `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `AVAILABILITY_CHUNK`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`); `services/ai-orchestrator/app/config.py` (`Settings`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_the_grace_plus_the_review_margin`, `test_no_commit_within_the_margin_finds_an_offered_window_inside_the_grace`, `test_the_issues_sequence_no_longer_offers_the_reserved_device`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_offers_a_reserved_device_only_past_the_review_margin`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`)
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_the_grace_plus_the_review_margin`, `test_no_commit_within_the_margin_finds_an_offered_window_inside_the_grace`, `test_the_issues_sequence_no_longer_offers_the_reserved_device`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_offers_a_reserved_device_only_past_the_review_margin`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_inventory_list_is_inventory_unavailable`)
 - **AI-GEN-19.** Every `POST /availability` of AI-GEN-18 and AI-RESOLVE-16 fails closed:
   a transport error, a timeout, any non-2xx but a 400 or a 422 (a 401, 403, 404, 409, or
   429 included), a body that is not JSON, or a body that does not name every asked
@@ -1001,9 +1006,11 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
 - **AI-RESOLVE-3.** A transport error, a non-2xx, or an unreadable body during the
   candidate fetch, or the fetch passing AI-RESOLVE-17's deadline, answers 503
   `Could not read inventory; no topology was generated. Retry the request.`; it is not
-  repaired. \
+  repaired. The body is unreadable when `read_json_body` refuses it (not JSON, nested past
+  the decoder's recursion limit, or not an object) or when `items` is missing or not a
+  list of objects with a UUID `id` (issue #2032), so it is never read as no devices. \
   Enforced in: `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_available_devices`, `InventoryUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`_resolve_devices`, `INVENTORY_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_inventory_fails_during_candidate_fetch`); `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_available_devices_raises_on_5xx`, `test_fetch_available_devices_transport_error_is_inventory_unavailable`)
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_inventory_fails_during_candidate_fetch`); `services/ai-orchestrator/tests/test_inventory_client.py` (`test_fetch_available_devices_raises_on_5xx`, `test_fetch_available_devices_transport_error_is_inventory_unavailable`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_inventory_list_is_inventory_unavailable`)
 - **AI-RESOLVE-4.** Only edges whose two ends are device roles constrain the choice; an
   edge touching an element is ignored here, and no pathfind call is made when no
   device-to-device edge remains. \
@@ -2147,10 +2154,14 @@ a driver.
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_assemble_package_round_trip`)
 - **AI-RECIPE-8.** Each attempt is validated by execution
   `POST /internal/validate-package` with the internal token and a 120 second timeout; a
-  transport error or any non-200 answers 503 `Recipe validator is unreachable` and stores
-  no draft. The validator's checks are `device-configuration.md`. \
+  transport error, any non-200, or a report that cannot be used answers 503
+  `Recipe validator is unreachable` and stores no draft. A report is usable when it is a
+  JSON object `read_json_body` accepts with a boolean `valid`, whose `structural`,
+  `policy`, and `dry_run`, where given, are objects whose `errors` or `methods`, where
+  given, are lists (a null one is not), each method an object (issue #2032). The log carries the status, the exception class, or
+  the fixed reason, never execution's text. The validator's checks are `device-configuration.md`. \
   Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`validate_with_execution`, `RECIPE_VALIDATOR_UNREACHABLE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_validate_posts_with_internal_token`, `test_validate_unreachable_raises_503_pinned`, `test_validate_non_200_raises_503_pinned`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_validator_unreachable_maps_to_503`)
+  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_validate_posts_with_internal_token`, `test_validate_unreachable_raises_503_pinned`, `test_validate_non_200_raises_503_pinned`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_validator_unreachable_maps_to_503`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_report_is_the_validators_503`, `test_a_refused_validation_logs_the_status_only`, `test_a_report_with_null_or_absent_sections_is_used`)
 - **AI-RECIPE-9.** A failing report is flattened (structural and policy errors, failed
   dry-run methods) into the next attempt's correction, up to `AI_RECIPE_MAX_ATTEMPTS`
   attempts in all; the last draft is stored with `valid` true or false either way. \
@@ -2261,7 +2272,18 @@ preview (section 8.12), and the reservations sweep and Classify now route
   Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_internal_signals_include_all_structured_signals`, `test_internal_config_apply_jobs_never_include_config_contents`, `test_transcripts_included_when_flag_on`, `test_transcripts_omitted_when_flag_off`, `test_a_config_apply_job_line_names_its_device_never_its_id`, `test_the_job_lines_reuse_the_topology_reads`)
 - **AI-PURPOSE-7.** A signal fetch that fails with an HTTP error or a malformed body is
   logged and leaves only that signal out of the prompt and of `signals_used`; any other
-  exception fails the request. A device's config-apply job summary is malformed unless
+  exception fails the request. Every body is read through `read_json_body` (issue #2032),
+  so one that is not JSON, is nested past the decoder's recursion limit, or is not an
+  object is malformed. A topology's canvas is malformed too when `nodes` or `edges` is
+  neither null nor a list of objects, a node's `data` or `device` or an edge's `data` is
+  neither null nor an object, or a `layer` is neither null nor a string: the whole canvas
+  is then left out, and the devices the request lists still make the signal, without the
+  wiring line. A fork is malformed when `connections` or `versions` is neither null nor a
+  list of objects, or a `layer` is neither null nor a string. A device's or template's
+  name, template name, vendor, or model that is not a string is treated as missing. The
+  log line names the signal and `read_json_body`'s reason, `status <code>` for a non-2xx,
+  or the exception's class, never its text, which for a non-2xx holds the internal URL and
+  the record's id. A device's config-apply job summary is malformed unless
   it is a JSON object whose `count` is a JSON integer at or above 0 (`is_page_total`,
   issue #1990) and whose `names` is an array of strings, null, or absent (no names), so
   a boolean, a string, a number with a fraction or an exponent, a negative, null, or
@@ -2273,8 +2295,8 @@ preview (section 8.12), and the reservations sweep and Classify now route
   own refusal, before any request, of a canvas or listed id that is not a UUID or of
   more than 500 ids (a `ValueError`) leaves the devices signal out the same way, and
   the preview answers with the rest. \
-  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_dropped`, `_TOLERATED_FETCH_ERRORS`, `_fetch_apply_jobs_summary_internal`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_a_canvas_the_batch_read_refuses_still_previews_without_the_topology`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`)
+  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_dropped`, `_TOLERATED_FETCH_ERRORS`, `_failure_reason`, `_fetch_apply_jobs_summary_internal`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_a_canvas_the_batch_read_refuses_still_previews_without_the_topology`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_topology_leaves_only_the_canvas_out`, `test_an_unusable_template_leaves_only_its_signal_out`, `test_an_unusable_device_leaves_only_the_topology_out`, `test_an_unusable_fork_leaves_only_the_fork_out`, `test_a_record_field_that_is_not_text_never_reaches_the_prompt`, `test_a_refused_signal_read_logs_its_status_and_no_url`, `test_the_preview_route_answers_200_without_the_signal`)
 - **AI-PURPOSE-8.** Per-device and per-template fetches run at most 8 at a time and keep
   input order. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_bounded_map`, `FANOUT_CONCURRENCY`) \

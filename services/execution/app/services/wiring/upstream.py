@@ -28,6 +28,12 @@ import copy
 import uuid
 
 import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 from app.services.protected_ports import ProtectedPorts
@@ -188,6 +194,23 @@ def _client_ctx(client):
     return _AsyncNullCtx(client)
 
 
+def _malformed(what: str, reason: str) -> str:
+    """The text of a TransientUpstreamError for a body a read cannot use: `reason` is
+    `read_json_body`'s fixed code, never anything the peer sent (issue #2032)."""
+    return f"{what}: upstream answered with a malformed body ({reason})"
+
+
+def _object_body(resp, *, what: str) -> dict:
+    """The JSON object a peer's 200 holds, read through `read_json_body`; any other body
+    raises TransientUpstreamError (`_malformed`), so the message NAKs or the retry tick
+    leaves its rows for a later one: a body that cannot be read says nothing about the
+    record, so it is never read as absent or as empty (issue #2032)."""
+    try:
+        return read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable as exc:
+        raise TransientUpstreamError(_malformed(what, exc.reason)) from None
+
+
 def _inventory_record_or_none(resp, *, what: str) -> dict | None:
     """Judge inventory's answer to a device or template read (issue #1203).
 
@@ -195,9 +218,10 @@ def _inventory_record_or_none(resp, *, what: str) -> dict | None:
     the ONLY answer that means "not in inventory". Every other status raises
     TransientUpstreamError with the same "<what>: upstream <status>" text
     get_internal uses for a 5xx (internal_record_found), and a 200 whose body is not a JSON object
-    (`null`, a list, unparseable text) raises it with "<what>: upstream answered
-    with a malformed body", the rule execution_service._fetch_inventory_internal
-    applies to the same routes. A None here makes the wiring layers pin the
+    (`null`, a list, unparseable or too deeply nested text) raises it with "<what>:
+    upstream answered with a malformed body (<reason>)", the rule
+    execution_service._fetch_inventory_internal applies to the same routes. A None
+    here makes the wiring layers pin the
     switch's rows as unresolvable with no attempt counted, so a 401 or 403 (an
     INTERNAL_API_TOKEN rotation) or any other answer about an existing switch
     must NAK and be driven again once inventory answers, never pin.
@@ -206,13 +230,7 @@ def _inventory_record_or_none(resp, *, what: str) -> dict | None:
     """
     if not internal_record_found(resp, what=what):
         return None
-    try:
-        body = resp.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, dict):
-        raise TransientUpstreamError(f"{what}: upstream answered with a malformed body")
-    return body
+    return _object_body(resp, what=what)
 
 
 async def _fetch_device(device_id: str, client=None) -> dict | None:
@@ -269,7 +287,7 @@ def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
     `hypervisor_id` (each a string or null). `template_found` false returns None (the
     template is gone); true returns the body. Every other answer raises
     TransientUpstreamError: "<what>: upstream <status>" for any status but 200, and
-    "<what>: upstream answered with a malformed body" for any other 200.
+    "<what>: upstream answered with a malformed body (<reason>)" for any other 200.
 
     A 404 is one of those other answers, whatever its body. The hold route says a
     template is gone only inside its 200 body and never answers 404, so a 404 comes
@@ -281,13 +299,9 @@ def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
     """
     if resp.status_code != 200:
         raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
-    try:
-        body = resp.json()
-    except ValueError:
-        body = None
+    body = _object_body(resp, what=what)
     readable = (
-        isinstance(body, dict)
-        and isinstance(body.get("template_found"), bool)
+        isinstance(body.get("template_found"), bool)
         and isinstance(body.get("hypervisor_found"), bool)
         and all(
             key in body and (body[key] is None or isinstance(body[key], str))
@@ -295,7 +309,7 @@ def _recipe_hold_or_none(resp, *, what: str) -> dict | None:
         )
     )
     if not readable:
-        raise TransientUpstreamError(f"{what}: upstream answered with a malformed body")
+        raise TransientUpstreamError(_malformed(what, WRONG_FIELD))
     return body if body["template_found"] else None
 
 
@@ -346,7 +360,9 @@ async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
     version stored nested past its bound), which every caller records as
     `l3_switch_unconfigured`. Any other non-200 below 500 (no versions, unknown
     device) returns None, which the caller treats as "no routes to provision" (or
-    `l3_switch_unconfigured` on the intent gate).
+    `l3_switch_unconfigured` on the intent gate). A 200 whose body is not a JSON object
+    with an object `config` is neither, and raises TransientUpstreamError (issue #2032):
+    read as no routes, it would leave the switch's routes out with the version stamped.
 
     When `client` is provided it is reused (per-event connection pooling, issue
     #137); when None a fresh client is opened for this one call as before.
@@ -367,7 +383,12 @@ async def _fetch_latest_config(device_id: str, client=None) -> dict | None:
             )
         if resp.status_code != 200:
             return None
-        return resp.json()
+        version = _object_body(resp, what=f"fetch latest config for device {device_id}")
+        if not isinstance(version.get("config"), dict):
+            raise TransientUpstreamError(
+                _malformed(f"fetch latest config for device {device_id}", WRONG_FIELD)
+            )
+        return version
 
 
 async def _fetch_hypervisor(hypervisor_id: str, client=None) -> dict | None:
@@ -377,7 +398,8 @@ async def _fetch_hypervisor(hypervisor_id: str, client=None) -> dict | None:
     #1216 on a 401 or 403 (_raise_if_token_refused), so the message NAKs and
     retries; any other non-200 below 500 (a genuine 404) returns None, which the
     create flow treats as a permanent config error and teardown as
-    `recipe_config_missing`.
+    `recipe_config_missing`. A 200 whose body is not a JSON object raises
+    TransientUpstreamError too (issue #2032).
     """
     url = f"{settings.inventory_service_url}/hypervisors/{hypervisor_id}/internal"
     async with _client_ctx(client) as c:
@@ -391,7 +413,7 @@ async def _fetch_hypervisor(hypervisor_id: str, client=None) -> dict | None:
         _raise_if_token_refused(resp, what=f"fetch hypervisor {hypervisor_id}")
         if resp.status_code != 200:
             return None
-        return resp.json()
+        return _object_body(resp, what=f"fetch hypervisor {hypervisor_id}")
 
 
 async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
@@ -403,7 +425,9 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
     service answers for a wrong internal token (_raise_if_token_refused), so the
     message NAKs and retries; any other non-200 below 500 (a genuine 404)
     returns None (a permanent config error to the create flow,
-    `recipe_config_missing` to teardown).
+    `recipe_config_missing` to teardown). A 200 whose body is not a JSON object with an
+    object `data` whose values are all strings raises TransientUpstreamError too (issue
+    #2032); only an empty `data` object is "no keys".
     """
     url = f"{settings.secrets_service_url}/internal/secrets/{secret_id}/value"
     async with _client_ctx(client) as c:
@@ -417,8 +441,10 @@ async def _fetch_secret_value(secret_id: str, client=None) -> dict | None:
         _raise_if_token_refused(resp, what=f"fetch secret {secret_id}")
         if resp.status_code != 200:
             return None
-        data = resp.json()
-        return data.get("data", {}) if isinstance(data, dict) else {}
+        data = _object_body(resp, what=f"fetch secret {secret_id}").get("data")
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            raise TransientUpstreamError(_malformed(f"fetch secret {secret_id}", WRONG_FIELD))
+        return data
 
 
 class ProtectedPortsUnavailable(TransientUpstreamError):
@@ -442,12 +468,11 @@ def _protected_ports_body(resp, asked: list[str], *, what: str) -> dict[str, fro
     if resp.status_code != 200:
         raise ProtectedPortsUnavailable(f"{what}: upstream {resp.status_code}")
     try:
-        body = resp.json()
-    except ValueError:
-        body = None
-    devices = body.get("devices") if isinstance(body, dict) else None
+        devices = read_json_body(resp, expect=dict).get("devices")
+    except UpstreamBodyUnusable as exc:
+        raise ProtectedPortsUnavailable(_malformed(what, exc.reason)) from None
     answer: dict[str, frozenset[str]] = {}
-    malformed = ProtectedPortsUnavailable(f"{what}: upstream answered with a malformed body")
+    malformed = ProtectedPortsUnavailable(_malformed(what, WRONG_FIELD))
     if not isinstance(devices, list):
         raise malformed
     for entry in devices:
@@ -529,6 +554,47 @@ class ForkIntent(list):
         self.l3_routes: dict[str, list[dict]] = l3_routes or {}
 
 
+def _fork_intent(body: dict, *, what: str) -> ForkIntent:
+    """The ForkIntent of cabling's fork answer, or TransientUpstreamError (issue #2032).
+
+    `connections` must be a list of objects; each one's `layer` a string, null, or
+    absent; each L1 one's `device_a_id` and `device_b_id` a UUID and its `port_a` and
+    `port_b` a string. `l3_routes` must be null, absent, or a list of objects with a UUID
+    `device_id` and a string `destination` and `interface`. Anything else is not
+    readable intent: a hop or a route left out for its shape would be released from live
+    wiring, so nothing is kept of such an answer.
+    """
+    connections, raw_routes = body.get("connections"), body.get("l3_routes")
+    if not isinstance(connections, list) or not all(_usable_hop(c) for c in connections):
+        raise TransientUpstreamError(_malformed(what, WRONG_FIELD))
+    if raw_routes is None:
+        raw_routes = []
+    if not isinstance(raw_routes, list) or not all(_usable_route(r) for r in raw_routes):
+        raise TransientUpstreamError(_malformed(what, WRONG_FIELD))
+    l3_routes: dict[str, list[dict]] = {}
+    for route in raw_routes:
+        l3_routes.setdefault(route["device_id"], []).append(route)
+    return ForkIntent([c for c in connections if (c.get("layer") or "L1") == "L1"], l3_routes)
+
+
+def _usable_hop(row: object) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("layer"), str | None):
+        return False
+    if (row.get("layer") or "L1") != "L1":
+        return True  # never used: only L1 rows are hops
+    return all(is_uuid_text(row.get(key)) for key in ("device_a_id", "device_b_id")) and all(
+        isinstance(row.get(key), str) for key in ("port_a", "port_b")
+    )
+
+
+def _usable_route(row: object) -> bool:
+    return (
+        isinstance(row, dict)
+        and is_uuid_text(row.get("device_id"))
+        and all(isinstance(row.get(key), str) for key in ("destination", "interface"))
+    )
+
+
 async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIntent:
     """Fetch a reservation fork's full intended L1 wiring, plus its resolved L3
     routing intent, from cabling (ADR 0007; L3 intent added ADR 0014 phase 3,
@@ -544,8 +610,9 @@ async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIn
     the L1/L2/L3 full reconciles converge live wiring toward, so misreading an auth
     or shape error as "empty" would tear down a live reservation's entire wiring and
     then stamp the version so nothing re-applies it. Unreadable intent must defer
-    convergence (ADR 0007), never destroy state. The switch device and template reads
-    (_fetch_device, _fetch_template) follow the same 404-only rule since issue #1203,
+    convergence (ADR 0007), never destroy state. For the same reason a 200 whose body is
+    not the shape `_fork_intent` requires raises it (issue #2032). The switch device and
+    template reads (_fetch_device, _fetch_template) follow the same 404-only rule since issue #1203,
     because their None pins every pair on the switch; the other sibling _fetch_*
     helpers above (_fetch_latest_config, _fetch_hypervisor, _fetch_secret_value)
     keep the non-200-means-absent reading, which only degrades one connection, except
@@ -573,15 +640,8 @@ async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIn
                 f"fetch fork wiring for reservation {reservation_id}: "
                 f"unexpected status {resp.status_code}"
             )
-        data = resp.json()
-        connections = data.get("connections", []) if isinstance(data, dict) else []
-        wires = [c for c in connections if (c.get("layer") or "L1") == "L1"]
-        l3_routes: dict[str, list[dict]] = {}
-        raw_routes = data.get("l3_routes") or [] if isinstance(data, dict) else []
-        for route in raw_routes:
-            device_id = str(route.get("device_id"))
-            l3_routes.setdefault(device_id, []).append(route)
-        return ForkIntent(wires, l3_routes)
+        what = f"fetch fork wiring for reservation {reservation_id}"
+        return _fork_intent(_object_body(resp, what=what), what=what)
 
 
 class UpstreamReader:
