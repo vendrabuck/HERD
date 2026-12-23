@@ -1,0 +1,283 @@
+"""Playwright e2e: no write and no booking the editor makes acts on a version that is only
+on screen to be read (issues #2241 and #2242; TOPO-UI-41, TOPO-UIFORK-14).
+
+- Reserve during a preview: version 1 holds devices A and B, the stored canvas A alone.
+  While version 1 is on screen, Reserve Topology still counts one device, says why it is
+  not available, and pressing it opens no dialog and sends no booking. After Exit the same
+  button books device A, read back through the API.
+- A Save refused under a preview: the Save is held in the browser, version 1 is put on
+  screen, another person's save is made through the API, and the held Save goes on and is
+  refused (409 `topology_changed`). The dialog stands over the person's own canvas, and
+  Overwrite stores that one: the topology read back by the API holds their nodes, not
+  version 1's.
+- Restore then Commit in live edit: the restore's inventory read is held in the browser.
+  Until it answers no Commit is offered, and no fork save, draft, or device change is
+  sent; then a Commit sends the restored canvas.
+
+Every step waits on its own request or answer, and every effect is read back through the
+API. The tests create what they need through the API (`editor_lab.py`) and take it down
+with its checked helpers.
+"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import expect
+
+from .conftest import HOST_BASE_URL, pw_login, pw_token
+from .editor_checks import wait_canvas_ready
+from .editor_lab import Cleanup, Lab, StackApi, device_node
+
+pytestmark = pytest.mark.timeout(240)
+
+WAIT_MS = 30_000
+BATCH_ROUTE = re.compile(r".*/api/inventory/devices/batch$")
+
+
+@pytest.fixture
+def lab(pw_page):
+    """Sign in, then two fresh palette devices, torn down after the test."""
+    pw_login(pw_page)
+    token = pw_token(pw_page)
+    assert token, "no access token in localStorage after the sign-in"
+    lab = Lab(StackApi(token), "versionview")
+    try:
+        yield lab.build(cables=0)
+    finally:
+        lab.teardown()
+
+
+@pytest.fixture
+def cleanup(lab):
+    """Reservations and topologies, removed before the lab's devices are."""
+    cleanup = Cleanup(lab.api)
+    try:
+        yield cleanup
+    finally:
+        cleanup.close()
+
+
+def _save_through_api(api: StackApi, topology_id: str, canvas: dict) -> dict:
+    revision = api.call("GET", f"/cabling/topologies/{topology_id}").json()["revision"]
+    return api.call(
+        "PUT",
+        f"/cabling/topologies/{topology_id}",
+        json={"canvas_data": canvas, "expected_revision": revision},
+    ).json()
+
+
+def _node_ids(canvas: dict) -> list[str]:
+    return [node["id"] for node in canvas["nodes"]]
+
+
+def _version_row(page, number: int):
+    return page.locator("aside div.px-4").filter(has=page.get_by_text(f"v{number}", exact=True))
+
+
+def _view_version_1(page) -> None:
+    """Open History and put version 1 of the topology on screen."""
+    page.get_by_role("button", name="History", exact=True).click()
+    _version_row(page, 1).get_by_role("button", name="View", exact=True).click()
+    expect(page.get_by_role("button", name="Exit preview (v1)", exact=True)).to_be_visible(
+        timeout=WAIT_MS
+    )
+
+
+def _release(held: list) -> None:
+    while held:
+        try:
+            held.pop().continue_()
+        except PlaywrightError:
+            # The page already gave the request up, or is gone.
+            pass
+
+
+def test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas(
+    pw_page, lab, cleanup
+):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"),
+        {
+            "nodes": [device_node("n-a", lab.a, 0, 0), device_node("n-b", lab.b, 400, 0)],
+            "edges": [],
+        },
+    )
+    _save_through_api(
+        lab.api, topology_id, {"nodes": [device_node("n-a", lab.a, 0, 0)], "edges": []}
+    )
+    bookings: list[str] = []
+    page.on(
+        "request",
+        lambda r: (
+            bookings.append(r.url)
+            if r.method == "POST" and r.url.rstrip("/").endswith("/api/reservations")
+            else None
+        ),
+    )
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+    wait_canvas_ready(page)
+    reserve = page.get_by_role("button", name="Reserve Topology (1 device)", exact=True)
+    expect(reserve).to_be_enabled(timeout=WAIT_MS)
+
+    _view_version_1(page)
+    expect(page.locator(".react-flow__node")).to_have_count(2, timeout=WAIT_MS)
+    reason = "Not available while you view v1. Exit the preview first, or restore v1."
+    for name in ("Reserve Topology (1 device)", "Save", "Save as Template"):
+        control = page.get_by_role("button", name=name, exact=True)
+        expect(control).to_have_attribute("aria-disabled", "true")
+        expect(control).to_have_accessible_description(reason)
+    # From the keyboard: the control keeps its place in the tab order, and does nothing.
+    reserve.focus()
+    page.keyboard.press("Enter")
+    expect(reserve).to_be_focused()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+
+    page.get_by_role("button", name="Exit preview (v1)", exact=True).click()
+    expect(page.locator(".react-flow__node")).to_have_count(1, timeout=WAIT_MS)
+    assert bookings == []
+    reserve.click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog.get_by_text("1 device selected", exact=True)).to_be_visible(timeout=WAIT_MS)
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url.rstrip("/").endswith("/api/reservations"),
+        timeout=WAIT_MS,
+    ) as created:
+        dialog.get_by_role("button", name="Create", exact=True).click()
+    assert created.value.status in (200, 201), created.value.text()
+    reservation_id = created.value.json()["id"]
+    cleanup.reservation_ids.append(reservation_id)
+    booked = lab.api.call("GET", f"/reservations/{reservation_id}").json()
+    assert booked["device_ids"] == [lab.a.id], booked
+
+
+def test_an_overwrite_after_a_save_refused_under_a_preview_stores_the_persons_canvas(
+    pw_page, lab, cleanup
+):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"), {"nodes": [device_node("n-v1", lab.b, 0, 0)], "edges": []}
+    )
+    _save_through_api(
+        lab.api, topology_id, {"nodes": [device_node("n-own", lab.a, 0, 0)], "edges": []}
+    )
+    save_route = re.compile(rf".*/api/cabling/topologies/{topology_id}$")
+    held: list = []
+
+    def hold_the_first_put(route) -> None:
+        if route.request.method == "PUT" and not held:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+    wait_canvas_ready(page)
+    own = page.locator('[data-id="n-own"]')
+    old = page.locator('[data-id="n-v1"]')
+    expect(own).to_be_visible(timeout=WAIT_MS)
+    page.route(save_route, hold_the_first_put)
+    try:
+        with page.expect_request(
+            lambda r: r.method == "PUT" and save_route.match(r.url) is not None, timeout=WAIT_MS
+        ):
+            page.get_by_role("button", name="Save", exact=True).click()
+        _view_version_1(page)
+        expect(old).to_be_visible(timeout=WAIT_MS)
+        theirs = _save_through_api(
+            lab.api, topology_id, {"nodes": [device_node("n-theirs", lab.b, 50, 50)], "edges": []}
+        )
+        with page.expect_response(
+            lambda r: r.request.method == "PUT" and save_route.match(r.url) is not None,
+            timeout=WAIT_MS,
+        ) as refused:
+            _release(held)
+        assert refused.value.status == 409, refused.value.text()
+        page.unroute(save_route)
+    finally:
+        _release(held)
+
+    # The dialog stands over the canvas it speaks of.
+    dialog = page.locator("dialog[open]")
+    expect(dialog).to_have_accessible_name("Topology changed", timeout=WAIT_MS)
+    expect(page.get_by_text("Exit preview (v1)", exact=True)).to_have_count(0)
+    expect(own).to_be_visible()
+    expect(old).to_have_count(0)
+    with page.expect_response(
+        lambda r: r.request.method == "PUT" and save_route.match(r.url) is not None,
+        timeout=WAIT_MS,
+    ) as overwritten:
+        dialog.get_by_role("button", name="Overwrite", exact=True).click()
+    assert overwritten.value.status == 200, overwritten.value.text()
+    assert overwritten.value.request.post_data_json["expected_revision"] == theirs["revision"]
+    stored = lab.api.call("GET", f"/cabling/topologies/{topology_id}").json()["canvas_data"]
+    assert _node_ids(stored) == ["n-own"], stored
+    assert "isPreview" not in stored["nodes"][0]["data"], stored
+
+
+def test_a_restore_offers_no_commit_until_its_canvas_is_loaded(pw_page, lab, cleanup):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"), {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}
+    )
+    rid = cleanup.reservation([lab.a.id], topology_id, lab.name("res"))
+    assert lab.wait_active(rid) == "ACTIVE"
+    committed = lab.api.call(
+        "POST",
+        f"/reservations/{rid}/fork/save",
+        json={"canvas_data": {"nodes": [device_node("n-old", lab.a, 300, 300)], "edges": []}},
+    ).json()
+    old_version = committed["version_number"]
+    lab.api.call(
+        "PUT",
+        f"/reservations/{rid}/fork/canvas",
+        json={"canvas_data": {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}},
+    )
+
+    writes: list[str] = []
+
+    def note_write(request) -> None:
+        if f"/api/reservations/{rid}" in request.url and request.method in ("PUT", "POST", "PATCH"):
+            writes.append(f"{request.method} {request.url.split(rid)[1]}")
+
+    page.on("request", note_write)
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}")
+    wait_canvas_ready(page)
+    commit = page.get_by_role("button", name="Commit to reservation", exact=True)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    page.get_by_role("button", name="History", exact=True).click()
+    row = _version_row(page, old_version)
+    row.get_by_role("button", name="Preview", exact=True).click()
+    expect(page.locator('[data-id="n-old"]')).to_be_visible(timeout=WAIT_MS)
+
+    held: list = []
+    # A lambda, not `held.append`: Playwright sets an attribute on the handler.
+    page.route(BATCH_ROUTE, lambda route: held.append(route))
+    try:
+        row.get_by_role("button", name="Restore", exact=True).click()
+        with page.expect_request(BATCH_ROUTE, timeout=WAIT_MS):
+            page.locator("dialog[open]").get_by_role("button", name="Restore", exact=True).click()
+        # The restore is stored, and its canvas is still loading.
+        expect(commit).to_have_count(0)
+        restore_path = [w for w in writes if w.endswith("/restore")]
+        assert len(restore_path) == 1 and writes == restore_path, writes
+        page.unroute(BATCH_ROUTE)
+    finally:
+        _release(held)
+
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    assert writes == restore_path, writes
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url.endswith(f"/reservations/{rid}/fork/save"),
+        timeout=WAIT_MS,
+    ) as saved:
+        commit.click()
+    assert saved.value.status == 200, saved.value.text()
+    assert _node_ids(saved.value.request.post_data_json["canvas_data"]) == ["n-old"]
+    # The button reads its own label again once the whole commit has ended.
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    stored = lab.api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"]
+    assert _node_ids(stored) == ["n-old"], stored
+    assert lab.api.call("GET", f"/reservations/{rid}").json()["device_ids"] == [lab.a.id]
