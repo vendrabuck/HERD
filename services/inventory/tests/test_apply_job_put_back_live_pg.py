@@ -782,8 +782,8 @@ async def test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_cras
 
 async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab):
     """A trigger refuses the earlier apply's own claim UPDATE, which aborts that
-    transaction. The apply stays `pending`, so the later one is not sent before it, and
-    another device's job of the same batch is."""
+    transaction. The crash write leaves the apply `pending`, so the later one is not sent
+    before it, and another device's job of the same batch is."""
     earlier = await lab.job(due=timedelta(seconds=-50))
     later = await lab.job(due=timedelta(seconds=-40))
     await lab.add_device()
@@ -799,7 +799,8 @@ async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab)
         await s.execute(
             text(
                 "CREATE TRIGGER refuse BEFORE UPDATE ON device_config_apply_jobs "
-                f"FOR EACH ROW WHEN (OLD.id = '{earlier}') EXECUTE FUNCTION refuse()"
+                f"FOR EACH ROW WHEN (OLD.id = '{earlier}' AND NEW.status = 'running') "
+                "EXECUTE FUNCTION refuse()"
             )
         )
         await s.commit()
