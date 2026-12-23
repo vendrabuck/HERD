@@ -382,7 +382,7 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     ["a route removed", withNodes([saved.nodes[0], l3NodeAt([r1]), el])],
     ["a route edited", withNodes([saved.nodes[0], l3NodeAt([r1, { ...r2, next_hop: "10.9.0.2" }]), el])],
     ["the same route added twice", withNodes([saved.nodes[0], l3NodeAt([r1, r2, r2]), el])],
-    ["an AI proposal node kept (Modify clears its flag)", withNodes([...saved.nodes, withData(node("p"), { isProposal: true })])],
+    ["an AI proposal's node made ordinary by Modify", withNodes([...saved.nodes, withData(node("p"), { isProposal: false })])],
   ])("%s: unsaved", (_label, after) => {
     expect(canvasHasUnsavedEdits(saved, after)).toBe(true);
   });
@@ -402,17 +402,31 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     expect(canvasHasUnsavedEdits(malformed, malformed)).toBe(false);
   });
 
-  it("an AI proposal flag cleared on a node or a line that is already stored is unsaved", () => {
+  it("an AI proposal under review is not an edit, stored or on screen, until Modify makes its items ordinary (issue #2228)", () => {
     const ghost = withData(node("p"), { isProposal: true });
     const ghostLine = withData(edge("e9", "a", "p", "", ""), { isProposal: true });
     const storedWithGhosts: CanvasData = { nodes: [...saved.nodes, ghost], edges: [...saved.edges, ghostLine], selectedEdgeLayer: "L2" };
-    expect(canvasHasUnsavedEdits(storedWithGhosts, storedWithGhosts)).toBe(false);
-    expect(
-      canvasHasUnsavedEdits(storedWithGhosts, { ...storedWithGhosts, nodes: [...saved.nodes, withData(ghost, { isProposal: false })] }),
-    ).toBe(true);
-    expect(
-      canvasHasUnsavedEdits(storedWithGhosts, { ...storedWithGhosts, edges: [...saved.edges, withData(ghostLine, { isProposal: false })] }),
-    ).toBe(true);
+    expect(canvasHasUnsavedEdits(saved, storedWithGhosts)).toBe(false);
+    expect(canvasHasUnsavedEdits(storedWithGhosts, saved)).toBe(false);
+    expect(canvasHasChanges(saved, storedWithGhosts)).toBe(false);
+    expect(canvasHasChanges(storedWithGhosts, saved)).toBe(false);
+    const modified: CanvasData = {
+      ...storedWithGhosts,
+      nodes: [...saved.nodes, withData(ghost, { isProposal: false })],
+      edges: [...saved.edges, withData(ghostLine, { isProposal: false })],
+    };
+    expect(canvasHasUnsavedEdits(storedWithGhosts, modified)).toBe(true);
+    expect(canvasHasChanges(storedWithGhosts, modified)).toBe(true);
+  });
+
+  it("a stored proposed device the reservation holds is the ordinary device on the other side (issue #2228)", () => {
+    const booked = node("p");
+    const drawn = edge("e9", "a", "p", "", "");
+    const before: CanvasData = { nodes: [...saved.nodes, withData(booked, { isProposal: true })], edges: [...saved.edges, drawn], selectedEdgeLayer: "L2" };
+    const after: CanvasData = { nodes: [...saved.nodes, booked], edges: [...saved.edges, drawn], selectedEdgeLayer: "L2" };
+    const held = [(booked.data as { device: { id: string } }).device.id];
+    expect(diffForkCanvases(before, after, held)).toEqual(diffForkCanvases(after, after));
+    expect(diffForkCanvases(before, after).addedNodes).toEqual([booked]);
   });
 
   // What is not an edit: view state, what the load writes, what the editor

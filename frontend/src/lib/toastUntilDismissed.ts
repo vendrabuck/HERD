@@ -9,9 +9,14 @@ import { DismissibleToastText } from "@/components/ui/DismissibleToastText";
  * Infinity`); its Dismiss button closes it (`toast.dismiss` with its id), the
  * pattern of the fork save toast. It stays an error toast, so the toaster
  * shows the error icon and reads the text out in its polite status region.
- * `className` goes to the toast's box. Returns the toast's id.
+ * `className` goes to the toast's box. With `id`, a later call under the same
+ * id replaces the earlier toast instead of stacking another. Returns the
+ * toast's id.
  */
-export function toastErrorUntilDismissed(text: string, options: { className?: string } = {}): string {
+export function toastErrorUntilDismissed(
+  text: string,
+  options: { className?: string; id?: string } = {},
+): string {
   return toast.error(
     (t) => createElement(DismissibleToastText, { text, onDismiss: () => toast.dismiss(t.id) }),
     { ...options, duration: Infinity },

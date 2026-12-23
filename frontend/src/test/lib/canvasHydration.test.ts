@@ -117,6 +117,52 @@ describe("hydrateAndLoadCanvas", () => {
     expect(loadCanvas.mock.calls[0][0]).toStrictEqual(withoutView);
   });
 
+  // Issue #2228: a row saved while a proposal was under review can hold its items.
+  it.each(["hydrated", "rejected"])(
+    "leaves a stored proposal's items and every line on them out, and asks inventory for none of them (batch %s)",
+    async (batch) => {
+      const node = (id: string, isProposal?: boolean) => ({
+        id,
+        type: "deviceNode",
+        position: { x: 0, y: 0 },
+        data: { device: { id: `dev-${id}` }, ...(isProposal ? { isProposal } : {}) },
+      });
+      const stored = {
+        nodes: [node("own"), node("ai", true)],
+        edges: [
+          { id: "drawn", source: "own", target: "ai", data: { layer: "L1" } },
+          { id: "loop", source: "own", target: "own", data: { layer: "L1" } },
+        ],
+        selectedEdgeLayer: "L3",
+      } as unknown as CanvasData;
+      hydrateCanvasNodesMock.mockImplementation((c: CanvasData) =>
+        batch === "hydrated" ? Promise.resolve(c) : Promise.reject(new Error("boom")),
+      );
+      const loadCanvas = vi.fn();
+      await hydrateAndLoadCanvas(stored, loadCanvas);
+      const kept = { nodes: [stored.nodes[0]], edges: [stored.edges[1]], selectedEdgeLayer: "L3" };
+      expect(hydrateCanvasNodesMock).toHaveBeenCalledWith(kept);
+      expect(loadCanvas.mock.calls).toEqual([[kept]]);
+    },
+  );
+
+  it("loads a marked device the reservation holds as an ordinary one, with the line drawn to it (issue #2228)", async () => {
+    const node = (id: string, data = {}) => ({
+      id,
+      type: "deviceNode",
+      position: { x: 0, y: 0 },
+      data: { device: { id: `dev-${id}` }, ...data },
+    });
+    const drawn = { id: "drawn", source: "own", target: "ai", data: { layer: "L1" } };
+    const stored = { nodes: [node("own"), node("ai", { isProposal: true })], edges: [drawn] } as unknown as CanvasData;
+    hydrateCanvasNodesMock.mockImplementation((c: CanvasData) => Promise.resolve(c));
+    const loadCanvas = vi.fn();
+    await hydrateAndLoadCanvas(stored, loadCanvas, ["dev-own", "dev-ai"]);
+    expect(loadCanvas.mock.calls).toEqual([
+      [{ nodes: [node("own"), node("ai", { isProposal: false })], edges: [drawn] }],
+    ]);
+  });
+
   it("never throws even when hydration rejects", async () => {
     hydrateCanvasNodesMock.mockRejectedValue(new Error("network down"));
 
