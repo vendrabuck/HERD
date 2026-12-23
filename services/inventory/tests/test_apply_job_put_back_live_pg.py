@@ -31,7 +31,9 @@ dry run sends none, so it has no turn. Its space:
     answered, failed, cancelled while it waits, its scheduler dead during the check) when
     all are due in one tick, and a part of the pairs a tick apart and at one instant;
   - a later apply that a second scheduler tries while the first still checks the earlier
-    one, or while a claim the stale sweep took back is still out in its execute call.
+    one, or while a claim the stale sweep took back is still out in its execute call, or
+    after a claim that the database refused with a statement error;
+  - the places of a tick: applies that cannot go yet take none from another device's job.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
 its own, created and committed for the test and dropped after, whose tables are built from
@@ -778,6 +780,43 @@ async def test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_cras
     assert lab.executed == [earlier, later]
 
 
+async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab):
+    """A trigger refuses the earlier apply's own claim UPDATE, which aborts that
+    transaction. The apply stays `pending`, so the later one is not sent before it, and
+    another device's job of the same batch is."""
+    earlier = await lab.job(due=timedelta(seconds=-50))
+    later = await lab.job(due=timedelta(seconds=-40))
+    await lab.add_device()
+    other = await lab.job()
+    lab.answer = True
+    async with lab.sf() as s:
+        await s.execute(
+            text(
+                "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$"
+            )
+        )
+        await s.execute(
+            text(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON device_config_apply_jobs "
+                f"FOR EACH ROW WHEN (OLD.id = '{earlier}') EXECUTE FUNCTION refuse()"
+            )
+        )
+        await s.commit()
+
+    await apply_scheduler._fire_jobs(lab.sf, [earlier, later, other], client=None)
+    waits = [await lab.row(job_id) for job_id in (earlier, later)]
+    assert [(j.status, j.claimed_at, j.error) for j in waits] == [("pending", None, None)] * 2
+    assert lab.executed == [other]
+
+    async with lab.sf() as s:
+        await s.execute(text("DROP TRIGGER refuse ON device_config_apply_jobs"))
+        await s.commit()
+    due = await apply_scheduler._list_due_job_ids(lab.sf, datetime.now(timezone.utc))
+    await apply_scheduler._fire_jobs(lab.sf, due, client=None)
+    assert lab.executed == [other, earlier, later]
+
+
 @pytest.mark.parametrize("status", ["pending", "running"])
 async def test_applies_that_wait_their_turn_take_no_place_in_a_tick(lab, status):
     """Twelve applies behind one that waits, or that a scheduler is firing, leave the ten
@@ -795,3 +834,24 @@ async def test_applies_that_wait_their_turn_take_no_place_in_a_tick(lab, status)
     other = await lab.job()
     expected = [other, ahead] if status == "pending" else [other]
     assert await apply_scheduler._list_due_job_ids(lab.sf, now) == expected
+
+
+async def test_applies_behind_an_untried_one_are_listed_after_another_devices_job(lab, monkeypatch):
+    """Ten untried applies of one device, the first of them not answered, and a job of
+    another device due after them all. The nine behind the first could only be refused, so
+    the other device's job has a place and is sent in the same tick."""
+    queue = [await lab.job(due=timedelta(seconds=n - 60)) for n in range(10)]
+    await lab.add_device()
+    other = await lab.job()
+
+    async def creator_check(job):
+        if job.id == other:
+            return True
+        raise AuthorityNotKnown
+
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+    due = await apply_scheduler._list_due_job_ids(lab.sf, datetime.now(timezone.utc))
+    assert due == [queue[0], other, *queue[1:9]]
+    await apply_scheduler._fire_jobs(lab.sf, due, client=None)
+    assert lab.executed == [other]
+    assert [(await lab.row(job_id)).status for job_id in queue] == ["pending"] * 10

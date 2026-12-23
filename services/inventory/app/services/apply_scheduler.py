@@ -43,7 +43,7 @@ from herd_common.acl import (
 )
 from herd_common.device_config import connection_type_supports_configure
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
-from sqlalchemy import and_, exists, func, or_, select, tuple_, update
+from sqlalchemy import and_, case, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -96,8 +96,9 @@ _Earlier = aliased(DeviceConfigApplyJob)
 
 # How an apply due earlier is still ahead of a later one of its device. For a claim, as
 # long as it is not finished. The listing leaves out a job behind one that is running or
-# waits for an answer, which would only take a place of the tick; it keeps a job behind
-# one not tried yet, since the tick fires both, one after the other.
+# waits for an answer, which would only take a place of the tick. It keeps a job behind
+# one not tried yet, after the untried jobs whose turn has come: the tick fires both, one
+# after the other, when the first ends in it, and otherwise the claim refuses the second.
 _NOT_FINISHED = _Earlier.status.in_(("pending", "running"))
 _RUNNING_OR_WAITING = or_(
     _Earlier.status == "running",
@@ -142,11 +143,13 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
     and each job is then fired in a session of its own (`_fire_jobs`). The
     conditional UPDATE in `fire_job`'s claim step closes the resulting window.
 
-    Jobs never put back come first, oldest `scheduled_for` first; then those put back
-    because a check could not be answered, the one tried longest ago first (issue
-    #2254). So jobs that wait for an answer take only the places a tick has left, and
-    each of them comes round. A job behind an earlier apply of its device that is running
-    or waits for an answer is left out (`_in_turn`).
+    Jobs never put back come first: those whose turn has come (`_in_turn`), oldest
+    `scheduled_for` first, then those behind an earlier apply of their device that is not
+    tried yet either, in the same order, so these take no place from an untried job whose
+    turn has come. Then come those put back because a check could not be answered, the one
+    tried longest ago first (issue #2254). So jobs that wait for an answer take only the
+    places a tick has left, and each of them comes round. A job behind an earlier apply of
+    its device that is running or waits for an answer is left out.
     """
     rows = await db.execute(
         select(DeviceConfigApplyJob)
@@ -157,6 +160,7 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
         )
         .order_by(
             DeviceConfigApplyJob.check_unanswered_at.asc().nulls_first(),
+            case((_in_turn(_NOT_FINISHED), 0), else_=1),
             DeviceConfigApplyJob.scheduled_for.asc(),
             DeviceConfigApplyJob.id.asc(),
         )

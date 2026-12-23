@@ -473,6 +473,28 @@ async def test_applies_that_wait_their_turn_leave_the_places_of_a_tick(lab):
 
 
 @pytest.mark.asyncio
+async def test_applies_behind_an_untried_one_leave_a_place_to_another_device(lab):
+    """Ten untried applies of one device, the first of them not answered, and a job of
+    another device due after them all: it is sent in the same tick. The nine behind the
+    first could only have been refused by the claim."""
+    device_id, checkable = uuid.uuid4(), uuid.uuid4()
+    lab.acl = _down
+    lab.owner = lambda request: _json(
+        {"owns_active": request.url.params["user_id"] == str(checkable)}
+    )
+    queue = [
+        await lab.job(
+            device_id=device_id, due=START - timedelta(seconds=60 - n), version_number=n + 1
+        )
+        for n in range(10)
+    ]
+    other = await lab.job(created_by=checkable)
+    await lab.ticks(1)
+    assert lab.sent == [(0, other)]
+    assert [(await lab.outcome(job_id))[0] for job_id in queue] == ["pending"] * 10
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dry", ["the earlier", "the later"])
 async def test_a_dry_run_has_no_turn_to_wait_for_or_to_give(lab, dry):
     """It sends nothing to the device: the later of the two is sent while the earlier one

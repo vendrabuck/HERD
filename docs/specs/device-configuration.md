@@ -203,7 +203,8 @@ or `RUNNING`.
   anything that can raise, so a crash inside a flush is recorded like any other. Then
   it moves on to the next job; a failure of that write is only logged (issue #1834).
   So the crash write changes a job only while this claim holds it, stricter than the
-  terminal write (CFG-STATE-7): a job whose claim raised stays as it is (`pending` is tried at the next tick; `cancelled`, `success`,
+  terminal write (CFG-STATE-7): a job whose claim raised stays as it is (`pending` is tried at the next tick
+  and holds back the later applies of its device meanwhile (CFG-SCHED-2); `cancelled`, `success`,
   `failed`, and `skipped` are never changed, so a cancel answered 204 stays
   `cancelled`, CFG-STATE-4), and a job another scheduler claimed since is not touched.
   A job whose execute call had answered keeps that answer when its terminal write was
@@ -1298,24 +1299,30 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/main.py` (`run_scheduler_loop`); `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_fires_due_jobs`)
 - **CFG-SCHED-2.** Each tick runs the stale sweep (CFG-STATE-5), then takes at most 10
-  `pending` jobs whose time has come: first those never put back, oldest `scheduled_for`
-  first, then those put back because a check was not answered (CFG-STATE-9), the one tried
-  longest ago first, so waiting jobs take turns and take only the places a tick has left
-  (issue #2254). The applies of one device go in the order they were due (`scheduled_for`,
-  and at the same instant by id ascending, as in CFG-JOB-8), whatever their checks answer:
-  a job is not claimed while an apply of the same device due before it is `pending` or
-  `running`, and it is not listed while that one is `running` or was put back, so two
-  whose checks are answered can still fire in one tick. A job that is not claimed stays as
-  it is and is tried at a later tick. A dry run sends nothing to the device, so it neither
-  waits for its turn nor is waited for. The order covers the jobs recorded at the claim: a
-  schedule request whose own checks outlast its `scheduled_for` can store a job after a
-  later one was sent, and a claim the stale sweep took back can still send its
-  configuration (CFG-STATE-7). It lists them in a session that ends before any claim, and
+  `pending` jobs whose time has come: first those never put back, the ones whose turn
+  has come before the ones behind an untried earlier apply of their device, each oldest
+  `scheduled_for` first, so applies queued behind an untried one take no place from an
+  untried job whose turn has come; then those put back because a check was not answered
+  (CFG-STATE-9), the one tried longest ago first, so waiting jobs take turns and take
+  only the places a tick has left (issue #2254). The applies of one device go in the
+  order they were due (`scheduled_for`, and at the same instant by id ascending, as in
+  CFG-JOB-8), whatever their checks answer: a job is not claimed while an apply of the
+  same device due before it is `pending` or `running`, and it is not listed while that
+  one is `running` or was put back, so two whose checks are answered can still fire in
+  one tick. A job that is not claimed stays as it is and is tried at a later tick. A dry
+  run sends nothing to the device, so it neither waits for its turn nor is waited for.
+  The order covers the jobs recorded at the claim: a schedule request whose own checks
+  outlast its `scheduled_for` can store a job after a later one was sent, and a claim
+  the stale sweep took back can still send its configuration (CFG-STATE-7). An immediate
+  apply has no turn: a scheduled apply that is still waiting is sent after it. Cancel
+  the waiting job first. The order is the order of sending: an apply that execution did
+  not answer in time is `failed` here and may still be running when the next is sent
+  (issue #2296). A tick lists its jobs in a session that ends before any claim, and
   fires them one after another, each in a session of its own, so a job that raises (an
-  aborted transaction, a dropped connection, row locks) never fails the claim of the next,
-  or holds it up with a lock (issue #1834). \
+  aborted transaction, a dropped connection, row locks) never fails the claim of the
+  next, or holds it up with a lock (issue #1834). \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_list_due_job_ids`, `_due_jobs`, `_in_turn`, `fire_job`, `_fire_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked`, `test_a_later_apply_first_tried_when_acl_is_back_waits_for_the_earlier`, `test_a_later_apply_whose_own_check_is_answered_waits_for_the_earlier`, `test_one_missed_answer_does_not_turn_two_applies_of_one_tick_around`, `test_two_applies_of_one_device_due_in_one_tick_both_fire_in_it`, `test_applies_that_wait_their_turn_leave_the_places_of_a_tick`, `test_a_dry_run_has_no_turn_to_wait_for_or_to_give`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_the_listing_takes_untried_jobs_first_then_the_longest_waiting`, `test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finished`, `test_two_schedulers_send_the_applies_of_a_device_in_the_order_they_were_due`, `test_a_later_apply_waits_while_another_scheduler_checks_the_earlier`, `test_a_later_apply_waits_for_a_claim_the_sweep_took_back`, `test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_crash`, `test_applies_that_wait_their_turn_take_no_place_in_a_tick`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked`, `test_a_later_apply_first_tried_when_acl_is_back_waits_for_the_earlier`, `test_a_later_apply_whose_own_check_is_answered_waits_for_the_earlier`, `test_one_missed_answer_does_not_turn_two_applies_of_one_tick_around`, `test_two_applies_of_one_device_due_in_one_tick_both_fire_in_it`, `test_applies_that_wait_their_turn_leave_the_places_of_a_tick`, `test_applies_behind_an_untried_one_leave_a_place_to_another_device`, `test_a_dry_run_has_no_turn_to_wait_for_or_to_give`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_the_listing_takes_untried_jobs_first_then_the_longest_waiting`, `test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finished`, `test_two_schedulers_send_the_applies_of_a_device_in_the_order_they_were_due`, `test_a_later_apply_waits_while_another_scheduler_checks_the_earlier`, `test_a_later_apply_waits_for_a_claim_the_sweep_took_back`, `test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_crash`, `test_a_later_apply_waits_for_one_whose_claim_the_database_refused`, `test_applies_that_wait_their_turn_take_no_place_in_a_tick`, `test_applies_behind_an_untried_one_are_listed_after_another_devices_job`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-SCHED-3.** A tick that fails waits twice as long as the last, up to ten
   intervals or 300 seconds, whichever is larger; a good tick resets the wait. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
