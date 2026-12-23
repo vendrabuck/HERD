@@ -258,6 +258,27 @@ describe("ReservationInventoryTab", () => {
     },
   );
 
+  it.each([
+    [404, "vm-1"],
+    [200, "fw-edge-1"],
+  ])(
+    "a row whose device read answers %d reads %s when the reservation kept the name vm-1 (issue #2150)",
+    async (status, text) => {
+      server.use(
+        http.get("/api/inventory/devices/:id", () => HttpResponse.json(DEVICE_A, { status })),
+      );
+      renderWithProviders(
+        <ReservationInventoryTab
+          canReadCablePeerNames
+          reservationId={RID}
+          deviceIds={[DEVICE_A.id]}
+          keptNames={{ [DEVICE_A.id]: "vm-1" }}
+        />,
+      );
+      expect(await screen.findByText(text)).toHaveClass("text-gray-800");
+    },
+  );
+
   it("a row says Loading name while its device read is out", async () => {
     let release: () => void = () => {};
     const held = new Promise<void>((r) => {

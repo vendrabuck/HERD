@@ -112,6 +112,27 @@ describe("reservationDeviceLabel", () => {
     });
   });
 
+  // Issue #2150 (RES-VIEW-10): the name the reservation kept stands in only where
+  // the reads have no name for the device to give.
+  it.each<[DeviceNameState, string]>([
+    [{ kind: "named", name: "fw-now" }, "fw-now"],
+    [{ kind: "pending" }, LOADING_NAME_LABEL],
+    [{ kind: "unnamed" }, UNNAMED_DEVICE_LABEL],
+    [{ kind: "withheld" }, "fw-kept"],
+    [{ kind: "failed" }, "fw-kept"],
+  ])("with a kept name, %j reads %s, for either role", (state, text) => {
+    for (const isAdmin of [true, false]) {
+      expect(reservationDeviceLabel(state, isAdmin, "fw-kept").text).toBe(text);
+    }
+  });
+
+  it("a kept name of only white space is none", () => {
+    expect(reservationDeviceLabel({ kind: "withheld" }, true, " ")).toEqual({
+      text: UNKNOWN_DEVICE_LABEL,
+      named: false,
+    });
+  });
+
   it("the words are fixed", () => {
     expect(UNNAMED_DEVICE_LABEL).toBe("Unnamed device");
     expect(LOADING_NAME_LABEL).toBe("Loading name");

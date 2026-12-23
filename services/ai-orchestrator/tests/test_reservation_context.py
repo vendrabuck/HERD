@@ -172,6 +172,32 @@ async def test_seed_gather_skips_missing_devices(monkeypatch):
     assert seed.devices[0]["name"] == "fw-a"
 
 
+async def test_seed_names_a_gone_device_by_the_name_the_ended_reservation_kept(monkeypatch):
+    """Issue #2150: A still answers, so its current name stands; B does not, and is listed
+    with its kept name and a status that does not say deleted for one only hidden."""
+    body = _reservation_payload(topology_id=None) | {
+        "status": "COMPLETED",
+        "device_names": {DEVICE_A: "fw-old", DEVICE_B: "vm-b"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(f"/{RESERVATION_ID}"):
+            return httpx.Response(200, json=body)
+        if request.url.path.endswith(f"/devices/{DEVICE_A}"):
+            return httpx.Response(200, json=_device_payload(DEVICE_A, "fw-a"))
+        return httpx.Response(404)
+
+    _patch_httpx(monkeypatch, handler)
+
+    seed = await gather_reservation_seed("test-token", RESERVATION_ID)
+
+    assert {d["id"]: d["name"] for d in seed.devices} == {DEVICE_A: "fw-a", DEVICE_B: "vm-b"}
+    assert (
+        f"  - id={DEVICE_B}, name=vm-b, status=deleted, or no longer visible to the user"
+        in render_seed_block(seed).splitlines()
+    )
+
+
 async def test_seed_gather_respects_deadline(monkeypatch):
     monkeypatch.setattr(ctx_module, "GATHER_DEADLINE_SECONDS", 0.1)
 

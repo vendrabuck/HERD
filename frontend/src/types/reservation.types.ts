@@ -122,6 +122,12 @@ export interface Reservation {
   // in src/lib/wiringRefusal.ts, which checks every field it renders.
   // Optional so fixtures and older servers' answers stay valid.
   wiring_refusal?: WiringRefusal | null;
+  // The name each device had when it joined the reservation, by device id (issue
+  // #2150, RES-VIEW-10): empty until the reservation has ended and on another
+  // user's reservation (admins excepted), and without an entry for a device whose
+  // name is not known. Read through `useDeviceNames`' `kept`. Optional so fixtures
+  // and older servers' answers stay valid.
+  device_names?: Record<string, string>;
 }
 
 // A port of the reservation's own devices that another active booking holds.

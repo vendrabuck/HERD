@@ -344,6 +344,7 @@
     "DeviceBucket": {
       "properties": {
         "device_id": "string",
+        "device_name": "string",
         "hours": "number",
         "reservation_count": "integer",
         "transit_hours": "number",
@@ -360,6 +361,7 @@
       "properties": {
         "device_hours": "number",
         "device_id": "string",
+        "device_name": "string",
         "purpose_category": "string",
         "reservations": "integer",
         "transit_device_hours": "number",
@@ -742,6 +744,7 @@
         "cancelled_by": "anyOf",
         "created_at": "string",
         "device_ids": "array",
+        "device_names": "object",
         "dynamic_requests": "array",
         "end_time": "string",
         "ended_at": "anyOf",
@@ -830,6 +833,7 @@
     "UserPurposeBucket": {
       "properties": {
         "device_hours": "number",
+        "owner_name": "string",
         "purpose_category": "string",
         "reservations": "integer",
         "user_id": "string"

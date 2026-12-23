@@ -1119,8 +1119,8 @@ class _StopLoop(Exception):
 # times). Two tests hold it:
 #
 # - a guard on the loop's source (`_per_tick_awaits`, its Limits in its docstring):
-#   the awaited calls in the while body must be exactly the four steps plus
-#   asyncio.sleep, so a fifth awaited call of any spelling it reads fails until it is
+#   the awaited calls in the while body must be exactly the five steps plus
+#   asyncio.sleep, so a sixth awaited call of any spelling it reads fails until it is
 #   added to `_LOOP_AWAITS` and, if it is a step, to `_LOOP_STEPS`;
 # - a runtime test over `_LOOP_STEPS`: one tick with no step, each step, and every step
 #   raising, each step run exactly once.
@@ -1133,6 +1133,7 @@ _LOOP_STEPS = {
     "_run_reminder_cycle": "Expiry reminder cycle failed",
     "_run_fork_archive_reconcile": "Fork archive reconcile cycle failed",
     "_run_pending_prune_reconcile": "Pending fork-prune reconcile cycle failed",
+    "name_live_instance_devices": "Instance device name cycle failed",
 }
 _LOOP_AWAITS = [*_LOOP_STEPS, "asyncio.sleep"]
 
@@ -1230,7 +1231,7 @@ def _expiration_loop_source() -> str:
     return inspect.getsource(expiration.expiration_loop)
 
 
-def test_expiration_loop_awaits_exactly_the_four_named_steps_and_the_sleep():
+def test_expiration_loop_awaits_exactly_the_five_named_steps_and_the_sleep():
     assert sorted(_per_tick_awaits(_expiration_loop_source())) == sorted(_LOOP_AWAITS)
 
 
@@ -1256,6 +1257,10 @@ _SCAN_BASE = textwrap.dedent(
                 await _run_pending_prune_reconcile()
             except Exception:
                 pass
+            try:
+                names_after = await name_live_instance_devices(names_after)
+            except Exception:
+                pass
             await asyncio.sleep(interval_seconds)
     """
 )
@@ -1276,12 +1281,12 @@ def _with(*added: str, without: str | None = None) -> list[str]:
 
 # Spellings the scan sees: each changes the keys, so the guard fails.
 _SCAN_SEES = {
-    "fifth_step_bare_name": (_before_sleep("await _run_new_step()"), _with("_run_new_step")),
-    "fifth_step_to_thread": (
+    "sixth_step_bare_name": (_before_sleep("await _run_new_step()"), _with("_run_new_step")),
+    "sixth_step_to_thread": (
         _before_sleep("await asyncio.to_thread(int)"),
         _with("asyncio.to_thread"),
     ),
-    "fifth_step_module_attribute": (
+    "sixth_step_module_attribute": (
         _before_sleep("await expiration._run_reminder_cycle()"),
         _with("expiration._run_reminder_cycle"),
     ),
@@ -1469,7 +1474,7 @@ async def test_expiration_loop_runs_every_step_and_a_failing_step_skips_none(cas
     ran: list[str] = []
 
     def step(name):
-        async def run():
+        async def run(*_args):
             if name in ran:
                 raise _StepRanTwice(
                     f"{name} ran twice in one tick: the sleep is missing or the step is "

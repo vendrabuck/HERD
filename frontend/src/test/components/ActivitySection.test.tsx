@@ -335,6 +335,16 @@ describe("devices the listing does not name (issue #2075)", () => {
     expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
   });
 
+  it.each(["user", "admin"])(
+    "names a deleted device, in both places, by the name the reservation kept, to its owner who is a %s (issue #2150)",
+    async (role) => {
+      setCaller(OWNER, role);
+      renderModal({ ...BASE, device_names: { [DEV_A]: "edge-old", [DEV_B]: "vm-1" } }, {}, [batch(none)]);
+      await waitFor(() => expect(devicesList()).toEqual(["edge-1", "vm-1"]));
+      await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "vm-1"]));
+    },
+  );
+
   it("says Unknown device, not Hidden device and never the id, when the batch read fails", async () => {
     setCaller(OWNER, "user");
     renderModal(BASE, {}, [

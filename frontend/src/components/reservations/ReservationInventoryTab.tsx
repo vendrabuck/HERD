@@ -23,6 +23,8 @@ import { ownValue } from "@/lib/ownValue";
 interface Props {
   reservationId: string;
   deviceIds: string[];
+  /** The names the reservation kept (`Reservation.device_names`). */
+  keptNames?: Readonly<Record<string, string>>;
   /**
    * Whether the viewer may ask the reservation-scoped cable far-end names
    * (RES-VIEW-9): the owner or an admin, while the reservation holds its
@@ -240,10 +242,12 @@ function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
 function DeviceRow({
   reservationId,
   deviceId,
+  keptName,
   canReadCablePeerNames,
 }: {
   reservationId: string;
   deviceId: string;
+  keptName: string | undefined;
   canReadCablePeerNames: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -251,7 +255,7 @@ function DeviceRow({
   const deviceQuery = useDevice(deviceId);
   const device = deviceQuery.data;
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
-  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin);
+  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin, keptName);
   const templateName = device?.template_name ?? "-";
   const status = device?.status ?? "-";
 
@@ -298,7 +302,12 @@ function DeviceRow({
   );
 }
 
-export function ReservationInventoryTab({ reservationId, deviceIds, canReadCablePeerNames }: Props) {
+export function ReservationInventoryTab({
+  reservationId,
+  deviceIds,
+  keptNames,
+  canReadCablePeerNames,
+}: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -316,6 +325,7 @@ export function ReservationInventoryTab({ reservationId, deviceIds, canReadCable
               key={id}
               reservationId={reservationId}
               deviceId={id}
+              keptName={keptNames && ownValue(keptNames, id)}
               canReadCablePeerNames={canReadCablePeerNames}
             />
           ))}
