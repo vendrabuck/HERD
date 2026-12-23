@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import vlan_service
+from app.services import l2_membership_service, vlan_service
 from app.services.vlan_service import VLAN_MAX, VLAN_MIN
 from sqlalchemy import insert, select, update
 
@@ -215,30 +215,49 @@ class RefusedJoinStage(HeldStage):
         await self._run(self.wires(*ports), _body)
         return self.answer
 
-    async def at_once(self, *ports, manual: bool = False) -> list[dict]:
+    async def at_once(self, *ports, waited_on, manual: bool = False) -> list[dict]:
         """Two retry passes over the batch at once, both past A's refused pick before
-        either records it: two replicas' ticks, or a tick beside a manual retry of A."""
+        either records it: two replicas' ticks, or a tick beside a manual retry of A.
+
+        The other pass starts when the tick is refused, so the tick's select has let go of
+        the rows and the other's SKIP LOCKED select reads all of them. The pass that first
+        comes to write the refusal then holds its transaction open until the other is seen
+        waiting on a lock (`await waited_on()`, PostgreSQL only) or, were the row not
+        locked, has come to its own write as well."""
         from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
 
+        tick_refused = asyncio.Event()
         both_refused = asyncio.Barrier(2)
+        writes: list[None] = []
         answers: list[dict] = []
 
         async def _meet(reservation_id, refusal):
             if reservation_id == self.a:
                 assert refusal is not None
+                tick_refused.set()
                 async with asyncio.timeout(30):
                     await both_refused.wait()
 
-        async def _body(reader):
-            tick = run_wiring_retry_tick(self.factory(), reader=reader)
-            other = (
-                reattempt_reservation(self.a, self.factory(), reader=reader)
-                if manual
-                else run_wiring_retry_tick(self.factory(), reader=reader)
-            )
-            answers.extend(await asyncio.gather(tick, other))
+        async def _hold(row_id):
+            if row_id == self.refused:
+                writes.append(None)
+                async with asyncio.timeout(30):
+                    while len(writes) < 2 and not await waited_on():
+                        await asyncio.sleep(0.02)
 
-        with after_each_pick(_meet):
+        async def _body(reader):
+            async with asyncio.TaskGroup() as passes:
+                tick = passes.create_task(run_wiring_retry_tick(self.factory(), reader=reader))
+                async with asyncio.timeout(30):
+                    await tick_refused.wait()
+                other = passes.create_task(
+                    reattempt_reservation(self.a, self.factory(), reader=reader)
+                    if manual
+                    else run_wiring_retry_tick(self.factory(), reader=reader)
+                )
+            answers.extend([tick.result(), other.result()])
+
+        with after_each_pick(_meet), before_each_failure_write(_hold):
             await self._run(self.wires(*ports), _body)
         return answers
 
@@ -281,6 +300,18 @@ def after_each_pick(hook):
         return answer
 
     return patch.object(vlan_service, "find_or_assign_allocation", new=_pick)
+
+
+def before_each_failure_write(hook):
+    """Patch the L2 failure write so `await hook(row_id)` runs before each one, in the
+    transaction its caller opened."""
+    real = l2_membership_service.record_l2_failed
+
+    async def _record(*args, **kwargs):
+        await hook(kwargs.get("row_id"))
+        return await real(*args, **kwargs)
+
+    return patch.object(l2_membership_service, "record_l2_failed", new=_record)
 
 
 # --- a save that writes the refused row between a tick's refusal and its record of it ---

@@ -2642,14 +2642,18 @@ interface in section 8.15.
   reason, `no free VLAN number in the switch's cabling component` (WIRE-VLAN-3) or `VLAN
   allocation lost to concurrent writers` (WIRE-VLAN-2, the insert refused five times).
   Both reasons are retryable, because a number may be freed later: the tick tries the row
-  again up to the attempts cap, a manual retry past it, and the end of the reservation
-  settles it as any pending join (WIRE-TEARDOWN-6). Everything else of the pass goes on,
+  again below the attempts cap (`WIRING_RETRY_MAX_ATTEMPTS`). At the cap no tick drives it,
+  also when a number is freed later (WIRE-RETRY-13); a manual retry, or a save that keeps
+  the port, does. The end of the reservation settles it as any pending join
+  (WIRE-TEARDOWN-6). Everything else of the pass goes on,
   in the tick and in the manual retry alike: the same reservation's removals and its joins
   in other components, every other reservation's rows, and the release of the allocations
-  the pass emptied, those of superseded rows included (WIRE-RETRY-10). The row reads back
-  `still_failed`, so the manual retry answers 200. One warning per refused row has the
-  action `wiring_retry_allocation_refused`, `reservation_id`, and `switch_id`. The refusal
-  is written only on the row the pass read: under the row's lock (`write_guard`,
+  the pass emptied, those of superseded rows included (WIRE-RETRY-10). The row reads
+  back by its state like any other, `still_failed` unless another pass holds it or has
+  settled it since, and the manual retry answers 200. Each pass logs one warning per row
+  it was assigned no number for, with the action `wiring_retry_allocation_refused`,
+  `reservation_id`, and `switch_id`, whether or not it then records the refusal on the
+  row. The refusal is written only on the row the pass read: under the row's lock (`write_guard`,
   WIRE-CLAIM-8) its attempts, reason, and allocation must still be those the pass loaded,
   so of two passes refused at once one records it, and a save's or another pass's newer
   outcome stays. The pass resolves allocations before it drives any removal, so a number
@@ -2667,7 +2671,7 @@ interface in section 8.15.
   for the release channel like any row with an allocation; only a nil or unknown
   allocation is released directly with no driver call. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l2_rows`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_reresolves_and_joins_real_vlan`, `test_nil_allocation_build_retry_resolution_failure_makes_no_driver_call`, `test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_drive`, `test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_number`, `test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loaded`, `test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed`, `test_an_owed_removal_converges_remove_then_re_allocate_then_add`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_a_tick_records_the_refusal_and_drives_the_rest_of_the_batch`, `test_the_same_reservation_s_join_in_another_component_goes_on`, `test_every_refused_join_of_a_batch_is_recorded_once`, `test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_way`, `test_a_manual_retry_reports_the_refused_join_and_drives_the_removals`, `test_a_manual_retry_releases_a_superseded_row_s_allocation_past_a_refusal`, `test_the_manual_retry_route_answers_200_with_the_refused_row_still_failed`, `test_the_tick_stops_at_the_attempts_cap_and_a_manual_retry_goes_on`, `test_the_end_of_the_reservation_settles_a_refused_join`, `test_a_refused_row_another_pass_holds_is_left_to_it`, `test_a_save_that_wrote_the_row_after_the_refusal_is_not_overwritten`); `services/execution/tests/test_refused_join_leaves_the_batch_going_live_pg.py` (`test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twice`, `test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_the_retry_of_a_failed_join_on_a_released_allocation_drives_a_fresh_one`, `test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates`)
+  Pinned by: `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_reresolves_and_joins_real_vlan`, `test_nil_allocation_build_retry_resolution_failure_makes_no_driver_call`, `test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_drive`, `test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_number`, `test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loaded`, `test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed`, `test_an_owed_removal_converges_remove_then_re_allocate_then_add`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_a_tick_records_the_refusal_and_drives_the_rest_of_the_batch`, `test_the_same_reservation_s_join_in_another_component_goes_on`, `test_one_refusal_is_recorded_on_the_rows_of_both_switches_of_the_component`, `test_every_refused_join_of_a_batch_is_recorded_once`, `test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_way`, `test_the_refusal_is_logged_with_its_reservation_and_switch`, `test_a_manual_retry_reports_the_refused_join_and_drives_the_removals`, `test_a_manual_retry_releases_a_superseded_row_s_allocation_past_a_refusal`, `test_the_manual_retry_route_answers_200_with_the_refused_row_still_failed`, `test_the_tick_stops_at_the_attempts_cap_and_a_manual_retry_goes_on`, `test_the_end_of_the_reservation_settles_a_refused_join`, `test_a_refused_row_another_pass_holds_is_left_to_it`, `test_a_save_that_wrote_the_row_after_the_refusal_is_not_overwritten`); `services/execution/tests/test_refused_join_leaves_the_batch_going_live_pg.py` (`test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twice`, `test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_the_retry_of_a_failed_join_on_a_released_allocation_drives_a_fresh_one`, `test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates`)
 - **WIRE-RETRY-9.** An L3 build row is driven with the fork's current routing intent for
   the switch when there is any, after the drive gate; a gate refusal re-records the row
   by row id with one more attempt and the reason, with no driver call; a gate transport
@@ -2756,7 +2760,7 @@ interface in section 8.15.
   settled stay FAILED, and the other layers still run. A failed upstream read
   (WIRE-RETRY-13) and a refused VLAN allocation (WIRE-RETRY-8) never get that far. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_l1_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l2_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l3_reattempt_exception_leaves_row_failed_and_does_not_raise`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_an_exception_other_than_transient_upstream_still_drops_the_layer`, `test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer`)
+  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_l1_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l2_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l3_reattempt_exception_leaves_row_failed_and_does_not_raise`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_an_exception_other_than_transient_upstream_still_drops_the_layer`, `test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_another_runtime_error_from_the_picker_still_drops_the_layer`)
 - **WIRE-RETRY-16.** The tick returns and logs (`wiring_retry_tick`, at its end) the
   totals `rows_due`, `rows_retried`, `reconnected`, `released`, `superseded`,
   `still_failed`, `in_progress`, `skipped_upstream` (WIRE-RETRY-13), the two skip counts

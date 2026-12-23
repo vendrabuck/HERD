@@ -14,7 +14,6 @@ The staged batch lives in _refused_join_stage.py, which the live-Postgres suite 
 """
 
 import functools
-import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -103,6 +102,17 @@ async def test_the_same_reservation_s_join_in_another_component_goes_on(stage):
     assert (await stage.get(other)).status == "ACTIVE"
 
 
+async def test_one_refusal_is_recorded_on_the_rows_of_both_switches_of_the_component(stage):
+    """The pass picks once per component, so one refusal answers for every switch in it."""
+    stage.open_fabric = stage.fabric  # S2 is cabled to S1
+    await stage.seed_refused_join()
+    other = await stage.failed_row(stage.a, stage.s2, P2, "ACTIVE", age=1)
+    await stage.tick((stage.s1, P1), (stage.s2, P2))
+    assert await stage.written(stage.refused) == REFUSED
+    assert await stage.written(other) == REFUSED
+    assert stage.drives == []
+
+
 async def test_every_refused_join_of_a_batch_is_recorded_once(stage):
     """Three reservations and two ports of one of them, then a removal, newest."""
     await stage.seed_refused_join()
@@ -140,14 +150,40 @@ async def test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_wa
     await stage.check_the_rest_of_the_batch()
 
 
+async def test_another_runtime_error_from_the_picker_still_drops_the_layer(stage, caplog):
+    """Only ALLOCATION_REFUSALS are contained, not the RuntimeError they are: nothing is
+    recorded or driven, and the tick logs the error itself."""
+    await stage.seed_batch()
+    batch = (stage.refused, stage.a_owed, stage.b_owed, stage.b_join)
+    before = [await stage.written(row_id) for row_id in batch]
+    unrelated = RuntimeError("not a refusal")
+
+    async def _broken(reservation_id, _refusal):
+        if reservation_id == stage.a:
+            raise unrelated
+
+    with after_each_pick(_broken):
+        stats = await stage.tick(*stage.wired)
+    (record,) = [r for r in caplog.records if "L2 reattempt failed" in r.message]
+    assert record.exc_info[1] is unrelated
+    assert (stats["rows_due"], stats["rows_retried"]) == (5, 0)
+    assert [await stage.written(row_id) for row_id in batch] == before
+    assert stage.drives == []
+
+
+def refusal_lines(caplog) -> list[tuple[str, str]]:
+    """(reservation, switch) of each warning that a pass was refused a number for a row."""
+    return [
+        (r.reservation_id, r.switch_id)
+        for r in caplog.records
+        if getattr(r, "action", None) == ALLOCATION_REFUSED_ACTION
+    ]
+
+
 async def test_the_refusal_is_logged_with_its_reservation_and_switch(stage, caplog):
     await stage.seed_refused_join()
-    with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
-        await stage.tick((stage.s1, P1))
-    (record,) = [
-        r for r in caplog.records if getattr(r, "action", None) == ALLOCATION_REFUSED_ACTION
-    ]
-    assert (record.reservation_id, record.switch_id) == (stage.a, stage.s1)
+    await stage.tick((stage.s1, P1))
+    assert refusal_lines(caplog) == [(stage.a, stage.s1)]
 
 
 # --- the manual retry ---
@@ -276,7 +312,8 @@ async def test_an_expired_claim_on_the_refused_row_is_cleared(stage):
     assert await stage.written(stage.refused) == REFUSED
 
 
-async def test_a_refused_row_another_pass_holds_is_left_to_it(stage):
+async def test_a_refused_row_another_pass_holds_is_left_to_it(stage, caplog):
+    """The refusal is logged all the same: the line counts refusals, not writes."""
     await stage.seed_refused_join()
     before = []
 
@@ -291,6 +328,7 @@ async def test_a_refused_row_another_pass_holds_is_left_to_it(stage):
         stats = await stage.tick((stage.s1, P1))
     assert before == [await stage.written(stage.refused)]
     assert (stats["in_progress"], stats["still_failed"]) == (1, 0)
+    assert refusal_lines(caplog) == [(stage.a, stage.s1)]
 
 
 @pytest.mark.parametrize("save", SAVES)

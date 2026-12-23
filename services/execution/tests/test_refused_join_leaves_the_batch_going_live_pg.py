@@ -9,8 +9,9 @@ reconcile, and picker, with every number of the component assigned:
     other row of the batch is settled, and the next tick joins the port on a number the
     first one freed;
   - two ticks at once, and a tick beside a manual retry, both refused before either
-    records it: the refusal is recorded once, and each removal, join, and VLAN delete of
-    the batch is driven once;
+    records it, the second seen waiting on the row lock while the first writes: the
+    refusal is recorded once, and each removal, join, and VLAN delete of the batch is
+    driven once;
   - a save that writes the row between a tick's refusal and its record of it (the join
     succeeds, fails, or the port is dropped): the row stays as the save left it;
   - another writer's failure of the row, uncommitted when the tick comes to record the
@@ -110,6 +111,19 @@ class _LiveStage(RefusedJoinStage):
         )
         self.foreign_before = await self.foreign()
 
+    async def waited_on(self) -> bool:
+        """Whether a session of this test waits on a lock now."""
+        async with self.sessions() as s:
+            return bool(
+                await s.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE application_name = :app AND wait_event_type = 'Lock'"
+                    ),
+                    {"app": self.app_name},
+                )
+            )
+
     async def foreign(self) -> list[tuple]:
         """Every column of E's rows and allocations."""
         out: list[tuple] = []
@@ -166,7 +180,9 @@ async def test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twic
     stage, beside, caplog
 ):
     await stage.seed_batch()
-    first, _second = await stage.at_once(*stage.wired, manual=beside == "a_manual_retry")
+    first, _second = await stage.at_once(
+        *stage.wired, waited_on=stage.waited_on, manual=beside == "a_manual_retry"
+    )
     assert "reattempt failed" not in caplog.text
     assert first["rows_retried"] == 5
     assert await stage.written(stage.refused) == REFUSED
@@ -197,14 +213,9 @@ async def test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays(
     writers = []
 
     async def _commit_once_waited_on(writer) -> None:
-        waiting = text(
-            "SELECT count(*) FROM pg_stat_activity "
-            "WHERE application_name = :app AND wait_event_type = 'Lock'"
-        )
         try:
-            async with asyncio.timeout(4), stage.sessions() as watcher:
-                while not await watcher.scalar(waiting, {"app": stage.app_name}):
-                    await watcher.rollback()
+            async with asyncio.timeout(4):
+                while not await stage.waited_on():
                     await asyncio.sleep(0.02)
             await writer.commit()
         finally:
