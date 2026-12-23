@@ -25,6 +25,10 @@ describe("isAnnotationEdge", () => {
     expect(isAnnotationEdge({ layer: "L1", isProposal: true } as LayerEdgeData)).toBe(true);
   });
 
+  it("is true for a previewed version's edge (issue #2228)", () => {
+    expect(isAnnotationEdge({ layer: "L1", isPreview: true } as LayerEdgeData)).toBe(true);
+  });
+
   it("is true for a fork version diff overlay edge", () => {
     expect(isAnnotationEdge({ layer: "L1", diffStatus: "added" } as LayerEdgeData)).toBe(true);
   });

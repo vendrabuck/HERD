@@ -54,6 +54,15 @@ describe("DeviceNode", () => {
     expect(node.className).not.toContain("bg-gray-100");
   });
 
+  it.each([
+    ["a proposed device", { isProposal: true }, 1],
+    ["a previewed version's device (issue #2228)", { isPreview: true }, 0],
+  ])("draws %s as a ghost; only a proposal is tagged PROPOSED", (_label, mark, tags) => {
+    const { container } = renderNode({ device: device(), label: "L1-Edge-01", topologyType: "PHYSICAL", ...mark });
+    expect((container.firstElementChild as HTMLElement).className).toMatch(/border-dashed opacity-70/);
+    expect(screen.queryAllByText("PROPOSED")).toHaveLength(tags);
+  });
+
   it("falls back to a gray color and surfaces a non-AVAILABLE status", () => {
     const { container } = renderNode({
       // topology_type outside the known map exercises the color fallback.
