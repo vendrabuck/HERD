@@ -588,6 +588,24 @@ async def test_a_refusal_is_relayed_in_the_words_written_for_a_person(
 
 @pytest.mark.parametrize("tool,write,status", REFUSALS)
 @pytest.mark.parametrize(
+    "form",
+    [
+        lambda text: text,
+        lambda text: {"message": text},
+        lambda text: [{"loc": ["b"], "msg": text[3:]}],
+    ],
+    ids=["text", "message", "validation-list"],
+)
+async def test_a_refusal_is_cut_to_the_bound(tool, write, status, form):
+    """AI-WRITE-6: 1000 characters are relayed whole, and one more is cut to 1000."""
+    whole = "b: " + "x" * 997
+    for text, shown in ((whole, whole), (whole + "x", whole[:997] + "...")):
+        body = json.dumps({"detail": form(text)}).encode()
+        assert await _refusal(tool, write, status, body) == shown
+
+
+@pytest.mark.parametrize("tool,write,status", REFUSALS)
+@pytest.mark.parametrize(
     "body,reason",
     _bodies(
         {"detail": None},

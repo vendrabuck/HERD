@@ -2089,11 +2089,12 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-WRITE-6.** The text of a refusal a write tool relays is inventory's words for a
   person, by one rule for both tools (`_refusal_text`, issue #2249): a `detail` that is
   text; the `message` of a structured `detail`; the paths and messages of a validation list
-  as `<path>: <message>`, joined by `; `, never the input it quotes. Any other body is
+  as `<path>: <message>`, joined by `; `, never the input it quotes. The text is cut to 1000
+  characters, `...` at its end (`SENTENCE_MAX_LENGTH`, AI-COMMIT-21). Any other body is
   `inventory refused this (HTTP <status>) and its reason could not be read (<reason>)`,
   never text of the body. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_refusal_text`, `_validation_entry_text`, `REFUSAL_UNREADABLE_TEXT`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_refusal_is_relayed_in_the_words_written_for_a_person`, `test_a_refusal_that_cannot_be_read_is_fixed_words_and_the_status`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_propose_config_change_422_non_json_body_is_fixed_words`, `test_schedule_config_apply_403_non_json_body_is_fixed_words`)
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_refusal_text`, `_validation_entry_text`, `REFUSAL_UNREADABLE_TEXT`); `services/ai-orchestrator/app/services/refusal_text.py` (`bounded`, `SENTENCE_MAX_LENGTH`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_refusal_is_relayed_in_the_words_written_for_a_person`, `test_a_refusal_is_cut_to_the_bound`, `test_a_refusal_that_cannot_be_read_is_fixed_words_and_the_status`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_propose_config_change_422_non_json_body_is_fixed_words`, `test_schedule_config_apply_403_non_json_body_is_fixed_words`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,
 which admits a device `manage` grant or an active reservation of the device through

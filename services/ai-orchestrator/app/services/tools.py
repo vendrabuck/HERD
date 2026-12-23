@@ -64,6 +64,7 @@ from app.services.committer import PUSH_NOT_SENT_ERRORS
 from app.services.docs_sources import DocsLookupError
 from app.services.inventory_client import DEVICE_BATCH_MAX_IDS, fetch_devices_batch
 from app.services.llm_provider import ContentBlock, ToolUseBlock
+from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded
 
 logger = logging.getLogger(__name__)
 
@@ -938,8 +939,9 @@ def _refusal_text(resp: httpx.Response) -> str:
 
     THE one rule for upstream refusal text a tool hands the model: a `detail` that is
     text; the `message` of a structured one; the field paths and messages of a FastAPI
-    validation list, never the input it may quote. Any other body, whatever is wrong
-    with it, is REFUSAL_UNREADABLE_TEXT."""
+    validation list, never the input it may quote. The text is cut to
+    SENTENCE_MAX_LENGTH, the bound of the AI commit's relayed sentences. Any other body,
+    whatever is wrong with it, is REFUSAL_UNREADABLE_TEXT."""
     try:
         detail = read_json_body(resp, expect=dict).get("detail")
         if isinstance(detail, dict):
@@ -948,7 +950,7 @@ def _refusal_text(resp: httpx.Response) -> str:
             detail = "; ".join(_validation_entry_text(entry) for entry in detail)
         if not isinstance(detail, str) or not detail.strip():
             raise UpstreamBodyUnusable(WRONG_FIELD)
-        return detail
+        return bounded(detail, SENTENCE_MAX_LENGTH)
     except UpstreamBodyUnusable as exc:
         _log_unread_answer("refusal", exc, resp.status_code)
         return REFUSAL_UNREADABLE_TEXT.format(status=resp.status_code, reason=exc.reason)
