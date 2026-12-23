@@ -13,6 +13,9 @@ on screen to be read (issues #2241 and #2242; TOPO-UI-41, TOPO-UIFORK-14).
 - Restore then Commit in live edit: the restore's inventory read is held in the browser.
   Until it answers no Commit is offered, and no fork save, draft, or device change is
   sent; then a Commit sends the restored canvas.
+- A restore whose answer is lost: the stack stores it and the browser never hears of it.
+  The canvas from before it is neither committed nor sent as a draft, on leaving included,
+  so the restored draft is still stored, and a reload shows it.
 
 Every step waits on its own request or answer, and every effect is read back through the
 API. The tests create what they need through the API (`editor_lab.py`) and take it down
@@ -301,3 +304,71 @@ def test_a_restore_offers_no_commit_until_its_canvas_is_loaded(pw_page, lab, cle
     stored = lab.api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"]
     assert _node_ids(stored) == ["n-old", "n-old-b"], stored
     assert set(lab.api.call("GET", f"/reservations/{rid}").json()["device_ids"]) == booked
+
+
+def test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft(
+    pw_page, lab, cleanup
+):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"), {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}
+    )
+    rid = cleanup.reservation([lab.a.id], topology_id, lab.name("res"))
+    assert lab.wait_active(rid) == "ACTIVE"
+    old_version = lab.api.call(
+        "POST",
+        f"/reservations/{rid}/fork/save",
+        json={"canvas_data": {"nodes": [device_node("n-old", lab.a, 300, 300)], "edges": []}},
+    ).json()["version_number"]
+    lab.api.call(
+        "PUT",
+        f"/reservations/{rid}/fork/canvas",
+        json={"canvas_data": {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}},
+    )
+
+    def stored_draft() -> list[str]:
+        return _node_ids(lab.api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"])
+
+    writes: list[str] = []
+
+    def note_write(request) -> None:
+        if f"/api/reservations/{rid}" in request.url and request.method in ("PUT", "POST", "PATCH"):
+            writes.append(f"{request.method} {request.url.split(rid)[1]}")
+
+    answered: list[int] = []
+
+    def store_and_lose_the_answer(route) -> None:
+        answered.append(route.fetch().status)
+        route.abort("connectionreset")
+
+    editor = f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}"
+    page.on("request", note_write)
+    page.goto(editor)
+    wait_canvas_ready(page)
+    commit = page.get_by_role("button", name="Commit to reservation", exact=True)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    restore_route = re.compile(rf".*/api/reservations/{rid}/fork/versions/[^/]+/restore$")
+    page.route(restore_route, store_and_lose_the_answer)
+    page.get_by_role("button", name="History", exact=True).click()
+    _version_row(page, old_version).get_by_role("button", name="Restore", exact=True).click()
+    page.locator("dialog[open]").get_by_role("button", name="Restore", exact=True).click()
+
+    expect(page.get_by_text("The restored version may already be stored")).to_be_visible(
+        timeout=WAIT_MS
+    )
+    assert answered == [200]
+    assert stored_draft() == ["n-old"]
+    expect(page.locator('[data-id="n-draft"]')).to_be_visible()
+    expect(commit).to_be_disabled()
+    page.unroute(restore_route)
+
+    # Leaving inside the app runs the editor's own flush of a draft it still owes.
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.wait_for_url("**/reservations", timeout=WAIT_MS)
+    assert len(writes) == 1 and writes[0].endswith("/restore"), writes
+    assert stored_draft() == ["n-old"]
+
+    page.goto(editor)
+    wait_canvas_ready(page)
+    expect(page.locator('[data-id="n-old"]')).to_be_visible(timeout=WAIT_MS)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
