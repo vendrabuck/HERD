@@ -1,9 +1,9 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import type { ComponentType } from "react";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createQueryClient } from "@/lib/createQueryClient";
 
 // Issue #2226: a saved filter value that is checked against a list the page
@@ -56,6 +56,9 @@ interface CheckedPage {
   /** Where the row's text stands; a closed confirm dialog may hold it too. */
   rowSelector: string;
   searchLabel: string;
+  selectAllLabel: string;
+  /** What the page offers once a row is selected. */
+  bulkAction: string;
   /** Every other filter of the page: label, value, saved key. */
   others: [string, string, string][];
 }
@@ -101,6 +104,8 @@ const PAGES: CheckedPage[] = [
     rowText: "dev-a",
     rowSelector: "td *",
     searchLabel: "Search devices",
+    selectAllLabel: "Select all devices on this page",
+    bulkAction: "Delete Selected",
     others: [
       ["Status", "OFFLINE", "status"],
       ["Topology", "CLOUD", "topology_type"],
@@ -136,6 +141,8 @@ const PAGES: CheckedPage[] = [
     rowText: "purpose one",
     rowSelector: "td span",
     searchLabel: "Search reservations",
+    selectAllLabel: "Select all reservations on this page",
+    bulkAction: "Cancel selected",
     others: [
       ["Status", "FAILED", "status"],
       ["Period", "past", "period"],
@@ -145,18 +152,37 @@ const PAGES: CheckedPage[] = [
 
 type ListState = "failed" | "loading" | "loaded";
 
-/** Serves the page; `list.state` decides how the checked list's next read ends. */
+/**
+ * Serves the page. `list.state` decides how the checked list's next read ends.
+ * The row answers every request but one that names `others[0]`, which matches
+ * nothing; `rowsHeld` holds each request for rows until `releaseRows`.
+ */
 function serve(page: CheckedPage, state: ListState, values = [page.value, page.otherValue]) {
-  const list = { state, values, held: false, release: () => {} };
+  const list = {
+    state,
+    values,
+    held: false,
+    release: () => {},
+    rowsHeld: false,
+    releaseRows: () => {},
+  };
   const rows: URLSearchParams[] = [];
   server.use(
-    http.get(page.rowsPath, ({ request }) => {
+    http.get(page.rowsPath, async ({ request }) => {
       const params = new URL(request.url).searchParams;
       // The walk of every device name asks for 500 at a time; the page asks for 50.
-      if (params.get("limit") === "50") rows.push(params);
+      if (params.get("limit") === "50") {
+        rows.push(params);
+        if (list.rowsHeld) {
+          await new Promise<void>((resolve) => {
+            list.releaseRows = resolve;
+          });
+        }
+      }
+      const none = params.has(page.others[0][2]);
       return HttpResponse.json({
-        items: [page.row],
-        total: 120,
+        items: none ? [] : [page.row],
+        total: none ? 0 : 120,
         skip: Number(params.get("skip") ?? 0),
         limit: 50,
       });
@@ -214,6 +240,25 @@ function sentFilters(page: CheckedPage): Record<string, unknown>[] {
   });
 }
 
+/** Runs every timer a page or the store could still save from, then reads what was sent. */
+async function sentAfterEveryTimer(page: CheckedPage) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+  return sentFilters(page);
+}
+
+/** The page's own loading state: Inventory's skeleton or Reservations' sentence. */
+const isLoadingRows = (status: HTMLElement) =>
+  status.querySelector(".animate-pulse") !== null ||
+  status.textContent === "Loading reservations...";
+const row = (page: CheckedPage) => screen.queryByText(page.rowText, { selector: page.rowSelector });
+const selectAll = (page: CheckedPage) =>
+  screen.queryByRole("checkbox", { name: page.selectAllLabel }) as HTMLInputElement | null;
+const bulk = (page: CheckedPage) => screen.queryByRole("button", { name: page.bulkAction });
+const retryButton = (page: CheckedPage) =>
+  panel().getByRole("button", { name: `Retry loading ${page.what}` });
+
 /** Opens the page and waits until the checked list is in `state`. */
 async function openIn(page: CheckedPage, state: "failed" | "loading") {
   const served = serve(page, state);
@@ -245,6 +290,11 @@ async function letListAnswer(
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = vi.fn();
   HTMLDialogElement.prototype.close = vi.fn();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  focusManager.setFocused(undefined);
 });
 
 beforeEach(() => {
@@ -314,19 +364,22 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
   });
 
   it("while the list loads, holds the rows, shows no error, and saves nothing by itself", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     save(page);
     const served = await openIn(page, "loading");
     expect(shownText(page)).toBe(page.loadingText);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(served.rows).toHaveLength(0);
+    expect(await sentAfterEveryTimer(page)).toEqual([]);
 
     await letListAnswer(page, served, "loading");
     await screen.findByText(page.rowText, { selector: page.rowSelector });
     expect(served.rows.map((params) => params.get(page.field))).toEqual([page.value]);
-    expect(sentFilters(page)).toEqual([]);
+    expect(await sentAfterEveryTimer(page)).toEqual([]);
   });
 
   it("a failed list shows the rows unfiltered under the error, and Retry applies the saved filter", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     save(page);
     const served = await openIn(page, "failed");
     expect(served.rows).toHaveLength(1);
@@ -335,32 +388,139 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
     const alert = panel().getByRole("alert");
     expect(alert).toHaveTextContent(`Could not load ${page.what}. the list is down`);
     expect(alert).toHaveTextContent(page.notApplied);
+    expect(await sentAfterEveryTimer(page)).toEqual([]);
 
     await letListAnswer(page, served, "failed");
     await waitFor(() => expect(served.rows).toHaveLength(2));
     expect(served.rows[1].get(page.field)).toBe(page.value);
     expect(select(page).value).toBe(page.value);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(await sentAfterEveryTimer(page)).toEqual([]);
     expect(stored(page)).toEqual({ search: "", [page.field]: page.value });
-    expect(sentFilters(page)).toEqual([]);
   });
 
-  it("a Retry that fails again shows the error again and still keeps the value", async () => {
+  it("while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     save(page);
     const served = await openIn(page, "failed");
     served.list.state = "loading";
-    fireEvent.click(panel().getByRole("button", { name: `Retry loading ${page.what}` }));
-    // While the Retry runs the list reads as loading, and the rows stay.
-    await waitFor(() => expect(panel().queryByRole("alert")).not.toBeInTheDocument());
-    expect(shownText(page)).toBe(page.loadingText);
-    expect(screen.getByText(page.rowText, { selector: page.rowSelector })).toBeInTheDocument();
+    const alert = panel().getByRole("alert");
+    const button = retryButton(page);
+    button.focus();
+    fireEvent.click(button);
     await waitFor(() => expect(served.list.held).toBe(true));
+    await waitFor(() => expect(button).toHaveTextContent("Retrying..."));
+    expect(panel().getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(`Could not load ${page.what}. the list is down`);
+    expect(alert).toHaveTextContent(page.notApplied);
+    expect(document.activeElement).toBe(button);
+    expect(shownText(page)).toBe(page.uncheckedText);
 
+    // Another filter is asked for at once, so the old row does not stay under it.
+    const [label, value, field] = page.others[0];
+    pick(label, value);
+    await waitFor(() => expect(served.rows.at(-1)?.get(field)).toBe(value));
+    expect(served.rows.at(-1)?.has(page.field)).toBe(false);
+    await waitFor(() => expect(row(page)).not.toBeInTheDocument());
+    expect(selectAll(page)?.checked ?? false).toBe(false);
+
+    // It fails again: the same error, never gone, and its button works again.
     served.list.state = "failed";
     await act(async () => served.list.release());
-    expect(await panel().findByRole("alert")).toHaveTextContent(page.notApplied);
-    expect(stored(page)).toEqual({ search: "", [page.field]: page.value });
-    expect(sentFilters(page)).toEqual([]);
+    await waitFor(() => expect(button).toHaveTextContent(/^Retry$/));
+    expect(panel().getByRole("alert")).toBe(alert);
+    expect(document.activeElement).toBe(button);
+    const kept = { search: "", [page.field]: page.value, [field]: value };
+    expect(await sentAfterEveryTimer(page)).toEqual([kept]);
+  });
+
+  it("a return to the window that reads a failed list again never removes the error", async () => {
+    save(page);
+    const served = await openIn(page, "failed");
+    const alert = panel().getByRole("alert");
+    served.list.state = "loading";
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(served.list.held).toBe(true));
+    await waitFor(() => expect(alert).toHaveTextContent("Retrying..."));
+    expect(panel().getByRole("alert")).toBe(alert);
+    expect(alert).toHaveTextContent(page.notApplied);
+    served.list.state = "failed";
+    await act(async () => served.list.release());
+    await waitFor(() => expect(alert).not.toHaveTextContent("Retrying..."));
+    expect(panel().getByRole("alert")).toBe(alert);
+  });
+
+  // The rows on screen answer the filters shown, or the page says it is loading.
+  describe("rows and the bulk selection", () => {
+    /** The page as it stands when the preferences arrive after its first, unfiltered rows. */
+    async function openThenLoadPreferences() {
+      const served = serve(page, "loading");
+      open(page);
+      await screen.findByText(page.rowText, { selector: page.rowSelector });
+      fireEvent.click(selectAll(page)!);
+      expect(bulk(page)).toBeInTheDocument();
+      act(() => save(page));
+      return served;
+    }
+
+    it("while the list loads, rows fetched before are not shown under another filter", async () => {
+      const served = await openThenLoadPreferences();
+      const [label, value, field] = page.others[0];
+      for (const change of [() => {}, () => pick(label, value)]) {
+        change();
+        expect(row(page)).not.toBeInTheDocument();
+        expect(screen.queryAllByRole("status").some(isLoadingRows)).toBe(true);
+        expect(screen.queryByText("(120)")).not.toBeInTheDocument();
+      }
+      expect(served.rows).toHaveLength(1);
+
+      await letListAnswer(page, served, "loading");
+      await waitFor(() => expect(served.rows.at(-1)?.get(page.field)).toBe(page.value));
+      expect(served.rows.at(-1)?.get(field)).toBe(value);
+      await waitFor(() => expect(screen.queryAllByRole("status").some(isLoadingRows)).toBe(false));
+      expect(row(page)).not.toBeInTheDocument();
+    });
+
+    it("while the list loads, no row can be selected and no bulk action is offered", async () => {
+      const served = await openThenLoadPreferences();
+      expect(selectAll(page)).not.toBeInTheDocument();
+      expect(bulk(page)).not.toBeInTheDocument();
+
+      // The selection was made on other rows, so it does not come back either.
+      await letListAnswer(page, served, "loading");
+      await screen.findByText(page.rowText, { selector: page.rowSelector });
+      expect(selectAll(page)).not.toBeChecked();
+      expect(bulk(page)).not.toBeInTheDocument();
+    });
+
+    it("after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected", async () => {
+      save(page);
+      const served = await openIn(page, "failed");
+      fireEvent.click(selectAll(page)!);
+      expect(bulk(page)).toBeInTheDocument();
+      served.list.rowsHeld = true;
+      const [label, value] = page.others[1];
+      pick(label, value);
+      await waitFor(() => expect(served.rows).toHaveLength(2));
+      // Not the same request again: the change is in it.
+      expect(String(served.rows[1])).not.toBe(String(served.rows[0]));
+      expect(served.rows[1].has(page.field)).toBe(false);
+
+      expect(row(page)?.closest("[aria-busy]")).toHaveAttribute("aria-busy", "true");
+      const boxes = within(screen.getByRole("table")).getAllByRole("checkbox");
+      expect(boxes).toHaveLength(2);
+      for (const box of boxes) expect(box).toBeDisabled();
+      expect(bulk(page)).not.toBeInTheDocument();
+
+      await act(async () => served.list.releaseRows());
+      await waitFor(() => expect(selectAll(page)).toBeEnabled());
+      expect(row(page)?.closest("[aria-busy]")).toHaveAttribute("aria-busy", "false");
+      expect(selectAll(page)).not.toBeChecked();
+      expect(panel().getByRole("alert")).toHaveTextContent(page.notApplied);
+    });
   });
 
   it("when Retry applies the saved filter, the list goes back to its first page", async () => {
@@ -402,6 +562,21 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
 
 describe("Reservations: the Category filter's own cases (issue #2226)", () => {
   const page = PAGES[1];
+
+  it("a Retry that applies the category takes a fresh period anchor, as choosing it does", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2030-01-01T00:00:00Z") });
+    save(page, { period: "past" });
+    const served = await openIn(page, "failed");
+    expect(served.rows.at(-1)?.get("ends_before")).toBe("2030-01-01T00:00:00.000Z");
+    vi.setSystemTime(new Date("2030-01-01T01:00:00Z"));
+    await letListAnswer(page, served, "failed");
+    await waitFor(() => expect(served.rows.at(-1)?.get("purpose_category")).toBe("training"));
+    expect(served.rows.at(-1)?.get("ends_before")).toBe("2030-01-01T01:00:00.000Z");
+    vi.setSystemTime(new Date("2030-01-01T02:00:00Z"));
+    pick("Category", "qa_regression");
+    await waitFor(() => expect(served.rows.at(-1)?.get("purpose_category")).toBe("qa_regression"));
+    expect(served.rows.at(-1)?.get("ends_before")).toBe("2030-01-01T02:00:00.000Z");
+  });
 
   it("a saved Unclassified is sent while the category list is failed: it is not checked", async () => {
     save(page, { purpose_category: "none" });

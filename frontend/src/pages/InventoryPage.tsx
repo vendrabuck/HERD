@@ -64,7 +64,7 @@ import type { SectionDefinition } from "@/types/template.types";
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-function SelectAllCheckbox({ checked, indeterminate, onChange }: { checked: boolean; indeterminate: boolean; onChange: () => void }) {
+function SelectAllCheckbox({ checked, indeterminate, disabled, onChange }: { checked: boolean; indeterminate: boolean; disabled: boolean; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.indeterminate = indeterminate;
@@ -75,6 +75,7 @@ function SelectAllCheckbox({ checked, indeterminate, onChange }: { checked: bool
       type="checkbox"
       checked={checked}
       onChange={onChange}
+      disabled={disabled}
       aria-label="Select all devices on this page"
       className="rounded border-gray-300"
     />
@@ -209,7 +210,7 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
   );
 }
 
-function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
+function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selectable, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; selectable: boolean; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer" onClick={rowClick(onClick)}>
       <td className="w-10 px-2 py-2">
@@ -229,6 +230,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
             type="checkbox"
             checked={selected}
             onChange={onToggle}
+            disabled={!selectable}
             onClick={(e) => e.stopPropagation()}
             aria-label={`Select device ${device.name}`}
             className="rounded border-gray-300"
@@ -420,7 +422,13 @@ export function InventoryPage() {
   const devicesQuery = usePaginatedDevices(filters, skip, limit, {
     enabled: !templatePending,
   });
-  const { data, isLoading } = devicesQuery;
+  // The rows on screen answer the filters beside them, or the page says it is
+  // loading (issue #2226). While the saved template waits for its list no
+  // request goes out, so no row is shown, not even one already fetched. While a
+  // request for new filters or another page is out, the rows are the previous
+  // view's: they stay, dimmed, and none can be selected for a bulk delete.
+  const data = templatePending ? undefined : devicesQuery.data;
+  const rowsOutdated = devicesQuery.isPlaceholderData;
   // A bulk delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a device Delete Selected is held until
   // that read lands or fails, also across leaving the page and coming back
@@ -455,7 +463,7 @@ export function InventoryPage() {
     persistFilters({ search: "", status: "", templateId: "", topologyType: "" });
   };
   const showClear = filtersApplied || searchInput !== "" || template.keep !== "";
-  const listLoading = isLoading || (templatePending && !data);
+  const listLoading = devicesQuery.isLoading || templatePending;
   const devices = data?.items;
   const total = data?.total ?? 0;
   const { data: deviceNameMap } = useAllDeviceNames();
@@ -473,7 +481,9 @@ export function InventoryPage() {
   });
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
   const selected: ReadonlySet<string> = new Set(
-    (devices ?? []).filter((d) => selection.key === viewKey && selection.ids.has(d.id)).map((d) => d.id),
+    (rowsOutdated ? [] : (devices ?? []))
+      .filter((d) => selection.key === viewKey && selection.ids.has(d.id))
+      .map((d) => d.id),
   );
   const setSelected = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -675,7 +685,7 @@ export function InventoryPage() {
                       its place would leave no way to choose All. */}
                   {template.keep !== templateId && (
                     <option value={template.keep}>
-                      {templateLabel(template.keep, templatesQuery, isAdmin).text}
+                      {templateLabel(template.keep, { data: templates, isError: template.listFailed }, isAdmin).text}
                     </option>
                   )}
                   {templates?.map((t) => (
@@ -726,7 +736,7 @@ export function InventoryPage() {
                   <SkeletonRows rows={5} />
                 </div>
               )}
-              {loadState(devicesQuery) === "error" && (
+              {!templatePending && loadState(devicesQuery) === "error" && (
                 <LoadError
                   what="devices"
                   error={devicesQuery.error}
@@ -735,8 +745,11 @@ export function InventoryPage() {
                   className="m-4"
                 />
               )}
-              {!isLoading && devices && (
-                <div className="overflow-x-auto">
+              {!listLoading && devices && (
+                <div
+                  aria-busy={rowsOutdated}
+                  className={`overflow-x-auto ${rowsOutdated ? "opacity-50" : ""}`}
+                >
                 {/* Vertical scroll lives on the outer page wrapper (h-full overflow-y-auto);
                     sticky header cells resolve against that scroll parent. */}
                 <table className="w-full min-w-[800px]">
@@ -748,6 +761,7 @@ export function InventoryPage() {
                           <SelectAllCheckbox
                             checked={devices.length > 0 && devices.every((d) => selected.has(d.id))}
                             indeterminate={selected.size > 0 && !devices.every((d) => selected.has(d.id))}
+                            disabled={rowsOutdated}
                             onChange={toggleAll}
                           />
                         </th>
@@ -808,7 +822,7 @@ export function InventoryPage() {
                         const expanded = expandedIds.has(device.id);
                         return (
                           <Fragment key={device.id}>
-                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
+                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} selectable={!rowsOutdated} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}

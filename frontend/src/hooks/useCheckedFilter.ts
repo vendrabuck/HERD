@@ -7,9 +7,12 @@ export interface CheckedFilter {
   keep: string;
   /** What to send: the value once a loaded list has it, "" (All) before that and otherwise. */
   applied: string;
-  /** The list is still loading: hold the rows, as a page does for its own first read. */
+  /**
+   * The list is still loading, so whether the value applies is not known: the
+   * page shows its loading state and none of the rows it may already hold.
+   */
   pending: boolean;
-  /** The list could not be read. */
+  /** The list could not be read, and has not been read since. */
   listFailed: boolean;
 }
 
@@ -47,23 +50,43 @@ export function checkFilter<T>(
   return { keep: checked, applied: checked, pending: false, listFailed };
 }
 
+/** `CheckedFilter` with the reason the list could not be read. */
+export interface PageCheckedFilter extends CheckedFilter {
+  listError: unknown;
+}
+
 /**
- * `checkFilter` for a page: a saved value also starts to apply without a click,
- * when a Retry succeeds, and `onAppliedChange` runs on every change of what is
- * applied so the page can go back to its first page. It is called while
- * rendering, so it may only set the calling component's own state.
+ * `checkFilter` for a page, with the two things that depend on what came before.
+ *
+ * A failed list stays failed, with its reason, until it is read: TanStack Query
+ * puts a query that never loaded back to pending on every refetch (a Retry, a
+ * return to the window), and the rows on screen are still unfiltered then.
+ *
+ * A saved value also starts to apply without a click, when a Retry succeeds.
+ * `onAppliedChange` runs on every change of what is applied, so the page can
+ * restart its view. It is called while rendering, so it may only set the
+ * calling component's own state.
  */
 export function useCheckedFilter<T>(
   value: string,
-  list: LoadableQuery<T>,
+  list: LoadableQuery<T> & { error: unknown },
   check: FilterCheck<T>,
   onAppliedChange: () => void,
-): CheckedFilter {
-  const result = checkFilter(value, list, check);
+): PageCheckedFilter {
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  const state = loadState(list, undefined, check.isValid);
+  if (state === "error" && (failure === null || failure.error !== list.error)) {
+    setFailure({ error: list.error });
+  } else if (state === "loaded" && failure !== null) {
+    setFailure(null);
+  }
+  const stillFailed = state === "loading" && failure !== null;
+  const read: LoadableQuery<T> = stillFailed ? { data: undefined, isError: true } : list;
+  const result = checkFilter(value, read, check);
   const [lastApplied, setLastApplied] = useState(result.applied);
   if (lastApplied !== result.applied) {
     setLastApplied(result.applied);
     onAppliedChange();
   }
-  return result;
+  return { ...result, listError: stillFailed ? failure.error : list.error };
 }

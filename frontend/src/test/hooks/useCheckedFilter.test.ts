@@ -1,17 +1,21 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { checkFilter, useCheckedFilter, type FilterCheck } from "@/hooks/useCheckedFilter";
-import type { LoadableQuery } from "@/lib/loadState";
 
 const check: FilterCheck<string[]> = {
   has: (list, value) => list.includes(value),
   isValid: Array.isArray,
   unchecked: ["none"],
 };
-const loading: LoadableQuery<string[]> = { data: undefined, isError: false };
-const failed: LoadableQuery<string[]> = { data: undefined, isError: true };
-const loaded = (data: string[], isError = false): LoadableQuery<string[]> => ({ data, isError });
-const unreadable = { data: { detail: "x" }, isError: false } as unknown as LoadableQuery<string[]>;
+interface List {
+  data: string[] | undefined;
+  isError: boolean;
+  error: unknown;
+}
+const loading: List = { data: undefined, isError: false, error: null };
+const failed: List = { data: undefined, isError: true, error: "down" };
+const loaded = (data: string[], isError = false): List => ({ data, isError, error: null });
+const unreadable = { data: { detail: "x" }, isError: false, error: null } as unknown as List;
 
 describe("checkFilter (issue #2226)", () => {
   it.each([
@@ -42,6 +46,26 @@ describe("checkFilter (issue #2226)", () => {
 });
 
 describe("useCheckedFilter (issue #2226)", () => {
+  it("stays failed with its reason while a failed list is read again, until it is read", () => {
+    const { result, rerender } = renderHook(
+      ({ list }) => useCheckedFilter("a", list, check, () => {}),
+      { initialProps: { list: loading } },
+    );
+    expect(result.current).toMatchObject({ pending: true, listFailed: false });
+    const stillFailed = { keep: "a", applied: "", pending: false, listFailed: true };
+    rerender({ list: failed });
+    expect(result.current).toEqual({ ...stillFailed, listError: "down" });
+    rerender({ list: loading });
+    expect(result.current).toEqual({ ...stillFailed, listError: "down" });
+    rerender({ list: { ...failed, error: "still down" } });
+    expect(result.current).toEqual({ ...stillFailed, listError: "still down" });
+    rerender({ list: loaded(["a"]) });
+    expect(result.current).toMatchObject({ applied: "a", listFailed: false });
+    // Read once, so a list that is out again is loading, not failed.
+    rerender({ list: loading });
+    expect(result.current).toMatchObject({ pending: true, listFailed: false });
+  });
+
   it("reports each change of the applied value once, and no other change of the list", () => {
     const onAppliedChange = vi.fn();
     const { result, rerender } = renderHook(

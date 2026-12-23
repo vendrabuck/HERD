@@ -202,12 +202,14 @@ function ReservationRow({
   reservation,
   topologyName,
   selected,
+  selectable,
   onToggleSelected,
   onClick,
 }: {
   reservation: Reservation;
   topologyName: TopologyNameText | null;
   selected: boolean;
+  selectable: boolean;
   onToggleSelected: () => void;
   onClick: () => void;
 }) {
@@ -238,7 +240,7 @@ function ReservationRow({
           type="checkbox"
           checked={selected}
           onChange={onToggleSelected}
-          disabled={locked}
+          disabled={locked || !selectable}
           aria-label={`Select reservation ${shortId}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -430,6 +432,16 @@ export function ReservationsPage() {
   const status = userStatus ?? stored.status;
   const period = userPeriod ?? stored.period;
   const rawCategory = userCategory ?? stored.purposeCategory;
+  // The period anchor: one instant per view, refreshed when a filter changes,
+  // never per request, so paging through one view stays consistent.
+  const [periodNow, setPeriodNow] = useState(() => new Date().toISOString());
+
+  // Any filter change returns to page one under a fresh period anchor.
+  const restartView = () => {
+    setSkip(0);
+    setPeriodNow(new Date().toISOString());
+  };
+
   // A saved category is checked against the server's current list, by the rule
   // InventoryPage uses for its template (issue #2226): the category to send and
   // the category to save are two values.
@@ -442,15 +454,11 @@ export function ReservationsPage() {
       isValid: (answer) => Array.isArray(answer?.categories),
       unchecked: [PURPOSE_CATEGORY_NONE],
     },
-    () => setSkip(0),
+    restartView,
   );
   const categories = category.listFailed ? undefined : categoriesQuery.data?.categories;
   const purposeCategory = category.applied;
   const categoryPending = category.pending;
-
-  // The period anchor: one instant per view, refreshed when a filter changes,
-  // never per request, so paging through one view stays consistent.
-  const [periodNow, setPeriodNow] = useState(() => new Date().toISOString());
 
   // Every write carries the WHOLE object, so the last write holds all fields.
   const latestRef = useRef<ReservationFilterState>({
@@ -471,12 +479,6 @@ export function ReservationsPage() {
     latestRef.current = { ...latestRef.current, ...patch };
     setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
   };
-  // Any filter change returns to page one under a fresh period anchor.
-  const restartView = () => {
-    setSkip(0);
-    setPeriodNow(new Date().toISOString());
-  };
-
   useEffect(() => {
     // Only typing arms the timer, and only when the text differs from what is
     // applied, so no stray timer can reset a page change (see InventoryPage).
@@ -545,7 +547,10 @@ export function ReservationsPage() {
     filtersApplied ? filters : undefined,
     { enabled: !categoryPending },
   );
-  const { data, isLoading } = reservationsQuery;
+  // As on InventoryPage (issue #2226): no row while the saved category waits
+  // for its list, and none selectable while the rows are the previous view's.
+  const data = categoryPending ? undefined : reservationsQuery.data;
+  const rowsOutdated = reservationsQuery.isPlaceholderData;
   const { data: deviceNames } = useAllDeviceNames();
   const reservations = data?.items;
   const total = data?.total ?? 0;
@@ -558,7 +563,11 @@ export function ReservationsPage() {
     [reservations],
   );
   const topologyNames = useTopologyNames(pageTopologyIds);
-  const listLoading = isLoading || (categoryPending && !data);
+  // An empty previous view says nothing about the new one.
+  const listLoading =
+    reservationsQuery.isLoading ||
+    categoryPending ||
+    (rowsOutdated && reservations !== undefined && reservations.length === 0);
 
   // Multi-select (issue #843). The selection is tagged with the view it was
   // made in (page, sort, the all-reservations toggle, and every filter with its
@@ -584,7 +593,7 @@ export function ReservationsPage() {
   // the server took is never sent again from the old row.
 
   const selectedIds = selection.key === viewKey ? selection.ids : NO_SELECTION;
-  const selectedRows = (reservations ?? []).filter((r) => selectedIds.has(r.id));
+  const selectedRows = (rowsOutdated ? [] : (reservations ?? [])).filter((r) => selectedIds.has(r.id));
   const pageCount = reservations?.length ?? 0;
   const allSelected = pageCount > 0 && selectedRows.length === pageCount;
   const setSelectedIds = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
@@ -770,7 +779,7 @@ export function ReservationsPage() {
               Loading reservations...
             </p>
           )}
-          {loadState(reservationsQuery) === "error" && (
+          {!categoryPending && loadState(reservationsQuery) === "error" && (
             <LoadError
               what="reservations"
               error={reservationsQuery.error}
@@ -779,7 +788,7 @@ export function ReservationsPage() {
               className="m-4"
             />
           )}
-          {reservations && reservations.length === 0 && (
+          {!listLoading && reservations && reservations.length === 0 && (
             filtersApplied ? (
               <EmptyState>
                 No reservations match the current filters.{" "}
@@ -796,7 +805,10 @@ export function ReservationsPage() {
             )
           )}
           {reservations && reservations.length > 0 && (
-            <div className="overflow-x-auto">
+            <div
+              aria-busy={rowsOutdated}
+              className={`overflow-x-auto ${rowsOutdated ? "opacity-50" : ""}`}
+            >
             <table className="w-full min-w-[1020px] lg:min-w-0">
               <thead>
                 <tr className="border-b border-gray-200">
@@ -808,6 +820,7 @@ export function ReservationsPage() {
                         if (el) el.indeterminate = selectedRows.length > 0 && !allSelected;
                       }}
                       onChange={toggleAll}
+                      disabled={rowsOutdated}
                       aria-label="Select all reservations on this page"
                       className="h-4 w-4 rounded border-gray-300"
                     />
@@ -856,6 +869,7 @@ export function ReservationsPage() {
                     reservation={res}
                     topologyName={topologyNameText(res.topology_id, topologyNames)}
                     selected={selectedIds.has(res.id)}
+                    selectable={!rowsOutdated}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}
                   />
