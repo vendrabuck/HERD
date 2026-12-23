@@ -304,6 +304,27 @@ def _member_place(place: int, key: Any, value: Any) -> int:
     return _DATA
 
 
+def _checked_place(place: int, key: Any, value: Any) -> int:
+    """The position of `value`, found under `key` in an object at `place`, as the
+    schema check reads it: _SCHEMA is a value the check reads as a schema, _SCHEMA_LIST
+    a list whose items are, _SCHEMA_MAP an object whose member values are, and _DATA
+    everything else, whatever its key. It differs from `_member_place`, which follows
+    the judgment: the check also reads the member values of `dependencies` as schemas
+    (`_CHECKED_SUBSCHEMA_MAP_KEYWORDS`). A tuple is a list, which its JSON text makes
+    it."""
+    if place == _SCHEMA_MAP:
+        return _SCHEMA
+    if place != _SCHEMA:
+        return _DATA
+    if key in _SUBSCHEMA_VALUE_KEYWORDS:
+        return _SCHEMA
+    if key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(value, (list, tuple)):
+        return _SCHEMA_LIST
+    if key in _CHECKED_SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+        return _SCHEMA_MAP
+    return _DATA
+
+
 def _structural_problem(schema: Any) -> str | None:
     """The fixed text of the first structural bound `schema` exceeds, or None.
 
@@ -314,13 +335,16 @@ def _structural_problem(schema: Any) -> str | None:
     quotes), so it stops early on a schema far past PUBLISHED_SCHEMA_MAX_BYTES; the
     exact length is checked by the caller once the walk has passed. Every object is
     counted toward PUBLISHED_SCHEMA_MAX_OBJECTS, wherever it sits, since a `$ref`
-    can make any of them a schema, and so is every `true` or `false` in a place
-    that holds a subschema (`_holds_boolean_subschemas`), which the schema check
-    reads as a schema too, and every list that is a member value of an object
-    whose member values are subschemas (under `_CHECKED_SUBSCHEMA_MAP_KEYWORDS`),
-    which the schema check reads as a schema too (a member of `dependencies` also as
-    an array of strings); such a list is also an array, its items counted as values.
-    Every array,
+    can make any of them a schema, and so is every `true`, `false`, or list the
+    schema check reads as a schema (`_checked_place`): from the root, and from each
+    schema so read, the value of a `_SUBSCHEMA_VALUE_KEYWORDS` key, an item of a
+    `_SUBSCHEMA_LIST_KEYWORDS` list, and a member value of a
+    `_CHECKED_SUBSCHEMA_MAP_KEYWORDS` object (a member of `dependencies` is also read
+    as an array of strings). Such a list is also an array, its items counted as
+    values. A `true`, `false`, or list inside data counts as a value only, whatever
+    its key. The count is of the schema as published, before the cleaning, which can
+    delete a counted member (one named `$id` in a map a `$ref` lands on) and moves
+    none, so it can be higher than what the check then reads, never lower. Every array,
     data included, is held to
     PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted,
     except the value of an `enum` keyword of a schema the library can enter by its
@@ -339,12 +363,12 @@ def _structural_problem(schema: Any) -> str | None:
     patterns = 0
     values = 1
     size = 0
-    # Each entry: a value, whether it is a list or an object whose items or member
-    # values sit where subschemas sit, its position (`_member_place`), and its level
-    # (the schema itself level 1).
-    stack: list[tuple[Any, bool, int, int]] = [(schema, False, _SCHEMA, 1)]
+    # Each entry: a value, its position as the schema check reads it
+    # (`_checked_place`), its position as the judgment enters it (`_member_place`), and
+    # its level (the schema itself level 1).
+    stack: list[tuple[Any, int, int, int]] = [(schema, _SCHEMA, _SCHEMA, 1)]
     while stack:
-        node, holds_subschemas, place, level = stack.pop()
+        node, checked, place, level = stack.pop()
         if level > PUBLISHED_SCHEMA_MAX_DEPTH and isinstance(node, (dict, list, tuple)):
             return SCHEMA_TOO_DEEP
         if isinstance(node, str):
@@ -374,10 +398,8 @@ def _structural_problem(schema: Any) -> str | None:
                     if len(key) > PUBLISHED_SCHEMA_MAX_STRING_CHARS:
                         return SCHEMA_STRING_TOO_LONG
                     size += len(key) + 4
-                if (
-                    isinstance(value, bool)
-                    and (holds_subschemas or key in _SUBSCHEMA_VALUE_KEYWORDS)
-                ) or (holds_subschemas and isinstance(value, (list, tuple))):
+                value_checked = _checked_place(checked, key, value)
+                if value_checked == _SCHEMA and isinstance(value, (bool, list, tuple)):
                     objects += 1
                     if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
                         return SCHEMA_TOO_MANY_OBJECTS
@@ -396,14 +418,7 @@ def _structural_problem(schema: Any) -> str | None:
                     for name in names:
                         if isinstance(name, str) and len(name) > PUBLISHED_SCHEMA_MAX_PATTERN_CHARS:
                             return SCHEMA_PATTERN_TOO_LONG
-                stack.append(
-                    (
-                        value,
-                        _holds_boolean_subschemas(key, value),
-                        _member_place(place, key, value),
-                        level + 1,
-                    )
-                )
+                stack.append((value, value_checked, _member_place(place, key, value), level + 1))
         elif isinstance(node, (list, tuple)):
             if place != _ENUM_VALUES and len(node) > PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS:
                 return SCHEMA_ARRAY_TOO_LONG
@@ -411,12 +426,14 @@ def _structural_problem(schema: Any) -> str | None:
             if values > PUBLISHED_SCHEMA_MAX_VALUES:
                 return SCHEMA_TOO_MANY_VALUES
             size += 2
+            item_checked = _SCHEMA if checked == _SCHEMA_LIST else _DATA
+            item_place = _SCHEMA if place == _SCHEMA_LIST else _DATA
             for item in node:
-                if holds_subschemas and isinstance(item, bool):
+                if item_checked == _SCHEMA and isinstance(item, (bool, list, tuple)):
                     objects += 1
                     if objects > PUBLISHED_SCHEMA_MAX_OBJECTS:
                         return SCHEMA_TOO_MANY_OBJECTS
-                stack.append((item, False, _SCHEMA if place == _SCHEMA_LIST else _DATA, level + 1))
+                stack.append((item, item_checked, item_place, level + 1))
         else:
             size += 1
         if size > PUBLISHED_SCHEMA_MAX_BYTES:
@@ -770,18 +787,6 @@ def _schema_to_check(cleaned: dict[str, Any]) -> dict[str, Any]:
     checked = _copy_json(cleaned)
     _string_sets_not_of_strings(checked, replace=True)
     return checked
-
-
-def _holds_boolean_subschemas(key: Any, value: Any) -> bool:
-    """Whether `value`, found under `key`, is a list or an object whose items or
-    member values sit where subschemas sit, so that a `true` or `false` among them
-    is a subschema the schema check reads (`_structural_problem` counts each), and so
-    is a list among the member values of such an object (counted the same way)."""
-    if isinstance(value, (list, tuple)):
-        return key in _SUBSCHEMA_LIST_KEYWORDS
-    if isinstance(value, dict):
-        return key in _CHECKED_SUBSCHEMA_MAP_KEYWORDS
-    return False
 
 
 # The keywords that can establish a base URI or switch the dialect, dropped from
