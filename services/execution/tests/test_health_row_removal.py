@@ -1,5 +1,6 @@
 """A health row does not outlive its device (issue #2134, OPS-POLL-4, OPS-POLL-7,
-OPS-POLL-8, OPS-POLL-14, OPS-POLL-15, OPS-POLL-16).
+OPS-POLL-8, OPS-POLL-14, OPS-POLL-15, OPS-POLL-16), and rows of devices outside the
+registry take no poll's place, however many there are (issue #2189, OPS-POLL-4).
 
 Each test runs the real tick (`run_tick`) with inventory answered at the HTTP level, so
 every row of the answer table goes through the production reads: the single device read
@@ -17,6 +18,7 @@ import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -30,6 +32,7 @@ from app.models.outbox import OutboxEvent
 from app.routers.health import require_admin
 from app.services import device_absence, health_scheduler
 from app.services.device_absence import devices_absent_from_inventory
+from app.services.device_names import INVENTORY_BATCH_MAX_IDS
 from app.services.health_scheduler import (
     CLAIM_WINDOW,
     TIER_IN_USE,
@@ -178,6 +181,9 @@ def inventory(monkeypatch):
         ),
     )
     monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", AsyncMock())
+    # The cached registry these tests fill was read: before that a tick takes no row
+    # outside it.
+    health_scheduler._registry_last_refresh = datetime.now(timezone.utc)
     return fake
 
 
@@ -298,7 +304,13 @@ async def test_a_tick_polls_the_registered_row_beside_the_unregistered_ones(inve
 
     stats = await run_tick(TestSessionLocal, client=None)
 
-    assert stats == {"rows_due": 3, "rows_claimed": 1, "polls_fired": 1, "polls_deferred": 0}
+    assert stats == {
+        "rows_due": 3,
+        "rows_unregistered": 2,
+        "rows_claimed": 1,
+        "polls_fired": 1,
+        "polls_deferred": 0,
+    }
     assert inventory.device_reads == [f"/devices/{polled}/internal"]
     row = await _row(polled)
     assert (row.last_status, row.consecutive_failures) == ("UNREACHABLE", 1)
@@ -583,6 +595,7 @@ def clock(monkeypatch):
 def registry(inventory, clock, monkeypatch):
     """`inventory` with the real registry refresh, on the test's clock."""
     monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", _real_refresh)
+    health_scheduler._registry_last_refresh = None
     return inventory
 
 
@@ -677,13 +690,13 @@ async def test_a_failure_to_make_rows_due_stops_neither_the_refresh_nor_the_tick
     assert await _row(gone) is None
 
 
-async def test_rows_past_one_chunk_are_made_due_too_and_a_tick_takes_its_batch(
+async def test_rows_past_one_chunk_are_made_due_too_and_a_tick_takes_its_share(
     registry, clock, monkeypatch
 ):
     """Five far-off rows in chunks of two: all due after one refresh, while the tick
-    still asks about no more than `HEALTH_POLL_BATCH_SIZE` of them."""
+    still asks about no more than `UNREGISTERED_ROWS_PER_TICK` of them."""
     monkeypatch.setattr(health_scheduler, "MAKE_DUE_CHUNK", 2)
-    monkeypatch.setattr(settings, "health_poll_batch_size", 3)
+    monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 3)
     for _ in range(5):
         await _row_at(clock.current + timedelta(days=1))
 
@@ -743,6 +756,167 @@ async def test_a_row_outlives_its_device_by_at_most_two_refreshes_and_two_ticks(
         clock.current += TICK
         assert clock.current - deleted_at <= 2 * REFRESH + 2 * TICK, "the row outlived the bound"
         await _tick()
+
+
+# --- Rows outside the registry take no poll's place (issue #2189, OPS-POLL-4) ---
+
+
+async def _rows_at(times: list[datetime]) -> list[uuid.UUID]:
+    ids = [uuid.uuid4() for _ in times]
+    async with TestSessionLocal() as db:
+        db.add_all(
+            DeviceHealthStatus(device_id=d, next_poll_at=at)
+            for d, at in zip(ids, times, strict=True)
+        )
+        await db.commit()
+    return ids
+
+
+@pytest.fixture
+def poll_starts(registry, monkeypatch):
+    """Every device read, so every poll `fire_poll` starts, as (device, time) in order.
+    The driver answers, so each poll reschedules its row one interval ahead."""
+    starts: list[tuple[uuid.UUID, datetime]] = []
+
+    async def _fetch_device(device_id):
+        starts.append((device_id, _Clock.current))
+        return {"template_id": str(uuid.uuid4()), "name": "sw1"}
+
+    async def _run(*args, **kwargs):
+        return SimpleNamespace(id=None, status="SUCCESS", output=None)
+
+    monkeypatch.setattr(health_scheduler, "fetch_device", _fetch_device)
+    monkeypatch.setattr(health_scheduler, "fetch_template", AsyncMock(return_value={}))
+    monkeypatch.setattr(health_scheduler, "run_driver_action", _run)
+    return starts
+
+
+@pytest.mark.parametrize("kind", ["existing", "deleted"])
+@pytest.mark.parametrize("outside", [0, 100, 500, 5000])
+async def test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows(
+    registry, clock, poll_starts, outside, kind
+):
+    """Two batches of registered devices with an interval of two ticks, so every tick has
+    exactly a full batch of polls due, beside `outside` rows the registry does not list:
+    existing devices whose rows are due all along the refresh period, or devices that
+    were all deleted at once, whose far-off rows the first refresh makes due together.
+    Over three refreshes no poll starts more than one interval and one tick after the
+    one before it. 5000 rows are more than the ticks of one refresh period take here."""
+    start = clock.current
+    batch = settings.health_poll_batch_size
+    interval = 2 * TICK
+    registered = await _rows_at([start + TICK * (n // batch) for n in range(2 * batch)])
+    registry.intervals.update({d: int(interval.total_seconds()) for d in registered})
+    if kind == "existing":
+        others = await _rows_at([start + REFRESH * n / outside for n in range(outside)])
+        registry.existing.update(others)
+    else:
+        others = await _rows_at([start + timedelta(days=1)] * outside)
+
+    ticks = 3 * REFRESH // TICK
+    per_tick = health_scheduler.UNREGISTERED_ROWS_PER_TICK
+    for n in range(1, ticks + 1):
+        fired = (await _tick())["polls_fired"]
+        assert fired == batch
+        if kind == "deleted":
+            left = await _count(DeviceHealthStatus) - len(registered) - 1
+            assert left == max(0, outside - n * per_tick)
+        clock.current += TICK
+
+    for n, device_id in enumerate(registered):
+        first_due = start + TICK * (n // batch)
+        times = [at for d, at in poll_starts if d == device_id]
+        assert times == [first_due + interval * i for i in range(len(times))]
+        assert len(times) == ticks // 2
+    # At most one request a tick, of at most inventory's cap.
+    assert len(registry.batches) <= ticks
+    assert all(len(asked) <= INVENTORY_BATCH_MAX_IDS for asked in registry.batches)
+    if kind == "existing":
+        assert await _count(DeviceHealthStatus) == len(registered) + outside + 1
+
+
+async def test_polls_past_the_batch_start_in_due_order_whatever_else_is_due(
+    registry, clock, poll_starts, monkeypatch
+):
+    """The wait of a poll is what the registered rows due before it need: with r of them
+    it starts in tick floor(r / batch) + 1. The rows outside the registry are due longer
+    than all of them, and are seeded in the opposite order of the registered ones."""
+    monkeypatch.setattr(settings, "health_poll_batch_size", 3)
+    start = clock.current
+    others = await _rows_at([start - timedelta(hours=1)] * 40)
+    registry.existing.update(others)
+    registered = await _rows_at([start - timedelta(seconds=n) for n in range(8)])
+    registry.intervals.update(dict.fromkeys(registered, DAY_SECONDS))
+
+    waiting = []
+    for _ in range(4):
+        stats = await _tick()
+        waiting.append(stats["rows_due"] - stats["rows_unregistered"] - stats["polls_fired"])
+        clock.current += TICK
+
+    oldest_first = registered[::-1]
+    assert [d for d, _ in poll_starts] == oldest_first
+    assert [at for _, at in poll_starts] == [start + TICK * (r // 3) for r in range(8)]
+    assert waiting == [5, 2, 0, 0]
+    # Every row outside the registry was asked about in the first tick, and once.
+    assert [sorted(asked) for asked in registry.batches] == [sorted(map(str, others))]
+
+
+@pytest.mark.parametrize("outside", [3, 700])
+async def test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh(
+    registry, clock, outside
+):
+    """Over five refresh periods no device is asked about twice within one of them, its
+    row is never removed, and none is left out."""
+    others = await _rows_at([clock.current] * outside)
+    registry.existing.update(others)
+    asked_at: dict[str, list[datetime]] = {str(d): [] for d in others}
+    for _ in range(5 * REFRESH // TICK):
+        before = len(registry.batches)
+        await _tick()
+        for asked in registry.batches[before:]:
+            for device_id in asked:
+                asked_at[device_id].append(clock.current)
+        clock.current += TICK
+    for times in asked_at.values():
+        assert len(times) == 5
+        assert all(b - a >= REFRESH for a, b in zip(times, times[1:], strict=False))
+    assert await _count(DeviceHealthStatus) == outside + 1
+
+
+async def test_before_the_registry_is_read_once_a_tick_defers_no_row(registry, clock, poll_starts):
+    """The service starts while inventory does not answer. The registry is empty, which
+    says nothing about any device: a due row keeps its place and is not asked about, so
+    the first tick that reads the registry polls it. A deleted device's row goes in that
+    tick too."""
+    start = clock.current
+    (registered, gone) = await _rows_at([start, start])
+    registry.intervals[registered] = DAY_SECONDS
+    answer, registry.intervals = registry.intervals, None
+
+    stats = await _tick()
+    assert (stats["rows_due"], stats["polls_fired"]) == (2, 0)
+    assert registry.batches == []
+    assert [_as_utc((await _row(d)).next_poll_at) for d in (registered, gone)] == [start, start]
+
+    registry.intervals = answer
+    clock.current += TICK
+    await _tick()
+    assert poll_starts == [(registered, start + TICK)]
+    assert await _row(gone) is None
+
+    # A later read that fails keeps the registry it had, and the tick goes on as usual.
+    registry.intervals = None
+    clock.current += REFRESH
+    (late,) = await _rows_at([clock.current])
+    await _tick()
+    assert await _row(late) is None
+
+
+async def test_a_tick_asks_inventory_one_request_at_most():
+    """What a tick takes outside the registry fits one request, and is not tied to the
+    batch of polls."""
+    assert health_scheduler.UNREGISTERED_ROWS_PER_TICK == INVENTORY_BATCH_MAX_IDS == 500
 
 
 # --- The absence read alone ---

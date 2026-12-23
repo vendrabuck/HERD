@@ -405,7 +405,7 @@ export function aiCommitTopologyUnwireableDetail(
 /** The AI commit's relay of a reservation window conflict (issue #2140), read by `aiCommitWindowConflictDetail`. */
 export interface AICommitWindowConflictDetail {
   error: "reservation_window_conflict";
-  /** `Failed to create reservation: <the reservations service's sentence>`, for a reader of text. */
+  /** `Failed to create reservation: <reason>`, with proposal roles in place of device ids, for a reader of text. */
   message: string;
   conflicts: WindowConflictDevice[];
 }

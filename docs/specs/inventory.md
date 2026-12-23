@@ -1610,6 +1610,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   except in the two transfer lists, which show the words alone (issue #2152). \
   Enforced in: `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`DeviceGroupDetailPage`); `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/nameLabels.ts` (`groupLabel`, `resolvedGroupLabel`, `resolvedDeviceLabel`) \
   Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `reads Unknown device in the table and in the transfer list`); `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`says Deleted group, with the id in the tooltip only, for a group auth no longer lists (issue #2152)`)
+- **INV-GRP-21.** The device panel (the device page and the Inventory list's expanded row)
+  says `None` under Device Groups only when the last answer to its by-device lookup is an
+  empty list. Before any answer it says `Loading...` while the lookup, or a Retry of it,
+  is out. A lookup that failed with no earlier answer, or an answer that is not a list,
+  shows `Could not load this device's groups.` and the reason with Retry in place of the
+  groups. When a lookup fails after an answer that was a list, what that answer gave (the
+  groups, or `None`) stays, under `Could not refresh this device's groups.` with the
+  reason and Retry (issue #2192). \
+  Enforced in: `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/loadState.ts` (`loadState`, `noEntries`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`shows Loading... and never None while the first read is out`, `shows the load error with Retry, and never None, when the read failed`, `reads again on Retry and shows the groups once the read succeeds`, `shows None, and no error, when the answer is an empty list`, `renders group memberships with nested user group names`, `shows the load error, never None, when the answer is %s`, `shows one error strip, and no refresh notice, when the Retry of an unreadable answer fails`, `keeps %s under a refresh notice when a later read fails`); `tests/e2e/test_device_panel_groups_load_error_playwright.py` (`test_a_failed_groups_read_shows_an_error_and_retry_shows_the_group`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls
