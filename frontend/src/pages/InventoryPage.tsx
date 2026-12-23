@@ -53,6 +53,7 @@ import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { rowsOnScreen, type RowsOnScreen } from "@/lib/rowsOnScreen";
 import { templateLabel } from "@/lib/nameLabels";
 import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -65,7 +66,9 @@ import type { SectionDefinition } from "@/types/template.types";
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked: boolean; indeterminate: boolean; held: boolean; onChange: () => void }) {
+type CheckboxProps = RowsOnScreen<Device>["checkboxProps"];
+
+function SelectAllCheckbox({ checked, indeterminate, checkboxProps, onChange }: { checked: boolean; indeterminate: boolean; checkboxProps: CheckboxProps; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.indeterminate = indeterminate;
@@ -76,7 +79,7 @@ function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked
       type="checkbox"
       checked={checked}
       onChange={onChange}
-      aria-disabled={held || undefined}
+      {...checkboxProps}
       aria-label="Select all devices on this page"
       className="rounded border-gray-300"
     />
@@ -193,7 +196,7 @@ function ExpandedPortsRow({ device, colSpan }: {
   );
 }
 
-function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selectable, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; selectable: boolean; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
+function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, checkboxProps, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; checkboxProps: CheckboxProps; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer" onClick={rowClick(onClick)}>
       <td className="w-10 px-2 py-2">
@@ -213,7 +216,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selec
             type="checkbox"
             checked={selected}
             onChange={onToggle}
-            aria-disabled={!selectable || undefined}
+            {...checkboxProps}
             onClick={(e) => e.stopPropagation()}
             aria-label={`Select device ${device.name}`}
             className="rounded border-gray-300"
@@ -411,7 +414,6 @@ export function InventoryPage() {
   // request for new filters or another page is out, the rows are the previous
   // view's: they stay, dimmed, and none can be selected for a bulk delete.
   const data = templatePending ? undefined : devicesQuery.data;
-  const rowsOutdated = devicesQuery.isPlaceholderData;
   // A bulk delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a device Delete Selected is held until
   // that read lands or fails, also across leaving the page and coming back
@@ -450,7 +452,7 @@ export function InventoryPage() {
   const devices = data?.items;
   const total = data?.total ?? 0;
   // Only rows are dimmed: an empty previous view shows the loading sentence.
-  const rowsDimmed = rowsOutdated && devices !== undefined && devices.length > 0;
+  const rows = rowsOnScreen(devicesQuery, devices);
 
   // The bulk selection is tagged with the view it was made in (page, page
   // size, applied search, and filters) and dropped under any other view; under
@@ -465,7 +467,7 @@ export function InventoryPage() {
   });
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
   const selected: ReadonlySet<string> = new Set(
-    (rowsOutdated ? [] : (devices ?? []))
+    rows.actionable
       .filter((d) => selection.key === viewKey && selection.ids.has(d.id))
       .map((d) => d.id),
   );
@@ -491,23 +493,24 @@ export function InventoryPage() {
 
   // Outdated rows ignore their checkboxes, which are aria-disabled rather than
   // disabled so that one with the focus keeps it.
-  const toggleOne = (id: string) => {
-    if (rowsOutdated) return;
-    const next = new Set(selected);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelected(next);
-  };
+  const toggleOne = (id: string) =>
+    rows.whenCurrent(() => {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setSelected(next);
+    });
 
-  const toggleAll = () => {
-    if (!devices || rowsOutdated) return;
-    const allSelected = devices.every((d) => selected.has(d.id));
-    if (allSelected) {
-      setSelected(NO_SELECTION);
-    } else {
-      setSelected(new Set(devices.map((d) => d.id)));
-    }
-  };
+  const toggleAll = () =>
+    rows.whenCurrent(() => {
+      if (!devices) return;
+      const allSelected = devices.every((d) => selected.has(d.id));
+      if (allSelected) {
+        setSelected(NO_SELECTION);
+      } else {
+        setSelected(new Set(devices.map((d) => d.id)));
+      }
+    });
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -720,7 +723,7 @@ export function InventoryPage() {
               <LoadErrorNotice what="devices" query={devicesQuery} className="m-4" />
               <div role="status" aria-live="polite">
                 {listLoading && <SkeletonRows rows={5} />}
-                {rowsDimmed && <span className="sr-only">Loading devices...</span>}
+                {rows.dimmed && <span className="sr-only">Loading devices...</span>}
               </div>
               {!templatePending && loadState(devicesQuery) === "error" && (
                 <LoadError
@@ -732,10 +735,7 @@ export function InventoryPage() {
                 />
               )}
               {!listLoading && devices && (
-                <div
-                  aria-busy={rowsDimmed}
-                  className={`overflow-x-auto ${rowsDimmed ? "opacity-50" : ""}`}
-                >
+                <div {...rows.boxProps}>
                 {/* Vertical scroll lives on the outer page wrapper (h-full overflow-y-auto);
                     sticky header cells resolve against that scroll parent. */}
                 <table className="w-full min-w-[800px]">
@@ -747,7 +747,7 @@ export function InventoryPage() {
                           <SelectAllCheckbox
                             checked={devices.length > 0 && devices.every((d) => selected.has(d.id))}
                             indeterminate={selected.size > 0 && !devices.every((d) => selected.has(d.id))}
-                            held={rowsOutdated}
+                            checkboxProps={rows.checkboxProps}
                             onChange={toggleAll}
                           />
                         </th>
@@ -769,7 +769,7 @@ export function InventoryPage() {
                             viewer. An empty placeholder is the previous
                             filters' answer while the new one loads, so it
                             says nothing about the current filters yet. */}
-                        {devicesQuery.isPlaceholderData ? (
+                        {rows.outdated ? (
                           <span role="status" aria-live="polite">
                             Loading devices...
                           </span>
@@ -808,7 +808,7 @@ export function InventoryPage() {
                         const expanded = expandedIds.has(device.id);
                         return (
                           <Fragment key={device.id}>
-                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} selectable={!rowsOutdated} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
+                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} checkboxProps={rows.checkboxProps} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}

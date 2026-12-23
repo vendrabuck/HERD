@@ -8,6 +8,7 @@ describe("rowsOnScreen (issues #2226, #2252)", () => {
     const act = vi.fn();
     const rows = rowsOnScreen({ isPlaceholderData: false }, ROWS);
     expect(rows.outdated).toBe(false);
+    expect(rows.dimmed).toBe(false);
     expect(rows.loadingInstead).toBe(false);
     expect(rows.actionable).toEqual(ROWS);
     expect(rows.boxProps["aria-busy"]).toBe(false);
@@ -21,6 +22,7 @@ describe("rowsOnScreen (issues #2226, #2252)", () => {
     const act = vi.fn();
     const rows = rowsOnScreen({ isPlaceholderData: true }, ROWS);
     expect(rows.outdated).toBe(true);
+    expect(rows.dimmed).toBe(true);
     expect(rows.loadingInstead).toBe(false);
     expect(rows.actionable).toEqual([]);
     expect(rows.boxProps["aria-busy"]).toBe(true);
@@ -33,6 +35,7 @@ describe("rowsOnScreen (issues #2226, #2252)", () => {
   it("an empty previous view is loading, not dimmed; an empty answer to this view is neither", () => {
     const previous = rowsOnScreen({ isPlaceholderData: true }, []);
     expect(previous.loadingInstead).toBe(true);
+    expect(previous.dimmed).toBe(false);
     expect(previous.boxProps["aria-busy"]).toBe(false);
     expect(previous.boxProps.className).not.toContain("opacity-50");
     expect(rowsOnScreen({ isPlaceholderData: false }, []).loadingInstead).toBe(false);

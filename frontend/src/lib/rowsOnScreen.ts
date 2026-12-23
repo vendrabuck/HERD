@@ -7,6 +7,8 @@ export interface RowsQuery {
 export interface RowsOnScreen<Row> {
   /** The rows do not answer the filters, sort, or page applied: this view's request is still out. */
   outdated: boolean;
+  /** There are outdated rows to dim, and to say in a status that the new ones are loading. */
+  dimmed: boolean;
   /** An empty previous view: the page shows its loading state, not that nothing matches. */
   loadingInstead: boolean;
   /**
@@ -45,6 +47,7 @@ export function rowsOnScreen<Row>(query: RowsQuery, rows: readonly Row[] | undef
   const dimmed = outdated && count > 0;
   return {
     outdated,
+    dimmed,
     loadingInstead: outdated && rows !== undefined && count === 0,
     actionable: outdated ? [] : (rows ?? []),
     boxProps: { "aria-busy": dimmed, className: `overflow-x-auto ${dimmed ? "opacity-50" : ""}` },
