@@ -2464,9 +2464,19 @@ plain sentences.
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`rejects any stale proposal before rendering a new one`, `discards the proposal with a toast when a role has no resolved device`, `discards the proposal with a toast when a proposed device duplicates one already on the canvas (mixed-node canvas)`, `renders a ghost element node and a device-sourced ghost attachment edge`)
 - **AI-UI-5.** In the proposal bar, Accept opens the commit dialog, Modify turns the ghosts
   into ordinary canvas items and closes the bar, and Reject removes them; a successful
-  commit removes the ghosts and navigates to the new topology. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleProposalAccept`, `handleProposalModify`, `handleProposalReject`); `frontend/src/components/topology-editor/AIProposalBar.tsx` (`AIProposalBar`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`accept opens the AI commit dialog with the pending proposal`, `modify accepts the ghost nodes for editing, shows a toast, and clears the proposal bar`, `reject removes the ghost nodes and clears the proposal bar`, `committing the AI proposal clears the proposal, rejects the ghost nodes, and navigates to the new topology`)
+  commit removes the ghosts and navigates to the new topology. In live edit of another
+  user's reservation, Modify leaves out each proposed device the palette marks at that
+  moment (`topology.md`, TOPO-UI-3, issue #2169), with every line on it, and places the
+  rest; an error toast that stays until dismissed names the devices left out,
+  `<owner_name> cannot see this device, so it was not placed: <name>` or, for several,
+  `<owner_name> cannot see these devices, so they were not placed: <name>, <name>`
+  (`The owner` for an empty or blank owner's name, `Unnamed device` for a blank device
+  name, `Unknown device` for a missing one, never an id). With no answer in hand nothing
+  is marked, so every device is placed and the draft's save decides (RES-FORK-4). A
+  proposal is not judged when it arrives, nor on Accept, which books a reservation of the
+  caller's own. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleProposalAccept`, `handleProposalModify`, `handleProposalReject`); `frontend/src/stores/topologyStore.ts` (`acceptProposalNodes`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerCannotSeeProposedText`); `frontend/src/components/topology-editor/AIProposalBar.tsx` (`AIProposalBar`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`Modify leaves a proposal's marked devices out, names them, and places the rest`, `Modify places a proposal whose devices the owner can see, with no refusal`, `Modify places every device of a proposal while %s`); `frontend/src/test/lib/ownerDeviceAccess.test.ts` (`names every device left out of a proposal, with words for a name it lacks`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`accept opens the AI commit dialog with the pending proposal`, `modify accepts the ghost nodes for editing, shows a toast, and clears the proposal bar`, `reject removes the ghost nodes and clears the proposal bar`, `committing the AI proposal clears the proposal, rejects the ghost nodes, and navigates to the new topology`)
 - **AI-UI-6.** The commit dialog defaults the name to `AI: <purpose> (<time>)`, refuses an
   end time not after the start time, and sends the proposal's elements and their
   attachment edges. The name input takes at most 100 UTF-16 units (`maxLength`), so never

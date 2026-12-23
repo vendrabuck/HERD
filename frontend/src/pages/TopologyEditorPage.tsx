@@ -62,6 +62,8 @@ import {
   sameJson,
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
+import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
 import { useAIStatus } from "@/api/ai";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
@@ -337,6 +339,10 @@ function TopologyEditorInner() {
         ? "not-owner"
         : "failed";
   const isLiveEdit = !!reservationId;
+  // Issue #2169: the devices an admin's draft and Commit would be refused for,
+  // because this reservation's owner cannot see them (RES-FORK-4, RES-PATCH-7).
+  // Nothing is asked outside live edit, where there is no reservation.
+  const ownerAccess = useOwnerDeviceAccess(liveReservation);
   const updateReservation = useUpdateReservation();
   const {
     data: fork,
@@ -1184,6 +1190,16 @@ function TopologyEditorInner() {
       // Prevent adding the same device twice
       if (allDeviceIds.includes(device.id)) return false;
 
+      // Issue #2169: the palette marks this device and starts no drag of it, but
+      // a drag begun before the answer came, or from another window, ends here.
+      if (ownerAccess.refuses(device.id)) {
+        toast.error(ownerCannotSeeText(ownerAccess.ownerName), {
+          id: "owner-cannot-see",
+          className: BREAK_ANYWHERE_CLASS,
+        });
+        return false;
+      }
+
       const newNode: Node<DeviceNodeData> = {
         id: genId(),
         type: "deviceNode",
@@ -1198,7 +1214,15 @@ function TopologyEditorInner() {
       addDeviceNode(newNode);
       return true;
     },
-    [isPaletteLocked, canvasReady, isLiveEdit, addDeviceNode, allDeviceIds, dynamicPrefill]
+    [
+      isPaletteLocked,
+      canvasReady,
+      isLiveEdit,
+      addDeviceNode,
+      allDeviceIds,
+      dynamicPrefill,
+      ownerAccess,
+    ]
   );
 
   const onDrop = useCallback(
@@ -1548,10 +1572,27 @@ function TopologyEditorInner() {
   const handleProposalModify = useCallback(() => {
     // Keep the ghost nodes/edges visible so the user can edit them manually.
     // Accepting them becomes an implicit part of saving the topology.
-    acceptProposalNodes();
+    // Issue #2169: the planner picks from every device this admin can see, so a
+    // device the palette marks is left out here, as a drop of it is refused.
+    // Accept is not judged: it books the admin's own reservation.
+    const proposed = nodes.filter((n) => n.data?.isProposal);
+    const refused = proposed.flatMap((n) => {
+      if (!isDeviceNode(n)) return [];
+      const { device } = n.data as DeviceNodeData;
+      return ownerAccess.refuses(device.id) ? [{ nodeId: n.id, name: device.name }] : [];
+    });
+    acceptProposalNodes(new Set(refused.map((r) => r.nodeId)));
     setPendingProposal(null);
-    toast("Proposal accepted for editing");
-  }, [acceptProposalNodes]);
+    if (refused.length > 0) {
+      toastErrorUntilDismissed(
+        ownerCannotSeeProposedText(ownerAccess.ownerName, refused.map((r) => r.name)),
+        { className: BREAK_ANYWHERE_CLASS },
+      );
+    }
+    if (refused.length === 0 || refused.length < proposed.length) {
+      toast("Proposal accepted for editing");
+    }
+  }, [acceptProposalNodes, nodes, ownerAccess]);
 
   const handleProposalReject = useCallback(() => {
     rejectProposalNodes();
@@ -2519,6 +2560,7 @@ function TopologyEditorInner() {
               canvasDeviceIds={allDeviceIds}
               onAddToCanvas={isPaletteLocked ? undefined : handleAddToCanvas}
               addDisabled={!canvasReady}
+              ownerAccess={ownerAccess}
             />
           </FloatingPanel>
 
