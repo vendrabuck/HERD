@@ -624,7 +624,7 @@ class Driver:
 
 | Event | Sequence |
 |---|---|
-| Wiring applied (activation, a saved wiring change of an active reservation, a retry) | login(), disconnect_ports(a, b) for each pair that left the wiring, connect_ports(a, b) for each pair that joined it, logout(); at activation there are only connects |
+| Wiring applied (activation, a saved wiring change of an active reservation, a retry) | login(), disconnect_ports(a, b) for each pair that left the wiring, connect_ports(a, b) for each pair of the wiring that is not connected yet, one whose earlier connect_ports failed included, logout(); at activation there are only connects |
 | Reservation cancelled, completed, or failed | login(), disconnect_ports(a, b) for each pair whose connect_ports succeeded, and for each pair whose connect_ports failed with a retryable reason (a call that timed out may still have landed, issue #1501), logout(); a switch with neither is not contacted. A disconnect_ports of a pair that is not connected must succeed |
 | Scheduled health poll of a device that has a poll interval (its own or its template's) | login(), status(), logout(); a failed login() ends the poll |
 
@@ -632,6 +632,11 @@ When multiple port pairs go through the same L1 switch in a single reservation, 
 execution service groups them: one login() call, every disconnect_ports call, every
 connect_ports call, then one logout() call. Each is an action of its own, so they share
 no session (see "One process and one instance per action" above).
+
+HERD takes a port of a Layer 1 switch to carry one cross-connect, and a successful
+connect_ports to have replaced whatever its two ports were connected to. So a pair gets no
+disconnect_ports call when another reservation has since connected one of its ports on
+that switch: HERD records the pair as released.
 
 ### Port identity
 
