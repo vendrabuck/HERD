@@ -433,17 +433,19 @@ in no group can be cabled to anything.
   existence check runs only while the boundary is on. \
   Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`, `DeviceNotFoundError`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
   Pinned by: `services/cabling/tests/test_service_unit.py` (`test_rejects_connection_when_device_does_not_exist`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_404_raises_device_not_found`, `test_device_group_guard_returns_group_ids`)
-- **TOPO-BOUND-3.** On single create, membership that cannot be read (transport error, or
-  a status of 400 or above other than 404) lets the connection through and logs
+- **TOPO-BOUND-3.** On single create, membership that cannot be read (a transport error,
+  a status of 400 or above other than 404, or a body that is not a list of objects each
+  with a UUID `id`: TOPO-CALL-1) lets the connection through and logs
   `device_group_boundary_unverified` (fail open). By decision (the docstring of
   `_enforce_device_group_boundary`, issue #392). \
   Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
-  Pinned by: `services/cabling/tests/test_service_unit.py` (`test_allows_when_inventory_unavailable_fail_open`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_unreachable_returns_none`, `test_device_group_guard_bad_response_returns_none`)
+  Pinned by: `services/cabling/tests/test_service_unit.py` (`test_allows_when_inventory_unavailable_fail_open`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_unreachable_returns_none`, `test_device_group_guard_bad_response_returns_none`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_group_list_that_cannot_be_used_is_not_known`, `test_a_single_create_on_such_group_lists_is_logged_as_unverified`)
 - **TOPO-BOUND-4.** On bulk create, membership that cannot be read for any device in the
-  batch refuses the whole request with 503 and creates nothing (fail closed). By decision
-  (the docstring of `_resolve_group_cache_for_batch`). \
+  batch, for any reason TOPO-BOUND-3 names, refuses the whole request with 503 and
+  creates nothing (fail closed). By decision (the docstring of
+  `_resolve_group_cache_for_batch`). \
   Enforced in: `services/cabling/app/services/connection_service.py` (`create_connections_bulk`, `_resolve_group_cache_for_batch`) \
-  Pinned by: `services/cabling/tests/test_connections_bulk.py` (`test_bulk_unverifiable_device_fails_closed_creates_nothing`, `test_bulk_unverifiable_device_503_creates_nothing_http`)
+  Pinned by: `services/cabling/tests/test_connections_bulk.py` (`test_bulk_unverifiable_device_fails_closed_creates_nothing`, `test_bulk_unverifiable_device_503_creates_nothing_http`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_bulk_create_on_such_group_lists_creates_nothing`, `test_usable_group_lists_still_decide_both_creates`)
 - **TOPO-BOUND-5.** Bulk reads each distinct device once, concurrently, before any row is
   judged; a device inventory answers 404 for rejects only the rows that name it. \
   Enforced in: `services/cabling/app/services/connection_service.py` (`_resolve_group_cache_for_batch`, `_cached_fetch_group_ids`) \
@@ -628,11 +630,12 @@ anyone but that reservation's owner or an admin.
   Enforced in: `services/cabling/app/routes/topologies.py` (`update_topology`) \
   Pinned by: `services/cabling/tests/test_topologies.py` (`test_update_topology_canvas_admin_bypasses_reservation_lock`, `test_update_topology_name_only_skips_reservation_lock`)
 - **TOPO-EDIT-6.** The lock fails open: a transport error, a status of 400 or above, or
-  a body it cannot read from reservations means no blocking reservation, and rows
-  naming another topology are ignored. By decision (the docstring of `find_blocking_reservations`; [ROLES.md](../ROLES.md),
+  a body from reservations that is not a list of objects (TOPO-CALL-1) means no blocking
+  reservation; a row naming another topology, or with no usable status or topology id, is
+  ignored and does not hide the others. By decision (the docstring of `find_blocking_reservations`; [ROLES.md](../ROLES.md),
   Delete a topology). \
   Enforced in: `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_reservation_guard_unreachable_fails_open`, `test_reservation_guard_bad_response_returns_empty`); `services/cabling/tests/test_failure_wording.py` (`test_a_body_fault_in_either_lookup_logs_its_traceback`); `services/cabling/tests/test_topology_delete_guard.py` (`test_edit_lock_lookup_still_fails_open_on_the_same_answers`, `test_edit_lock_lookup_still_skips_other_topology_rows`)
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_reservation_guard_unreachable_fails_open`, `test_reservation_guard_bad_response_returns_empty`); `services/cabling/tests/test_failure_wording.py` (`test_a_fault_that_is_not_the_calls_own_logs_its_traceback`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_reservation_list_that_cannot_be_used_blocks_nothing`, `test_a_row_without_a_usable_status_or_topology_does_not_hide_another`, `test_a_canvas_save_on_such_a_reservation_list_goes_through`, `test_a_usable_reservation_list_still_blocks_a_canvas_save`); `services/cabling/tests/test_topology_delete_guard.py` (`test_edit_lock_lookup_still_fails_open_on_the_same_answers`, `test_edit_lock_lookup_still_skips_other_topology_rows`)
 
 - **TOPO-EDIT-7.** Every topology answer carries `revision`, the count of writes to the
   topology (0 at create). An update naming `expected_revision` is written only while the
@@ -1472,12 +1475,15 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `RESOLVE_DEADLINE_SECONDS` (40; issue #2016): a name takes more bytes in the file than
   in a batch, so the 10 MiB file bound makes at most about 320 batches, and at t
   seconds a batch the deadline holds 40 / t batches, all 320 at 125 milliseconds each.
-  A failure of any batch, or the deadline passing (class `TimeoutError`), is 503 `Could
+  A failure of any batch, an answer that is not an object whose `resolved` is an object
+  of UUID strings and nulls (TOPO-CALL-1), or the deadline passing (class
+  `TimeoutError`), is 503 `Could
   not resolve device names; the import was not processed. Retry the request.` for the
   whole request, with no name resolved so far used. The answer names nothing of the
-  failure; the warning logged for it names the exception's class only. \
+  failure; the warning logged for it names the exception's class only, or for an answer
+  that cannot be used the reader's fixed reason. \
   Enforced in: `services/cabling/app/services/device_resolver.py` (`resolve_device_names`, `RESOLVE_DEADLINE_SECONDS`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `IMPORT_RESOLVE_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_resolver_failure_raises_503`, `test_device_resolver_returns_resolved_map`, `test_device_resolver_raises_on_transport_failure`, `test_device_resolver_empty_names_short_circuits`, `test_the_resolve_deadline_is_forty_seconds`, `test_device_resolver_past_its_deadline_raises_timeout`, `test_device_resolver_under_its_deadline_is_unchanged`); `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_import_whose_name_resolution_passes_its_deadline_is_503`)
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_resolver_failure_raises_503`, `test_device_resolver_returns_resolved_map`, `test_device_resolver_raises_on_transport_failure`, `test_device_resolver_empty_names_short_circuits`, `test_the_resolve_deadline_is_forty_seconds`, `test_device_resolver_past_its_deadline_raises_timeout`, `test_device_resolver_under_its_deadline_is_unchanged`); `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_import_whose_name_resolution_passes_its_deadline_is_503`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_name_answer_that_cannot_be_used_is_raised_with_its_reason`, `test_a_later_batch_that_cannot_be_used_gives_no_names_at_all`, `test_an_import_on_such_a_name_answer_is_the_503`)
 - **TOPO-BULK-10.** A row with no name is rejected `missing required field: name`; a row
   naming devices that did not resolve is rejected `unresolved device names: <names>`. A
   device name longer than 255 characters or holding a NUL character cannot name a
@@ -2969,7 +2975,8 @@ sections 8.4 to 8.14.
   <message>"}` and store nothing. The import holds each record's canvas to the same
   check (TOPO-BULK-21), rejecting the row with `canvas.<path>: <message>`. Name
   resolution then changes only `data.device.id`, to the id inventory answered, so the
-  import requires every id in inventory's answer to be a string or null and answers
+  import requires every id in inventory's answer to be a UUID string or null (a null
+  leaves its name unresolved, as an absent one is) and answers
   any other answer with the 503 of TOPO-BULK-9 before any row runs; every other canvas
   write builds its canvas from a stored one that TOPO-SHAPE-6 or TOPO-SHAPE-8 has
   already judged. The body check runs where the request body is validated, on the
@@ -2977,7 +2984,7 @@ sections 8.4 to 8.14.
   to about 280 ms, more the smaller and more numerous its items and the more nested
   containers they hold. \
   Enforced in: `services/cabling/app/services/canvas_shape.py` (`CanvasData`, `_check_canvas_data`); `services/cabling/app/schemas/topology.py` (`TopologyUpdate`); `services/cabling/app/schemas/template.py` (`TemplateCreate`, `TemplateUpdate`); `services/cabling/app/schemas/fork.py` (`ForkCanvasUpdate`, `ForkSaveRequest`); `services/cabling/app/services/bulk_service.py` (`_import_topology_rows`, `import_topologies`) \
-  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_a_topology_put_refuses_a_bad_canvas_and_stores_nothing`, `test_a_template_create_and_update_refuse_a_bad_canvas`, `test_a_fork_canvas_put_and_save_refuse_a_bad_canvas`, `test_a_resolved_device_id_that_is_not_a_string_refuses_the_import`); `tests/integration/test_bulk_import_export.py` (`test_a_canvas_without_the_shape_is_a_422_and_the_topology_exports_as_stored`)
+  Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_a_topology_put_refuses_a_bad_canvas_and_stores_nothing`, `test_a_template_create_and_update_refuse_a_bad_canvas`, `test_a_fork_canvas_put_and_save_refuse_a_bad_canvas`, `test_a_resolved_device_id_that_is_not_a_uuid_refuses_the_import`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_null_id_leaves_its_name_unresolved`); `tests/integration/test_bulk_import_export.py` (`test_a_canvas_without_the_shape_is_a_422_and_the_topology_exports_as_stored`)
 - **TOPO-SHAPE-6.** A stored topology, topology version, or template canvas that does
   not have the shape answers 409 `Stored canvas cannot be read; save a new canvas to
   replace it, or delete it` on every route that reads it: the topology GET, clone, both
@@ -3478,20 +3485,25 @@ Calls into this area are in section 7. Cabling publishes no event.
 - **TOPO-CALL-1.** When one of these calls fails, the answer and every log line carry
   the exception's class name and fixed wording only, and no value from the answer: the visibility, device-group, edit lock, delete
   guard, name resolution, and routing-pass lookups, and an import row that raised. The
-  edit lock and the device-group lookup add a traceback for any fault that is not a
-  transport error (`httpx.HTTPError`), such as one in their own reading of the body. The visibility lookup,
-  the delete guard, and both routing-pass lookups read the body through
-  `herd_common.upstream_body.read_json_body`, and a body each cannot use (not JSON,
-  nested too deep, or not of the documented shape: the visibility answer an object
-  whose `device_ids` is a list of UUID strings, the device batch a list of objects each
-  with a UUID `id`, the config an object or null whose `config` is an object or null
-  and whose `id` is a UUID or absent) fails closed as a failed call does, with the
-  fixed reason. Two readings are lenient by decision: a visibility object with no
-  `device_ids` key reads as an empty set (a `device_ids` of null cannot be used), and
-  the config fetch reads an `id` that JSON makes false (null, `0`, `0.0`, `""`,
+  edit lock and the device-group lookup add a traceback for any fault that is neither a
+  transport error (`httpx.HTTPError`) nor a body they cannot use. Every one of them reads
+  the body through `herd_common.upstream_body.read_json_body` (issues #1577, #2256), and a
+  body one cannot use (not JSON, nested too deep, or not of the documented shape: the
+  visibility answer an object whose `device_ids` is a list of UUID strings, the device
+  batch a list of objects each with a UUID `id`, the config an object or null whose
+  `config` is an object or null and whose `id` is a UUID or absent, the device groups a
+  list of objects each with a UUID `id`, the name resolution an object whose `resolved`
+  is an object of UUID strings and nulls, the edit lock's reservations a list of
+  objects, the delete guard's what TOPO-DEL-3 names) is answered as that lookup's failed
+  call is: the edit lock finds no reservation, the device-group lookup answers that the
+  groups are not known (TOPO-BOUND-3, TOPO-BOUND-4), and every other one fails closed. The log line holds the fixed reason, or for the delete
+  guard the class name. Three readings are lenient by decision: a visibility object with
+  no `device_ids` key reads as an empty set (a `device_ids` of null cannot be used), a
+  null id in the name resolution leaves its name unresolved (TOPO-SHAPE-5), and the config
+  fetch reads an `id` that JSON makes false (null, `0`, `0.0`, `""`,
   `false`, `[]`, or `{}`) as absent, so that config has no version id. \
   Enforced in: `services/cabling/app/services/visible_devices.py` (`fetch_visible_device_ids`); `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`); `services/cabling/app/services/connection_service.py` (`_resolve_group_cache_for_batch`); `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations`, `find_blocking_reservations_strict`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_rows`); `services/cabling/app/services/l3_validation.py` (`L3InventoryContext`) \
-  Pinned by: `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_unexpected_row_failure_is_reported_by_class_only`, `test_the_visibility_lookup_logs_and_raises_the_class_only`, `test_the_edit_lock_lookup_logs_the_class_only`, `test_the_delete_guard_logs_the_class_only`, `test_the_delete_guard_logs_an_unreadable_body_by_class_only`, `test_the_device_group_lookup_logs_the_class_only`, `test_the_bulk_device_group_lookup_logs_the_class_only`, `test_the_routing_pass_failure_carries_the_class_only`, `test_a_body_fault_in_either_lookup_logs_its_traceback`, `test_the_delete_guard_answers_a_body_nested_too_deep_with_its_503`, `test_a_visibility_body_that_cannot_be_used_fails_closed`, `test_a_visibility_body_of_uuid_strings_is_read`, `test_a_visibility_object_with_no_device_ids_reads_as_none_visible`, `test_a_config_id_that_json_makes_false_reads_as_absent`, `test_a_routing_pass_body_that_cannot_be_used_fails_closed`, `test_a_routing_pass_body_of_the_documented_shape_is_read`)
+  Pinned by: `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_unexpected_row_failure_is_reported_by_class_only`, `test_the_visibility_lookup_logs_and_raises_the_class_only`, `test_the_edit_lock_lookup_logs_the_class_only`, `test_the_delete_guard_logs_the_class_only`, `test_the_delete_guard_logs_an_unreadable_body_by_class_only`, `test_the_device_group_lookup_logs_the_class_only`, `test_the_bulk_device_group_lookup_logs_the_class_only`, `test_the_routing_pass_failure_carries_the_class_only`, `test_a_fault_that_is_not_the_calls_own_logs_its_traceback`, `test_the_delete_guard_answers_a_body_nested_too_deep_with_its_503`, `test_a_visibility_body_that_cannot_be_used_fails_closed`, `test_a_visibility_body_of_uuid_strings_is_read`, `test_a_visibility_object_with_no_device_ids_reads_as_none_visible`, `test_a_config_id_that_json_makes_false_reads_as_absent`, `test_a_routing_pass_body_that_cannot_be_used_fails_closed`, `test_a_routing_pass_body_of_the_documented_shape_is_read`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_group_list_that_cannot_be_used_is_not_known`, `test_a_reservation_list_that_cannot_be_used_blocks_nothing`, `test_a_name_answer_that_cannot_be_used_is_raised_with_its_reason`)
 
 ## 11. Configuration
 
