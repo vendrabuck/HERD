@@ -842,9 +842,14 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`) \
   Pinned by: `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_uses_20s_timeout`); `services/reservations/tests/test_reservations.py` (`test_create_reservation_validation_skipped_without_topology`)
 - **RES-TOPO-2.** A canvas device outside the booking's `device_ids` refuses the booking
-  with a structured 422, checked before connectivity. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `TopologyDeviceNotMember`) \
-  Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_blocked_by_topology_device_not_member`); `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_membership_checked_before_connectivity`)
+  with a structured 422, checked before connectivity. The create dialog names each such
+  device, by the device listing and then by the topology's stored canvas, else `Unknown
+  device`, never by its id: `Reservation refused: the saved topology holds 1 device this
+  booking leaves out`, at most 5 names and `and <n> more`, then `Book it too, or take it
+  off the topology and save it first.` (`N devices` and `them` for more than one; issue
+  #2242). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `TopologyDeviceNotMember`); `frontend/src/lib/topologyKeepsDevice.ts` (`topologyKeepsDeviceOnCreateText`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`topologyDeviceName`) \
+  Pinned by: `frontend/src/test/lib/topologyKeepsDevice.test.ts` (`names each device the saved topology holds and the booking leaves out, never by its id`, `is null for any other failure`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`names the topology's device a refused booking leaves out, by the listing and then by the caller's lookup (issue #2242)`); `services/reservations/tests/test_reservations.py` (`test_create_reservation_blocked_by_topology_device_not_member`); `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_membership_checked_before_connectivity`)
 - **RES-TOPO-3.** Unreachable edges with no route problem refuse the booking with a 422
   whose `detail` is a string naming at most five edges, with every edge's two devices
   beside it (RES-CREATE-23). \
