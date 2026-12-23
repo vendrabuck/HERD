@@ -18,6 +18,9 @@ interface LiveEditBarProps {
   // block: the save answers 200 for them and wires everything else.
   serverInvalidEdgeCount?: number;
   isCommitting: boolean;
+  // A version restore is under way (TOPO-UIFORK-6): the canvas on screen is about to
+  // be replaced, so Commit waits for the restored one.
+  isRestoring?: boolean;
   // False until the reservation's fork has been fetched and hydrated onto the
   // canvas (TopologyEditorPage's forkLoaded state). Committing before then
   // would save whatever is currently in the store, which is an empty canvas
@@ -56,6 +59,7 @@ export function LiveEditBar({
   invalidEdgeCount,
   serverInvalidEdgeCount = 0,
   isCommitting,
+  isRestoring = false,
   forkLoaded,
   reservationStatus,
   autosaveStatus,
@@ -69,9 +73,11 @@ export function LiveEditBar({
     ? "Committing..."
     : !forkLoaded
       ? "Loading fork..."
-      : reservationStatus === "loading"
-        ? "Loading reservation..."
-        : "Commit to reservation";
+      : isRestoring
+        ? "Restoring version..."
+        : reservationStatus === "loading"
+          ? "Loading reservation..."
+          : "Commit to reservation";
   return (
     <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 bg-white border-2 border-blue-400 rounded-lg shadow-lg px-4 py-3 max-w-2xl">
       <div className="flex items-start gap-4">
@@ -140,7 +146,7 @@ export function LiveEditBar({
           </button>
           <button
             onClick={onCommit}
-            disabled={blocked || isCommitting || !forkLoaded || !reservationLoaded}
+            disabled={blocked || isCommitting || isRestoring || !forkLoaded || !reservationLoaded}
             title={
               blocked
                 ? `Cannot commit: ${invalidEdgeCount} edge${invalidEdgeCount !== 1 ? "s" : ""} have no physical path`

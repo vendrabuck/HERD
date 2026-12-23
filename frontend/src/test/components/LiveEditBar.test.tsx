@@ -62,6 +62,14 @@ describe("LiveEditBar", () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  it("disables commit and reads 'Restoring version...' while a restore is under way (issue #2241)", () => {
+    const { onCommit } = makeBar({ isRestoring: true });
+    const commit = screen.getByRole("button", { name: "Restoring version..." });
+    expect(commit).toBeDisabled();
+    fireEvent.click(commit);
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
   it("disables commit and reads 'Loading fork...' while the fork has not hydrated yet", () => {
     const { onCommit } = makeBar({ forkLoaded: false });
     const commit = screen.getByRole("button", { name: "Loading fork..." });

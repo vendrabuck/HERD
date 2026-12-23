@@ -486,15 +486,29 @@ function TopologyEditorInner() {
   // single combined memo below would) is wasted work.
   const strippedEdges = useMemo(() => edges.map(stripTransientEdgeFields), [edges]);
 
-  // The live draft canvas as it would be persisted right now: every canvas this
-  // page sends is this one, and every device list, count, and blocking line it
-  // derives below is read from it, so none can hold an item of an AI proposal
-  // under review that the canvas leaves out (issue #2228). Computed early (ahead
-  // of the read-only/render wiring below) because useForkVersionPreview needs it
-  // as the "current draft" side of a diff.
-  const persistableCanvas = useMemo<CanvasData>(
+  // The canvas on screen as a save would send it. It is the person's own only while no
+  // version or diff is on screen: `persistableCanvas` below is the one to send. Computed
+  // early (ahead of the read-only/render wiring below) because useForkVersionPreview
+  // needs it as the "current draft" side of a diff.
+  const screenCanvas = useMemo<CanvasData>(
     () => persistableCanvasOf(nodes, strippedEdges, selectedEdgeLayer),
     [nodes, strippedEdges, selectedEdgeLayer],
+  );
+
+  // A plain topology's version preview: the version on screen, and the canvas Exit
+  // puts back. Set and cleared together, in one render with the canvas itself.
+  const [previewVersion, setPreviewVersion] = useState<TopologyVersion | null>(null);
+  const [preservedBeforePreview, setPreservedBeforePreview] = useState<CanvasData | null>(null);
+  const keptCanvas = previewVersion !== null ? preservedBeforePreview : null;
+  const keptPersistableCanvas = useMemo<CanvasData | null>(
+    () =>
+      keptCanvas &&
+      persistableCanvasOf(
+        keptCanvas.nodes,
+        keptCanvas.edges.map(stripTransientEdgeFields),
+        keptCanvas.selectedEdgeLayer,
+      ),
+    [keptCanvas],
   );
 
   // The canvas on screen, a proposal's ghosts included: what a fork history view
@@ -511,8 +525,10 @@ function TopologyEditorInner() {
   // forkPreview. A ref breaks the cycle: forkPreview gets a stable wrapper
   // now, autosave is constructed later, and an effect keeps the ref pointed
   // at the current flush.
-  const flushAutosaveRef = useRef<() => void>(() => {});
+  const flushAutosaveRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const flushAutosave = useCallback(() => flushAutosaveRef.current(), []);
+  const forgetDraftBaselineRef = useRef<() => void>(() => {});
+  const forgetDraftBaseline = useCallback(() => forgetDraftBaselineRef.current(), []);
 
   // Fork version preview/diff/restore state (issue #622, ADR 0006 addendum).
   // Inert outside live-edit mode (reservationId null keeps every query
@@ -520,14 +536,23 @@ function TopologyEditorInner() {
   // page only wires its result to the ReactFlow props and ForkHistoryPanel.
   const forkPreview = useForkVersionPreview({
     reservationId: isLiveEdit ? reservationId : null,
-    currentCanvas: persistableCanvas,
+    currentCanvas: screenCanvas,
     liveCanvas,
     loadCanvas: loadCanvasAndClearRouteProblems,
     heldDeviceIds: liveReservation?.device_ids,
     readHeldDeviceIds,
     flushAutosave,
+    onDraftReplaced: forgetDraftBaseline,
   });
   const isHistoryViewActive = forkPreview.isActive;
+
+  // The person's own canvas as a save would send it, whatever is on screen: while a
+  // version or a diff stands in for it, the one Exit brings back (TOPO-UI-41,
+  // TOPO-UIFORK-14, issues #2241 and #2242). Every canvas this page sends is this one,
+  // and every device list, count, and blocking line it derives below is read from it, so
+  // none can hold a previewed version, nor an item of an AI proposal under review that
+  // the canvas leaves out (issue #2228).
+  const persistableCanvas = keptPersistableCanvas ?? forkPreview.keptDraft ?? screenCanvas;
   const historyViewBannerMode: "preview" | "diff" | null =
     forkPreview.mode === "preview" || forkPreview.mode === "diff" ? forkPreview.mode : null;
 
@@ -536,8 +561,13 @@ function TopologyEditorInner() {
   // draft. A history view must lock editing too, not just hide Save: it has
   // hijacked the store's nodes/edges (see useForkVersionPreview), so an edit
   // made while it is up would corrupt the overlay and, if it ever reached
-  // autosave, the draft itself.
-  const isReadOnly = isArchivedFork || isHistoryViewActive;
+  // autosave, the draft itself. So does a restore, from its confirm until the
+  // restored canvas is on screen: it replaces whatever is there (issue #2241).
+  const isReadOnly = isArchivedFork || isHistoryViewActive || forkPreview.isRestoring;
+  // A stored version (or a fork diff) stands in for the live canvas. The proposal
+  // bar is hidden meanwhile, since the items it decides on are not on screen; they
+  // and it come back on exit (issue #2228).
+  const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
 
   const { data: aiStatus } = useAIStatus();
   const viewerRole = useAuthStore((s) => s.user?.role);
@@ -587,9 +617,12 @@ function TopologyEditorInner() {
   // Issue #1784: each line is handed over in a shape React Flow can draw
   // (drawableEdge); the store keeps it as stored.
   const { renderEdges, bundleMembers } = useMemo(() => {
-    const grouped = groupEdgesForRender(withServerEdgeProblems(edges, serverEdgeProblems), isReadOnly);
+    // The verdicts are the person's draft's: a PUT or a Commit answered while a
+    // version is on screen paints none of its lines.
+    const problems = isVersionOnScreen ? EMPTY_SERVER_EDGE_PROBLEMS : serverEdgeProblems;
+    const grouped = groupEdgesForRender(withServerEdgeProblems(edges, problems), isReadOnly);
     return { ...grouped, renderEdges: grouped.renderEdges.map(drawableEdge) };
-  }, [edges, serverEdgeProblems, isReadOnly]);
+  }, [edges, serverEdgeProblems, isVersionOnScreen, isReadOnly]);
 
   // A select or remove EdgeChange targeting a bundle id is expanded into the
   // same change against every one of its member ids before forwarding to
@@ -858,8 +891,6 @@ function TopologyEditorInner() {
   const [templateName, setTemplateName] = useState("");
   const [templateError, setTemplateError] = useState<string | null>(null);
   const [description, setDescription] = useState("");
-  const [previewVersion, setPreviewVersion] = useState<TopologyVersion | null>(null);
-  const [preservedBeforePreview, setPreservedBeforePreview] = useState<CanvasData | null>(null);
   const [diffPair, setDiffPair] = useState<{ a: TopologyVersion; b: TopologyVersion } | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<TopologyVersion | null>(null);
   const [blockingReservations, setBlockingReservations] = useState<
@@ -870,6 +901,9 @@ function TopologyEditorInner() {
   // from a superseded or exited preview can never clobber the store after the
   // fact (issue #627).
   const previewRequestRef = useRef(0);
+  // The token of the version still loading, if any: a refused Save drops that one and
+  // no other landing (`endViewForRefusedSave`).
+  const loadingPreviewRef = useRef<number | null>(null);
   // Issue #1315: this editor's canvas is ready only once the load effect below
   // has loaded it (the wrapper remounts the editor per topology and
   // reservation, so this starts false for each). Editing and the write
@@ -883,10 +917,6 @@ function TopologyEditorInner() {
   // as it is: its other consumers (dragging, selecting, drawing lines, the
   // routing panel, the edge grouping) keep their plain-preview behavior.
   const isPaletteLocked = isReadOnly || previewVersion !== null;
-  // A stored version (or a fork diff) stands in for the live canvas. The proposal
-  // bar is hidden meanwhile, since the items it decides on are not on screen; they
-  // and it come back on exit (issue #2228).
-  const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
   const restoreVersion = useRestoreVersion(id);
   // Issue #1653 review: a Restore is in flight from its click until the
   // restored canvas is on screen or the restore has failed. The mutation's own
@@ -959,7 +989,7 @@ function TopologyEditorInner() {
   // fields). An AI proposal under review is not an edit: Save does not store it
   // (issue #2228). During a version preview the canvas on screen is the version's;
   // the edits at stake are the canvas preserved for Exit, so that one is
-  // compared. While a Restore is in flight, the stored canvas from before it
+  // compared (`persistableCanvas`). While a Restore is in flight, the stored canvas from before it
   // is the one compared (storedBeforeRestore). A swap of the canvas on screen
   // (a preview landing, Exit, a Restore landing) commits in one render with
   // the state that says what to compare it with, so no render reads a swap
@@ -969,17 +999,6 @@ function TopologyEditorInner() {
   // reload would not show; an archived fork is read-only. Never while signed
   // out either: signing out empties the canvas store (TOPO-UI-13), so no edit
   // is left to keep, and the redirect to /login must not wait on a question.
-  const canvasAtStake = useMemo<CanvasData>(
-    () =>
-      previewVersion !== null && preservedBeforePreview
-        ? persistableCanvasOf(
-            preservedBeforePreview.nodes,
-            preservedBeforePreview.edges.map(stripTransientEdgeFields),
-            preservedBeforePreview.selectedEdgeLayer,
-          )
-        : persistableCanvas,
-    [previewVersion, preservedBeforePreview, persistableCanvas],
-  );
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   // The stored canvas the edits are compared with; the AI commit's own check
   // below reads the same one (issue #1659).
@@ -990,7 +1009,7 @@ function TopologyEditorInner() {
     isAuthenticated &&
     !isLiveEdit &&
     canvasReady &&
-    canvasHasUnsavedEdits(unsavedBaseline, canvasAtStake);
+    canvasHasUnsavedEdits(unsavedBaseline, persistableCanvas);
   const unsavedGuard = useUnsavedChangesGuard(hasUnsavedChanges);
 
   // Load canvas data from backend when the source loads. Hydrate each node's
@@ -1099,19 +1118,22 @@ function TopologyEditorInner() {
 
   // Debounced fork-draft autosave: PUTs the loose canvas a couple of seconds
   // after edits pause and flushes on unmount. Enabled only for an editable
-  // (non-archived) fork that has finished loading.
+  // (non-archived) fork that has finished loading, and not while a restore is
+  // replacing the draft. It goes on during a preview or a diff, on the draft kept for
+  // Exit: `persistableCanvas` is never the version (TOPO-UIFORK-14).
   const handleDraftValidated = useCallback((result: ForkCanvasDraftResult) => {
     setServerEdgeProblems(serverEdgeProblemsFrom(result.invalid_edges));
   }, []);
   const autosave = useForkAutosave({
     reservationId: isLiveEdit ? reservationId : null,
     canvas: persistableCanvas,
-    enabled: isLiveEdit && !isReadOnly && forkLoaded,
+    enabled: isLiveEdit && !isArchivedFork && !forkPreview.isRestoring && forkLoaded,
     onDraftValidated: handleDraftValidated,
   });
   useEffect(() => {
     flushAutosaveRef.current = autosave.flush;
-  }, [autosave.flush]);
+    forgetDraftBaselineRef.current = autosave.forgetBaseline;
+  }, [autosave.flush, autosave.forgetBaseline]);
 
   // Reset initialized ref when navigating to a different topology or reservation
   useEffect(() => {
@@ -1526,6 +1548,10 @@ function TopologyEditorInner() {
   // proposal arrives through the callback the dialog held when Generate was pressed,
   // which knows nothing of a view opened since.
   const endVersionViewRef = useRef<() => void>(() => {});
+  // The same for a Save refused because the topology changed: its dialog offers to
+  // overwrite the stored canvas with, or drop, the one on screen, so that must be the
+  // person's own, not a version's that landed since or is still loading (issue #2241).
+  const endViewForRefusedSaveRef = useRef<() => void>(() => {});
 
   const handleAIProposal = useCallback(
     (response: AIGenerateResponse) => {
@@ -1668,8 +1694,8 @@ function TopologyEditorInner() {
 
   const handleSave = async () => {
     // Issue #1315: the disabled button is not the only guard; never PUT a
-    // canvas that was not loaded for this id.
-    if (!id || !canvasReady) return;
+    // canvas that was not loaded for this id, nor start a Save from a version's view.
+    if (!id || !canvasReady || previewVersion !== null) return;
     await saveNaming(baseRevisionRef.current);
   };
 
@@ -1722,8 +1748,12 @@ function TopologyEditorInner() {
       // says the Save stored nothing instead.
       const changed = topologyChangedDetail(err);
       if (changed) {
-        if (adoptsAnswer()) setTopologyChanged({ currentRevision: changed.current_revision });
-        else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
+        if (adoptsAnswer()) {
+          flushSync(() => {
+            endViewForRefusedSaveRef.current();
+            setTopologyChanged({ currentRevision: changed.current_revision });
+          });
+        } else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
         return;
       }
       // Any other failure: the mutation's onError already surfaced it as a
@@ -1827,6 +1857,9 @@ function TopologyEditorInner() {
       toast.error("The reservation fork is still loading; try again in a moment");
       return;
     }
+    // The bar offers no Commit then (issue #2241): the canvas is a version's, or is
+    // about to be replaced by the restored one.
+    if (isHistoryViewActive || forkPreview.isRestoring) return;
     if (hasInvalidEdges) {
       toast.error("Fix unreachable edges before committing");
       return;
@@ -2020,6 +2053,8 @@ function TopologyEditorInner() {
   }, [
     reservationId,
     forkLoaded,
+    isHistoryViewActive,
+    forkPreview.isRestoring,
     hasInvalidEdges,
     liveReservation,
     reservationStatus,
@@ -2042,6 +2077,7 @@ function TopologyEditorInner() {
       // so an earlier version's slow fetch can never win a race against this
       // one and clobber the canvas it just finished loading.
       const token = ++previewRequestRef.current;
+      loadingPreviewRef.current = token;
       try {
         const resp = await apiClient.get<TopologyVersionDetail>(
           `/cabling/topologies/${id}/versions/${version.id}`,
@@ -2094,15 +2130,14 @@ function TopologyEditorInner() {
         });
       } catch {
         toast.error("Failed to load version");
+      } finally {
+        if (loadingPreviewRef.current === token) loadingPreviewRef.current = null;
       }
     },
     [id, ownsCanvas, preservedBeforePreview, loadCanvasAndClearRouteProblems],
   );
 
-  const handleExitPreview = useCallback(() => {
-    // Invalidate any preview hydration still in flight before restoring the
-    // preserved canvas, so a late result cannot land after exit (issue #627).
-    previewRequestRef.current += 1;
+  const endPreview = useCallback(() => {
     if (preservedBeforePreview) {
       // Round-2 review G2 (issue #34): the preview's own (possibly stale,
       // possibly never-computed) routing state must not survive back onto
@@ -2113,13 +2148,49 @@ function TopologyEditorInner() {
     setPreviewVersion(null);
   }, [preservedBeforePreview, loadCanvasAndClearRouteProblems]);
 
+  const handleExitPreview = useCallback(() => {
+    // Invalidate any preview hydration still in flight before restoring the
+    // preserved canvas, so a late result cannot land after exit (issue #627).
+    previewRequestRef.current += 1;
+    endPreview();
+  }, [endPreview]);
+
   const exitForkHistoryView = forkPreview.exit;
   useEffect(() => {
     endVersionViewRef.current = () => {
       if (previewVersion !== null) handleExitPreview();
       if (isHistoryViewActive) exitForkHistoryView();
     };
-  }, [previewVersion, handleExitPreview, isHistoryViewActive, exitForkHistoryView]);
+    endViewForRefusedSaveRef.current = () => {
+      // Only a version still loading is dropped: a Restore holding the token was asked
+      // for, and its canvas still lands.
+      if (loadingPreviewRef.current === previewRequestRef.current) previewRequestRef.current += 1;
+      if (previewVersion !== null) endPreview();
+    };
+  }, [previewVersion, handleExitPreview, endPreview, isHistoryViewActive, exitForkHistoryView]);
+
+  // THE way a stored topology replaces the canvas on screen after the load (a Restore,
+  // the refused Save's Reload). The canvas and the revision it was read at are one unit:
+  // both are set here, and nothing kept from before outlives them, so no canvas from an
+  // older revision can come back (Exit) or be sent (Overwrite) under the new one, which
+  // would replace another person's change with no refusal (TOPO-UI-37, issue #2241). In
+  // one render (issue #1342), so none compares the stored canvas with the canvas it
+  // replaces, or the preview's kept canvas with the stored one.
+  const landStoredCanvas = useCallback(
+    (canvas: CanvasData, revision: number) => {
+      baseRevisionRef.current = revision;
+      canvasLandingRef.current += 1;
+      flushSync(() => {
+        setPreservedBeforePreview(null);
+        setPreviewVersion(null);
+        setStoredBeforeRestore(null);
+        setTopologyChanged(null);
+        // Round-2 review G2 (issue #34): the same clear as Preview/Exit applies.
+        loadCanvasAndClearRouteProblems(canvas);
+      });
+    },
+    [loadCanvasAndClearRouteProblems],
+  );
 
   // A stored topology a Restore put in place goes on screen (issue #1653): through
   // the same hydration as the initial load, so the restored canvas is the canvas a
@@ -2139,21 +2210,7 @@ function TopologyEditorInner() {
         await hydrateAndLoadCanvas(updated.canvas_data, (hydrated) => {
           if (previewRequestRef.current !== token) return;
           landed = true;
-          // The canvas on screen is now the one stored at this revision.
-          baseRevisionRef.current = updated.revision;
-          canvasLandingRef.current += 1;
-          // Issue #1342: the restored canvas, the end of any preview, and
-          // the end of storedBeforeRestore commit in one render, so no
-          // render compares the restored stored canvas with the canvas it
-          // replaces, or the preview's kept canvas with the restored one.
-          flushSync(() => {
-            setPreservedBeforePreview(null);
-            setPreviewVersion(null);
-            setStoredBeforeRestore(null);
-            // Round-2 review G2 (issue #34): a Restore replaces the canvas
-            // wholesale too; the same clear as Preview/Exit applies.
-            loadCanvasAndClearRouteProblems(hydrated);
-          });
+          landStoredCanvas(hydrated, updated.revision);
           toastLeftOutProposal(updated.canvas_data, "topology");
         });
       }
@@ -2165,7 +2222,7 @@ function TopologyEditorInner() {
       if (landed) return "landed";
       return updated.canvas_data ? "superseded" : "no-canvas";
     },
-    [loadCanvasAndClearRouteProblems],
+    [landStoredCanvas],
   );
 
   // A Restore that got no usable answer (no answer, an unreadable one, a 5xx,
@@ -2294,12 +2351,7 @@ function TopologyEditorInner() {
       const token = ++previewRequestRef.current;
       const land = (canvas: CanvasData) => {
         if (previewRequestRef.current !== token || !ownsCanvas()) return;
-        baseRevisionRef.current = stored.revision;
-        canvasLandingRef.current += 1;
-        flushSync(() => {
-          setTopologyChanged(null);
-          loadCanvasAndClearRouteProblems(canvas);
-        });
+        landStoredCanvas(canvas, stored.revision);
         toastLeftOutProposal(stored.canvas_data, "topology");
       };
       if (stored.canvas_data) {
@@ -2312,7 +2364,7 @@ function TopologyEditorInner() {
     } finally {
       setConflictBusy(false);
     }
-  }, [id, conflictBusy, queryClient, ownsCanvas, loadCanvasAndClearRouteProblems]);
+  }, [id, conflictBusy, queryClient, ownsCanvas, landStoredCanvas]);
 
   // The refused Save's Overwrite (TOPO-UI-37): the same Save, naming the
   // revision cabling answered as stored. A topology written again meanwhile is
@@ -2659,7 +2711,7 @@ function TopologyEditorInner() {
             </FloatingPanel>
           )}
 
-          {pendingProposal && !isVersionOnScreen && (
+          {pendingProposal && !isVersionOnScreen && !forkPreview.isRestoring && (
             <AIProposalBar
               purpose={pendingProposal.purpose}
               deviceCount={pendingProposal.devices.length}
@@ -2671,12 +2723,13 @@ function TopologyEditorInner() {
             />
           )}
 
-          {isLiveEdit && !isReadOnly && !pendingProposal && (
+          {isLiveEdit && !isArchivedFork && !isHistoryViewActive && !pendingProposal && (
             <LiveEditBar
               deviceCount={allDeviceIds.length}
               invalidEdgeCount={invalidEdges.length}
               serverInvalidEdgeCount={serverOnlyInvalidEdgeCount}
               isCommitting={isCommitting}
+              isRestoring={forkPreview.isRestoring}
               forkLoaded={forkLoaded}
               reservationStatus={reservationStatus}
               autosaveStatus={autosave.status}
@@ -2839,6 +2892,9 @@ function TopologyEditorInner() {
           proposal={pendingProposal}
           onClose={() => setShowAICommit(false)}
           onCommitted={(result) => {
+            // A version may have landed since the dialog opened: the proposal's items are
+            // on the canvas kept for Exit, so that one comes back before they go.
+            flushSync(() => endVersionViewRef.current());
             setPendingProposal(null);
             rejectProposalNodes();
             // Issue #1342: go there without asking unless edits are unsaved on this

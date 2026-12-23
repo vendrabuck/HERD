@@ -451,6 +451,56 @@ describe("useForkVersionPreview", () => {
     await waitFor(() => expect(result.current.mode).toBe("idle"));
   });
 
+  it("a restore keeps the view and reads as restoring until its canvas lands, then ends both in one render (issue #2241)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () =>
+        HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }),
+      ),
+    );
+    const own = canvasWithNode("current");
+    const seen: string[] = [];
+    const landed = vi.fn();
+    const onDraftReplaced = vi.fn();
+    const { result } = renderHook(
+      () => {
+        const preview = useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: own,
+          liveCanvas: own,
+          loadCanvas: landed,
+          flushAutosave: vi.fn(),
+          onDraftReplaced,
+        });
+        seen.push(`${preview.mode} ${preview.isRestoring}`);
+        return preview;
+      },
+      { wrapper },
+    );
+    expect(result.current.keptDraft).toBeNull();
+    act(() => result.current.startPreview(V1));
+    await waitFor(() => expect(landed).toHaveBeenCalledTimes(1));
+    expect(result.current.keptDraft).toEqual(own);
+
+    let answerInventory!: (canvas: unknown) => void;
+    hydrateCanvasNodesMock.mockImplementationOnce(() => new Promise((resolve) => (answerInventory = resolve)));
+    let restored!: Promise<void>;
+    act(() => {
+      restored = result.current.restoreVersion(V1);
+    });
+    expect(result.current.isRestoring).toBe(true);
+    await waitFor(() => expect(hydrateCanvasNodesMock).toHaveBeenCalledTimes(2));
+    expect(onDraftReplaced).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ mode: "preview", isRestoring: true, keptDraft: own });
+
+    await act(async () => {
+      answerInventory(canvasWithNode("n1"));
+      await restored;
+    });
+    expect(result.current).toMatchObject({ mode: "idle", isRestoring: false, keptDraft: null });
+    expect(new Set(seen)).toEqual(new Set(["idle false", "preview false", "preview true"]));
+  });
+
   it("restoreVersion with a null canvas_data ends on an empty canvas, never the stale preserved draft", async () => {
     const live = canvasWithNode("current");
     server.use(

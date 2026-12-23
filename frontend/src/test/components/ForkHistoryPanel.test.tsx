@@ -39,6 +39,7 @@ function makePreview(overrides: Partial<UseForkVersionPreviewResult> = {}): UseF
   return {
     mode: "idle",
     isActive: false,
+    keptDraft: null,
     previewVersion: null,
     previewLoading: false,
     startPreview: vi.fn(),
