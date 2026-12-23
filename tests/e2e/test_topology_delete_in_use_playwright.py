@@ -131,6 +131,11 @@ def test_bulk_delete_removes_only_the_free_topology_and_explains_the_other(
     prefix, used, free, reservation = in_use_and_free
     _open_page(pw_page)
     _search(pw_page, prefix)
+    # Rows of the search just made, not the previous view's, which cannot be
+    # selected (issue #2252).
+    expect(
+        pw_page.locator("[aria-busy]").filter(has=pw_page.get_by_role("table"))
+    ).to_have_attribute("aria-busy", "false", timeout=WAIT_MS)
     expect(pw_page.locator("table tbody tr")).to_have_count(2, timeout=WAIT_MS)
 
     for topo in (used, free):
