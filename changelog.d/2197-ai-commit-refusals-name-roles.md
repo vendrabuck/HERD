@@ -1,0 +1,2 @@
+- Fixed: An AI commit refused because a cable went away between its own wiring check and the booking names the lines by the proposal's roles, as the check itself does, instead of by line ids (#2197).
+- Changed: No text the AI commit relays from another service's refusal (4xx or 5xx) holds an id. A device of the proposal is named by its role, also in the `message` of a `reservation_window_conflict` and in the reason of a refused configuration push; a text that holds any other id is replaced by `the reason cannot be shown here (HTTP <status>)` (#2197).
