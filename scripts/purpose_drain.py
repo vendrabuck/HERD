@@ -77,7 +77,7 @@ the ended reservations with no suggestion (the recreated reservations sweeps onc
 startup, so the provider may already be classifying those), and the reservations
 that have not ended, by status. Each of those is classified by `.env`'s provider when
 it ends: a seeded demo reservation (`SEED_FRR=1` books one for 8 hours), and a load
-reservation whose release locust cut off when the load run stopped (5 minutes long).
+reservation of a locust that was killed before it released it (5 to 9 minutes long).
 
 Any answer the steps above do not expect (a refused sign-in, a non-admin account's 403,
 a 5xx, another 4xx) stops `drain` and `check` with exit 1 and a line that names the
