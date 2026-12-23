@@ -42,6 +42,12 @@ from herd_common.l3_validation import (
 )
 from herd_common.outbox import event_dedupe_key
 from herd_common.retry import retry_with_backoff
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import select
 
 from app.config import settings
@@ -593,7 +599,8 @@ async def _verify_reservation_event(
     `get_internal`) and, since issue #1215, on every other non-200 that is not
     a 404 (via `internal_record_found`): a 401 or 403 during an
     INTERNAL_API_TOKEN rotation, or a 422 for a malformed id, is no answer
-    about the reservation, so the message NAKs and retries (and is
+    about the reservation, and neither is a 200 whose body is not a JSON object
+    with a string `status` (issue #2032), so the message NAKs and retries (and is
     dead-lettered after the backoff schedule if the answer persists) instead
     of being acked and dropped unrun. Fail closed either way: an unanswered
     check never corroborates and never runs the handler.
@@ -618,8 +625,15 @@ async def _verify_reservation_event(
     )
     if not internal_record_found(resp, what="verify reservation event"):
         return ReservationEventVerification(False, None, "reservation not found")
-    reported_status = resp.json().get("status")
-    if reported_status is not None and rule(reported_status, event_data):
+    try:
+        reported_status = read_json_body(resp, expect=dict).get("status")
+        if not isinstance(reported_status, str):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        raise TransientUpstreamError(
+            f"verify reservation event: upstream answered with a malformed body ({exc.reason})"
+        ) from None
+    if rule(reported_status, event_data):
         return ReservationEventVerification(True, reported_status, "")
     return ReservationEventVerification(False, reported_status, "status does not corroborate event")
 
@@ -886,7 +900,17 @@ async def _create_dynamic_device(
     if resp.status_code >= 500:
         raise TransientUpstreamError(f"create dynamic device: upstream {resp.status_code}")
     if resp.status_code == 201:
-        return resp.json()
+        try:
+            device = read_json_body(resp, expect=dict)
+            if not is_uuid_text(device.get("id")):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            # The device exists: a redelivery sends the same request_id and inventory
+            # answers that row, so this is no refusal (DYN-CREATE-22, issue #2032).
+            raise TransientUpstreamError(
+                f"create dynamic device: upstream answered with a malformed body ({exc.reason})"
+            ) from None
+        return device
     logger.error(
         "Inventory rejected dynamic device create for template %s: %s",
         template_id,
@@ -3400,6 +3424,8 @@ async def _resolve_add_allocations(
     add_switch_ports: set[tuple[str, str]],
     get_db_session,
     resolver=None,
+    *,
+    refused: dict[str, str] | None = None,
 ) -> dict[str, tuple[uuid.UUID, int]]:
     """Resolve (vlan_assignment_id, vlan_id) per switch for the components gaining a member.
 
@@ -3419,8 +3445,18 @@ async def _resolve_add_allocations(
     Fail closed (issue #1003): a fabric lookup that cannot be answered raises
     TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows
     FAILED, and answers 503 on the manual retry. Nothing is allocated.
+
+    A component that is assigned no number (vlan_service.ALLOCATION_REFUSALS) raises too
+    when `refused` is None, the reconcile: its event is dead-lettered (WIRE-VLAN-3) or
+    redelivered. The retry passes a dict (issue #2190): each switch of such a component
+    is added to it with the refusal's fixed row reason and is absent from the answer, and
+    the reservation's other components are still resolved.
     """
-    from app.services.vlan_service import FabricResolver, find_or_assign_allocation
+    from app.services.vlan_service import (
+        ALLOCATION_REFUSALS,
+        FabricResolver,
+        find_or_assign_allocation,
+    )
 
     resolver = resolver if resolver is not None else FabricResolver()
     switch_ids = sorted({sid for sid, _port in add_switch_ports})
@@ -3435,11 +3471,16 @@ async def _resolve_add_allocations(
     fabric_alloc: dict[uuid.UUID, tuple[uuid.UUID, int]] = {}
     async with get_db_session() as db:
         for fid, sids in fabric_switches.items():
-            fabric_alloc[fid] = await find_or_assign_allocation(
-                db, reservation_id, fid, sids, resolver
-            )
+            try:
+                fabric_alloc[fid] = await find_or_assign_allocation(
+                    db, reservation_id, fid, sids, resolver
+                )
+            except ALLOCATION_REFUSALS as exc:
+                if refused is None:
+                    raise
+                refused.update(dict.fromkeys(sids, exc.row_reason))
 
-    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items()}
+    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items() if fid in fabric_alloc}
 
 
 async def _vlan_ids_for(

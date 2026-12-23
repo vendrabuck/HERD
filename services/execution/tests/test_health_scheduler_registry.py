@@ -1,7 +1,7 @@
 """Unit tests for the registry, loop, and lifespan helpers of health_scheduler.
 
 Complements test_health_scheduler.py (which covers fire_poll, _claim_row,
-_due_rows, _next_poll_at, _decide_transition). Here we cover:
+_due_ids, _next_poll_at, _decide_transition). Here we cover:
 
 - _fetch_registry: token-missing, transport error, non-200, malformed JSON,
   per-row parse skips, happy path.
@@ -65,7 +65,7 @@ class _FakeResp:
         self.text = text
         self._raise_json = raise_json
 
-    def json(self):
+    def json(self, **_kwargs):
         if self._raise_json:
             raise ValueError("not json")
         return self._json_data
@@ -329,7 +329,8 @@ async def test_loop_pushes_forward_device_dropped_from_registry(monkeypatch):
     device_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
     await _seed_due_row(device_id, now)
-    # Registry intentionally empty: device dropped.
+    # Registry read, and intentionally empty: device dropped.
+    monkeypatch.setattr(health_scheduler, "_registry_last_refresh", now)
     monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", AsyncMock())
 
     fire = AsyncMock()

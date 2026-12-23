@@ -1,5 +1,7 @@
 """Postgres-live proof that the removal of a deleted device's health row holds under
-concurrent writers (issue #2134, OPS-POLL-15, OPS-POLL-16).
+concurrent writers (issue #2134, OPS-POLL-15, OPS-POLL-16), and that a tick's two
+shares, polls and rows outside the registry, hold under them too (issue #2189,
+OPS-POLL-4).
 
 Invariant: whatever writer meets the removal, a row of a deleted device is gone after a
 later tick, a row of a device that exists is never removed, and no writer raises. The
@@ -22,7 +24,14 @@ name of its own engine:
     order never deadlock;
   - the refresh statement that makes far-off rows due never waits for a booking's row
     lock: it passes over the locked row, takes the others, and takes that row at the next
-    refresh, and a row a booking pulled closer meanwhile keeps the booking's schedule.
+    refresh, and a row a booking pulled closer meanwhile keeps the booking's schedule;
+  - a tick never waits for a booking's row locks: it passes over the locked rows of both
+    kinds, fills each share with the next ones, and takes the others at a later tick, and
+    it holds no lock on the rows it asks inventory about;
+  - two ticks at once ask about different rows outside the registry, a full share each;
+  - a tick takes no row that a peer's tick took between its read and its locks;
+  - two ticks, the refresh statement, and a booking at once over the same devices
+    raise nothing, lose no row of a device that exists, and poll no device twice.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema
 of its own, created and committed for the test and dropped after, whose tables are built
@@ -106,6 +115,8 @@ class _Ledger:
         self.sf = async_sessionmaker(engine, expire_on_commit=False)
         self.existing: set[uuid.UUID] = set()
         self.foreign: dict[uuid.UUID, tuple] = {}
+        self.asked: list[list[uuid.UUID]] = []
+        self.polled: list[uuid.UUID] = []
 
     async def add(self, *, next_poll_at: datetime, tier: str = TIER_IDLE, **values) -> uuid.UUID:
         device_id = uuid.uuid4()
@@ -177,10 +188,12 @@ async def ledger(monkeypatch):
         await ledger.seed_foreign()
 
         async def _absent(device_ids):
+            ledger.asked.append(list(device_ids))
             await asyncio.sleep(0)
             return {d for d in device_ids if d not in ledger.existing}
 
         async def _fetch_device(device_id):
+            ledger.polled.append(device_id)
             if device_id not in ledger.existing:
                 raise HTTPException(status_code=404, detail=f"Device {device_id} not found")
             raise HTTPException(status_code=503, detail="Failed to fetch device: stubbed")
@@ -188,6 +201,8 @@ async def ledger(monkeypatch):
         monkeypatch.setattr(health_scheduler, "devices_absent_from_inventory", _absent)
         monkeypatch.setattr(health_scheduler, "fetch_device", _fetch_device)
         monkeypatch.setattr(health_scheduler, "_refresh_registry_if_due", AsyncMock())
+        # The registry the tests fill was read: before that a tick takes no row outside it.
+        monkeypatch.setattr(health_scheduler, "_registry_last_refresh", datetime.now(timezone.utc))
         assert REFRESH != CLAIM_WINDOW
         monkeypatch.setattr(
             settings, "health_poll_registry_refresh_seconds", int(REFRESH.total_seconds())
@@ -416,3 +431,172 @@ async def test_a_row_a_booking_pulled_closer_during_the_refresh_keeps_that_sched
         await _make_unregistered_rows_due(refresh, ledger.foreign.keys(), now)
     assert len(statements) == 3
     assert (await ledger.own())[device_id][2] == pulled
+
+
+async def _due_devices(ledger: _Ledger, count: int, *, registered: bool) -> list[uuid.UUID]:
+    """`count` due rows of devices that exist, one second apart, returned oldest first.
+
+    Inserted newest first, so a read that names no order does not give the due order.
+    """
+    now = datetime.now(timezone.utc)
+    due = [now - timedelta(seconds=60 - n) for n in range(count)]
+    ids = [await ledger.add(next_poll_at=at) for at in reversed(due)][::-1]
+    ledger.existing.update(ids)
+    if registered:
+        health_scheduler._registry.update(dict.fromkeys(ids, 60))
+    return ids
+
+
+async def test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares(ledger, monkeypatch):
+    """The booking holds the oldest rows of each kind, more than one locking statement
+    names. The tick finishes while those locks are held, with a full share of the next
+    rows of each kind; the locked rows keep their schedule and go in the ticks after.
+    Inventory is asked once the tick's own locks are gone: its answer can take seconds,
+    and a booking of those devices must not wait for it."""
+    answer = health_scheduler.devices_absent_from_inventory
+
+    async def _absent_with_the_rows_free(device_ids):
+        async with ledger.sf() as s:
+            await s.execute(
+                select(DeviceHealthStatus.device_id)
+                .where(DeviceHealthStatus.device_id.in_(device_ids))
+                .with_for_update(nowait=True)
+            )
+        return await answer(device_ids)
+
+    monkeypatch.setattr(
+        health_scheduler, "devices_absent_from_inventory", _absent_with_the_rows_free
+    )
+    monkeypatch.setattr(settings, "health_poll_batch_size", 2)
+    monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 2)
+    monkeypatch.setattr(health_scheduler, "DUE_ROWS_CHUNK", 2)
+    registered = await _due_devices(ledger, 6, registered=True)
+    outside = await _due_devices(ledger, 6, registered=False)
+    held = [*registered[:3], *outside[:3]]
+    before = await ledger.own()
+    async with ledger.sf() as booking:
+        await booking.execute(
+            update(DeviceHealthStatus)
+            .where(DeviceHealthStatus.device_id.in_(held))
+            .values(poll_tier=TIER_IN_USE)
+            .execution_options(synchronize_session=False)
+        )
+        async with _Writer(ledger) as ticker:
+            await asyncio.wait_for(ledger.tick(ticker.sf), WAIT_SECONDS / 2)
+        assert sorted(ledger.polled) == sorted(registered[3:5])
+        assert [sorted(ids) for ids in ledger.asked] == [sorted(outside[3:5])]
+        await booking.commit()
+    after = await ledger.own()
+    assert {d: after[d][1:3] for d in held} == {d: (TIER_IN_USE, before[d][2]) for d in held}
+
+    await ledger.tick()
+    await ledger.tick()
+    assert sorted(ledger.polled) == sorted(registered)
+    assert sorted(d for ids in ledger.asked for d in ids) == sorted(outside)
+    now = datetime.now(timezone.utc)
+    rows = await ledger.own()
+    assert set(rows) == ledger.existing
+    assert all(row[2] > now for row in rows.values())
+
+
+async def test_two_ticks_at_once_ask_about_different_rows_a_full_share_each(ledger, monkeypatch):
+    """Ten rounds, twice a share of rows outside the registry beside due polls: every
+    row is asked about once, by one tick or the other, and no poll starts twice."""
+    monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 4)
+    monkeypatch.setattr(health_scheduler, "DUE_ROWS_CHUNK", 3)
+    registered = await _due_devices(ledger, 6, registered=True)
+    outside = await _due_devices(ledger, 8, registered=False)
+    async with _Writer(ledger) as one, _Writer(ledger) as two:
+        for _ in range(10):
+            ledger.asked.clear()
+            ledger.polled.clear()
+            await ledger.make_due(*registered, *outside)
+            await asyncio.gather(ledger.tick(one.sf), ledger.tick(two.sf))
+            assert [len(ids) for ids in ledger.asked] == [4, 4]
+            assert sorted(d for ids in ledger.asked for d in ids) == sorted(outside)
+            assert sorted(ledger.polled) == sorted(registered)
+
+
+async def test_a_tick_leaves_the_rows_a_peer_took_after_its_read(ledger, monkeypatch):
+    """A peer's whole tick runs between this tick's read of the due ids and its locks.
+    The rows are no longer due when they are locked, so neither kind is taken again: no
+    second question, no second poll, and the peer's schedule stands."""
+    registered = await _due_devices(ledger, 3, registered=True)
+    outside = await _due_devices(ledger, 3, registered=False)
+    real_due_ids, after_peer = health_scheduler._due_ids, {}
+
+    async def _read_then_peer_tick(db, now):
+        due = await real_due_ids(db, now)
+        monkeypatch.setattr(health_scheduler, "_due_ids", real_due_ids)
+        async with _Writer(ledger) as peer:
+            await ledger.tick(peer.sf)
+        after_peer.update(await ledger.own())
+        assert set(due) == set(after_peer)
+        return due
+
+    monkeypatch.setattr(health_scheduler, "_due_ids", _read_then_peer_tick)
+    await ledger.tick()
+
+    assert [sorted(ids) for ids in ledger.asked] == [sorted(outside)]
+    assert sorted(ledger.polled) == sorted(registered)
+    assert await ledger.own() == after_peer
+
+
+async def test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice(
+    ledger, caplog
+):
+    """Twenty rounds over 24 due rows of each kind, a third of them of deleted devices,
+    and 8 far-off rows for the refresh statement: two ticks, two refreshes, and a booking
+    of every device followed by its end, all at once. A row the bookings held is left to the
+    calm tick that follows, after which every device that exists has its row, every
+    registered one was polled exactly once in the round, and no deleted device has one."""
+    registered = await _due_devices(ledger, 16, registered=True)
+    outside = await _due_devices(ledger, 24, registered=False)
+    kept = {*registered, *outside}
+    async with (
+        _Writer(ledger) as one,
+        _Writer(ledger) as two,
+        _Writer(ledger) as booking,
+        _Writer(ledger) as refresher,
+    ):
+
+        async def _refresh():
+            async with refresher.sf() as s:
+                await _make_unregistered_rows_due(
+                    s, {*health_scheduler._registry, *ledger.foreign}, datetime.now(timezone.utc)
+                )
+
+        async def _book_and_release(device_ids):
+            await apply_tier_transition(booking.sf, device_ids, TIER_IN_USE)
+            await apply_tier_transition(booking.sf, device_ids, TIER_IDLE)
+
+        for _ in range(20):
+            now = datetime.now(timezone.utc)
+            gone = [await ledger.add(next_poll_at=now) for _ in range(16)]
+            health_scheduler._registry.update(dict.fromkeys(gone[:8], 60))
+            await ledger.make_due(*registered, *outside[:16])
+            async with ledger.sf() as s:
+                await s.execute(
+                    update(DeviceHealthStatus)
+                    .where(DeviceHealthStatus.device_id.in_(outside[16:]))
+                    .values(next_poll_at=now + timedelta(days=1))
+                )
+                await s.commit()
+            ledger.polled.clear()
+            everything = [str(d) for d in (*registered, *outside, *gone)]
+            caplog.clear()
+            with caplog.at_level(logging.INFO):
+                await asyncio.gather(
+                    ledger.tick(one.sf),
+                    ledger.tick(two.sf),
+                    _refresh(),
+                    _refresh(),
+                    _book_and_release(everything),
+                )
+                # What a booking put back for a deleted device, or held, is still due.
+                await ledger.tick()
+            assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+            assert set(await ledger.own()) == kept
+            assert sorted(d for d in ledger.polled if d in kept) == sorted(registered)
+            for device_id in gone[:8]:
+                del health_scheduler._registry[device_id]

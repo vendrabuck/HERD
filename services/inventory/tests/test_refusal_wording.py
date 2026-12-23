@@ -876,7 +876,7 @@ class _Answer:
         self.status_code = status_code
         self._body = body
 
-    def json(self):
+    def json(self, **_kwargs):
         if isinstance(self._body, Exception):
             raise self._body
         return self._body

@@ -34,6 +34,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY_DEVICE_SCHEMA_PATH = REPO_ROOT / "services/inventory/app/schemas/device.py"
 INVENTORY_CONSTANT_NAME = "MIN_POLL_INTERVAL_SECONDS"
 
+EXECUTION_SCHEDULER_PATH = REPO_ROOT / "services/execution/app/services/health_scheduler.py"
+EXECUTION_FLOOR_NAME = "MIN_REGISTRY_INTERVAL_SECONDS"
+
 EXECUTION_CONFIG_PATH = REPO_ROOT / "services/execution/app/config.py"
 EXECUTION_SETTINGS_CLASS = "Settings"
 EXECUTION_FIELD_NAME = "health_poll_scheduler_tick_seconds"
@@ -72,6 +75,24 @@ def _find_settings_field_int_default(path: Path, class_name: str, field_name: st
                 if isinstance(stmt.value.value, int):
                     return stmt.value.value
     return None
+
+
+def test_executions_registry_floor_matches_inventorys_floor():
+    """Execution skips a registry row whose interval is below its own copy of the floor
+    (OPS-POLL-2, issue #2032). A copy above inventory's would stop polling a device
+    inventory accepted; one below would poll at an interval inventory refuses."""
+    inventory_value = _find_module_level_int_constant(
+        INVENTORY_DEVICE_SCHEMA_PATH, INVENTORY_CONSTANT_NAME
+    )
+    execution_value = _find_module_level_int_constant(
+        EXECUTION_SCHEDULER_PATH, EXECUTION_FLOOR_NAME
+    )
+    assert inventory_value is not None, INVENTORY_CONSTANT_NAME
+    assert execution_value is not None, EXECUTION_FLOOR_NAME
+    assert execution_value == inventory_value, (
+        f"{EXECUTION_FLOOR_NAME} ({EXECUTION_SCHEDULER_PATH}) is {execution_value}, "
+        f"{INVENTORY_CONSTANT_NAME} ({INVENTORY_DEVICE_SCHEMA_PATH}) is {inventory_value}"
+    )
 
 
 def test_inventory_floor_matches_execution_default_tick():
