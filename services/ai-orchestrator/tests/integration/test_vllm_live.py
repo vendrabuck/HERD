@@ -14,9 +14,15 @@ mocked transport can; this catches wire-format issues a mock can't see,
 specifically: vLLM's tool-parser flag configuration, finish_reason
 mapping under real load, and JSON-schema rejection on the parameters field.
 
-If `test_vllm_returns_tool_use` fails with "expected stop_reason='tool_use'":
-the vLLM bench is missing `--enable-auto-tool-choice` and the right
-`--tool-call-parser` flag for the model. Fix the bench, not the code.
+If `test_vllm_returns_tool_use` fails with "expected at least one ToolUseBlock", the
+vLLM bench is missing `--enable-auto-tool-choice` and the right `--tool-call-parser`
+flag for the model: fix the bench, not the code. A forced call under `finish_reason`
+`stop` is answered as `tool_use` (issue #1983), so "expected stop_reason='tool_use'"
+means the reply was cut at `max_tokens`, was filtered, or carries a finish reason HERD
+does not know.
+A jsonschema failure means the endpoint did not hold the arguments to the tool's schema,
+or sent them in a form that reads as empty. Which reply shape fails which assertion is
+pinned in tests/test_openai_provider.py (`test_a_forced_call_over_the_wire`).
 """
 
 import os
@@ -103,8 +109,7 @@ async def test_vllm_returns_tool_use(live_provider):
         "are not set."
     )
     assert resp.stop_reason == "tool_use", (
-        f"expected stop_reason='tool_use', got {resp.stop_reason!r}. "
-        "Check vLLM tool-parser configuration."
+        f"expected stop_reason='tool_use', got {resp.stop_reason!r}. See this module's docstring."
     )
     proposal = tool_uses[0].input
     # Validate against the canonical schema; if this fails the model emitted
