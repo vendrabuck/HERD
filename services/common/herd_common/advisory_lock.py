@@ -12,7 +12,8 @@ SQLite-test no-op gate before a third service invents a third variant.
   session-scoped, not transaction-scoped, and do not release on commit or
   rollback), so the caller owns that connection's lifetime and must
   acquire and release on the SAME connection. _SyncSlot takes it from
-  dedicated_connection (issue #2175). session_lock is the
+  dedicated_connection (issue #2175), and its run asks session_lock_held
+  before each mapping and before the sweep (issue #2193). session_lock is the
   blocking acquire of the same key (herd_common.schema_init's startup
   schema upgrade, issue #1349). Execution's per-reservation wiring pass
   slot (nats_consumer._replica_pass_lock, issue #2107) takes session_lock

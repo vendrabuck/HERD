@@ -39,7 +39,6 @@ import {
   RESERVATION_PERIODS,
   RESERVATION_STATUSES,
   STATUS_LABELS,
-  effectivePurposeCategory,
   parseSavedReservationFilter,
   reservationListFilters,
   serializeReservationFilter,
@@ -67,8 +66,10 @@ import { PurposeCategoryTag } from "@/components/reservations/PurposeCategoryTag
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import type {
@@ -201,12 +202,14 @@ function ReservationRow({
   reservation,
   topologyName,
   selected,
+  selectable,
   onToggleSelected,
   onClick,
 }: {
   reservation: Reservation;
   topologyName: TopologyNameText | null;
   selected: boolean;
+  selectable: boolean;
   onToggleSelected: () => void;
   onClick: () => void;
 }) {
@@ -238,6 +241,7 @@ function ReservationRow({
           checked={selected}
           onChange={onToggleSelected}
           disabled={locked}
+          aria-disabled={!selectable || undefined}
           aria-label={`Select reservation ${shortId}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -429,38 +433,53 @@ export function ReservationsPage() {
   const status = userStatus ?? stored.status;
   const period = userPeriod ?? stored.period;
   const rawCategory = userCategory ?? stored.purposeCategory;
-  // A saved category is checked against the server's current list; the list
-  // query is held while it loads so a stale category is never sent.
-  const { data: categoryData, isLoading: categoriesLoading } = usePurposeCategories();
-  const categories = categoryData?.categories;
-  const purposeCategory = effectivePurposeCategory(rawCategory, categories);
-  const categoryPending =
-    rawCategory !== "" && rawCategory !== PURPOSE_CATEGORY_NONE && categoriesLoading;
-
   // The period anchor: one instant per view, refreshed when a filter changes,
   // never per request, so paging through one view stays consistent.
   const [periodNow, setPeriodNow] = useState(() => new Date().toISOString());
 
-  // Every write carries the WHOLE object, so the last write holds all fields.
-  const latestRef = useRef<ReservationFilterState>({
-    search: debouncedSearch,
-    status,
-    purposeCategory,
-    period,
-  });
-  useEffect(() => {
-    latestRef.current = { search: debouncedSearch, status, purposeCategory, period };
-  }, [debouncedSearch, status, purposeCategory, period]);
-  const persistFilters = (patch: Partial<ReservationFilterState>) => {
-    latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
-  };
   // Any filter change returns to page one under a fresh period anchor.
   const restartView = () => {
     setSkip(0);
     setPeriodNow(new Date().toISOString());
   };
 
+  // A saved category is checked against the server's current list, by the rule
+  // InventoryPage uses for its template (issue #2226): the category to send and
+  // the category to save are two values.
+  const categoriesQuery = usePurposeCategories();
+  const category = useCheckedFilter(
+    rawCategory,
+    categoriesQuery,
+    {
+      has: (answer, value) => answer.categories.includes(value),
+      isValid: (answer) => Array.isArray(answer?.categories),
+      unchecked: [PURPOSE_CATEGORY_NONE],
+    },
+    restartView,
+  );
+  const categories = category.listFailed ? undefined : categoriesQuery.data?.categories;
+  const purposeCategory = category.applied;
+  const categoryPending = category.pending;
+
+  // Every write carries the WHOLE object, so the last write holds all fields.
+  const latestRef = useRef<ReservationFilterState>({
+    search: debouncedSearch,
+    status,
+    purposeCategory: category.keep,
+    period,
+  });
+  useEffect(() => {
+    latestRef.current = {
+      search: debouncedSearch,
+      status,
+      purposeCategory: category.keep,
+      period,
+    };
+  }, [debouncedSearch, status, category.keep, period]);
+  const persistFilters = (patch: Partial<ReservationFilterState>) => {
+    latestRef.current = { ...latestRef.current, ...patch };
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
+  };
   useEffect(() => {
     // Only typing arms the timer, and only when the text differs from what is
     // applied, so no stray timer can reset a page change (see InventoryPage).
@@ -507,7 +526,7 @@ export function ReservationsPage() {
     periodNow,
   );
   const filtersApplied = Object.keys(filters).length > 0;
-  const showClear = filtersApplied || searchInput !== "";
+  const showClear = filtersApplied || searchInput !== "" || category.keep !== "";
 
   const handleSort = (field: ReservationSortField) => {
     setSkip(0);
@@ -529,7 +548,10 @@ export function ReservationsPage() {
     filtersApplied ? filters : undefined,
     { enabled: !categoryPending },
   );
-  const { data, isLoading } = reservationsQuery;
+  // As on InventoryPage (issue #2226): no row while the saved category waits
+  // for its list, and none selectable while the rows are the previous view's.
+  const data = categoryPending ? undefined : reservationsQuery.data;
+  const rowsOutdated = reservationsQuery.isPlaceholderData;
   const { data: deviceNames } = useAllDeviceNames();
   const reservations = data?.items;
   const total = data?.total ?? 0;
@@ -542,7 +564,11 @@ export function ReservationsPage() {
     [reservations],
   );
   const topologyNames = useTopologyNames(pageTopologyIds);
-  const listLoading = isLoading || (categoryPending && !data);
+  // An empty previous view says nothing about the new one.
+  const listLoading =
+    reservationsQuery.isLoading ||
+    categoryPending ||
+    (rowsOutdated && reservations !== undefined && reservations.length === 0);
 
   // Multi-select (issue #843). The selection is tagged with the view it was
   // made in (page, sort, the all-reservations toggle, and every filter with its
@@ -568,23 +594,27 @@ export function ReservationsPage() {
   // the server took is never sent again from the old row.
 
   const selectedIds = selection.key === viewKey ? selection.ids : NO_SELECTION;
-  const selectedRows = (reservations ?? []).filter((r) => selectedIds.has(r.id));
+  const selectedRows = (rowsOutdated ? [] : (reservations ?? [])).filter((r) => selectedIds.has(r.id));
   const pageCount = reservations?.length ?? 0;
   const allSelected = pageCount > 0 && selectedRows.length === pageCount;
   const setSelectedIds = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
 
+  // Outdated rows ignore their checkboxes (see InventoryPage).
   const toggleRow = (id: string) => {
+    if (rowsOutdated) return;
     const next = new Set(selectedIds);
     if (next.has(id)) next.delete(id);
     else next.add(id);
     setSelectedIds(next);
   };
-  const toggleAll = () =>
+  const toggleAll = () => {
+    if (rowsOutdated) return;
     setSelectedIds(
       allSelected
         ? NO_SELECTION
         : new Set((reservations ?? []).filter((r) => !locks.isLocked(r.id)).map((r) => r.id)),
     );
+  };
 
   const partitions = {
     cancel: partitionSelection("cancel", selectedRows, user, locks.isLocked),
@@ -661,15 +691,25 @@ export function ReservationsPage() {
               </FilterSelect>
               {/* "Category", not "Purpose category": the detail modal already
                   uses that text and label, and tests find it by it. */}
-              <FilterSelect label="Category" value={purposeCategory} onChange={changeCategory}>
+              <FilterSelect label="Category" value={category.keep} onChange={changeCategory}>
                 <option value="">All</option>
                 <option value={PURPOSE_CATEGORY_NONE}>Unclassified</option>
+                {/* A saved category the list has not confirmed (see InventoryPage). */}
+                {category.keep !== purposeCategory && (
+                  <option value={category.keep}>{purposeCategoryLabel(category.keep)}</option>
+                )}
                 {categories?.map((c) => (
                   <option key={c} value={c}>
                     {purposeCategoryLabel(c)}
                   </option>
                 ))}
               </FilterSelect>
+              <FilterListError
+                label="Category"
+                what="categories"
+                filter={category}
+                list={categoriesQuery}
+              />
               <FilterSelect label="Period" value={period} onChange={changePeriod}>
                 <option value="">All</option>
                 {RESERVATION_PERIODS.map((v) => (
@@ -739,12 +779,14 @@ export function ReservationsPage() {
 
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
           <LoadErrorNotice what="reservations" query={reservationsQuery} className="m-4" />
-          {listLoading && (
-            <p role="status" aria-live="polite" className="text-sm text-gray-400 text-center py-8">
-              Loading reservations...
-            </p>
-          )}
-          {loadState(reservationsQuery) === "error" && (
+          <div role="status" aria-live="polite">
+            {(listLoading || rowsOutdated) && (
+              <p className={listLoading ? "text-sm text-gray-400 text-center py-8" : "sr-only"}>
+                Loading reservations...
+              </p>
+            )}
+          </div>
+          {!categoryPending && loadState(reservationsQuery) === "error" && (
             <LoadError
               what="reservations"
               error={reservationsQuery.error}
@@ -753,7 +795,7 @@ export function ReservationsPage() {
               className="m-4"
             />
           )}
-          {reservations && reservations.length === 0 && (
+          {!listLoading && reservations && reservations.length === 0 && (
             filtersApplied ? (
               <EmptyState>
                 No reservations match the current filters.{" "}
@@ -770,7 +812,10 @@ export function ReservationsPage() {
             )
           )}
           {reservations && reservations.length > 0 && (
-            <div className="overflow-x-auto">
+            <div
+              aria-busy={rowsOutdated}
+              className={`overflow-x-auto ${rowsOutdated ? "opacity-50" : ""}`}
+            >
             <table className="w-full min-w-[1020px] lg:min-w-0">
               <thead>
                 <tr className="border-b border-gray-200">
@@ -782,6 +827,7 @@ export function ReservationsPage() {
                         if (el) el.indeterminate = selectedRows.length > 0 && !allSelected;
                       }}
                       onChange={toggleAll}
+                      aria-disabled={rowsOutdated || undefined}
                       aria-label="Select all reservations on this page"
                       className="h-4 w-4 rounded border-gray-300"
                     />
@@ -830,6 +876,7 @@ export function ReservationsPage() {
                     reservation={res}
                     topologyName={topologyNameText(res.topology_id, topologyNames)}
                     selected={selectedIds.has(res.id)}
+                    selectable={!rowsOutdated}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}
                   />
