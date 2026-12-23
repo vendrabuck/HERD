@@ -2,18 +2,20 @@ import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useCurrentUser, useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
-import { usePreferencesStore } from "@/stores/preferencesStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
+import { PreferencesLoadNotice } from "@/components/layout/PreferencesLoadNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
+import { usePreferencesLoad } from "@/hooks/usePreferencesLoad";
 import { useRouteTitle } from "@/hooks/useRouteTitle";
 
 export function AppLayout() {
   const { data: user } = useCurrentUser();
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const logout = useLogout();
   const navigate = useNavigate();
   const location = useLocation();
@@ -44,8 +46,9 @@ export function AppLayout() {
 
   useEffect(() => {
     useAuthStore.getState().setUser(user ?? null);
-    if (user) usePreferencesStore.getState().load();
   }, [user]);
+  // The cached user outlives a sign-out until this layout unmounts.
+  usePreferencesLoad(isAuthenticated && Boolean(user), location.pathname);
 
   const handleLogout = async () => {
     // A refused logout still signs the user out: logoutUnderRefreshLock clears
@@ -204,6 +207,8 @@ export function AppLayout() {
           </button>
         </div>
       </header>
+
+      <PreferencesLoadNotice />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
         <RouteErrorBoundary>

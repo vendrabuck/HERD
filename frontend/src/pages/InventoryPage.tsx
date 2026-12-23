@@ -53,6 +53,7 @@ import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
@@ -349,10 +350,14 @@ export function InventoryPage() {
   useEffect(() => {
     latestRef.current = { search: debouncedSearch, status, templateId, topologyType };
   }, [debouncedSearch, status, templateId, topologyType]);
-  const persistFilters = (patch: Partial<InventoryFilterState>) => {
+  const persistFilters = (patch: Partial<InventoryFilterState>, whole = false) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), whole);
   };
+  useRestartOnLatePreferences(
+    JSON.stringify([limit, debouncedSearch, status, rawTemplate, topologyType]),
+    () => setSkip(0),
+  );
 
   const handlePageSizeChange = (size: number) => {
     setPageSize("inventory", size);
@@ -422,7 +427,7 @@ export function InventoryPage() {
     setUserTemplate("");
     setUserTopology("");
     setSkip(0);
-    persistFilters({ search: "", status: "", templateId: "", topologyType: "" });
+    persistFilters({ search: "", status: "", templateId: "", topologyType: "" }, true);
   };
   const showClear = filtersApplied || searchInput !== "";
   const listLoading = isLoading || (templatePending && !data);

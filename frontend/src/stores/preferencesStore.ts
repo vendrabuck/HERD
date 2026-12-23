@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { getPreferences, patchPreferences } from "@/api/userProfile";
-import type { PreferencesPatch } from "@/api/userProfile";
+import type { Preferences, PreferencesPatch } from "@/api/userProfile";
 
 // A page's persisted column sort: which field, which direction. Stored under
 // the generic `extras` bucket (issue #844), keyed `sort:<page>` so it sits
@@ -27,9 +27,17 @@ interface PreferencesState {
   savedFilters: Record<string, unknown>;
   pageSizes: Record<string, number>;
   extras: Record<string, unknown>;
+  /** True once a read succeeded: only then do the three objects hold what the
+   * server stores. Not read is not the same as nothing stored (issue #2253). */
   loaded: boolean;
+  /** Why the latest read failed, while none has succeeded; null otherwise. */
+  loadFailure: { error: unknown } | null;
+  /** Read the stored preferences once per sign-in. Does nothing once a read
+   * succeeded, and joins a read already out, so any caller may ask again. */
   load: () => Promise<void>;
-  setSavedFilter: (page: string, filter: unknown) => void;
+  /** `whole` says the person chose every field of `filter` (Clear filters), so
+   * no stored field may come back when the write is merged after a late read. */
+  setSavedFilter: (page: string, filter: unknown, whole?: boolean) => void;
   getPageSize: (page: string, fallback: number) => number;
   setPageSize: (page: string, size: number) => void;
   getSortState: (page: string) => SortState | null;
@@ -57,17 +65,18 @@ function scheduleFlush() {
   patchTimer = setTimeout(flush, PATCH_DEBOUNCE_MS);
 }
 
-// Writes made before the preferences GET resolves (issue #985). A page builds
-// its filter object from whatever the store holds, and before the load that is
-// the defaults (an empty search), so sending such an object as it stands would
-// overwrite the saved values with defaults the user never chose. Until `loaded`
-// is true nothing is sent: each write is recorded here, and when the load
-// settles the store applies only what the user changed on top of the loaded
-// value and queues the merged result once.
+// Writes made before a preferences read succeeds (issues #985 and #2253). A
+// page builds its filter object from whatever the store holds, and before the
+// load that is the defaults (an empty search), so sending such an object as it
+// stands would overwrite the saved values with defaults the user never chose.
+// Until `loaded` is true nothing is sent, whether the read is still out or
+// failed: each write is recorded here, and when a read succeeds the store
+// applies only what the user changed on top of the loaded value and queues the
+// merged result once.
 interface PreLoadFilterWrite {
   latest: unknown;
-  // Keys of an object filter the user changed. null means the filter was not
-  // a plain object, so the whole value is the user's choice.
+  // Keys of an object filter the user changed. null means the whole value is
+  // the user's choice: the filter was not a plain object, or was cleared.
   touched: Set<string> | null;
 }
 
@@ -90,9 +99,9 @@ function sameFilterValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function recordPreLoadFilter(page: string, filter: unknown) {
+function recordPreLoadFilter(page: string, filter: unknown, whole: boolean) {
   const prior = preLoadFilters[page];
-  if (!isPlainObject(filter) || (prior && prior.touched === null)) {
+  if (whole || !isPlainObject(filter) || (prior && prior.touched === null)) {
     preLoadFilters[page] = { latest: filter, touched: null };
     return;
   }
@@ -121,6 +130,25 @@ function resetPreLoadWrites() {
   preLoadExtras = {};
 }
 
+// The read in flight, and a count of the sign-ins this store was reset for: an
+// answer to a read begun before a reset belongs to the previous account.
+let readInFlight: Promise<void> | null = null;
+let resets = 0;
+
+// The service answers all three objects on every read (OPS-PREF-1). An answer
+// without one of them does not say what is stored, so it is a failed read,
+// never "nothing stored"; loadFailureDetail words it as an unreadable answer.
+async function readStoredPreferences(): Promise<Preferences> {
+  const prefs = await getPreferences();
+  const usable =
+    isPlainObject(prefs) &&
+    isPlainObject(prefs.saved_filters) &&
+    isPlainObject(prefs.page_sizes) &&
+    isPlainObject(prefs.extras);
+  if (!usable) throw new TypeError("the preferences answer does not hold the stored objects");
+  return prefs;
+}
+
 function queuePatch(partial: PreferencesPatch) {
   pendingPatch = {
     saved_filters: { ...(pendingPatch.saved_filters ?? {}), ...(partial.saved_filters ?? {}) },
@@ -130,54 +158,66 @@ function queuePatch(partial: PreferencesPatch) {
   scheduleFlush();
 }
 
+async function readAndApply(set: (state: Partial<PreferencesState>) => void): Promise<void> {
+  const startedAfter = resets;
+  let prefs: Preferences;
+  try {
+    prefs = await readStoredPreferences();
+  } catch (error) {
+    // The held writes stay held for the next read; the layout says so.
+    if (startedAfter === resets) set({ loadFailure: { error } });
+    return;
+  }
+  if (startedAfter !== resets) return;
+  const savedFilters: Record<string, unknown> = { ...prefs.saved_filters };
+  const pageSizes: Record<string, number> = { ...prefs.page_sizes };
+  const extras: Record<string, unknown> = { ...prefs.extras };
+  // Apply the writes made before this read succeeded on top of what it
+  // returned, then save the merged values once (issue #985).
+  const filterWrites: Record<string, unknown> = {};
+  for (const [page, write] of Object.entries(preLoadFilters)) {
+    const merged = mergePreLoadFilter(savedFilters[page], write);
+    savedFilters[page] = merged;
+    filterWrites[page] = merged;
+  }
+  Object.assign(pageSizes, preLoadPageSizes);
+  Object.assign(extras, preLoadExtras);
+  const patch: PreferencesPatch = {
+    saved_filters: filterWrites,
+    page_sizes: { ...preLoadPageSizes },
+    extras: { ...preLoadExtras },
+  };
+  const hasWrites =
+    Object.keys(filterWrites).length > 0 ||
+    Object.keys(preLoadPageSizes).length > 0 ||
+    Object.keys(preLoadExtras).length > 0;
+  resetPreLoadWrites();
+  set({ savedFilters, pageSizes, extras, loaded: true, loadFailure: null });
+  if (hasWrites) queuePatch(patch);
+}
+
 export const usePreferencesStore = create<PreferencesState>((set, get) => ({
   savedFilters: {},
   pageSizes: {},
   extras: {},
   loaded: false,
+  loadFailure: null,
 
-  load: async () => {
-    let savedFilters: Record<string, unknown> = {};
-    let pageSizes: Record<string, number> = {};
-    let extras: Record<string, unknown> = {};
-    try {
-      const prefs = await getPreferences();
-      savedFilters = { ...(prefs.saved_filters ?? {}) };
-      pageSizes = { ...(prefs.page_sizes ?? {}) };
-      extras = { ...(prefs.extras ?? {}) };
-    } catch {
-      // If the service is unavailable or returns an error, fall back to
-      // defaults; writes made while waiting still go through below.
-    }
-    // Apply the writes made while the load was in flight on top of what it
-    // returned, then save the merged values once (issue #985).
-    const filterWrites: Record<string, unknown> = {};
-    for (const [page, write] of Object.entries(preLoadFilters)) {
-      const merged = mergePreLoadFilter(savedFilters[page], write);
-      savedFilters[page] = merged;
-      filterWrites[page] = merged;
-    }
-    Object.assign(pageSizes, preLoadPageSizes);
-    Object.assign(extras, preLoadExtras);
-    const patch: PreferencesPatch = {
-      saved_filters: filterWrites,
-      page_sizes: { ...preLoadPageSizes },
-      extras: { ...preLoadExtras },
-    };
-    const hasWrites =
-      Object.keys(filterWrites).length > 0 ||
-      Object.keys(preLoadPageSizes).length > 0 ||
-      Object.keys(preLoadExtras).length > 0;
-    resetPreLoadWrites();
-    set({ savedFilters, pageSizes, extras, loaded: true });
-    if (hasWrites) queuePatch(patch);
+  load: () => {
+    if (get().loaded) return Promise.resolve();
+    if (readInFlight) return readInFlight;
+    const read = readAndApply(set).finally(() => {
+      if (readInFlight === read) readInFlight = null;
+    });
+    readInFlight = read;
+    return read;
   },
 
-  setSavedFilter: (page, filter) => {
+  setSavedFilter: (page, filter, whole = false) => {
     const next = { ...get().savedFilters, [page]: filter };
     set({ savedFilters: next });
     if (!get().loaded) {
-      recordPreLoadFilter(page, filter);
+      recordPreLoadFilter(page, filter, whole);
       return;
     }
     queuePatch({ saved_filters: { [page]: filter } });
@@ -224,7 +264,9 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     }
     pendingPatch = {};
     resetPreLoadWrites();
-    set({ savedFilters: {}, pageSizes: {}, extras: {}, loaded: false });
+    resets += 1;
+    readInFlight = null;
+    set({ savedFilters: {}, pageSizes: {}, extras: {}, loaded: false, loadFailure: null });
   },
 }));
 

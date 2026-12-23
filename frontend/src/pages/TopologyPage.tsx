@@ -50,6 +50,7 @@ import { EmptyLabNote } from "@/components/devices/EmptyLabNote";
 import { isAdminRole } from "@/lib/roles";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
+import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 
 const TH_CLASS = "px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide";
 
@@ -204,9 +205,9 @@ export function TopologyPage() {
   useEffect(() => {
     latestRef.current = { search: appliedSearch, owner };
   }, [appliedSearch, owner]);
-  const persistFilters = (patch: Partial<TopologyFilterState>) => {
+  const persistFilters = (patch: Partial<TopologyFilterState>, whole = false) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current));
+    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), whole);
   };
 
   useEffect(() => {
@@ -235,7 +236,7 @@ export function TopologyPage() {
     setDebouncedSearch("");
     setUserOwner("all");
     setSkip(0);
-    persistFilters({ search: "", owner: "all" });
+    persistFilters({ search: "", owner: "all" }, true);
   };
   const trimmedSearch = appliedSearch.trim();
   const filtersApplied = trimmedSearch !== "" || owner !== "all";
@@ -248,6 +249,9 @@ export function TopologyPage() {
   const setSortState = usePreferencesStore((s) => s.setSortState);
   const explicitSort = parseTopologySort(rawSort);
   const shownSort = explicitSort ?? DEFAULT_TOPOLOGY_SORT;
+  useRestartOnLatePreferences(JSON.stringify([appliedSearch, owner, explicitSort]), () =>
+    setSkip(0),
+  );
   const handleSort = (field: TopologySortField) => {
     setSkip(0);
     setSortState(TOPOLOGY_SORT_PAGE_KEY, nextTopologySort(explicitSort, field));

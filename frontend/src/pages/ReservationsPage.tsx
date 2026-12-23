@@ -71,6 +71,7 @@ import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
+import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import type {
   Reservation,
   ReservationSortField,
@@ -451,15 +452,19 @@ export function ReservationsPage() {
   useEffect(() => {
     latestRef.current = { search: debouncedSearch, status, purposeCategory, period };
   }, [debouncedSearch, status, purposeCategory, period]);
-  const persistFilters = (patch: Partial<ReservationFilterState>) => {
+  const persistFilters = (patch: Partial<ReservationFilterState>, whole = false) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), whole);
   };
   // Any filter change returns to page one under a fresh period anchor.
   const restartView = () => {
     setSkip(0);
     setPeriodNow(new Date().toISOString());
   };
+  useRestartOnLatePreferences(
+    JSON.stringify([debouncedSearch, status, rawCategory, period, explicitSort]),
+    restartView,
+  );
 
   useEffect(() => {
     // Only typing arms the timer, and only when the text differs from what is
@@ -499,7 +504,7 @@ export function ReservationsPage() {
     setUserCategory("");
     setUserPeriod("");
     restartView();
-    persistFilters({ ...EMPTY_RESERVATION_FILTER });
+    persistFilters({ ...EMPTY_RESERVATION_FILTER }, true);
   };
 
   const filters = reservationListFilters(
