@@ -2,14 +2,16 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { loadState, noEntries } from "@/lib/loadState";
 import { resolvedGroupLabel } from "@/lib/nameLabels";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { useDeviceGroupsForDevice } from "@/api/deviceGroups";
 import type { Device } from "@/types/device.types";
 import { DeviceHealthBadge } from "./DeviceHealthBadge";
 
 // The panel is a narrow column, so its two load strips stack the text over
 // Retry. The width bound keeps them inside the Device page's 240px card and
-// keeps a long reason from widening the panel in the Inventory list's row.
-const STRIP_CLASS = "flex-col items-start gap-2 max-w-52 px-3 py-2 text-xs";
+// keeps a long reason from widening the panel in the Inventory list's row; a
+// reason with a long unbroken word breaks inside the strip.
+const STRIP_CLASS = `flex-col items-start gap-2 max-w-52 px-3 py-2 text-xs ${BREAK_ANYWHERE_CLASS}`;
 
 function formatDate(iso: string): string {
   const d = new Date(iso);

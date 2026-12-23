@@ -168,6 +168,7 @@ describe("DeviceInfoPanel device groups", () => {
     await waitFor(() => expect(screen.queryByText("Loading...")).not.toBeInTheDocument());
     expect(screen.queryByText("None")).not.toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(FAILED_TEXT);
+    expect(screen.getByRole("alert")).toHaveClass("[overflow-wrap:anywhere]");
     expect(screen.getByRole("button", { name: RETRY_NAME })).toBeInTheDocument();
     // The rest of the panel does not depend on this read.
     expect(screen.getByText("alice")).toBeInTheDocument();
@@ -221,6 +222,31 @@ describe("DeviceInfoPanel device groups", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("shows one error strip, and no refresh notice, when the Retry of an unreadable answer fails", async () => {
+    answerGroups({});
+    renderPanel();
+    const retry = await screen.findByRole("button", { name: RETRY_NAME });
+
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    server.use(
+      http.get(GROUPS_PATH, async () => {
+        await held;
+        return HttpResponse.json({ detail: "auth service unavailable" }, { status: 503 });
+      }),
+    );
+    fireEvent.click(retry);
+    expect(await screen.findByRole("button", { name: "Retrying..." })).toBeInTheDocument();
+    release();
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(FAILED_TEXT));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText("None")).not.toBeInTheDocument();
+  });
+
   it.each([
     ["groups", LAB_GROUPS, "Santa Clara Lab"],
     ["an empty answer", [], "None"],
@@ -236,6 +262,7 @@ describe("DeviceInfoPanel device groups", () => {
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Could not refresh this device's groups. auth service unavailable",
     );
+    expect(screen.getByRole("status")).toHaveClass("[overflow-wrap:anywhere]");
     expect(screen.getByText(shown)).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
