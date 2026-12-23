@@ -1609,7 +1609,7 @@ registry judges instead.
 | Bound | Limit |
 |---|---|
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
-| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`), and every list written as a member of one of those six (a list of property names under `dependencies`, for example) | at most 200 |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true`, `false`, or list written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`, such as a list of property names under `dependencies`); a `true`, `false`, or list inside data counts as a value only, whatever its key is named | at most 200 |
 | JSON values in all, data included | at most 2,000 |
 | Items of every array, data included, except the value of an `enum` keyword | at most 256 |
 | Items of an `enum` keyword's value, in your schema itself or in a subschema under `properties`, `items`, `$defs`, `anyOf` and the other subschema keywords (an `enum` key inside a `const`, `default`, `examples`, or `dependencies` value, a property named `enum`, and a list inside an `enum` item keep the bound above) | within the 2,000 JSON values |

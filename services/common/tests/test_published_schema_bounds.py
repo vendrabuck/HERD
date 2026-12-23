@@ -17,6 +17,8 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import json
+import random
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,8 @@ import pytest
 import re2
 from herd_common import device_config
 from herd_common.device_config import (
+    BUDGET_SPENT_TEXT,
+    ERRORS_PAST_THE_CAP_TEXT,
     SCHEMA_ARRAY_TOO_LONG,
     SCHEMA_INTEGER_TOO_LARGE,
     SCHEMA_NUMBER_NOT_FINITE,
@@ -481,10 +485,10 @@ def test_a_list_where_a_subschema_map_member_sits_counts_as_an_object(where):
 
 
 def test_a_list_anywhere_else_counts_as_values_only():
-    """A list that is not a member value of a subschema map (`required`, `type`, an
-    `enum`, an `examples`, `allOf` itself, a member of `dependentRequired`, a `const`
-    value, a list under a key HERD does not know) counts as values only: with 200
-    objects besides, a schema holding 40 of them reads."""
+    """A list that does not sit where a subschema sits (`required`, `type`, an `enum`,
+    an `examples`, `allOf` itself, a member of `dependentRequired`, a `const` value, a
+    list under a key HERD does not know) counts as values only: with 200 objects
+    besides, a schema holding 40 of them reads."""
     schema = {
         "title": MARKER,
         "properties": {
@@ -517,6 +521,190 @@ def test_lists_under_dependencies_below_deep_nesting_count_toward_the_object_bou
     assert not nested_deeper_than(schema, MAX_DEPTH)
     assert len(json.dumps(schema)) <= MAX_BYTES
     _assert_refused(schema, SCHEMA_TOO_MANY_OBJECTS)
+
+
+# --- The object count reads positions, not key names ----------------------------------
+
+# Built from the module's own tables, so a keyword added to one is covered here.
+VALUE_KEYWORDS = sorted(device_config._SUBSCHEMA_VALUE_KEYWORDS)
+LIST_KEYWORDS = sorted(device_config._SUBSCHEMA_LIST_KEYWORDS)
+MAP_KEYWORDS = sorted(device_config._CHECKED_SUBSCHEMA_MAP_KEYWORDS)
+SUBSCHEMA_KEYWORDS = VALUE_KEYWORDS + LIST_KEYWORDS + MAP_KEYWORDS
+
+
+def _under(keyword: str, *values: Any) -> dict:
+    """An object holding `values` where `keyword` holds subschemas (one of them, for a
+    keyword whose value is one subschema)."""
+    if keyword in VALUE_KEYWORDS:
+        (value,) = values
+        return {keyword: value}
+    if keyword in LIST_KEYWORDS:
+        return {keyword: list(values)}
+    return {keyword: {f"m{i}": value for i, value in enumerate(values)}}
+
+
+# Every place whose value is data to the schema check, whatever its keys are named.
+DATA_PLACES: dict[str, Callable[[Any], dict]] = {
+    "const": lambda data: {"const": data},
+    "default": lambda data: {"default": data},
+    "examples-item": lambda data: {"examples": [data]},
+    "enum-item": lambda data: {"enum": [data]},
+    "x-key": lambda data: {"x-data": data},
+    "unknown-key": lambda data: {"noSuchKeyword": data},
+}
+
+
+def _filled(schema: dict, counted: int, total: int) -> dict:
+    """`schema`, which counts `counted` toward the object bound, with empty objects under
+    a key HERD does not know until it counts `total`."""
+    return {**schema, "x-objects": [{} for _ in range(total - counted)]}
+
+
+def _assert_counts(schema: dict, counted: int) -> None:
+    """The walk counts `schema` as exactly `counted`: filled to 200 it is within the
+    bounds, and filled to 201 it is past the object bound."""
+    assert published_schema_text(_filled(schema, counted, MAX_OBJECTS))[1] is None
+    past = published_schema_text(_filled(schema, counted, MAX_OBJECTS + 1))
+    assert past == (None, SCHEMA_TOO_MANY_OBJECTS)
+
+
+@pytest.mark.parametrize("keyword", SUBSCHEMA_KEYWORDS)
+@pytest.mark.parametrize("where", list(DATA_PLACES))
+def test_data_under_a_subschema_keywords_name_counts_as_values_only(where, keyword):
+    """Inside data a key named after a subschema keyword is a key like any other: the
+    booleans and lists under it add nothing, so a schema of exactly 200 objects holding
+    them reads whole, and one object more is unusable."""
+    rows = [[True], [False], [["vlan"]]]
+    if keyword not in VALUE_KEYWORDS:
+        rows = [[True, False, ["vlan"], []]]
+    data = {"held": [_under(keyword, *row) for row in rows]}
+    schema = {"title": MARKER, "properties": {"vlan": DATA_PLACES[where](data)}}
+    _assert_counts(schema, _dicts_in(schema))
+    at_bound = _filled(schema, _dicts_in(schema), MAX_OBJECTS)
+    assert _sanitize_published_schema(at_bound) == at_bound
+
+
+@pytest.mark.parametrize("holder", [None, *SUBSCHEMA_KEYWORDS])
+@pytest.mark.parametrize("value", [True, False, [], ["vlan"]], ids=["true", "false", "[]", "[s]"])
+def test_a_boolean_or_a_list_counts_at_every_place_the_check_reads(holder, value):
+    """At every place a subschema sits, in the root and in a subschema at every such
+    place, one `true`, `false`, or list takes a schema of 200 to 201."""
+    for keyword in SUBSCHEMA_KEYWORDS:
+        inner = _under(keyword, value)
+        schema = {"title": MARKER, **(inner if holder is None else _under(holder, inner))}
+        _assert_counts(schema, _dicts_in(schema) + 1)
+
+
+def test_the_places_that_count_are_the_ones_the_schema_check_enters():
+    """The count and the library agree on what is read as a schema: an object that is
+    not a valid schema is refused by the check at every place above, and taken where it
+    is data."""
+    invalid = {"type": "no-such-type"}
+    for keyword in SUBSCHEMA_KEYWORDS:
+        inner = _under(keyword, invalid)
+        for schema in (inner, *(_under(holder, inner) for holder in SUBSCHEMA_KEYWORDS)):
+            answer = device_config._read_published_uncached(json.dumps(schema))
+            assert answer == (None, NOT_A_VALID_SCHEMA), schema
+        for place in DATA_PLACES.values():
+            text = json.dumps(place(inner))
+            assert device_config._read_published_uncached(text) == (text, None)
+
+
+@pytest.mark.parametrize("keyword", LIST_KEYWORDS)
+def test_a_tuple_of_subschemas_counts_as_the_list_its_json_text_holds(keyword):
+    """`json.dumps` writes a tuple as a list, so the check reads its items as schemas."""
+    _assert_counts({"title": MARKER, keyword: (True, False, ("vlan",), {})}, 5)
+
+
+def _generated(draw: random.Random, depth: int) -> Any:
+    """A small JSON value whose objects hold subschema keywords and keys that hold data,
+    a keyword's value being mostly, not always, of the kind the keyword takes."""
+    kinds = ["bool", "bool", "scalar", "list"] + ["object"] * 6
+    kind = draw.choice(kinds) if depth else draw.choice(["bool", "scalar", "empty"])
+    if kind == "bool":
+        return draw.random() < 0.5
+    if kind == "scalar":
+        return draw.choice([0, 7, "vlan", None])
+    if kind == "empty":
+        return draw.choice([[], {}])
+    if kind == "list":
+        return [_generated(draw, depth - 1) for _ in range(draw.randint(0, 3))]
+    data_keys = ["const", "default", "examples", "enum", "x-data", "noSuchKeyword"]
+    data_keys += ["dependentRequired", "required", "title"]
+    out: dict[str, Any] = {}
+    for _ in range(draw.randint(0, 3)):
+        key = draw.choice(data_keys if draw.random() < 0.3 else SUBSCHEMA_KEYWORDS)
+        members = [_generated(draw, depth - 1) for _ in range(draw.randint(1, 3))]
+        if key in data_keys or key in VALUE_KEYWORDS or draw.random() < 0.1:
+            out[key] = members[0]
+        else:
+            out.update(_under(key, *members))
+    return out
+
+
+def test_the_count_equals_a_plain_recursion_over_generated_schemas():
+    """2,000 generated schemas, seeds 0 to 1999, one each: the walk's count is the plain
+    recursion's, on both sides of the bound."""
+    added = data_only = 0
+    for seed in range(2000):
+        draw = random.Random(seed)
+        schema = {"title": MARKER}
+        for _ in range(3):
+            member = _generated(draw, 4)
+            schema.update(member if isinstance(member, dict) else {})
+        counted = _objects_and_boolean_subschemas(schema)
+        assert counted <= MAX_OBJECTS, seed
+        for total, problem in ((MAX_OBJECTS, None), (MAX_OBJECTS + 1, SCHEMA_TOO_MANY_OBJECTS)):
+            answer = published_schema_text(_filled(schema, counted, total))[1]
+            assert answer == problem, (seed, total, schema)
+        added += counted > _dicts_in(schema)
+        data_only += _objects_and_boolean_subschemas({"const": schema}) < counted + 1
+    # The generator is not vacuous: most schemas hold a boolean or a list that counts,
+    # and the same schemas as data count their objects alone.
+    assert added > 1000
+    assert data_only == added
+
+
+@pytest.mark.parametrize(
+    ("data", "problem"),
+    [
+        ({k: [True] * MAX_ARRAY for k in ("allOf", "anyOf", "prefixItems")}, BUDGET_SPENT_TEXT),
+        ({"not": {"anyOf": [False] * MAX_ARRAY}}, ERRORS_PAST_THE_CAP_TEXT),
+    ],
+    ids=["true", "false"],
+)
+def test_booleans_a_ref_makes_subschemas_are_held_by_the_judgments_bounds(data, problem):
+    """A `$ref` that lands on data makes it a schema for the judgment, not for the
+    check, so the booleans in it do not count toward the object bound. The judgment
+    counts its steps and its errors there as anywhere: a schema of a few objects with
+    more than 200 such booleans judges a small config, and cannot judge one that costs
+    more than the step budget or the cap on errors."""
+    schema = {
+        "title": MARKER,
+        "x-data": data,
+        "additionalProperties": {"$ref": "#/x-data"},
+    }
+    _assert_counts(schema, _dicts_in(schema))
+    _judge(schema, {"vlan": 1})
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {f"k{i}": 1 for i in range(1000)})
+    assert str(exc.value) == problem
+
+
+@pytest.mark.parametrize("target", [True, False, [], [{}]], ids=["true", "false", "[]", "[{}]"])
+def test_a_ref_to_a_boolean_or_a_list_in_data(target):
+    """A `$ref` to `true` takes every config, one to `false` refuses it, and one to a
+    list leaves the schema unable to judge the config; none of them counts."""
+    schema = {"title": MARKER, "x-data": target, "$ref": "#/x-data"}
+    _assert_counts(schema, _dicts_in(schema))
+    if target is True:
+        _judge(schema)
+        return
+    with pytest.raises(ConfigValidationError if target is False else PublishedSchemaError) as exc:
+        _judge(schema)
+    if target is not False:
+        text = "published schema could not judge the config (AttributeError)"
+        assert str(exc.value) == text
 
 
 @pytest.mark.parametrize("where", ["value", "key", "pattern-key-data"])
@@ -592,34 +780,32 @@ def _longest_array(value: Any) -> int:
     return 0
 
 
-def _objects_and_boolean_subschemas(value: Any, holds_subschemas: bool = False) -> int:
-    """The objects of `value`, the `true`/`false` subschemas it holds, and the lists
-    sitting where a member of a subschema map sits, counted the way CFG-SCHEMA-16
-    states."""
-    value_keywords = {"not", "items", "additionalProperties", "contains", "if", "then"}
-    value_keywords |= {"else", "propertyNames", "unevaluatedItems", "unevaluatedProperties"}
-    value_keywords |= {"contentSchema"}
-    lists = {"allOf", "anyOf", "oneOf", "prefixItems"}
-    maps = {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
-    maps |= {"dependencies"}
+def _objects_and_boolean_subschemas(value: Any, read_as_schema: bool = True) -> int:
+    """The objects of `value`, and the `true`, `false`, and lists in it the schema check
+    reads as schemas, counted the way CFG-SCHEMA-16 states: a plain recursion with its
+    own copy of the keywords, against which the walk's count is held."""
+    one = {"not", "items", "additionalProperties", "contains", "if", "then", "else"}
+    one |= {"propertyNames", "unevaluatedItems", "unevaluatedProperties", "contentSchema"}
+    listed = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    mapped = {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+    mapped |= {"dependencies"}
+    count = _objects_and_boolean_subschemas
     if isinstance(value, list):
-        return sum(
-            1
-            if holds_subschemas and isinstance(item, bool)
-            else _objects_and_boolean_subschemas(item)
-            for item in value
-        )
+        return read_as_schema + sum(count(item, False) for item in value)
+    if isinstance(value, bool):
+        return int(read_as_schema)
     if not isinstance(value, dict):
         return 0
     total = 1
     for key, member in value.items():
-        if isinstance(member, bool):
-            total += holds_subschemas or key in value_keywords
+        if read_as_schema and key in one:
+            total += count(member, True)
+        elif read_as_schema and key in listed and isinstance(member, list):
+            total += sum(count(item, True) for item in member)
+        elif read_as_schema and key in mapped and isinstance(member, dict):
+            total += 1 + sum(count(each, True) for each in member.values())
         else:
-            total += holds_subschemas and isinstance(member, list)
-            total += _objects_and_boolean_subschemas(
-                member, key in (lists if isinstance(member, list) else maps)
-            )
+            total += count(member, False)
     return total
 
 
