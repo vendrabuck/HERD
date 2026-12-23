@@ -2589,8 +2589,8 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts`, specified with the pages that use it
-(`inventory.md`, `topology.md`, `reservations.md`).
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12 and OPS-PREF-13), its use
+specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
 
@@ -2686,8 +2686,39 @@ are stored on the server, so they follow the user between browsers.
   (`GET /preferences` or the internal read) leaves it as it was. \
   Enforced in: `services/user-profile/app/models/preferences.py` (`UserPreferences`) \
   Pinned by: `services/user-profile/tests/test_preferences_row.py` (`test_a_row_created_with_only_its_user_id_holds_three_empty_objects`, `test_the_table_refuses_a_row_whose_object_is_sql_null`, `test_the_create_stamps_updated_at`, `test_a_write_that_changes_the_row_sets_updated_at_to_its_time`, `test_a_read_leaves_updated_at_as_it_was`)
+- **OPS-PREF-12.** The browser saves nothing over preferences it never read (issue
+  #2253). "Not read" is a state of its own, apart from "read, and nothing stored": it
+  holds while no read has succeeded for the signed-in account, so while the first read is
+  out, after a read that failed, and after an answer that lacks any of the three objects
+  (OPS-PREF-1). In that state the pages work with their defaults and every change shows
+  at once, but none is sent. The first read that succeeds sends one PATCH with all of
+  them: a page's filter object, which a PATCH replaces whole (OPS-PREF-3), is the stored
+  one with only the fields the user changed put over it, or the user's alone after Clear
+  filters, which chooses every field; a page size or a sort is one value under its own
+  key and wins over the stored one. The page that is open takes the stored value of
+  every control the user has not changed, and goes back to its first page when that
+  changes what its list shows. Changes not yet sent are lost on a reload and on a
+  sign-out. The preferences store belongs to one account: it is cleared, and read again,
+  when the signed-in account changes (IAM-UI-15). Changes not yet sent are then dropped,
+  the open page starts anew, and an answer to a read begun before the change, or before
+  a sign-out, is ignored. New tokens of the same account change nothing. \
+  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergePreLoadFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`when the first account's read was %s`, `starts anew with the new account's stored filters`, `keeps what the person typed when the same account gets new tokens`); `frontend/src/test/components/AppLayout.test.tsx` (`reads the preferences again when the signed-in user becomes another one`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`)
+- **OPS-PREF-13.** After a failed read the browser reads the preferences again on each
+  change of page and each time the browser tab, having been hidden, becomes visible
+  again (going to another window beside it and back is no such time), one read at a time
+  and never on a timer, until one succeeds; it then reads them no more for that signed-in
+  account, so a later failure cannot replace the values held. A read whose request has
+  no answer after 15 s (`PREFERENCES_TIMEOUT_MS`) is given up and is a failed read. From
+  the first failure to the first success one strip under the header, on every page, says
+  `Could not load your saved list settings.` with the reason, `Lists open with the default filters, sorting, and rows per page.
+  Changes you make now are kept for this visit and saved once your settings load.`, and
+  Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
+  tried again on a page change is not announced. \
+  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
 
-**Out of scope.** Which keys each page stores and the browser's debounce and load merge
+**Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
 
 ### 8.14 Reporting and analytics
@@ -2812,8 +2843,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   by `utilization_pct` (rounded to two decimals), highest first, then by `name` in code
   point order; devices equal in both keep inventory's order. The device fetch stops after
   a page shorter than 500, or, when the page carries a `total`, after the page that
-  brings the devices held to at least `total`; with no `total` only the short page stops
-  it. A `total` that is present must be a non-negative JSON integer (a number written
+  brings the distinct devices held to at least `total`; with no `total` only the short
+  page stops it. Each device is listed once (issue #2021): inventory lists newest first
+  (`created_at` descending, then `id`), so a device created during the walk pushes the
+  rest back and an honest later page repeats one, which is dropped and not counted while
+  the walk goes on. An inventory that ignores `skip` and answers its first page again
+  never brings the count to a `total` past that page and is a null fleet at the page
+  bound below. An
+  entry without a usable id is not counted either. A `total` that is present must be a non-negative JSON integer (a number written
   without a fraction or exponent, at least 0, and not a boolean); any other (a boolean,
   a negative number, `500.0`, a string, `null`) makes the page unusable (OPS-REPORT-11)
   rather than end the walk early (issue #1977). So a fleet whose size is an exact
@@ -2829,8 +2866,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   are null. An honest fleet of 1,000 devices is two pages. A walk not finished by then
   is cancelled and the fleet is null as if inventory could not answer, never the
   devices of the pages read. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_build_fleet_section`, `FLEET_DEVICE_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`, `test_the_fleet_walk_deadline_is_twenty_seconds`, `test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read`, `test_a_fleet_walk_under_its_deadline_is_unchanged`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`fetch_fleet_devices`, `_fleet_device_id`, `_build_fleet_section`, `FLEET_DEVICE_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_fleet_section_math_and_idle_devices`, `test_fleet_pct_is_not_clamped_at_100`, `test_device_missing_from_inventory_stays_in_legacy_section_only`, `test_empty_inventory_yields_empty_fleet_section`, `test_fleet_devices_are_listed_busiest_first_then_by_name`, `test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_full_tie`, `test_fetch_fleet_devices_paginates_past_500`, `test_fetch_fleet_devices_lists_every_device_inventory_returns`, `test_fetch_fleet_devices_takes_no_extra_request_at_a_multiple_of_500_in_total`, `test_fetch_fleet_devices_stops_once_the_devices_held_reach_an_integer_total`, `test_a_total_that_is_not_a_non_negative_integer_makes_the_fleet_unusable`, `test_fetch_fleet_devices_stops_at_100_000_devices`, `test_the_200th_page_nulls_the_fleet_only_when_full_and_short_of_an_integer_total`, `test_a_fleet_past_the_200_page_cap_is_null_like_an_unreachable_inventory`, `test_fetch_fleet_devices_takes_its_bound_from_the_shared_constant`, `test_the_fleet_walk_deadline_is_twenty_seconds`, `test_a_fleet_walk_past_its_deadline_is_null_never_the_pages_read`, `test_a_fleet_walk_under_its_deadline_is_unchanged`, `test_an_inventory_that_repeats_its_first_page_is_a_null_fleet`, `test_devices_created_during_the_walk_repeat_none_and_hide_none`, `test_an_entry_without_a_usable_id_is_kept_but_not_counted_toward_total`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`, `test_an_inventory_that_repeats_its_first_page_is_a_null_fleet_and_a_503_fleet_csv`); `tests/integration/test_reporting.py` (`test_fleet_section_counts_active_and_lists_idle_devices`)
 - **OPS-REPORT-11.** When inventory cannot answer, the JSON report answers 200 with
   `fleet` null. Inventory cannot answer also when a page is a 200 whose body does not
   parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or
@@ -2864,21 +2901,26 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`, `activity`; anything
   else is 422) as `text/csv` with an attachment name dated with the UTC dates of `start` and
-  `end`; hours have four decimals. \
+  `end`; hours have four decimals. The `device` and `device_purpose` sections end with a
+  `device_name` column and `user_purpose` with an `owner_name` one (issue #2150): each is
+  the last column, so a reader by position finds every older column where it was, and the
+  id stays as the key. A name that is not known is an empty cell. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`); `services/reservations/app/services/reporting_service.py` (`report_to_csv`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section`, `test_report_to_csv_device_section_carries_transit_columns`, `test_report_to_csv_purpose_suggested_section`, `test_report_to_csv_rejects_unknown_section`); `services/reservations/tests/test_report_utc_days.py` (`test_csv_route_reproduction_matches_json_and_names_utc_dates`); `tests/integration/test_reporting.py` (`test_utilization_report_csv_download`, `test_utilization_report_csv_rejects_unknown_section`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section`, `test_report_to_csv_device_section_carries_transit_columns`, `test_report_to_csv_purpose_suggested_section`, `test_report_to_csv_rejects_unknown_section`); `services/reservations/tests/test_report_utc_days.py` (`test_csv_route_reproduction_matches_json_and_names_utc_dates`); `tests/integration/test_reporting.py` (`test_utilization_report_csv_download`, `test_utilization_report_csv_rejects_unknown_section`); `services/reservations/tests/test_kept_device_names.py` (`test_the_new_name_columns_are_last_and_neutralized`)
 - **OPS-REPORT-14.** The `fleet` CSV is 503 `Inventory service is unreachable` when
   inventory cannot answer (OPS-REPORT-11, a page that cannot be read included, issue
-  #1577). The `activity` CSV reads inventory's device list for its device names and
-  fails soft: when inventory cannot answer, its device names are empty and it still
-  answers 200 (issue #1946). The other sections make no inventory call. \
+  #1577). The `activity`, `device`, and `device_purpose` CSVs read inventory's device list
+  once, under the bounds of OPS-REPORT-10, for the current names of their devices, and fail
+  soft: when inventory cannot answer, each still answers 200 with the names the
+  reservations kept (OPS-REPORT-25; issues #1946 and #2150). The other sections make no
+  inventory call. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`); `services/reservations/app/services/reporting_service.py` (`device_names_from_fleet`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`)
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`); `services/reservations/tests/test_kept_device_names.py` (`test_only_the_sections_with_device_rows_read_inventory`)
 - **OPS-REPORT-15.** Free-text CSV cells (owner names, device names, group names, and
   the browser's template names) are neutralized against spreadsheet formulas; numbers and enumerations
   are not. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `frontend/src/pages/ReportingPage.tsx` (`csvSafeCell`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name`); `services/reservations/tests/test_fleet_report.py` (`test_report_to_csv_fleet_section_neutralizes_formula_trigger_in_device_name`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`); `frontend/src/test/pages/ReportingPage.test.tsx` (`neutralizes a by-template CSV row whose template name opens as a formula (issue #910)`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name`); `services/reservations/tests/test_fleet_report.py` (`test_report_to_csv_fleet_section_neutralizes_formula_trigger_in_device_name`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`); `frontend/src/test/pages/ReportingPage.test.tsx` (`neutralizes a by-template CSV row whose template name opens as a formula (issue #910)`); `services/reservations/tests/test_kept_device_names.py` (`test_the_new_name_columns_are_last_and_neutralized`)
 - **OPS-REPORT-16.** The page shows headline numbers, the per-user, per-device, and
   per-template tables (the template rollup built in the browser), the fleet section with
   an idle-only toggle, a notice when the fleet is null, and an error strip when the
@@ -2886,8 +2928,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   refused. The "Activity through HERD" section (issue #1946) shows the user, group, and
   device tables in the order the server sent them, each with the name and the four
   figures (`Active device-hours`, `Reserved device-hours`, `Declared long-running`,
-  `Of which cancelled`) under plain headings that are not sort controls, a device the server
-  could not name taking inventory's name, then `Measured since <local date>. HERD sees
+  `Of which cancelled`) under plain headings that are not sort controls, a device named as
+  OPS-REPORT-25 says, then `Measured since <local date>. HERD sees
   only actions taken through HERD; sessions opened directly on a device are not seen.`
   and `Of which cancelled is the part of Reserved that belongs to cancelled
   reservations, counted up to the booked end or the recorded cancel, whichever came
@@ -2957,9 +2999,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 - **OPS-REPORT-21.** Each list is in display-name order, code point order of `name` then
   of the id (the `Ungrouped` row's null id sorts as empty), never by a figure; no field
   ranks, compares, or judges a row. A user's name is the reservation's `owner_name`, a
-  group's is auth's, and a device's is inventory's, read from the device list the JSON
-  route already fetches for the fleet section (empty when inventory cannot answer or no
-  longer has the device). \
+  group's is auth's, and a device's is OPS-REPORT-25's: inventory's, read from the device
+  list the JSON route already fetches for the fleet section, else the kept one. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`_activity_rows`, `device_names_from_fleet`) \
   Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_rows_come_out_in_name_order_whatever_the_figures`, `test_no_row_field_names_a_ranking_or_a_judgement`, `test_the_json_report_answers_the_section_with_names_and_groups`)
 - **OPS-REPORT-22.** The CSV `activity` section has the columns `scope` (`user`,
@@ -2986,6 +3027,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   1); a window whose largest day is 0 hours draws the axis for 1 hour. \
   Enforced in: `frontend/src/lib/trendAxis.ts` (`trendAxis`, `trendAxisLabel`); `frontend/src/pages/ReportingPage.tsx` (`DailyTrendChart`) \
   Pinned by: `frontend/src/test/lib/trendAxis.test.ts` (`labels a largest bar of %s as %j`, `puts each line at its own exact value, the midline at half the top, every bar under the top, and no two labels alike`, `writes a label with no trailing zeros or floating point noise`); `frontend/src/test/pages/ReportingPage.test.tsx` (`labels the daily trend's gridlines with distinct exact values when the largest day is 1 hour`)
+- **OPS-REPORT-25.** Every device row carries the device's name: `device_name` in
+  `by_device` and `by_device_purpose`, `name` in the activity section's `by_device`. It is
+  the name inventory's device list gives now, when the report read that list, whose names
+  an admin may read; else the one the report's reservations kept (`reservations.md`,
+  RES-CREATE-24), the latest joined when they kept several; else empty. So a deleted
+  device, an instance device of an ended reservation above all, is named, a renamed one has
+  its new name, and a report whose inventory read failed still names what was booked. A row
+  is empty for a deleted device no counted reservation kept a name for, which includes one
+  that was only transit (OPS-REPORT-7), and for a transit device when inventory did not
+  answer. A `by_user_purpose` row carries `owner_name`, as `by_user` does. The page shows
+  the name of its own batch read of the report's devices, else the row's; where neither has
+  one it says `Loading name` while that read is out and `Unknown device` after it, with the
+  id in the tooltip, and never any part of the id as text. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`, `_kept_device_names`); `services/reservations/app/schemas/reservation.py` (`DeviceBucket`, `DevicePurposeBucket`, `UserPurposeBucket`); `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `ActivityReportCard`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_report_names_a_device_by_its_current_name_else_the_kept_one`, `test_a_blank_current_name_does_not_hide_the_kept_one`); `frontend/src/test/pages/ReportingPageActivity.test.tsx` (`names them in the by-device, purpose, and activity tables`, `keeps the server's names when the page's own read of inventory fails`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`); `tests/e2e/test_deleted_device_names_playwright.py` (`test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 

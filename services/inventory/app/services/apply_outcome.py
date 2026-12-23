@@ -6,8 +6,9 @@ execution endpoint family, so they must agree on two questions:
 
 1. Did the apply succeed? Only a 2xx answer whose JSON body is an object carrying a
    run `status` of `SUCCESS` (any case) is a success. A status that is missing or
-   not a string, or a body `read_json_body` refuses, is a failure, never a success
-   by default (the scheduler's issue #720 rule, now the only rule).
+   not a string, or a body `read_json_body` refuses (not JSON, nested past the
+   decoder's limit, text no response can render again, not an object), is a failure,
+   never a success by default (the scheduler's issue #720 rule, now the only rule).
 2. Which version does the device have applied? `devices.current_config_version_id`
    moves to the version on every successful apply that pushed for real, whichever
    path pushed it; a dry run pushes nothing and leaves the pointer alone
@@ -148,8 +149,9 @@ def refusal_error(resp) -> str:
     Issue #1093: never the upstream body. The text is the status, plus the
     `message` of a structured detail object (such as `driver_cannot_configure`
     or `device_has_no_driver`), which execution authors for the operator. A
-    plain string detail, a validation list, or a non-JSON body adds nothing;
-    the raw body goes to the log message.
+    plain string detail, a validation list, or a body `read_json_body` cannot use
+    (not JSON, too deep, or holding text no response can render again; issue #2033)
+    adds nothing; the raw body goes to the log message.
     """
     text = f"execution answered HTTP {resp.status_code}"
     raw = getattr(resp, "text", "")

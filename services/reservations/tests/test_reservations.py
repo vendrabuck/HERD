@@ -3717,7 +3717,7 @@ async def test_utilization_report_csv_device_section(admin_client):
     body = resp.text
     assert (
         body.splitlines()[0]
-        == "device_id,hours,reservation_count,transit_reservations,transit_hours"
+        == "device_id,hours,reservation_count,transit_reservations,transit_hours,device_name"
     )
     assert DEVICE_A in body
 
