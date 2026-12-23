@@ -18,9 +18,9 @@ class DeviceNotFoundError(Exception):
     """Raised when inventory confirms the device does not exist (404).
 
     Distinct from the None-returning path below, which covers transport
-    failures, non-404 error responses, and an unusable body: those are genuine
-    "could not verify" cases, while a 404 is inventory affirmatively saying
-    the device is gone. See issue #392.
+    failures and non-404 error responses: those are genuine "could not verify"
+    cases, while a 404 is inventory affirmatively saying the device is gone.
+    See issue #392.
     """
 
     def __init__(self, device_id: uuid.UUID):
@@ -28,14 +28,22 @@ class DeviceNotFoundError(Exception):
         super().__init__(f"Device {device_id} not found")
 
 
+class DeviceGroupsUnreadableError(Exception):
+    """Raised when inventory answered with a body that cannot be used.
+
+    Its text is the reader's fixed reason, never anything of the body. Both creates
+    answer 503 and create nothing (TOPO-BOUND-3, TOPO-BOUND-4).
+    """
+
+
 async def fetch_device_group_ids(device_id: uuid.UUID, bearer_token: str) -> set[str] | None:
     """Return the set of device-group ids the device belongs to.
 
     An empty set means the device is in no group. None means membership could
-    not be determined: inventory unreachable, a non-404 error, or a body that is
-    not a list of objects each with a UUID `id`, which is never read as "in no
-    group". A single create treats None as fail-open so an inventory hiccup does
-    not block admin cabling (TOPO-BOUND-3); a bulk create refuses the batch
+    not be determined: inventory unreachable or a non-404 error. Raises
+    DeviceGroupsUnreadableError for a body that is not a list of objects each with
+    a UUID `id`. A single create treats None as fail-open so an inventory hiccup
+    does not block admin cabling (TOPO-BOUND-3); a bulk create refuses the batch
     (TOPO-BOUND-4). Raises DeviceNotFoundError on a 404, so callers can
     distinguish "device confirmed gone" from "could not verify" instead of
     fail-open on both.
@@ -67,7 +75,7 @@ async def fetch_device_group_ids(device_id: uuid.UUID, bearer_token: str) -> set
             "device_group_guard_bad_body",
             extra={"device_id": str(device_id), "reason": exc.reason},
         )
-        return None
+        raise DeviceGroupsUnreadableError(exc.reason) from None
     except Exception as exc:
         # The detail and the log carry the class name; a failure that is not the
         # call's own also logs its traceback.

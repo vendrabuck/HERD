@@ -1269,7 +1269,8 @@ they hear about; everything is on in the app by default and off everywhere else.
 - **INTEG-PREFS-7.** The consumer reads preferences through user-profile's internal route
   with the internal token and answers the defaults, fail open, on a transport error, a
   non-200, or a body that cannot be used (INTEG-PREFS-3), so the event is delivered and
-  acked rather than retried. \
+  acked rather than retried. The defaults have only the in-app channel on, so a user's
+  own email, chat, and webhook choices are not applied to that event. \
   Enforced in: `services/notifications/app/services/preferences_client.py` (`PreferencesClient`, `read_stored_preferences`) \
   Pinned by: `services/notifications/tests/test_preferences_client.py` (`test_fetch_falls_back_on_http_error`, `test_fetch_falls_back_on_non_200`, `test_get_returns_stored_prefs`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_the_consumer_reads_the_defaults_once_and_asks_again`, `test_an_event_is_delivered_in_app_and_acked_on_such_preferences`)
 - **INTEG-PREFS-8.** Consumer-side preferences are cached per user for

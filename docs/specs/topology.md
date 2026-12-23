@@ -433,13 +433,14 @@ in no group can be cabled to anything.
   existence check runs only while the boundary is on. \
   Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`, `DeviceNotFoundError`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
   Pinned by: `services/cabling/tests/test_service_unit.py` (`test_rejects_connection_when_device_does_not_exist`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_404_raises_device_not_found`, `test_device_group_guard_returns_group_ids`)
-- **TOPO-BOUND-3.** On single create, membership that cannot be read (a transport error,
-  a status of 400 or above other than 404, or a body that is not a list of objects each
-  with a UUID `id`: TOPO-CALL-1) lets the connection through and logs
+- **TOPO-BOUND-3.** On single create, membership that cannot be read (transport error, or
+  a status of 400 or above other than 404) lets the connection through and logs
   `device_group_boundary_unverified` (fail open). By decision (the docstring of
-  `_enforce_device_group_boundary`, issue #392). \
-  Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
-  Pinned by: `services/cabling/tests/test_service_unit.py` (`test_allows_when_inventory_unavailable_fail_open`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_unreachable_returns_none`, `test_device_group_guard_bad_response_returns_none`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_group_list_that_cannot_be_used_is_not_known`, `test_a_single_create_on_such_group_lists_is_logged_as_unverified`)
+  `_enforce_device_group_boundary`, issue #392). A 200 whose body is not a list of
+  objects each with a UUID `id` (TOPO-CALL-1) is 503 `Could not verify device-group
+  membership; the connection was not created. Retry the request.` and creates nothing. \
+  Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`, `DeviceGroupsUnreadableError`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
+  Pinned by: `services/cabling/tests/test_service_unit.py` (`test_allows_when_inventory_unavailable_fail_open`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_unreachable_returns_none`, `test_device_group_guard_bad_response_returns_none`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_group_list_that_cannot_be_used_is_not_known`, `test_a_single_create_on_such_group_lists_creates_nothing`, `test_a_single_create_beside_a_failed_call_is_still_the_503`, `test_a_single_create_after_a_failed_call_goes_through_and_is_logged`, `test_usable_group_lists_still_decide_both_creates`)
 - **TOPO-BOUND-4.** On bulk create, membership that cannot be read for any device in the
   batch, for any reason TOPO-BOUND-3 names, refuses the whole request with 503 and
   creates nothing (fail closed). By decision (the docstring of
@@ -3454,6 +3455,7 @@ other error carries `detail` as a string or the object shown.
 | 500 | `internal: missing Authorization header while resolving device visibility` | a non-admin request reaching a visibility-filtered route with no header (only a test harness does this) | TOPO-VIS-1 |
 | 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11 |
 | 503 | `Could not verify device-group membership for one or more devices in this batch; no connections were created. Retry the request.` | bulk create with an unverifiable device | TOPO-BOUND-4 |
+| 503 | `Could not verify device-group membership; the connection was not created. Retry the request.` | single create, a device's groups in a body that cannot be used | TOPO-BOUND-3 |
 | 503 | `Could not verify topology is not in use` | delete guard could not read reservations | TOPO-DEL-3 |
 | 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer; a create with a `shared` cable at an end, or the delete of a `shared` cable, with inventory unable to answer | TOPO-SHARE-4, TOPO-SHARE-9, TOPO-SHARE-12, TOPO-SHARE-13 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
@@ -3470,7 +3472,7 @@ Calls into this area are in section 7. Cabling publishes no event.
 
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
-| Out | inventory | `GET /device-groups/device/{id}` (caller's JWT, 5 s) | device-group boundary and device existence on cabling | Single create: fail open, the connection is created (TOPO-BOUND-3); a 404 refuses with 422. Bulk: fail closed, 503, nothing created (TOPO-BOUND-4) |
+| Out | inventory | `GET /device-groups/device/{id}` (caller's JWT, 5 s) | device-group boundary and device existence on cabling | Single create: fail open, the connection is created, but a body that cannot be used is 503, nothing created (TOPO-BOUND-3); a 404 refuses with 422. Bulk: fail closed, 503, nothing created (TOPO-BOUND-4) |
 | Out | inventory | `GET /device-groups/visible-devices?user_id` (caller's JWT, 5 s) | non-admin visibility for the connection list, pathfind, validate, import | Fail closed: 503, nothing returned (TOPO-VIS-1) |
 | Out | inventory | `POST /devices/resolve-by-name` (internal token, 10 s) | import name resolution | Fail closed: 503 for the whole import (TOPO-BULK-9) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call) | device type for the routing pass | Fail closed: 503 `l3_config_unavailable` (TOPO-L3-11) |
@@ -3494,10 +3496,11 @@ Calls into this area are in section 7. Cabling publishes no event.
   `config` is an object or null and whose `id` is a UUID or absent, the device groups a
   list of objects each with a UUID `id`, the name resolution an object whose `resolved`
   is an object of UUID strings and nulls, the edit lock's reservations a list of
-  objects, the delete guard's what TOPO-DEL-3 names) is answered as that lookup's failed
-  call is: the edit lock finds no reservation, the device-group lookup answers that the
-  groups are not known (TOPO-BOUND-3, TOPO-BOUND-4), and every other one fails closed. The log line holds the fixed reason, or for the delete
-  guard the class name. Three readings are lenient by decision: a visibility object with
+  objects, the delete guard's what TOPO-DEL-3 names) fails closed, except that the edit
+  lock finds no reservation (TOPO-EDIT-6). For the device-group lookup that is the 503 of
+  both creates (TOPO-BOUND-3, TOPO-BOUND-4). The log line holds the fixed reason, or for
+  the delete guard the class name; the routing-pass lookups write none, and carry the
+  reason in the exception behind their 503. Three readings are lenient by decision: a visibility object with
   no `device_ids` key reads as an empty set (a `device_ids` of null cannot be used), a
   null id in the name resolution leaves its name unresolved (TOPO-SHAPE-5), and the config
   fetch reads an `id` that JSON makes false (null, `0`, `0.0`, `""`,
