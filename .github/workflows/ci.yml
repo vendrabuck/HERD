@@ -20,13 +20,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  backend:
+  # The backend suites, in three shards (issue #1773). One job ran all sixteen until
+  # 2026-12-23: its median was near 30 minutes, and a pull request's job was cancelled at
+  # the 35 minute limit on a slow runner. The jobs backend-guards, backend-execution, and
+  # backend-rest each run one coverage-shard-* target of the Makefile, and `backend`, the
+  # required check, passes only when all three passed. Together the three targets run
+  # exactly the suites of `coverage-parallel`, the release gate's target, each once, with
+  # the same commands (tests/unit/test_gate_ci_parity_wiring.py). Measured suite times,
+  # the shard sizes, and how to move a suite: docs/specs/DEVELOPMENT.md, "The backend
+  # shards". Each shard's timeout-minutes bounds a hang; it must sit clear of the slowest
+  # honest run.
+  #
+  # The shard of the repo-root guards, with the checks that run no suite (the lock, lint,
+  # format, herd-common's closure, the image against the lock).
+  backend-guards:
     runs-on: ubuntu-latest
-    # The job's sixteen suites take about 13 minutes on a typical runner and
-    # reached 19 to 20 on a slow one (2026-12-06: two runs were cancelled at the
-    # old limit of 20 with every suite but one finished and none hung). The
-    # limit bounds a hang; it must sit clear of the slowest honest run.
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,9 +82,9 @@ jobs:
 
       # Docs-only mode runs the repo-root guards and nothing else: they read the
       # documents (spec references, style, wiring), and no other suite reads an
-      # allowlisted document. `make test-root` is the very target coverage-parallel
-      # below runs them through in full mode, so the command and its flags are the
-      # same in both modes.
+      # allowlisted document. `make test-root` is the very target
+      # coverage-shard-guards below runs them through in full mode, so the command and
+      # its flags are the same in both modes.
       - name: Repo-root guards (docs-only mode)
         if: steps.scope.outputs.mode == 'docs-only'
         run: make test-root
@@ -143,25 +152,157 @@ jobs:
         if: always() && steps.scope.outputs.mode != 'docs-only'
         run: docker rmi herd-ci-image-check:ai-orchestrator || true
 
-      # Single pass: pytest runs once with coverage across every service in the
-      # Makefile's SERVICES list (plus the repo-root tests/unit suite and the
-      # restarter's and the AI mock's suites via the test-root, coverage-restarter,
-      # and coverage-ai-mock prerequisites).
-      # This is the pass/fail signal AND the artifact source, so a new service is
-      # covered automatically with no edit here.
-      # -j4 matches the 4 vCPUs on ubuntu-latest; -Otarget keeps each suite's
-      # output contiguous so failures stay readable.
-      - name: Backend unit tests + coverage (all services)
+      # No -Otarget: this shard runs one suite, and its output streams, so a job
+      # stopped at its limit still shows how far the suite got. The repo-root suite
+      # runs without coverage, so this shard uploads no report.
+      - name: Repo-root unit tests
         if: steps.scope.outputs.mode != 'docs-only'
-        run: make -j4 -Otarget coverage-parallel COV_XML=1
+        run: make -j4 coverage-shard-guards COV_XML=1
+
+  # The shard of the execution suite, the slowest service suite.
+  backend-execution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.scope.outputs.mode != 'docs-only'
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        if: steps.scope.outputs.mode != 'docs-only'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The same uv release the service images copy (tests/unit/test_uv_pins.py).
+          version: "0.14.0"
+
+      - name: Cache uv
+        if: steps.scope.outputs.mode != 'docs-only'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+          restore-keys: ${{ runner.os }}-uv-
+
+      - name: Install dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: uv sync --all-extras
+
+      # One suite, streamed, as in backend-guards.
+      - name: Execution unit tests + coverage
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: make -j4 coverage-shard-execution COV_XML=1
 
       - name: Upload coverage artifact
         if: always() && steps.scope.outputs.mode != 'docs-only'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-report
+          name: coverage-report-execution
           path: coverage-*.xml
           retention-days: 14
+
+  # The shard of every other backend suite: the remaining services in the Makefile's
+  # SERVICES list, the restarter, and the AI mock.
+  backend-rest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The parents of a pull request's test merge commit, for the change-scope
+          # diff (a push to main runs in full and diffs nothing).
+          fetch-depth: 2
+
+      # Docs-only fast path (.github/actions/change-scope/action.yml): every later
+      # step that is not light carries the full-run condition, so a change that
+      # touches only allowlisted documents still ends this job green.
+      - name: Change scope
+        id: scope
+        uses: ./.github/actions/change-scope
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.scope.outputs.mode != 'docs-only'
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        if: steps.scope.outputs.mode != 'docs-only'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The same uv release the service images copy (tests/unit/test_uv_pins.py).
+          version: "0.14.0"
+
+      - name: Cache uv
+        if: steps.scope.outputs.mode != 'docs-only'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+          restore-keys: ${{ runner.os }}-uv-
+
+      - name: Install dependencies
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: uv sync --all-extras
+
+      # Single pass: each suite runs once, with coverage. This is the pass/fail signal
+      # AND the artifact source, and the Makefile computes the shard from SERVICES, so a
+      # new service is covered automatically with no edit here.
+      # -j4 matches the 4 vCPUs on ubuntu-latest; -Otarget keeps each suite's
+      # output contiguous so failures stay readable.
+      - name: Remaining backend unit tests + coverage
+        if: steps.scope.outputs.mode != 'docs-only'
+        run: make -j4 -Otarget coverage-shard-rest COV_XML=1
+
+      - name: Upload coverage artifact
+        if: always() && steps.scope.outputs.mode != 'docs-only'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report-rest
+          path: coverage-*.xml
+          retention-days: 14
+
+  # The required check `backend`: green only when every shard's result is `success`.
+  # `if: always()` is what makes it report: without it GitHub skips a job whose needed
+  # job failed, was cancelled, or was skipped, and a skipped required check counts as
+  # passed. `!cancelled()` would skip it the same way in a cancelled run. A shard stopped
+  # at its timeout-minutes has the result `cancelled`. Any result but `success`, an empty
+  # one included, fails the step. In docs-only mode the three shards still run and pass
+  # (backend-guards runs the repo-root guards, the other two only classify the change),
+  # so this job passes too.
+  backend:
+    needs: [backend-guards, backend-execution, backend-rest]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every backend shard passed
+        env:
+          GUARDS: ${{ needs.backend-guards.result }}
+          EXECUTION: ${{ needs.backend-execution.result }}
+          REST: ${{ needs.backend-rest.result }}
+        run: |
+          failed=0
+          for shard in "backend-guards: $GUARDS" "backend-execution: $EXECUTION" "backend-rest: $REST"; do
+            echo "$shard"
+            [ "${shard#*: }" = success ] || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::a backend shard did not pass; open the shard that is not 'success' above"
+          fi
+          exit "$failed"
 
   frontend:
     runs-on: ubuntu-latest
@@ -224,7 +365,7 @@ jobs:
         if: steps.scope.outputs.mode != 'docs-only'
         run: cd frontend && npm run build
 
-      # Frontend twin of the backend job's "Check uv.lock is in sync" step:
+      # Frontend twin of the backend-guards job's "Check uv.lock is in sync" step:
       # regenerate the lockfile with npm install (not npm ci, which never
       # touches it) and fail if that rewrites anything. Runs last so it
       # cannot affect the npm ci install the build and test steps above
@@ -445,7 +586,7 @@ jobs:
   # run on every PR at all; the two via-stack suites that DO need a booted,
   # seeded stack run in nightly.yml instead (issue #785).
   #
-  # Its own job, with no `needs:`, so it runs in parallel with backend,
+  # Its own job, with no `needs:`, so it runs in parallel with the backend shards,
   # frontend and integration rather than adding its runtime to any of them.
   # Advisory: the branch-protection ruleset requires only `backend`,
   # `frontend`, and `integration`, so a red run here reports but does not block; promoting it to
