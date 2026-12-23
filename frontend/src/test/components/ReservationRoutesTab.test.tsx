@@ -354,6 +354,19 @@ describe("ReservationRoutesTab names every device the viewer may read (issue #21
     expect(screen.queryByText("Hidden device")).toBeNull();
   });
 
+  it("names a deleted device by the name the reservation kept (issue #2150)", async () => {
+    setRole("user");
+    server.use(
+      deviceNamesHandler([{ id: DEVICE_A, name: "dut-1" }]),
+      pathfindHandler(ROUTES),
+      batchHandler({}),
+    );
+    renderWithProviders(
+      <ReservationRoutesTab deviceIds={[DEVICE_A, INSTANCE, GONE]} keptNames={{ [GONE]: "vm-gone" }} />,
+    );
+    expect((await screen.findAllByText("vm-gone")).length).toBeGreaterThan(0);
+  });
+
   it("says Loading name while the batch read is out and Unknown device when it fails, never the id", async () => {
     let release: () => void = () => {};
     const held = new Promise<void>((r) => {

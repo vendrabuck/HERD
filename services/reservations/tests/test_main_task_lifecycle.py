@@ -22,6 +22,8 @@ import herd_common.jetstream
 import pytest
 from app.config import settings
 
+from tests._loop_steps import EXPIRATION_STEPS
+
 # A broker URL with userinfo: no startup line holds either part of it, the URL, or the
 # text of the exception the connect or the stream ensure raised (RES-EVENT-5).
 BROKER_SENTINEL = "brokerpw-sentinel-0d1f"
@@ -760,12 +762,7 @@ async def test_startup_creates_the_schema_from_the_services_metadata():
             assert kwargs["schema"] == settings.db_schema
 
 
-_EXPIRATION_STEPS = (
-    "_run_expiration_cycle",
-    "_run_reminder_cycle",
-    "_run_fork_archive_reconcile",
-    "_run_pending_prune_reconcile",
-)
+_EXPIRATION_STEPS = tuple(EXPIRATION_STEPS)
 _CLASSIFY_STEPS = ("_run_purpose_classify_reconcile",)
 
 
@@ -798,7 +795,7 @@ async def test_each_real_loop_ends_when_cancelled_in_a_step_or_in_its_sleep(
     catch the cancellation. A loop that does survive it and reaches its next tick
     calls a step a second time, which raises `_LoopSurvivedCancel` and ends the task,
     so the test fails at once and its clean-up never waits on a running loop. The
-    steps are the four RES-SWEEP-10 names and the purpose-classify reconciler."""
+    steps are the ones RES-SWEEP-10 names and the purpose-classify reconciler."""
     from contextlib import ExitStack
 
     from app.tasks import expiration
@@ -807,7 +804,7 @@ async def test_each_real_loop_ends_when_cancelled_in_a_step_or_in_its_sleep(
     reached = asyncio.Event()
 
     def step(name):
-        async def run():
+        async def run(*_args):
             if name in calls:
                 raise _LoopSurvivedCancel(f"{loop_name} ran {name} again after the cancel")
             calls.append(name)

@@ -177,7 +177,12 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // name source (`useDeviceNames`, issue #2141) asks the ids it lacks in one
   // batch read, which applies the caller's visibility with no DUT filter;
   // nothing is asked when the map names every device.
-  const names = useDeviceNames(reservation?.device_ids ?? [], { names: deviceNames });
+  // Once the reservation has ended a device of it may be gone from inventory;
+  // it then reads by the name the reservation kept (issue #2150).
+  const names = useDeviceNames(reservation?.device_ids ?? [], {
+    names: deviceNames,
+    kept: reservation?.device_names,
+  });
 
   if (!reservation) return null;
 
@@ -521,12 +526,18 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
 
         {/* Inventory tab */}
         {shownTab === "inventory" && (
-          <ReservationInventoryTab deviceIds={reservation.device_ids} />
+          <ReservationInventoryTab
+            deviceIds={reservation.device_ids}
+            keptNames={reservation.device_names}
+          />
         )}
 
         {/* Routes tab */}
         {shownTab === "routes" && (
-          <ReservationRoutesTab deviceIds={reservation.device_ids} />
+          <ReservationRoutesTab
+            deviceIds={reservation.device_ids}
+            keptNames={reservation.device_names}
+          />
         )}
 
         {/* Wiring tab: layered per-connection wiring status + manual retry

@@ -2864,21 +2864,26 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 - **OPS-REPORT-13.** The CSV route serves one `section` (`user`, `device`, `fleet`,
   `purpose`, `user_purpose`, `device_purpose`, `purpose_suggested`, `activity`; anything
   else is 422) as `text/csv` with an attachment name dated with the UTC dates of `start` and
-  `end`; hours have four decimals. \
+  `end`; hours have four decimals. The `device` and `device_purpose` sections end with a
+  `device_name` column and `user_purpose` with an `owner_name` one (issue #2150): each is
+  the last column, so a reader by position finds every older column where it was, and the
+  id stays as the key. A name that is not known is an empty cell. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`); `services/reservations/app/services/reporting_service.py` (`report_to_csv`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section`, `test_report_to_csv_device_section_carries_transit_columns`, `test_report_to_csv_purpose_suggested_section`, `test_report_to_csv_rejects_unknown_section`); `services/reservations/tests/test_report_utc_days.py` (`test_csv_route_reproduction_matches_json_and_names_utc_dates`); `tests/integration/test_reporting.py` (`test_utilization_report_csv_download`, `test_utilization_report_csv_rejects_unknown_section`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section`, `test_report_to_csv_device_section_carries_transit_columns`, `test_report_to_csv_purpose_suggested_section`, `test_report_to_csv_rejects_unknown_section`); `services/reservations/tests/test_report_utc_days.py` (`test_csv_route_reproduction_matches_json_and_names_utc_dates`); `tests/integration/test_reporting.py` (`test_utilization_report_csv_download`, `test_utilization_report_csv_rejects_unknown_section`); `services/reservations/tests/test_kept_device_names.py` (`test_the_new_name_columns_are_last_and_neutralized`)
 - **OPS-REPORT-14.** The `fleet` CSV is 503 `Inventory service is unreachable` when
   inventory cannot answer (OPS-REPORT-11, a page that cannot be read included, issue
-  #1577). The `activity` CSV reads inventory's device list for its device names and
-  fails soft: when inventory cannot answer, its device names are empty and it still
-  answers 200 (issue #1946). The other sections make no inventory call. \
+  #1577). The `activity`, `device`, and `device_purpose` CSVs read inventory's device list
+  once, under the bounds of OPS-REPORT-10, for the current names of their devices, and fail
+  soft: when inventory cannot answer, each still answers 200 with the names the
+  reservations kept (OPS-REPORT-25; issues #1946 and #2150). The other sections make no
+  inventory call. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_utilization_report_csv`); `services/reservations/app/services/reporting_service.py` (`device_names_from_fleet`) \
-  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`)
+  Pinned by: `services/reservations/tests/test_fleet_report.py` (`test_csv_route_fleet_503_when_inventory_unreachable`, `test_csv_route_other_sections_skip_inventory_fetch`, `test_csv_route_fleet_section`, `test_an_inventory_page_the_report_cannot_use_is_like_an_unreachable_inventory`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_activity_csv_still_answers_when_inventory_and_auth_cannot`); `services/reservations/tests/test_utilization_report_routes.py` (`test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv`); `services/reservations/tests/test_kept_device_names.py` (`test_only_the_sections_with_device_rows_read_inventory`)
 - **OPS-REPORT-15.** Free-text CSV cells (owner names, device names, group names, and
   the browser's template names) are neutralized against spreadsheet formulas; numbers and enumerations
   are not. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `frontend/src/pages/ReportingPage.tsx` (`csvSafeCell`) \
-  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name`); `services/reservations/tests/test_fleet_report.py` (`test_report_to_csv_fleet_section_neutralizes_formula_trigger_in_device_name`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`); `frontend/src/test/pages/ReportingPage.test.tsx` (`neutralizes a by-template CSV row whose template name opens as a formula (issue #910)`)
+  Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name`); `services/reservations/tests/test_fleet_report.py` (`test_report_to_csv_fleet_section_neutralizes_formula_trigger_in_device_name`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`); `frontend/src/test/pages/ReportingPage.test.tsx` (`neutralizes a by-template CSV row whose template name opens as a formula (issue #910)`); `services/reservations/tests/test_kept_device_names.py` (`test_the_new_name_columns_are_last_and_neutralized`)
 - **OPS-REPORT-16.** The page shows headline numbers, the per-user, per-device, and
   per-template tables (the template rollup built in the browser), the fleet section with
   an idle-only toggle, a notice when the fleet is null, and an error strip when the
@@ -2886,8 +2891,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   refused. The "Activity through HERD" section (issue #1946) shows the user, group, and
   device tables in the order the server sent them, each with the name and the four
   figures (`Active device-hours`, `Reserved device-hours`, `Declared long-running`,
-  `Of which cancelled`) under plain headings that are not sort controls, a device the server
-  could not name taking inventory's name, then `Measured since <local date>. HERD sees
+  `Of which cancelled`) under plain headings that are not sort controls, a device named as
+  OPS-REPORT-25 says, then `Measured since <local date>. HERD sees
   only actions taken through HERD; sessions opened directly on a device are not seen.`
   and `Of which cancelled is the part of Reserved that belongs to cancelled
   reservations, counted up to the booked end or the recorded cancel, whichever came
@@ -2957,9 +2962,8 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
 - **OPS-REPORT-21.** Each list is in display-name order, code point order of `name` then
   of the id (the `Ungrouped` row's null id sorts as empty), never by a figure; no field
   ranks, compares, or judges a row. A user's name is the reservation's `owner_name`, a
-  group's is auth's, and a device's is inventory's, read from the device list the JSON
-  route already fetches for the fleet section (empty when inventory cannot answer or no
-  longer has the device). \
+  group's is auth's, and a device's is OPS-REPORT-25's: inventory's, read from the device
+  list the JSON route already fetches for the fleet section, else the kept one. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`_activity_rows`, `device_names_from_fleet`) \
   Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_rows_come_out_in_name_order_whatever_the_figures`, `test_no_row_field_names_a_ranking_or_a_judgement`, `test_the_json_report_answers_the_section_with_names_and_groups`)
 - **OPS-REPORT-22.** The CSV `activity` section has the columns `scope` (`user`,
@@ -2986,6 +2990,21 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   1); a window whose largest day is 0 hours draws the axis for 1 hour. \
   Enforced in: `frontend/src/lib/trendAxis.ts` (`trendAxis`, `trendAxisLabel`); `frontend/src/pages/ReportingPage.tsx` (`DailyTrendChart`) \
   Pinned by: `frontend/src/test/lib/trendAxis.test.ts` (`labels a largest bar of %s as %j`, `puts each line at its own exact value, the midline at half the top, every bar under the top, and no two labels alike`, `writes a label with no trailing zeros or floating point noise`); `frontend/src/test/pages/ReportingPage.test.tsx` (`labels the daily trend's gridlines with distinct exact values when the largest day is 1 hour`)
+- **OPS-REPORT-25.** Every device row carries the device's name: `device_name` in
+  `by_device` and `by_device_purpose`, `name` in the activity section's `by_device`. It is
+  the name inventory's device list gives now, when the report read that list, whose names
+  an admin may read; else the one the report's reservations kept (`reservations.md`,
+  RES-CREATE-24), the latest joined when they kept several; else empty. So a deleted
+  device, an instance device of an ended reservation above all, is named, a renamed one has
+  its new name, and a report whose inventory read failed still names what was booked. A row
+  is empty for a deleted device no counted reservation kept a name for, which includes one
+  that was only transit (OPS-REPORT-7), and for a transit device when inventory did not
+  answer. A `by_user_purpose` row carries `owner_name`, as `by_user` does. The page shows
+  the name of its own batch read of the report's devices, else the row's; where neither has
+  one it says `Loading name` while that read is out and `Unknown device` after it, with the
+  id in the tooltip, and never any part of the id as text. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`, `_kept_device_names`); `services/reservations/app/schemas/reservation.py` (`DeviceBucket`, `DevicePurposeBucket`, `UserPurposeBucket`); `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `ActivityReportCard`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_report_names_a_device_by_its_current_name_else_the_kept_one`, `test_a_blank_current_name_does_not_hide_the_kept_one`); `frontend/src/test/pages/ReportingPageActivity.test.tsx` (`names them in the by-device, purpose, and activity tables`, `keeps the server's names when the page's own read of inventory fails`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`); `tests/e2e/test_deleted_device_names_playwright.py` (`test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 

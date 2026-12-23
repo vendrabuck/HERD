@@ -194,7 +194,7 @@ async def test_utilization_report_csv_download(admin_client, fresh_device):
         assert device_resp.status_code == 200
         assert (
             device_resp.text.splitlines()[0]
-            == "device_id,hours,reservation_count,transit_reservations,transit_hours"
+            == "device_id,hours,reservation_count,transit_reservations,transit_hours,device_name"
         )
         assert fresh_device["id"] in device_resp.text
     finally:

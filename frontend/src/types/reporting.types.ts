@@ -17,6 +17,9 @@ export interface DeviceBucket {
   // share alone. Optional: absent on a backend build that predates phase 3.
   transit_reservations?: number;
   transit_hours?: number;
+  // Inventory's current name, else the one the reservations kept (issue #2150);
+  // empty when neither is known. Optional: absent on an older backend build.
+  device_name?: string;
 }
 
 export interface TopologyTypeBucket {
@@ -70,6 +73,7 @@ export interface UserPurposeBucket {
   purpose_category: string;
   reservations: number;
   device_hours: number;
+  owner_name?: string;
 }
 
 export interface DevicePurposeBucket {
@@ -82,6 +86,8 @@ export interface DevicePurposeBucket {
   // alone. Optional: absent on a backend build that predates phase 3.
   transit_reservations?: number;
   transit_device_hours?: number;
+  // As DeviceBucket.device_name.
+  device_name?: string;
 }
 
 // One user, group, or device row of the report's activity section (issue #1946,
