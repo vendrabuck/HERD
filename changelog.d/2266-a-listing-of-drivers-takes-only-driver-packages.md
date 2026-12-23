@@ -1,0 +1,1 @@
+- Tests: The execution test that extracts every checked-in driver package takes only the folders under `drivers/` that hold a `driver.py`, as the product's structural check does, so the `drivers/__pycache__` folder that the repo-root suite leaves behind no longer fails it twice in `make test`, `make master`, or a gate that runs the two suites side by side (issue #2266).
