@@ -126,7 +126,11 @@ async def _connect(client, dut_id: str, switch_id: str, switch_port: str) -> dic
     return resp.json()
 
 
-def _canvas(device_ids: list[str], edges: list[tuple[str, str]]) -> dict:
+def _canvas(
+    device_ids: list[str], edges: list[tuple[str, str]], *, edge_ids: list[str] | None = None
+) -> dict:
+    """`edge_ids` names the lines, as the editor does anew for each line it draws; by
+    default they are e1, e2, and so on."""
     node_ids = {device_id: f"n{i}" for i, device_id in enumerate(device_ids)}
     return {
         "nodes": [
@@ -135,7 +139,7 @@ def _canvas(device_ids: list[str], edges: list[tuple[str, str]]) -> dict:
         ],
         "edges": [
             {
-                "id": f"e{i}",
+                "id": edge_ids[i - 1] if edge_ids else f"e{i}",
                 "source": node_ids[a_id],
                 "target": node_ids[b_id],
                 "data": {"layer": "L1", "isProposal": False},
@@ -166,7 +170,8 @@ async def _reserve(client, device_ids: list[str], topology_id: str) -> dict:
             "end_time": (now + timedelta(hours=1)).isoformat(),
         },
     )
-    resp.raise_for_status()
+    # The answer says why: a device another suite booked on this stack reads as a 422.
+    assert resp.status_code == 201, f"booking refused {resp.status_code}: {resp.text}"
     return resp.json()
 
 
@@ -393,6 +398,105 @@ async def test_a_device_the_topology_names_can_leave_an_active_reservation(
         for connection in connections:
             await admin_client.delete(f"/cabling/connections/{connection['id']}")
         await delete_device_checked(admin_client, switch["id"])
+
+
+async def _live_pairs(client, reservation_id: str) -> list[tuple[str, str]]:
+    """The switch port pairs the wiring status calls ACTIVE."""
+    resp = await client.get(f"/reservations/{reservation_id}/wiring-status")
+    resp.raise_for_status()
+    return sorted(
+        tuple(sorted((c["port_a"], c["port_b"])))
+        for c in resp.json()["connections"]
+        if c["layer"] == "l1" and c["status"] == "ACTIVE"
+    )
+
+
+def _pairs(runs: list[dict]) -> list[tuple[str, str]]:
+    keywords = [r["input_params"]["method_kwargs"] for r in runs]
+    return sorted(tuple(sorted((kw["port_a"], kw["port_b"]))) for kw in keywords)
+
+
+@pytest.fixture
+async def wired_line(admin_client, patch_l1_template, fresh_devices):
+    """A, B, and C on p1, p2, and p3 of one switch, booked with a line A to B, the switch
+    asked once for p1 to p2. Yields (reservation id, A, B, C)."""
+    suffix = uuid.uuid4().hex[:8]
+    switch = await _create_device(admin_client, patch_l1_template["id"], f"mock-l1-ln-{suffix}")
+    duts = await fresh_devices(3)
+    a, b, c = (d["id"] for d in duts)
+    connections = []
+    topology_id = reservation_id = None
+    try:
+        for device_id, port in ((a, "p1"), (b, "p2"), (c, "p3")):
+            connections.append(await _connect(admin_client, device_id, switch["id"], port))
+        topology_id = await _create_topology(admin_client, _canvas([a, b, c], [(a, b)]))
+        reservation_id = (await _reserve(admin_client, [a, b, c], topology_id))["id"]
+        assert await _poll_active(admin_client, reservation_id), "reservation never activated"
+        assert _pairs(await _poll_runs(admin_client, reservation_id, "connect_ports")) == [
+            ("p1", "p2")
+        ]
+        yield reservation_id, a, b, c
+    finally:
+        if reservation_id is not None:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        if topology_id is not None:
+            await delete_topology_checked(admin_client, topology_id)
+        for connection in connections:
+            await admin_client.delete(f"/cabling/connections/{connection['id']}")
+        await delete_device_checked(admin_client, switch["id"])
+
+
+async def _save(client, reservation_id: str, canvas: dict) -> dict:
+    resp = await client.post(
+        f"/reservations/{reservation_id}/fork/save", json={"canvas_data": canvas}
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.timeout(90)
+async def test_moving_the_far_end_of_a_line_in_one_save_rewires_the_switch(
+    admin_client, wired_line
+):
+    """Issue #2283: A to B deleted and A to C drawn, saved once. A's cable is kept, so the
+    save builds one cable and releases one, and the switch is asked for the whole change:
+    p1 leaves p2 and joins p3, and the wiring status says so."""
+    reservation_id, a, b, c = wired_line
+    saved = await _save(
+        admin_client, reservation_id, _canvas([a, b, c], [(a, c)], edge_ids=["moved"])
+    )
+    assert (len(saved["released"]), len(saved["built"]), saved["unchanged_count"]) == (1, 1, 1)
+
+    assert _pairs(await _poll_runs(admin_client, reservation_id, "disconnect_ports")) == [
+        ("p1", "p2")
+    ]
+    deadline = asyncio.get_event_loop().time() + 30
+    while len(runs := await _runs(admin_client, reservation_id, "connect_ports")) < 2:
+        assert asyncio.get_event_loop().time() < deadline, "the switch never got the new pair"
+        await asyncio.sleep(0.5)
+    assert _pairs(runs) == [("p1", "p2"), ("p1", "p3")]
+    assert await _live_pairs(admin_client, reservation_id) == [("p1", "p3")]
+
+
+@pytest.mark.timeout(90)
+async def test_a_line_drawn_again_is_disconnected_when_its_device_leaves(admin_client, wired_line):
+    """The line A to B is deleted and drawn again, which gives it a new id and changes no
+    cable, and saved. Taking B off then releases the whole line at that step."""
+    reservation_id, a, b, c = wired_line
+    saved = await _save(
+        admin_client, reservation_id, _canvas([a, b, c], [(a, b)], edge_ids=["drawn-again"])
+    )
+    assert (saved["released"], saved["built"], saved["unchanged_count"]) == ([], [], 2)
+
+    resp = await admin_client.patch(f"/reservations/{reservation_id}", json={"device_ids": [a, c]})
+    assert resp.status_code == 200, resp.text
+    runs = await _poll_runs(admin_client, reservation_id, "disconnect_ports")
+    assert _pairs(runs) == [("p1", "p2")]
+    fork = (await admin_client.get(f"/reservations/{reservation_id}/fork")).json()
+    assert fork["connections"] == []
+    assert await _live_pairs(admin_client, reservation_id) == []
+    # The save in between asked the switch for nothing.
+    assert _pairs(await _runs(admin_client, reservation_id, "connect_ports")) == [("p1", "p2")]
 
 
 async def test_a_device_the_topology_names_cannot_leave_a_pending_reservation(

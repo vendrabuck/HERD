@@ -50,7 +50,7 @@ each route.
 | Routing intent | `data.l3.routes` on a device node: Layer 3 routes the user wants on a Layer 3 switch | cabling (canvas content) | inside `canvas_data` |
 | Topology template | A reusable canvas whose device nodes carry role labels instead of devices | cabling | `topology_templates` (`TopologyTemplate` in `services/cabling/app/models/template.py`) |
 | Fork | One reservation's editable copy of its topology, keyed by a bare reservation id, with a draft canvas, a status, and a pin to the parent version | cabling | `reservation_fork` (`ReservationFork` in `services/cabling/app/models/fork.py`) |
-| Fork connection | One physical hop of the wiring the fork's last save asks for (its intended set), with the canvas edge it came from (`edge_key`) and the backing connection id | cabling | `fork_connections` (`ForkConnection`) |
+| Fork connection | One physical hop of the wiring the fork's last save asks for (its intended set), with the key of the line it serves (`edge_key`, TOPO-FORK-27) and the backing connection id | cabling | `fork_connections` (`ForkConnection`) |
 | Fork version | An immutable snapshot of a fork canvas at create, save, or prune | cabling | `fork_versions` (`ForkVersion`) |
 | Fork route | One resolved route of the fork's routing intent, keyed by device and route identity | cabling | `fork_l3_routes` (`ForkL3Route`) |
 | Restore marker | `draft_restored_from_id`: the fork version the current draft was restored from, until the next save | cabling | `reservation_fork.draft_restored_from_id` |
@@ -120,11 +120,17 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 - **TOPO-FVER-3.** Canvas PUT and version restore append no fork version. \
   Enforced in: `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `restore_fork_version_internal`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_update_fork_canvas_stores_draft_without_reconcile_or_version`); `services/cabling/tests/test_fork_versions.py` (`test_restore_appends_no_version_and_sets_marker`, `test_restore_twice_still_appends_no_version`)
-- **TOPO-FVER-4.** Prune appends a version only when it released wiring or routes; that
-  version holds the last saved canvas with the removed devices pruned, never the draft. A
-  prune that releases nothing appends nothing, even when it scrubbed the draft. \
+- **TOPO-FVER-4.** Prune appends a version when it released wiring or routes, and in one
+  more case (issue #2283): when the fork's rows, grouped by their stored `edge_key`, are
+  not the lines the canvas draws (TOPO-FORK-27), as a save before #2283 could leave them.
+  Execution paired such a fork's cables wrongly and applies only a newer version
+  (WIRE-ORDER-3), so the prune stores the right keys and appends one, with nothing in
+  `released`; it does so once. A line that was only drawn again has its old id on all its
+  rows alike, and appends nothing. The version holds the last saved canvas with the
+  removed devices pruned, never the draft. Any other prune that releases nothing appends
+  nothing, even when it scrubbed the draft. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`) \
-  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_releases_removed_device_rows_and_bumps_version`, `test_prune_is_idempotent_on_replay`, `test_prune_scrubs_draft_only_content_without_a_version`)
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_releases_removed_device_rows_and_bumps_version`, `test_prune_is_idempotent_on_replay`, `test_prune_scrubs_draft_only_content_without_a_version`); `services/cabling/tests/test_fork_lines.py` (`test_a_line_moved_before_the_change_reads_right_and_a_prune_applies_it`, `test_a_prune_of_a_line_only_drawn_again_appends_nothing`)
 - **TOPO-FVER-5.** A fork version number is `max + 1` for that fork under the unique
   `(fork_id, version_number)`; a collision rolls back, reapplies the canvas, the restore
   marker, and the whole reconcile, and retries, at most 5 attempts, then the
@@ -869,7 +875,8 @@ when the answer is not valid (`reservations.md`, RES-TOPO-1 to RES-TOPO-6).
 
 **Surfaces.** Routes `POST /topologies/{id}/validate` and
 `POST /topologies/{id}/validate/internal`; the edge pass alone also runs on fork canvas
-PUT and restore (TOPO-FORK-11, TOPO-FORK-12).
+PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
+`POST /internal/forks/{reservation_id}/validate` (TOPO-FORK-26).
 
 **Rules.**
 
@@ -1158,8 +1165,8 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Enforced in: `services/cabling/app/routes/forks.py` (`create_fork_internal`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_create_fork_threads_created_by`)
 - **TOPO-FORK-9.** The fork read answers its metadata, stripped draft canvas, restore
-  marker, connections in creation order, versions newest first, and routes sorted by
-  device then route identity; no fork is 404 `Fork not found`. Any fork status is
+  marker, connections in creation order, each with its line's present key (TOPO-FORK-27),
+  versions newest first, and routes sorted by device then route identity; no fork is 404 `Fork not found`. Any fork status is
   readable. \
   Enforced in: `services/cabling/app/routes/forks.py` (`get_fork_internal`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_get_fork_returns_metadata_canvas_connections_versions`, `test_get_fork_404_when_absent`); `services/cabling/tests/test_fork_l3_routes.py` (`test_internal_get_carries_l3_routes`); `services/cabling/tests/test_fork_versions.py` (`test_get_fork_detail_exposes_draft_restored_from_id`)
@@ -1188,10 +1195,10 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Pinned by: `services/cabling/tests/test_fork_l3_routes.py` (`test_save_route_422_on_malformed_intent`, `test_save_route_422_when_a_switch_is_over_the_route_limit`)
 - **TOPO-FORK-15.** The resolver turns each committed edge between two device nodes into
   the path section 8.23 chooses (TOPO-PCHOICE-1 to TOPO-PCHOICE-4) and records each cable on it as one hop with its backing
-  connection id and the canvas edge id; a hop two edges share is recorded once, under the
-  first edge. \
+  connection id and the key of its line (TOPO-FORK-27); a hop two edges share, whichever
+  way each crosses it, is recorded once, under the first edge. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`resolve_canvas_wiring`, `WireSpec`) \
-  Pinned by: `services/cabling/tests/test_forks.py` (`test_save_fork_resolves_multi_hop_path`, `test_save_fork_dedups_shared_hop`, `test_save_fork_delta_carries_physical_connection_id`, `test_save_persists_edge_key_on_built_wire`, `test_save_groups_hops_per_edge`, `test_save_tolerates_edge_without_id`)
+  Pinned by: `services/cabling/tests/test_forks.py` (`test_save_fork_resolves_multi_hop_path`, `test_save_fork_dedups_shared_hop`, `test_save_fork_delta_carries_physical_connection_id`, `test_save_persists_edge_key_on_built_wire`, `test_save_groups_hops_per_edge`, `test_save_tolerates_edge_without_id`); `services/cabling/tests/test_fork_lines.py` (`test_two_lines_drawn_opposite_ways_over_one_cable_store_it_once`)
 - **TOPO-FORK-16.** Every hop is recorded at layer `L1`; the edge's drawn layer is not
   read. By decision (ADR 0009 option C; the module docstring of `fork_save_service.py`). \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`resolve_canvas_wiring`) \
@@ -1218,9 +1225,13 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
 - **TOPO-FORK-19.** A wire's identity is its two `(device, port)` endpoints in canonical
   order plus its layer; the edge id and connection id are not part of it. Save deletes
   the old wires missing from the new set, then inserts the new ones missing from the old
-  set, and leaves the rest untouched. \
+  set, and keeps the rest as they are but for the key of the line each serves, which it
+  writes (TOPO-FORK-27, issue #2283). So a line that is only drawn again, with a new id
+  and on the same ports, reads as unchanged; and a line whose one end moved keeps the
+  cable at its other end, so such a save releases one cable and builds one. A cable an
+  activation before #2283 stored twice, once each way round, goes with both its rows. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`connection_identity`, `reconcile_connection_sets`, `reconcile_by_identity`, `save_fork`) \
-  Pinned by: `services/cabling/tests/test_forks.py` (`test_connection_identity_normalizes_orientation`, `test_reconcile_sets_release_build_unchanged`, `test_save_fork_moves_wire`, `test_save_fork_unchanged_wire_is_not_rewritten`, `test_save_fork_removes_all_wiring`, `test_save_edge_id_only_change_reconciles_as_unchanged`)
+  Pinned by: `services/cabling/tests/test_forks.py` (`test_connection_identity_normalizes_orientation`, `test_reconcile_sets_release_build_unchanged`, `test_save_fork_moves_wire`, `test_save_fork_unchanged_wire_is_not_rewritten`, `test_save_fork_removes_all_wiring`, `test_save_edge_id_only_change_reconciles_as_unchanged`); `services/cabling/tests/test_fork_lines.py` (`test_a_save_changes_no_cable_and_stores_each_lines_present_key`, `test_a_moved_far_end_groups_the_kept_cable_with_the_new_one`, `test_a_cable_stored_twice_goes_with_both_its_rows`)
 - **TOPO-FORK-20.** A save is all or nothing: any refusal or error rolls back every
   deletion, insertion, and route change, and appends no version. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
@@ -1263,14 +1274,34 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   device set in `member_device_ids` (422 without it), whether the fork's wiring still
   holds (issue #2240). It runs the edge pass (TOPO-VAL-5) over the latest saved version's
   canvas, never the draft, without the devices outside the set and the lines that end on
-  them, and over only the lines the fork holds wiring for, so a line a save accepted and
-  left unwired (TOPO-FORK-18) is not judged. The answer is `TopologyValidationResponse`,
+  them, and over only the lines the fork holds wiring for, matched by the line and never
+  by its id (TOPO-FORK-27), so a line that was drawn again is judged under its new id, and
+  a line a save accepted and left unwired (TOPO-FORK-18) is not judged. For a version that
+  stored no link paths the wired lines are read from the fork's rows, as TOPO-FORK-27
+  says. The answer is `TopologyValidationResponse`,
   `device_ids` holding the canvas's devices of the set and `invalid_routes` always empty.
   A reservation with no fork is 404 `Fork not found`, a saved canvas without the shape is
   409 (TOPO-SHAPE-6's answer), and a fork whose saved canvas is null is valid. It reads
   only, in either fork status, and calls no other service. \
   Enforced in: `services/cabling/app/routes/forks.py` (`validate_fork_internal`); `services/cabling/app/services/topology_validation.py` (`validate_fork_wiring`); `services/cabling/app/schemas/fork.py` (`ForkValidateRequest`) \
-  Pinned by: `services/cabling/tests/test_fork_validate.py` (`test_a_reservation_with_no_fork_is_404`, `test_a_wired_line_that_lost_its_cable_is_named`, `test_a_device_outside_the_new_set_and_its_lines_are_left_out`, `test_a_line_the_save_left_unwired_is_not_judged`, `test_the_latest_saved_canvas_is_judged_never_the_draft`, `test_a_fork_saved_with_no_canvas_is_valid_and_names_nothing`, `test_a_saved_canvas_without_the_shape_is_409`, `test_the_answer_changes_nothing`, `test_the_device_set_is_required`)
+  Pinned by: `services/cabling/tests/test_fork_validate.py` (`test_a_reservation_with_no_fork_is_404`, `test_a_wired_line_that_lost_its_cable_is_named`, `test_a_device_outside_the_new_set_and_its_lines_are_left_out`, `test_a_line_the_save_left_unwired_is_not_judged`, `test_a_line_drawn_again_is_judged_under_its_new_id`, `test_a_line_moved_to_unjoined_ports_is_not_judged_for_the_line_on_its_old_ones`, `test_only_this_forks_wires_say_which_lines_are_judged`, `test_the_latest_saved_canvas_is_judged_never_the_draft`, `test_a_fork_saved_with_no_canvas_is_valid_and_names_nothing`, `test_a_saved_canvas_without_the_shape_is_409`, `test_the_answer_changes_nothing`, `test_the_device_set_is_required`); `services/cabling/tests/test_fork_lines.py` (`test_an_add_is_judged_by_the_wired_lines`, `test_a_replace_is_judged_without_the_device_that_leaves`)
+- **TOPO-FORK-27.** A fork's wiring row and a line of its canvas are matched by the line,
+  which is its two devices and its chosen ports, either way round (TOPO-PCHOICE-3), and
+  never by the row's stored `edge_key`: the editor gives a line that is drawn again a new
+  id (issue #2283). A row serves a line when its cable is on the path the latest version
+  stores for that line (`fork_versions.link_paths`); a cable two lines share serves the
+  first in canvas order. For a version that stored no paths (written before migration
+  0017) the paths are read from the fork's rows by the fallback of TOPO-PCHOICE-3, which
+  is where the stored ids still count. A line's key is the id of its first edge or, when that edge
+  has no id or another line of the canvas already has it, `line:` and 40 hexadecimal
+  digits made from the line, so no two lines share a key. A save, an activation, and a
+  prune that appends a version store on each row the key of the line it serves; the fork
+  read answers it for every row whatever is stored, so the rows of a fork last saved
+  before #2283 read right with no save in between. Path choice, the fork read, the device-set validation
+  (TOPO-FORK-26), and the prune (TOPO-PRUNE-1) all match this way. A row whose cable
+  serves no known line answers its stored key. \
+  Enforced in: `services/cabling/app/services/fork_save_service.py` (`device_lines`, `link_identity`, `line_keys`, `ForkLines`, `load_fork_lines`, `resolve_canvas_wiring`, `save_fork`, `prune_fork_devices`); `services/cabling/app/routes/forks.py` (`_fork_lines`, `get_fork_internal`, `validate_fork_internal`); `services/cabling/app/services/topology_validation.py` (`validate_fork_wiring`) \
+  Pinned by: `services/cabling/tests/test_fork_lines.py` (`test_the_fork_read_groups_the_wires_as_the_canvas_draws_them`, `test_a_save_changes_no_cable_and_stores_each_lines_present_key`, `test_a_device_taken_off_releases_every_cable_of_its_lines`, `test_a_commit_without_the_device_leaves_nothing_for_the_prune`, `test_the_end_keeps_the_record_grouped_as_drawn`, `test_a_moved_far_end_groups_the_kept_cable_with_the_new_one`, `test_a_line_moved_before_the_change_reads_right_and_a_prune_applies_it`); `services/cabling/tests/test_fork_lines_live_pg.py` (`test_a_line_drawn_again_keeps_its_cables_and_goes_whole_with_its_device`, `test_a_moved_far_end_is_one_line_at_once_and_after_an_old_save`)
 - **TOPO-CLAIM-1.** A wire to build whose `(device, port)` endpoint is already in a wire
   of another `ACTIVE` fork refuses the save or create with 409
   `{message, conflicts: [{reservation_id, device_id, port}]}`, conflicts sorted;
@@ -1293,13 +1324,17 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   rows. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_save_fork_port_claim_query_reruns_on_retry`)
-- **TOPO-PRUNE-1.** Prune releases a wire when its edge id belongs to a saved edge
-  touching a removed device (all hops of that edge, far ones too), or when it touches a
-  removed device and its edge id is not a remaining saved edge; a through-hop serving a
-  remaining edge stays, and a wire with a null or stale edge id touching a removed device
-  is released. \
-  Enforced in: `services/cabling/app/services/fork_save_service.py` (`_rows_released_by_prune`, `prune_canvas_for_devices`) \
-  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_releases_removed_device_rows_and_bumps_version`, `test_prune_keeps_through_hop_serving_remaining_edge`, `test_prune_releases_far_hops_of_pruned_edges`, `test_prune_releases_stale_and_null_edge_key_rows`)
+- **TOPO-PRUNE-1.** Prune judges a wire by the lines of the last saved version that run
+  over it (TOPO-FORK-27), never by its stored edge id. A wire on the path of a line that
+  does not end on a removed device stays, also when it touches one, which then sits
+  mid-path. Any other wire releases when it is on the path of a line that ends on a
+  removed device (every hop of the line, far ones too) or when it touches a removed
+  device. So a line that was drawn again, or has no id, or whose rows carry an old id
+  releases whole. The wires that stay take their line's key. When no line is known (the version stored no
+  link paths and its canvas cannot be read) a wire releases when it touches a removed
+  device, and so does every wire that shares its stored edge id. \
+  Enforced in: `services/cabling/app/services/fork_save_service.py` (`_rows_released_by_prune`, `ForkLines`, `prune_canvas_for_devices`) \
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_releases_removed_device_rows_and_bumps_version`, `test_prune_keeps_through_hop_serving_remaining_edge`, `test_prune_releases_far_hops_of_pruned_edges`, `test_prune_releases_stale_and_null_edge_key_rows`); `services/cabling/tests/test_fork_lines.py` (`test_a_device_taken_off_releases_every_cable_of_its_lines`, `test_a_cable_two_lines_share_stays_for_the_line_that_stays`, `test_an_unreadable_saved_canvas_still_releases_whole_lines`); `services/cabling/tests/test_fork_lines_live_pg.py` (`test_a_line_whose_rows_carry_an_old_id_goes_whole_with_its_device`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_line_drawn_again_is_disconnected_when_its_device_leaves`)
 - **TOPO-PRUNE-2.** Prune decides from the stored wires and the last saved version's
   canvas, never the draft; it removes the removed devices' nodes and their edges from the
   draft and keeps every other unsaved edit. \
@@ -1309,8 +1344,8 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   had no wiring. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`) \
   Pinned by: `services/cabling/tests/test_fork_l3_routes.py` (`test_prune_deletes_removed_devices_l3_routes`, `test_prune_l3_only_device_with_no_wiring_still_releases`)
-- **TOPO-PRUNE-4.** A prune that releases nothing answers `changed` false with the current
-  version number. \
+- **TOPO-PRUNE-4.** A prune that appends no version (TOPO-FVER-4) answers `changed` false
+  with the current version number. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`, `ForkPruneResult`) \
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
@@ -2665,9 +2700,13 @@ reservation's fork opens read-only.
   Where the answer does not tell that nothing changed (no answer, a 500, 502, or 504) it
   says the removal was not confirmed, not that the devices are still booked. It says to
   commit again only where a second try can succeed: with no answer, a status of 500 or
-  more, 408, 429, and RES-PATCH-15's concurrent-edit 409. An add refused for a line that
-  cannot be wired (RES-PATCH-8) also says that the last committed canvas has the line, and
-  to commit without the new devices first. \
+  more, 408, 429, and RES-PATCH-15's concurrent-edit 409. After a 403, whose sentence names
+  no device, it says that one of the devices on the canvas is no longer visible to the
+  person or to the reservation's owner, and to ask an admin for access. When the canvas
+  dropped no device the message says the reservation's devices were not updated, or, where
+  the answer does not tell, that they were not confirmed. An add refused for a line of the
+  reservation's own wiring (RES-PATCH-8) says so, and that the last committed canvas has
+  the line, and to commit without the new devices first. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/deviceSetAfterSave.ts` (`deviceSetAfterSaveText`, `toastDeviceSetAfterSave`, `NO_DEVICE_COMMIT_TEXT`, `COMMIT_WITHOUT_NEW_DEVICES_TEXT`) \
   Pinned by: `frontend/src/test/lib/deviceSetAfterSave.test.ts` (`deviceSetAfterSaveText`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_device_the_topology_draws_leaves_the_reservation_in_one_commit`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a device taken off whose removal is refused after the save (issue #2240)`, `a canvas with no device is refused before anything is sent (issue #2240)`, `an add refused for a line of the last committed canvas says to commit without it first (issue #2240)`, `disables the Commit button with the invalid-edge count when an edge has no physical path, and never calls the fork save`, `PATCH-adds a newly drawn device to the reservation BEFORE saving the fork (issue #701)`, `a failed device-set PATCH blocks the fork save entirely (issue #701)`, `PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)`, `commit calls the fork save and the device PATCH, never the parent topology PUT`)
 - **TOPO-UIFORK-3.** A port-claim 409 opens the conflict dialog and keeps the drawing; a
@@ -3040,8 +3079,9 @@ sections 8.4 to 8.14.
   version restore answer the 409 of TOPO-SHAPE-6 for a version without the shape; fork
   create answers it for a parent canvas without the shape, judged as written (an edge
   id over 255 characters included, TOPO-SHAPE-1), and writes nothing; and a prune reads a saved canvas without
-  the shape as none (every row touching a removed device releases, and the appended
-  version's canvas is null) and leaves a draft without the shape as it is. \
+  the shape as none (the lines are then those of the version's stored link paths, or
+  unknown when it stored none, TOPO-PRUNE-1, and the appended version's canvas is null)
+  and leaves a draft without the shape as it is. \
   Enforced in: `services/cabling/app/routes/forks.py` (`get_fork_internal`, `_answered_draft`, `_saved_canvas_in_its_place`, `_latest_fork_version`, `_refuse_empty_canvas_over_unreadable_draft`, `EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL`, `update_fork_canvas_internal`, `save_fork_internal`, `get_fork_version_internal`, `restore_fork_version_internal`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`); `services/cabling/app/services/canvas_shape.py` (`readable_canvas_or_none`) \
   Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_the_fork_read_answers_its_wiring_over_a_bad_draft`, `test_a_fork_read_over_a_bad_draft_answers_the_latest_saved_canvas`, `test_an_empty_canvas_over_a_bad_draft_is_refused_while_the_fork_holds_wiring`, `test_an_empty_canvas_saves_when_the_draft_is_readable_or_nothing_is_wired`, `test_an_empty_canvas_over_a_bad_draft_saves_when_the_read_answers_the_saved_canvas`, `test_a_bad_fork_version_answers_409_on_read_and_restore`, `test_a_fork_is_not_created_from_a_bad_parent`, `test_a_stored_long_edge_id_is_read_and_refused_only_where_it_is_written`, `test_a_fork_draft_with_a_long_edge_id_is_read_and_its_save_refused`, `test_an_empty_canvas_saves_over_a_readable_draft_with_a_long_edge_id`, `test_a_fork_with_no_draft_answers_a_null_canvas_not_a_saved_one`, `test_a_prune_over_a_bad_draft_and_saved_canvas_still_releases`)
 - **TOPO-SHAPE-9.** Every request string cabling writes to a name or description column
@@ -3339,8 +3379,9 @@ any other (TOPO-SHARE-3).
   wire recorded under one of the link's edges of the last saved canvas, or under none,
   costs 1, one recorded under an edge id the last saved canvas does not name costs
   1,000, and one recorded under another link's edge id 1,000,000; that save stores the
-  paths. Only path choice and prune read the stored paths: the fork read, the version
-  read, a version restore, and the canvas PUT leave them unloaded. Kept links are placed
+  paths. Path choice, the prune, the fork read, and the device-set validation read the
+  stored paths of the latest version alone (the last three through TOPO-FORK-27); the
+  version read, a version restore, and the canvas PUT leave them unloaded. Kept links are placed
   before any new link is chosen. A stored path is read in time linear in its cables; the
   fallback builds one adjacency and stops each search at the link's source, in a worker
   thread. \
@@ -3520,7 +3561,7 @@ autosave after 2000 ms.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/cabling/tests/` (in-memory SQLite, direct handler calls in `test_route_handlers_direct.py`); `services/common/tests/test_l3_validation.py`; `frontend/src/test/lib/`, `frontend/src/test/components/`, `frontend/src/test/stores/topologyStore.test.ts`, `frontend/src/test/hooks/` | Advisory locks and `FOR UPDATE` are no-ops on SQLite, so concurrency is proven only by the live-Postgres suites |
-| Functional (through the service API) | `services/cabling/tests/test_topologies.py`, `test_connections.py`, `test_connections_bulk.py`, `test_pathfind.py`, `test_bulk.py`, `test_forks.py`, `test_fork_versions.py`, `test_fork_l3_routes.py`, `test_topology_list_controls.py`, `test_list_order_tiebreak.py`, `test_visibility_oracle.py`, `test_canvas_shape_routes.py`, `test_failure_wording.py` (httpx against the app); the live-Postgres suites `test_fork_restore_save_race_live_pg.py`, `test_fork_port_claim_race_live_pg.py`, `test_l3_route_key_width_live_pg.py`, `test_topology_list_order_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Functional (through the service API) | `services/cabling/tests/test_topologies.py`, `test_connections.py`, `test_connections_bulk.py`, `test_pathfind.py`, `test_bulk.py`, `test_forks.py`, `test_fork_lines.py`, `test_fork_validate.py`, `test_fork_versions.py`, `test_fork_l3_routes.py`, `test_topology_list_controls.py`, `test_list_order_tiebreak.py`, `test_visibility_oracle.py`, `test_canvas_shape_routes.py`, `test_failure_wording.py` (httpx against the app); the live-Postgres suites `test_fork_restore_save_race_live_pg.py`, `test_fork_port_claim_race_live_pg.py`, `test_fork_lines_live_pg.py`, `test_l3_route_key_width_live_pg.py`, `test_topology_list_order_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_pathfinding.py`, `test_cabling_group_boundary.py`, `test_connection_device_existence.py`, `test_connection_list_paging.py`, `test_bulk_import_export.py`, `test_topology_validate_gate.py`, `test_topology_delete_guard.py`, `test_topology_list_controls.py`, `test_reservation_fork_flow.py`, `test_fork_save_port_resolution.py`, `test_live_edit_topology.py`, `test_l3_intent_validate_and_fork.py`, `test_template_identity.py`, `test_device_group_visibility.py` | Required job on pull requests; nightly |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser` topology list with search and sort, `BulkExporter` export, `RoutedTopologyValidator` create, PUT, validate, delete, `BulkConnectionAdmin` bulk create and delete) | No load test covers pathfind batch, fork save, import, or the delete guard |
 | Browser end-to-end | `tests/e2e/test_topology_editor.py`, `test_topologies_list_playwright.py`, `test_topology_clone.py`, `test_topology_delete_in_use_playwright.py`, `test_topology_validator.py`, `test_wiring_dialog_playwright.py`, `test_network_elements_playwright.py`, `test_l3_routing_playwright.py`, `test_fork_live_edit.py`, `test_live_edit_reservation_topology.py`, `test_topology_templates_ui.py`, `test_unsaved_changes_guard_playwright.py`, `test_bulk_import_export.py`, `test_connections_playwright.py`, `test_connections_bulk_playwright.py`, `test_topology_keyboard_building_playwright.py`, `test_topology_version_restore_playwright.py` | Nightly and in the `make master` and `make everything` gates, not per pull request |
