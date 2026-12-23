@@ -70,7 +70,11 @@
 
       <div id="pathfinding-hops"><dt>Pathfinding &amp; hops</dt><dd>HERD checks whether two devices can actually reach each other through the recorded cabling. A valid link shows <span class="badge available">"N hops"</span> (the number of devices on the path, both ends included, so a direct cable is 2 hops); an impossible one shows <span class="badge failed">"no path"</span>.</dd></div>
 
+      <div id="shared-connection"><dt>Shared connection<span class="mono">Backbone</span></dt><dd>A cable, or a chain of cables through patch panels, between two Layer 2 switches that an admin marked <b>Shared</b>, so any number of reservations wire across it at once. Every other cable is <b>Exclusive</b>. In the topology editor its ports are tagged <b>BACKBONE</b> and cannot be the end of a line. <a href="admin-equipment.html#sharing">Share a link</a></dd></div>
+
       <div id="dynamic-template"><dt>Dynamic template / dynamic instance</dt><dd>A dynamic template describes a virtual machine or container a hypervisor creates on demand; no physical device stands behind it. You add it to a reservation as a count (on the canvas it is a dashed placeholder). When the reservation starts, HERD creates that many dynamic instances on the hypervisor, adds them to inventory as devices the reservation holds, and destroys them when it ends. <a href="user-topology.html#dynamic">Dynamic resources</a></dd></div>
+
+      <div id="hypervisor"><dt>Hypervisor</dt><dd>A virtualization server, such as Proxmox, that an admin registers with its address and a secret. Dynamic templates name one, and HERD creates their instances on it. <a href="admin-setup.html#dynamic">Hypervisors</a></dd></div>
 
       <div id="fabric"><dt>Fabric</dt><dd>A connected cluster of L2 switches and the ports linking them. Used to keep VLAN ids unique <em>within</em> a fabric while letting isolated fabrics reuse the same ids.</dd></div>
 
@@ -82,7 +86,9 @@
 
       <div id="user-group"><dt>User group</dt><dd>A named collection of people. You grant a user group access to a device group, and everyone in it can then see and reserve that gear. <a href="admin-setup.html#groups">Groups &rarr;</a></dd></div>
 
-      <div id="no-pool-not-grouped"><dt>No Pool / Not Grouped</dt><dd>The default landing groups. New <em>devices</em> auto-join <code>No Pool</code>; new <em>users</em> auto-join <code>Not Grouped</code> &mdash; so nothing is ever unassigned the moment it's created. You move them into real groups afterward.</dd></div>
+      <div id="no-pool-not-grouped"><dt>No Pool / Not Grouped</dt><dd>The default landing groups. New <em>devices</em> auto-join <code>No Pool</code>; new <em>users</em> auto-join <code>Not Grouped</code>, so nothing is unassigned the moment it's created. You move them into real groups afterward. Neither comes back by itself: a device or a person taken out of their last group is then in no group.</dd></div>
+
+      <div id="grant"><dt>Grant</dt><dd>A <code>view</code> or <code>manage</code> permission that an admin gives one user group on one device, topology, reservation, or secret. The common one is <code>manage</code> on a device, which lets a non-admin apply a config version at once. <a href="admin-setup.html#grants">Grants</a></dd></div>
 
       <div id="role"><dt>Role</dt><dd>What you're allowed to do. <span class="badge" style="background:var(--gray-100);color:var(--gray-600)">user</span> reserves gear; <span class="badge admin-only">admin</span> manages devices, templates, groups; <span class="badge" style="background:#faf5ff;color:var(--proposal)">superadmin</span> additionally promotes/demotes other people.</dd></div>
 
@@ -96,6 +102,8 @@
 
       <div id="config-version"><dt>Config version</dt><dd>A numbered snapshot of a device's configuration, written when someone saves a new version or restores an older one, or when the assistant proposes a change. Applying, now or on a schedule, pushes an existing version to the device and writes no new one; nothing needs turning on. You can view, diff two versions, restore, and apply. <a href="admin-health-config.html#config">Config versions &rarr;</a></dd></div>
 
+      <div id="scheduled-apply"><dt>Scheduled apply</dt><dd>A config version queued to be pushed to a device at a set time, at most 30 days ahead. HERD checks again at that time that it is still allowed, and skips it when it is not. <a href="admin-health-config.html#schedule">Scheduled apply</a></dd></div>
+
       <div id="dry-run"><dt>Dry run</dt><dd>A simulated config apply: the driver records the exact commands it <em>would</em> send without touching the device, so you can review them before promoting to a real apply. The driver has to support it. <a href="admin-health-config.html#schedule">Scheduled apply &rarr;</a></dd></div>
 
       <div id="device-health"><dt>Device health</dt><dd>The result of HERD polling a device on a schedule: a badge of <span class="badge" style="background:var(--status-available-bg);color:var(--status-available-fg)">Healthy</span>, <span class="badge" style="background:var(--status-reserved-bg);color:var(--status-reserved-fg)">Degraded</span>, <span class="badge" style="background:var(--status-maintenance-bg);color:var(--status-maintenance-fg)">Unreachable</span>, or <span class="badge" style="background:var(--status-offline-bg);color:var(--status-offline-fg)">Unknown</span>. Polling is opt in: a device is polled only when it or its template has a health-poll interval. A device that has never been polled (for example, one with no interval) shows Unknown. <a href="admin-health-config.html#health">Health monitoring &rarr;</a></dd></div>
@@ -106,7 +114,7 @@
 
       <div id="reusable-topology-template"><dt>Reusable topology template</dt><dd>A named copy of a topology's saved canvas with each device replaced by a role, made with <b>Save as Template</b> in the editor and listed on the <b>Topology Templates</b> page; <b>Use</b> makes a new topology from it by picking a device for each role. <b>Cloning</b> copies any topology as a fresh editable diagram. <a href="user-topology.html#reuse">Cloning &amp; templates &rarr;</a></dd></div>
 
-      <div id="ldap-active-directory"><dt>LDAP / Active Directory</dt><dd>An optional sign-in method where people use their company directory credentials and HERD provisions their account on first login. A deployment setting; the superadmin always stays local.</dd></div>
+      <div id="ldap-active-directory"><dt>LDAP / Active Directory</dt><dd>An optional sign-in method where people use their company directory credentials and HERD provisions their account on first login. A deployment setting; the superadmin stays a local account and cannot sign in while it is on.</dd></div>
 
       <div id="single-sign-on"><dt>Single sign-on (OIDC)</dt><dd>An optional sign-in method where people press <b>Sign in with</b> and sign in at the company's OpenID Connect identity provider; HERD creates their account on the first visit and keeps roles and groups itself. A deployment setting. <a href="quickstart.html#signin">Signing in &rarr;</a></dd></div>
 
@@ -118,7 +126,7 @@
 
       <div id="transit-gear"><dt>Transit gear</dt><dd>A switch or router a reservation's wiring passes through without being reserved. The by-device report counts it under the reservation's purpose, in its own transit columns; a suggested-but-unconfirmed category reports separately (see <a href="#ai-suggested-purpose">AI-suggested purpose</a>). <a href="admin-reporting.html#tables">Purpose reporting &rarr;</a></dd></div>
 
-      <div id="release-version"><dt>Release / version<span class="mono">v0.9.0</span></dt><dd>The tagged version of HERD your deployment runs. This manual documents <b>0.9.0</b>; when a screen does not match a page here, check the version first. The version shows beside the HERD wordmark in the header and on the sign-in screen. <a href="release-0-9-0.html">Release 0.9.0</a></dd></div>
+      <div id="release-version"><dt>Release / version<span class="mono">v0.9.0</span></dt><dd>The tagged version of HERD your deployment runs. This manual documents <b>0.9.0</b>; a patch release such as 0.9.2 has no page of its own here and is described in the repository's <a href="https://github.com/vendrabuck/HERD/blob/main/CHANGELOG.md">CHANGELOG.md</a>. When a screen does not match a page here, check the version first. The version shows beside the HERD wordmark in the header and on the sign-in screen. <a href="release-0-9-0.html">Release 0.9.0</a></dd></div>
     </dl>
 
     <div class="callout tip" style="margin-top:32px;">
