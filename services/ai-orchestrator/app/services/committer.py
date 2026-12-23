@@ -44,8 +44,8 @@ HTTP_TIMEOUT = 15.0
 
 # Issue #2016 (AI-COMMIT-6): the most seconds every port read of one commit, taken
 # together, may take; each read has its own HTTP_TIMEOUT. The reads are one per device
-# that attaches to an element, before anything is written. A commit can book at most
-# 200 devices (reservations' `device_ids` bound), so this holds 200 reads at 100
+# that attaches to an element, before anything is written. A commit names at most
+# 200 devices (`COMMIT_MAX_DEVICES`, AI-COMMIT-2), so this holds 200 reads at 100
 # milliseconds each (12 seconds at 60 milliseconds), and it is longer than one read's
 # 15-second timeout. At t seconds a read it holds 20 / t reads.
 PORT_READS_DEADLINE_SECONDS = 20.0

@@ -5,6 +5,7 @@ drive the endpoint through the real committer to verify happy path,
 rollback on canvas save failure, and rollback on reservation failure.
 """
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -14,6 +15,7 @@ import pytest
 import respx
 from app import config as config_module
 from app.main import app
+from app.schemas.generate import COMMIT_MAX_DEVICES
 from httpx import ASGITransport, AsyncClient
 
 CABLING_URL = config_module.settings.cabling_service_url.rstrip("/")
@@ -91,6 +93,46 @@ async def test_commit_rejects_missing_devices(async_client):
     async with async_client as client:
         resp = await client.post("/commit", json=_commit_body(devices=[]), headers=headers)
     assert resp.status_code == 422
+
+
+def _devices(count: int) -> list[dict]:
+    return [{"role": f"d{i}", "device_id": str(uuid.UUID(int=i))} for i in range(count)]
+
+
+async def test_commit_of_more_devices_than_a_reservation_takes_calls_no_service(async_client):
+    """Issue #2041: 201 devices are refused at `devices` before the first upstream call.
+    The element edge would make the port read of inventory the first one."""
+    body = _commit_body(
+        devices=_devices(COMMIT_MAX_DEVICES + 1),
+        elements=[{"role": "seg", "element_type": "vlan_segment", "label": "Seg"}],
+        edges=[{"source_role": "d0", "target_role": "seg", "layer": "L2"}],
+    )
+    headers = {"Authorization": f"Bearer {_user_token()}"}
+    with respx.mock(assert_all_mocked=False) as mock:
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
+        assert mock.calls.call_count == 0
+    assert resp.status_code == 422
+    assert [(e["type"], e["loc"]) for e in resp.json()["detail"]] == [
+        ("too_long", ["body", "devices"])
+    ]
+
+
+async def test_commit_of_as_many_devices_as_a_reservation_takes_books_them_all(async_client):
+    devices = _devices(COMMIT_MAX_DEVICES)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        _mock_valid_validate(mock)
+        booked = mock.post(f"{RESERVATIONS_URL}/").respond(201, json={"id": RESERVATION_ID})
+        headers = {"Authorization": f"Bearer {_user_token()}"}
+        async with async_client as client:
+            resp = await client.post(
+                "/commit", json=_commit_body(devices=devices, edges=[]), headers=headers
+            )
+    assert resp.status_code == 200, resp.text
+    sent = json.loads(booked.calls[0].request.content)["device_ids"]
+    assert sent == [d["device_id"] for d in devices]
 
 
 async def test_commit_rejects_end_before_start(async_client):

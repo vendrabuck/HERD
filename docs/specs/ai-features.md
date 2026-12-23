@@ -1111,13 +1111,18 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_requires_auth`, `test_commit_forwards_user_jwt_to_upstream`)
 - **AI-COMMIT-2.** The body needs `topology_name` (1 to 100 characters, the bound of the
   topology it creates, TOPO-CRUD-1 in `topology.md`), `start_time`,
-  `end_time` strictly after it, at least one device, and a `purpose` of at most 500
-  characters; otherwise 422. The two times are compared as the instants they name, a time
+  `end_time` strictly after it, 1 to 200 devices, and a `purpose` of at most 500
+  characters; otherwise 422, before the first upstream call. The device bound
+  (`COMMIT_MAX_DEVICES`) is the most `device_ids` a reservation create takes
+  (RES-CREATE-1 in `reservations.md`), counted as reservations counts it, a repeated
+  device included, and located at `devices` (issue #2041, before which a commit of more
+  learned it only after writing a topology); the purpose bound is below the
+  reservation's (RES-CREATE-6). The two times are compared as the instants they name, a time
   with no offset taken as UTC as RES-CREATE-20 in `reservations.md` takes it, so a naive
   time paired with an aware one is judged, never a 500, and both are forwarded to
   reservations as written. \
-  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `TOPOLOGY_NAME_MAX_LENGTH`, `end_after_start`, `_aware`, `devices_not_empty`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate_schemas.py` (`test_commit_request_topology_name_is_held_to_cablings_bound`); `tests/unit/test_topology_name_bound_parity.py` (`test_ai_commit_route_holds_a_topology_name_to_cablings_bound`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
+  Enforced in: `services/ai-orchestrator/app/schemas/generate.py` (`CommitRequest`, `TOPOLOGY_NAME_MAX_LENGTH`, `COMMIT_MAX_DEVICES`, `end_after_start`, `_aware`, `devices_not_empty`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate_schemas.py` (`test_commit_request_topology_name_is_held_to_cablings_bound`, `test_a_commit_takes_as_many_devices_as_one_reservation`, `test_a_commit_of_one_device_more_is_refused_at_devices`); `tests/unit/test_commit_booking_bounds_parity.py` (`test_a_commit_takes_exactly_the_devices_a_reservation_takes`, `test_every_bounded_field_the_commit_forwards_is_bounded_by_the_commit_too`); `tests/unit/test_topology_name_bound_parity.py` (`test_ai_commit_route_holds_a_topology_name_to_cablings_bound`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_missing_devices`, `test_commit_of_more_devices_than_a_reservation_takes_calls_no_service`, `test_commit_of_as_many_devices_as_a_reservation_takes_books_them_all`, `test_commit_rejects_end_before_start`, `test_commit_compares_the_instants_whatever_the_forms`, `test_commit_forwards_the_times_as_written_whatever_the_forms`); `tests/integration/test_ai_commit_route.py` (`test_commit_missing_topology_name_rejected`)
 - **AI-COMMIT-3.** Before any write, every device's `config` is validated against the
   `connection_type` the request supplies; a missing config passes, and a config with no or
   an unregistered connection type, an unknown key, or a bad value answers 422 with nothing
@@ -1144,8 +1149,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   error 503 `Failed to fetch ports for <role>`, before any topology is created, naming the
   device by its proposal role, never its id (issue #2152), with no upstream text. The lookups, one per device that attaches to an element, run one after
   another, each with a 15 second timeout, and share one deadline set before the first,
-  `PORT_READS_DEADLINE_SECONDS` (20; issue #2016): a commit can book at most 200
-  devices (`reservations.md`, RES-CREATE-1), and at t seconds a read the deadline holds
+  `PORT_READS_DEADLINE_SECONDS` (20; issue #2016): a commit names at most 200
+  devices (AI-COMMIT-2), and at t seconds a read the deadline holds
   20 / t reads, all 200 at 100 milliseconds each. A lookup still in flight at the
   deadline is cancelled and takes the transport error's 503 for its device, still before
   any topology is created. \
