@@ -110,6 +110,10 @@ PORT_2 = "0/0/2"
 
 OWN_VLAN = _derive_vlan_id(RES_ID)
 OTHER_VLAN = OWN_VLAN + 1 if OWN_VLAN < VLAN_MAX else OWN_VLAN - 1
+# The two numbers of `_foreign`, never one of the two above, whatever id RES_ID drew
+# (issue #2292): the fabric stubs here answer one fabric for every switch, so a foreign
+# allocation on the released number would be in reach and hold back its delete_vlan.
+FOREIGN_VLANS = [n for n in range(3000, 3004) if n not in (OWN_VLAN, OTHER_VLAN)][:2]
 
 SWITCH_DATA = {
     "id": SW,
@@ -278,8 +282,9 @@ async def _foreign():
     allocation with an ACTIVE member, and a row owing a removal on a second allocation,
     at the attempts cap so the tick leaves it to a manual retry of its own reservation.
     Every test asserts them untouched."""
-    held = await _alloc(3000, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
-    member = await _alloc(3001, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
+    held_vlan, member_vlan = FOREIGN_VLANS
+    held = await _alloc(held_vlan, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
+    member = await _alloc(member_vlan, reservation_id=OTHER_RES, fabric=FAR_FABRIC, sw=FAR_SW)
     async with TestSessionLocal() as s:
         for va_id, status, intended in ((held, "FAILED", "RELEASED"), (member, "ACTIVE", "ACTIVE")):
             s.add(
