@@ -166,17 +166,20 @@ If anything during the commit fails after the topology is created:
 
 - Canvas save fails: topology deleted, error surfaced.
 - Wireability check fails (an unwireable edge, or cabling could not answer): topology deleted, error surfaced.
-- Reservation create fails: topology deleted, error surfaced. If the reservation was in fact
-  created (for example the response was lost to a timeout), cabling refuses the delete with
-  409 `topology_in_use` (#977); the topology is kept for that reservation and the refusal is
-  logged as `rollback_topology_delete_refused`.
-- Reservation create answers with a success whose body cannot be read: the same delete is sent,
-  and the 502 says which of three things followed. Cabling refused it for a reservation: the
+- Reservation create is refused, or reservations could not be reached: topology deleted, error
+  surfaced.
+- Reservation create gets no answer (a timeout, a dropped connection): the booking may still be
+  running, so no delete is sent (#2260). The topology is kept, and the 502 says that the
+  reservation may have been booked and to look on the Reservations page after a minute. If no
+  reservation appears there, delete the topology.
+- Reservation create answers with a success whose body cannot be read, or with a 500: the
+  topology's delete is sent, which cabling refuses with 409 `topology_in_use` while a
+  reservation holds it (#977), and the 502 says which of three things followed. Cabling refused it for a reservation: the
   reservation was booked, and both are kept. The topology was deleted: nothing was booked.
   Anything else: the reservation may have been booked.
 - Config apply fails (per-device): **no rollback**; the topology and reservation persist, the failure is recorded in the response.
 
-If the initial topology creation fails, nothing is rolled back because there is nothing to undo.
+If the initial topology creation fails, nothing is rolled back. When cabling gave no answer to it, the 502 says that an empty topology with that name may be left (#2259).
 
 ## Prompt tips
 
