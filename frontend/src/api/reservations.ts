@@ -69,6 +69,7 @@ import {
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import type { ReservationListFilters } from "@/lib/reservationFilters";
 
@@ -315,7 +316,9 @@ export async function readAdminReservationsByIds(
   await Promise.all(
     ids.map(async (id) => {
       try {
-        const reservation = await queryClient.fetchQuery(adminLookup(id));
+        const reservation = await forTheAccountSignedIn(() =>
+          queryClient.fetchQuery(adminLookup(id)),
+        );
         if (reservation) found.set(id, reservation);
       } catch {
         // Left out: named by its short id.
@@ -341,7 +344,9 @@ export async function readReservationDeviceIds(
   id: string,
   readMode: ReservationReadMode = "owner",
 ): Promise<string[]> {
-  const read = await queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 });
+  const read = await forTheAccountSignedIn(() =>
+    queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 }),
+  );
   // An answer with no list of ids is no answer: read as "none held", it would drop them.
   if (!isStringList(read?.device_ids)) throw new Error("The reservation answer could not be read");
   return read.device_ids;

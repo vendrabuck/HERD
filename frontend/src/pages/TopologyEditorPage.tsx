@@ -171,6 +171,7 @@ import { V12_FIT_VIEW_OPTIONS } from "@/lib/reactFlowDefaults";
 import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
 import {
@@ -2183,14 +2184,16 @@ function TopologyEditorInner() {
       let stored: TopologyDetail;
       let versionCanvas: unknown;
       try {
-        [stored, versionCanvas] = await Promise.all([
-          queryClient.fetchQuery({
-            queryKey: ["topologies", id],
-            queryFn: () => fetchTopology(id),
-            staleTime: 0,
-          }),
-          fetchVersion(id, versionId).then((v) => v.canvas_data),
-        ]);
+        [stored, versionCanvas] = await forTheAccountSignedIn(() =>
+          Promise.all([
+            queryClient.fetchQuery({
+              queryKey: ["topologies", id],
+              queryFn: () => fetchTopology(id),
+              staleTime: 0,
+            }),
+            fetchVersion(id, versionId).then((v) => v.canvas_data),
+          ]),
+        );
       } catch {
         return "unknown";
       }
@@ -2286,11 +2289,13 @@ function TopologyEditorInner() {
     if (!id || conflictBusy) return;
     setConflictBusy(true);
     try {
-      const stored = await queryClient.fetchQuery({
-        queryKey: ["topologies", id],
-        queryFn: () => fetchTopology(id),
-        staleTime: 0,
-      });
+      const stored = await forTheAccountSignedIn(() =>
+        queryClient.fetchQuery({
+          queryKey: ["topologies", id],
+          queryFn: () => fetchTopology(id),
+          staleTime: 0,
+        }),
+      );
       const token = ++previewRequestRef.current;
       const land = (canvas: CanvasData) => {
         if (previewRequestRef.current !== token || !ownsCanvas()) return;

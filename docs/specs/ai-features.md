@@ -2783,14 +2783,17 @@ plain sentences.
   429 and 422 and 502 the server's detail (else `Daily AI limit reached`, `Question was
   rejected`, `Assistant failed`), 504 `Assistant timed out; try again`, and any other
   status, a 413 included, `Failed to ask the assistant`. A 401 is first handled as
-  apiClient handles one: the client's single-flight session refresh (`freshAccessToken`,
+  apiClient handles one: the client's single-flight session refresh (`freshTokenOfSameAccount`,
   shared with every other request of the tab) and ONE retry of the turn with the new
   token. A second 401 fails the turn with no further refresh, and a failed refresh fails
   it as well, ending the session the way it ends for every other call (a refused
   refresh signs the session out; any other refresh failure keeps the tokens); either
-  way the turn shows `Failed to ask the assistant`. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshAccessToken`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`)
+  way the turn shows `Failed to ask the assistant`. The turn belongs to the account that
+  asked, as every request does (IAM-UI-2 in `identity-and-access.md`): after a sign-out or
+  a change of account its stream is closed, no further frame is shown or stored, and the
+  turn says nothing. \
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshTokenOfSameAccount`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`, `to %s, the stream is closed and nothing more is passed on`, `by new tokens of the same account, the turn goes on to its end`, `a stream that breaks off after it says nothing; before it, the turn fails`, `a 401 whose refresh returns another account is not sent again, and the turn is dropped`, `an answer %i that arrives after it is dropped, with no refresh`, `the answer to the one retry is dropped too when the account changes while it is out`, `a finished turn no longer watches the signed-in account`, `a turn asked with nobody signed in fails with its 401 and asks for no refresh`)
 
 - **AI-UI-21.** The generate dialog has `Start time` and `End time` inputs
   (`datetime-local`) that default as the commit dialog's do, one and five hours after
