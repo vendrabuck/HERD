@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { NodeChangeset, type Node } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryDataRouter } from "../dataRouter";
+import type { AIGenerateResponse } from "@/types/ai.types";
 import type { CanvasData, CanvasNodeData } from "@/types/topology.types";
 
 // Issues #2241 and #2242: while a stored version (or a diff) is on screen, no write and
@@ -600,4 +601,83 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
     await waitFor(() => expect(lab.sent.drafts).toHaveLength(2), { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 });
     expect(lab.sent.drafts[1].nodes[0].position).toEqual({ x: 40, y: 0 });
   }, 15000);
+});
+
+describe("nothing is booked or saved from a version on screen (issue #2242)", () => {
+  const REASON = "Not available while you view v1. Exit the preview first, or restore v1.";
+
+  it("Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit", async () => {
+    const { sent } = serve();
+    await open("plain");
+    moveOwnNode(40);
+    await viewVersion1();
+    // The count is the person's canvas's, not the version's two devices.
+    for (const name of ["Reserve Topology (1 device)", "Save", "Save as Template"]) {
+      const control = button(name);
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).toBeEnabled();
+      expect(control).toHaveAccessibleDescription(REASON);
+      expect(control).toHaveAttribute("title", REASON);
+      control.focus();
+      fireEvent.click(control);
+      expect(control).toHaveFocus();
+    }
+    await wait(100);
+    expect(reserveProps.current).toBeNull();
+    expect(sent.puts).toEqual([]);
+    expect(screen.queryByRole("heading", { name: "Save topology as template" })).toBeNull();
+
+    fireEvent.click(button("Exit preview (v1)"));
+    const reserve = button("Reserve Topology (1 device)");
+    expect(reserve).not.toHaveAttribute("aria-disabled");
+    expect(reserve).toHaveAccessibleDescription("");
+    fireEvent.click(reserve);
+    expect(reserveProps.current).toMatchObject({ deviceIds: ["d-own"] });
+  });
+
+  it("a reservation dialog opened before the version lands books the person's devices and planned instances", async () => {
+    const lab = serve();
+    await open("plain");
+    act(() =>
+      store().addDeviceNode({
+        id: "n-plan",
+        type: "dynamicPlaceholderNode",
+        position: { x: 0, y: 90 },
+        data: { templateId: "tpl-1", templateName: "vm", templateIcon: null, count: 2 },
+      } as Node<CanvasNodeData>),
+    );
+    const version = held();
+    lab.answer.version = () => version.until;
+    await clickInHistory("View");
+    fireEvent.click(button("Reserve Topology (1 device)"));
+    version.release();
+    await screen.findByRole("button", { name: "Exit preview (v1)" });
+    expect(reserveProps.current).toMatchObject({
+      deviceIds: ["d-own"],
+      initialDynamicEntries: [{ templateId: "tpl-1", count: 2 }],
+    });
+  });
+
+  it("a proposal committed while a version is on screen leaves none of it on the person's canvas", async () => {
+    serve();
+    await open("plain");
+    moveOwnNode(40);
+    act(() =>
+      (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
+        purpose: "Lab from AI",
+        devices: [{ role: "r", device: { id: "d-ai", name: "ai", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
+        edges: [],
+        notes: "",
+        file_summaries: [],
+      } as unknown as AIGenerateResponse),
+    );
+    expect(onScreen()).toHaveLength(2);
+    fireEvent.click(button("Accept"));
+    await viewVersion1();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    act(() => (aiCommitProps.current?.onCommitted as (r: unknown) => void)({ topology_id: "topo-new" }));
+    // The unsaved move holds the navigation: the person is still here.
+    showsNoView();
+    expect(onScreen()).toEqual(["n-own"]);
+  });
 });

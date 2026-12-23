@@ -10,6 +10,7 @@ import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { usableName } from "@/lib/deviceLabels";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { refusedByNameText } from "@/lib/reservationRefusal";
+import { topologyKeepsDeviceOnCreateText } from "@/lib/topologyKeepsDevice";
 import { useAIStatus } from "@/api/ai";
 import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
@@ -17,6 +18,7 @@ import {
   bookedInWindowText,
   errorDetail,
   windowConflictDetail,
+  type DeviceNameLookup,
   type WindowConflictDetail,
 } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
@@ -69,6 +71,10 @@ interface CreateReservationModalProps {
   // topology canvas in scope (e.g. a reservation created from elsewhere)
   // simply never sees this refusal shape.
   onRoutingIntentInvalid?: (invalidRoutes: InvalidRoute[]) => void;
+  // A device's name as the topology's stored canvas holds it, for a refusal that names
+  // a device of the topology the booking leaves out: it is none of `deviceIds`, and the
+  // device listing leaves out one that is not a DUT. Tried after the listing.
+  topologyDeviceName?: DeviceNameLookup;
   // Starts the form with the AI dialogs' default window (defaultWindowInputs:
   // one to five hours after the modal mounts), so a first booking needs no
   // typing. Read once, at mount: a caller that mounts the modal on open (the
@@ -88,6 +94,7 @@ export function CreateReservationModal({
   topologyId,
   initialDynamicEntries,
   onRoutingIntentInvalid,
+  topologyDeviceName,
   prefillWindow = false,
   onCreated,
   onClose,
@@ -261,15 +268,20 @@ export function CreateReservationModal({
       }
       // Issue #2152: a device or template inventory did not find, or a line
       // that cannot be wired, is named here; the server's sentence holds ids.
-      const byName = refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
-        usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
-      );
+      const byName =
+        refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
+          usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
+        ) ??
+        topologyKeepsDeviceOnCreateText(
+          err,
+          (id) => names.nameOf(id) ?? usableName(topologyDeviceName?.(id)),
+        );
       if (byName !== null) {
         toast.error(byName, { className: BREAK_ANYWHERE_CLASS });
         return;
       }
       // Review fix F8 (issue #34): the old hand-extraction here passed an
-      // object-shaped detail (e.g. the 422 topology_device_not_member body)
+      // object-shaped detail
       // straight to toast.error, which throws inside the Toaster (outside
       // the ErrorBoundary in App.tsx, so it blanked the whole app).
       // errorDetail is the single-sourced guard: only ever a string.

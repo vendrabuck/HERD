@@ -62,7 +62,9 @@ import {
   SAVE_REFUSED_AFTER_LANDING_TEXT,
   sameJson,
 } from "@/lib/topologySaveConflict";
+import { versionOnScreenText } from "@/lib/versionOnScreen";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { HELD_CONTROL_CLASS } from "@/hooks/useReadAfterAction";
 import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
 import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
@@ -171,6 +173,7 @@ import { V12_FIT_VIEW_OPTIONS } from "@/lib/reactFlowDefaults";
 import { LAYER_OPTIONS } from "@/components/topology-editor/edges/layerStyles";
 import { resolveEdgeStroke } from "@/components/topology-editor/edges/edgeStatus";
 import { genId } from "@/lib/id";
+import { ownValue } from "@/lib/ownValue";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { toastSuccessWithAction } from "@/lib/toastUntilDismissed";
 import {
@@ -1163,15 +1166,18 @@ function TopologyEditorInner() {
   // cabling does not judge; one whose template id is not text or whose count
   // is not a finite number holds nothing to reserve and is left out (the node
   // draws its count empty).
+  // Read from the person's own canvas: a stored version never holds a placeholder, so
+  // during a preview the ones they planned are on the canvas kept for Exit (issue #2242).
+  const ownNodes = keptCanvas?.nodes ?? nodes;
   const dynamicPrefill = useMemo(
     () =>
-      nodes.filter(isDynamicPlaceholder).flatMap((n) => {
+      ownNodes.filter(isDynamicPlaceholder).flatMap((n) => {
         const data = canvasRecord(n.data);
         const { templateId, count } = data;
         if (typeof templateId !== "string" || !isFiniteNumber(count)) return [];
         return [{ templateId, count }];
       }),
-    [nodes]
+    [ownNodes]
   );
 
   // A true result no longer implies both endpoints are device nodes (ADR
@@ -2478,6 +2484,18 @@ function TopologyEditorInner() {
     setShowHistory(false);
   };
 
+  // Save, Save as Template, and Reserve Topology act on the person's canvas, which is
+  // not the one on screen during a version preview, so they do nothing then and say why
+  // (TOPO-UI-41): each handler returns, and these props are the held look and the reason.
+  // `aria-disabled`, never `disabled`: a control that holds focus keeps it, and the reason
+  // stays reachable by keyboard.
+  const versionReason = previewVersion ? versionOnScreenText(previewVersion.version_number) : undefined;
+  const heldByVersion = versionReason !== undefined && {
+    "aria-disabled": true,
+    "aria-describedby": "version-on-screen-reason",
+    title: versionReason,
+  };
+
   return (
     <div className="flex h-full overflow-hidden">
       {/* Main canvas area (full width) */}
@@ -2598,12 +2616,23 @@ function TopologyEditorInner() {
                 </>
               )
             )}
+            {versionReason !== undefined && (
+              <span id="version-on-screen-reason" className="sr-only">
+                {versionReason}
+              </span>
+            )}
             {!isLiveEdit && (
               <button
+                title={
+                  hasInvalidEdges
+                    ? `Cannot reserve: ${invalidEdges.length} edge${invalidEdges.length !== 1 ? "s" : ""} have no physical path or use uncabled ports`
+                    : undefined
+                }
+                {...heldByVersion}
                 onClick={() => {
+                  if (!canvasReady || previewVersion !== null) return;
                   // Review fix F5: a warning, never a block (the gate is the
                   // authority; the brief's rule).
-                  if (!canvasReady) return;
                   if (hasUnsavedRoutingChanges) {
                     toast("Unsaved routing changes are not checked until you save");
                   }
@@ -2611,15 +2640,10 @@ function TopologyEditorInner() {
                 }}
                 disabled={
                   !canvasReady ||
-                  (allDeviceIds.length === 0 && dynamicPrefill.length === 0) ||
-                  hasInvalidEdges
+                  (versionReason === undefined &&
+                    ((allDeviceIds.length === 0 && dynamicPrefill.length === 0) || hasInvalidEdges))
                 }
-                title={
-                  hasInvalidEdges
-                    ? `Cannot reserve: ${invalidEdges.length} edge${invalidEdges.length !== 1 ? "s" : ""} have no physical path or use uncabled ports`
-                    : undefined
-                }
-                className="text-sm text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed"
+                className={`text-sm text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50 disabled:opacity-40 disabled:cursor-not-allowed ${HELD_CONTROL_CLASS}`}
               >
                 Reserve Topology ({allDeviceIds.length} device{allDeviceIds.length !== 1 ? "s" : ""})
               </button>
@@ -2637,9 +2661,10 @@ function TopologyEditorInner() {
             )}
             {!isLiveEdit && (
               <button
+                {...heldByVersion}
                 onClick={handleSave}
-                disabled={!canvasReady || updateTopology.isPending || !!previewVersion}
-                className="text-sm text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50 disabled:cursor-not-allowed"
+                disabled={!canvasReady || updateTopology.isPending}
+                className={`text-sm text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 disabled:opacity-50 disabled:cursor-not-allowed ${HELD_CONTROL_CLASS}`}
               >
                 {updateTopology.isPending ? "Saving..." : "Save"}
               </button>
@@ -2656,9 +2681,12 @@ function TopologyEditorInner() {
             </button>
             {!isLiveEdit && (
               <button
-                onClick={() => setShowSaveAsTemplate(true)}
-                disabled={!canvasReady || !!previewVersion}
-                className="text-sm text-gray-700 hover:text-gray-900 px-2 py-1 rounded hover:bg-gray-100 disabled:opacity-50"
+                {...heldByVersion}
+                onClick={() => {
+                  if (previewVersion === null) setShowSaveAsTemplate(true);
+                }}
+                disabled={!canvasReady}
+                className={`text-sm text-gray-700 hover:text-gray-900 px-2 py-1 rounded hover:bg-gray-100 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
               >
                 Save as Template
               </button>
@@ -2864,6 +2892,9 @@ function TopologyEditorInner() {
               // (which may carry unsaved edits, see review fix F5), so this
               // resolves against `topology.canvas_data`, not `nodes`.
               setRouteProblems(resolveRouteProblems(invalidRoutes, topology?.canvas_data?.nodes ?? []))
+            }
+            topologyDeviceName={(deviceId) =>
+              ownValue(forkSaveDeviceLabels({}, topology?.canvas_data?.nodes), deviceId)
             }
             prefillWindow
             onCreated={(reservation) =>
