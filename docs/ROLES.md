@@ -2250,6 +2250,19 @@ protected ports for execution (see Manually execute a driver action).
 
 ## API Reference by Role
 
+What the cells mean:
+
+- `yes`: any caller holding the role; a note after it narrows what they get.
+- Empty: the role is refused with 403.
+- `open`: no access token is needed.
+- `internal`: service to service. Only the `X-Internal-Token` header opens the route, so
+  no role does: a missing header is refused with 401, 403, or 422 and a wrong value with
+  403 (401 at user-profile).
+
+Every route of every service is in the table, with three exceptions: the per-service
+`/version` routes, which share the last row, the generated API documents (`/docs`,
+`/redoc`, and `/openapi.json`, open), and the test-only webhook sink described below it.
+
 | Endpoint | Method | User | Admin | Superadmin |
 |---|---|:---:|:---:|:---:|
 | `/api/auth/register` | POST | open | open | open |
@@ -2271,14 +2284,14 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/auth/groups/{id}/members/{uid}` | DELETE | | yes | yes |
 | `/api/auth/groups/{id}/members/bulk` | POST | | yes | yes |
 | `/api/auth/groups/{id}/members/bulk-remove` | POST | | yes | yes |
-| `/api/auth/groups/user/{user_id}` | GET | yes | yes | yes |
-| `/api/auth/groups/users/groups` | POST | yes | yes | yes |
+| `/api/auth/groups/user/{user_id}` | GET | yes (any user's) | yes | yes |
+| `/api/auth/groups/users/groups` | POST | yes (any users') | yes | yes |
 | `/api/auth/users` | GET | | yes | yes |
-| `/api/auth/users/{id}/role` | PUT | | | yes |
+| `/api/auth/users/{id}/role` | PUT | |  | yes (not their own account's or a superadmin's) |
 | `/api/auth/users/{id}/federated-identity` | PUT | | | yes |
 | `/api/auth/users/{id}/federated-identity/candidates` | GET | | | yes |
 | `/api/auth/users/{id}/activate` | POST | | yes | yes |
-| `/api/auth/users/{id}/deactivate` | POST | | yes | yes |
+| `/api/auth/users/{id}/deactivate` | POST | | yes (not their own or the superadmin) | yes (not their own or the superadmin) |
 | `/api/auth/users/{id}/profile` | PATCH | yes (own id only) | yes | yes |
 | `/api/auth/admin/federated-identities/rewrite-issuer` | POST | | | yes |
 | `/api/auth/admin/ldap-sync/status` | GET | | yes | yes |
@@ -2288,24 +2301,42 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/auth/admin/ldap-sync/run` | POST | | yes | yes |
 | `/api/auth/admin/ldap-sync/runs` | GET | | yes | yes |
 | `/api/auth/admin/ldap-sync/runs/{id}` | GET | | yes | yes |
-| `/api/inventory/templates` | GET | yes | yes | yes |
-| `/api/inventory/templates/{id}` | GET | yes | yes | yes |
+| `/api/auth/tokens` | POST | | yes (role and principal up to admin) | yes |
+| `/api/auth/tokens` | GET | | yes | yes |
+| `/api/auth/tokens/{id}` | DELETE | | yes | yes |
+| `/api/auth/tokens/exchange` | POST | open | open | open |
+| `/api/auth/internal/admins` | GET | internal | internal | internal |
+| `/api/auth/internal/users/{id}/contact` | GET | internal | internal | internal |
+| `/api/auth/internal/users/{id}/groups` | GET | internal | internal | internal |
+| `/api/inventory/templates` | GET | yes (dynamic templates only when visible) | yes | yes |
+| `/api/inventory/templates/{id}` | GET | yes (a dynamic template only when visible) | yes | yes |
 | `/api/inventory/templates` | POST | | yes | yes |
 | `/api/inventory/templates/{id}` | PUT | | yes | yes |
 | `/api/inventory/templates/{id}` | DELETE | | yes | yes |
+| `/api/inventory/templates/export` | GET | | yes | yes |
+| `/api/inventory/templates/import` | POST | | yes | yes |
+| `/api/inventory/templates/{id}/internal` | GET | internal | internal | internal |
+| `/api/inventory/templates/{id}/recipe-hold/{hypervisor_id}/internal` | GET | internal | internal | internal |
 | `/api/inventory/drivers` | GET | yes | yes | yes |
 | `/api/inventory/drivers/{id}` | GET | yes | yes | yes |
 | `/api/inventory/drivers/{id}/download` | GET | yes | yes | yes |
+| `/api/inventory/drivers/{id}/config-schema` | GET | yes | yes | yes |
 | `/api/inventory/drivers` | POST | | yes | yes |
 | `/api/inventory/drivers/{id}` | PUT | | yes | yes |
 | `/api/inventory/drivers/{id}/file` | PUT | | yes | yes |
 | `/api/inventory/drivers/{id}` | DELETE | | yes | yes |
-| `/api/inventory/devices` | GET | yes | yes | yes |
-| `/api/inventory/devices/{id}` | GET | yes | yes | yes |
-| `/api/inventory/devices/batch` | POST | yes | yes | yes |
+| `/api/inventory/devices` | GET | yes (visible devices under test only) | yes | yes |
+| `/api/inventory/devices/{id}` | GET | yes (device visible) | yes | yes |
+| `/api/inventory/devices/batch` | POST | yes (hidden devices left out) | yes | yes |
 | `/api/inventory/devices` | POST | | yes | yes |
 | `/api/inventory/devices/{id}` | PUT | | yes | yes |
 | `/api/inventory/devices/{id}` | DELETE | | yes | yes |
+| `/api/inventory/devices/export` | GET | | yes | yes |
+| `/api/inventory/devices/import` | POST | | yes | yes |
+| `/api/inventory/devices/{id}/internal` | GET | internal | internal | internal |
+| `/api/inventory/internal/devices/batch` | POST | internal | internal | internal |
+| `/api/inventory/devices/resolve-by-name` | POST | internal | internal | internal |
+| `/api/inventory/devices/health-config` | GET | internal | internal | internal |
 | `/api/inventory/devices/{id}/status` | POST | internal | internal | internal |
 | `/api/inventory/devices/status/batch` | POST | internal | internal | internal |
 | `/api/inventory/devices/internal` | POST | internal | internal | internal |
@@ -2318,10 +2349,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/hypervisors/{id}` | DELETE | | yes | yes |
 | `/api/inventory/hypervisors/{id}/internal` | GET | internal | internal | internal |
 | `/api/inventory/hypervisors/by-secret/{id}/internal` | GET | internal | internal | internal |
-| `/api/inventory/devices/{id}/ports` | GET | yes | yes | yes |
+| `/api/inventory/devices/{id}/ports` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/ports` | POST | | yes | yes |
 | `/api/inventory/devices/{id}/ports/bulk` | POST | | yes | yes |
-| `/api/inventory/ports/{id}` | GET | yes | yes | yes |
+| `/api/inventory/ports/{id}` | GET | yes (port's device visible) | yes | yes |
 | `/api/inventory/ports/{id}` | PUT | | yes | yes |
 | `/api/inventory/ports/{id}` | DELETE | | yes | yes |
 | `/api/inventory/device-groups` | GET | | yes | yes |
@@ -2334,6 +2365,7 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/device-groups/{id}/permissions/bulk` | POST | | yes | yes |
 | `/api/inventory/device-groups/{id}/permissions/bulk-remove` | POST | | yes | yes |
 | `/api/inventory/device-groups/visible-devices` | GET | yes (own `user_id` only) | yes | yes |
+| `/api/inventory/device-groups/device/{device_id}` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions/diff` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions/{vid}` | GET | yes (device visible) | yes | yes |
@@ -2347,9 +2379,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/apply-jobs/{id}` | GET | yes (job's device visible) | yes | yes |
 | `/api/inventory/apply-jobs/{id}/confirm` | POST | yes (`manage` or active-reservation owner) | yes | yes |
 | `/api/inventory/apply-jobs/{id}` | DELETE | yes (job creator only) | yes | yes |
-| `/api/reservations/` | POST | yes | yes | yes |
+| `/api/reservations/` | POST | yes (visible devices only) | yes | yes |
 | `/api/reservations/` | GET | yes (own only) | own, or all with `all=true` | own, or all with `all=true` |
-| `/api/reservations/calendar` | GET | yes | yes | yes |
+| `/api/reservations/calendar` | GET | yes (reservations whose every device is visible) | yes | yes |
+| `/api/reservations/availability` | POST | yes (visible devices only) | yes | yes |
 | `/api/reservations/{id}` | GET | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see |
 | `/api/reservations/{id}/owner-device-access` | GET | owner only; answers only that nothing is judged | owner or admin; another regular user's reservation answers the device ids its owner can see | owner or admin; another regular user's reservation answers the device ids its owner can see |
@@ -2366,6 +2399,13 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/{id}/wiring-status` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/wiring/retry` | POST | owner only, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION |
 | `/api/reservations/internal/{id}/provision-result` | POST | internal | internal | internal |
+| `/api/reservations/internal/{id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/active` | GET | internal | internal | internal |
+| `/api/reservations/internal/active-users` | GET | internal | internal | internal |
+| `/api/reservations/internal/held-devices` | GET | internal | internal | internal |
+| `/api/reservations/internal/by-topology/{topology_id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/by-device/{device_id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/names` | POST | internal | internal | internal |
 | `/api/reservations/purpose-categories` | GET | yes | yes | yes |
 | `/api/reservations/{id}/purpose-category` | PATCH | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/admin/purpose-review` | GET | | yes | yes |
@@ -2375,9 +2415,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/admin/purpose/backfill` | POST | | yes | yes |
 | `/api/reservations/reports/utilization` | GET | | yes | yes |
 | `/api/reservations/reports/utilization.csv` | GET | | yes | yes |
-| `/api/cabling/connections` | GET | yes | yes | yes |
-| `/api/cabling/connections/{id}` | GET | yes | yes | yes |
+| `/api/cabling/connections` | GET | yes (an end on a visible device; no `notes`) | yes | yes |
+| `/api/cabling/connections/{id}` | GET | yes (an end on a visible device; no `notes`) | yes | yes |
 | `/api/cabling/connections` | POST | | yes | yes |
+| `/api/cabling/connections/bulk` | POST | | yes | yes |
 | `/api/cabling/connections/{id}` | DELETE | | yes | yes |
 | `/api/cabling/connections/{id}` | PATCH | | yes | yes |
 | `/api/cabling/connections/{id}/sharing-chain` | GET | | yes | yes |
@@ -2391,25 +2432,83 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/cabling/topologies/{id}` | DELETE | creator | yes | yes |
 | `/api/cabling/topologies/export` | GET | yes | yes | yes |
 | `/api/cabling/topologies/import` | POST | create yes; update creator, per row; filtered to visible devices | yes | yes |
+| `/api/cabling/topologies/{id}/clone` | POST | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/diff` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/{vid}` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/{vid}/restore` | POST | creator | yes | yes |
+| `/api/cabling/templates` | GET | yes | yes | yes |
+| `/api/cabling/templates` | POST | yes | yes | yes |
+| `/api/cabling/templates/{id}` | GET | yes | yes | yes |
+| `/api/cabling/templates/{id}` | PUT | creator | yes | yes |
+| `/api/cabling/templates/{id}` | DELETE | creator | yes | yes |
+| `/api/cabling/templates/from-topology/{topology_id}` | POST | yes | yes | yes |
+| `/api/cabling/templates/{id}/instantiate` | POST | yes | yes | yes |
+| `/api/cabling/topologies/{id}/validate/internal` | POST | internal | internal | internal |
+| `/api/cabling/connections/internal` | GET | internal | internal | internal |
+| `/api/cabling/connections/internal/by-port` | GET | internal | internal | internal |
+| `/api/cabling/fabric/internal` | GET | internal | internal | internal |
 | `/api/cabling/internal/forks` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/devices/batch` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/canvas` | PUT | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/save` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/validate` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/prune-devices` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/archive` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/versions/{vid}` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/versions/{vid}/restore` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/by-device/{device_id}` | GET | internal | internal | internal |
 | `/api/cabling/internal/protected-ports` | GET | internal | internal | internal |
 | `/api/acl/grants` | GET | | yes | yes |
 | `/api/acl/grants/{id}` | GET | | yes | yes |
 | `/api/acl/grants` | POST | | yes | yes |
 | `/api/acl/grants/{id}` | DELETE | | yes | yes |
-| `/api/acl/check` | POST | yes | yes | yes |
-| `/api/acl/check/batch` | POST | yes | yes | yes |
-| `/api/acl/resources` | GET | yes | yes | yes |
+| `/api/acl/check` | POST | yes (own `user_id` only) | yes | yes |
+| `/api/acl/check/batch` | POST | yes (own `user_id` only) | yes | yes |
+| `/api/acl/resources` | GET | yes (own `user_id` only) | yes | yes |
+| `/api/acl/internal/check` | POST | internal | internal | internal |
+| `/api/secrets/secrets` | GET | yes (secrets with a `view` or `manage` grant) | yes | yes |
+| `/api/secrets/secrets/{id}` | GET | yes (`view` or `manage` grant) | yes | yes |
+| `/api/secrets/secrets/{id}/value` | GET | yes (`manage` grant) | yes | yes |
+| `/api/secrets/secrets` | POST | | yes | yes |
+| `/api/secrets/secrets/{id}` | PUT | | yes | yes |
+| `/api/secrets/secrets/{id}` | DELETE | | yes | yes |
+| `/api/secrets/keys/rotate` | POST | | yes | yes |
+| `/api/secrets/internal/secrets` | POST | internal | internal | internal |
+| `/api/secrets/internal/secrets/{id}` | DELETE | internal | internal | internal |
+| `/api/secrets/internal/secrets/{id}/value` | GET | internal | internal | internal |
+| `/api/secrets/internal/secrets/by-name/{name}/value` | GET | internal | internal | internal |
 | `/api/execution/runs` | GET | yes (owner, with `reservation_id`) | yes | yes |
 | `/api/execution/runs/{id}` | GET | | yes | yes |
 | `/api/execution/runs/{id}/commands` | GET | yes (owner of the run's reservation, device visible) | yes | yes |
 | `/api/execution/execute` | POST | yes (`configure` only, with device `manage` grant) | yes | yes |
 | `/api/execution/runs/{id}/retry` | POST | | yes | yes |
+| `/api/execution/reservations/{id}/wiring/redrive-pinned-releases` | POST | | yes | yes |
+| `/api/execution/execute/internal` | POST | internal | internal | internal |
 | `/api/execution/device-check` | POST | internal | internal | internal |
 | `/api/execution/internal/wiring/unreleased-ports` | POST | internal | internal | internal |
+| `/api/execution/internal/reservations/{id}/wiring-status` | GET | internal | internal | internal |
+| `/api/execution/internal/reservations/{id}/wiring/retry` | POST | internal | internal | internal |
+| `/api/execution/internal/dynamic-instances/live-count` | GET | internal | internal | internal |
+| `/api/execution/internal/validate-package` | POST | internal | internal | internal |
+| `/api/execution/drivers/{id}/config-schema` | GET | internal | internal | internal |
 | `/api/execution/device-health/{device_id}` | GET | yes (device visible; any other device answers as unpolled) | yes | yes |
 | `/api/execution/device-health` | GET | | yes | yes |
+| `/api/ai/status` | GET | open | open | open |
+| `/api/ai/quota` | GET | yes (own) | yes (own) | yes (own) |
+| `/api/ai/generate` | POST | yes | yes | yes |
+| `/api/ai/commit` | POST | yes (as the caller) | yes | yes |
+| `/api/ai/reservations/{id}/assistant` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
+| `/api/ai/reservations/{id}/assistant/stream` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
+| `/api/ai/classify-purpose/preview` | POST | yes | yes | yes |
+| `/api/ai/internal/classify-purpose` | POST | internal | internal | internal |
+| `/api/ai/templates/suggest-identity` | POST | | yes | yes |
+| `/api/ai/usage` | GET | | yes | yes |
+| `/api/ai/recipes/draft` | POST | | yes | yes |
+| `/api/ai/recipes/draft/{id}` | GET | | yes | yes |
+| `/api/ai/recipes/draft/{id}/refine` | POST | | yes | yes |
 | `/api/v1/reservations` | POST | yes (as the caller) | yes | yes |
 | `/api/v1/reservations` | GET | yes (as the caller) | yes | yes |
 | `/api/v1/reservations/{id}` | GET | yes (as the caller) | yes | yes |
@@ -2429,6 +2528,19 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/notifications/notifications/{id}` | DELETE | yes (own rows) | yes (own rows) | yes (own rows) |
 | `/api/notifications/notifications/preferences` | GET | yes (own) | yes (own) | yes (own) |
 | `/api/notifications/notifications/preferences` | PUT | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | GET | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | PUT | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | PATCH | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | DELETE | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences/internal` | GET | internal | internal | internal |
+| `/api/config/status` | GET | open | open | open |
+| `/api/config/schema` | GET | open | open | open |
+| `/api/config/login` | POST | open | open | open |
+| `/api/config/change-password` | POST | configuration session | configuration session | configuration session |
+| `/api/config/settings` | GET | configuration session | configuration session | configuration session |
+| `/api/config/settings` | PUT | configuration session | configuration session | configuration session |
+| `/api/config/apply` | POST | configuration session | configuration session | configuration session |
+| `/api/config/apply/last` | GET | configuration session | configuration session | configuration session |
 | `/api/auth/health` | GET | open | open | open |
 | `/api/inventory/health` | GET | open | open | open |
 | `/api/reservations/health` | GET | open | open | open |
@@ -2436,6 +2548,11 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/acl/health` | GET | open | open | open |
 | `/api/execution/health` | GET | open | open | open |
 | `/api/user-profile/health` | GET | open | open | open |
+| `/api/ai/health` | GET | open | open | open |
+| `/api/notifications/health` | GET | open | open | open |
+| `/api/v1/health` | GET | open | open | open |
+| `/api/secrets/health` | GET | open | open | open |
+| `/api/config/health` | GET | open | open | open |
 | `/api/<service>/version` | GET | open | open | open |
 
 `GET /version` (issue #846) is unauthenticated on all 12 services, exactly like `/health`,
@@ -2499,13 +2616,14 @@ the purpose review LIST does not carry it, and only the review's accept and dism
 answers do.
 `GET /api/reservations/{id}/activity` (issue #1944) answers reserved and active
 device-hours through HERD to the owner or any admin, the fork routes' rule; anyone else
-gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
-the calendar carries the figures.
+gets the 404 an unknown id gets. No field names a user or ranks devices. `GET /api/reservations/`
+puts the two totals on each row it lists as `activity`, so an admin's `all=true` list shows
+them for every user's; every other route, the calendar included, answers `activity` as null.
 A reservation's `wiring_refusal` (why an `ACTIVE` reservation has no wiring, RES-FORK-21)
 is answered with the reservation to whoever that route answers. Its owner reads it on
 the detail (`GET /{reservation_id}` answers no one else, not even an admin) and on
 their own list. An admin also reads another user's on `GET /?all=true`,
-`PATCH /{reservation_id}/purpose-category`, and the purpose review's accept and dismiss
+`PATCH /{reservation_id}`, `PATCH /{reservation_id}/purpose-category`, and the purpose review's accept and dismiss
 routes. The calendar answers it as null on every reservation the caller does not own
 unless the caller is an admin or superadmin. It names only ports on the reservation's
 own devices. Only the owner is notified of a refusal (RES-FORK-23), through their own
@@ -2568,6 +2686,32 @@ integration's own delivery worker posting to `http://integration:8000/webhooks/e
 it refuses with 403 any request carrying `X-Forwarded-For` or `X-Real-Ip`, the headers
 Traefik adds to every request it forwards, so it answers only callers inside the stack
 network; the hit count is admin or superadmin only, like the subscription routes.
+
+---
+
+## Where the web UI and the API differ
+
+The web UI offers a control the API then refuses:
+
+- The device page shows New version, Restore, and Apply under Configuration history to
+  everyone who can open the device. The service answers 403 to a user without the right
+  (see "Reservation-owner widening for device-config writes" above).
+- The topology editor opens any topology for any user, with its Save button. Only the
+  creator, an admin, or a superadmin can save (403 otherwise). Deleting is offered only to
+  them.
+- The new-template form opens at its own address (`/templates/new`) for any user, though
+  only an admin is shown the button that leads there; its Save is refused with 403.
+
+The API offers something the web UI has no control for:
+
+- activating and deactivating an account, and the three single sign-on recovery routes;
+- the execution run list and detail, the manual execute, the run retry, and the re-drive of
+  pinned releases;
+- revealing a secret's value;
+- the ACL permission checks and the list of resources a grant opens;
+- creating a topology template from a canvas, and changing one (the UI saves a topology as
+  a template, uses it, and deletes it);
+- the caller's AI token quota and the AI usage report.
 
 ---
 
