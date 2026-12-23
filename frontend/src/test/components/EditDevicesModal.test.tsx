@@ -1496,7 +1496,7 @@ describe("EditDevicesModal marks what the reservation's owner cannot see (issue 
     renderModal({ reservation: { ...RESERVATION, owner_name: "  " } });
     const marked = await row("switch-delta", "The owner cannot see this device");
     expect(marked).toHaveTextContent("The owner cannot see this device");
-    expect(marked.textContent).not.toContain("user-1".slice(0, 4));
+    expect(marked.outerHTML).not.toContain("user-1");
   });
 
   it("writes the fixed words in the line too", async () => {

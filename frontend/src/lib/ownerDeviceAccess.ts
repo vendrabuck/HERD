@@ -1,4 +1,5 @@
 import type { Reservation } from "@/types/reservation.types";
+import { ownerLabel } from "@/lib/nameLabels";
 import { isolated } from "@/lib/operatorText";
 
 /**
@@ -60,18 +61,13 @@ export function ownerDeviceAccess(
   };
 }
 
-/** The owner's name when it has one to show; the caller writes "the owner" otherwise. */
-export function shownOwnerName(ownerName: string | null | undefined): string | null {
-  return ownerName?.trim() ? ownerName : null;
-}
-
 /** Why a device cannot be added, with the owner's name as it is stored: for an accessible name. */
 export function ownerCannotSeeLabel(ownerName: string | null | undefined): string {
-  return `${shownOwnerName(ownerName) ?? "The owner"} cannot see this device`;
+  return `${ownerLabel(ownerName, true).text} cannot see this device`;
 }
 
 /** The same sentence as a string on screen (a toast, a tooltip): the owner's name isolated. */
 export function ownerCannotSeeText(ownerName: string | null | undefined): string {
-  const name = shownOwnerName(ownerName);
-  return ownerCannotSeeLabel(name === null ? null : isolated(name));
+  const { text, named } = ownerLabel(ownerName, true);
+  return `${named ? isolated(text) : text} cannot see this device`;
 }
