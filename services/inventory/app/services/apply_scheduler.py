@@ -3,7 +3,7 @@
 The scheduler polls `device_config_apply_jobs` every
 `settings.apply_scheduler_interval_seconds` for rows where
 `status='pending' AND scheduled_for <= now()`. Each due job is claimed by
-flipping its status to `running`, then resolved in one of three ways:
+flipping its status to `running`, then resolved in one of four ways:
 
 - `success` if the execution service returns 2xx with a SUCCESS run.
 - `skipped` if the job had a `reservation_id` and the reservations service
@@ -13,6 +13,11 @@ flipping its status to `running`, then resolved in one of three ways:
   reservation containing the device), re-evaluated at fire time with no
   user JWT via herd_common.acl's internal-token variants.
 - `failed` for any other outcome (HTTP error, non-2xx, malformed payload).
+- back to `pending`, to be tried at a later tick, when one of the two checks above
+  could not be answered (issue #2254): a service that decides it was unreachable or
+  gave no usable answer. Nothing was sent, so nothing is applied twice. A job still
+  without an answer `settings.apply_job_check_retry_seconds` after the first such try
+  ends `skipped`, with a reason that says the check could not be made.
 
 The loop authenticates to execution via INTERNAL_API_TOKEN at
 `/execute/internal`; the reservations and ACL checks use the same token
@@ -28,7 +33,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from herd_common.acl import user_has_manage_or_owns_active_reservation_internal
+from herd_common.acl import (
+    AuthorityNotKnown,
+    user_has_manage_or_owns_active_reservation_internal,
+)
 from herd_common.device_config import connection_type_supports_configure
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy import and_, func, or_, select, update
@@ -59,6 +67,27 @@ DRIVER_CANNOT_CONFIGURE_ERROR = (
     "driver cannot configure: the device's driver contract has no configure method"
 )
 
+# Pinned: tests match on these exact strings. Each `skipped` reason says one thing that
+# was established: the first of each pair, that the services answered no; the second
+# (issue #2254), that they did not answer for as long as the job was kept.
+RESERVATION_INACTIVE_ERROR = "reservation not currently active"
+RESERVATION_UNCHECKED_ERROR = (
+    "could not check in time whether the reservation is active; nothing was applied"
+)
+CREATOR_UNAUTHORIZED_ERROR = "creator no longer authorized for this device"
+CREATOR_UNCHECKED_ERROR = (
+    "could not check in time whether the creator is authorized for this device; nothing was applied"
+)
+
+
+class _ReservationNotKnown(Exception):
+    """Neither active nor inactive: the reservations service did not answer."""
+
+
+def _utc_now() -> datetime:
+    """The scheduler's one clock."""
+    return datetime.now(timezone.utc)
+
 
 async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[DeviceConfigApplyJob]:
     """Fetch due pending jobs, locking them against concurrent schedulers.
@@ -72,6 +101,11 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
     session of its own (`_list_due_job_ids`) that ends before any job is claimed,
     and each job is then fired in a session of its own (`_fire_jobs`). The
     conditional UPDATE in `fire_job`'s claim step closes the resulting window.
+
+    Jobs never put back come first, oldest `scheduled_for` first; then those put back
+    because a check could not be answered, the one tried longest ago first (issue
+    #2254). So jobs that wait for an answer take only the places a tick has left, and
+    each of them comes round.
     """
     rows = await db.execute(
         select(DeviceConfigApplyJob)
@@ -79,7 +113,10 @@ async def _due_jobs(db: AsyncSession, now: datetime, limit: int = 10) -> list[De
             DeviceConfigApplyJob.status == "pending",
             DeviceConfigApplyJob.scheduled_for <= now,
         )
-        .order_by(DeviceConfigApplyJob.scheduled_for.asc())
+        .order_by(
+            DeviceConfigApplyJob.check_unanswered_at.asc().nulls_first(),
+            DeviceConfigApplyJob.scheduled_for.asc(),
+        )
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
@@ -91,38 +128,44 @@ async def _reservation_active(client: httpx.AsyncClient, reservation_id: uuid.UU
 
     Calls the reservations service `/internal/{id}` endpoint with X-Internal-Token.
     The server returns a precomputed `is_active` boolean that combines status with
-    the time window, so this caller does not duplicate that logic. Returns False
-    on any failure (closed-default), since the reservation gate is a defense-in-depth
-    control and unreachable means "do not fire".
+    the time window, so this caller does not duplicate that logic. False is an answer:
+    `is_active` false, or a 404 (no such reservation), the same reading as at schedule
+    time (CFG-JOB-4). Any failure raises `_ReservationNotKnown` (issue #2254): it never
+    fires the job, and it is not a "not active" either.
     """
     if not settings.internal_api_token:
-        return False
+        logger.warning("apply scheduler: no internal token configured to read a reservation")
+        raise _ReservationNotKnown
     url = f"{settings.reservations_service_url.rstrip('/')}/internal/{reservation_id}"
     headers = {"X-Internal-Token": settings.internal_api_token}
     try:
         resp = await client.get(url, headers=headers, timeout=5.0)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        _log_unread_reservation(reservation_id, type(exc).__name__)
+        raise _ReservationNotKnown from None
+    if resp.status_code == 404:
         return False
     if resp.status_code != 200:
-        return False
+        _log_unread_reservation(reservation_id, f"status {resp.status_code}")
+        raise _ReservationNotKnown
     try:
         is_active = read_json_body(resp, expect=dict).get("is_active")
         if not isinstance(is_active, bool):
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
-        # Unusable, so "do not fire" like any failure (issues #1096, #2032).
-        logger.warning(
-            "apply scheduler: the status read of reservation %s answered an unusable body (%s)",
-            reservation_id,
-            exc.reason,
-        )
-        return False
+        # Unusable, so not known like any failure (issues #1096, #2032).
+        _log_unread_reservation(reservation_id, f"unusable body: {exc.reason}")
+        raise _ReservationNotKnown from None
     return is_active
 
 
-# Pinned (issue #704): tests and any future caller match on this exact
-# string, so do not reword without updating both.
-CREATOR_UNAUTHORIZED_ERROR = "creator no longer authorized for this device"
+def _log_unread_reservation(reservation_id: uuid.UUID, why: str) -> None:
+    """`why` is HERD's own text: an exception class, a status code, or a fixed reason."""
+    logger.warning(
+        "apply scheduler: could not read whether reservation %s is active (%s)",
+        reservation_id,
+        why,
+    )
 
 
 async def _creator_still_authorized(job: DeviceConfigApplyJob) -> bool:
@@ -140,6 +183,9 @@ async def _creator_still_authorized(job: DeviceConfigApplyJob) -> bool:
     reservation is still active, it says nothing about whether the creator
     still has ANY standing to apply configs to this device at all (e.g. a
     manage grant that never involved a reservation).
+
+    False only when both services answered no; raises AuthorityNotKnown when
+    they did not settle it (issue #2254).
     """
     return await user_has_manage_or_owns_active_reservation_internal(
         user_id=job.created_by,
@@ -247,8 +293,9 @@ def _finishable_by_this_claim(job_id: uuid.UUID, claimed_at: datetime):
     claim wrote, or `pending` with no claim. The second is a job the stale sweep
     re-queued (it writes `status = 'pending'` and clears `claimed_at`, and only
     touches a row whose `fired_at` is null) while this claim's fire was still out
-    and that nobody has claimed since: this claim's outcome is the only one there
-    is, so it is stored, and the next tick finds nothing to fire again. A job
+    and that no claim holds: nobody has claimed it since, or a claim that did put it
+    back without sending anything (`_put_back`). This claim's outcome is the only one
+    there is, so it is stored, and the next tick finds nothing to fire again. A job
     another scheduler claimed since is `running` under that claim's `claimed_at`,
     and that claim owns its record."""
     return (
@@ -292,7 +339,7 @@ async def _mark_failed_in_fresh_session(
                 .values(
                     status="failed",
                     error=error,
-                    fired_at=datetime.now(timezone.utc),
+                    fired_at=_utc_now(),
                 )
                 .execution_options(synchronize_session=False)
             )
@@ -316,8 +363,8 @@ async def _finish(
 ) -> bool:
     """Write a claimed job's terminal status, `error`, `run_id`, and `fired_at`
     together, as a compare-and-swap on this claim (`_finishable_by_this_claim`):
-    the job is still `running` under this claim, or the stale sweep re-queued it
-    and nobody has claimed it since. Does not commit. Returns False, writing
+    the job is still `running` under this claim, or it is back in the queue with no
+    outcome and no claim. Does not commit. Returns False, writing
     nothing, when another claim holds the job or it already has an outcome."""
     result = await db.execute(
         update(DeviceConfigApplyJob)
@@ -326,7 +373,7 @@ async def _finish(
             status=status,
             error=error,
             run_id=run_id,
-            fired_at=datetime.now(timezone.utc),
+            fired_at=_utc_now(),
         )
         .execution_options(synchronize_session=False)
     )
@@ -340,6 +387,63 @@ async def _finish(
     return True
 
 
+def _as_utc(value: datetime) -> datetime:
+    """SQLite (the test backend) drops the zone; Postgres keeps it."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+async def _put_back(
+    db: AsyncSession,
+    job: DeviceConfigApplyJob,
+    claimed_at: datetime,
+    unchecked_error: str,
+) -> None:
+    """Return a claimed job to the queue because a check could not be answered, or end
+    it when it has been kept long enough (issue #2254, CFG-SCHED-11).
+
+    Called only before anything was sent to execution, so a later try never repeats an
+    apply. The wait is measured between claims, from the first one whose check was not
+    answered (`check_unanswered_since`), not from `scheduled_for`: a job claimed late
+    after an outage of the scheduler itself still gets its whole wait. Putting it back
+    is a compare-and-swap on this claim, like the crash write; a job this claim no
+    longer holds is left as it is.
+    """
+    since = _as_utc(job.check_unanswered_since or claimed_at)
+    kept = settings.apply_job_check_retry_seconds
+    if claimed_at - since >= timedelta(seconds=kept):
+        logger.warning(
+            "apply job %s: a fire-time check was not answered within %d seconds; skipped (%s)",
+            job.id,
+            kept,
+            unchecked_error,
+            extra={"action": "apply_job_check_gave_up", "job_id": str(job.id)},
+        )
+        await _finish(db, job.id, claimed_at, "skipped", unchecked_error)
+        await db.commit()
+        return
+    result = await db.execute(
+        update(DeviceConfigApplyJob)
+        .where(*_held_by_this_claim(job.id, claimed_at))
+        .values(
+            status="pending",
+            claimed_at=None,
+            check_unanswered_since=since,
+            check_unanswered_at=claimed_at,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if not result.rowcount:
+        logger.info("apply job %s is not running under this claim; not put back", job.id)
+        return
+    logger.warning(
+        "apply job %s: a fire-time check could not be answered; it stays scheduled and is "
+        "tried again",
+        job.id,
+        extra={"action": "apply_job_check_unanswered", "job_id": str(job.id)},
+    )
+
+
 async def fire_job(
     db: AsyncSession,
     job: DeviceConfigApplyJob,
@@ -347,7 +451,8 @@ async def fire_job(
     *,
     claimed_at: datetime | None = None,
 ) -> None:
-    """Drive a single due job through to terminal state.
+    """Drive a single due job through to terminal state, or put it back in the queue
+    when one of its two checks could not be answered (`_put_back`, issue #2254).
 
     The claim step is a conditional UPDATE: only flip to `running` if the row
     is still `pending`. If another replica raced us and won the lock, the
@@ -359,11 +464,11 @@ async def fire_job(
     `_fire_jobs` can name the claim it made; now when none is given), and every
     later write of the job is a compare-and-swap on that value: the terminal
     write (`_finish`) on `running` under it, or on a re-queue nobody has claimed
-    since; the crash write on `running` under it alone. So this claim never
+    since; the put-back and the crash write on `running` under it alone. So this claim never
     overwrites a job another claim holds or one that already has an outcome.
     """
     job_id = job.id
-    claimed_at = claimed_at or datetime.now(timezone.utc)
+    claimed_at = claimed_at or _utc_now()
     claim = await db.execute(
         update(DeviceConfigApplyJob)
         .where(
@@ -386,9 +491,13 @@ async def fire_job(
     job = stored
 
     if job.reservation_id is not None:
-        active = await _reservation_active(client, job.reservation_id)
+        try:
+            active = await _reservation_active(client, job.reservation_id)
+        except _ReservationNotKnown:
+            await _put_back(db, job, claimed_at, RESERVATION_UNCHECKED_ERROR)
+            return
         if not active:
-            await _finish(db, job_id, claimed_at, "skipped", "reservation not currently active")
+            await _finish(db, job_id, claimed_at, "skipped", RESERVATION_INACTIVE_ERROR)
             await db.commit()
             return
 
@@ -396,7 +505,12 @@ async def fire_job(
     # reservation_id is set: schedule-time authorization is stale by the
     # time a deferred job fires, and the reservation_id branch above only
     # re-verifies that specific reservation, not the creator's standing.
-    if not await _creator_still_authorized(job):
+    try:
+        authorized = await _creator_still_authorized(job)
+    except AuthorityNotKnown:
+        await _put_back(db, job, claimed_at, CREATOR_UNCHECKED_ERROR)
+        return
+    if not authorized:
         await _finish(db, job_id, claimed_at, "skipped", CREATOR_UNAUTHORIZED_ERROR)
         await db.commit()
         return
@@ -473,7 +587,7 @@ async def _fire_jobs(
     are fixed before anything that can raise.
     """
     for job_id in job_ids:
-        claimed_at = datetime.now(timezone.utc)
+        claimed_at = _utc_now()
         try:
             async with session_factory() as db:
                 job = await db.get(DeviceConfigApplyJob, job_id)
@@ -502,7 +616,7 @@ async def run_scheduler_loop(session_factory: async_sessionmaker[AsyncSession]) 
     while True:
         tick_failed = False
         try:
-            now = datetime.now(timezone.utc)
+            now = _utc_now()
             due_ids = await _list_due_job_ids(session_factory, now)
             if due_ids:
                 async with httpx.AsyncClient() as client:

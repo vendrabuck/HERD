@@ -10,8 +10,9 @@ import uuid
 import httpx
 import pytest
 from herd_common.acl import (
+    AuthorityNotKnown,
+    _explicit_acl_manage_internal,
     user_has_grant,
-    user_has_manage_internal,
     user_has_manage_or_owns_active_reservation,
     user_has_manage_or_owns_active_reservation_internal,
 )
@@ -279,146 +280,92 @@ async def test_no_internal_token_skips_reservation_lookup(monkeypatch):
     assert result is False
 
 
-# --- user_has_manage_internal / *_internal (issue #704, no user JWT) --------
+# --- the internal variant: yes, no, or not known (issues #704, #2254) --------
 
 
-@pytest.mark.asyncio
-async def test_manage_internal_allowed(monkeypatch):
-    """ACL's internal-token route says allowed=True -> True."""
-    _patch_http(monkeypatch, acl_response=_Resp(200, {"allowed": True}))
-    result = await user_has_manage_internal(
+async def _internal_check(internal_api_token: str = INTERNAL_TOKEN) -> bool:
+    return await user_has_manage_or_owns_active_reservation_internal(
         user_id=USER_ID,
         device_id=DEVICE_ID,
         acl_service_url=ACL_URL,
-        internal_api_token=INTERNAL_TOKEN,
+        reservations_service_url=RES_URL,
+        internal_api_token=internal_api_token,
     )
-    assert result is True
+
+
+# One leg's answer: a response, or the exception the call raises.
+_YES = "yes"
+_NO = "no"
+_UNANSWERED = {
+    "connection refused": httpx.ConnectError("down"),
+    "timeout": httpx.ReadTimeout("slow"),
+    "500": _Resp(500, {"detail": "boom"}),
+    "503": _Resp(503, {"detail": "groups"}),
+    "403 naming yes": _Resp(403, {"allowed": True, "owns_active": True}),
+    "404": _Resp(404, {"detail": "Not Found"}),
+    "not json": _Resp(200, "<p>not json</p>"),
+    "flag missing": _Resp(200, {}),
+    "flag not a boolean": _Resp(200, {"allowed": "true", "owns_active": "true"}),
+}
+_ANSWERS = {
+    _YES: _Resp(200, {"allowed": True, "owns_active": True}),
+    _NO: _Resp(200, {"allowed": False, "owns_active": False}),
+    **_UNANSWERED,
+}
+
+
+def _patch_legs(monkeypatch, acl: str, reservations: str) -> None:
+    legs = {}
+    for leg, name in (("acl", acl), ("res", reservations)):
+        answer = _ANSWERS[name]
+        legs[f"{leg}_{'exception' if isinstance(answer, Exception) else 'response'}"] = answer
+    _patch_http(monkeypatch, **legs)
 
 
 @pytest.mark.asyncio
-async def test_manage_internal_denied(monkeypatch):
-    _patch_http(monkeypatch, acl_response=_Resp(200, {"allowed": False}))
-    result = await user_has_manage_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
+@pytest.mark.parametrize("reservations", list(_ANSWERS))
+@pytest.mark.parametrize("acl", list(_ANSWERS))
+async def test_the_internal_check_is_yes_no_or_not_known(monkeypatch, acl, reservations):
+    """A yes on either leg decides, whatever the other did; no needs a no from both;
+    anything else raises, so an unanswered question is neither yes nor no."""
+    _patch_legs(monkeypatch, acl, reservations)
+    if _YES in (acl, reservations):
+        assert await _internal_check() is True
+    elif (acl, reservations) == (_NO, _NO):
+        assert await _internal_check() is False
+    else:
+        with pytest.raises(AuthorityNotKnown):
+            await _internal_check()
 
 
 @pytest.mark.asyncio
-async def test_manage_internal_transport_failure_returns_false(monkeypatch):
-    _patch_http(monkeypatch, acl_exception=httpx.ConnectError("acl down"))
-    result = await user_has_manage_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_manage_internal_non_200_returns_false(monkeypatch):
-    _patch_http(monkeypatch, acl_response=_Resp(503, {"error": "boom"}))
-    result = await user_has_manage_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_manage_internal_no_token_returns_false_without_calling(monkeypatch):
-    """No internal token configured -> cannot call ACL, so False without a
-    network attempt (closed-by-default, mirrors the reservation-owner leg)."""
-
+async def test_the_internal_check_without_a_token_is_not_known_and_calls_nobody(monkeypatch):
     class _NeverCalled:
         def __init__(self, *a, **kw):
             raise AssertionError("must not attempt an HTTP call with no internal token")
 
     monkeypatch.setattr("herd_common.internal_client.httpx.AsyncClient", _NeverCalled)
-    result = await user_has_manage_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        internal_api_token="",
-    )
-    assert result is False
+    with pytest.raises(AuthorityNotKnown):
+        await _internal_check(internal_api_token="")
 
 
 @pytest.mark.asyncio
-async def test_manage_or_reservation_internal_true_on_explicit_manage(monkeypatch):
-    """Manage grant true short-circuits; the OR is satisfied without needing
-    the reservation leg to also say yes."""
-    _patch_http(
-        monkeypatch,
-        acl_response=_Resp(200, {"allowed": True}),
-        res_response=_Resp(200, {"owns_active": False}),
+@pytest.mark.parametrize("answer", list(_UNANSWERED))
+async def test_a_person_s_request_reads_an_unanswered_question_as_no(monkeypatch, answer):
+    """The request-time helpers keep their closed answer: False, never a raise."""
+    _patch_legs(monkeypatch, answer, answer)
+    assert (
+        await user_has_manage_or_owns_active_reservation(
+            user_id=USER_ID,
+            device_id=DEVICE_ID,
+            authorization=BEARER,
+            acl_service_url=ACL_URL,
+            reservations_service_url=RES_URL,
+            internal_api_token=INTERNAL_TOKEN,
+        )
+        is False
     )
-    result = await user_has_manage_or_owns_active_reservation_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        reservations_service_url=RES_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is True
-
-
-@pytest.mark.asyncio
-async def test_manage_or_reservation_internal_true_via_reservation_fallback(monkeypatch):
-    """No explicit manage grant, but the reservation-owner leg says yes."""
-    _patch_http(
-        monkeypatch,
-        acl_response=_Resp(200, {"allowed": False}),
-        res_response=_Resp(200, {"owns_active": True}),
-    )
-    result = await user_has_manage_or_owns_active_reservation_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        reservations_service_url=RES_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is True
-
-
-@pytest.mark.asyncio
-async def test_manage_or_reservation_internal_false_when_both_deny(monkeypatch):
-    _patch_http(
-        monkeypatch,
-        acl_response=_Resp(200, {"allowed": False}),
-        res_response=_Resp(200, {"owns_active": False}),
-    )
-    result = await user_has_manage_or_owns_active_reservation_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        reservations_service_url=RES_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
-
-
-@pytest.mark.asyncio
-async def test_manage_or_reservation_internal_closed_when_both_unreachable(monkeypatch):
-    _patch_http(
-        monkeypatch,
-        acl_exception=httpx.ConnectError("acl down"),
-        res_exception=httpx.ConnectError("reservations down"),
-    )
-    result = await user_has_manage_or_owns_active_reservation_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        reservations_service_url=RES_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
+    assert await _FLAG_LEGS["check"][1]() is False
 
 
 # --- A 200 whose JSON is not an object (issue #1096) -------------------------
@@ -484,24 +431,11 @@ async def test_reservations_answer_not_an_object_is_not_owner(monkeypatch, body)
     assert result is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
-async def test_manage_internal_answer_not_an_object_is_false(monkeypatch, body):
-    """_explicit_acl_manage_internal: a non-object 200 counts as no grant."""
-    _patch_http(monkeypatch, acl_response=_RawJsonResp(body))
-    result = await user_has_manage_internal(
-        user_id=USER_ID,
-        device_id=DEVICE_ID,
-        acl_service_url=ACL_URL,
-        internal_api_token=INTERNAL_TOKEN,
-    )
-    assert result is False
-
-
 # --- The flag reads go through the one reader and take a JSON boolean (issue #2032) ---
 
 _FLAG_LEGS = {
-    # leg: (the key read, the call)
+    # leg: (the key read, the call, what it answers when the flag cannot be read: the
+    # two request-time helpers say no, the leg of the internal check says not known)
     "check": (
         "allowed",
         lambda: user_has_grant(
@@ -512,15 +446,12 @@ _FLAG_LEGS = {
             authorization=BEARER,
             acl_service_url=ACL_URL,
         ),
+        False,
     ),
     "internal_check": (
         "allowed",
-        lambda: user_has_manage_internal(
-            user_id=USER_ID,
-            device_id=DEVICE_ID,
-            acl_service_url=ACL_URL,
-            internal_api_token=INTERNAL_TOKEN,
-        ),
+        lambda: _explicit_acl_manage_internal(USER_ID, DEVICE_ID, ACL_URL, INTERNAL_TOKEN),
+        None,
     ),
     "owns_active": (
         "owns_active",
@@ -532,6 +463,7 @@ _FLAG_LEGS = {
             reservations_service_url=RES_URL,
             internal_api_token=INTERNAL_TOKEN,
         ),
+        False,
     ),
 }
 _NOT_A_FLAG = [None, "true", "false", "", 1, 0, 1.0, [True], {"value": True}]
@@ -546,7 +478,7 @@ def _answer(monkeypatch, content: bytes) -> None:
 @pytest.mark.parametrize("leg", list(_FLAG_LEGS))
 @pytest.mark.parametrize("flag", [True, False])
 async def test_a_json_boolean_is_the_answer(monkeypatch, leg, flag):
-    key, call = _FLAG_LEGS[leg]
+    key, call, _ = _FLAG_LEGS[leg]
     _answer(monkeypatch, json.dumps({key: flag}).encode())
     assert await call() is flag
 
@@ -565,15 +497,15 @@ async def test_a_json_boolean_is_the_answer(monkeypatch, leg, flag):
         *(pytest.param(flag, "wrong_field", id=f"flag_{flag!r}") for flag in _NOT_A_FLAG),
     ],
 )
-async def test_any_other_answer_counts_as_no_and_is_logged_by_its_reason(
+async def test_any_other_answer_is_never_a_yes_and_is_logged_by_its_reason(
     monkeypatch, caplog, leg, content, reason
 ):
-    """The outcome of an unreachable peer: False, never an exception."""
+    """The outcome of an unreachable peer on that leg, never an exception."""
     caplog.set_level("INFO")
-    key, call = _FLAG_LEGS[leg]
+    key, call, unread = _FLAG_LEGS[leg]
     if not isinstance(content, bytes):
         content = json.dumps({key: content}).encode()
     _answer(monkeypatch, content)
-    assert await call() is False
+    assert await call() is unread
     [line] = [r for r in caplog.records if r.name == "herd_common.acl"]
     assert (line.getMessage(), line.flag, line.reason) == ("acl_answer_unusable", key, reason)
