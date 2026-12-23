@@ -596,7 +596,7 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   replica of the release before it, whose own device edits leave the names of the devices
   they keep in place. \
   Enforced in: `services/reservations/app/models/reservation.py` (`ReservationDevice`, `Reservation`, `usable_device_name`, `DEVICE_NAME_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`create_reservation`, `update_reservation`, `apply_provision_result`, `_device_names`, `_judged_as_system`) \
-  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_only_a_name_the_column_takes_is_kept_and_as_given`, `test_create_stores_each_devices_name`, `test_an_edit_names_the_added_device_and_keeps_the_name_a_device_joined_with`, `test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name`, `test_the_attach_names_instance_devices_only`, `test_no_writer_goes_past_the_methods_that_take_the_names`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_upgrade_adds_one_nullable_column_every_existing_row_reads_null`, `test_a_replica_of_the_release_before_writes_the_upgraded_table`, `test_offline_sql_on_postgres_is_one_add_and_one_drop`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`)
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_only_a_name_the_column_takes_is_kept_and_as_given`, `test_create_stores_each_devices_name`, `test_an_edit_names_the_added_device_and_keeps_the_name_a_device_joined_with`, `test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name`, `test_an_admins_edit_stores_no_name_the_owner_could_not_read`, `test_the_attach_names_instance_devices_only`, `test_the_scan_sees_a_write_past_the_two_methods`, `test_the_scan_passes_a_read_and_a_write_through_the_methods`, `test_no_writer_goes_past_the_methods_that_take_the_names`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_upgrade_adds_one_nullable_column_every_existing_row_reads_null`, `test_a_replica_of_the_release_before_writes_the_upgraded_table`, `test_offline_sql_on_postgres_is_one_add_and_one_drop`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -1737,7 +1737,11 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   reads by its new name to anyone who may read it. To the owner a kept name stands in both
   for a device that was deleted and for one they may no longer see. Inventory never tells a
   non-admin which of the two it is (INV-VIS-6), so neither does the screen, and in both the
-  name is the one they read when they booked. `Hidden device` and `Unknown device` stay
+  name is one they could read when the device joined. For a device that still exists but is
+  now hidden from them this departs from item 3 of issue #2150, by the project owner's
+  decision of 2026-12-22, because they read that name when they booked, a name given to the
+  device after it was hidden never reaches them, and inventory answers a regular user the
+  same for a hidden device and a deleted one. `Hidden device` and `Unknown device` stay
   where no name was kept, and `Hidden device` for a device hidden from the owner of a
   reservation that has not ended. \
   Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `ENDED_STATUSES`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`); `services/reservations/app/routers/reservations.py` (`_withhold_from_other_users`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
