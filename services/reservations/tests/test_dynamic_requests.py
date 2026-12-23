@@ -608,7 +608,8 @@ async def test_dynamic_booking_non_dynamic_template_422_wording(client):
         )
     assert resp.status_code == 422
     assert (
-        resp.json()["detail"] == f"The following templates are not dynamic templates: {TEMPLATE_ID}"
+        resp.json()["detail"]
+        == f"The following templates are not dynamic templates: template-{TEMPLATE_ID[:8]}"
     )
 
 

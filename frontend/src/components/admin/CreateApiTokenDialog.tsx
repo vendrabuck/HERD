@@ -14,6 +14,8 @@ import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiToken
 import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { accountLabel } from "@/lib/nameLabels";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_API_TOKEN_CREATING_TEXT, UNSAVED_API_TOKEN_SHOWN_TEXT } from "@/lib/unsavedChanges";
 import type { ApiTokenCreate, ApiTokenCreated, ApiTokenRole } from "@/types/apiToken.types";
@@ -209,14 +211,19 @@ function CreateApiTokenFlow({
   };
 
   if (created) {
-    const owner = principals.find((u) => u.id === created.principal_id);
     return (
       <OneTimeSecretPanel label="API token" noun="API token" value={created.token} onDone={onClose}>
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
           <dt className="text-gray-500">Name</dt>
           <dd className="text-gray-900 break-all">{created.name}</dd>
           <dt className="text-gray-500">Principal</dt>
-          <dd className="text-gray-900">{owner ? owner.username : created.principal_id}</dd>
+          <dd className="text-gray-900">
+            <NameOrWords
+              label={accountLabel(created.principal_id, { data: principals, isError: false })}
+              kind="Account"
+              id={created.principal_id}
+            />
+          </dd>
           <dt className="text-gray-500">Role</dt>
           <dd className="text-gray-900">{created.role}</dd>
           <dt className="text-gray-500">Expires</dt>

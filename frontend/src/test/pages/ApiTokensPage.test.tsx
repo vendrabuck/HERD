@@ -300,8 +300,12 @@ describe("ApiTokensPage list (IAM-APITOK-12)", () => {
     expect(within(row("expired-token")).getByText("Expired")).toBeInTheDocument();
     expect(within(row("revoked-token")).getByText("Revoked")).toBeInTheDocument();
     expect(within(row("revoked-and-expired")).getByText("Revoked")).toBeInTheDocument();
-    // An account the list does not hold shows its id's first 8 characters.
-    expect(within(row("orphan-token")).getByText("99999999...")).toBeInTheDocument();
+    // An account the list does not hold reads as words, its id in the tooltip (issue #2152).
+    expect(within(row("orphan-token")).getByText("Unknown account")).toHaveAttribute(
+      "title",
+      "Account id 99999999-0000-0000-0000-000000000000",
+    );
+    expect(row("orphan-token")).not.toHaveTextContent(/9999/);
     // No expiry and never used both read "Never".
     expect(within(row("revoked-token")).getAllByText("Never")).toHaveLength(2);
 
@@ -338,6 +342,17 @@ describe("ApiTokensPage list (IAM-APITOK-12)", () => {
 });
 
 describe("ApiTokensPage one-time token display (IAM-APITOK-13)", () => {
+  it("says Unknown account for a created token whose principal the account list lacks, never its id (issue #2152)", async () => {
+    const other = "5c1fa0de-1111-4222-8333-444455556666";
+    createAnswer = () =>
+      HttpResponse.json({ ...token({ id: "t-new", name: "deploy-bot", principal_id: other }), token: SECRET }, { status: 201 });
+    renderPage();
+    await screen.findByText("No API tokens yet");
+    const shown = await createToken();
+    expect(summary(shown).Principal).toBe("Unknown account");
+    expect(within(shown).getByText("Unknown account")).toHaveAttribute("title", `Account id ${other}`);
+  });
+
   it("shows the token once with copy and the warning, and holds it nowhere else, before or after close", async () => {
     renderPage();
     await screen.findByText("No API tokens yet");

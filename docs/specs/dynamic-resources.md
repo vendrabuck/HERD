@@ -249,7 +249,8 @@ until the instances exist before it goes live.
 - **DYN-REQ-7.** The template check at booking (RES-DYN-1) reads each distinct template
   with the caller's JWT, so inventory applies the visibility rule of DYN-REQ-9: a
   template hidden from a non-admin answers 404 and the booking is refused with the same
-  `Template <id> not found in inventory` as an unknown id (issue #1053). No ACL check
+  `Template <id> not found in inventory`, and the same `missing_template_ids` beside it
+  (RES-CREATE-23), as an unknown id (issue #1053). No ACL check
   applies beyond that visibility. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_dynamic_requests`, `_fetch_dynamic_templates`); `services/inventory/app/routers/templates.py` (`get_template_by_id`) \
   Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_hidden_dynamic_template_refused_exactly_like_an_unknown_id`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_template_is_bookable_only_through_its_hypervisors_device_group`)
@@ -1001,10 +1002,14 @@ Admins author dynamic templates in the template editor.
   Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
   Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`prefills dynamic entries from initialDynamicEntries and expands them on submit`)
 - **DYN-UI-7.** The reservation detail shows "Dynamic instances (N)" with one line per
-  template and its count, the template's name when it resolves and the first eight
-  characters of its id otherwise; with no request the section is absent. \
-  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`groupDynamicRequests`, `ReservationDetailModal`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`renders dynamic requests grouped by template with resolved names (issue #473)`, `renders no dynamic instances section when the field is absent`, `renders no dynamic instances section when the array is empty`)
+  template and its count: the template's name, `Loading name` while the template list is
+  out, `Unknown template` when it failed, and, when the list does not hold the template,
+  `Unknown template` for an admin (whose list holds every one) and `Hidden template` for
+  anyone else, who cannot tell a deleted template from a hidden one; never any part of
+  the id, which is the words' tooltip (issue #2152). With no request the section is
+  absent. \
+  Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`groupDynamicRequests`, `ReservationDetailModal`); `frontend/src/lib/nameLabels.ts` (`templateLabel`) \
+  Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`renders dynamic requests grouped by template with resolved names (issue #473), role %s`, `says Loading name for a dynamic template while the list is out, and Unknown template when it fails (issue #2152)`, `renders no dynamic instances section when the field is absent`, `renders no dynamic instances section when the array is empty`)
 - **DYN-UI-8.** The equipment browser lists dynamic templates in their own collapsible
   section, absent when there are none; dragging one sets the
   `application/herd-dynamic-template` payload `{id, name, icon}`. \

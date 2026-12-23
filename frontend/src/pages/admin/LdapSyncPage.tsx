@@ -21,6 +21,8 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { groupLabel } from "@/lib/nameLabels";
 import type { LdapGroupMapping, LdapSyncRun } from "@/types/ldapSync.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -62,10 +64,6 @@ export function LdapSyncPage() {
 
   const groupsQuery = useGroups();
   const { data: groups } = groupsQuery;
-  const groupName = (id: string) => {
-    const match = groups?.find((g) => g.id === id);
-    return match ? match.name : id.slice(0, 8) + "...";
-  };
 
   // --- Mappings section ---
   const [mappingsSkip, setMappingsSkip] = useState(0);
@@ -207,6 +205,8 @@ export function LdapSyncPage() {
     }
   };
 
+  const deleteGroup = deleteTarget && groupLabel(deleteTarget.herd_group_id, groupsQuery);
+
   return (
     <div className="h-full overflow-y-auto">
       <div className="px-6 xl:px-12 2xl:px-16 py-8">
@@ -302,7 +302,11 @@ export function LdapSyncPage() {
                       <td className="px-4 py-3 font-mono text-xs text-gray-600">{m.group_dn}</td>
                       <td className="px-4 py-3 text-gray-600">{m.directory_name}</td>
                       <td className="px-4 py-3 font-medium text-gray-900">
-                        {groupName(m.herd_group_id)}
+                        <NameOrWords
+                          label={groupLabel(m.herd_group_id, groupsQuery)}
+                          kind="Group"
+                          id={m.herd_group_id}
+                        />
                       </td>
                       <td className="px-4 py-3 text-gray-500">
                         {new Date(m.created_at).toLocaleDateString()}
@@ -512,15 +516,21 @@ export function LdapSyncPage() {
         title="Delete mapping"
         description={
           // The group DN and the HERD group's name are operator text, each in
-          // its own <bdi> (issue #1854).
+          // its own <bdi> (issue #1854). A group without a name to show is not
+          // quoted: `Deleted group` is no group's name (issue #2152).
           <>
             Delete the mapping for &quot;
             {deleteTarget && <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteTarget.group_dn)}</bdi>}
-            &quot;? The HERD group &quot;
-            {deleteTarget && (
-              <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(groupName(deleteTarget.herd_group_id))}</bdi>
-            )}
-            &quot; keeps its current members; it simply stops syncing from the directory.
+            &quot;?{" "}
+            {deleteGroup?.named ? (
+              <>
+                The HERD group &quot;
+                <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deleteGroup.text)}</bdi>&quot;
+              </>
+            ) : (
+              "Its HERD group"
+            )}{" "}
+            keeps its current members; it simply stops syncing from the directory.
           </>
         }
         confirmLabel="Delete"
