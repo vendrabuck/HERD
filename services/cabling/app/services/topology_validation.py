@@ -45,6 +45,8 @@ from app.services.canvas_nodes import (
 )
 from app.services.fork_save_service import (
     ForkPathContext,
+    device_lines,
+    link_identity,
     resolve_canvas_wiring,
     touched_devices_from_specs,
     unwireable_as_invalid_edges,
@@ -315,7 +317,7 @@ async def run_full_topology_validation(
 
 async def validate_fork_wiring(
     canvas: dict | None,
-    wired_edge_ids: set[str],
+    wired_lines: set[tuple],
     member_device_ids: set[uuid.UUID],
     db: AsyncSession,
 ) -> TopologyValidationResponse:
@@ -324,11 +326,13 @@ async def validate_fork_wiring(
 
     The answer is the edge pass over what the fork would still wire: the canvas
     without the devices outside ``member_device_ids`` and the lines that end on them,
-    and of the lines left only those in ``wired_edge_ids``, the ones the fork holds
-    wiring for. A save accepts a line it cannot wire and builds nothing for it
-    (TOPO-FORK-18), so such a line is no reason to refuse a device. No inventory call.
+    and of the lines left only those whose ``link_identity`` is in ``wired_lines``, the
+    ones the fork holds wiring for (``ForkLines.paths``), whatever their edge id. A save
+    accepts a line it cannot wire and builds nothing for it (TOPO-FORK-18), so such a
+    line is no reason to refuse a device. No inventory call.
     """
     canvas = canvas or {}
+    edges = canvas.get("edges") or []
     outside = {
         node_id
         for node_id, device_id in node_to_device_map(canvas).items()
@@ -337,10 +341,9 @@ async def validate_fork_wiring(
     kept = {
         "nodes": [n for n in canvas.get("nodes") or [] if n.get("id") not in outside],
         "edges": [
-            e
-            for e in canvas.get("edges") or []
-            if str(e.get("id")) in wired_edge_ids
-            and not outside & {e.get("source"), e.get("target")}
+            edges[idx]
+            for idx, info in device_lines(canvas)
+            if link_identity(*info[:4]) in wired_lines and member_device_ids.issuperset(info[:2])
         ],
     }
     edge_validation = await validate_canvas_edges(kept, db)

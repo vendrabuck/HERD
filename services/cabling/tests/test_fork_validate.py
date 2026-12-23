@@ -95,11 +95,18 @@ async def _saved_fork(client, canvas: dict) -> uuid.UUID:
         "/internal/forks", json={"reservation_id": str(rid), **members}, headers=HDR
     )
     assert created.status_code == 201, created.text
+    await _save(client, rid, canvas)
+    return rid
+
+
+async def _save(client, rid, canvas: dict) -> dict:
     saved = await client.post(
-        f"/internal/forks/{rid}/save", json={"canvas_data": canvas, **members}, headers=HDR
+        f"/internal/forks/{rid}/save",
+        json={"canvas_data": canvas, "member_device_ids": [A, B, C]},
+        headers=HDR,
     )
     assert saved.status_code == 200, saved.text
-    return rid
+    return saved.json()
 
 
 async def _ask(client, rid, members: list[str], headers=HDR):
@@ -157,6 +164,43 @@ async def test_a_line_the_save_left_unwired_is_not_judged(client):
     async with Session() as db:
         assert (await db.execute(select(ForkConnection.edge_key))).scalars().all() == ["e1"]
     assert (await _ask(client, rid, [A, B, C])).json()["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_line_drawn_again_is_judged_under_its_new_id(client):
+    """Issue #2240: the wire kept its cable, and the line is the same one for wiring."""
+    cable = await _cable(A, B, "eth1")
+    rid = await _saved_fork(client, _canvas([A, B], [("e1", A, B)]))
+    await _save(client, rid, _canvas([A, B], [("e1-redrawn", A, B)]))
+    assert (await _ask(client, rid, [A, B, C])).json()["valid"] is True
+    await _pull(cable)
+    broken = (await _ask(client, rid, [A, B, C])).json()
+    assert [(e["edge_id"], e["reason"]) for e in broken["invalid_edges"]] == [
+        ("e1-redrawn", "no_path")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_line_moved_to_unjoined_ports_is_not_judged_for_the_line_on_its_old_ones(client):
+    """The save wires nothing for the moved line and keeps the cable for the new one."""
+    await _cable(A, B, "eth1")
+    rid = await _saved_fork(client, _canvas([A, B], [("e1", A, B, "eth1")]))
+    saved = await _save(client, rid, _canvas([A, B], [("e1", A, B, "eth9"), ("e2", A, B, "eth1")]))
+    assert [e["edge_id"] for e in saved["constrained_edges_skipped"]] == ["e1"]
+    assert (await _ask(client, rid, [A, B, C])).json()["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_only_this_forks_wires_say_which_lines_are_judged(client):
+    """Two reservations of one topology share its line ids and its ports. The line was
+    wired in one fork and, saved before the cable existed, left unwired in the other."""
+    canvas = _canvas([A, B], [("e1", A, B, "eth1")])
+    unwired = await _saved_fork(client, canvas)
+    cable = await _cable(A, B, "eth1")
+    wired = await _saved_fork(client, canvas)
+    await _pull(cable)
+    assert (await _ask(client, wired, [A, B, C])).json()["valid"] is False
+    assert (await _ask(client, unwired, [A, B, C])).json()["valid"] is True
 
 
 @pytest.mark.asyncio

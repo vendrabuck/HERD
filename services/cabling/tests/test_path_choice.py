@@ -542,8 +542,8 @@ async def test_a_redrawn_edge_keeps_its_trunk_on_every_later_save(client, types)
 
 
 async def test_an_edge_with_no_id_keeps_its_trunk(client, types):
-    """Review probe 2: wires built from an edge with no id carry no edge id; the link
-    still keeps its trunk on every later save."""
+    """Review probe 2: wires built from an edge with no id carry one key made from the
+    line; the link still keeps its trunk on every later save."""
     d1, s1, s2, d2 = (uuid.uuid4() for _ in range(4))
     await _cable(d1, "e0", s1, "p1")
     await _cable(s1, "t5", s2, "t5")
@@ -552,7 +552,8 @@ async def test_an_edge_with_no_id_keeps_its_trunk(client, types):
     del canvas["edges"][0]["id"]
     rid = await _new_fork(client)
     first = await _save(client, rid, canvas)
-    assert {d["edge_key"] for d in first.json()["built"]} == {None}
+    (made,) = {d["edge_key"] for d in first.json()["built"]}
+    assert made.startswith("line:")
     await _cable(s1, "t1", s2, "t1")
     _no_change(await _save(client, rid, canvas))
     _no_change(await _save(client, rid, canvas))
@@ -784,21 +785,28 @@ class _Statements:
 
 
 async def test_fork_reads_leave_the_stored_link_paths_unloaded(client, types):
-    """Review question 2: the fork read, the version read, a version restore, and a
-    canvas PUT that looks at the latest version answer canvases and summaries, so none
-    of their statements selects
-    `fork_versions.link_paths`; a save, which keeps links by them, does (the control
-    that shows the statements are seen)."""
+    """Review question 2: the version read, a version restore, and a canvas PUT that
+    looks at the latest version answer canvases and summaries, so none of their
+    statements selects `fork_versions.link_paths`. The fork read, which names each wire's
+    line by them (TOPO-FORK-27), selects one version's, however many there are, and a
+    save, which keeps links by them, selects them too (the controls that show the
+    statements are seen)."""
     d1, s1, s2, d2, canvas = await _rider_canvas_on_t5()
     rid = await _new_fork(client)
     with _Statements() as saving:
         _ = (await _save(client, rid, canvas)).json()
     assert any("link_paths" in sql for sql in saving)
     assert await _latest_link_paths(rid)
-    with _Statements() as reading:
+    await _save(client, rid, canvas)
+    with _Statements() as fork_read:
         fork = await client.get(f"/internal/forks/{rid}", headers=HDR)
-        assert fork.status_code == 200, fork.text
-        version_id = fork.json()["versions"][0]["id"]
+    assert fork.status_code == 200, fork.text
+    assert len(fork.json()["versions"]) == 3
+    (of_the_latest,) = [sql for sql in fork_read if "link_paths" in sql]
+    assert "WHERE fork_versions.id = ?" in of_the_latest
+    assert "canvas_data" not in of_the_latest
+    version_id = fork.json()["versions"][0]["id"]
+    with _Statements() as reading:
         one = await client.get(f"/internal/forks/{rid}/versions/{version_id}", headers=HDR)
         assert one.status_code == 200, one.text
         restored = await client.post(
@@ -1028,7 +1036,8 @@ STEPS_BOUND = 4.2
 # fails and prints its steps per link. A change that is meant to do more work per link and
 # fails here updates the figure in the same commit and says why; one that does much less
 # work lowers it, or a later slowdown hides in the room it left.
-STEPS_PER_LINK = {"place": 785, "kept": 478, "legacy": 810, "legacy_foreign": 810}
+# Issue #2283 raised all four by about 100: the resolver reads each line's key once.
+STEPS_PER_LINK = {"place": 888, "kept": 581, "legacy": 912, "legacy_foreign": 912}
 STEPS_MARGIN = 1.15
 # Heartbeats of the loop (one per 1 ms sleep) that must land while the choices of 1,000
 # links run, and while the pre-0017 fallback runs on them. 0 means the work ran on the

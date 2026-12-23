@@ -70,11 +70,13 @@ from app.services.canvas_shape import (
 from app.services.fork_save_service import (
     LINKS_UNWIREABLE_MESSAGE,
     PATH_CHOICE_ATTEMPTS,
+    ForkLines,
     RestartPathChoice,
     WireSpec,
     assert_endpoints_are_members,
     gate_l3_intent,
     l3_intent_changed,
+    load_fork_lines,
     load_fork_path_inputs,
     prune_fork_devices,
     resolve_canvas_wiring,
@@ -102,9 +104,9 @@ EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL = (
 )
 
 
-# Only path choice and prune read `fork_versions.link_paths`, which every version
-# stores and which grows with the fork's links; the fork reads here answer canvases
-# and summaries, so they leave it unloaded.
+# `fork_versions.link_paths` grows with the fork's links and every version stores it.
+# Only the latest version's is ever read (path choice, prune, and `_fork_lines`), so
+# the version reads here, which answer canvases and summaries, leave it unloaded.
 _WITHOUT_LINK_PATHS = defer(ForkVersion.link_paths)
 
 
@@ -141,6 +143,23 @@ async def _latest_fork_version(db: AsyncSession, fork: ReservationFork) -> ForkV
         )
         .scalars()
         .first()
+    )
+
+
+async def _fork_lines(
+    db: AsyncSession, latest: ForkVersion | None, rows: list[ForkConnection]
+) -> ForkLines:
+    """The lines ``rows``, a fork's wiring, serve, read from its latest version
+    (TOPO-FORK-27)."""
+    canvas = await _saved_canvas_in_its_place(latest)
+    paths = None
+    if latest is not None:
+        paths = await db.scalar(select(ForkVersion.link_paths).where(ForkVersion.id == latest.id))
+    return await load_fork_lines(
+        canvas,
+        paths,
+        rows,
+        readable=canvas is not None or latest is None or latest.canvas_data is None,
     )
 
 
@@ -560,6 +579,10 @@ async def get_fork_internal(
         .scalars()
         .all()
     )
+    # TOPO-FORK-27: each wire answers the key of the line it serves now, so execution
+    # groups the hops of a fork saved before #2283 as its canvas draws them.
+    lines = await _fork_lines(db, versions[0] if versions else None, connections)
+    keys = lines.key_by_cable()
     # ADR 0014 phase 1 (issue #34): the fork's resolved L3 routing intent, sorted
     # by (device_id, route_key) so the response is deterministic regardless of
     # insertion order.
@@ -594,9 +617,11 @@ async def get_fork_internal(
         created_at=fork.created_at,
         updated_at=fork.updated_at,
         connections=[
-            ForkConnectionResponse.model_validate(c)
-            if visible_device_ids is None
-            else _redact_fork_connection(c, visible_device_ids)
+            (
+                ForkConnectionResponse.model_validate(c)
+                if visible_device_ids is None
+                else _redact_fork_connection(c, visible_device_ids)
+            ).model_copy(update={"edge_key": lines.key_of(c, keys)})
             for c in connections
         ],
         versions=[ForkVersionSummary.model_validate(v) for v in versions],
@@ -978,13 +1003,14 @@ async def validate_fork_internal(
         canvas = await require_readable_canvas(
             latest.canvas_data, kind="fork_version", row_id=latest.id
         )
-    edge_keys = await db.execute(
-        select(ForkConnection.edge_key).where(
-            ForkConnection.fork_id == fork.id, ForkConnection.edge_key.is_not(None)
-        )
+    rows = (
+        (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork.id)))
+        .scalars()
+        .all()
     )
+    lines = await _fork_lines(db, latest, rows)
     return await validate_fork_wiring(
-        canvas, {str(key) for key in edge_keys.scalars()}, set(body.member_device_ids), db
+        canvas, set(lines.paths or {}), set(body.member_device_ids), db
     )
 
 
@@ -1000,12 +1026,13 @@ async def prune_fork_devices_internal(
     The device-set PATCH's REMOVE half (ADR 0009 Decision 6): reservations calls this
     when devices leave an ACTIVE reservation. Unlike the save endpoint this never
     reads the draft canvas as wiring intent: the release is computed from
-    fork_connections plus the last SAVED canvas, the draft is only scrubbed of the
+    fork_connections plus the last SAVED version's lines, the draft is only scrubbed of the
     removed devices (all other draft edits survive un-built), and the appended
     version snapshots the pruned SAVED canvas, never the draft. A pure release builds
     nothing, so no port-claim 409 is possible (issue #462); the only 409 is an
     ARCHIVED fork, whose release the terminal teardown owns. Idempotent: a replay
-    releases nothing and reports changed false with no version appended.
+    releases nothing and reports changed false with no version appended (see
+    ``prune_fork_devices`` for the one prune that appends a version with no release).
 
     Loads the fork row FOR UPDATE (issue #626): this appends a fork_versions row
     through the same commit_fork_with_new_version retry loop as save, so an
