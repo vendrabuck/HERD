@@ -1567,16 +1567,14 @@ async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnecte
     and lands a FAILED row, while the healthy switch's pair is ACTIVE. Manual retries
     then push that row past the tick's attempts cap, so the background tick never
     selects it (the cap is the seam `_wiring_retry.retire_failed_rows_from_the_tick`
-    gives the teardown tests). A fork save removes the broken switch's wire; that save
-    is applied as a carried delta, whose release gate does not admit a FAILED build, so
-    nothing is disconnected yet (checked once the save's version is applied). A
-    delta-less wiring_changed at the next version (the stale-replay test's seam) then
-    makes execution full-reconcile against the fork, which settles the stale build:
-    the reconcile parks it at its own step on its switch (after the healthy switch, or
-    before it) and disconnects it. So the broken switch sees exactly one
-    disconnect_ports run, a SUCCESS (the stateless mock acknowledges a disconnect of a
-    pair it never connected), once the runs stop changing; the row leaves FAILED; and
-    the healthy switch's pair is not disconnected.
+    gives the teardown tests). A fork save removes the broken switch's wire, and the
+    save's own reconcile settles the stale build (issue #2283: it compares the fork with
+    the ledger at every version): it parks the row at its own step on its switch (after
+    the healthy switch, or before it) and disconnects it. A delta-less wiring_changed at
+    the next version (the stale-replay test's seam) then finds nothing left to do. So the
+    broken switch sees exactly one disconnect_ports run, a SUCCESS (the stateless mock
+    acknowledges a disconnect of a pair it never connected), once the runs stop
+    changing; the row leaves FAILED; and the healthy switch's pair is not disconnected.
 
     What this cannot show: the tick racing the reconcile's removal (the double drive
     #1823 fixed). With the row past the cap the tick is kept off it on purpose, and the
@@ -1633,8 +1631,7 @@ async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnecte
         retired = await retire_failed_rows_from_the_tick(admin_client, reservation_id)
         assert retired is not None, "the failed build never reached the tick's cap"
 
-        # Remove the broken switch's wire; keep the healthy one. The save's carried
-        # delta drives nothing for the FAILED build.
+        # Remove the broken switch's wire; keep the healthy one.
         only_ok = _canvas_edges([(dut_a["id"], dut_b["id"])])
         saved = await admin_client.post(
             f"/reservations/{reservation_id}/fork/save", json={"canvas_data": only_ok}
@@ -1645,11 +1642,15 @@ async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnecte
             admin_client, reservation_id, save_version, timeout=60.0
         ), "execution never applied the removing save"
         assert (
-            await _switch_runs(admin_client, reservation_id, sw_broken["id"], "disconnect_ports")
-            == []
-        ), "the carried delta must leave the failed build to the full reconcile"
+            len(
+                await _switch_runs(
+                    admin_client, reservation_id, sw_broken["id"], "disconnect_ports"
+                )
+            )
+            == 1
+        ), "the save that dropped the wire must settle its failed build"
 
-        # A delta-less event at the next version: execution full-reconciles.
+        # A delta-less event at the next version: another reconcile of the same fork.
         payload = {
             "event": "reservation.wiring_changed",
             "reservation_id": reservation_id,

@@ -171,7 +171,8 @@ BOOL)` row:
 1. `fork_version <= last_applied_fork_version`: stale or duplicate delivery; ack as a
    no-op. JetStream does not order redelivered or NAK'd messages, so the consumer,
    not the broker, enforces monotonicity.
-2. `fork_version == last_applied_fork_version + 1` AND the event carries a delta:
+2. (Superseded by the 2026-12-23 amendment, issue #2283: such an event takes case 3.)
+   `fork_version == last_applied_fork_version + 1` AND the event carries a delta:
    the contiguous normal case (each save appends exactly one `fork_versions` row and
    stages exactly one event, so versions are contiguous absent loss). Apply the
    carried `released`/`built` delta.
@@ -355,3 +356,46 @@ Decision 1 and designed separately.
 5. L2 and L3 stay device-set-driven in phase 1 (Decision 1), so a fork edit changing
    only L2/L3 intent is not applied to hardware until P3b phase 2. Call it out in the
    release notes so operators know the phase-1 boundary.
+
+
+## Amendment: the L1 pass reconciles the intended set on every event (2026-12-23, issue #2283)
+
+Decision 4 had the consumer apply the carried `released` and `built` hops when an event's
+version was exactly one above the last applied, and read the fork's full intended set only
+on a gap or a heal. That is wrong for a line one of whose ends moved. A line through a
+matrix switch is stored as one row per cable, and the switch is told a pair of ports, which
+takes both cables. A save that deletes the line from A to B and draws one from A to C keeps
+A's cable, so `released` holds B's cable alone and `built` holds C's alone; neither is a
+pair, and the switch was never told. The wiring status went on showing A to B, since the
+ledger had not changed.
+
+- **Decided.** Every event that is neither stale nor for a frozen reservation takes the
+  path of case 3: read the intended set, release the ledger's pairs that are not in it,
+  build its pairs that are not live. Cases 2 and 3 are one. ADR 0009 had already made this
+  choice for L2 and L3, for the same reason, so the set was read on every event anyway and
+  no request is added.
+- **What the event still says.** `released` and `built` stay in the payload as the record
+  of what the save changed. The consumer does not read them.
+- **What follows.** A pair whose build failed and is still wanted is tried again on the next
+  save of any kind, and a failed build that is no longer wanted is settled by it; both
+  waited for a gap or a heal before. A hop whose device is gone is no longer parked for
+  release: the ledger names the pair, and the switch is asked to disconnect it.
+- **What is given up.** The original decision limited a save to the connections it changed.
+  That is given up. Any new version may now disconnect or connect any pair of the
+  reservation, so the fork read must be right: an answer that is not cabling's own defers
+  the pass. A pair whose build failed is tried again by every save, three driver attempts
+  each time, also with the retry channel off.
+- **What bounds it.** The pass honors the retry cap: a failed pair the fork still asks for,
+  whose attempts reached `WIRING_RETRY_MAX_ATTEMPTS`, is left to a manual retry, since the
+  save did not change it. A row with a pinned reason is still built, because a save is its
+  recovery. The pass takes no claim through the retry channels' ledger, but it holds the row
+  of a pair it connects, and it leaves a pair a retry pass is driving to that pass; when
+  that drive goes the other way the version is not stamped and the event is applied again
+  (issue #1481 lists the windows this closes on L1; L2 and L3 are as they were). Every L1
+  release goes through one check of the port's other rows (WIRE-LEDGER-16).
+- **The other half, in cabling.** The hops are paired by the line they serve, and a save
+  used to leave the old line's id on the cables it kept. Cabling now answers each row under
+  its line's present key (ADR 0006, amendment of the same date).
+
+**Rules.** `docs/specs/provisioning-and-wiring.md` WIRE-ORDER-4, WIRE-ORDER-5, WIRE-ORDER-6,
+WIRE-ORDER-8, WIRE-PAIR-1, WIRE-PAIR-6, WIRE-CLAIM-11, WIRE-STALE-5, and WIRE-LEDGER-16.
