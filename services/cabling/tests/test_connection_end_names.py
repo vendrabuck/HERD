@@ -300,7 +300,9 @@ async def test_a_name_read_that_hangs_is_given_up_at_the_deadline(inventory, as_
     await _cable(dut, "eth0", inventory.device("core-sw"), "p1")
     monkeypatch.setattr(device_types, "DEVICE_NAMES_DEADLINE_SECONDS", 0.01)
     monkeypatch.setattr(device_types, "_read_batch", never)
-    (item,) = (await _list(as_role("user")))["items"]
+    # The outer bound only turns a missing deadline into a failure instead of a hang.
+    answer = await asyncio.wait_for(_list(as_role("user")), 30)
+    (item,) = answer["items"]
     assert item["device_b_name"] is None
 
 
