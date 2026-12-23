@@ -174,7 +174,7 @@ the configured categories and not the value you sent (it quoted the value before
 #1459). Other such strings can name a resource, such as a device that is not available.
 The facade relays the `detail` of an error and nothing beside it: the ids and free
 times that reservations answers next to some refusals (`conflicts` on a window conflict,
-`missing_device_ids`) are not part of a v1 answer.
+`missing_device_ids`, `unreachable_edges`) are not part of a v1 answer.
 
 ### POST /api/v1/reservations
 
@@ -439,7 +439,7 @@ An unknown event type in `event_types` is rejected at registration.
 
 `reservation.created` is sent when a reservation becomes `ACTIVE`, not when it is
 booked: a scheduled reservation sends it at its start, and one cancelled before then
-sends `reservation.cancelled` alone. `reservation.completed` is sent for an early
+sends `reservation.cancelled` and never `reservation.created`. `reservation.completed` is sent for an early
 release and for the scheduled end alike.
 
 ### Delivery payload
@@ -512,8 +512,9 @@ fields of `reservation.failed`. `reservation.updated` carries `reservation_id`,
 `user_id`, `device_ids` (the set after the edit), `added_device_ids`,
 `removed_device_ids`, `end_time_changed`, and `end_time`, which is `null` unless the
 edit changed it; it has no `topology_id` or `topology_type`. `reservation.expiring_soon`
-carries `reservation_id`, `user_id`, `device_ids`, and `end_time`. In every event
-`user_id` is the reservation's owner, also when an admin made the change. Every
+carries `reservation_id`, `user_id`, `device_ids`, and `end_time`. In every
+`reservation.*` event `user_id` is the reservation's owner, also when an admin made the
+change; `device.health_transition` names no user. Every
 `reservation.*` lifecycle event additionally carries `purpose_category` (issue
 #646 phase 1): the reservation's lab purpose classification at the moment the
 event was staged, or `null` when unclassified. There is no dedicated event for
@@ -577,7 +578,7 @@ def receive():
   retried with exponential backoff, up to `WEBHOOK_DELIVERY_ATTEMPTS` attempts in all (4
   by default), each bounded by `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` (10 by default). The
   waits between attempts are 0.5, 1, and 2 seconds at the default, so a receiver that
-  is down for longer than that misses the event. Redirects are not
+  refuses connections for longer than about 4 seconds misses the event. Redirects are not
   followed: a `3xx` answer counts as a failed attempt, so register the final URL.
 - Dead-lettered on exhaustion. When the retries are exhausted, HERD records a
   ledger row with status `dead`. A failing endpoint never blocks delivery to

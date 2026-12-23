@@ -160,6 +160,7 @@ total:
 | `purpose_category` | One configured category, or `none` for reservations with no category. | 422 for a category not in the configured list, including one since removed from it |
 | `starts_after`, `starts_before` | `start_time` at or after, or strictly before, a timezone-aware ISO 8601 instant. | 422, including a timestamp with no offset |
 | `ends_after`, `ends_before` | The same bounds on `end_time`. | 422 |
+| `id` | Only the reservations with exactly these ids; repeat the parameter for several, at most 100 (issue #2164). | 422 for more than 100, or for an id that is not a UUID |
 
 The bounds are half-open, so for one instant `now` the page's three periods partition
 the rows: Upcoming is `starts_after=now`, Current is `starts_before=now&ends_after=now`,
@@ -254,11 +255,11 @@ covers topology, reservation, and secret resources.
 
 The **Grants** page (Administration) lists, creates, and deletes grants, and names the device, topology, reservation, or secret each one is about.
 
-What a grant changes today: a device `manage` grant lets the group run `configure` on the device, save its configuration versions, and apply or schedule them; a secret grant opens the secret's metadata (`view`), or its value (`manage`); creating, replacing, and deleting a secret stays with admins. A device grant does not make the device visible; that is what device groups do. HERD stores topology and reservation grants and answers `/check` for them, but no service asks, so they open nothing.
+What a grant changes today: a device `manage` grant lets the group run `configure` on the device, save its configuration versions, and apply or schedule them; a secret grant opens the secret's metadata (`view`), or its value (`manage`); creating, replacing, and deleting a secret stays with admins. A device grant does not make the device visible; that is what device groups do. HERD stores topology grants, reservation grants, and device `view` grants and answers `/check` for them, but no service asks, so they open nothing.
 
 In practice you rarely need manual ACL grants for daily use. Without any grant, every signed-in user can open and clone every topology, and only its creator and admins can change or delete it; a reservation is open to its owner and admins, and shows on the calendar to anyone who can see all of its devices.
 
-When the auth service does not answer, the ACL service answers a check with 503 `Could not read the user's groups, so the permission was not checked. Retry the request.`, and HERD treats that as no grant.
+When the auth service does not answer, the ACL service answers a check with 503 `Could not read the user's groups, so the permission was not checked. Retry the request.`, and HERD treats that as no grant. A scheduled configuration apply is the exception: it waits and asks again (see below).
 
 ## Device configuration versions and applies
 
@@ -266,7 +267,7 @@ Every device page ends with **Configuration history** and **Scheduled applies**;
 
 - A config apply needs a `Management` driver; for any other the apply and the schedule are refused with 409 `driver_cannot_configure`, and the versions store intent only.
 - `APPLY_JOB_MAX_HORIZON_DAYS` (30) is how far ahead an apply may be scheduled, `APPLY_SCHEDULER_INTERVAL_SECONDS` (30) how often due jobs are looked for, and `APPLY_JOB_CHECK_RETRY_SECONDS` (600) how long a job whose checks get no answer from acl, auth, or reservations stays `pending` before it ends `skipped` with `could not check in time whether the creator is authorized for this device` or `could not check in time whether the reservation is active`.
-- A job ends `skipped` with `creator no longer authorized for this device` when its creator lost the right in the meantime, for example because their reservation ended. A job made by the AI assistant is tied to its reservation too, and ends `skipped` with `reservation not currently active` once that is over.
+- A job ends `skipped` with `creator no longer authorized for this device` when its creator lost the right in the meantime, for example because their reservation ended. The admin role does not count at that check: a job an admin scheduled fires only while that admin is in a group with a `manage` grant on the device or owns an active reservation that holds it, and otherwise ends `skipped` with the same reason. An immediate **Apply** needs neither from an admin. A job made by the AI assistant is tied to its reservation too, and ends `skipped` with `reservation not currently active` once that is over.
 - The version marked **Current** is the last one HERD pushed with success. A change made on the device itself does not show there.
 
 ## API tokens and webhooks
@@ -336,7 +337,7 @@ What admins typically check:
 
 See [OPERATIONS.md](OPERATIONS.md#backup-and-restore). In short, preserve:
 
-- Postgres volumes (one per service schema).
+- The `postgres-data` Docker volume: the one PostgreSQL database, which holds every service's schema.
 - The `herd-config` Docker volume (has `config.json` and password hash).
 - `driver-storage` volume (or MinIO bucket) for uploaded driver packages.
 

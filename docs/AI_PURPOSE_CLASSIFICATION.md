@@ -27,8 +27,8 @@ there is only a candidate topology and/or a device/dynamic-template
 selection. While the feature is on, the modal makes this call by itself, without a
 click: about 0.7 seconds after the last change, once the purpose text is 12 characters
 or longer or a topology is selected, and again after each later change. So the text of
-an unfinished purpose, and the names of the selected devices, reach the provider before
-the reservation is created and also when it never is. Body:
+an unfinished purpose, and the names and templates of the selected devices, reach the
+provider before the reservation is created and also when it never is. Body:
 
 ```json
 {
@@ -347,9 +347,11 @@ next sweep after the TTL. Classify now still works on such a row, without the
 transcript once it is gone, and the admin backfill resets its attempts, which
 makes it pending again.
 
-HERD puts no credential, secret value, or device configuration into the prompt of
-either pass (text a person typed, a purpose, a description, or a chat message, is sent
-as it was typed): `field_data` is never forwarded,
+HERD reads no credential, secret value, or device configuration for the prompt of
+either pass. Text is sent as it was written: a purpose, a description, and, while
+`AI_PURPOSE_INCLUDE_TRANSCRIPTS` is on, your chat messages and the assistant's replies,
+which can quote the configurations and run output its tools read. `field_data` is never
+forwarded,
 config versions contribute only their free-text `description` label (never
 their `config` JSON), and the transcript extraction keeps only `TextBlock`
 content from `USER`/`ASSISTANT` turns, skipping `TOOL`-role echoes and

@@ -111,7 +111,7 @@ Web fetching, when an operator turns it on, is bounded on every axis:
 - at most 3 redirects are followed, each re-checked against both the allowlist
   and the address rules, which is why redirects are followed by hand rather
   than delegated to the HTTP client;
-- the response must declare `text/html`, `text/plain`, or `text/markdown`, and
+- the response must declare `text/html`, `text/plain`, `text/markdown`, or `text/x-markdown`, and
   the body is read to at most `AI_DOCS_WEB_MAX_BYTES` (default 524288) and
   then cut;
 - the request carries no HERD credentials and no caller JWT, only a fixed
@@ -212,7 +212,7 @@ The conversation is persisted after the stream completes, so a `conversation_id`
 
 ## Privacy and safety
 
-- The conversation is **stored** in the ai-orchestrator's database schema: the seed, your questions, the assistant's replies, the arguments of every tool call, and the tool results as the model received them. HERD has no route that lists, shows, or deletes a conversation, not for you and not for an admin; it is deleted when it has been idle longer than `ASSISTANT_CONVERSATION_TTL_HOURS` (default 24), at the sweeper's next pass (`ASSISTANT_SWEEPER_INTERVAL_SECONDS`, default 3600). While purpose classification reads transcripts (`AI_PURPOSE_CLASSIFICATION_ENABLED` and `AI_PURPOSE_INCLUDE_TRANSCRIPTS` both on), an idle conversation is kept longer: for as long as its reservation is live or waits for its classification. A turn that ends in an error status is not stored, and the oldest turns are deleted earlier when a conversation passes the limits below.
+- The conversation is **stored** in the ai-orchestrator's database schema: the seed, your questions, the assistant's replies, the arguments of every tool call, and the tool results as the model received them. HERD has no route that lists, shows, or deletes a conversation, not for you and not for an admin; it is deleted when it has been idle longer than `ASSISTANT_CONVERSATION_TTL_HOURS` (default 24), at the sweeper's next pass (`ASSISTANT_SWEEPER_INTERVAL_SECONDS`, default 3600). While purpose classification reads transcripts (`AI_PURPOSE_CLASSIFICATION_ENABLED` and `AI_PURPOSE_INCLUDE_TRANSCRIPTS` both on), an idle conversation is kept longer: for as long as its reservation is live or waits for its classification, or while HERD cannot read whether that is so. A turn that ends in an error status is not stored, and the oldest turns are deleted earlier when a conversation passes the limits below.
 - Each question sends the provider the conversation so far: the system prompt, the seed, the earlier questions, replies, and tool results that are still stored, and the new question.
 - The question text is **not** logged. The per-request structured log entry records reservation id, model, token counts, stop reason, question length, `tool_iterations`, and `tool_call_count`, never the question content itself.
 - Per-tool-result bodies and tool arguments are **not** logged. The log holds how many tools a turn called, and names a tool only in a warning, such as the one for a failed call; the short argument summaries go to your browser in the answer, not to the log.

@@ -162,7 +162,7 @@ Before creating the reservation, the orchestrator calls cabling's own `POST /top
 
 ## What is sent, stored, and logged
 
-**Sent to the provider**, on every model request of a generation: your prompt, the text extracted from your files, and for each device template you can see its name, its vendor and model when they are known, and how many of its devices are available, with the start and end of your window. A re-prompt adds the reason the last proposal was refused, which names templates and roles. Device names, device ids, ports, cables, stored field values, and device configurations are not sent.
+**Sent to the provider**, on every model request of a generation: your prompt, the names of your files and the text extracted from them, and for each device template you can see its name, its vendor and model when they are known, and how many of its devices are available, with the start and end of your window. A re-prompt adds the reason the last proposal was refused, which names templates and roles. Device names, device ids, ports, cables, stored field values, and device configurations are not sent.
 
 **Stored**: HERD does not keep the prompt, the files, or the proposal. What a commit creates is kept like any other topology and reservation: the canvas, with the elements' labels and attributes, the reservation's purpose, and, when you apply configs, an execution run per device with its arguments masked as every run's are. While `AI_DAILY_TOKEN_QUOTA` is above 0, HERD also adds the request's token counts to your total for the UTC day; at 0, the default, it writes no usage rows.
 

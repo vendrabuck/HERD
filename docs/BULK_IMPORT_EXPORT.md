@@ -123,7 +123,7 @@ Every import returns a `BulkImportReport`:
   explains why. A reject never aborts the batch; every other row is still
   processed. The one thing that stops a topology import partway is a HERD service it
   needs for a row not answering: the request then answers 503 with no report, and the
-  rows before that one stay written, so run the import again.
+  rows before that one stay written (a dry run writes none), so run the import again.
   Import is per-row transactional: a rejected row is rolled back and
   leaves no partial write. In a JSON import, an item that is not an object is
   rejected with `row is not an object`, and one whose `name` is not a string with
