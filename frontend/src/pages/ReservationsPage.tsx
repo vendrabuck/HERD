@@ -72,6 +72,7 @@ import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
+import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import type {
   Reservation,
   ReservationSortField,
@@ -442,6 +443,10 @@ export function ReservationsPage() {
     setSkip(0);
     setPeriodNow(new Date().toISOString());
   };
+  useRestartOnLatePreferences(
+    JSON.stringify([debouncedSearch, status, rawCategory, period, explicitSort]),
+    restartView,
+  );
 
   // A saved category is checked against the server's current list, by the rule
   // InventoryPage uses for its template (issue #2226): the category to send and
@@ -518,7 +523,9 @@ export function ReservationsPage() {
     setUserCategory("");
     setUserPeriod("");
     restartView();
-    persistFilters({ ...EMPTY_RESERVATION_FILTER });
+    // Every field is the person's choice, also over preferences not read yet.
+    latestRef.current = { ...EMPTY_RESERVATION_FILTER };
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), true);
   };
 
   const filters = reservationListFilters(

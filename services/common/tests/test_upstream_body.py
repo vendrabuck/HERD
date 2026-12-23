@@ -13,6 +13,7 @@ import httpx
 import pytest
 from herd_common import upstream_body
 from herd_common.upstream_body import (
+    LIST_REPEATED,
     LIST_UNENDED,
     LIST_WALK_MAX_PAGES,
     NOT_JSON,
@@ -25,7 +26,10 @@ from herd_common.upstream_body import (
     is_uuid_text,
     list_walk_pages,
     read_json_body,
+    read_relayed_body,
 )
+
+from tests.test_json_depth import _arrays, _objects
 
 MARKER = "upstream-body-marker"
 # Far past every interpreter's recursion limit: the depth at which `json` raises
@@ -95,10 +99,18 @@ def test_a_parsed_body_is_returned_or_wrong_type_by_expect(value_name, expect_na
     _assert_carries_nothing(caught.value)
 
 
-def test_the_reasons_are_the_five_fixed_codes_and_no_other_is_accepted():
-    assert REASONS == {NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED}
+def test_the_reasons_are_the_six_fixed_codes_and_no_other_is_accepted():
+    assert REASONS == {
+        NOT_JSON,
+        TOO_DEEP,
+        WRONG_TYPE,
+        WRONG_FIELD,
+        LIST_UNENDED,
+        LIST_REPEATED,
+    }
     assert UpstreamBodyUnusable(WRONG_FIELD).reason == WRONG_FIELD
     assert str(UpstreamBodyUnusable(LIST_UNENDED)) == "upstream body unusable: list_unended"
+    assert str(UpstreamBodyUnusable(LIST_REPEATED)) == "upstream body unusable: list_repeated"
     with pytest.raises(ValueError):
         UpstreamBodyUnusable(MARKER)
 
@@ -209,6 +221,40 @@ def test_the_walk_reads_the_bound_when_it_starts(monkeypatch):
     the one place every walk's bound is set; a copy taken at import would not move."""
     monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
     assert list(list_walk_pages()) == [0, 1, 2]
+
+
+# --- read_relayed_body: a body a route answers its own caller with (issue #2033) ---
+
+
+@pytest.mark.parametrize("nested", [_objects, _arrays], ids=["objects", "arrays"])
+@pytest.mark.parametrize("bound", [None, 1, 5, 65])
+def test_a_relayed_body_is_returned_at_its_bound_and_too_deep_one_level_past(nested, bound):
+    """Both sides of the bound, the default (63) and a relay's own: at it the value is
+    returned as sent, one level deeper is `too_deep`."""
+    kwargs = {} if bound is None else {"max_depth": bound}
+    at = 63 if bound is None else bound
+    honest = nested(at)
+    assert read_relayed_body(_response(json.dumps(honest).encode()), **kwargs) == honest
+    with pytest.raises(UpstreamBodyUnusable) as caught:
+        read_relayed_body(_response(json.dumps(nested(at + 1)).encode()), **kwargs)
+    assert caught.value.reason == TOO_DEEP
+    _assert_carries_nothing(caught.value)
+
+
+@pytest.mark.parametrize(("body", "reason"), UNPARSEABLE.values(), ids=UNPARSEABLE.keys())
+def test_a_relayed_body_the_decoder_refuses_keeps_its_reason(body, reason):
+    with pytest.raises(UpstreamBodyUnusable) as caught:
+        read_relayed_body(_response(body))
+    assert caught.value.reason == reason
+    _assert_carries_nothing(caught.value)
+
+
+def test_a_relayed_body_takes_any_json_type_unless_told_which():
+    for value in PARSED.values():
+        assert read_relayed_body(_response(json.dumps(value).encode())) == value
+    with pytest.raises(UpstreamBodyUnusable) as caught:
+        read_relayed_body(_response(b"[]"), expect=dict)
+    assert caught.value.reason == WRONG_TYPE
 
 
 @pytest.mark.parametrize(

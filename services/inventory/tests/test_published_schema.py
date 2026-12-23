@@ -310,9 +310,21 @@ async def test_a_schema_past_a_bound_is_refused_once_where_it_is_received(
     ]
 
 
+AT_THE_BOUNDS = {
+    "objects": {"type": "object", "x-objects": [{} for _ in range(199)]},
+    # 200 objects; the booleans and lists in `default` are data and add nothing.
+    "objects-with-data-named-after-keywords": {
+        "type": "object",
+        "default": {"not": True, "allOf": [True, False], "properties": {"a": True, "b": []}},
+        "x-objects": [{} for _ in range(197)],
+    },
+}
+
+
 @pytest.mark.asyncio
-async def test_a_schema_at_the_bounds_is_received_whole(monkeypatch):
-    schema = {"type": "object", "x-objects": [{} for _ in range(199)]}
+@pytest.mark.parametrize("bound", list(AT_THE_BOUNDS))
+async def test_a_schema_at_the_bounds_is_received_whole(monkeypatch, bound):
+    schema = AT_THE_BOUNDS[bound]
     driver = _make_driver()
 
     def handler(request: httpx.Request) -> httpx.Response:

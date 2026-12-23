@@ -519,8 +519,10 @@ def test_report_to_csv_device_section():
     report = _report_fixture()
     csv_text = report_to_csv(report, "device")
     lines = csv_text.strip().splitlines()
-    assert lines[0] == "device_id,hours,reservation_count,transit_reservations,transit_hours"
-    assert lines[1].endswith(",5.0000,2,0,0.0000")
+    assert lines[0] == (
+        "device_id,hours,reservation_count,transit_reservations,transit_hours,device_name"
+    )
+    assert lines[1].endswith(",5.0000,2,0,0.0000,")
 
 
 def test_report_to_csv_purpose_section():
@@ -535,8 +537,8 @@ def test_report_to_csv_user_purpose_section():
     report = _report_fixture()
     csv_text = report_to_csv(report, "user_purpose")
     lines = csv_text.strip().splitlines()
-    assert lines[0] == "user_id,purpose_category,reservations,device_hours"
-    assert lines[1].endswith(",qa_regression,2,5.0000")
+    assert lines[0] == "user_id,purpose_category,reservations,device_hours,owner_name"
+    assert lines[1].endswith(",qa_regression,2,5.0000,")
 
 
 def test_report_to_csv_device_purpose_section():
@@ -545,9 +547,9 @@ def test_report_to_csv_device_purpose_section():
     lines = csv_text.strip().splitlines()
     assert lines[0] == (
         "device_id,purpose_category,reservations,device_hours,"
-        "transit_reservations,transit_device_hours"
+        "transit_reservations,transit_device_hours,device_name"
     )
-    assert lines[1].endswith(",qa_regression,2,5.0000,0,0.0000")
+    assert lines[1].endswith(",qa_regression,2,5.0000,0,0.0000,")
 
 
 def test_report_to_csv_device_section_carries_transit_columns():
@@ -571,8 +573,10 @@ def test_report_to_csv_device_section_carries_transit_columns():
     )
     csv_text = report_to_csv(report, "device")
     lines = csv_text.strip().splitlines()
-    assert lines[0] == "device_id,hours,reservation_count,transit_reservations,transit_hours"
-    assert lines[1] == f"{did},8.0000,3,1,3.0000"
+    assert lines[0] == (
+        "device_id,hours,reservation_count,transit_reservations,transit_hours,device_name"
+    )
+    assert lines[1] == f"{did},8.0000,3,1,3.0000,"
 
 
 def test_report_to_csv_device_purpose_section_carries_transit_columns():
@@ -599,9 +603,9 @@ def test_report_to_csv_device_purpose_section_carries_transit_columns():
     lines = csv_text.strip().splitlines()
     assert lines[0] == (
         "device_id,purpose_category,reservations,device_hours,"
-        "transit_reservations,transit_device_hours"
+        "transit_reservations,transit_device_hours,device_name"
     )
-    assert lines[1] == f"{did},training,3,8.0000,1,3.0000"
+    assert lines[1] == f"{did},training,3,8.0000,1,3.0000,"
 
 
 def test_report_to_csv_purpose_suggested_section():

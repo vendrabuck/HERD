@@ -2258,6 +2258,17 @@ routes. The calendar answers it as null on every reservation the caller does not
 unless the caller is an admin or superadmin. It names only ports on the reservation's
 own devices. Only the owner is notified of a refusal (RES-FORK-23), through their own
 notifications.
+A reservation's `device_names` (the name each device had when it joined, issue #2150,
+RES-VIEW-10) is read by the reservation's owner and by admins and superadmins, and only
+once the reservation is `COMPLETED`, `CANCELLED`, or `FAILED`: in any other status every
+route answers it empty, to them too. The owner reads it on the detail, their own list, the
+calendar, and the answers of `PUT /{reservation_id}/release` and
+`PATCH /{reservation_id}/purpose-category`. An admin reads another user's on
+`GET /?all=true`, the calendar, those two answers, and the purpose review's accept and
+dismiss routes.
+The calendar answers it empty to anyone else, on every reservation they do not own. The
+utilization report, which only admins may read, names its devices from the same names
+(OPS-REPORT-25). The `/api/v1` facade carries none.
 
 The `/api/v1/reservations` routes (the integration service's versioned facade) take any
 valid JWT and forward it to the reservations service, so every ownership, visibility,

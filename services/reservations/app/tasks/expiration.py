@@ -44,6 +44,7 @@ from app.services.reservation_service import (
     _update_device_statuses,
     clear_fork_membership_refused,
     is_fork_membership_refused,
+    name_live_instance_devices,
     prune_fork_membership_refused,
     release_devices_not_held_by_others,
     stage_wiring_changed,
@@ -1241,6 +1242,7 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
     prune) behind it.
     """
     logger.info("Expiration loop started, interval=%ds", interval_seconds)
+    names_after: tuple[uuid.UUID, uuid.UUID] | None = None
     while True:
         try:
             await _run_expiration_cycle()
@@ -1267,6 +1269,14 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
         except Exception as exc:
             logger.error(
                 "Pending fork-prune reconcile cycle failed (%s)",
+                failure_label(exc),
+                exc_info=traceback_for(exc),
+            )
+        try:
+            names_after = await name_live_instance_devices(names_after)
+        except Exception as exc:
+            logger.error(
+                "Instance device name cycle failed (%s)",
                 failure_label(exc),
                 exc_info=traceback_for(exc),
             )

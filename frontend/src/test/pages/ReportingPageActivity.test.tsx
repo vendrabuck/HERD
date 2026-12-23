@@ -222,3 +222,65 @@ describe("the Reporting page's activity section (OPS-REPORT-16)", () => {
     expect(region.textContent).not.toMatch(/idle|inactive|unused|wasted/i);
   });
 });
+
+// Issue #2150 (OPS-REPORT-25): every device row reads by inventory's name, else by
+// the one the server put on the row (the name its reservations kept), else by words.
+describe("the report's device rows, never by an id", () => {
+  const GONE = "99999999-0000-4000-8000-000000000001";
+  const NAMELESS = "88888888-0000-4000-8000-000000000002";
+  const names = { "dev-1": "fw-before-rename", [GONE]: "vm-1", [NAMELESS]: "" };
+
+  beforeEach(() => {
+    const rows = Object.entries(names).map(([device_id, device_name]) => ({
+      device_id,
+      device_name,
+      reservation_count: 1,
+      reservations: 1,
+      hours: 1,
+      device_hours: 1,
+      purpose_category: "training",
+    }));
+    report = {
+      ...BASE_REPORT,
+      by_device: rows,
+      by_purpose: [],
+      by_user_purpose: [],
+      by_device_purpose: rows,
+      activity: {
+        ...REPORT.activity!,
+        by_device: Object.entries(names).map(([id, name]) => activityRow(id, name, [1, 1, 0, 0])),
+      },
+    };
+  });
+
+  /** The first cell of every row naming one of the three devices, table by table. */
+  function deviceCells(): string[][] {
+    return screen
+      .getAllByRole("table")
+      .map((table) =>
+        [...table.querySelectorAll("tbody tr td:first-child")].map(
+          (cell) => cell.querySelector("span")?.textContent ?? "",
+        ),
+      )
+      .filter((cells) => cells.some((text) => text !== ""));
+  }
+
+  it("names them in the by-device, purpose, and activity tables", async () => {
+    renderPage();
+    const want = ["fw-edge-01", "vm-1", "Unknown device"];
+    await waitFor(() => expect(deviceCells()).toEqual([want, want, want]));
+    for (const id of [GONE, NAMELESS]) {
+      expect(document.body.textContent).not.toContain(id.slice(0, 8));
+    }
+    expect(screen.getAllByTitle(`Device id ${NAMELESS}`)).toHaveLength(3);
+  });
+
+  it("keeps the server's names when the page's own read of inventory fails", async () => {
+    server.use(
+      http.post("/api/inventory/devices/batch", () => HttpResponse.json({}, { status: 503 })),
+    );
+    renderPage();
+    const want = ["fw-before-rename", "vm-1", "Unknown device"];
+    await waitFor(() => expect(deviceCells()).toEqual([want, want, want]));
+  });
+});

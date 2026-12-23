@@ -907,6 +907,23 @@ async def test_the_walk_stops_at_the_total_when_it_is_a_multiple_of_the_page():
     assert upstream.requests == ["/internal/forks"] * 2
 
 
+@pytest.mark.parametrize("total", [2000, None], ids=["total-of-two-pages", "no-total"])
+async def test_a_listing_that_repeats_its_first_page_is_no_answer(total):
+    """Issue #2021: a cabling that ignores `skip` and answers its first page again used to
+    end the walk by `total`, with the second page's lagging reservations never seen. The
+    sweep now does nothing that tick, as for any listing it cannot use."""
+    rids = [uuid.uuid4() for _ in range(1000)]
+    await _seed_states(*((rid, 1, False) for rid in rids))
+    body = {"forks": [_entry(rid, 3) for rid in rids]}
+    if total is not None:
+        body["total"] = total
+    upstream, recorder, sessions = _Upstream([], listing_body=body), _Recorder(), _Sessions()
+    stats = await _sweep(upstream, recorder, LagSweepMemory(), _Clock(), sessions=sessions)
+    assert (stats["listing_unavailable"], recorder.calls) == (True, [])
+    assert upstream.requests == ["/internal/forks"] * 2
+    assert sessions.opened == 0
+
+
 async def test_many_lagging_reservations_cost_at_most_five_reconciles_a_tick():
     rids = [uuid.uuid4() for _ in range(1500)]
     await _seed_states(*((rid, 2 if i % 10 else 1, False) for i, rid in enumerate(rids)))
