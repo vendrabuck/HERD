@@ -71,13 +71,13 @@ describe("LiveEditBar", () => {
   });
 
   it("disables commit and says why, with no word on the draft, after a restore no answer settled (issue #2241)", () => {
-    const { onCommit } = makeBar({ isRestoreUnsettled: true, autosaveStatus: "idle" });
+    const { onCommit } = makeBar({ unsettledRestore: 3, autosaveStatus: "idle" });
     const commit = screen.getByRole("button", { name: "Commit to reservation" });
     expect(commit).toBeDisabled();
     fireEvent.click(commit);
     expect(onCommit).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "The restored version may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore the version again.",
+      "v3 may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore v3 again.",
     );
     expect(screen.queryByText("Draft up to date")).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();

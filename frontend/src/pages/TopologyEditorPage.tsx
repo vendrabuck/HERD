@@ -36,7 +36,8 @@ import {
   readReservationDeviceIds,
   useReservation,
   useUpdateReservation,
-  useReservationFork,
+  trackForkWrite,
+  useReservationForkToEdit,
   useSaveReservationFork,
   forkConflictDetail,
   forkDeviceNotMemberDetail,
@@ -64,7 +65,7 @@ import {
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
-import { HELD_CONTROL_CLASS } from "@/hooks/useReadAfterAction";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
 import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
@@ -261,6 +262,13 @@ const NODE_ARIA_LABEL_CONFIG_READ_ONLY = {
 const DUPLICATE_PLACEHOLDER_MESSAGE =
   "This template already has a placeholder: change its instance count instead";
 
+// While a fork restore holds the canvas read-only (TOPO-UIFORK-6, TOPO-UIFORK-15), an AI
+// proposal could be neither placed on it nor decided on.
+const USE_AI_DURING_RESTORE_TEXT =
+  "Not available while the canvas is read-only for a restore.";
+const PROPOSAL_DURING_RESTORE_TEXT =
+  "The AI proposal was not added, because the canvas is read-only for a restore. Generate it again once the canvas is editable.";
+
 const LAYER_DESCRIPTIONS: Record<EdgeLayerType, string> = {
   L1: "Physical / fiber",
   L2: "Ethernet / VLAN",
@@ -364,12 +372,14 @@ function TopologyEditorInner() {
   // That read failed for the fork's canvas, which is then not opened at all.
   const [heldReadFailure, setHeldReadFailure] = useState<{ error: unknown } | null>(null);
   const updateReservation = useUpdateReservation();
+  // Read by this mount: `fork` is undefined until that read has answered, and stays so
+  // when it fails, whatever an earlier visit read (TOPO-UIFORK-16).
   const {
     data: fork,
     error: forkError,
     refetch: refetchFork,
     isFetching: forkFetching,
-  } = useReservationFork(isLiveEdit ? reservationId : null);
+  } = useReservationForkToEdit(isLiveEdit ? reservationId : null);
   const saveFork = useSaveReservationFork();
   const [isCommitting, setIsCommitting] = useState(false);
   const [forkLoaded, setForkLoaded] = useState(false);
@@ -544,6 +554,7 @@ function TopologyEditorInner() {
     loadCanvas: loadCanvasAndClearRouteProblems,
     heldDeviceIds: liveReservation?.device_ids,
     readHeldDeviceIds,
+    isCommitting,
     flushAutosave,
     onDraftReplaced: forgetDraftBaseline,
   });
@@ -551,7 +562,7 @@ function TopologyEditorInner() {
   // A restore is replacing the stored draft, or may have replaced it and no answer said
   // so: nothing of the canvas held here may be sent over it. The server cannot refuse
   // it, since a draft and a Commit name no revision (TOPO-UIFORK-6, TOPO-UIFORK-15).
-  const isHeldByRestore = forkPreview.isRestoring || forkPreview.isRestoreUnsettled;
+  const isHeldByRestore = forkPreview.isRestoring || forkPreview.unsettledRestore !== null;
 
   // The person's own canvas as a save would send it, whatever is on screen: while a
   // version or a diff stands in for it, the one Exit brings back (TOPO-UI-41,
@@ -1563,10 +1574,20 @@ function TopologyEditorInner() {
   // overwrite the stored canvas with, or drop, the one on screen, so that must be the
   // person's own, not a version's that landed since or is still loading (issue #2241).
   const endViewForRefusedSaveRef = useRef<() => void>(() => {});
+  // A ref for the same reason: a restore may hold the canvas since Generate was pressed.
+  const heldByRestoreRef = useRef(false);
+  useEffect(() => {
+    heldByRestoreRef.current = isHeldByRestore;
+  }, [isHeldByRestore]);
 
   const handleAIProposal = useCallback(
     (response: AIGenerateResponse) => {
       if (!canvasReady) return;
+      // Its bar is hidden while a restore holds the canvas, so nobody could decide on it.
+      if (heldByRestoreRef.current) {
+        toast.error(PROPOSAL_DURING_RESTORE_TEXT);
+        return;
+      }
       // A proposal is reviewed on the live canvas, so a version on screen goes first:
       // placed over it, the ghosts would be lost at its Exit with the bar left
       // standing (issue #2228). In one commit of its own, so the live canvas is back
@@ -2590,11 +2611,18 @@ function TopologyEditorInner() {
             </>
           )}
           <div className="ml-auto flex items-center gap-2">
+            {isHeldByRestore && (
+              <span id="use-ai-restore-reason" className="sr-only">
+                {USE_AI_DURING_RESTORE_TEXT}
+              </span>
+            )}
             {aiStatus?.enabled ? (
               <button
-                onClick={() => setShowAIDialog(true)}
+                {...holdControl(isHeldByRestore, () => setShowAIDialog(true))}
+                aria-describedby={isHeldByRestore ? "use-ai-restore-reason" : undefined}
+                title={isHeldByRestore ? USE_AI_DURING_RESTORE_TEXT : undefined}
                 disabled={!canvasReady}
-                className="text-sm text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50"
+                className={`text-sm text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50 ${HELD_CONTROL_CLASS}`}
               >
                 Use AI
               </button>
@@ -2759,19 +2787,21 @@ function TopologyEditorInner() {
           {isLiveEdit &&
             !isArchivedFork &&
             !isHistoryViewActive &&
-            (!pendingProposal || forkPreview.isRestoreUnsettled) && (
+            (!pendingProposal || forkPreview.unsettledRestore !== null) && (
             <LiveEditBar
               deviceCount={allDeviceIds.length}
               invalidEdgeCount={invalidEdges.length}
               serverInvalidEdgeCount={serverOnlyInvalidEdgeCount}
               isCommitting={isCommitting}
               isRestoring={forkPreview.isRestoring}
-              isRestoreUnsettled={forkPreview.isRestoreUnsettled}
+              unsettledRestore={forkPreview.unsettledRestore}
               forkLoaded={forkLoaded}
               reservationStatus={reservationStatus}
               autosaveStatus={autosave.status}
               autosaveRefusal={autosave.refusal}
-              onCommit={handleCommitToReservation}
+              // Counted until its last request is answered, leaving the page included, so
+              // the editor opened again reads the fork as the Commit left it.
+              onCommit={() => void trackForkWrite(reservationId!, handleCommitToReservation())}
               onCancel={handleCancelLiveEdit}
             />
           )}
@@ -2858,6 +2888,7 @@ function TopologyEditorInner() {
               isActiveReservation={liveReservation?.status === "ACTIVE"}
               draftRestoredFromId={fork?.draft_restored_from_id ?? null}
               preview={forkPreview}
+              isCommitting={isCommitting}
               onClose={closeForkHistory}
             />
           )}

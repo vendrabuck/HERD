@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeChangeset, type Node } from "@xyflow/react";
@@ -125,6 +125,7 @@ function serve() {
     forkSaves: [] as CanvasData[],
     patches: [] as { device_ids: string[] }[],
     restores: 0,
+    forkReads: 0,
   };
   // Settled before each answer; a Response is the answer. Replaced by the tests.
   const answer = {
@@ -133,7 +134,25 @@ function serve() {
     forkSave: async (): Promise<void> => {},
     restore: async (): Promise<Response | void> => {},
     version: async (): Promise<Response | void> => {},
+    forkRead: async (): Promise<Response | void> => {},
+    patch: async (): Promise<Response | void> => {},
   };
+  // The stored draft of the fork. A write stores its canvas as it is answered.
+  const fork = { canvas: OWN };
+  const forkAnswer = () =>
+    HttpResponse.json({
+      id: "fork-1",
+      reservation_id: RES_ID,
+      parent_topology_id: TOPO_ID,
+      parent_version_id: null,
+      status: "ACTIVE",
+      canvas_data: fork.canvas,
+      created_at: "2026-06-01T00:00:00Z",
+      updated_at: "2026-06-01T00:00:00Z",
+      connections: [],
+      versions,
+      draft_restored_from_id: null,
+    });
   let topology = {
     id: TOPO_ID,
     name: "Viewed topology",
@@ -194,40 +213,34 @@ function serve() {
     http.get(`/api/reservations/${RES_ID}`, () => HttpResponse.json(reservation)),
     http.patch(`/api/reservations/${RES_ID}`, async ({ request }) => {
       sent.patches.push((await request.json()) as { device_ids: string[] });
+      const other = await answer.patch();
+      if (other) return other;
       return HttpResponse.json(reservation);
     }),
-    http.get(`/api/reservations/${RES_ID}/fork`, () =>
-      HttpResponse.json({
-        id: "fork-1",
-        reservation_id: RES_ID,
-        parent_topology_id: TOPO_ID,
-        parent_version_id: null,
-        status: "ACTIVE",
-        canvas_data: OWN,
-        created_at: "2026-06-01T00:00:00Z",
-        updated_at: "2026-06-01T00:00:00Z",
-        connections: [],
-        versions,
-        draft_restored_from_id: null,
-      }),
-    ),
+    http.get(`/api/reservations/${RES_ID}/fork`, async () => {
+      sent.forkReads += 1;
+      return (await answer.forkRead()) ?? forkAnswer();
+    }),
     http.get(`/api/reservations/${RES_ID}/fork/versions/:version`, readVersion),
     http.put(`/api/reservations/${RES_ID}/fork/canvas`, async ({ request }) => {
       sent.drafts.push(((await request.json()) as { canvas_data: CanvasData }).canvas_data);
       sent.log.push("draft");
       const other = await answer.draft();
       sent.log.push("draft answered");
+      if (!other) fork.canvas = sent.drafts[sent.drafts.length - 1];
       return other ?? HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: null });
     }),
     http.post(`/api/reservations/${RES_ID}/fork/save`, async ({ request }) => {
       sent.forkSaves.push(((await request.json()) as { canvas_data: CanvasData }).canvas_data);
       await answer.forkSave();
+      fork.canvas = sent.forkSaves[sent.forkSaves.length - 1];
       return HttpResponse.json({ fork_id: "fork-1", version_number: 3, released: [], built: [], unchanged_count: 0 });
     }),
-    http.post(`/api/reservations/${RES_ID}/fork/versions/:version/restore`, async () => {
+    http.post(`/api/reservations/${RES_ID}/fork/versions/:version/restore`, async ({ params }) => {
       sent.restores += 1;
       sent.log.push("restore");
       const other = await answer.restore();
+      if (!other) fork.canvas = versions.find((v) => v.id === params.version)!.canvas_data;
       return other ?? HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: "v-1" });
     }),
   );
@@ -240,6 +253,8 @@ function serve() {
   return {
     sent,
     answer,
+    fork,
+    forkAnswer,
     // Another person saves the topology: this page's next Save is refused.
     someoneElseSaves: () => {
       topology = { ...topology, revision: topology.revision + 1, canvas_data: THEIRS };
@@ -248,11 +263,16 @@ function serve() {
   };
 }
 
-async function open(path: "live" | "plain") {
-  const client = createQueryClient({
+function newClient() {
+  return createQueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000 }, mutations: { retry: false } },
   });
-  const view = render(
+}
+
+// The page as a navigation shows it. `client` is the tab's query cache, so passing the
+// same one again is coming back without a reload.
+function mountPage(path: "live" | "plain", client = newClient()) {
+  return render(
     <QueryClientProvider client={client}>
       <MemoryDataRouter
         initialEntries={[`/topology/${TOPO_ID}${path === "live" ? `?reservationId=${RES_ID}` : ""}`]}
@@ -264,6 +284,10 @@ async function open(path: "live" | "plain") {
       </MemoryDataRouter>
     </QueryClientProvider>,
   );
+}
+
+async function open(path: "live" | "plain", client = newClient()) {
+  const view = mountPage(path, client);
   await waitForCanvasReady();
   if (path === "live") await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
   return view;
@@ -308,9 +332,9 @@ async function confirmForkRestore() {
 }
 
 // An AI proposal of one device put under review on the canvas.
-function propose() {
+function propose(dialog = aiDialogProps.current) {
   act(() =>
-    (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
+    (dialog?.onProposal as (r: AIGenerateResponse) => void)({
       purpose: "Lab from AI",
       devices: [{ role: "r", device: { id: "d-ai", name: "ai", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
       edges: [],
@@ -659,13 +683,78 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
     await screen.findByRole("button", { name: "Accept" });
   });
 
+  // Issue #2241: a proposal placed then would have no bar to decide on it.
+  it.each(["is out", "got no usable answer"])(
+    "while a restore %s Use AI says why it does nothing, and a proposal generated before is not placed",
+    async (when) => {
+      const reason = "Not available while the canvas is read-only for a restore.";
+      const lab = serve();
+      await open("live");
+      const useAI = await screen.findByRole("button", { name: "Use AI" });
+      const generated = aiDialogProps.current;
+      const answered = held();
+      lab.answer.restore = async () => {
+        if (when === "is out") await answered.until;
+        return new HttpResponse(null, { status: 503 });
+      };
+      await confirmForkRestore();
+      if (when === "is out") await waitFor(() => expect(lab.sent.restores).toBe(1));
+      else await screen.findByRole("alert");
+      expect(useAI).toHaveAttribute("aria-disabled", "true");
+      expect(useAI).toHaveAccessibleDescription(reason);
+      expect(useAI).toHaveAttribute("title", reason);
+      fireEvent.click(useAI);
+      expect(aiDialogProps.current).toMatchObject({ open: false });
+      propose(generated);
+      expect(onScreen()).toEqual(["n-own"]);
+      expect(toastText(toastError.mock.calls[toastError.mock.calls.length - 1][0])).toBe(
+        "The AI proposal was not added, because the canvas is read-only for a restore. Generate it again once the canvas is editable.",
+      );
+
+      answered.release();
+      await screen.findByRole("alert");
+      lab.answer.restore = async () => {};
+      await confirmForkRestore();
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      expect(useAI).not.toHaveAttribute("aria-disabled");
+      fireEvent.click(useAI);
+      expect(aiDialogProps.current).toMatchObject({ open: true });
+    },
+  );
+
+  it("a restore while the browser is offline is not sent, and an edit no draft has carried stays the person's to send", async () => {
+    const lab = serve();
+    const view = await open("live");
+    // In the cache, so nothing but the network state stands in the way.
+    await previewForkVersion(1);
+    fireEvent.click(button("Exit preview (v1)"));
+    moveOwnNode(40);
+    lab.answer.draft = async () => HttpResponse.error();
+    onlineManager.setOnline(false);
+    try {
+      await confirmForkRestore();
+      await waitFor(() => expect(toastError).toHaveBeenCalled());
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    expect(toastText(toastError.mock.calls[0][0])).toMatch(/^v1 was not restored, because the browser is offline\./);
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+    expect(lab.sent.restores).toBe(0);
+    lab.answer.draft = async () => {};
+    const before = lab.sent.drafts.length;
+    view.unmount();
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(before + 1));
+    expect(lab.sent.drafts[before].nodes[0].position).toEqual({ x: 40, y: 0 });
+  });
+
   describe("the hold always ends", () => {
     const NOT_SENT =
       "v1 was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.";
     const LOST =
       "No usable answer came back, so the draft may have been replaced with the restored version. Reload the page before editing to see the stored draft.";
     const UNSETTLED =
-      "The restored version may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore the version again.";
+      "v1 may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore v1 again.";
     const errorsShown = () => toastError.mock.calls.map(([message]) => toastText(message));
 
     // The clock moves only when the test moves it, so nothing but a bound can end a wait.
@@ -727,6 +816,7 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
         expect(button("Commit to reservation")).toBeEnabled();
         expect(flowProps.current).toMatchObject({ nodesDraggable: true });
         expect(errorsShown()).toEqual([NOT_SENT]);
+        expect(toastError.mock.calls[0][1]).toMatchObject({ duration: Infinity });
         expect(onScreen()).toEqual(["n-own"]);
         expect(store().nodes[0].position).toEqual({ x: 40, y: 0 });
 
@@ -859,6 +949,302 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
       expect(toastError).not.toHaveBeenCalled();
       expect(lab.sent.log).toEqual(["draft", "draft answered", "restore"]);
     });
+  });
+});
+
+describe("a Commit and a Restore of one fork never overlap in the editor (issue #2289)", () => {
+  const addDevice = () => act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
+  const REASON = "Not available while a Commit is under way. Restore once it has ended.";
+
+  it.each(["the device change", "the fork save"])(
+    "while a Commit waits on %s, no restore can be asked for or confirmed, and its canvas is the stored one",
+    async (waitsOn) => {
+      const lab = serve();
+      await open("live");
+      addDevice();
+      const answered = held();
+      if (waitsOn === "the device change") lab.answer.patch = () => answered.until;
+      else lab.answer.forkSave = () => answered.until;
+      // The confirmation is open already, so both ways to a restore are tried.
+      await clickInHistory("Restore");
+      const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
+      const confirm = within(dialog).getByRole("button", { name: "Restore" });
+      fireEvent.click(button("Commit to reservation"));
+      await waitFor(() =>
+        expect(waitsOn === "the device change" ? lab.sent.patches : lab.sent.forkSaves).toHaveLength(1),
+      );
+      expect(confirm).toBeDisabled();
+      expect(dialog).toHaveTextContent(REASON);
+      fireEvent.click(confirm);
+      const row = screen.getByText("v1", { selector: "span" }).closest("div.px-4") as HTMLElement;
+      const restore = within(row).getByRole("button", { name: "Restore" });
+      expect(restore).toHaveAttribute("aria-disabled", "true");
+      expect(restore).toHaveAccessibleDescription(REASON);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      fireEvent.click(restore);
+      expect(screen.queryByText("Restore v1?")).toBeNull();
+      await wait(100);
+      expect(lab.sent.restores).toBe(0);
+
+      answered.release();
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      expect(lab.sent.forkSaves.map(idsOf)).toEqual([["n-own", "n-new"]]);
+      expect(lab.sent.restores).toBe(0);
+      expect(idsOf(lab.fork.canvas)).toEqual(onScreen());
+
+      // The Commit has ended: a restore now is the last word on the stored draft.
+      await confirmForkRestore();
+      await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
+      expect(lab.fork.canvas).toEqual(V1_CANVAS);
+    },
+  );
+
+  it("a refused Commit gives Restore back", async () => {
+    const lab = serve();
+    await open("live");
+    addDevice();
+    const answered = held();
+    lab.answer.patch = async () => {
+      await answered.until;
+      return HttpResponse.json({ detail: "Not now" }, { status: 409 });
+    };
+    fireEvent.click(button("History"));
+    await screen.findByText("v1", { selector: "span" });
+    fireEvent.click(button("Commit to reservation"));
+    await waitFor(() => expect(lab.sent.patches).toHaveLength(1));
+    const [restore] = within(screen.getByRole("complementary")).getAllByRole("button", { name: "Restore" });
+    expect(restore).toHaveAttribute("aria-disabled", "true");
+    answered.release();
+    await waitFor(() => expect(restore).not.toHaveAttribute("aria-disabled"));
+    expect(lab.sent.forkSaves).toEqual([]);
+    await confirmForkRestore();
+    await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
+  });
+});
+
+// The invariant: the live editor never lets a person edit, autosave, or Commit from a copy
+// of the fork that this mount of the page did not read from the server. The cache is one
+// tab's, kept between the two visits: coming back without a reload.
+describe("the live editor opened again works on the draft read then, never on an older copy (issue #2241)", () => {
+  const addDevice = () => act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
+  const unavailable = { status: 503 };
+
+  function nothingEditable() {
+    expect(onScreen()).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Commit to reservation" })).toBeNull();
+  }
+
+  // Back in the editor: the stored draft is on screen, and the next edit is made to it.
+  async function comesBackToTheStoredDraft(lab: ReturnType<typeof serve>, client: ReturnType<typeof newClient>) {
+    const stored = idsOf(lab.fork.canvas);
+    await open("live", client);
+    expect(onScreen()).toEqual(stored);
+    const before = lab.sent.drafts.length;
+    act(() => store().addDeviceNode(deviceNode("n-later", "d-later")));
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(before + 1), {
+      timeout: FORK_AUTOSAVE_DELAY_MS + 3000,
+    });
+    expect(idsOf(lab.sent.drafts[before])).toEqual([...stored, "n-later"]);
+  }
+
+  it.each([
+    "is stored after the page read the fork again",
+    "is stored, and that read failed",
+    "is stored, and that read is still out",
+  ])(
+    "after a restore with no answer that %s",
+    async (how) => {
+      const lab = serve();
+      const client = newClient();
+      const view = await open("live", client);
+      const late = held();
+      lab.answer.restore = async () => new HttpResponse(null, unavailable);
+      if (how.endsWith("failed")) lab.answer.forkRead = async () => new HttpResponse(null, unavailable);
+      if (how.endsWith("out")) {
+        const beforeTheRestore = lab.forkAnswer();
+        lab.answer.forkRead = () => late.until.then(() => beforeTheRestore);
+      }
+      await confirmForkRestore();
+      await screen.findByText(/may already be stored/);
+      await waitFor(() => expect(lab.sent.forkReads).toBeGreaterThan(1));
+      await wait(100);
+      lab.fork.canvas = V1_CANVAS;
+      lab.answer.forkRead = async () => {};
+      view.unmount();
+      setTimeout(late.release, 100);
+      await comesBackToTheStoredDraft(lab, client);
+      expect(lab.sent.drafts).toHaveLength(1);
+    },
+    15000,
+  );
+
+  it.each([
+    ["at once", 0],
+    ["within the five minutes a cached answer is kept", 4 * 60_000],
+    ["after them", 6 * 60_000],
+  ])(
+    "after an edit the autosave stored, %s, with no restore at all",
+    async (_when, away) => {
+      const lab = serve();
+      const client = newClient();
+      const view = await open("live", client);
+      addDevice();
+      await waitFor(() => expect(lab.sent.log).toContain("draft answered"), {
+        timeout: FORK_AUTOSAVE_DELAY_MS + 3000,
+      });
+      await wait(20);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: Date.now() });
+      try {
+        view.unmount();
+        await vi.advanceTimersByTimeAsync(away);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(idsOf(lab.fork.canvas)).toEqual(["n-own", "n-new"]);
+      await comesBackToTheStoredDraft(lab, client);
+    },
+    15000,
+  );
+
+  it("while the read is out nothing is editable and the bar says it is loading", async () => {
+    const lab = serve();
+    const client = newClient();
+    (await open("live", client)).unmount();
+    lab.fork.canvas = V1_CANVAS;
+    const answered = held();
+    lab.answer.forkRead = () => answered.until;
+    mountPage("live", client);
+    const commit = await screen.findByRole("button", { name: "Loading fork..." });
+    await waitFor(() => expect(lab.sent.forkReads).toBe(2));
+    await wait(200);
+    expect(commit).toBeDisabled();
+    fireEvent.click(commit);
+    expect(screen.getByText("Loading canvas...")).toBeInTheDocument();
+    expect(flowProps.current).toMatchObject({
+      nodesDraggable: false,
+      nodesConnectable: false,
+      deleteKeyCode: null,
+    });
+    nothingEditable();
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(onScreen()).toEqual(idsOf(V1_CANVAS));
+    expect(lab.sent.forkSaves).toEqual([]);
+    expect(lab.sent.drafts).toEqual([]);
+  });
+
+  it("when the read fails the load error stands, no canvas does, and Retry opens the stored draft", async () => {
+    const lab = serve();
+    const client = newClient();
+    (await open("live", client)).unmount();
+    lab.fork.canvas = V1_CANVAS;
+    lab.answer.forkRead = async () => new HttpResponse(null, unavailable);
+    const view = mountPage("live", client);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load this reservation's topology.");
+    nothingEditable();
+    expect(screen.queryByTestId("react-flow")).toBeNull();
+    expect(screen.queryByText("Editing reservation")).toBeNull();
+    lab.answer.forkRead = async () => {};
+    fireEvent.click(button("Retry loading this reservation's topology"));
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(onScreen()).toEqual(idsOf(V1_CANVAS));
+    view.unmount();
+    await wait(100);
+    expect(lab.sent.drafts).toEqual([]);
+  });
+
+  // The read would answer with the draft from before a write that is stored after it.
+  it.each(["a draft flushed on leaving", "a Commit", "a Restore"])(
+    "%s still out from the visit before is answered before the fork is read",
+    async (write) => {
+      const lab = serve();
+      const client = newClient();
+      const view = await open("live", client);
+      const answered = held();
+      if (write === "a Restore") {
+        lab.answer.restore = () => answered.until;
+        await confirmForkRestore();
+        await waitFor(() => expect(lab.sent.restores).toBe(1));
+      } else {
+        addDevice();
+        if (write === "a Commit") {
+          // Held before its fork save goes out: the whole Commit is waited for. The
+          // draft flushed on leaving fails, so only the Commit stores the edit.
+          lab.answer.patch = () => answered.until;
+          lab.answer.draft = async () => new HttpResponse(null, unavailable);
+          fireEvent.click(button("Commit to reservation"));
+          await waitFor(() => expect(lab.sent.patches).toHaveLength(1));
+        } else {
+          lab.answer.draft = () => answered.until;
+        }
+      }
+      const reads = lab.sent.forkReads;
+      view.unmount();
+      await wait(50);
+      mountPage("live", client);
+      await wait(200);
+      expect(lab.sent.forkReads).toBe(reads);
+      nothingEditable();
+      lab.answer.draft = async () => {};
+      answered.release();
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      const expected = write === "a Restore" ? idsOf(V1_CANVAS) : ["n-own", "n-new"];
+      expect(idsOf(lab.fork.canvas)).toEqual(expected);
+      expect(onScreen()).toEqual(expected);
+    },
+  );
+
+  it("a write from the visit before that is never answered ends the wait at the bound, in the load error", async () => {
+    const lab = serve();
+    const client = newClient();
+    const view = await open("live", client);
+    addDevice();
+    const answered = held();
+    lab.answer.draft = () => answered.until;
+    view.unmount();
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(1));
+    const reads = lab.sent.forkReads;
+    const turn = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await new Promise((resolve) => realSetTimeout(resolve, 5));
+      });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      mountPage("live", client);
+      for (let i = 0; i < 20; i++) await turn(0);
+      await turn(FORK_RESTORE_TIMEOUT_MS - 1);
+      expect(screen.queryByRole("alert")).toBeNull();
+      await turn(1);
+      // The query tells the page of its failure in a timer of its own.
+      for (let i = 0; i < 100 && screen.queryByRole("alert") === null; i++) await turn(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load this reservation's topology.");
+    nothingEditable();
+    expect(lab.sent.forkReads).toBe(reads);
+    answered.release();
+    await wait(100);
+    fireEvent.click(button("Retry loading this reservation's topology"));
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(onScreen()).toEqual(["n-own", "n-new"]);
+  });
+
+  // The plain editor may show a cached copy: its Save names the revision that copy was
+  // read at, so cabling refuses it once the topology was stored again (TOPO-UI-37).
+  it("the plain editor opened on a cached copy cannot store it over a newer topology", async () => {
+    const lab = serve();
+    const client = newClient();
+    (await open("plain", client)).unmount();
+    lab.someoneElseSaves();
+    await open("plain", client);
+    expect(onScreen()).toEqual(["n-own"]);
+    moveOwnNode(40);
+    fireEvent.click(button("Save"));
+    await conflictDialog();
+    expect(lab.sent.puts.map((put) => put.expected_revision)).toEqual([1]);
+    expect(lab.stored()).toMatchObject({ revision: 2, canvas_data: THEIRS });
   });
 });
 
