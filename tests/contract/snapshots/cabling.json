@@ -662,6 +662,42 @@
       ],
       "type": "object"
     },
+    "ListedConnectionResponse": {
+      "properties": {
+        "connection_type": "string",
+        "created_at": "string",
+        "created_by": "string",
+        "device_a_id": "string",
+        "device_a_name": "anyOf",
+        "device_a_visible": "boolean",
+        "device_b_id": "string",
+        "device_b_name": "anyOf",
+        "device_b_visible": "boolean",
+        "id": "string",
+        "modified_by": "anyOf",
+        "notes": "anyOf",
+        "port_a": "string",
+        "port_b": "string",
+        "sharing": "string",
+        "updated_at": "anyOf"
+      },
+      "required": [
+        "connection_type",
+        "created_at",
+        "created_by",
+        "device_a_id",
+        "device_a_name",
+        "device_a_visible",
+        "device_b_id",
+        "device_b_name",
+        "device_b_visible",
+        "id",
+        "notes",
+        "port_a",
+        "port_b"
+      ],
+      "type": "object"
+    },
     "ModifiedItem": {
       "properties": {
         "after": "object",
@@ -676,6 +712,21 @@
       "type": "object"
     },
     "PaginatedConnectionResponse": {
+      "properties": {
+        "items": "array",
+        "limit": "integer",
+        "skip": "integer",
+        "total": "integer"
+      },
+      "required": [
+        "items",
+        "limit",
+        "skip",
+        "total"
+      ],
+      "type": "object"
+    },
+    "PaginatedListedConnectionResponse": {
       "properties": {
         "items": "array",
         "limit": "integer",

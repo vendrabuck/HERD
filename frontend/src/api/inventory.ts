@@ -258,6 +258,8 @@ export function useUpdateDevice() {
       queryClient.setQueryData(deviceKeys.detail(updated.id), updated);
       // Lists (paginated, simple, all-names) may reflect name/status changes.
       queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
+      // The cables carry the names of the devices at their ends (TOPO-CONN-15).
+      queryClient.invalidateQueries({ queryKey: ["connections"] });
     },
   });
 }
@@ -384,12 +386,16 @@ export function useDeleteDevice() {
     onSuccess: (deletedId) => {
       queryClient.removeQueries({ queryKey: deviceKeys.detail(deletedId) });
       queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
+      // Only an uncabled device is deleted, so a cable still kept here with its
+      // name was removed elsewhere.
+      queryClient.invalidateQueries({ queryKey: ["connections"] });
     },
-    // Whatever the failure, the lists and the device are read again, without
-    // making the caller's message wait for them (issue #1782): a device
-    // deleted behind a lost answer then reads as not found on its own page.
+    // Whatever the failure, the lists, the cables, and the device are read
+    // again, without making the caller's message wait for them (issue #1782): a
+    // device deleted behind a lost answer then reads as not found on its own page.
     onError: (_err, id) => {
       readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] });
       readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.detail(id) });
     },
   });
@@ -399,8 +405,8 @@ export function useDeleteDevice() {
  * The Inventory page's Delete Selected (issue #1782): one DELETE per id,
  * settled independently, so one refusal never sinks the rest; no toast per
  * row, the page summarizes the settled results once. A deleted device's
- * detail query is dropped; the lists are read again whatever the outcome and
- * the read is never returned, so the summary does not wait for it.
+ * detail query is dropped; the lists and the cables are read again whatever
+ * the outcome and no read is returned, so the summary does not wait for one.
  */
 export function useBulkDeleteDevices() {
   const queryClient = useQueryClient();
@@ -411,7 +417,10 @@ export function useBulkDeleteDevices() {
         if (result.status === "fulfilled") queryClient.removeQueries({ queryKey: deviceKeys.detail(ids[i]) });
       });
     },
-    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() }),
+    onSettled: () => {
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] });
+    },
   });
 }
 
