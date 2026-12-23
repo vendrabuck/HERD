@@ -39,6 +39,7 @@ function makePreview(overrides: Partial<UseForkVersionPreviewResult> = {}): UseF
   return {
     mode: "idle",
     isActive: false,
+    keptDraft: null,
     previewVersion: null,
     previewLoading: false,
     startPreview: vi.fn(),
@@ -50,6 +51,7 @@ function makePreview(overrides: Partial<UseForkVersionPreviewResult> = {}): UseF
     exit: vi.fn(),
     restoreVersion: vi.fn().mockResolvedValue(undefined),
     isRestoring: false,
+    unsettledRestore: null,
     ...overrides,
   };
 }
@@ -351,6 +353,48 @@ describe("ForkHistoryPanel", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("Restore v1?")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+    expect(preview.restoreVersion).toHaveBeenCalledWith(V1);
+  });
+
+  it("while a Commit is out Restore says why, keeps focus, and does nothing, its open confirmation included (issue #2289)", () => {
+    const reason = "Not available while a Commit is under way. Restore once it has ended.";
+    const preview = makePreview();
+    const panel = (isCommitting: boolean) => (
+      <ForkHistoryPanel
+        versions={[V1]}
+        isActiveReservation
+        draftRestoredFromId={null}
+        preview={preview}
+        isCommitting={isCommitting}
+        onClose={vi.fn()}
+      />
+    );
+    const { rerender } = render(panel(true));
+    const restore = screen.getByRole("button", { name: "Restore" });
+    expect(restore).toHaveAttribute("aria-disabled", "true");
+    expect(restore).toHaveAccessibleDescription(reason);
+    expect(restore).toHaveAttribute("title", reason);
+    restore.focus();
+    fireEvent.click(restore);
+    expect(restore).toHaveFocus();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Reading a version sends nothing, so it stays available.
+    expect(screen.getByRole("button", { name: "Preview" })).toBeEnabled();
+
+    rerender(panel(false));
+    expect(restore).not.toHaveAttribute("aria-disabled");
+    expect(restore).not.toHaveAttribute("title");
+    fireEvent.click(restore);
+    const dialog = screen.getByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Restore" });
+    expect(dialog).not.toHaveTextContent(reason);
+    rerender(panel(true));
+    expect(dialog).toHaveTextContent(reason);
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(preview.restoreVersion).not.toHaveBeenCalled();
+    rerender(panel(false));
+    fireEvent.click(confirm);
     expect(preview.restoreVersion).toHaveBeenCalledWith(V1);
   });
 

@@ -1,13 +1,14 @@
 import { http, HttpResponse } from "msw";
 import { renderHook, waitFor } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 
 import { server } from "../mocks/server";
 import {
   useReservationFork,
+  useRestoreForkVersion,
   useSaveReservationFork,
   putForkCanvas,
   saveReservationFork,
@@ -120,6 +121,27 @@ describe("reservation fork api", () => {
     result.current.mutate({ reservationId: RES_ID, canvasData: EMPTY_CANVAS });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data?.version_number).toBe(3);
+  });
+
+  // Paused, it would neither end nor fail, and would go out once the network is back,
+  // long after the person was told of a failure.
+  it("a restore already asked for is never paused for the network (issue #2241)", async () => {
+    let restores = 0;
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/v-1/restore`, () => {
+        restores += 1;
+        return HttpResponse.error();
+      }),
+    );
+    const { result } = renderHook(() => useRestoreForkVersion(RES_ID), { wrapper });
+    onlineManager.setOnline(false);
+    try {
+      result.current.mutate("v-1");
+      await vi.waitFor(() => expect(restores).toBe(1));
+      await waitFor(() => expect(result.current.isError).toBe(true));
+    } finally {
+      onlineManager.setOnline(true);
+    }
   });
 });
 

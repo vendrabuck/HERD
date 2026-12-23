@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,7 @@ vi.mock("@/api/inventory", () => ({ hydrateCanvasNodes: hydrateCanvasNodesMock }
 
 import { server } from "../mocks/server";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
-import { useReservationFork } from "@/api/reservations";
+import { FORK_RESTORE_TIMEOUT_MS, useReservationFork } from "@/api/reservations";
 import { toastText } from "../toastText";
 import type { CanvasData } from "@/types/topology.types";
 import type { ForkVersionSummary } from "@/types/reservation.types";
@@ -451,6 +451,56 @@ describe("useForkVersionPreview", () => {
     await waitFor(() => expect(result.current.mode).toBe("idle"));
   });
 
+  it("a restore keeps the view and reads as restoring until its canvas lands, then ends both in one render (issue #2241)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () =>
+        HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }),
+      ),
+    );
+    const own = canvasWithNode("current");
+    const seen: string[] = [];
+    const landed = vi.fn();
+    const onDraftReplaced = vi.fn();
+    const { result } = renderHook(
+      () => {
+        const preview = useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: own,
+          liveCanvas: own,
+          loadCanvas: landed,
+          flushAutosave: vi.fn(),
+          onDraftReplaced,
+        });
+        seen.push(`${preview.mode} ${preview.isRestoring}`);
+        return preview;
+      },
+      { wrapper },
+    );
+    expect(result.current.keptDraft).toBeNull();
+    act(() => result.current.startPreview(V1));
+    await waitFor(() => expect(landed).toHaveBeenCalledTimes(1));
+    expect(result.current.keptDraft).toEqual(own);
+
+    let answerInventory!: (canvas: unknown) => void;
+    hydrateCanvasNodesMock.mockImplementationOnce(() => new Promise((resolve) => (answerInventory = resolve)));
+    let restored!: Promise<void>;
+    act(() => {
+      restored = result.current.restoreVersion(V1);
+    });
+    expect(result.current.isRestoring).toBe(true);
+    await waitFor(() => expect(hydrateCanvasNodesMock).toHaveBeenCalledTimes(2));
+    expect(onDraftReplaced).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ mode: "preview", isRestoring: true, keptDraft: own });
+
+    await act(async () => {
+      answerInventory(canvasWithNode("n1"));
+      await restored;
+    });
+    expect(result.current).toMatchObject({ mode: "idle", isRestoring: false, keptDraft: null });
+    expect(new Set(seen)).toEqual(new Set(["idle false", "preview false", "preview true"]));
+  });
+
   it("restoreVersion with a null canvas_data ends on an empty canvas, never the stale preserved draft", async () => {
     const live = canvasWithNode("current");
     server.use(
@@ -813,6 +863,101 @@ describe("useForkVersionPreview restore that fails", () => {
       }
     },
   );
+
+  it("a read of the held devices that never answers ends at the bound, with no restore sent (issue #2241)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+    const readHeldDeviceIds = vi.fn(() => new Promise<readonly string[]>(() => {}));
+    const loadCanvas = vi.fn<LoadCanvas>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderHook(
+        () =>
+          useForkVersionPreview({
+            reservationId: RES_ID,
+            currentCanvas: canvasWithNode("current"),
+            liveCanvas: canvasWithNode("current"),
+            loadCanvas,
+            readHeldDeviceIds,
+            flushAutosave: vi.fn(),
+          }),
+        { wrapper },
+      );
+      const settled = vi.fn();
+      act(() => void result.current.restoreVersion(V1).then(settled));
+      for (let i = 0; i < 500 && readHeldDeviceIds.mock.calls.length === 0; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 0));
+        });
+      }
+      await act(() => vi.advanceTimersByTimeAsync(FORK_RESTORE_TIMEOUT_MS - 1));
+      expect(result.current.isRestoring).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(result.current).toMatchObject({ isRestoring: false, unsettledRestore: null });
+      expect(toastError.mock.calls.map(([message]) => toastText(message))).toEqual([
+        "v1 was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.",
+      ]);
+      expect(restores).toBe(0);
+      expect(loadCanvas).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Sent, it would fail with no answer, which reads as a restore that may be stored.
+  it.each(["and the version is read", "and the version cannot be read"])(
+    "a restore while the browser is offline, %s, is never sent and says so (issue #2241)",
+    async (how) => {
+      if (how.endsWith("cannot be read")) {
+        server.use(
+          http.get(`/api/reservations/${RES_ID}/fork/versions/${V1.id}`, () => HttpResponse.error()),
+        );
+      } else mockVersionDetail(V1, canvasWithNode("n1"));
+      answerRestore(() => HttpResponse.error());
+      const { result } = renderPreview(vi.fn<LoadCanvas>());
+      onlineManager.setOnline(false);
+      try {
+        await act(async () => {
+          await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+        });
+      } finally {
+        onlineManager.setOnline(true);
+      }
+      expect(result.current).toMatchObject({ isRestoring: false, unsettledRestore: null });
+      expect(toastError.mock.calls.map(([message]) => toastText(message))).toEqual([
+        "v1 was not restored, because the browser is offline. Your canvas is unchanged. You can try the restore again once you are back online.",
+      ]);
+      expect(toastError.mock.calls[0][1]).toMatchObject({ duration: Infinity });
+      expect(restores).toBe(0);
+    },
+  );
+
+  it("sends no restore while a Commit is out, whoever asks (issue #2289)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+    const flushAutosave = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ isCommitting }) =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
+          loadCanvas: vi.fn(),
+          isCommitting,
+          flushAutosave,
+        }),
+      { wrapper, initialProps: { isCommitting: true } },
+    );
+    await act(() => result.current.restoreVersion(V1));
+    expect(restores).toBe(0);
+    expect(flushAutosave).not.toHaveBeenCalled();
+    expect(result.current.isRestoring).toBe(false);
+    rerender({ isCommitting: false });
+    await act(() => result.current.restoreVersion(V1));
+    expect(restores).toBe(1);
+  });
 
   // The restore reads the version the preview already holds and never
   // refetches it: a failed refetch would put the preview's own query in error,
