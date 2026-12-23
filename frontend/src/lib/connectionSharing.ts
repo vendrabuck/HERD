@@ -291,6 +291,41 @@ export function reservationLabel(
   return (reservation && reservationNameText(reservation)) ?? "reservation " + id.slice(0, 8);
 }
 
+/** What a reader is told of a reservation they may not see. */
+export const HIDDEN_RESERVATION_TEXT = "another user's reservation";
+
+/** One reservation in a refusal's answer; one the reader may not see has only its status. */
+export interface RefusedByReservation {
+  id?: unknown;
+  purpose?: unknown;
+  owner_name?: unknown;
+}
+
+/** The purpose and owner a refusal sent for a reservation, each blank unless it is text. */
+export function sentReservationName(reservation: RefusedByReservation): {
+  purpose: string;
+  owner_name: string;
+} {
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  return { purpose: text(reservation.purpose), owner_name: text(reservation.owner_name) };
+}
+
+/**
+ * A reservation a refused restore lists (issue #2153): `reservationLabel` where
+ * the server sent its purpose or its owner, with the short id after it for an
+ * admin, so two bookings of the same purpose and owner can be told apart. With
+ * neither, an admin reads the short id alone, and anyone else, or anyone for an
+ * entry with no id, `HIDDEN_RESERVATION_TEXT`.
+ */
+export function refusedByReservationLabel(reservation: RefusedByReservation, isAdmin: boolean): string {
+  const name = sentReservationName(reservation);
+  const named = Boolean(name.purpose || name.owner_name);
+  const id = typeof reservation.id === "string" ? reservation.id : "";
+  if (!named && !(isAdmin && id)) return HIDDEN_RESERVATION_TEXT;
+  const label = reservationLabel(name, id);
+  return named && isAdmin && id ? `${label} ${id.slice(0, 8)}` : label;
+}
+
 /** One cable of a chain, oriented along the walk: from one device and port to the next. */
 export interface ChainStep {
   id: string;

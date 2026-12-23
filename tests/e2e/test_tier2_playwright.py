@@ -11,8 +11,8 @@ The four flows:
 1. test_two_session_port_conflict: two authenticated browser contexts each hold
    an ACTIVE reservation. Context B claims a shared switch port through a fork
    save; context A then commits a fork that would claim the same port and gets
-   the "Ports already claimed" dialog naming B's reservation, its owner, and the
-   claimed port's device. The effect read-back proves A's fork version never
+   the "Ports already claimed" dialog naming B's reservation, by its purpose and
+   owner, and the claimed port's device. The effect read-back proves A's fork version never
    advanced and B's wiring is untouched.
    Both contexts authenticate as the seeded admin: the port-claim guard
    (services/cabling/app/services/fork_save_service.py::_assert_no_port_claims)
@@ -360,12 +360,16 @@ def test_two_session_port_conflict(pw_contexts):
         dialog = page_a.locator("dialog[open]")
         expect(dialog.get_by_text("Ports already claimed")).to_be_visible(timeout=15000)
         # The dialog names B's blocking reservation by its 8-char short id (A is an
-        # admin), its owner, and each claimed port's device by name (issue #2068).
+        # admin), its owner, each claimed port's device by name (issue #2068),
         expect(dialog.get_by_text(res_b[:8], exact=False).first).to_be_visible()
-        owner_b = _api(page_b, "GET", f"/reservations/{res_b}").json()["owner_name"]
-        expect(
-            dialog.get_by_text(f"held by {owner_b}'s reservation {res_b[:8]}", exact=False).first
-        ).to_be_visible()
+        # and purpose (issue #2153); each name sits in a pair of isolate characters.
+        held_b = _api(page_b, "GET", f"/reservations/{res_b}").json()
+        assert held_b["purpose"], held_b
+        holder = dialog.get_by_test_id("conflict-holder").first
+        expect(holder).to_contain_text(
+            f"held by \u2068{held_b['purpose']}\u2069 (\u2068{held_b['owner_name']}\u2069) "
+            f"{res_b[:8]} ("
+        )
         expect(dialog.get_by_text(shared["name"], exact=True).first).to_be_visible()
 
         # --- Effect read-back: A's fork never advanced; B's wiring untouched. ---

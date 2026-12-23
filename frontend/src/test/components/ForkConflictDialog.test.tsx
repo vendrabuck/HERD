@@ -142,6 +142,7 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
         reservation_id: "7b20d4aa-0000-0000-0000-000000000001",
         device_id: "3f9a1c2e-0000-0000-0000-000000000001",
         port: "eth3",
+        purpose: "Firmware soak",
         owner_name: "Pat Lee",
         start_time: START,
         end_time: END,
@@ -165,7 +166,7 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
     await waitFor(() => expect(within(rows()[0]).getByText("core-sw-2")).toBeInTheDocument());
     expect(within(rows()[1]).getByText("Hidden device")).toBeInTheDocument();
     expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
-      `held by Pat Lee's reservation ${window}`,
+      `held by \u2068Firmware soak\u2069 (\u2068Pat Lee\u2069) ${window}`,
       "held by a reservation you cannot see",
     ]);
     expect(HIDDEN_HOLDER_TEXT).toBe("held by a reservation you cannot see");
@@ -184,7 +185,7 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
     expect(screen.queryByText("Hidden device")).toBeNull();
     expect(document.body.textContent).not.toContain("5e5e5e5e");
     expect(screen.getAllByTestId("conflict-holder").map((p) => p.textContent)).toEqual([
-      `held by Pat Lee's reservation 7b20d4aa ${window}`,
+      `held by \u2068Firmware soak\u2069 (\u2068Pat Lee\u2069) 7b20d4aa ${window}`,
       "held by reservation 99990000",
     ]);
   });
@@ -209,24 +210,26 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
     setRole("user");
     batchNames = { "3f9a1c2e-0000-0000-0000-000000000001": "<b>sw</b>" };
     const marked: ForkConflictDetail = {
-      conflicts: [{ ...NAMED.conflicts[0], owner_name: '<img src="x" alt="owner">' }],
+      conflicts: [
+        { ...NAMED.conflicts[0], purpose: "<b>soak</b>", owner_name: '<img src="x" alt="owner">' },
+      ],
     };
     const { container } = renderDialog(
       <ForkConflictDialog open detail={marked} onClose={vi.fn()} />,
     );
     expect(await screen.findByText("<b>sw</b>")).toBeInTheDocument();
     expect(screen.getByTestId("conflict-holder").textContent).toBe(
-      `held by <img src="x" alt="owner">'s reservation ${window}`,
+      `held by \u2068<b>soak</b>\u2069 (\u2068<img src="x" alt="owner">\u2069) ${window}`,
     );
     expect(container.ownerDocument.querySelector("img[alt='owner']")).toBeNull();
     expect(container.ownerDocument.querySelector("b")).toBeNull();
   });
 
   it.each([[""], ["   "]])(
-    "treats an owner name of %j as not named",
+    "treats an owner name of %j with no purpose as not named",
     async (blank) => {
       const unnamed: ForkConflictDetail = {
-        conflicts: [{ ...NAMED.conflicts[0], owner_name: blank }],
+        conflicts: [{ ...NAMED.conflicts[0], purpose: blank, owner_name: blank }],
       };
       setRole("user");
       const user = renderDialog(<ForkConflictDialog open detail={unnamed} onClose={vi.fn()} />);
@@ -237,6 +240,18 @@ describe("ForkConflictDialog names the device and the holder (issue #2068)", () 
       expect(screen.getByTestId("conflict-holder").textContent).toBe("held by reservation 7b20d4aa");
     },
   );
+
+  // Issue #2153: either one alone names the holder when the other is blank.
+  it.each([
+    [{ purpose: "Firmware soak", owner_name: "" }, "\u2068Firmware soak\u2069"],
+    [{ purpose: null, owner_name: "Pat Lee" }, "a reservation of \u2068Pat Lee\u2069"],
+    [{ purpose: undefined, owner_name: "Pat Lee" }, "a reservation of \u2068Pat Lee\u2069"],
+  ])("names the holder by %j", (name, holder) => {
+    setRole("user");
+    const detail: ForkConflictDetail = { conflicts: [{ ...NAMED.conflicts[0], ...name }] };
+    renderDialog(<ForkConflictDialog open detail={detail} onClose={vi.fn()} />);
+    expect(screen.getByTestId("conflict-holder").textContent).toBe(`held by ${holder} ${window}`);
+  });
 
   it("asks nothing while the dialog is closed", async () => {
     renderDialog(<ForkConflictDialog open={false} detail={NAMED} onClose={vi.fn()} />);

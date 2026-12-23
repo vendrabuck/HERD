@@ -411,6 +411,7 @@ area.
 | GET | `/internal/held-devices?user_id` | `X-Internal-Token` | inventory (instance-device visibility grant) | `{device_ids}` | RES-INTERNAL-1, RES-INTERNAL-8 |
 | GET | `/internal/by-topology/{topology_id}` | `X-Internal-Token` | cabling (topology edit lock and delete guard) | list of `{id, user_id, topology_id, status, end_time}` | RES-INTERNAL-1, RES-INTERNAL-5 |
 | GET | `/internal/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard, config restore, a schedule's `reservation_id`), execution (`POST /execute`'s `reservation_id`) | list of `{id, user_id, device_id, status, end_time}` | RES-INTERNAL-1, RES-INTERNAL-5 |
+| POST | `/internal/names` | `X-Internal-Token` | notifications (a text that names a reservation), inventory (device delete guard, config restore), cabling (topology restore and save) | list of `{id, user_id, owner_name, purpose, device_ids}` | RES-INTERNAL-1, RES-INTERNAL-9 |
 | POST | `/internal/{id}/provision-result` | `X-Internal-Token` | execution | `{reservation_id, status, applied}` | RES-INTERNAL-1, RES-DYN-6, RES-DYN-7, RES-DYN-8 |
 
 ## 8. Features
@@ -2243,10 +2244,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_new_refusal_tells_the_owner_once_with_the_fixed_reason_only`, `test_the_sweep_asking_again_tells_the_owner_nothing_more`, `test_new_held_ports_under_the_same_reason_are_stored_without_telling_again`, `test_a_different_reason_or_a_refusal_after_a_clear_tells_the_owner_again`, `test_a_port_claim_on_a_reservation_with_no_topology_is_told_as_not_retried`, `test_a_row_not_active_or_a_failed_write_tells_nobody`, `test_the_second_of_two_bookings_on_one_port_is_wired_after_the_first_ends`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`, `test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`); `tests/integration/test_reservation_fork_flow.py` (`test_a_port_claimed_at_activation_is_wired_after_the_holder_ends`)
 - **RES-FORK-24.** A save that cabling refuses with a port conflict (a 409 whose detail is
   an object with a non-empty `conflicts` list of objects) answers 409 with cabling's
-  detail, every field kept, and adds `owner_name`, `start_time`, and `end_time` (the
-  holding reservation's, as UTC instants) to each conflict whose `reservation_id` names a
+  detail, every field kept, and adds `purpose` (one line of at most 120 characters, or
+  null, `purpose_as_name`; issue #2153), `owner_name`, `start_time`, and `end_time` (the
+  holding reservation's, the times as UTC instants) to each conflict whose `reservation_id` names a
   reservation the caller may see under the calendar's rule (RES-CAL-1, RES-CAL-3),
-  widened to the caller's own reservations: every one for an admin, and for a non-admin
+  widened to the caller's own reservations (`may_see_reservation`, the one rule the
+  restore and topology save refusals share): every one for an admin, and for a non-admin
   one they own or one all of whose devices are in their visible set, read through `_fetch_visible_device_ids_strict`, asked only when a
   holder is another user's; an empty visible set names no other user's holder, a holder
   with no devices included. When that lookup cannot be answered a non-admin gets no other
@@ -2256,8 +2259,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   `reservation_id` is not a UUID or names no reservation, and every other 409, are relayed
   as cabling sent them (issue #2068). What this adds to a non-admin is what the calendar
   already shows them of the same booking. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`) \
-  Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
+  Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`); `services/common/herd_common/reservation_names.py` (`may_see_reservation`, `purpose_as_name`) \
+  Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_the_holders_purpose_is_one_bounded_line_or_null`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
 - **RES-FORK-25.** The owner is told once when a refusal clears. A clear of a stored
   refusal (RES-FORK-21) that writes the row stages `reservation.wiring_unblocked` on
   `herd.reservations.wiring_unblocked` in the same transaction as the write, when the
@@ -2455,6 +2458,15 @@ user in the flow. The routes, callers, and answers are in section 7.
   and nothing of a `PENDING` or terminal row or of another user's (issue #1030). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`list_devices_held_by_user`) \
   Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_held_devices_lists_only_the_users_live_reservations`, `test_held_devices_lists_a_row_by_its_own_status_alone`, `test_held_devices_for_a_user_with_nothing_live_is_empty`, `test_held_devices_refuses_a_wrong_internal_token`)
+- **RES-INTERNAL-9.** `POST /internal/names` takes 1 to 100 reservation ids and answers,
+  for each that exists, whoever owns it and whatever its status, what names it, its
+  `purpose` (one line of at most 120 characters, or null: `purpose_as_name`) and
+  `owner_name`, and what decides who may read them, its `user_id` and `device_ids`
+  (issue #2153). It filters by nobody's visibility: a caller shows a name only to the
+  reservation's owner or where `may_see_reservation` allows it (RES-CAL-3 widened to
+  one's own). An id with no reservation is left out. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`list_reservation_names`); `services/common/herd_common/reservation_names.py` (`ReservationName`, `ReservationNamesRequest`, `purpose_as_name`, `may_see_reservation`) \
+  Pinned by: `services/reservations/tests/test_reservations.py` (`test_internal_names_answers_what_names_each_reservation_and_who_may_read_it`, `test_internal_names_refuses_no_ids_too_many_and_a_malformed_one`); `services/common/tests/test_reservation_names.py` (`test_a_purpose_as_a_name_is_one_bounded_line`, `test_who_may_read_a_reservations_name`, `test_the_request_is_bounded_and_typed`, `test_a_regular_user_reads_their_own_and_what_they_may_see`)
 
 **Out of scope.** How each caller uses the answer is in that caller's area.
 

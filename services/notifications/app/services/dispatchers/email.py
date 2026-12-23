@@ -74,6 +74,6 @@ class EmailDispatcher:
             return
 
         async def _do_send() -> None:
-            await asyncio.to_thread(_send_smtp, contact.email, message.title, message.body)
+            await asyncio.to_thread(_send_smtp, contact.email, message.title, message.private_body)
 
         await run_outbound(session_factory, self.channel, message, _do_send)

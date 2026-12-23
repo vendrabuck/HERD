@@ -12,7 +12,11 @@ import {
 } from "@/api/deviceConfig";
 import { useScheduleApplyJob } from "@/api/deviceConfigJobs";
 import { configApplyErrorText, configRestoreErrorText, errorDetail } from "@/lib/errors";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import type { DeviceConfigHistory, DeviceConfigVersion } from "@/api/deviceConfig";
 import { ApplyJobsPanel } from "./ApplyJobsPanel";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -26,6 +30,8 @@ interface Props {
 }
 
 export function DeviceConfigSection({ deviceId }: Props) {
+  // Whether a blocking reservation without a name is one the server hid (issue #2153).
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   // Every version, across all pages (issue #1590): the history is one list,
   // and a failed read (any page of it) is LoadError, never "No config versions yet.".
   const versionsQuery = useAllDeviceConfigVersions(deviceId);
@@ -242,7 +248,13 @@ export function DeviceConfigSection({ deviceId }: Props) {
             // The route answers its 4xx and its 503 before it writes, so any
             // other failure may follow a stored restore (issue #1813): say so,
             // until dismissed; the hook reads the list again.
-            toastRemovalFailure(err, CONFIG_RESTORE_ANSWER_LOST_TEXT, configRestoreErrorText);
+            toastRemovalFailure(
+              err,
+              CONFIG_RESTORE_ANSWER_LOST_TEXT,
+              (e) => configRestoreErrorText(e, (r) => refusedByReservationLabel(r, isAdmin)),
+              undefined,
+              { className: BREAK_ANYWHERE_CLASS },
+            );
           } finally {
             setRestoreVersionId(null);
           }

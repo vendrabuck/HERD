@@ -699,17 +699,38 @@ export function configApplyErrorText(err: unknown, fallback: string): string {
   return errorDetail(err, fallback);
 }
 
-/** The most reservation ids a restore refusal lists before "and N more". */
+/** The most reservations a refused restore or device delete lists before "and N more". */
 export const RESTORE_BLOCKED_LIST_LIMIT = 3;
 
 /**
- * Inventory's restore guard (issue #337): 409 {message, reservations: [{id,
- * status, end_time}]} while another user's active reservation holds the
- * device. The body carries no `error` key, so the narrower keys on the list.
+ * Inventory's restore guard (issue #337): 409 {message, reservations: [...]}
+ * while another user's active reservation holds the device, and cabling's of
+ * the same shape for a topology. An entry the reader may see is {id, status,
+ * end_time, purpose, owner_name}; one they may not is its `status` only (issue
+ * #2153). The body carries no `error` key, so the narrower keys on the list.
  */
 export interface RestoreBlockedDetail {
   message?: unknown;
-  reservations: { id?: unknown; status?: unknown; end_time?: unknown }[];
+  reservations: {
+    id?: unknown;
+    status?: unknown;
+    end_time?: unknown;
+    purpose?: unknown;
+    owner_name?: unknown;
+  }[];
+}
+
+/** Names one reservation of a refusal: `refusedByReservationLabel` for this reader. */
+export type NameBlocker = (reservation: {
+  id?: unknown;
+  purpose?: unknown;
+  owner_name?: unknown;
+}) => string;
+
+/** The entries a refusal shows: every one with an id or a status that is text. */
+export function listedBlockers(detail: RestoreBlockedDetail): RestoreBlockedDetail["reservations"] {
+  const isText = (value: unknown) => typeof value === "string" && value !== "";
+  return detail.reservations.filter((r) => isText(r.id) || isText(r.status));
 }
 
 /** Narrows a config restore error to the structured 409; null for any other shape. */
@@ -724,23 +745,20 @@ export function restoreBlockedDetail(err: unknown): RestoreBlockedDetail | null 
 }
 
 /**
- * "Device has active reservations; restore blocked: 1a2b3c4d (ACTIVE),
- * 5e6f7a8b (ACTIVE), 9c0d1e2f (PENDING_PROVISION) and 2 more". Each id is cut
- * to its first 8 characters, the way the rest of the UI shows reservation ids.
+ * "Device has active reservations; restore blocked: Core soak (alice), ACTIVE;
+ * another user's reservation, PENDING and 2 more" (issue #2153).
  */
-export function formatRestoreBlocked(detail: RestoreBlockedDetail): string {
+export function formatRestoreBlocked(detail: RestoreBlockedDetail, nameOf: NameBlocker): string {
   const message =
     typeof detail.message === "string" && detail.message
       ? detail.message
       : "Device has active reservations; restore blocked";
-  const entries = detail.reservations
-    .filter((r) => typeof r.id === "string" && r.id)
-    .map((r) => {
-      const id = (r.id as string).slice(0, 8);
-      return typeof r.status === "string" && r.status ? id + " (" + r.status + ")" : id;
-    });
+  const entries = listedBlockers(detail).map((r) => {
+    const name = nameOf(r);
+    return typeof r.status === "string" && r.status ? name + ", " + r.status : name;
+  });
   if (entries.length === 0) return message;
-  const shown = entries.slice(0, RESTORE_BLOCKED_LIST_LIMIT).join(", ");
+  const shown = entries.slice(0, RESTORE_BLOCKED_LIST_LIMIT).join("; ");
   const rest = entries.length - RESTORE_BLOCKED_LIST_LIMIT;
   return message + ": " + shown + (rest > 0 ? " and " + rest + " more" : "");
 }
@@ -750,9 +768,9 @@ export function formatRestoreBlocked(detail: RestoreBlockedDetail): string {
  * for the structured 409, else the server's plain-string detail (a 403, a
  * 404, a 422 schema refusal, the fail-closed 503), else `Restore failed`.
  */
-export function configRestoreErrorText(err: unknown): string {
+export function configRestoreErrorText(err: unknown, nameOf: NameBlocker): string {
   const blocked = restoreBlockedDetail(err);
-  return blocked ? formatRestoreBlocked(blocked) : errorDetail(err, "Restore failed");
+  return blocked ? formatRestoreBlocked(blocked, nameOf) : errorDetail(err, "Restore failed");
 }
 
 /**

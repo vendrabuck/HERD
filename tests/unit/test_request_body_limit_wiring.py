@@ -532,6 +532,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         (64000, "UNRELEASED_PORTS_CHUNK (40) ports, each a uuid and a name of 255 characters"),
     ),
     (
+        "services/common/herd_common/reservation_names.py",
+        "fetch_reservation_names",
+        "call_service POST NAMES_PATH",
+    ): ("bounded", (4100, "NAMES_MAX_IDS (100) reservation ids")),
+    (
         "services/common/herd_common/acl.py",
         "_explicit_acl_manage_internal",
         "call_service POST /internal/check",

@@ -2,6 +2,7 @@ import io
 import uuid
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
@@ -401,6 +402,7 @@ async def test_delete_device_blocked_by_active_reservation(client, real_delete_g
         "error": "device_in_use",
         "reservation_ids": ["r1", "r2"],
         "transit_reservation_ids": [],
+        "transit_reservations": [],
     }
     # The device must still exist: the delete never ran.
     get_resp = await client.get(f"/devices/{device_id}")
@@ -410,7 +412,16 @@ async def test_delete_device_blocked_by_active_reservation(client, real_delete_g
 @pytest.mark.asyncio
 async def test_delete_device_blocked_as_transit_hop_only(client, real_delete_guard):
     """Issue #900: a device in no reservation's booked set but on a live fork's
-    wiring is refused, and the reservation is named as a transit holder."""
+    wiring is refused, and the reservation is named as a transit holder, by its purpose
+    and owner beside its id (issue #2153)."""
+    rid = str(uuid.uuid4())
+    name = {
+        "id": rid,
+        "user_id": str(uuid.uuid4()),
+        "owner_name": "alice",
+        "purpose": "Core soak",
+        "device_ids": [],
+    }
     tid = await _create_template(client)
     create_resp = await client.post("/devices", json=_device_payload(tid))
     device_id = create_resp.json()["id"]
@@ -421,15 +432,20 @@ async def test_delete_device_blocked_as_transit_hop_only(client, real_delete_gua
         ),
         patch(
             "app.services.device_delete_guard.find_cabling_dependents_for_device",
-            new=AsyncMock(return_value=CablingDependents(["r9"], 0, [])),
+            new=AsyncMock(return_value=CablingDependents([rid], 0, [])),
+        ),
+        patch(
+            "herd_common.reservation_names.call_service",
+            new=AsyncMock(return_value=httpx.Response(200, json=[name])),
         ),
     ):
         resp = await client.delete(f"/devices/{device_id}")
     assert resp.status_code == 409
     assert resp.json()["detail"] == {
         "error": "device_in_use",
-        "reservation_ids": ["r9"],
-        "transit_reservation_ids": ["r9"],
+        "reservation_ids": [rid],
+        "transit_reservation_ids": [rid],
+        "transit_reservations": [{"id": rid, "purpose": "Core soak", "owner_name": "alice"}],
     }
     get_resp = await client.get(f"/devices/{device_id}")
     assert get_resp.status_code == 200

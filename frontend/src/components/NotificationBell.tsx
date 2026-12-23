@@ -11,6 +11,7 @@ import {
 } from "@/api/notifications";
 import { removalFailureText } from "@/lib/removalOutcome";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 
 const DELETE_ANSWER_LOST_TEXT =
@@ -261,7 +262,8 @@ export function NotificationBell() {
                     >
                       {/* Spans, not divs: a button holds phrasing content only. */}
                       <span className="block text-sm font-medium text-gray-900">{n.title}</span>
-                      <span className="block text-xs text-gray-600 mt-0.5">{n.body}</span>
+                      {/* A body may hold a purpose, which is any text (issue #2153). */}
+                      <span className={`block text-xs text-gray-600 mt-0.5 ${BREAK_ANYWHERE_CLASS}`}>{n.body}</span>
                       <span className="block text-[11px] text-gray-400 mt-1">
                         {formatRelative(n.created_at)}
                       </span>

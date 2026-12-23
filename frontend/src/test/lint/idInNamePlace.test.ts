@@ -29,11 +29,12 @@ import { describe, expect, it } from "vitest";
  */
 const REFERENCES: Record<string, string> = {
   "/src/lib/nameLabels.ts: id": "Deleted secret <short id>: words, with the id beside them",
-  "/src/lib/connectionSharing.ts: id": "a reservation with no purpose, owner, or answer (TOPO-SHARE-15)",
+  "/src/lib/connectionSharing.ts: id":
+    "2 cuts: a reservation with no purpose, owner, or answer (TOPO-SHARE-15)",
   "/src/pages/InventoryPage.tsx: device.id": "the Inventory list's ID column",
   "/src/pages/ReservationsPage.tsx: reservation.id": "the Reservations list's ID column",
   "/src/components/topology-editor/ForkConflictDialog.tsx: reservationId":
-    "an admin's reference beside the holder (RES-FORK-24); alone: issue #2153",
+    "an admin's reference beside the holder (RES-FORK-24)",
   "/src/components/device-config/ApplyJobsPanel.tsx: j.run_id": "a run has no name",
   "/src/components/device-config/DeviceConfigSection.tsx: result.run_id": "a run has no name",
   "/src/components/reservations/AIApplyConfirmModal.tsx: pendingApply.job_id": "a job has no name",
@@ -53,8 +54,6 @@ const OTHER_ISSUES: Record<string, string> = {
   "/src/pages/TopologyTemplatesPage.tsx: t.created_by": "issue #2151",
   "/src/components/device-config/DeviceConfigSection.tsx: v.created_by": "issue #2151",
   "/src/components/device-config/ApplyJobsPanel.tsx: j.created_by": "issue #2151",
-  "/src/lib/errors.ts: (r.id as string)": "issue #2153",
-  "/src/api/inventory.ts: String(transit[0])": "issue #2153",
   "/src/components/devices/PortsSection.tsx: otherDeviceId": "issue #2154",
   "/src/pages/InventoryPage.tsx: otherDeviceId": "issue #2154",
 };

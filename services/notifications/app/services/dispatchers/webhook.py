@@ -47,6 +47,7 @@ class WebhookDispatcher:
             )
             return
 
+        # `body`, never `private_body`: the endpoint is the instance's, not the recipient's.
         payload = {
             "user_id": str(message.user_id),
             "event_type": message.event_type,

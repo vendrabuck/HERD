@@ -447,14 +447,15 @@ export interface ForkSkippedConstrainedEdge {
 }
 
 // One port already claimed by another ACTIVE reservation, from a save 409.
-// The holder's owner name and booked window come only for a holder the caller
-// may see (an admin sees every one; a non-admin one they own or all of whose
-// devices are visible to them, RES-FORK-24, issue #2068); the three come
-// together or not at all.
+// The holder's purpose (one bounded line, null when it has none), owner name,
+// and booked window come only for a holder the caller may see (an admin sees
+// every one; a non-admin one they own or all of whose devices are visible to
+// them, RES-FORK-24, issues #2068 and #2153); they come together or not at all.
 export interface ForkPortConflict {
   reservation_id: string;
   device_id: string;
   port: string;
+  purpose?: string | null;
   owner_name?: string;
   start_time?: string;
   end_time?: string;

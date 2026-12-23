@@ -299,7 +299,10 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
             },
         )
         assert moved.status_code == 409, f"expected 409, got {moved.status_code}: {moved.text}"
-        assert [r["id"] for r in moved.json()["detail"]["reservations"]] == [reservation_id]
+        # The topology's owner sees neither device, so the holder is its status only.
+        (holder,) = moved.json()["detail"]["reservations"]
+        assert set(holder) == {"status"}, holder
+        assert holder["status"] in ("PENDING_PROVISION", "ACTIVE"), holder
         versions = await user_client.get(f"/cabling/topologies/{topology_id}/versions")
         assert versions.json()["total"] == 1
     finally:

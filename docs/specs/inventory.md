@@ -782,9 +782,12 @@ deleted, and can be booked.
   Enforced in: `frontend/src/pages/DevicePage.tsx` (`handleDelete`, `DevicePage`, `UntypedFieldValues`); `frontend/src/lib/untypedFieldKeys.ts` (`fieldValueText`, `definedFieldTypes`); `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `deviceCabledCount`) \
   Pinned by: `frontend/src/test/pages/DevicePage.test.tsx` (`renders device details with template fields and masks passwords`, `toasts a readable message when delete is blocked by an active reservation (409)`, `keeps the cabled refusal on the page with the count and a link to Connections (issue #940)`); `frontend/src/test/pages/DevicePageFieldValues.test.tsx` (`a %s sees one rule on both sections, whatever the answer holds (%s)`)
 - **INV-DEV-14.** The delete refusal text names member and transit holders separately
-  and reports the true connection total, not the capped id sample. \
-  Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`) \
-  Pinned by: `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` (`names a single transit-only reservation`, `mentions both causes when the device is a member and a transit hop`, `reports the true total, not the capped id sample`)
+  and reports the true connection total, not the capped id sample. Up to three
+  transit holders are each named by purpose and owner, either one alone when the other is
+  blank, and by the first 8 characters of the id only when the server sent neither
+  (issue #2153); past three, `and N more` gives the count of the rest. \
+  Enforced in: `frontend/src/api/inventory.ts` (`deleteDeviceErrorMessage`, `transitHolderLabel`, `transitHoldersText`); `frontend/src/lib/connectionSharing.ts` (`reservationLabel`, `sentReservationName`) \
+  Pinned by: `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` (`names a single transit-only reservation`, `names the transit holder %j by purpose and owner`, `falls back to the short id when the names are %j`, `names up to three of the transit holders %j, then counts the rest`, `gives the short id of each of several holders the server did not name`, `mentions both causes when the device is a member and a transit hop`, `reports the true total, not the capped id sample`)
 - **INV-DEV-15.** Edit copies the device as it stands at that moment into the form, and
   the device page's Save sends only the fields the admin changed since then (name,
   topology type, status, or the whole `field_data` object); a status the admin did not
@@ -2436,11 +2439,17 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`, `_BLOCKING_STATUSES`); `services/inventory/app/services/device_delete_guard.py` (`find_cabling_dependents_for_device`) \
   Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_find_blocking_reservations_filters_non_blocking_statuses`); `services/inventory/tests/test_device_delete_guard.py` (`test_cabling_call_shape`, `test_matrix`)
 - **INV-DEL-3.** When either answer names a reservation, the delete answers 409
-  `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids"}`:
+  `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids",
+  "transit_reservations"}`:
   `reservation_ids` is the sorted union of both sources and `transit_reservation_ids`
-  the sorted ids that hold the device only as a fork hop. \
+  the sorted ids that hold the device only as a fork hop. `transit_reservations` lists
+  those last ones in the same order as `{id, purpose, owner_name}` (issue #2153), read
+  through reservations' `POST /internal/names` (`reservations.md` RES-INTERNAL-9), the
+  purpose one line of at most 120 characters or null; the route is an admin's, who may
+  see every reservation. An entry whose name could not be read is its `id` alone, and
+  the delete is refused all the same. \
   Enforced in: `services/inventory/app/services/device_delete_guard.py` (`assert_device_deletable`) \
-  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_matrix`, `test_member_whose_fork_also_touches_device_is_not_transit_only`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_active_reservation`, `test_delete_device_blocked_as_transit_hop_only`); `tests/integration/test_device_delete_guard.py` (`test_delete_blocked_by_active_reservation_then_succeeds_after_cancel`, `test_transit_switch_on_live_fork_blocks_delete_until_cancel`)
+  Pinned by: `services/inventory/tests/test_device_delete_guard.py` (`test_matrix`, `test_member_whose_fork_also_touches_device_is_not_transit_only`, `test_a_transit_holder_that_cannot_be_named_is_its_id_and_the_refusal_stands`, `test_no_name_is_read_for_a_member_alone`); `services/inventory/tests/test_devices.py` (`test_delete_device_blocked_by_active_reservation`, `test_delete_device_blocked_as_transit_hop_only`); `tests/integration/test_device_delete_guard.py` (`test_delete_blocked_by_active_reservation_then_succeeds_after_cancel`, `test_transit_switch_on_live_fork_blocks_delete_until_cancel`)
 - **INV-DEL-4.** Otherwise, when cabling reports any connection naming the device, the
   delete answers 409 `{"error": "device_cabled", "connection_count",
   "connection_ids"}` with the true count and cabling's sorted, capped id sample;
@@ -2857,7 +2866,7 @@ other error carries `detail` as a string or as the object shown.
 | 404 | `Driver package not found` | unknown driver package, one deleted while its upload (before its read-back), a metadata update, a file replace, or a delete of it was under way included | INV-DRV-1, INV-DRV-8, INV-DRV-10, INV-DRV-12, INV-DRV-13 |
 | 404 | `Hypervisor not found` | unknown hypervisor, one deleted while its create (before its read-back), an update, or a delete of it was under way included | INV-HYP-2, INV-HYP-5, INV-HYP-7, INV-HYP-8 |
 | 404 | `Device group not found` | unknown device group on read, update, delete, or a bulk route; one deleted while its create (before its read-back), an update of it, or a device or grant bulk add to it was under way | INV-GRP-1, INV-GRP-2, INV-GRP-3, INV-GRP-4, INV-GRP-6, INV-GRP-7, INV-GRP-8, INV-GRP-9, INV-GRP-18 |
-| 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids"}` | delete of a device a live reservation depends on | INV-DEL-3 |
+| 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids", "transit_reservations"}` | delete of a device a live reservation depends on | INV-DEL-3 |
 | 409 | `{"error": "device_cabled", "connection_count", "connection_ids"}` | delete of a device a connection names | INV-DEL-4 |
 | 409 | `{"error": "port_cabled", "connection_count", "connection_ids"}` | delete or rename of a port a connection names | INV-PORT-8, INV-PORT-10 |
 | 409 | `Device with name '<name>' already exists` | duplicate device name | INV-DEV-1, INV-DEV-11, INV-DYN-5 |
@@ -2926,6 +2935,7 @@ A rejected import row is not an HTTP error: it is a `reject` entry with a `reaso
 | inventory to auth | auth | `GET /groups/user/{id}` with the caller's JWT | a non-admin's user groups, for visibility | fail closed: 503 (INV-VIS-2) |
 | inventory to auth | auth | `GET /groups?skip=&limit=500` with the caller's JWT, paged until every wanted id is named, at most 200 pages | user group names for the by-device group lookup | fail closed: 503 (INV-GRP-11) |
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: reservations booking the device | fail closed: 503, a non-JSON 200 included (INV-DEL-5, INV-DEL-6) |
+| inventory to reservations | reservations | `POST /internal/names` (`X-Internal-Token`, 2 s in all) | delete guard: the purpose and owner of each transit holder | fail open: the refusal gives the ids alone (INV-DEL-3) |
 | inventory to cabling | cabling | `GET /internal/forks/by-device/{id}` (`X-Internal-Token`, 5 s) | delete guard: fork wiring and connections naming the device | fail closed: 503 (INV-DEL-5) |
 | inventory to cabling | cabling | `GET /connections/internal/by-port?device_id&port_name` (`X-Internal-Token`, 5 s) | port delete and rename guard: connections naming the port | fail closed: 503 (INV-PORT-8) |
 | inventory to secrets | secrets | `GET /internal/secrets/{id}/value` (`X-Internal-Token`, 10 s); only the status code and, on a 200, `managed_by` are read | hypervisor secret exists and no service manages it | fail closed: 404 and 409 are 422, a managed secret is 422, a 200 without a readable `managed_by` and anything else 503 (INV-HYP-3, INV-HYP-4, INV-HYP-17) |

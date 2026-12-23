@@ -61,6 +61,10 @@
       "/internal/held-devices"
     ],
     [
+      "POST",
+      "/internal/names"
+    ],
+    [
       "GET",
       "/internal/{reservation_id}"
     ],
@@ -703,6 +707,32 @@
         "purpose_classification_pending",
         "start_time",
         "status"
+      ],
+      "type": "object"
+    },
+    "ReservationName": {
+      "properties": {
+        "device_ids": "array",
+        "id": "string",
+        "owner_name": "string",
+        "purpose": "anyOf",
+        "user_id": "string"
+      },
+      "required": [
+        "device_ids",
+        "id",
+        "owner_name",
+        "purpose",
+        "user_id"
+      ],
+      "type": "object"
+    },
+    "ReservationNamesRequest": {
+      "properties": {
+        "reservation_ids": "array"
+      },
+      "required": [
+        "reservation_ids"
       ],
       "type": "object"
     },
