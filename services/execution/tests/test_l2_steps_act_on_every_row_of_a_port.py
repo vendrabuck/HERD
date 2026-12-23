@@ -363,7 +363,8 @@ async def _the_add_lands(stage: PortRowsStage, row_id, claims, allocation=None):
 async def test_a_landed_add_leaves_the_row_a_save_parked_owing_the_removal(stage, caplog):
     """The save dropped the port while a retry was inside its add, and could not log in to
     the switch, so it left the row owing the removal. The add lands: the row goes on owing
-    it, every column as the save left it, and one line says so."""
+    it, under the reason that says its join landed, every other column as the save left it,
+    and one line says so."""
     await stage.seed()
     row = await stage.seed_row(P1, status="FAILED", attempts=2)
     claims = await _claimed(stage, row)
@@ -374,13 +375,120 @@ async def test_a_landed_add_leaves_the_row_a_save_parked_owing_the_removal(stage
     with caplog.at_level(logging.WARNING):
         answered = await _the_add_lands(stage, row, claims)
     assert (answered.id, answered.status, answered.intended) == (row, *OWED)
-    assert await stage.columns(row) == before
+    assert answered.last_error == l2.LANDED_JOIN_PENDING_REMOVAL
+    names = [c.name for c in L2PortAssignment.__table__.c]
+    after = dict(zip(names, await stage.columns(row), strict=True))
+    changed = {n for n, was in zip(names, before, strict=True) if after[n] != was}
+    assert changed == {"last_error"}
     lines = [r for r in caplog.records if getattr(r, "action", "") == "l2_join_left_parked_row"]
     assert [r.vlan_assignment_id for r in lines] == [str(stage.n1)]
     stage.refuse = set()
     await stage.tick(stage.far)
     assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
     assert await stage.state() == {}
+
+
+@pytest.mark.parametrize("reason", ["JOIN_UNDO_PENDING_REMOVAL", "FROZEN_JOIN_PENDING_REMOVAL"])
+async def test_a_landed_add_keeps_the_reason_of_a_row_parked_for_a_landed_add(stage, reason):
+    """The two reasons #1413 judges by the row's own number carry more than that (a lost
+    join's undo turns the row back into a join), so the flip that is not made keeps them."""
+    await stage.seed()
+    row = await stage.seed_row(P1, status="FAILED")
+    claims = await _claimed(stage, row)
+    parked = {"intended": "RELEASED", "last_error": getattr(l2, reason)}
+    await stage.set_row(row, claimed_until=None, **parked)
+    await _the_add_lands(stage, row, claims)
+    assert await stage.row(row) == (*OWED, stage.n1)
+    assert await stage.last_error(row) == getattr(l2, reason)
+
+
+async def _owes_a_landed_join(stage: PortRowsStage, **values) -> uuid.UUID:
+    """P1's one row owes the removal of a join that landed on N1, and P1 is in N1."""
+    await stage.seed()
+    stage.configured[stage.s1, P1] = {stage.vlan}
+    reason = l2.LANDED_JOIN_PENDING_REMOVAL
+    return await stage.seed_row(
+        P1, status="FAILED", intended="RELEASED", **{"last_error": reason, **values}
+    )
+
+
+@pytest.mark.parametrize("by", ["key", "row_id"])
+async def test_a_failed_removal_keeps_the_reason_of_a_landed_join(stage, by, caplog):
+    """Either failure writer, with one line that a removal failed: the row is still judged
+    by its own number, so with another reservation joined on the port in another number the
+    removal is driven."""
+    row = await _owes_a_landed_join(stage)
+    async with TestSessionLocal() as s:
+        with caplog.at_level(logging.WARNING):
+            await l2.record_l2_failed(
+                *(s, stage.a, stage.n1, stage.s1, P1, 1, "remove_from_vlan failed: boom"),
+                intended="RELEASED",
+                row_id=row if by == "row_id" else None,
+            )
+    actions = [getattr(r, "action", "") for r in caplog.records]
+    assert actions.count("l2_landed_add_removal_failed") == 1
+    kept = (await stage.rows_of())[stage.n1]
+    assert (kept.id, kept.attempts, kept.last_error) == (row, 1, l2.LANDED_JOIN_PENDING_REMOVAL)
+    joined = await stage.another_reservation_joins()
+    await stage.tick(stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
+    await stage.check_only({joined})
+
+
+async def test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number(stage):
+    """The own-number rule in the other direction: no call when the port holds N1's number
+    live through another row."""
+    row = await _owes_a_landed_join(stage)
+    twin = await stage.allocation(stage.vlan, stage.older_fabric, [stage.s1])
+    await stage.seed_row(P1, vlan_assignment_id=twin)
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == []
+    assert (await stage.row(row))[0] == "RELEASED"
+    assert stage.on_the_port() == {stage.vlan}
+
+
+@pytest.mark.parametrize("frozen", [False, True], ids=["live", "frozen"])
+async def test_a_failed_re_add_over_a_landed_join_s_removal(stage, frozen):
+    """A build failure by key on the row's own allocation. On a live reservation the port
+    has a pending join, which the next tick drives; on a frozen one the row goes on owing
+    the removal, and keeps the reason that says so."""
+    row = await _owes_a_landed_join(stage, attempts=2)
+    if frozen:
+        await stage.freeze()
+    async with TestSessionLocal() as s:
+        await l2.record_l2_failed(
+            *(s, stage.a, stage.n1, stage.s1, P1, 1, "add_to_vlan failed: boom"),
+            intended="ACTIVE",
+        )
+    left = (await stage.rows_of())[stage.n1]
+    assert left.id == row
+    assert (left.intended, left.attempts, left.last_error) == (
+        ("RELEASED", 0, l2.LANDED_JOIN_PENDING_REMOVAL)
+        if frozen
+        else ("ACTIVE", 3, "add_to_vlan failed: boom")
+    )
+    await stage.tick(P1, stage.far)
+    driven = "remove_from_vlan" if frozen else "add_to_vlan"
+    assert stage.port_calls() == [(driven, stage.vlan)]
+
+
+async def test_a_save_settles_before_it_checks_the_allocations():
+    """N0 and N1 hold one number. The save joins P1 on N0, on the row that owes a removal
+    there, beside a pinned pending join on N1. The settlement releases that join, the last
+    row naming N1, and the reservation-wide check after it releases N1 in the same save."""
+    stage = PortRowsStage(TestSessionLocal, VLAN, VLAN)
+    await stage.seed()
+    stage.join_components()
+    pinned = f"{WIRING_PACKAGE_UNLOADABLE_PREFIX}DriverPackageError"
+    pending = await stage.seed_row(P1, status="FAILED", last_error=pinned)
+    owed = await stage.seed_row(
+        P1, status="FAILED", intended="RELEASED", vlan_assignment_id=stage.n0
+    )
+    await stage.save(P1, stage.far)
+    assert stage.port_calls() == [("add_to_vlan", VLAN)]
+    assert await stage.row(owed) == (*ACTIVE, stage.n0)
+    assert (await stage.row(pending))[0] == "RELEASED"
+    assert await stage.allocation_status(stage.n1) == "RELEASED"
 
 
 @pytest.mark.parametrize("claim", ["held", "cleared", "taken_over"])

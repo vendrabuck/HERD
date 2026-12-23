@@ -787,7 +787,7 @@ async def test_a_retry_failure_of_one_of_two_joins_lands_on_its_own_row(order):
     N1 first, the N1 add lands first and the N2 add is then skipped (the port is
     joined, `is_membership_active`), so the N2 row, which no pass would drive any more,
     owes the removal from its own number instead (issue #2176, WIRE-L2-8)."""
-    from app.services.l2_membership_service import JOIN_MOVED_PENDING_REMOVAL
+    from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
     from app.services.wiring_claim import WiringRowClaims
     from app.services.wiring_retry_service import _reattempt_l2_rows
 
@@ -812,7 +812,7 @@ async def test_a_retry_failure_of_one_of_two_joins_lands_on_its_own_row(order):
             "FAILED",
             "RELEASED",
             0,
-            JOIN_MOVED_PENDING_REMOVAL,
+            LANDED_JOIN_PENDING_REMOVAL,
         )
 
 

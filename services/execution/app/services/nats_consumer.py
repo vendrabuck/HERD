@@ -4591,6 +4591,7 @@ async def _reconcile_l2_memberships(
     the end of the pass. Called with none, this opens and clears its own.
     """
     from app.services.l2_membership_service import (
+        LANDED_JOIN_PENDING_REMOVAL,
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
         park_stale_l2_build_unless_number_held,
@@ -4746,6 +4747,10 @@ async def _reconcile_l2_memberships(
 
     async def _park_unless_number_held(db, row_id, reason, *, hold=None):
         read_row, vlan_id = stale_by_id[row_id]
+        # Issue #2176: beside an ACTIVE row of its port it is settled as WIRE-L2-8 settles
+        # one of a port the save keeps, under the reason of a join that may have landed.
+        if (str(read_row.switch_device_id), read_row.port) in current:
+            reason = LANDED_JOIN_PENDING_REMOVAL
         return await park_stale_l2_build_unless_number_held(
             db, row_id, reason, read_row=read_row, vlan_id=vlan_id, hold=hold
         )
@@ -6558,7 +6563,8 @@ async def _teardown_from_ledgers(
     on, and rows whose key also has an ACTIVE row are left as they are; an L2 row with
     a nil or dangling allocation, or an L3 pin with no routes, is released with no
     driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
-    owes a lost join's removal, is neither parked nor removed when an ACTIVE membership
+    owes the removal of a lost join (JOIN_UNDO_PENDING_REMOVAL) or of a landed one
+    (LANDED_JOIN_PENDING_REMOVAL), is neither parked nor removed when an ACTIVE membership
     of any reservation on an ACTIVE allocation holds the number of the row's allocation
     on its port (`settle_removal_if_number_held`); it is released with no
     driver call while it is still FAILED on the allocation the teardown read.
@@ -6568,8 +6574,8 @@ async def _teardown_from_ledgers(
     So each park keeps the row held (issue #1814, the parks' `hold`), unless another
     pass holds a live claim on it (only an L3 pin still intended ACTIVE can be parked
     so, a retry's build claim; its claim is cleared as before). An L2 row that owes a
-    lost join's removal is held the same way, through the same park, before it is
-    removed. While held, the tick's due selects and every claim skip it, and the manual
+    lost or a landed join's removal is held the same way, through the same park, before it
+    is removed. While held, the tick's due selects and every claim skip it, and the manual
     retry reports it `in_progress`. A layer's rows are parked before that layer's first
     driver call (so a pass that dies before reaching a row still leaves it in the shape
     the retry channels finish on a frozen reservation), and the pass then drives the
@@ -6628,6 +6634,7 @@ async def _teardown_ledger_rows(
     )
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
+        LANDED_JOIN_PENDING_REMOVAL,
         TEARDOWN_PENDING_VLAN_REMOVAL,
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
@@ -6731,11 +6738,14 @@ async def _teardown_ledger_rows(
         l2_failed = [row for row in all_failed if row.intended == "ACTIVE"]
         # Issue #1413: a row that owes the removal of a lost join's add is removed here
         # too, from the released number it names (the frozen reservation's success then
-        # releases it, settle_undone_join refusing a frozen row).
+        # releases it, settle_undone_join refusing a frozen row). So is one that owes the
+        # removal of a landed join (issue #2176), a pending join until a pass settled it
+        # or parked it: its attempts start again at 0 in the park below.
         l2_owed = [
             row
             for row in all_failed
-            if row.intended == "RELEASED" and row.last_error == JOIN_UNDO_PENDING_REMOVAL
+            if row.intended == "RELEASED"
+            and row.last_error in (JOIN_UNDO_PENDING_REMOVAL, LANDED_JOIN_PENDING_REMOVAL)
         ]
     if l2_rows or l2_failed or l2_owed:
         _nil = uuid.UUID(int=0)
@@ -6782,11 +6792,11 @@ async def _teardown_ledger_rows(
         # drives on a frozen reservation, so it is held for this pass's removal as a
         # parked row is: inside write_guard with an empty claim ledger (a row a retry
         # pass holds is left to that pass, whose own record settles it), through the L2
-        # park, which keeps an intended-RELEASED row's direction, attempts, and reason
-        # and only writes the hold. Only an admitted row is removed here. Issue #2081:
-        # first, under the same lock, a row whose number a live membership holds on its
-        # port is neither parked nor removed, and is released with no driver call while
-        # it is still FAILED on the allocation read here
+        # park, which keeps an intended-RELEASED row's direction and reason, writes the
+        # hold, and resets the attempts of a landed join's row alone. Only an admitted row
+        # is removed here. Issue #2081: first, under the same lock, a row whose number a
+        # live membership holds on its port is neither parked nor removed, and is released
+        # with no driver call while it is still FAILED on the allocation read here
         # (settle_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
             parked = None

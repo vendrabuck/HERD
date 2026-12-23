@@ -9,6 +9,8 @@ settled by the pass that meets it. Proven with the real functions on PostgreSQL 
   - a tick inside its add on N1 while a save parks that row and joins the port on N0, the
     add then landing: one ACTIVE row, the other owing its removal, and one save without the
     port, or the next tick, ends it;
+  - the same, and then the port leaves and another reservation's join of it is recorded
+    before the next tick: the removal from the landed add's number is driven all the same;
   - the same, with the parked row's removal driven by another tick before the add lands:
     the port comes to have two ACTIVE rows, and one save without it removes both;
   - two passes at once on one pending join beside an ACTIVE row, the second seen waiting on
@@ -259,6 +261,33 @@ async def test_an_add_that_lands_after_a_save_parked_its_row_leaves_one_active_r
     await stage.check(held=False)
 
 
+@pytest.mark.parametrize("then", ["the_reservation_ends", "a_save_drops_the_port"])
+async def test_a_number_left_on_a_port_keeps_a_row_until_its_removal_is_driven(stage, then):
+    """The tick's add on N1 lands after a save joined the port on N0 and parked N1's row.
+    The port then leaves, and another reservation joins it in a number of its own before the
+    next tick. Every number the port is in has a row after every pass, N1's row until its
+    removal has succeeded."""
+    _row, wires = await _pending_join_on_n1(stage)
+
+    async def the_save(reader):
+        await _reconcile_l2_memberships(stage.a, wires, reader.fresh(), stage.factory())
+        await stage.check_the_ledger()
+
+    await _add_lands_after(stage, wires, the_save)
+    assert stage.on_the_port() == {stage.older_vlan, stage.vlan}
+    if then == "a_save_drops_the_port":
+        await stage.save(stage.far)
+        joined = await stage.another_reservation_joins()
+        await stage.tick(stage.far)
+    await stage.freeze()
+    await stage.teardown()
+    if then == "the_reservation_ends":
+        joined = await stage.another_reservation_joins()
+        await stage.tick()
+    assert stage.port_calls().count(("remove_from_vlan", stage.vlan)) == 1
+    await stage.check_only({joined})
+
+
 async def test_two_active_rows_left_by_a_race_are_both_removed_by_one_save(stage):
     """The parked row's removal is driven, and the row RELEASED, before the add lands. N1
     has another member, so it is still ACTIVE and the add is recorded on a fresh row: P1 is
@@ -309,14 +338,14 @@ async def test_two_passes_at_once_settle_a_pending_join_once(stage, other):
             await asyncio.wait_for(settling.wait(), timeout=WAIT_SECONDS)
         return rows
 
-    async def park_once_waited_on(db, row_id, allocation_id):
+    async def park_once_waited_on(db, row_id, allocation_id, **reason):
         if not settling.is_set():
             settling.set()
             async with asyncio.timeout(15):
                 while not await stage.waited_on():
                     await asyncio.sleep(0.02)
             waited.append(True)
-        return await real_park(db, row_id, allocation_id)
+        return await real_park(db, row_id, allocation_id, **reason)
 
     async def the_other(reader):
         if other == "save":

@@ -6,7 +6,12 @@ WIRE-L2-8).
 
 `PortRowsStage` is `MovedJoinStage`: reservation A holds N0, the older allocation, whose
 member P2 on S2 stays wired in every save, and N1, in the component of S1. P1 on S1 is the
-port with a row on each. Two invariants:
+port with a row on each. S1 keeps a port in several numbers at once: `configured` holds the
+numbers each port is in, and every pass a stage runs ends in `check_the_ledger`, which
+holds the ledger to two invariants of its own: every number a port is configured in has a
+row naming it, and an allocation is released only when no row names it.
+
+Two invariants of the steps themselves:
 
 - after one save without P1 whose removals succeed, P1 has no `ACTIVE` row, each row's own
   number was removed once, and a removal that failed is owed on its own row;
@@ -19,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services.l2_membership_service import JOIN_MOVED_PENDING_REMOVAL
+from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
 from sqlalchemy import select
 
 from tests._held_allocation_stage import P1
@@ -37,13 +42,100 @@ class PortRowsStage(MovedJoinStage):
         self.refuse_numbers: set[tuple[str, int]] = set()
         # Every login and logout, which a pass that has nothing to drive must not make.
         self.sessions_opened = 0
+        # The switches as driven: the numbers each (switch, port) is configured in.
+        self.configured: dict[tuple[str, str], set[int]] = {}
 
     def _execute(self, driver_path, action, context, **kwargs):
         self.sessions_opened += action == "login"
         answer = super()._execute(driver_path, action, context, **kwargs)
-        if (action, (kwargs.get("method_kwargs") or {}).get("vlan_id")) in self.refuse_numbers:
+        called_with = kwargs.get("method_kwargs") or {}
+        number = called_with.get("vlan_id")
+        if (action, number) in self.refuse_numbers:
             return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
+        if answer["success"] and action in ("add_to_vlan", "remove_from_vlan"):
+            on_port = self.configured.setdefault(
+                (context.get("HERD_device_id"), called_with["port"]), set()
+            )
+            (on_port.add if action == "add_to_vlan" else on_port.discard)(number)
         return answer
+
+    async def _run(self, wires, body) -> list[tuple]:
+        async with self.sessions() as s:
+            before = await s.scalars(
+                select(VlanAssignment.id).where(VlanAssignment.status == "RELEASED")
+            )
+            released = set(before)
+        calls = await super()._run(wires, body)
+        await self.check_the_ledger(released)
+        return calls
+
+    async def check_the_ledger(self, released: set[uuid.UUID] = frozenset()) -> None:
+        """Every number a port is configured in has a row naming it that is not RELEASED, and
+        no such row names an allocation released since `released` was read. Rows of any
+        reservation count."""
+        async with self.sessions() as s:
+            rows = await s.execute(
+                select(
+                    L2PortAssignment.switch_device_id,
+                    L2PortAssignment.port,
+                    VlanAssignment.id.label("allocation"),
+                    VlanAssignment.vlan_id,
+                    VlanAssignment.status,
+                )
+                .join(VlanAssignment, VlanAssignment.id == L2PortAssignment.vlan_assignment_id)
+                .where(L2PortAssignment.status != "RELEASED")
+            )
+            named = rows.all()
+        gone = {row.allocation for row in named if row.status == "RELEASED"}
+        assert gone - released == set()
+        by_port = {(str(row.switch_device_id), row.port, row.vlan_id) for row in named}
+        numbers = {(*key, number) for key, held in self.configured.items() for number in held}
+        assert numbers - by_port == set()
+
+    def on_the_port(self) -> set[int]:
+        """The numbers P1 is configured in on S1."""
+        return self.configured.get((self.s1, P1), set())
+
+    async def another_reservation_joins(self) -> int:
+        """Another reservation's join of P1 on S1 is recorded, in a number of its own."""
+        number = self.vlan + 500
+        async with self.sessions() as s:
+            allocation = VlanAssignment(
+                reservation_id=uuid.uuid4(),
+                fabric_id=uuid.uuid4(),
+                vlan_id=number,
+                switch_device_ids=[self.s1],
+                defined_switch_ids=[self.s1],
+                created_switch_ids=[self.s1],
+                status="ACTIVE",
+            )
+            s.add(allocation)
+            await s.flush()
+            s.add(
+                L2PortAssignment(
+                    reservation_id=allocation.reservation_id,
+                    vlan_assignment_id=allocation.id,
+                    switch_device_id=uuid.UUID(self.s1),
+                    port=P1,
+                    status="ACTIVE",
+                    intended="ACTIVE",
+                )
+            )
+            await s.commit()
+        self.configured.setdefault((self.s1, P1), set()).add(number)
+        return number
+
+    async def a_join_that_landed_beside_the_active_row(self) -> None:
+        """P1 is ACTIVE on N0 beside a pending join on N1 whose add landed although its call
+        timed out: P1 is configured in both numbers."""
+        await self.two_rows(ACTIVE, PENDING, "n0_first")
+        self.configured[self.s1, P1] = {self.older_vlan, self.vlan}
+
+    async def check_only(self, numbers: set[int]) -> None:
+        """A has no row of P1 left, N1 is RELEASED, and P1 is in `numbers` alone."""
+        assert await self.state() == {}
+        assert await self.allocation_status(self.n1) == "RELEASED"
+        assert self.on_the_port() == numbers
 
     async def two_rows(self, on_n0, on_n1, order: str, **n1_values) -> tuple[uuid.UUID, uuid.UUID]:
         """Seed P1's rows in the given (status, intended) states; their ids, N0's first."""
@@ -198,7 +290,7 @@ async def a_tick_settles_the_pending_join_it_selects(stage: PortRowsStage, switc
     assert await stage.tick(P1, stage.far) == []
     assert stage.sessions_opened == 0
     await stage.check_owed_beside(ACTIVE)
-    assert await stage.last_error(n1_row) == JOIN_MOVED_PENDING_REMOVAL
+    assert await stage.last_error(n1_row) == LANDED_JOIN_PENDING_REMOVAL
     assert (await stage.rows_of())[stage.n1].attempts == 0
     assert await stage.columns(n0_row) == before
     stage.refuse, stage.broken = set(), set()
@@ -253,6 +345,62 @@ async def the_two_allocations_hold_one_number(stage: PortRowsStage, by: str):
     assert [d for d in stage.drives if d[0] == "delete_vlan"] == []
 
 
+async def a_settled_join_that_landed(stage: PortRowsStage, then: str):
+    """A tick settles a pending join that had landed. The port then leaves, by a save or
+    because the reservation ends, and another reservation joins it in a number of its own
+    before the next tick: the removal from N1's number is driven all the same."""
+    await stage.a_join_that_landed_beside_the_active_row()
+    await stage.tick(P1, stage.far)
+    if then == "the_reservation_ends":
+        await stage.freeze()
+        await stage.teardown()
+    else:
+        await stage.save(stage.far)
+        assert await stage.state() == {stage.n1: OWED}
+    joined = await stage.another_reservation_joins()
+    await stage.tick(stage.far)
+    assert stage.port_calls().count(("remove_from_vlan", stage.vlan)) == 1
+    await stage.check_only({joined})
+
+
+async def a_settled_join_whose_removal_is_refused(stage: PortRowsStage, then: str):
+    """The switch refuses the removal until no tick drives the row any more. The end of the
+    reservation drives it again, with its attempts back at 0: a removal refused there too is
+    driven by the tick after it."""
+    await stage.a_join_that_landed_beside_the_active_row()
+    refused = {("remove_from_vlan", stage.vlan)}
+    stage.refuse_numbers = refused
+    for _ in range(5):
+        await stage.tick(P1, stage.far)
+    stage.drives.clear()
+    assert await stage.tick(P1, stage.far) == []
+    if then == "the_switch_answers":
+        stage.refuse_numbers = set()
+    await stage.freeze()
+    await stage.teardown()
+    if then == "the_teardown_is_refused_too":
+        assert await stage.state() == {stage.n1: OWED}
+        stage.refuse_numbers = set()
+        await stage.tick()
+    await stage.check_only(set())
+
+
+async def a_dropped_port_s_landed_join_whose_removal_is_refused(stage: PortRowsStage, then: str):
+    """The save that drops the port removes it from N0, and the switch refuses its removal
+    from N1. The row goes on owing it, whoever joins the port before the next pass."""
+    await stage.a_join_that_landed_beside_the_active_row()
+    stage.refuse_numbers = {("remove_from_vlan", stage.vlan)}
+    await stage.save(stage.far)
+    stage.refuse_numbers = set()
+    assert stage.on_the_port() == {stage.vlan}
+    if then == "the_reservation_ends":
+        await stage.freeze()
+        await stage.teardown()
+    joined = await stage.another_reservation_joins()
+    await stage.tick(stage.far)
+    await stage.check_only({joined})
+
+
 SEQUENCES = {
     **{
         f"both_removed_{order}": (lambda stage, o=order: one_save_removes_both(stage, o))
@@ -278,4 +426,25 @@ SEQUENCES = {
         for order in ORDERS
     },
     "two_pending_one_held": two_pending_joins_of_which_a_tick_reads_one,
+    **{
+        f"{name}_then_{then}": (lambda stage, s=sequence, t=then: s(stage, t))
+        for name, sequence, ends in (
+            (
+                "settled_landed_join",
+                a_settled_join_that_landed,
+                ("the_reservation_ends", "a_save_drops_the_port"),
+            ),
+            (
+                "removal_refused_to_the_cap",
+                a_settled_join_whose_removal_is_refused,
+                ("the_switch_answers", "the_teardown_is_refused_too"),
+            ),
+            (
+                "dropped_landed_join_refused",
+                a_dropped_port_s_landed_join_whose_removal_is_refused,
+                ("the_reservation_ends", "a_tick"),
+            ),
+        )
+        for then in ends
+    },
 }
