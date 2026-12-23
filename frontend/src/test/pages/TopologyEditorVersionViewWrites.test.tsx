@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ vi.mock("react-hot-toast", () => ({
     success: toastSuccess,
     custom: vi.fn(),
     dismiss: vi.fn(),
+    remove: vi.fn(),
   }),
 }));
 
@@ -72,11 +73,13 @@ vi.mock("@/components/reservations/CreateReservationModal", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { ALICE, ALICE_NEXT, CAROL, changeAccount, sentBy, signIn, startSignedOut } from "../fixtures/accountChange";
 import { waitForCanvasReady } from "../canvasReady";
 import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
-import { FORK_RESTORE_TIMEOUT_MS } from "@/api/reservations";
+import { FORK_RESTORE_TIMEOUT_MS, trackForkWrite, useReservationForkToEdit } from "@/api/reservations";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
+import { resetOnSignOut, stopResetOnSignOut } from "@/queryClient";
 import { useAuthStore } from "@/stores/authStore";
 import { useTopologyStore } from "@/stores/topologyStore";
 
@@ -1340,5 +1343,205 @@ describe("nothing is booked or saved from a version on screen (issue #2242)", ()
     // The unsaved move holds the navigation: the person is still here.
     showsNoView();
     expect(onScreen()).toEqual(["n-own"]);
+  });
+});
+
+describe("the live editor's writes belong to the account that made them (IAM-UI-2, IAM-UI-19)", () => {
+  // Every write of the test: who sent it, and what.
+  let writes: string[];
+  let stopReset: () => void;
+  const record = ({ request }: { request: Request }) => {
+    if (request.method === "GET" || request.url.endsWith("/pathfind/batch")) return;
+    writes.push(`${sentBy(request)} ${request.method} ${new URL(request.url).pathname.replace(`/api/reservations/${RES_ID}`, "")}`);
+  };
+
+  beforeEach(() => {
+    // The app's own subscription; each test starts one for its own client.
+    stopResetOnSignOut();
+    writes = [];
+    server.events.on("request:start", record);
+    startSignedOut();
+    signIn(ALICE, "RA");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    // While the reset still listens: it empties the list of writes never answered here.
+    act(() => useAuthStore.getState().clearAuth());
+    stopReset();
+    server.events.removeListener("request:start", record);
+    onlineManager.setOnline(true);
+    startSignedOut();
+  });
+
+  // As the app's layout draws it: anew for each account, and not at all while signed out.
+  function PageOfTheAccount() {
+    const account = useAuthStore((s) => (s.isAuthenticated ? s.lastSubject : null));
+    return account === null ? null : <TopologyEditorPage key={account} />;
+  }
+
+  const commitOffered = () => waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+
+  async function openAsAlice() {
+    const client = newClient();
+    client.mount();
+    stopReset = resetOnSignOut(client);
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}?reservationId=${RES_ID}`]}>
+          <Routes>
+            <Route path="/topology/:id" element={<PageOfTheAccount />} />
+          </Routes>
+        </MemoryDataRouter>
+      </QueryClientProvider>,
+    );
+    await commitOffered();
+  }
+
+  const PUT = "alice PUT /fork/canvas";
+  const RESTORE = "alice POST /fork/versions/v-1/restore";
+  type Lab = ReturnType<typeof serve>;
+  const commit = () => fireEvent.click(button("Commit to reservation"));
+  /** Each write of the fork, left without an answer until `until`. */
+  const WRITES: Record<string, { start: (lab: Lab, until: Promise<void>) => Promise<void> | void; sent: string[] }> = {
+    "a draft": {
+      start: async (lab, until) => {
+        lab.answer.draft = () => until;
+        moveOwnNode(40);
+        await clickInHistory("Preview");
+      },
+      sent: [PUT],
+    },
+    "a Commit at its device change": {
+      start: (lab, until) => {
+        lab.answer.patch = () => until;
+        act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
+        commit();
+      },
+      sent: ["alice PATCH "],
+    },
+    "a Commit at its fork save": {
+      start: (lab, until) => {
+        lab.answer.forkSave = () => until;
+        commit();
+      },
+      sent: ["alice POST /fork/save"],
+    },
+    "a Commit waiting for the network": {
+      start: async () => {
+        onlineManager.setOnline(false);
+        commit();
+        await screen.findByRole("button", { name: "Committing..." });
+      },
+      sent: [],
+    },
+    "a Restore": {
+      start: async (lab, until) => {
+        lab.answer.restore = () => until;
+        await confirmForkRestore();
+      },
+      sent: [RESTORE],
+    },
+  };
+
+  describe.each(["a sign-out, then a sign-in", "new tokens of another account"])("on %s", (way) => {
+    it.each(Object.keys(WRITES))(
+      "%s still out is not waited for by the editor opened next, and nothing follows its answer",
+      async (write) => {
+        const lab = serve();
+        await openAsAlice();
+        const answered = held();
+        await WRITES[write].start(lab, answered.until);
+        await waitFor(() => expect(writes).toEqual(WRITES[write].sent));
+        await changeAccount(way);
+        act(() => onlineManager.setOnline(true));
+        // Well inside the bound the wait for a write has.
+        await commitOffered();
+        answered.release();
+        await wait(200);
+        expect(writes).toEqual(WRITES[write].sent);
+        expect(toastError).not.toHaveBeenCalled();
+        expect(toastSuccess).not.toHaveBeenCalled();
+        expect(button("Commit to reservation")).toBeEnabled();
+        expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+      },
+    );
+  });
+
+  describe("a restore's bounds", () => {
+    const WAITS = ["a draft", "the version", "the restore"] as const;
+    const turn = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await new Promise((resolve) => realSetTimeout(resolve, 5));
+      });
+    async function until(done: () => boolean) {
+      for (let i = 0; i < 300 && !done(); i++) await turn(0);
+      expect(done()).toBe(true);
+    }
+
+    async function restoreWaitingFor(unanswered: (typeof WAITS)[number]) {
+      const lab = serve();
+      await openAsAlice();
+      let asked = false;
+      const never = () => {
+        asked = true;
+        return new Promise<void>(() => {});
+      };
+      if (unanswered === "a draft") {
+        moveOwnNode(40);
+        lab.answer.draft = never;
+      } else if (unanswered === "the version") lab.answer.version = never;
+      else lab.answer.restore = never;
+      await clickInHistory("Restore");
+      const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await until(() => asked);
+      return [...writes];
+    }
+
+    it.each(WAITS)("%s unanswered: the bound says and holds nothing once the account changed", async (unanswered) => {
+      const before = await restoreWaitingFor(unanswered);
+      signIn(CAROL, "RC");
+      await until(() => screen.queryByRole("button", { name: "Commit to reservation" }) !== null);
+      await turn(FORK_RESTORE_TIMEOUT_MS * 2);
+      for (let i = 0; i < 20; i++) await turn(0);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(writes).toEqual(before);
+      expect(button("Commit to reservation")).toBeEnabled();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+    });
+
+    it.each(WAITS)("%s unanswered: the bound ends the restore for new tokens of the same account", async (unanswered) => {
+      await restoreWaitingFor(unanswered);
+      signIn(ALICE_NEXT, "RA2");
+      await turn(FORK_RESTORE_TIMEOUT_MS);
+      await until(() => toastError.mock.calls.length > 0);
+      expect(toastText(toastError.mock.calls[0][0])).toMatch(
+        unanswered === "the restore" ? /^No usable answer came back/ : /^v1 was not restored/,
+      );
+      await until(() => screen.queryByRole("button", { name: "Restoring version..." }) === null);
+    });
+  });
+
+  it.each([
+    ["another account", CAROL, 0],
+    ["new tokens of the same account", ALICE_NEXT, 1],
+  ])("the editor's wait for earlier writes goes on to its read by account: %s", async (_name, next, reads) => {
+    const lab = serve();
+    const client = newClient();
+    stopReset = resetOnSignOut(client);
+    const write = held();
+    void trackForkWrite(RES_ID, write.until);
+    const view = renderHook(() => useReservationForkToEdit(RES_ID), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await wait(50);
+    view.unmount();
+    signIn(next, "R2");
+    write.release();
+    await wait(100);
+    expect(lab.sent.forkReads).toBe(reads);
   });
 });
