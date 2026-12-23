@@ -285,6 +285,8 @@ async def record_l1_connect(
             "released_at": None,
             # The row is settled ACTIVE, so it holds no drive claim (issue #817).
             "claimed_until": None,
+            # The time of this connect, which supersede_release_if_reclaimed orders by.
+            "created_at": func.now(),
         }
         if physical_connection_id and reusable.physical_connection_id is None:
             values["physical_connection_id"] = _as_uuid(physical_connection_id)
@@ -825,7 +827,8 @@ async def supersede_release_if_reclaimed(
     cross-reservation, port-level query reaches. Returns True when the row was
     superseded (and now RELEASED), False when a driver disconnect is still warranted.
 
-    Only a row recorded no earlier than this one (`created_at`) is newer (issue #2283).
+    Only a row recorded no earlier than this one (`created_at`, which `record_l1_connect`
+    renews when it connects a FAILED row) is newer (issue #2283).
     An older row on the port is the one whose cross-connect is gone: this pair was made
     over it, so this pair is the one on the switch, and its disconnect is driven.
     """

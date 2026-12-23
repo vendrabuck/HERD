@@ -4658,8 +4658,10 @@ async def _reconcile_l2_memberships(
     definition_scope = await _derive_l2_definition_scope(intended_wires, ctx)
 
     async with get_db_session() as db:
-        active_rows = await active_memberships_for_reservation(db, reservation_id)
+        # FAILED first, then ACTIVE, as the L1 pass reads them: a retry's join recorded
+        # between the two reads is then in the second list.
         failed_rows = await failed_memberships_for_reservation(db, reservation_id)
+        active_rows = await active_memberships_for_reservation(db, reservation_id)
     # The ports this reservation is joined on, for the add side. The remove side is built
     # from the rows themselves (issue #2203): a port may hold an ACTIVE row on each of two
     # allocations (WIRE-LEDGER-3), and each row's own number is removed.
@@ -5930,8 +5932,10 @@ async def _reconcile_l3_adjacency(
     wired_ports = _wired_ports_by_device(intended_wires)
 
     async with get_db_session() as db:
-        active_rows = await get_route_assignments(db, reservation_id)
+        # FAILED first, then ACTIVE, as the L1 pass reads them: a retry's provision recorded
+        # between the two reads is then in the second list.
         failed_rows = await failed_route_assignments_for_reservation(db, reservation_id)
+        active_rows = await get_route_assignments(db, reservation_id)
     current: dict[str, object] = {str(row.device_id): row for row in active_rows}
 
     # Stale-build widening (issue #491): FAILED intended-ACTIVE pins whose switch left
@@ -6400,8 +6404,10 @@ async def _apply_wiring_changed(
                 canonical_port_pair as _canon,
             )
 
-            active_rows = await active_assignments_for_reservation(db, reservation_id)
+            # FAILED first, then ACTIVE: a retry's connect recorded between the two reads
+            # is then in the second list, or in both. In the other order it is in neither.
             failed_rows = await failed_assignments_for_reservation(db, reservation_id)
+            active_rows = await active_assignments_for_reservation(db, reservation_id)
         current: dict[tuple[str, str, str], None] = {}
         for row in active_rows:
             ca, cb = _canon(row.port_a, row.port_b)

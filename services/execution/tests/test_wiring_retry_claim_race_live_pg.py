@@ -89,6 +89,7 @@ tick that runs in that window skips those rows for that tick.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import threading
 import uuid
 from datetime import timedelta
@@ -3070,11 +3071,9 @@ async def test_a_pair_a_retry_drives_the_other_way_is_put_right_by_the_redeliver
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("step", ["commit", "end", "the_newer_ends_first"])
-async def test_a_port_a_newer_row_holds_is_never_released_by_the_older_one(session_factory, step):
-    """Two reservations on one Layer 1 switch. The first's row says port 62 is joined to 61;
-    the second's pass then connects 62 to 64. Letting the first row go, by a version without
-    the line or by the end of the reservation, asks the switch for nothing and settles the
-    row. The second's own end disconnects its pair, once, also while the older row stands."""
+async def test_two_rows_on_a_port_are_settled_by_the_newer_one(session_factory, step):
+    """Two rows name port 62 of one switch. Letting the older one go settles it with no call;
+    letting the newer one go disconnects its pair, once, in either order."""
     from app.services.nats_consumer import _teardown_from_ledgers
 
     first, second = uuid.uuid4(), uuid.uuid4()
@@ -3139,3 +3138,234 @@ async def test_a_port_a_newer_row_holds_is_never_released_by_the_older_one(sessi
         assert calls == [*made, ("disconnect_ports", "0/0/62", "0/0/64")]
     assert ended == ["RELEASED"]
     assert await _foreign_ledger_snapshot(session_factory, first) == snapshot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["the_other_goes_first", "it_goes_first"])
+async def test_a_row_connected_after_a_failure_is_ordered_by_its_connect(session_factory, step):
+    """Two rows name port 62 of one switch. The first is recorded FAILED, the second is
+    connected, and then a new version connects the first. So the first is the newer of the
+    two (WIRE-LEDGER-16): letting the second go settles it with no call, and letting the
+    first go disconnects its pair, once."""
+    from app.services.nats_consumer import _teardown_from_ledgers
+
+    first, second = uuid.uuid4(), uuid.uuid4()
+    calls: list[tuple] = []
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        if action in _ROW_ACTIONS:
+            ports = kwargs["method_kwargs"]
+            calls.append((action, ports["port_a"], ports["port_b"]))
+        return SUCCESS
+
+    patches, reader = _patches(execute_fn, first)
+    reader = reader.replace(protected_ports=always(frozenset()))
+
+    def _asks_for(*pair):
+        return reader.replace(fork_intents=always(_wires_for_pair(*pair) if pair else []))
+
+    async def _own_row(reservation_id):
+        async with session_factory() as db:
+            return (
+                await db.scalars(
+                    select(L1ConnectionAssignment).where(
+                        L1ConnectionAssignment.reservation_id == reservation_id
+                    )
+                )
+            ).one()
+
+    snapshot = await _foreign_ledger_snapshot(session_factory, first)
+    for p in patches:
+        p.start()
+    try:
+        failed_id = await _seed_failed_l1(session_factory, first, "ACTIVE")
+        recorded = (await _own_row(first)).created_at
+        await _apply_version(session_factory, second, 1, _asks_for("0/0/62", "0/0/64"))
+        await _apply_version(session_factory, first, 1, _asks_for("0/0/61", "0/0/62"))
+        made = list(calls)
+        connected = await _own_row(first)
+        between = (await _own_row(second)).created_at
+        goes = second if step == "the_other_goes_first" else first
+        await _apply_version(session_factory, goes, 2, _asks_for())
+        after = list(calls)
+        statuses = [(await _own_row(res)).status for res in (first, second)]
+        stays = first if goes is second else second
+        await _teardown_from_ledgers(str(stays), reader, _session_ctx(session_factory))
+        ended = (await _own_row(stays)).status
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, first)
+        await _cleanup(session_factory, second)
+
+    its_pair, other_pair = ("0/0/61", "0/0/62"), ("0/0/62", "0/0/64")
+    assert made == [("connect_ports", *other_pair), ("connect_ports", *its_pair)]
+    assert (connected.id, connected.status) == (failed_id, "ACTIVE")
+    assert recorded < between < connected.created_at
+    if step == "the_other_goes_first":
+        assert after == made
+        assert statuses == ["ACTIVE", "RELEASED"]
+        assert calls == [*made, ("disconnect_ports", *its_pair)]
+    else:
+        assert after == [*made, ("disconnect_ports", *its_pair)]
+        assert statuses == ["RELEASED", "ACTIVE"]
+        assert calls == [*after, ("disconnect_ports", *other_pair)]
+    assert ended == "RELEASED"
+    assert await _foreign_ledger_snapshot(session_factory, first) == snapshot
+
+
+_LEDGER_READS = {
+    "l1": (
+        "app.services.l1_assignment_service.active_assignments_for_reservation",
+        "app.services.l1_assignment_service.failed_assignments_for_reservation",
+    ),
+    "l2": (
+        "app.services.l2_membership_service.active_memberships_for_reservation",
+        "app.services.l2_membership_service.failed_memberships_for_reservation",
+    ),
+    "l3": (
+        "app.services.route_service.get_route_assignments",
+        "app.services.route_service.failed_route_assignments_for_reservation",
+    ),
+}
+_SWITCH_TYPE = {"l1": "Layer 1 Switch", "l2": "Layer 2 Switch", "l3": "Layer 3 Switch"}
+_BUILD_ACTION = {"l1": "connect_ports", "l2": "add_to_vlan", "l3": "configure_route"}
+
+
+def _between_the_two_reads(layer, run):
+    """Patches for a pass's reads of its ACTIVE and its FAILED rows: `run()` runs whole
+    after the first of the two and before the second, whichever comes first."""
+    state = {"reads": 0}
+
+    def _then_run(target):
+        module, name = target.rsplit(".", 1)
+        real = getattr(importlib.import_module(module), name)
+
+        async def _read(db, reservation_id):
+            rows = await real(db, reservation_id)
+            state["reads"] += 1
+            if state["reads"] == 1:
+                await run()
+            return rows
+
+        return patch(target, new=_read)
+
+    return [_then_run(target) for target in _LEDGER_READS[layer]], state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wanted", [False, True], ids=["dropped", "kept"])
+@pytest.mark.parametrize(
+    "layer, rebuilt",
+    [("l1", "as_it_was"), ("l2", "as_it_was"), ("l2", "anew"), ("l3", "as_it_was"), ("l3", "anew")],
+)
+async def test_a_row_a_retry_builds_between_the_two_reads_of_a_pass_is_seen(
+    session_factory, layer, rebuilt, wanted
+):
+    """A pass reads its FAILED rows and its ACTIVE rows in two statements. A manual retry
+    runs whole between them and builds the FAILED row, from the wiring before the save. A
+    version that drops the line removes what the retry built, once; a version that keeps it
+    drives nothing. The row is then in both lists, read FAILED first, and the pass goes by
+    what the retry recorded: `anew` is a join on another VLAN allocation, or a route pin
+    with other routes, than the FAILED row held."""
+    reservation_id = uuid.uuid4()
+    foreign_before = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    common = {
+        "reservation_id": reservation_id,
+        "status": "FAILED",
+        "intended": "ACTIVE",
+        "attempts": HIDDEN_ATTEMPTS,
+        "last_error": "driver timeout",
+    }
+    async with session_factory() as db:
+        if layer == "l1":
+            row = L1ConnectionAssignment(
+                switch_device_id=SWITCH_ID, port_a="0/0/94", port_b="0/0/95", **common
+            )
+        elif layer == "l2":
+            allocation = VlanAssignment(
+                reservation_id=reservation_id,
+                fabric_id=uuid.uuid4(),
+                vlan_id=4001,
+                switch_device_ids=[str(SWITCH_ID)],
+                status="RELEASED" if rebuilt == "anew" else "ACTIVE",
+            )
+            db.add(allocation)
+            await db.flush()
+            row = L2PortAssignment(
+                vlan_assignment_id=allocation.id,
+                switch_device_id=SWITCH_ID,
+                port="0/0/94",
+                **common,
+            )
+        else:
+            row = RouteAssignment(
+                device_id=SWITCH_ID, routes=[] if rebuilt == "anew" else [_LATE_ROUTE], **common
+            )
+        db.add(row)
+        await db.commit()
+        row_id = row.id
+
+    calls: list[tuple] = []
+
+    def execute_fn(driver_path, action, context, **kwargs):
+        if action in _ROW_ACTIONS:
+            named = kwargs["method_kwargs"]
+            # A join also names its tagging, which a removal does not.
+            kept = {k: v for k, v in named.items() if v is not None and k != "tag"}
+            calls.append((action, kept))
+        return SUCCESS
+
+    async def _device(device_id):
+        if str(device_id) == str(SWITCH_ID):
+            return {**SWITCH_DATA, "connection_type": _SWITCH_TYPE[layer]}
+        return {"id": str(device_id), "name": "dut", "connection_type": "Server", "field_data": {}}
+
+    patches, reader = _patches(execute_fn, reservation_id)
+    wires = _wires_for_pair("0/0/94", "0/0/95")[: 2 if layer == "l1" else 1]
+    reader = reader.replace(
+        devices=_device,
+        protected_ports=always(frozenset()),
+        latest_configs=always({"config": {"routes": [_LATE_ROUTE]}}),
+    )
+    retry_reader = reader.replace(fork_intents=always(wires))
+    pass_reader = reader.replace(fork_intents=always(wires if wanted else []))
+    outcomes: list[str] = []
+
+    async def _retry():
+        done = await reattempt_reservation(
+            reservation_id, _session_ctx(session_factory), reader=retry_reader
+        )
+        outcomes.extend(result["outcome"] for result in done["results"])
+
+    reads, state = _between_the_two_reads(layer, _retry)
+    patches += [
+        *reads,
+        patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={})),
+        patch(
+            "app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=uuid.uuid4())
+        ),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        await _apply_version(session_factory, reservation_id, 1, pass_reader)
+        async with session_factory() as db:
+            final = await db.get(_LEDGER[layer], row_id)
+        applied = await _applied_version(session_factory, reservation_id)
+        foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+        await _cleanup(session_factory, reservation_id)
+
+    assert outcomes == ["reconnected"]
+    assert state["reads"] == 2
+    built = calls[0]
+    assert built[0] == _BUILD_ACTION[layer]
+    if layer == "l2":
+        assert (built[1]["vlan_id"] == 4001) is (rebuilt == "as_it_was")
+    assert calls[1:] == ([] if wanted else [(_RELEASE_ACTION[layer], built[1])])
+    assert (final.status, final.claimed_until) == ("ACTIVE" if wanted else "RELEASED", None)
+    assert applied == 1
+    assert foreign_after == foreign_before

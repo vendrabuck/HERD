@@ -8,8 +8,7 @@ new version, so it meets rows the version did not change. Three bounds hold it:
   the version is not stamped, so the event is applied again;
 - a failed pair the fork still asks for, whose attempts reached the retry cap, waits for a
   manual retry (WIRE-STALE-5);
-- a release whose port a newer row of another reservation holds is settled with no driver
-  call (WIRE-LEDGER-16), and the terminal teardown keeps to the same rule.
+- of two rows on one port the newer one decides (WIRE-LEDGER-16).
 
 In-memory SQLite; the same bounds against Postgres, with the two passes really overlapping,
 are in test_wiring_retry_claim_race_live_pg.py.
@@ -23,6 +22,7 @@ import pytest
 from app.config import settings
 from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
+from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.services.l1_assignment_service import due_failed_rows
 from app.services.nats_consumer import (
@@ -48,7 +48,7 @@ engine = create_async_engine(
 )
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
-RES, OTHER, SWITCH, OTHER_SWITCH = (uuid.uuid4() for _ in range(4))
+RES, OTHER, SWITCH, OTHER_SWITCH, VLAN_SWITCH = (uuid.uuid4() for _ in range(5))
 PAIR, BESIDE = ("p1", "p2"), ("p7", "p8")
 CAP = settings.wiring_retry_max_attempts
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -83,6 +83,18 @@ def _wires(*pairs) -> list[dict]:
                 }
             )
     return wires
+
+
+def _join(port) -> dict:
+    """A cable from a device to a port of the Layer 2 switch, which joins that port."""
+    return {
+        "device_a_id": str(uuid.uuid4()),
+        "port_a": "e0",
+        "device_b_id": str(VLAN_SWITCH),
+        "port_b": port,
+        "layer": "L2",
+        "edge_key": f"join-{port}",
+    }
 
 
 async def _seed(status, pair=PAIR, *, intended="ACTIVE", res=RES, switch=SWITCH, **values):
@@ -121,7 +133,7 @@ async def _applied() -> int | None:
 
 
 async def _device(device_id):
-    if device_id not in (str(SWITCH), str(OTHER_SWITCH)):
+    if device_id not in (str(SWITCH), str(OTHER_SWITCH), str(VLAN_SWITCH)):
         return {"id": device_id, "name": "dut", "connection_type": "Server", "field_data": {}}
     return {
         "id": device_id,
@@ -130,23 +142,28 @@ async def _device(device_id):
         "driver_id": str(uuid.uuid4()),
         "driver_sha256": "sha",
         "driver_filename": "d.zip",
-        "connection_type": "Layer 1 Switch",
+        "connection_type": f"Layer {2 if device_id == str(VLAN_SWITCH) else 1} Switch",
         "field_data": {},
     }
 
 
 class _Switch:
     """The switch the passes drive: `calls` is what it was asked, `trouble` why it cannot be
-    driven, `failing` the actions it refuses, and `during` runs inside each port call."""
+    driven, `failing` the actions it refuses, and `during` runs inside each port call. `joined`
+    is the ports a Layer 2 switch, under the same trouble, was asked to join."""
 
     def __init__(self, trouble=None, failing=(), during=None):
         self.calls: list[tuple] = []
+        self.joined: list[str] = []
         self.trouble, self.failing, self.during = trouble, failing, during
 
     async def _drive(self, _path, action, _context, _keys, method_kwargs=None, **_kwargs):
         if action == "login" and self.trouble == "login":
             return False, 3, "login refused", None
-        if action in ("login", "logout"):
+        if action in ("login", "logout", "create_vlan"):
+            return True, 1, None, {"output": None}
+        if action == "add_to_vlan":
+            self.joined.append(method_kwargs["port"])
             return True, 1, None, {"output": None}
         self.calls.append((action, method_kwargs["port_a"], method_kwargs["port_b"]))
         if self.during is not None:
@@ -161,6 +178,11 @@ class _Switch:
             load.side_effect = RuntimeError("no such package")
         with (
             patch("app.services.driver_loader.load_driver", new=load),
+            patch("app.services.driver_loader.get_driver_metadata", new=AsyncMock(return_value={})),
+            patch(
+                "app.services.vlan_service.fetch_fabric_id",
+                new=AsyncMock(return_value=uuid.uuid4()),
+            ),
             patch("app.services.nats_consumer._run_driver_with_retry", side_effect=self._drive),
         ):
             return await coroutine_of()
@@ -173,9 +195,9 @@ class _Switch:
             fork_intents=always(wires),
         )
 
-    async def commit(self, version, *pairs):
-        """Apply a fork version that asks for `pairs`."""
-        reader = self._reader(_wires(*pairs))
+    async def commit(self, version, *pairs, joins=()):
+        """Apply a fork version that asks for `pairs`, and for the Layer 2 ports `joins`."""
+        reader = self._reader([*_wires(*pairs), *(_join(port) for port in joins)])
         event = {"reservation_id": str(RES), "fork_version": version, "released": [], "built": []}
         return await self._run(lambda: handle_wiring_changed(event, _sessions, reader=reader))
 
@@ -233,14 +255,19 @@ async def test_a_wanted_pair_a_retry_is_connecting_is_left_to_it(trouble):
 async def test_a_pair_a_retry_drives_the_other_way_defers_the_version(
     held, wanted, ends, then, trouble
 ):
-    """The pass drives nothing for the pair, does the rest, and stamps nothing. Once the
-    holder is done the redelivered event undoes it: the switch ends as the fork asks."""
+    """The pass drives nothing for the pair, does the rest, a VLAN membership included, and
+    stamps nothing. Once the holder is done the redelivered event undoes it: the switch ends
+    as the fork asks."""
     row_id = await _seed("FAILED", intended=held)
     stamp = await _claimed(row_id, held)
     switch = _Switch(trouble)
     with pytest.raises(WiringPairHeld):
-        await switch.commit(1, *wanted)
+        await switch.commit(1, *wanted, joins=("q1",))
     assert switch.calls == ([] if trouble else [("connect_ports", *BESIDE)])
+    assert switch.joined == ([] if trouble else ["q1"])
+    async with Session() as db:
+        membership = (await db.scalars(select(L2PortAssignment))).one()
+    assert (membership.port, membership.status) == ("q1", "FAILED" if trouble else "ACTIVE")
     row = await _row(row_id)
     assert (row.status, row.intended, row.attempts, row.claimed_until) == ("FAILED", held, 3, stamp)
     assert await _applied() is None
@@ -250,7 +277,7 @@ async def test_a_pair_a_retry_drives_the_other_way_defers_the_version(
         row.status, row.intended, row.claimed_until = ends, ends, None
         await db.commit()
     again = _Switch()
-    await again.commit(1, *wanted)
+    await again.commit(1, *wanted, joins=("q1",))
     assert [call for call in again.calls if call[1:] == PAIR] == [(then, *PAIR)]
     assert await _applied() == 1
 
@@ -344,7 +371,7 @@ async def test_commits_over_a_failing_pair_stop_at_the_cap():
     assert driven == -(-CAP // 3), "three attempts a Commit, until the cap"
 
 
-# --- A port a newer row of another reservation holds --------------------------------------
+# --- Two rows on one port -----------------------------------------------------------------
 
 NEWER, OLDER = T0 + timedelta(hours=1), T0 - timedelta(hours=1)
 HOLDERS = {
@@ -367,7 +394,7 @@ HOLDERS = {
 @pytest.mark.parametrize("row", ["ACTIVE", "FAILED"])
 @pytest.mark.parametrize("step", ["commit", "end"])
 @pytest.mark.parametrize("holder, held", HOLDERS.values(), ids=HOLDERS.keys())
-async def test_a_release_never_asks_for_a_port_a_newer_row_holds(holder, held, step, row, trouble):
+async def test_of_two_rows_on_a_port_the_newer_one_decides(holder, held, step, row, trouble):
     """The row is settled with no call. Every other row of the port changes nothing: the
     disconnect is asked for, or recorded as owed on a switch that cannot be driven."""
     holder = dict(holder)
@@ -394,3 +421,16 @@ async def test_the_newer_of_two_rows_on_a_port_is_the_one_disconnected():
     assert switch.calls == [("disconnect_ports", *PAIR)]
     assert (await _state(newer))[0] == "RELEASED"
     assert (await _state(older))[0] == "ACTIVE"
+
+
+async def test_a_failed_row_takes_the_time_of_its_connect():
+    """`created_at` orders two rows on a port, so a connect renews it on a FAILED row and an
+    ACTIVE one keeps it."""
+    row_id = await _seed("FAILED")
+    await _Switch().commit(1, PAIR)
+    row = await _row(row_id)
+    assert row.status == "ACTIVE"
+    assert row.created_at.replace(tzinfo=timezone.utc) > T0
+    connected = row.created_at
+    await _Switch().commit(2, PAIR, BESIDE)
+    assert (await _row(row_id)).created_at == connected
