@@ -171,7 +171,8 @@ BOOL)` row:
 1. `fork_version <= last_applied_fork_version`: stale or duplicate delivery; ack as a
    no-op. JetStream does not order redelivered or NAK'd messages, so the consumer,
    not the broker, enforces monotonicity.
-2. `fork_version == last_applied_fork_version + 1` AND the event carries a delta:
+2. (Superseded by the 2026-12-23 amendment, issue #2283: such an event takes case 3.)
+   `fork_version == last_applied_fork_version + 1` AND the event carries a delta:
    the contiguous normal case (each save appends exactly one `fork_versions` row and
    stages exactly one event, so versions are contiguous absent loss). Apply the
    carried `released`/`built` delta.
@@ -355,3 +356,33 @@ Decision 1 and designed separately.
 5. L2 and L3 stay device-set-driven in phase 1 (Decision 1), so a fork edit changing
    only L2/L3 intent is not applied to hardware until P3b phase 2. Call it out in the
    release notes so operators know the phase-1 boundary.
+
+
+## Amendment: the L1 pass reconciles the intended set on every event (2026-12-23, issue #2283)
+
+Decision 4 had the consumer apply the carried `released` and `built` hops when an event's
+version was exactly one above the last applied, and read the fork's full intended set only
+on a gap or a heal. That is wrong for a line one of whose ends moved. A line through a
+matrix switch is stored as one row per cable, and the switch is told a pair of ports, which
+takes both cables. A save that deletes the line from A to B and draws one from A to C keeps
+A's cable, so `released` holds B's cable alone and `built` holds C's alone; neither is a
+pair, and the switch was never told. The wiring status went on showing A to B, since the
+ledger had not changed.
+
+- **Decided.** Every event that is neither stale nor for a frozen reservation takes the
+  path of case 3: read the intended set, release the ledger's pairs that are not in it,
+  build its pairs that are not live. Cases 2 and 3 are one. ADR 0009 had already made this
+  choice for L2 and L3, for the same reason, so the set was read on every event anyway and
+  no request is added.
+- **What the event still says.** `released` and `built` stay in the payload as the record
+  of what the save changed. The consumer does not read them.
+- **What follows.** A pair whose build failed and is still wanted is tried again on the next
+  save of any kind, and a failed build that is no longer wanted is settled by it; both
+  waited for a gap or a heal before. A hop whose device is gone is no longer parked for
+  release: the ledger names the pair, and the switch is asked to disconnect it.
+- **The other half, in cabling.** The hops are paired by the line they serve, and a save
+  used to leave the old line's id on the cables it kept. Cabling now answers each row under
+  its line's present key (ADR 0006, amendment of the same date).
+
+**Rules.** `docs/specs/provisioning-and-wiring.md` WIRE-ORDER-4, WIRE-ORDER-5, WIRE-ORDER-8,
+WIRE-PAIR-1, and WIRE-PAIR-6.

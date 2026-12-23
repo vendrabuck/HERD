@@ -572,7 +572,7 @@ async def test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slo
         )
     assert outcome == WIRING_PASS_APPLIED
     assert upstream.requests == [f"/internal/{rid}"]
-    assert seen["args"] == (str(rid), 7, None, None, sessions, "reader"), "a heal: no delta"
+    assert seen["args"] == (str(rid), 7, sessions, "reader")
     assert seen["slot_taken"] is True, "the pass runs inside the reservation's pass slot"
     assert seen["slot_held"] is True, "and is handed the slot it holds"
     assert not nats_consumer.wiring_pass_running(rid)

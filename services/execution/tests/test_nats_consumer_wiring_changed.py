@@ -286,7 +286,10 @@ def _event(fork_version, released, built):
 async def _run(
     event, execute_fn, device_fetch=None, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA
 ):
+    """Without ``fork_wires`` the fork holds exactly what the event says a save built."""
     device_fetch = device_fetch or _device_lookup()
+    if fork_wires is None:
+        fork_wires = event.get("built")
     reader = _reader(
         device_fetch, fork_wires=fork_wires, fork_raises=fork_raises, template=template
     )
@@ -304,8 +307,8 @@ async def _run(
 
 
 @pytest.mark.asyncio
-async def test_contiguous_delta_apply_builds_pair():
-    """version == last_applied + 1 with a delta applies the carried built pair."""
+async def test_the_next_version_builds_the_forks_pair():
+    """version == last_applied + 1 builds the pair the fork holds."""
     await _seed_state(last_applied=0)
     execute_fn, calls = _sandbox_recorder()
     await _run(_event(1, released=[], built=PAIR_12), execute_fn)
@@ -321,9 +324,8 @@ async def test_contiguous_delta_apply_builds_pair():
 async def test_stale_version_is_noop():
     """version <= last_applied is a stale/duplicate delivery: no driver call, no change.
 
-    Cabling's intended set holds PAIR_12, so the full reconcile a non-contiguous
-    version would otherwise take (3 != 5 + 1) would connect it; only the stale
-    guard keeps the driver silent. The last_applied check alone proves nothing
+    Cabling's intended set holds PAIR_12, so the reconcile would connect it; only the
+    stale guard keeps the driver silent. The last_applied check alone proves nothing
     (stamp_last_applied never lowers the marker)."""
     await _seed_state(last_applied=5)
     execute_fn, calls = _sandbox_recorder()
@@ -413,9 +415,7 @@ async def test_missing_state_is_gap_then_stamped():
 @pytest.mark.asyncio
 async def test_heal_at_last_applied_plus_one_takes_full_reconcile():
     """REQUIRED (ADR 0007 Decision 2): a delta-less heal at exactly last_applied + 1
-    must take the full-reconcile path and apply the missed save, never the empty
-    carried delta. The intended set has a pair not yet ACTIVE; a wrong contiguous
-    path would connect nothing."""
+    applies the missed save: the intended set has a pair not yet ACTIVE."""
     await _seed_state(last_applied=0)
     execute_fn, calls = _sandbox_recorder()
     # released/built absent (None) is the heal marker; version 1 == last_applied + 1.
@@ -516,7 +516,7 @@ async def test_move_a_wire_releases_before_builds():
 
 @pytest.mark.asyncio
 async def test_release_of_absent_pair_is_noop():
-    """A released pair with no ACTIVE row is an idempotent no-op: no disconnect call."""
+    """A dropped pair with no ACTIVE row is an idempotent no-op: no disconnect call."""
     await _seed_state(last_applied=0)
     execute_fn, calls = _sandbox_recorder()
     await _run(_event(1, released=PAIR_12, built=[]), execute_fn)
@@ -524,6 +524,130 @@ async def test_release_of_absent_pair_is_noop():
     assert [c for c in calls if c[0] == "disconnect_ports"] == []
     assert await _assignments() == []
     assert await _last_applied() == 1
+
+
+# --- The fork's lines decide, never the event's delta (issue #2283) ----------
+#
+# A line is stored one row per cable, and a save sends only the rows it added and
+# dropped. Each case: the pairs the ledger holds connected, the wires the fork holds after
+# the step (as cabling answers them, each row under its line's present key), the delta the
+# step's event carries, and the port calls the switch must get for it, in order.
+
+
+def _line_wires(key, *ends):
+    """The two hops of a line through SWITCH: ends are (device, its port, switch port)."""
+    (dev_a, port_a, sw_a), (dev_b, port_b, sw_b) = ends
+    return [
+        _wire(dev_a, port_a, SWITCH_ID, sw_a, edge_key=key),
+        _wire(SWITCH_ID, sw_b, dev_b, port_b, edge_key=key),
+    ]
+
+
+END_A, END_B, END_C = (DUT1, "eth0", "p1"), (DUT2, "eth0", "p2"), (DUT3, "eth0", "p3")
+END_A2, END_B2 = (DUT1, "eth1", "p5"), (DUT2, "eth1", "p6")
+A_TO_B, A_TO_C = _line_wires("e1", END_A, END_B), _line_wires("e2", END_A, END_C)
+REDRAWN = _line_wires("e1x", END_A, END_B)
+MOVED_AND_REPLACED = [*_line_wires("e1", END_A2, END_B2), *_line_wires("e2", END_A, END_B)]
+CONNECTED, DISCONNECTED = "connect_ports", "disconnect_ports"
+
+LINE_STEPS = {
+    "a save of an unchanged line": ([("p1", "p2")], A_TO_B, ([], []), []),
+    "a save of a line drawn again": ([("p1", "p2")], REDRAWN, ([], []), []),
+    "a save that moves one end of a line": (
+        [("p1", "p2")],
+        A_TO_C,
+        ([A_TO_B[1]], [A_TO_C[1]]),
+        [(DISCONNECTED, "p1", "p2"), (CONNECTED, "p1", "p3")],
+    ),
+    "a save that moves a line and draws another on its old ports": (
+        [("p1", "p2")],
+        MOVED_AND_REPLACED,
+        ([], MOVED_AND_REPLACED[:2]),
+        [(CONNECTED, "p5", "p6")],
+    ),
+    "a save that adds a line": (
+        [("p1", "p2")],
+        [*A_TO_B, *_line_wires("e9", END_A2, END_B2)],
+        ([], _line_wires("e9", END_A2, END_B2)),
+        [(CONNECTED, "p5", "p6")],
+    ),
+    "a device of a line taken off": (
+        [("p1", "p2")],
+        [],
+        (REDRAWN, []),
+        [(DISCONNECTED, "p1", "p2")],
+    ),
+    "a device of a line taken off, one row reported": (
+        [("p1", "p2")],
+        [],
+        ([A_TO_B[1]], []),
+        [(DISCONNECTED, "p1", "p2")],
+    ),
+    "a version with no cable in it, after a move the switch never got": (
+        [("p1", "p2")],
+        A_TO_C,
+        ([], []),
+        [(DISCONNECTED, "p1", "p2"), (CONNECTED, "p1", "p3")],
+    ),
+    "a save after moves that left two pairs connected": (
+        [("p1", "p2"), ("p4", "p3")],
+        A_TO_C,
+        ([], []),
+        [(DISCONNECTED, "p1", "p2"), (DISCONNECTED, "p3", "p4"), (CONNECTED, "p1", "p3")],
+    ),
+    "a cable the fork stored twice": (
+        [("p1", "p2")],
+        [*A_TO_B, _wire(SWITCH_ID, "p1", DUT1, "eth0", edge_key="e1")],
+        ([], []),
+        [],
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", LINE_STEPS)
+async def test_each_step_of_a_line_asks_the_switch_for_exactly_its_pairs(step):
+    connected, fork_wires, (released, built), port_calls = LINE_STEPS[step]
+    await _seed_state(last_applied=3)
+    for pair in connected:
+        await _seed_active(*sorted(pair))
+    execute_fn, calls = _sandbox_recorder()
+    await _run(_event(4, released=released, built=built), execute_fn, fork_wires=fork_wires)
+
+    asked = [c for c in calls if c[0] in (CONNECTED, DISCONNECTED)]
+    removals = [c for c in asked if c[0] == DISCONNECTED]
+    assert asked[: len(removals)] == removals, "every removal precedes every build"
+    assert sorted(asked) == sorted(port_calls)
+    # What the ledger, and so the wiring status, then says is connected is what the fork
+    # draws.
+    want = {pair for pair in map(tuple, map(sorted, connected))}
+    want -= {(a, b) for action, a, b in port_calls if action == DISCONNECTED}
+    want |= {(a, b) for action, a, b in port_calls if action == CONNECTED}
+    assert {(r.port_a, r.port_b) for r in await _assignments("ACTIVE")} == want
+    assert await _assignments("FAILED") == []
+    assert await _last_applied() == 4
+
+
+@pytest.mark.asyncio
+async def test_wires_that_pair_with_nothing_on_one_switch_are_logged(caplog):
+    """Two cables of one switch under two keys, as a fork whose lines cannot be told
+    holds them: nothing is connected, and the log says so with the switch and the ports.
+    A line that pairs is not logged, nor is one cable alone."""
+    await _seed_state(last_applied=0)
+    execute_fn, calls = _sandbox_recorder()
+    wires = [
+        _wire(DUT1, "eth0", SWITCH_ID, "p1", edge_key="e1"),
+        _wire(SWITCH_ID, "p3", DUT3, "eth0", edge_key="e2"),
+    ]
+    with caplog.at_level(logging.WARNING, logger="app.services.nats_consumer"):
+        await _run(_event(1, released=[], built=wires), execute_fn)
+        await _run(_event(2, released=[], built=A_TO_B), execute_fn)
+        await _run(_event(3, released=[], built=[*A_TO_B, wires[1]]), execute_fn)
+    (record,) = [
+        r for r in caplog.records if getattr(r, "action", "") == "wiring_hops_pair_with_nothing"
+    ]
+    assert (record.device_id, record.ports) == (SWITCH_ID, ["p1", "p3"])
+    assert [c for c in calls if c[0] == CONNECTED] == [(CONNECTED, "p1", "p2")]
 
 
 # --- Per-connection failure (Decision 6) ------------------------------------
@@ -632,7 +756,7 @@ async def test_two_edges_one_switch_null_edge_key_fails_safe(seed):
 
 @pytest.mark.asyncio
 async def test_mixed_keyed_and_null_edge_keys():
-    """A mixed delta: a keyed same-switch edge is paired exactly by its group, and the
+    """A mixed set: a keyed same-switch edge is paired exactly by its group, and the
     NULL remainder (a lone cross-connect here) pairs via the fallback. Both land ACTIVE."""
     await _seed_state(last_applied=0)
     execute_fn, _calls = _sandbox_recorder()
@@ -1081,7 +1205,7 @@ async def test_driver_load_raise_parks_pairs_failed_without_nak(
     device_fetch = _device_lookup()
 
     reader = StubUpstreamReader(
-        devices=device_fetch, templates=always(TEMPLATE_DATA), fork_intents=always([])
+        devices=device_fetch, templates=always(TEMPLATE_DATA), fork_intents=always(PAIR_12)
     )
     ps = [
         patch(

@@ -724,12 +724,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   is read or written, and no duplicated key is left unsettled. A pending build released
   beside a kept pending removal loses its build intent, as a build failure loses to a
   pending removal on L3 (WIRE-LEDGER-3), and nothing retries that build. Once the kept
-  removal succeeds, on a live reservation, L1 builds the pair again only on a save whose
-  carried delta builds it or on the next full reconcile (WIRE-ORDER-4: a heal, a missing
-  wiring state row, or a version gap, which the lag sweep of WIRE-LAG-1 also applies); a
-  contiguous save that does not build the pair leaves it absent, and nothing tells the
-  owner. L2 reconciles against the full intended set on every apply (WIRE-ORDER-8), so
-  the next save of any kind builds the membership again, and a kept row that owes a lost
+  removal succeeds, on a live reservation, L1 builds the pair again, and L2 the
+  membership, on the next save of any kind or the next lag sweep pass (WIRE-LAG-1): both
+  reconcile against the full intended set on every apply (WIRE-ORDER-4). A kept L2 row that owes a lost
   join's undo turns back into a pending join once its removal succeeds
   (`settle_undone_join`). One
   WARNING line per settled key names the table, the reservation, the switch, the kept
@@ -1069,8 +1066,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   undoing the park with a failure it records before its claim; it also refuses a
   planned release over a row that intends ACTIVE again on a reservation that is not
   frozen. It does not close the two windows #1481 tracks, in which the direction still
-  matches: a retry pass that validated intent before a save and connects after the
-  carried-delta apply passed over the row without parking it, and a retry planned from
+  matches: a retry pass that validated intent before a save and connects after an apply
+  that passed over the row without parking it (on L1 a save's apply did so before #2283,
+  and parks it since, WIRE-STALE-1), and a retry planned from
   older content that drives it over a newer failed attempt. An expired stamp is
   reclaimable with no reaper. \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`WiringRowClaims`, `unclaimed`, `direction_admits`); `services/execution/app/services/wiring_due.py` (`reservation_frozen`); `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `_apply_one_vlan_action`, `_apply_l3_adjacency`) \
@@ -1448,13 +1446,17 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   and the version is not stamped; a version at or below the last applied one is a no-op. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_frozen_reservation_is_noop_zero_driver_calls`, `test_stale_version_is_noop`, `test_replay_after_success_is_noop`); `tests/integration/test_wiring_changed_reconcile.py` (`test_wiring_changed_stale_replay_no_double_apply`)
-- **WIRE-ORDER-4.** The L1 pass is a full reconcile when the event carries no delta
-  (`released` or `built` is null), when no wiring state row exists, or when the version is
-  not exactly one above the last applied; otherwise it applies the carried `released`
-  and `built` hops. A delta-less heal at exactly the next version is a full reconcile. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_contiguous_delta_apply_builds_pair`, `test_gap_triggers_full_reconcile`, `test_missing_state_is_gap_then_stamped`, `test_heal_at_last_applied_plus_one_takes_full_reconcile`); `tests/integration/test_wiring_changed_reconcile.py` (`test_delta_less_heal_converges_after_initial_staging_failure`)
-- **WIRE-ORDER-5.** An L1 full reconcile releases this reservation's ACTIVE pairs that are
+- **WIRE-ORDER-4.** Every layer's pass is a full reconcile against the fork's intended set
+  (WIRE-ORDER-6), at any version above the last applied one and whether or not the event
+  carries `released` and `built`; no pass reads those two (issue #2283). They are the
+  cables a save dropped and added, and a line's cross-connect needs every cable of the
+  line: a save that moves one end of a line keeps the cable at its other end, so neither
+  list holds the pair to disconnect or to connect. Before #2283 the L1 pass applied the
+  two lists when the version was exactly one above the last applied, and such a save left
+  the switch as it was. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_apply_wiring_changed`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_each_step_of_a_line_asks_the_switch_for_exactly_its_pairs`, `test_the_next_version_builds_the_forks_pair`, `test_gap_triggers_full_reconcile`, `test_missing_state_is_gap_then_stamped`, `test_heal_at_last_applied_plus_one_takes_full_reconcile`); `tests/integration/test_wiring_changed_reconcile.py` (`test_delta_less_heal_converges_after_initial_staging_failure`); `tests/integration/test_device_set_patch_wiring.py` (`test_moving_the_far_end_of_a_line_in_one_save_rewires_the_switch`)
+- **WIRE-ORDER-5.** The L1 pass releases this reservation's ACTIVE pairs that are
   not in the fork's pairs and builds the fork's pairs that are not ACTIVE. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_gap_full_reconcile_releases_active_row_no_longer_desired`); `tests/integration/test_wiring_changed_reconcile.py` (`test_fork_save_release_drives_disconnect`)
@@ -1476,9 +1478,8 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   routing intent. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `ForkIntent`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer`)
-- **WIRE-ORDER-8.** The L2 and L3 passes always reconcile against the full intended set
-  read in WIRE-ORDER-6, on delta, heal, and gap alike; only the L1 pass uses a carried
-  delta. \
+- **WIRE-ORDER-8.** The three passes of one apply reconcile against the same intended set,
+  read once (WIRE-ORDER-6). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_reconcile_l2_memberships`, `_reconcile_l3_adjacency`) \
   Pinned by: `tests/integration/test_l2_reconcile.py` (`test_l2_membership_provisions_then_releases_on_fork_save`); `tests/integration/test_l3_intent_execution.py` (`test_fork_save_changing_one_route_drives_delta_and_pin_advances`)
 - **WIRE-ORDER-9.** Within one apply the L1 pass runs first (releases before builds on
@@ -1523,11 +1524,12 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`UpstreamReader`, `open_reader`); `services/execution/app/services/wiring_retry_service.py` (`reattempt_reservation`, `redrive_pinned_releases`, `run_wiring_retry_tick`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_context_memoizes_device_and_config_fetches`, `test_fetch_context_caches_answers_and_never_remembers_a_failure`); `services/execution/tests/test_upstream_reader.py` (`test_get_methods_memoize_over_the_read_seam`, `test_fresh_reader_shares_the_client_and_starts_with_empty_caches`, `test_open_reader_without_a_reader_opens_and_closes_one_client`, `test_open_reader_with_a_reader_yields_a_fresh_copy_and_closes_nothing`, `test_manual_retry_given_a_reader_gives_each_pass_its_own_copy`, `test_pinned_release_redrive_given_a_reader_gives_each_pass_its_own_copy`, `test_manual_retry_with_no_reader_opens_one_client_per_pass`, `test_manual_retry_with_nothing_to_drive_opens_no_client`, `test_retry_tick_given_a_reader_gives_each_pass_its_own_fresh_copy`, `test_retry_tick_with_no_reader_opens_one_client_per_pass_and_closes_each`, `test_retry_tick_opens_no_client_for_a_layer_with_no_due_rows`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_a_blip_in_one_reservations_apply_does_not_stop_anothers_superseded_delete`)
 - **WIRE-ORDER-13.** A device removed from an ACTIVE reservation reaches execution as a
-  `wiring_changed` whose `released` holds cabling's pruned hops and whose `built` is
-  empty (RES-FORK-16); it is applied like any other event, so the removed device's
-  connections are released. \
+  `wiring_changed` at the version cabling's prune appended (RES-FORK-16, TOPO-FVER-4); it
+  is applied like any other event, so every connection of a line that ended on the removed
+  device is released at that step, and one the fork's lines ask for and the switch does
+  not have yet is made. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
-  Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`)
+  Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`, `test_a_line_drawn_again_is_disconnected_when_its_device_leaves`)
 - **WIRE-ORDER-14.** A switch's latest-config lookup in inventory that answers 5xx or
   fails in transport raises `TransientUpstreamError` (nack), and since #1216 so does a
   401 or 403 (an `INTERNAL_API_TOKEN` rotation), and a 200 whose body is not a JSON
@@ -1568,13 +1570,15 @@ switch on it must connect, and refuses to guess when the chain is ambiguous.
 
 **Rules.**
 
-- **WIRE-PAIR-1.** Hops are grouped by `edge_key`; each group is walked from one end of
-  its chain, and every interior `Layer 1 Switch` gets the pair (port it was entered on,
+- **WIRE-PAIR-1.** Hops are grouped by `edge_key`, which the fork read answers as the key
+  of the line each hop serves now, whatever the row stores (TOPO-FORK-27); a cable listed
+  twice in one group is one hop. Each group is walked from one end of its chain, and every interior `Layer 1 Switch` gets the pair (port it was entered on,
   port it was left on), with the hop's `physical_connection_id`. Two groups through the
   same switch give that switch two pairs. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_wires_to_switch_pairs`, `_chain_walk_group`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_multi_switch_chain_pairs_both_switches`, `test_two_edges_one_switch_keyed_pairs_correctly`, `test_two_edges_two_switches_both_pair`)
-- **WIRE-PAIR-2.** All hops with a null `edge_key` form one group. \
+- **WIRE-PAIR-2.** All hops with a null `edge_key` form one group. Since #2283 cabling
+  answers a null one only for a row stored with none whose line it cannot tell. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_wires_to_switch_pairs`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_two_edges_one_switch_null_edge_key_fails_safe`, `test_mixed_keyed_and_null_edge_keys`)
 - **WIRE-PAIR-3.** A connected part of a group that has a device on more than two hops, or
@@ -1589,10 +1593,17 @@ switch on it must connect, and refuses to guess when the chain is ambiguous.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_wires_to_switch_pairs`, `WIRING_UNRESOLVABLE_REASON`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_unresolvable_hop_lands_failed_with_pinned_reason`)
 - **WIRE-PAIR-5.** A failed hop is recorded FAILED with attempts 0, keyed on the hop's own
-  `device_a_id`, `port_a`, and `port_b`, with intended `RELEASED` when it came from the
-  release side of a carried delta and `ACTIVE` otherwise. \
+  `device_a_id`, `port_a`, and `port_b`, with intended `ACTIVE`: it is a hop of the intended
+  set. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `handle_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_unresolvable_hop_lands_failed_with_pinned_reason`)
+- **WIRE-PAIR-6.** When two or more groups each end on one Layer 1 switch, so that their
+  hops there pair with nothing, one WARNING line `wiring_hops_pair_with_nothing` names the
+  switch (`device_id`) and the `ports`; nothing is connected for them and no row is
+  written (issue #2283). That is a canvas with lines drawn to the switch itself, or a fork
+  whose lines cabling cannot tell. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_wires_to_switch_pairs`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_wires_that_pair_with_nothing_on_one_switch_are_logged`)
 
 **Out of scope.** How cabling resolves a drawn edge into hops and stamps `edge_key`
 (`topology.md`).
@@ -2334,7 +2345,7 @@ switch.
 
 **Rules.**
 
-- **WIRE-STALE-1.** An L1 full reconcile settles each FAILED intended-`ACTIVE` row whose
+- **WIRE-STALE-1.** The L1 pass settles each FAILED intended-`ACTIVE` row whose
   pair is neither intended nor ACTIVE and whose reason is not a pinned one: it adds the
   pair to the release side; the build side still compares the intended set only with
   ACTIVE rows, so a failed pair that is still intended is built again. The row is
@@ -3181,12 +3192,12 @@ and a run retry) are CFG-EXEC-19 to CFG-EXEC-21 in `device-configuration.md`.
 **Rules.**
 
 - **WIRE-PROT-1.** A wiring_changed pass reads the protected ports of every device its
-  wires name (the intended set, and in a carried-delta pass the built wires too) in one
+  intended wires name in one
   `get_protected_ports` call right after the fork read, before any driver call; the
   layers below find them in the reader's memo, so a pass sends one request per 100
   devices. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_wire_device_ids`); `services/execution/app/services/wiring/upstream.py` (`get_protected_ports`, `PROTECTED_PORTS_BATCH`) \
-  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_reads_protected_ports_once_before_any_driver_call`, `test_a_carried_delta_pass_reads_its_built_wires_in_the_same_one_read`, `test_the_membership_walk_reads_protected_ports_once_for_its_switches`); `services/execution/tests/test_protected_ports.py` (`test_a_large_set_is_read_in_batches_of_one_hundred`, `test_the_reader_reads_each_device_once_and_covers_exactly_the_asked_set`)
+  Pinned by: `services/execution/tests/test_protected_port_wiring.py` (`test_the_pass_reads_protected_ports_once_before_any_driver_call`, `test_the_pass_reads_the_protected_ports_of_the_intended_wires_alone`, `test_the_membership_walk_reads_protected_ports_once_for_its_switches`); `services/execution/tests/test_protected_ports.py` (`test_a_large_set_is_read_in_batches_of_one_hundred`, `test_the_reader_reads_each_device_once_and_covers_exactly_the_asked_set`)
 - **WIRE-PROT-2.** The read fails closed: a transport error, any status but 200 (a 404
   included, so a cabling without the route defers wiring), or a body that does not hold
   exactly one entry, with a list of string port names, for each device asked raises
@@ -4099,9 +4110,7 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     that ends before that leaves the row FAILED intended `ACTIVE` with its attempts.
     The redelivered reconcile settles it again, and so does a retry's intent
     revalidation while the row is under the tick's attempts cap. A row at or over the
-    cap is settled by the next wiring_changed reconcile that reaches it (on L2 and L3
-    any save, on L1 only a full reconcile: a delta-less event, a missed version, or a
-    first apply), by the manual retry (which ignores the cap), or, when the reservation
+    cap is settled by the next wiring_changed reconcile that reaches it (any save), by the manual retry (which ignores the cap), or, when the reservation
     ends, by the terminal teardown, which parks and removes it (WIRE-TEARDOWN-6, unless
     its reason is a pinned one). So no automatic path settles it only while the
     reservation stays active and no such reconcile comes. Before #1823 the park at the

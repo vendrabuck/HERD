@@ -57,10 +57,11 @@ Shape, and why it is this shape:
     pass that planned a release can no longer claim a row whose intent became ACTIVE
     again on a reservation that is not frozen. What it does not close: the two windows
     issue #1481 tracks, in which the direction still matches (a retry pass that
-    validated intent before a save and connects after the carried-delta apply passed
-    over the row without parking it, and a retry planned from older content that
-    drives it over a newer failed attempt). A refused row is retried by a later pass in
-    the direction it then intends, with one exception, as on main: a FAILED
+    validated intent before a save and connects after an apply passed over the row
+    without parking it, which a save's L1 apply no longer does since issue #2283, and a
+    retry planned from older content that drives it over a newer failed attempt).
+    A refused row is retried by a later pass in the direction it then intends, with
+    one exception, as on main: a FAILED
     intended-ACTIVE row on a frozen reservation is driven by no retry (the tick leaves
     it out as a frozen build, the manual retry reports it `frozen`). On a frozen
     reservation an admitted release drives the content the pass PLANNED: for L1 (one
