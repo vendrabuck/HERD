@@ -74,6 +74,7 @@ export function LoadErrorNotice<T>({
 export function LoadError({
   what,
   error,
+  note,
   onRetry,
   retrying = false,
   className,
@@ -81,6 +82,8 @@ export function LoadError({
   /** The thing that failed to load, as it reads after "Could not load ". */
   what: string;
   error: unknown;
+  /** A last sentence: what the failure means for what the page still shows. */
+  note?: string;
   onRetry: () => void;
   retrying?: boolean;
   className?: string;
@@ -93,9 +96,13 @@ export function LoadError({
         className,
       )}
     >
-      <p>
-        Could not load {what}. {loadFailureDetail(error)}
-      </p>
+      <div>
+        <p>
+          Could not load {what}. {loadFailureDetail(error)}
+        </p>
+        {/* Its own line: the server's detail may end without a period. */}
+        {note && <p className="mt-1">{note}</p>}
+      </div>
       <button
         type="button"
         onClick={() => {
