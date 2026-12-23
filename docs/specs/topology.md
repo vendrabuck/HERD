@@ -2484,7 +2484,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   (TOPO-UI-40); one committed from a dialog opened before the version landed ends the
   preview first, so none of its items stays on the canvas kept for Exit. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `keptPersistableCanvas`, `heldByVersion`, `saveNaming`); `frontend/src/lib/versionOnScreen.ts` (`versionOnScreenText`); `frontend/src/hooks/useReadAfterAction.ts` (`HELD_CONTROL_CLASS`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a proposal committed while a version is on screen leaves none of it on the person's canvas`, `a refusal %s: the dialog stands over the person's canvas, and Overwrite stores that one`); `frontend/src/test/lib/versionOnScreen.test.ts` (`names the version and both ways on`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a proposal committed while a version is on screen leaves none of it on the person's canvas`, `a proposal under review when the version lands: the count and an open booking dialog hold no proposed device`, `a refusal %s: the dialog stands over the person's canvas, and Overwrite stores that one`); `frontend/src/test/lib/versionOnScreen.test.ts` (`names the version and both ways on`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2690,8 +2690,8 @@ reservation's fork opens read-only.
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
   for the canvas as loaded, and flushed when the page closes; an archived fork never
   autosaves. During a preview or a diff it is still the person's own draft that is sent,
-  never the canvas on screen (TOPO-UIFORK-14), and during a restore nothing is sent
-  (TOPO-UIFORK-6). Opening live edit writes nothing: the path answer the editor stores on each
+  never the canvas on screen (TOPO-UIFORK-14), and nothing is sent during
+  a restore (TOPO-UIFORK-6) or after one no answer settled (TOPO-UIFORK-15). Opening live edit writes nothing: the path answer the editor stores on each
   line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
   edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
   other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
@@ -2700,7 +2700,8 @@ reservation's fork opens read-only.
   Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `forgetBaseline`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
   Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed or compared
-  or a restore is under way (TOPO-UIFORK-6), renders read-only. \
+  or a restore is under way (TOPO-UIFORK-6) or unsettled (TOPO-UIFORK-15), renders
+  read-only. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`renders read-only when the fork is archived (ended reservation as-built)`, `previewing a fork version shows the history banner and locks editing (issue #622)`)
 - **TOPO-UIFORK-6.** Restore is shown only for an `ACTIVE` reservation and asks for
@@ -2721,8 +2722,8 @@ reservation's fork opens read-only.
   for a cabling 5xx or a lost cabling answer, either of which may follow a restore
   cabling made (`REFUSES_WITH_4XX_ONLY`, issue #1782). The fork is read again after any
   failed restore, without the message waiting for it, so the panel's restored-draft chip
-  shows what is stored. A failed restore changes nothing: the canvas, any preview or diff,
-  and the view stay as they were (a view whose own load fails still exits as
+  shows what is stored. A failed restore puts nothing on screen: the canvas, any preview or
+  diff, and the view stay as they were (a view whose own load fails still exits as
   TOPO-UIFORK-7 says) (issue #1765). From its confirm until the restored canvas is on
   screen, the inventory read included, or the restore has failed, the restore holds the
   editor (issue #2241): the canvas is read-only; the live-edit bar's Commit is disabled
@@ -2730,10 +2731,19 @@ reservation's fork opens read-only.
   no draft is sent, on leaving included. An edit not yet sent is sent first, and the
   restore goes out only once every draft sent has been answered, so none can replace the
   restored draft. The view on screen and the restore end in one render with the restored
-  canvas, which is then the draft's baseline: loading it sends nothing. After a failed
-  restore the canvas is editable again, and an edit whose draft failed is sent again. \
-  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`flush`, `forgetBaseline`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`isRestoring`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`, `FORK_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_4XX_ONLY`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`from %s, with the inventory read held: no Commit, then the restored canvas is committed`, `leaving before the restored canvas lands sends nothing over the restored draft`, `an edit not yet sent is stored before the restore is asked for, never after it`, `a refused restore gives Commit back, and an edit whose draft failed is sent again`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a restore keeps the view and reads as restoring until its canvas lands, then ends both in one render (issue #2241)`); `frontend/src/test/hooks/useForkAutosave.test.tsx` (`flush settles only once every draft PUT is answered, a refused one included`, `while disabled, a draft that failed is sent neither by flush nor on leaving`, `enabled again with nothing restored, a draft that failed is sent again`, `after forgetBaseline the canvas shown when enabled again is the baseline, a late Commit's markClean aside`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Restoring version...' while a restore is under way (issue #2241)`); `tests/e2e/test_version_view_writes_playwright.py` (`test_a_restore_offers_no_commit_until_its_canvas_is_loaded`); `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
+  canvas, which is then the draft's baseline: loading it sends nothing. After a restore
+  that was not sent, or was refused, the canvas is editable again, and an edit whose draft
+  failed is sent again. The hold always ends, since each wait has a bound of
+  `FORK_RESTORE_TIMEOUT_MS` (15 seconds): one over everything the restore waits for before
+  it is sent (the version, the reservation's devices, the drafts), one over its answer, and
+  the inventory read's own (TOPO-UI-1). When the first runs out, no restore is sent, then
+  or later, and a toast that stays until dismissed says `vN was not restored, because the
+  server did not answer in time. Your canvas is unchanged. You can try the restore again.`
+  When the second runs out, the request is aborted and the restore has failed with no
+  answer, as above. It is sent at once also while the browser reports no network, never
+  kept for later. \
+  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`flush`, `forgetBaseline`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`isRestoring`); `frontend/src/components/topology-editor/ForkHistoryPanel.tsx` (`ForkHistoryPanel`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`, `restoreNotSentText`); `frontend/src/api/reservations.ts` (`useRestoreForkVersion`, `restoreForkVersion`, `FORK_RESTORE_TIMEOUT_MS`, `FORK_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/client.ts` (`withClientTimeout`, `rejectOnAbort`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_4XX_ONLY`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`from %s, with the inventory read held: no Commit, then the restored canvas is committed`, `leaving before the restored canvas lands sends nothing over the restored draft`, `an edit not yet sent is stored before the restore is asked for, never after it`, `a refused restore gives Commit back, and an edit whose draft failed is sent again`, `a restore whose version cannot be read gives the canvas and Commit back, and is never sent`, `a restore from the live draft hides the proposal bar until it ends`, `%s never answered: at the bound the restore is given up unsent, and the canvas and Commit come back`, `answers just inside each bound restore as before, and no bound fires later`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a read of the held devices that never answers ends at the bound, with no restore sent (issue #2241)`, `a restore is sent at once while the browser reports no network, never kept for later (issue #2241)`, `a restore keeps the view and reads as restoring until its canvas lands, then ends both in one render (issue #2241)`); `frontend/src/test/hooks/useForkAutosave.test.tsx` (`flush settles only once every draft PUT is answered, a refused one included`, `while disabled, a draft that failed is sent neither by flush nor on leaving`, `enabled again with nothing restored, a draft that failed is sent again`, `after forgetBaseline the canvas shown when enabled again is the baseline, a late Commit's markClean aside`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and reads 'Restoring version...' while a restore is under way (issue #2241)`); `tests/e2e/test_version_view_writes_playwright.py` (`test_a_restore_offers_no_commit_until_its_canvas_is_loaded`); `frontend/src/test/components/ForkHistoryPanel.test.tsx` (`renders Restore only for an ACTIVE reservation`, `Restore opens a confirm dialog and only calls restoreVersion after confirming`, `shows a draft-restored chip derived from draft_restored_from_id, not a new version row`); `frontend/src/test/hooks/useForkVersionPreview.test.tsx` (`a version fetch %s shows the failure once, sends no restore, changes nothing, and fulfils`, `a restore %s shows the failure once, keeps the preview on screen, and fulfils`, `a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)`, `a restore of the version on preview uses the canvas the preview holds and fetches nothing`, `a version fetch that fails while another version is on preview shows one toast and keeps that preview`, `a restore clicked while the preview's fetch of that version is out sends its own fetch: its failure is one toast, and the preview still lands`)
 - **TOPO-UIFORK-7.** Preview flushes the autosave, loads the version as a hydrated ghost
   canvas (marked `isPreview`, TOPO-UI-40), and exit restores the live canvas, an AI
   proposal under review and its bar included; closing the panel exits the preview, and a
@@ -2846,7 +2856,19 @@ reservation's fork opens read-only.
   offered: the live-edit bar gives way to the preview bar, which says so. The same value,
   `persistableCanvas`, is the plain editor's (TOPO-UI-41). \
   Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`keptDraft`); `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `handleCommitToReservation`); `frontend/src/components/topology-editor/ForkVersionPreviewBar.tsx` (`ForkVersionPreviewBar`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`an edit flushed into a preview is the only draft: %s sends no version`, `a Commit answered while a version is on screen: leaving sends no version`, `a draft refused by the network during a preview is still the person's to send on leaving`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`an edit flushed into a preview is the only draft: %s sends no version`, `a Commit answered while a version is on screen: leaving sends no version`, `a draft refused by the network during a preview is still the person's to send on leaving`, `a draft that failed is still sent when the page is left from inside the preview`)
+- **TOPO-UIFORK-15.** A restore that was sent and got no answer saying what became of it
+  (none within its bound, a network error, or anything but a 2xx or a 4xx) may have
+  replaced the stored draft. A draft PUT and a Commit name no revision, so the server
+  would take the older canvas held here over the restored one. The page therefore sends
+  neither: the canvas stays read-only, no draft is sent, on leaving included, and the
+  live-edit bar disables Commit, shows no draft status, and says `The restored version may
+  already be stored as the draft, so this canvas is read-only and cannot be committed.
+  Reload the page to see the stored draft, or restore the version again.` It shows also
+  while an AI proposal is under review, whose own bar is hidden then. The state ends with
+  the page, or once a later restore lands; one that is refused leaves it (issue #2241). \
+  Enforced in: `frontend/src/hooks/useForkVersionPreview.ts` (`isRestoreUnsettled`); `frontend/src/pages/TopologyEditorPage.tsx` (`isHeldByRestore`, `handleCommitToReservation`); `frontend/src/components/topology-editor/LiveEditBar.tsx` (`RESTORE_UNSETTLED_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`a restore %s, from %s: the restore ends, and no draft and no Commit carries the canvas from before it`, `after a restore with no answer, restoring again brings editing and Commit back on the restored canvas`, `a proposal under review does not hide why the canvas is held`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and says why, with no word on the draft, after a restore no answer settled (issue #2241)`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may

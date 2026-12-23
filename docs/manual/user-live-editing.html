@@ -88,7 +88,7 @@
     <ol class="legend">
       <li><b>Preview.</b> A read-only, ghosted render of that snapshot on the canvas, under a "Previewing version N" banner with an Exit control. Editing, the wiring dialog, and Commit all lock while it is up.</li>
       <li><b>Diff.</b> Compares the version with another one or with your current draft: added and removed devices and wires list in the panel, and the affected edges highlight on the canvas.</li>
-      <li><b>Restore.</b> Copies that version's canvas onto your draft; nothing is wired until you commit. Commit waits, reading "Restoring version...", until the restored canvas has loaded. Restore is offered only while the reservation is <span class="badge active">ACTIVE</span>.</li>
+      <li><b>Restore.</b> Copies that version's canvas onto your draft; nothing is wired until you commit. The canvas is read-only and Commit is not available until the restored canvas has loaded. Restore is offered only while the reservation is <span class="badge active">ACTIVE</span>.</li>
       <li><b>The amber notice.</b> "Draft restored from version N (unsaved)" marks a restore not yet committed. Commit to keep it, or keep editing on top of it.</li>
     </ol>
     <p><b>Routing in a diff.</b> A Layer 3 Switch node whose routing intent changed, with its wires otherwise unchanged, lists separately as &ldquo;Routing changed on &lt;device&gt;: +A routes, -B routes&rdquo;.</p>
