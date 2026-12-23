@@ -224,7 +224,7 @@ class RefusalNamingIds(ValueError):
     device that was not found is deleted or only hidden from the caller.
     """
 
-    def __init__(self, sentence: str, **beside: list):
+    def __init__(self, sentence: str, **beside: list | str):
         super().__init__(sentence)
         self.beside = beside
 
@@ -539,11 +539,11 @@ async def _validate_topology_connectivity(
 
     ``check_routes=False`` (R11 review fix, ADR 0014 phase 1, issue #34) passes
     ``l3=0`` to cabling's validate/internal, skipping its L3 routing-intent pass
-    entirely: the ACTIVE device-set PATCH path (the #701 membership check in
-    ``update_reservation``) uses this, since a device-set edit judges only
-    physical connectivity for the revised membership, and the topology's routing
-    intent was already judged valid at create time. The create path leaves this
-    True.
+    entirely: the device-set PATCH of a reservation without a fork (the #701
+    membership check in ``update_reservation``) uses this, since a device-set edit
+    judges only physical connectivity for the revised membership, and the topology's
+    routing intent was already judged valid at create time. The create path leaves
+    this True.
 
     Authenticated as a service-to-service call via X-Internal-Token rather than
     forwarding the booking user's JWT: the booking user does not necessarily
@@ -574,7 +574,68 @@ async def _validate_topology_connectivity(
         return
     if resp.status_code >= 400:
         raise answered("Cabling validation", resp.status_code)
+    _judge_validation_answer(_read_validation_answer(resp), device_ids)
 
+
+# Cabling's 404 detail on a fork route of a reservation with no fork
+# (`services/cabling/app/routes/forks.py`, `_load_fork`).
+CABLING_NO_FORK_DETAIL = "Fork not found"
+
+
+async def _validate_fork_connectivity(
+    reservation_id: uuid.UUID, device_ids: list[uuid.UUID], *, adds_devices: bool
+) -> bool:
+    """Judge a device-set change of an ACTIVE reservation by its fork (issue #2240,
+    RES-PATCH-8). True when the reservation has a fork; False when cabling answers that
+    it has none (`_says_no_fork`), and the parent topology, which the fork will still be
+    copied from, is then the one to ask.
+
+    Raises UpstreamUnavailable (503) when cabling cannot be asked, answers any other
+    error, another 404 included, or answers a body that cannot be used: whether a fork
+    exists is then not known, and the edit is refused rather than judged by neither
+    canvas. The one exception is its 409, a fork whose saved canvas cannot be read: that
+    says there is a fork, which is all an edit that adds nothing asks.
+
+    An edit that only takes devices off passes whatever the lines say: the fork save or
+    the prune takes their lines off, and nothing about the devices kept has changed. One
+    that adds is refused when a line the fork wires between two devices of the new set
+    no longer has a cable path, as the parent check refuses it. Cabling leaves out the devices
+    outside ``device_ids``, so one being removed is never the reason, and the lines the
+    fork holds no wiring for, which a save accepts and leaves unwired.
+    """
+    resp = await _cabling_fork_call(
+        "POST",
+        f"/internal/forks/{reservation_id}/validate",
+        json_body={"member_device_ids": [str(d) for d in device_ids]},
+        timeout=_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS,
+    )
+    if _says_no_fork(resp):
+        return False
+    if resp.status_code == 409 and not adds_devices:
+        return True
+    if resp.status_code >= 400:
+        raise answered("Cabling validation", resp.status_code)
+    body = _read_validation_answer(resp)
+    if adds_devices:
+        _judge_validation_answer(body, device_ids, of_the_reservation=True)
+    return True
+
+
+def _says_no_fork(resp: httpx.Response) -> bool:
+    """Whether cabling answered that the reservation has no fork: its own 404, by its
+    detail. A 404 of a gateway, or of a cabling without the route, says nothing about the
+    fork."""
+    if resp.status_code != 404:
+        return False
+    try:
+        return read_json_body(resp, expect=dict).get("detail") == CABLING_NO_FORK_DETAIL
+    except UpstreamBodyUnusable:
+        return False
+
+
+def _read_validation_answer(resp: httpx.Response) -> dict:
+    """The body of a cabling validation answer, of a topology or of a fork, or
+    UpstreamAnswerUnusable (503) for one that cannot be read (issue #1577)."""
     try:
         body = read_json_body(resp, expect=dict)
         if not _usable_validation_answer(body):
@@ -582,7 +643,17 @@ async def _validate_topology_connectivity(
     except UpstreamBodyUnusable as exc:
         _log_unusable_answer("cabling_validation_unusable", exc)
         raise UpstreamAnswerUnusable(CABLING_VALIDATION_ANSWER_UNUSABLE) from None
+    return body
 
+
+def _judge_validation_answer(
+    body: dict, device_ids: list[uuid.UUID], *, of_the_reservation: bool = False
+) -> None:
+    """Refuse a device set by a usable validation answer: TopologyDeviceNotMember for a
+    canvas device outside it, else a ValueError naming the lines or routes cabling
+    reports invalid. ``of_the_reservation`` says the lines are its fork's, not the
+    topology's: the sentence and ``wiring_of`` beside it then say so, since the repair is
+    a live edit and not an edit of the topology."""
     booked_ids = {str(d) for d in device_ids}
     canvas_device_ids = set(body.get("device_ids") or [])
     offending = sorted(canvas_device_ids - booked_ids)
@@ -622,8 +693,9 @@ async def _validate_topology_connectivity(
 
     sentences: list[str] = []
     if edge_summaries:
+        subject = "The reservation's wiring" if of_the_reservation else "Topology"
         sentences.append(
-            "Topology has unreachable edges in the cabling graph: " + _summarize(edge_summaries)
+            f"{subject} has unreachable edges in the cabling graph: " + _summarize(edge_summaries)
         )
     if route_summaries:
         sentences.append("Topology has invalid routing intent: " + _summarize(route_summaries))
@@ -648,6 +720,7 @@ async def _validate_topology_connectivity(
             }
             for entry in invalid
         ],
+        **({"wiring_of": "reservation"} if of_the_reservation else {}),
     )
 
 
@@ -1372,8 +1445,9 @@ async def _create_reservation_fork_best_effort(
 # Outcomes of one prune call (issue #459/#462). CONVERGED means the marker may clear
 # for the pruned ids: the release landed (and staged, or the sweep heal covers the
 # staging gap), there was nothing to release, or the fork is ARCHIVED (terminal
-# teardown owns the release). NO_FORK means cabling 404ed; whether that converges
-# depends on whether a fork can still appear (see the best-effort wrapper).
+# teardown owns the release). NO_FORK means cabling answered that it has no fork
+# (`_says_no_fork`); whether that converges depends on whether a fork can still appear
+# (see the best-effort wrapper).
 _PRUNE_OUTCOME_CONVERGED = "converged"
 _PRUNE_OUTCOME_NO_FORK = "no_fork"
 
@@ -1392,23 +1466,25 @@ async def _prune_removed_devices_from_fork(
     removed devices from the stored draft (all other draft content survives), bumps
     the fork version with a snapshot of the pruned SAVED canvas, and returns the
     released delta, which is staged via stage_wiring_changed (atomic outbox+ledger)
-    so the release rides the normal delta/full reconcile apply with release-direction
-    retryable rows. A pure release builds nothing and checks no port claims, so a
+    so the release rides the normal reconcile apply with release-direction
+    retryable rows. A prune may append a version and release nothing (TOPO-FVER-4); it is
+    staged all the same. A pure release builds nothing and checks no port claims, so a
     concurrent draft can no longer 409 the release (issue #462's no-outage trigger).
 
-    Returns _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK (404: PENDING, or
-    Case A before lazy-create, or a failed activation-time fork create). A 409 is
-    ARCHIVED-only for this endpoint and converges: the reservation ended and the
-    terminal teardown releases from execution's ledgers. Raises on transport/5xx so
-    the callers' retry loops can see it. Idempotent: a replay releases nothing,
-    reports changed false, and stages nothing.
+    Returns _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK (cabling's own "no fork",
+    `_says_no_fork`: PENDING, or Case A before lazy-create, or a failed activation-time
+    fork create). A 409 is ARCHIVED-only for this endpoint and converges: the reservation
+    ended and the terminal teardown releases from execution's ledgers. Raises on a
+    transport failure and on every other error answer, another 404 included, so the
+    callers' retry loops can see it: such an answer says nothing about the fork.
+    Idempotent: a replay releases nothing, reports changed false, and stages nothing.
     """
     resp = await _cabling_fork_call(
         "POST",
         f"/internal/forks/{reservation_id}/prune-devices",
         json_body={"device_ids": [str(d) for d in removed_device_ids]},
     )
-    if resp.status_code == 404:
+    if _says_no_fork(resp):
         return _PRUNE_OUTCOME_NO_FORK
     if resp.status_code == 409:
         logger.info(
@@ -1679,14 +1755,14 @@ async def _stamp_pending_prune_attempt(reservation_id: uuid.UUID, attempted_at: 
 
 
 async def _fork_may_still_appear(reservation_id: uuid.UUID) -> bool:
-    """Whether a cabling 404 on the fork is temporary for this reservation.
+    """Whether cabling's "no fork" is temporary for this reservation.
 
     An ACTIVE reservation WITH a parent topology can still grow a fork without user
     action: the sweep's missing-fork backstop (or a lazy-create) will build it from
     the parent canvas, removed devices included, so the pending prune must survive to
     scrub them once it exists. Without a topology only an empty lazy-created fork can
     ever appear (ADR 0001 Case A), which holds nothing for a removed device, so the
-    404 is final and the marker may clear. Fails closed (True) on a DB error: keeping
+    answer is final and the marker may clear. Fails closed (True) on a DB error: keeping
     the marker one tick longer is idempotent, dropping it wrongly is issue #462.
     """
     try:
@@ -1719,10 +1795,10 @@ async def _prune_removed_devices_from_fork_best_effort(
     path: on a converged outcome it clears those ids from the marker; on exhausted
     retries the marker stays and the expiration sweep's pending-prune reconciler
     retries every tick until cabling converges or the reservation goes terminal
-    (where ledger teardown owns the release and the sweep drops the marker). A 404
+    (where ledger teardown owns the release and the sweep drops the marker). "No fork"
     keeps the marker only while a fork can still appear for this reservation (the
     missing-fork backstop builds it from the parent canvas, removed devices
-    included); otherwise the 404 is final and the ids clear.
+    included); otherwise that is final and the ids clear.
 
     The committed edit is never unwound by a cabling outage, mirroring
     _create_reservation_fork_best_effort.
@@ -1794,9 +1870,10 @@ async def _cabling_fork_call(
     would 403 against cabling's fork routes.
 
     `timeout` defaults to 10s, plenty for GET/PUT/archive/restore, none of which
-    fan out to inventory. The save forward is the one caller that needs more
-    (issue #759): it passes `_FORK_SAVE_TIMEOUT_SECONDS` explicitly, matching
-    `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`'s headroom over cabling's L3 pass budget.
+    fan out to inventory. The save forward needs more (issue #759): it passes
+    `_FORK_SAVE_TIMEOUT_SECONDS` explicitly, matching
+    `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`'s headroom over cabling's L3 pass budget. The
+    fork validation of a device-set PATCH passes the latter, the parent check's own.
 
     `on_behalf_of` (issue #1008) is the acting user's ``Bearer <token>``, sent beside
     the internal token on the user-facing fork READ only, so cabling redacts hops on
@@ -2060,10 +2137,10 @@ def _wiring_changed_payload(
 
     released/built are the per-wire dicts cabling returned from the save (each carrying
     device_a_id, port_a, device_b_id, port_b, layer, physical_connection_id, and the
-    nullable edge_key added for per-edge hop grouping, issue #345 P3b), passed through
-    verbatim. A heal event (ADR 0007 Decision 2) carries them as None, NOT empty
-    lists: absent delta is the load-bearing marker that routes the consumer to a full
-    reconcile rather than applying an empty delta and silently advancing the version.
+    nullable edge_key, the key of the line the wire served), passed through verbatim as
+    the record of what the save changed. A heal event (ADR 0007 Decision 2) carries them
+    as None: nothing is known of the change it stands for. The consumer reads neither; it
+    reconciles against the fork's intended set at every new version (issue #2283).
     enqueue_event stamps event_id.
     """
     return {
@@ -4281,6 +4358,7 @@ class ReservationStatusChanged(LookupError):
         )
 
 
+# The editor compares this sentence to offer a retry (frontend `deviceSetAfterSave.ts`).
 RESERVATION_CHANGED_DURING_EDIT = (
     "Reservation was changed by another edit during the update; nothing was changed"
 )
@@ -4865,27 +4943,33 @@ async def update_reservation(
                     f"Found: {', '.join(topology_types)}"
                 )
 
-            # Re-validate topology connectivity, and (issue #701 phase 2) device
-            # membership, when the device set changes on a reservation that
-            # references a topology. The cabling service walks the canvas edges
-            # against the physical Connection graph and raises if any edge is
-            # unreachable, so an edit that strands part of the topology is
-            # rejected here rather than silently breaking a live reservation; the
-            # membership check against the NEW device set (data.device_ids) closes
-            # the same bypass the create-path check closes, since PATCHing a
-            # device out from under a topology's canvas would otherwise be the one
-            # remaining way to leave a foreign device wired. Runs before any
-            # inventory status mutation below, so a failure aborts with no side
-            # effects to unwind. Reservations without a topology are unaffected.
-            # check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34):
-            # a device-set edit judges only physical connectivity for the revised
-            # membership; the topology's L3 routing intent was already judged at
-            # create time and is unrelated to which devices this booking now
-            # includes, so this must never refuse (or 503) on it.
+            # Judge the new device set against the canvas that decides the wiring
+            # (RES-PATCH-8), before any inventory write, so a refusal has nothing to
+            # unwind. A reservation without a topology is judged by neither canvas.
+            #
+            # Once an ACTIVE reservation has its fork, that is the fork (issue #2240):
+            # a removed device is pruned from it, so the parent topology still drawing
+            # it is no reason to refuse. Before that, on a PENDING reservation or an
+            # ACTIVE one whose fork does not exist yet, activation or the sweep will
+            # copy the parent, so the parent judges, and a canvas device outside the
+            # new set is refused (issue #701 phase 2). A fork never goes away, so one
+            # created between this read and the commit only means the stricter check
+            # ran. check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a
+            # device-set edit judges only physical connectivity; the routing intent was
+            # judged at create time.
             if reservation.topology_id is not None:
-                await _validate_topology_connectivity(
-                    reservation.topology_id, data.device_ids, check_routes=False
-                )
+                has_fork = False
+                if observed_status == ReservationStatus.ACTIVE:
+                    # Nothing is written yet, so this commit only ends the reads'
+                    # transaction: no pooled connection waits on cabling.
+                    await db.commit()
+                    has_fork = await _validate_fork_connectivity(
+                        reservation.id, data.device_ids, adds_devices=bool(added_ids)
+                    )
+                if not has_fork:
+                    await _validate_topology_connectivity(
+                        reservation.topology_id, data.device_ids, check_routes=False
+                    )
 
             # Check added exclusive devices are available and have no conflicts
             if added_ids:

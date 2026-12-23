@@ -37,7 +37,7 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
 - Cadence: on change to drivers/frr_mgmt/ or the execution configure path.
 - Preconditions: lab reachable; `make seed-frr` run (or `make seed` with
   SEED_FRR=1 in the environment); the two lab routers up.
-- Steps: from DevicesPage, open the FRR router; apply a config version
+- Steps: from the Inventory page, open the FRR router; apply a config version
   adding a static route (live, not dry-run); open the device again and
   fetch status.
 - Expected: execution run recorded SUCCESS with a per-command transcript;
@@ -54,9 +54,9 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
   route onto the real FRR node through HERD's own API (reservation, fork,
   execution service, driver sandbox), verifies the execution run and the
   device independently, removes the route via cancellation, and also
-  proves a device-rejected route lands as a FAILED execution run. Opt-in;
-  needs both `make nos-up` and a dev stack with `make nos-attach` run
-  (see docs/NOS_LAB.md).
+  proves a device-rejected route lands as a FAILED execution run. The
+  nightly runs it (`make nos-test-feature`); by hand that target needs
+  `make nos-up` and a running stack (see docs/NOS_LAB.md).
 
 ## M2. AI topology generate with a real model
 
@@ -141,7 +141,7 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
 ## M6. Reservation expiration at wall-clock scale
 
 - Why manual: dev/test pins EXPIRATION_INTERVAL_SECONDS=5 so integration
-  tests fit the harness cap; production uses minutes. Timer arithmetic is
+  tests fit the harness cap; the default elsewhere is 60 seconds. Timer arithmetic is
   unit-tested; this case observes the real cadence once.
 - Cadence: on change to the expiration sweep or its intervals.
 - Preconditions: `make prod` stack (no override pin); a reservation with
@@ -183,12 +183,13 @@ port over ssh (`ssh -L 7900:127.0.0.1:7900 <host>`) and open
 
 ## M9. Health-poll tier flip observation
 
-- Why manual: the in_use/idle interval difference (issue #24) is minutes
-  at production settings; integration covers the tier-flip logic, not the
-  real cadence.
+- Why manual: the interval of each tier (issue #24) is minutes on a real
+  deployment; integration covers the tier-flip logic, not the real cadence.
 - Cadence: on change to the health scheduler.
-- Preconditions: `make prod` stack; a device with a working driver; poll
-  intervals at production defaults.
+- Preconditions: `make prod` stack; a device with a working driver and a
+  poll interval; `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` and
+  `HEALTH_POLL_IDLE_INTERVAL_SECONDS` set to two different values (both
+  default to 0, which gives both tiers the device's own interval).
 - Steps: watch execution logs for poll timestamps of one device; reserve
   it (tier flips to in_use); later release it (tier flips back).
 - Expected: observed poll spacing matches the configured interval for

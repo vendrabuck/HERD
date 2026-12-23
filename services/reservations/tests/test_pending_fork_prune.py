@@ -11,8 +11,9 @@ teardown owns that release).
 Covers, at the reservations boundary:
 
 - the PATCH writes (and unions into) the marker atomically with the edit;
-- wrapper outcomes: success clears, failure keeps, ARCHIVED converges, a 404 keeps
-  the marker only while a fork can still appear (ACTIVE with a parent topology);
+- wrapper outcomes: success clears, failure keeps, ARCHIVED converges, cabling's
+  "no fork" keeps the marker only while a fork can still appear (ACTIVE with a parent
+  topology), and a 404 that does not say that keeps it always;
 - the sweep reconciler: retry-and-clear on success, keep-and-retry on repeated
   failure, terminal-meanwhile clears without a cabling call, entries that do not parse
   as a UUID are cleared while the valid entries beside them are kept and retried;
@@ -38,6 +39,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from app.config import settings
 from app.database import Base, engine, get_db
@@ -60,10 +62,13 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Text, literal, select, type_coerce, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._upstream_bodies import OTHER_404S
+
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 USER_ID = uuid.uuid4()
 INTERNAL_TOKEN = "test-internal-token"
+NO_FORK = {"detail": "Fork not found"}
 
 
 @pytest.fixture(autouse=True)
@@ -326,7 +331,7 @@ async def test_wrapper_archived_409_clears_marker():
 
 @pytest.mark.asyncio
 async def test_wrapper_no_fork_keeps_marker_while_fork_may_appear():
-    """A 404 on an ACTIVE topology-carrying reservation is temporary: the sweep's
+    """Cabling's "no fork" on an ACTIVE topology-carrying reservation is temporary: the sweep's
     missing-fork backstop builds the fork FROM THE PARENT CANVAS, removed devices
     included, so the pending prune must survive to scrub them once it exists."""
     dut = uuid.uuid4()
@@ -334,7 +339,7 @@ async def test_wrapper_no_fork_keeps_marker_while_fork_may_appear():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(404)),
+        new=AsyncMock(return_value=_prune_resp(404, NO_FORK)),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
@@ -344,16 +349,42 @@ async def test_wrapper_no_fork_keeps_marker_while_fork_may_appear():
 @pytest.mark.asyncio
 async def test_wrapper_no_fork_clears_marker_without_topology():
     """Without a parent topology only an empty lazy-created fork can ever appear
-    (Case A), which holds nothing for a removed device: the 404 is final."""
+    (Case A), which holds nothing for a removed device: "no fork" is final."""
     dut = uuid.uuid4()
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=None, pending=[str(dut)])
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(404)),
+        new=AsyncMock(return_value=_prune_resp(404, NO_FORK)),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
+    assert await _marker(rid) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("topology_id", [None, uuid.uuid4()], ids=["no_topology", "topology"])
+@pytest.mark.parametrize("body", OTHER_404S.values(), ids=OTHER_404S.keys())
+async def test_a_404_that_does_not_say_no_fork_keeps_the_marker_for_the_sweep(body, topology_id):
+    """It says nothing about the fork, so the prune has not converged, with a topology or
+    without one. The sweep asks again, and cabling's own answer then clears the marker."""
+    dut = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=topology_id, pending=[str(dut)])
+
+    def _answering(response):
+        return patch(
+            "app.services.reservation_service._cabling_fork_call",
+            new=AsyncMock(return_value=response),
+        )
+
+    with _answering(httpx.Response(404, **body)) as asked:
+        await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
+        await _run_pending_prune_reconcile()
+    assert asked.await_count == 2
+    assert await _marker(rid) == [str(dut)]
+
+    with _answering(httpx.Response(200, json=_changed_false_body())):
+        await _run_pending_prune_reconcile()
     assert await _marker(rid) is None
 
 
@@ -506,7 +537,7 @@ async def _fast_path_archived_409() -> uuid.UUID:
 async def _fast_path_final_404() -> uuid.UUID:
     dut = uuid.uuid4()
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=None, pending=[str(dut)])
-    with _cabling_answers(404):
+    with _cabling_answers(404, NO_FORK):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
     return rid
 

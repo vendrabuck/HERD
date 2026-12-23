@@ -2306,7 +2306,9 @@ async def active_memberships_for_reservation(
 ) -> list[L2PortAssignment]:
     """Return this reservation's ACTIVE membership rows (the applied L2 set), oldest first
     (`created_at`, then `id`): the order the passes that remove them drive the calls in,
-    also for a port with a row on each of two allocations (issue #2203)."""
+    also for a port with a row on each of two allocations (issue #2203). A row
+    the session loaded before is read anew: a retry's join may have moved it to another
+    allocation since."""
     res_uuid = _as_uuid(reservation_id)
     result = await db.execute(
         select(L2PortAssignment)
@@ -2315,6 +2317,7 @@ async def active_memberships_for_reservation(
             L2PortAssignment.status == "ACTIVE",
         )
         .order_by(L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
+        .execution_options(populate_existing=True)
     )
     return list(result.scalars().all())
 

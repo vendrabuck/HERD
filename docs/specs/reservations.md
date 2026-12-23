@@ -558,7 +558,9 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   inventory` (which names the first); `missing_template_ids`, the one template, for
   `Template <id> not found in inventory`; and `unreachable_edges`, a
   `{source_device_id, target_device_id, reason}` for every edge (a device id is null when
-  cabling answered none), for RES-TOPO-3. Every device id is one the caller sent. A device
+  cabling answered none), for RES-TOPO-3 and RES-PATCH-8, with `wiring_of: "reservation"`
+  beside it when the lines are of the reservation's own wiring and not of the topology.
+  Every device id is one the caller sent. A device
   that is deleted and one the caller may not see are both only absent from the read, and
   nothing in the answer tells them apart. In practice an admin or superadmin gets
   `missing_device_ids`, for a deleted device: a non-admin who names a deleted or a hidden
@@ -568,8 +570,8 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   `unreachable_edges` do not depend on the role. Any other refusal keeps its plain body.
   The create dialog, Edit devices, and the editor's device-set change write
   their own toast from the ids (`refusedByNameText`): how many were not found, with
-  `It was deleted, or you cannot see it.`, or how many lines cannot be wired, then at most
-  5 lines of names and `and <n> more`, a device or template without a name reading
+  `It was deleted, or you cannot see it.`, or how many lines of the topology, or of the
+  reservation's wiring, cannot be wired, then at most 5 lines of names and `and <n> more`, a device or template without a name reading
   `Unknown device` or `Unknown template`, never an id. The AI commit names the devices,
   and the two ends of each line, by proposal role (AI-COMMIT-11). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`RefusalNamingIds`, `_fetch_devices`, `_fetch_dynamic_templates`, `_validate_topology_connectivity`); `services/reservations/app/routers/reservations.py` (`_refusal_response`); `frontend/src/lib/reservationRefusal.ts` (`refusedByNameText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
@@ -837,12 +839,16 @@ check ahead of a booking (section 8.18).
   ended by a commit, after every write of the request is committed, so it writes
   nothing, and the rows already loaded stay loaded. No path sends a statement on its
   request session after that: Classify now reads the suggestion it answers with in one
-  more session of its own. So a commit that fails, on a connection lost meanwhile,
+  more session of its own. One path ends its transaction earlier, before anything is
+  written, so that no connection is held while cabling answers: a PATCH that changes the
+  device set of an `ACTIVE` topology-backed reservation, before it reads the fork
+  (RES-PATCH-8); it goes on to use its request session, and a commit that fails there
+  fails the request with nothing changed. After the writes are committed, a commit that fails, on a connection lost meanwhile,
   changes no answer and skips no step; it is logged at WARNING as
   `read_transaction_end_failed` with `error_class`, the class name alone. The
   request may still hold its connection while it waits on other services. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_end_read_transaction`, `_report_overlaps`, `create_reservation`, `update_reservation`, `apply_provision_result`); `services/reservations/app/routers/reservations.py` (`get_reservation_fork`); `services/reservations/app/routers/purpose_review.py` (`trigger_purpose_classify`) \
-  Pinned by: `services/reservations/tests/test_one_connection_at_a_time.py` (`test_a_writer_is_in_no_transaction_whenever_another_session_is_opened`, `test_a_transaction_that_cannot_be_ended_changes_no_answer_and_skips_no_step`, `test_a_fork_read_that_creates_the_fork_is_in_no_transaction_when_it_stores_the_outcome`, `test_an_on_demand_classification_is_in_no_transaction_when_the_classifier_runs`, `test_a_writer_is_in_no_transaction_when_the_report_reads_the_devices_again`); `services/reservations/tests/test_one_connection_at_a_time_live_pg.py` (`test_a_burst_of_writers_as_large_as_the_pool_reports_every_overlap`, `test_a_writer_whose_connection_died_after_its_commit_answers_and_reports`, `test_a_request_whose_connection_died_before_its_own_session_step_answers_the_same`)
+  Pinned by: `services/reservations/tests/test_one_connection_at_a_time.py` (`test_a_writer_is_in_no_transaction_whenever_another_session_is_opened`, `test_a_transaction_that_cannot_be_ended_changes_no_answer_and_skips_no_step`, `test_a_fork_read_that_creates_the_fork_is_in_no_transaction_when_it_stores_the_outcome`, `test_an_on_demand_classification_is_in_no_transaction_when_the_classifier_runs`, `test_a_writer_is_in_no_transaction_when_the_report_reads_the_devices_again`); `services/reservations/tests/test_one_connection_at_a_time_live_pg.py` (`test_a_burst_of_writers_as_large_as_the_pool_reports_every_overlap`, `test_a_writer_whose_connection_died_after_its_commit_answers_and_reports`, `test_a_request_whose_connection_died_before_its_own_session_step_answers_the_same`); `services/reservations/tests/test_device_set_change_by_fork.py` (`test_no_database_connection_is_held_while_the_fork_is_read`)
 
 **Out of scope.** Port-level conflicts between forks are cabling's (`topology.md`,
 `provisioning-and-wiring.md`).
@@ -1313,13 +1319,34 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   of every save, whatever the page marked. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`update_reservation_by_id`, `_fetch_visible_device_ids`, `_fetch_visible_device_ids_strict`); `services/reservations/app/services/reservation_service.py` (`_fetch_devices`, `update_reservation`, `_judge_added_devices_for_owner`, `owner_device_access`, `AddedDevicesNotVisibleToOwner`, `OwnerVisibilityUnavailable`, `OWNER_CANNOT_SEE_ADDED_DEVICES`, `OWNER_VISIBILITY_UNAVAILABLE`, `_owner_is_admin`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_update_reservation_non_admin_invisible_device_rejected`, `test_patch_device_ids_precheck_runs_for_a_non_admin_only`, `test_patch_without_device_ids_never_runs_the_visibility_precheck`, `test_patch_visibility_precheck_answers_before_the_owner_and_status_checks`); `services/reservations/tests/test_owner_scoped_access.py` (`test_admin_device_patch_of_another_users_active_reservation_holds_the_added_device`, `test_admin_add_of_a_device_the_owner_cannot_see_is_403_and_changes_nothing`, `test_admin_add_is_refused_when_any_added_device_is_outside_the_owners_set`, `test_admin_add_when_the_owners_visibility_cannot_be_read_is_503_and_changes_nothing`, `test_admin_patch_that_adds_no_device_never_reads_the_owners_visibility`, `test_admin_adding_to_their_own_reservation_is_not_judged_by_an_owner_lookup`, `test_update_reservation_with_no_owner_reader_refuses_an_admins_add`); `services/reservations/tests/test_admin_add_owner_role.py` (`test_a_plain_admin_adds_to_an_admin_owners_reservation_a_device_outside_every_group`, `test_a_regular_owner_is_judged_by_their_groups_after_the_role_read`, `test_an_unreadable_role_refuses_the_add_with_503_and_changes_nothing`, `test_no_internal_token_refuses_the_add_with_503_and_asks_nothing`, `test_no_role_read_when_nothing_is_added_or_the_reservation_is_the_callers`, `test_owner_is_admin_reads_the_list_and_raises_when_it_cannot`, `test_an_admin_owner_is_not_judged_even_when_the_visibility_lookup_is_down`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`, `test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outside_every_group`)
-- **RES-PATCH-8.** On a topology-backed reservation, a device-set change re-runs
-  cabling's validation for connectivity and membership with the routing pass skipped
-  (`l3=0`). A validation answer that cannot be read is RES-TOPO-6's 503 `Cabling
-  validation returned an answer that could not be read`, and the reservation is left
-  unchanged (issue #1577). \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_validate_topology_connectivity`, `_usable_validation_answer`) \
-  Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_patch_devices_on_a_topology_answers_503_for_a_validation_it_cannot_use`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_device_change_revalidates_topology`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_device_change_breaks_topology_rejected`, `test_patch_topology_membership_break_is_400_with_the_structured_body`)
+- **RES-PATCH-8.** On a topology-backed reservation, a device-set change is judged by the
+  canvas that decides the wiring (issue #2240). An `ACTIVE` reservation that has its fork
+  is judged by the fork, through cabling's `POST /internal/forks/{id}/validate` with the
+  new device set (TOPO-FORK-26), and the topology it was booked from is not asked. There,
+  an edit that only removes devices is never refused for a canvas, whatever the topology
+  draws and whether or not the lines between the kept devices still have a path: the
+  removed devices' wiring goes with the fork save or the prune (RES-PATCH-11). An edit that
+  adds a device, a replace included, is refused 400 when a line the fork's last saved
+  canvas draws between two devices of the new set, and holds wiring for, no longer has a
+  cable path: `The reservation's wiring has unreachable edges in the cabling graph: ...`,
+  with the lines in `unreachable_edges` and `wiring_of: "reservation"` beside it, since a
+  live edit and not an edit of the topology is what puts the line right. A line the save
+  left unwired (TOPO-FORK-18) and a line of a removed device are not judged. A `PENDING` reservation, and an `ACTIVE` one whose fork does not exist yet
+  (cabling's 404 with the detail `Fork not found`, and no other 404), is judged by the topology, which its fork will be copied from: a
+  removal or an add re-runs cabling's topology validation for connectivity and membership
+  with the routing pass skipped (`l3=0`), so a device the topology draws cannot leave (400
+  `topology_device_not_member`) and a line of the topology with no path refuses either.
+  A `PENDING` reservation is not asked for a fork. The check fails closed: when cabling
+  cannot be asked for the fork, answers any other status of 400 or more (`Cabling
+  validation returned <status>`), a 404 of a gateway or of a cabling without the route
+  included, or answers a body that cannot be read (`Cabling validation returned an answer
+  that could not be read`, issue #1577), the PATCH is 503, the topology is not asked in
+  its place, and the reservation is left unchanged. The one exception is a 409, cabling's
+  answer for a fork whose saved canvas cannot be read (TOPO-FORK-26): it says there is a
+  fork, so an edit that only removes devices goes through, and an add is that 503. The request's read transaction is ended before
+  the fork is read (RES-POOL-1). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_validate_fork_connectivity`, `_says_no_fork`, `_validate_topology_connectivity`, `_judge_validation_answer`, `_read_validation_answer`, `_usable_validation_answer`) \
+  Pinned by: `services/reservations/tests/test_device_set_change_by_fork.py` (`test_a_device_the_topology_names_leaves_an_active_reservation_with_a_fork`, `test_without_a_fork_the_topology_refuses_to_let_a_device_it_names_go`, `test_a_broken_line_between_the_devices_kept_does_not_refuse_a_removal`, `test_a_broken_line_of_the_topology_does_not_refuse_an_add_the_fork_accepts`, `test_without_a_fork_a_broken_line_of_the_topology_refuses_an_add`, `test_a_broken_line_of_the_fork_refuses_an_add`, `test_a_replace_is_judged_as_an_add`, `test_a_saved_canvas_that_cannot_be_read_does_not_refuse_a_removal`, `test_only_cablings_own_404_means_no_fork`, `test_an_error_status_for_the_fork_is_503_and_changes_nothing`, `test_a_fork_read_that_never_arrives_is_503_and_changes_nothing`, `test_a_fork_answer_that_cannot_be_used_is_503_and_changes_nothing`, `test_no_internal_token_is_503_and_asks_neither_canvas`, `test_no_canvas_is_asked_without_a_topology_or_a_change`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_the_topology_names_can_leave_an_active_reservation`, `test_a_device_the_topology_names_cannot_leave_a_pending_reservation`); `tests/integration/test_live_edit_topology.py` (`test_patch_device_set_rejected_when_topology_edge_unreachable`, `test_patch_device_set_is_judged_by_the_forks_lines_not_the_topologys`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_patch_devices_on_a_topology_answers_503_for_a_validation_it_cannot_use`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_device_change_revalidates_topology`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_device_change_breaks_topology_rejected`, `test_patch_topology_membership_break_is_400_with_the_structured_body`)
 - **RES-PATCH-9.** An added exclusive device must not conflict over
   `[max(now, start), end)`, its bounds UTC instants whatever the process time zone (the
   end is the new end when the same PATCH sets one), checked by the same refusal create
@@ -2235,9 +2262,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   `TimeoutError`), so the sweep's other steps wait on it no longer. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`, `ACTIVE_FORK_LISTING_DEADLINE_SECONDS`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
   Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`, `test_a_listing_that_does_not_end_within_the_bound_is_unusable`, `test_a_listing_that_ends_within_the_bound_is_returned_whole`, `test_a_total_of_the_wrong_type_is_refused_on_the_first_page`, `test_the_walk_takes_its_bound_from_the_shared_constant`, `test_a_cabling_that_repeats_its_first_page_is_unusable`, `test_one_repeated_fork_on_a_short_last_page_is_unusable`, `test_an_honest_two_page_listing_is_returned_whole`, `test_a_page_without_a_forks_list_is_unusable_and_an_empty_one_ends_the_walk`); `services/reservations/tests/test_fork_listing_bound.py` (`test_a_page_without_the_forks_key_does_nothing_this_tick_and_the_next_tick_runs`, `test_a_listing_that_repeats_its_first_page_skips_the_tick_reconcile`, `test_an_endless_listing_skips_the_tick_reconcile_after_the_bound`, `test_a_listing_past_its_deadline_skips_the_tick_reconcile`, `test_a_listing_inside_its_deadline_is_read`, `test_the_sweep_tick_runs_its_next_step_after_an_endless_listing`, `test_the_listing_deadline_is_60_seconds`); `services/common/tests/test_upstream_body.py` (`test_the_page_bound_is_200_pages`, `test_the_walk_reads_the_bound_when_it_starts`)
-- **RES-FORK-16.** The removed-device prune stages cabling's `released` delta; a 404
-  keeps the marker only while a fork can still appear (ACTIVE with a topology), a 409
-  (archived) clears it, and a 5xx or transport error keeps it. So does a 2xx whose
+- **RES-FORK-16.** The removed-device prune stages cabling's `released` delta at the
+  version cabling appended, also when that list is empty (`changed` true, TOPO-FVER-4);
+  cabling's "no fork" (a 404 with the detail `Fork not found`) keeps the marker only while a
+  fork can still appear (ACTIVE with a topology), a 409 (archived) clears it, and a 5xx, a
+  transport error, or any other error answer keeps it, another 404 included, which says
+  nothing about the fork (issue #2283). So does a 2xx whose
   body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's
   recursion limit) or is not the declared shape (an object with a boolean `changed`,
   and, when it is true, an integer `version_number` and `released` absent, null, or a
@@ -2245,8 +2275,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   `reservation_fork_prune_answer_unusable` and the fixed `reason` only (issue #1577).
   The every-tick retry of such a prune has no cap of its own; RES-FORK-17's rotation
   bounds how long it can keep other markers waiting (#1528). \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_prune_removed_devices_from_fork`, `_prune_removed_devices_from_fork_best_effort`, `_fork_may_still_appear`) \
-  Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_action`); `services/reservations/tests/test_pending_fork_prune.py` (`test_wrapper_no_fork_keeps_marker_while_fork_may_appear`, `test_wrapper_archived_409_clears_marker`, `test_wrapper_failure_keeps_marker`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_patch_remove_calls_prune_devices_and_stages_released_delta`)
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_prune_removed_devices_from_fork`, `_says_no_fork`, `_prune_removed_devices_from_fork_best_effort`, `_fork_may_still_appear`) \
+  Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_action`); `services/reservations/tests/test_pending_fork_prune.py` (`test_a_404_that_does_not_say_no_fork_keeps_the_marker_for_the_sweep`, `test_wrapper_no_fork_keeps_marker_while_fork_may_appear`, `test_wrapper_archived_409_clears_marker`, `test_wrapper_failure_keeps_marker`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_patch_remove_calls_prune_devices_and_stages_released_delta`)
 - **RES-FORK-17.** Each tick takes up to 20 reservations with a pending prune marker,
   one attempt each, in a rotation (#1528): ordered by `pending_fork_prune_attempted_at`
   ascending with NULLS FIRST (a row never taken comes first), then `updated_at`, then
@@ -3208,7 +3238,8 @@ sweep, and event delivery never return an error to a caller.
 | 400 | `Cannot update a <STATUS> reservation` | PATCH on a status other than `ACTIVE` or `PENDING`, after the visibility check of RES-PATCH-7 and the owner check of RES-PATCH-2 | RES-PATCH-1 |
 | 400 | `end_time must be after start_time` or `end_time must be in the future` | PATCH with a bad end time | RES-PATCH-3 |
 | 400 | the plain-string detail create uses for the same condition | PATCH: missing device, mixed types, unavailable device, unreachable edges | RES-PATCH-6, RES-PATCH-7, RES-PATCH-8, RES-PATCH-9 |
-| 400 | `{"error": "topology_device_not_member", "device_ids": [...]}` | PATCH device set leaves a canvas device unbooked | RES-PATCH-8 |
+| 400 | `The reservation's wiring has unreachable edges in the cabling graph: <edge> (<reason>), ...`, with `unreachable_edges` and `wiring_of` beside it | PATCH adds a device to an `ACTIVE` reservation that has its fork while a line the fork wires has no cable path | RES-PATCH-8, RES-CREATE-23 |
+| 400 | `{"error": "topology_device_not_member", "device_ids": [...]}` | PATCH device set leaves unbooked a device the topology draws, on a `PENDING` reservation or an `ACTIVE` one with no fork yet | RES-PATCH-8 |
 | 403 | `You do not have access to one or more requested devices` | a non-admin names an invisible device on create or PATCH; on PATCH before the owner and status checks, so whatever the reservation's owner or status, an unknown id included | RES-CREATE-7, RES-PATCH-7 |
 | 403 | `The reservation's owner does not have access to one or more of the devices being added` | an admin's or superadmin's PATCH of another user's `ACTIVE` or `PENDING` reservation, whose owner is not an active admin or superadmin, adds a device outside the owner's visibility, an id no device has included; an admin's or superadmin's `PUT /{id}/fork/canvas` on such a reservation whose draft names a device not on the reservation and outside the owner's visibility | RES-PATCH-7, RES-FORK-4 |
 | 403 | `You do not have access to one or more requested devices` | `POST /availability` by a non-admin naming a device outside their visibility or an id no device has | RES-AVAIL-4 |
@@ -3269,8 +3300,8 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Could not verify device visibility; availability was not checked. Retry the request.` | non-admin `POST /availability` while the visibility lookup cannot be answered | RES-AVAIL-4 |
 | 503 | `Could not verify the reservation owner's device access; the reservation was not changed. Retry the request.` | an admin's or superadmin's PATCH that adds a device to another user's reservation, or `PUT /{id}/fork/canvas` whose draft names a device not on it, or their `GET /{id}/owner-device-access` of another user's reservation, while the owner's role or visibility cannot be read | RES-PATCH-7, RES-FORK-4, RES-PATCH-16 |
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
-| 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
-| 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
+| 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH, or fork validation on PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
+| 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
 | 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
 | 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
@@ -3307,10 +3338,11 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive; a 404 drops it from a release, except on auto-complete (RES-HOLD-5, RES-HOLD-9) |
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
+| Out | cabling | `POST /internal/forks/{id}/validate` (internal token) | whether an `ACTIVE` reservation has a fork, and the fork's lines for its new device set, on a device-set PATCH | 404: no fork, the topology is asked instead. Other error, transport, or a 200 that cannot be read: fail closed, 503 and nothing changed (RES-PATCH-8) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
-| Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read keeps the marker (RES-FORK-16) |
+| Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read, or a 404 other than `Fork not found`, keeps the marker (RES-FORK-16) |
 | Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a repeated fork, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
 | Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 63 levels 503, any other 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |

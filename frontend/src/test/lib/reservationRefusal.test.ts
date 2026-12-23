@@ -38,6 +38,18 @@ describe("refusedByNameText", () => {
     expect(lines[0]).toContain("7 lines");
     expect(lines[6]).toBe("and 2 more");
   });
+  it("says the lines are of the reservation's wiring where the server says so", () => {
+    const edge = { source_device_id: A, target_device_id: null, reason: "no_path" };
+    const heading = (count: number, wiring_of: unknown) =>
+      text({ unreachable_edges: Array(count).fill(edge), wiring_of }, 400)!.split("\n")[0];
+    expect(heading(1, "reservation")).toBe(
+      "Reservation refused: 1 line of the reservation's wiring cannot be wired",
+    );
+    expect(heading(2, "reservation")).toBe(
+      "Reservation refused: 2 lines of the reservation's wiring cannot be wired",
+    );
+    expect(heading(1, "topology")).toBe("Reservation refused: 1 line of the topology cannot be wired");
+  });
   it("is null for any other failure, so the caller shows the server's sentence", () => {
     for (const err of [
       undefined,
