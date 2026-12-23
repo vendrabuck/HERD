@@ -20,8 +20,8 @@ export const COMMIT_WITHOUT_NEW_DEVICES_TEXT =
   "The last committed canvas has this line. Commit without the new devices first, then add them.";
 
 export const COMMIT_AGAIN_TEXT = "Commit again to retry.";
-export const TAKE_THOSE_OFF_TEXT =
-  "Take those devices off the canvas and commit, or ask an admin for access to them.";
+export const TAKE_REFUSED_OFF_TEXT =
+  "Take each refused device off the canvas, or ask an admin for access to it, then commit.";
 export const RELOAD_RESERVATION_TEXT = "Reload the page to see the reservation as it is now.";
 
 const TOAST_ID = "device-set-after-save";
@@ -56,7 +56,7 @@ function nextStep(err: unknown): string {
   const status = responseStatus(err);
   const data = (err as { response?: { data?: unknown } }).response?.data;
   const notFound = !!data && typeof data === "object" && "missing_device_ids" in data;
-  return status === 403 || notFound ? TAKE_THOSE_OFF_TEXT : RELOAD_RESERVATION_TEXT;
+  return status === 403 || notFound ? TAKE_REFUSED_OFF_TEXT : RELOAD_RESERVATION_TEXT;
 }
 
 /**

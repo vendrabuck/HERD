@@ -1931,11 +1931,14 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
   });
 
   describe("a device taken off whose removal is refused after the save (issue #2240)", () => {
-    // The reservation holds d-other as well; the fork, as it was read, draws it when
-    // `drawn`, and inventory's batch names it otherwise.
-    async function commitWithout(refusal: () => Response, drawn: boolean) {
+    // The reservation holds d-other as well. The fork, as it was read, draws it by name,
+    // draws it with no name of its own (a canvas stored through the API), or does not
+    // draw it; without a name from the fork, inventory's batch names it.
+    type Drawn = "by name" | "without a name" | "not";
+    async function commitWithout(refusal: () => Response, drawnAs: Drawn) {
+      const drawn = drawnAs !== "not";
       const node = forkNode("other-node", "d-other");
-      node.data.device.name = "leaf-other";
+      node.data.device.name = drawnAs === "by name" ? "leaf-other" : "";
       const batches: string[][] = [];
       const saves: unknown[] = [];
       server.use(
@@ -1970,7 +1973,8 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
             nodes: state.nodes.filter((n) => n.id !== "other-node"),
           })),
         );
-      } else {
+      }
+      if (drawnAs !== "by name") {
         await waitFor(() => expect(batches).toEqual([["d-other"]]));
         // The answer is read before the click below.
         await act(() => new Promise((resolve) => realSetTimeout(resolve, 50)));
@@ -1978,12 +1982,18 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
       fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
       await waitFor(() => expect(toastError).toHaveBeenCalled());
       expect(saves).toHaveLength(1);
-      if (drawn) expect(batches).toEqual([]);
+      if (drawnAs === "by name") expect(batches).toEqual([]);
+      // The save toast's released lines name it the same way.
+      const saved = toastCustom.mock.calls[0][0] as (t: { id: string }) => React.ReactElement<{
+        deviceLabels: Record<string, string>;
+      }>;
+      expect(saved({ id: "t" }).props.deviceLabels["d-other"]).toBe("leaf-other");
     }
 
-    it.each([
-      ["the canvas drew it when it opened", true],
-      ["an earlier Commit already took it off", false],
+    it.each<[string, Drawn]>([
+      ["the canvas drew it when it opened", "by name"],
+      ["the stored canvas holds only its id", "without a name"],
+      ["an earlier Commit already took it off", "not"],
     ])("names the device and the reason, and offers no retry that cannot succeed: %s", async (_name, drawn) => {
       await commitWithout(
         () => HttpResponse.json({ detail: "Cannot update a COMPLETED reservation" }, { status: 400 }),
@@ -2004,7 +2014,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     });
 
     it("offers a retry when no answer came, and does not say the device is still on", async () => {
-      await commitWithout(() => HttpResponse.error(), true);
+      await commitWithout(() => HttpResponse.error(), "by name");
       expect(errorTexts()).toEqual([
         "Canvas saved, but taking 1 device off the reservation was not confirmed: \u2068leaf-other\u2069. " +
           "The server did not answer. Commit again to retry.",

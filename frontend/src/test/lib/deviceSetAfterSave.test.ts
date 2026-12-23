@@ -4,7 +4,7 @@ import {
   COMMIT_AGAIN_TEXT,
   RELOAD_RESERVATION_TEXT,
   STILL_BOOKED_SHOWN,
-  TAKE_THOSE_OFF_TEXT,
+  TAKE_REFUSED_OFF_TEXT,
   deviceSetAfterSaveText,
 } from "@/lib/deviceSetAfterSave";
 import { UNREADABLE_ANSWER_CODE } from "@/api/answerGuard";
@@ -40,11 +40,11 @@ describe("deviceSetAfterSaveText", () => {
     ["the reservation is not theirs any more", answered(404, { detail: "Reservation not found" }),
       STILL_ON, "Reservation not found.", RELOAD_RESERVATION_TEXT],
     ["a device that is kept is no longer visible", answered(403, { detail: "You do not have access to one or more requested devices" }),
-      STILL_ON, "You do not have access to one or more requested devices.", TAKE_THOSE_OFF_TEXT],
+      STILL_ON, "You do not have access to one or more requested devices.", TAKE_REFUSED_OFF_TEXT],
     ["the owner cannot see one of them", answered(403, { detail: "The reservation's owner does not have access to one or more of the devices being added" }),
-      STILL_ON, "The reservation's owner does not have access to one or more of the devices being added.", TAKE_THOSE_OFF_TEXT],
+      STILL_ON, "The reservation's owner does not have access to one or more of the devices being added.", TAKE_REFUSED_OFF_TEXT],
     ["a kept device is gone", answered(400, { detail: "Devices not found: ['d-9']", missing_device_ids: ["d-9"] }),
-      STILL_ON, "Update refused: 1 device was not found. It was deleted, or you cannot see it.\nUnknown device.", TAKE_THOSE_OFF_TEXT],
+      STILL_ON, "Update refused: 1 device was not found. It was deleted, or you cannot see it.\nUnknown device.", TAKE_REFUSED_OFF_TEXT],
     ["the topology still judges", answered(400, { detail: { error: "topology_device_not_member", device_ids: ["d-b"] } }),
       STILL_ON, `Update refused: the topology draws 1 device this reservation would not hold\n${B}\nKeep it on the reservation, or take it off the topology first.`, RELOAD_RESERVATION_TEXT],
   ])("%s", (_name, err, stands, reason, next) => {

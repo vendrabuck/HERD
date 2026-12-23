@@ -97,7 +97,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import { UNKNOWN_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
+import { UNKNOWN_DEVICE_LABEL, UNNAMED_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import { revealAfterAdd } from "@/lib/canvasReveal";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
@@ -1138,12 +1138,13 @@ function TopologyEditorInner() {
     [persistableCanvas.nodes],
   );
   // The devices the reservation holds and the canvas no longer draws, and their names,
-  // for a Commit whose removal is refused (issue #2240): from the fork as it was read,
-  // and one batch read for any it no longer draws, as after a first refused Commit.
-  const forkDeviceNames = useMemo(
-    () => new Map(Object.entries(forkSaveDeviceLabels({}, fork?.canvas_data?.nodes))),
-    [fork?.canvas_data?.nodes],
-  );
+  // for the messages of a Commit (issue #2240): from the fork as it was read, and one
+  // batch read for any it does not name, as after a first refused Commit. A stored node
+  // with no name of its own is asked for too, not called unnamed.
+  const forkDeviceNames = useMemo(() => {
+    const labels = Object.entries(forkSaveDeviceLabels({}, fork?.canvas_data?.nodes));
+    return new Map(labels.filter(([, name]) => name !== UNNAMED_DEVICE_LABEL));
+  }, [fork?.canvas_data?.nodes]);
   const takenOffIds = useMemo(
     () => (forkLoaded ? (liveReservation?.device_ids ?? []) : []).filter((d) => !allDeviceIds.includes(d)),
     [forkLoaded, liveReservation, allDeviceIds],
@@ -2009,11 +2010,13 @@ function TopologyEditorInner() {
       // map, which also holds the fork's devices as stored before this save,
       // so a line released with a device the save took off still has a name.
       const deviceLabels = forkSaveDeviceLabels(
-        Object.fromEntries(
-          persistableCanvas.nodes
-            .filter(isDeviceNode)
-            .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
-        ),
+        Object.fromEntries([
+          ...removedDeviceIds.flatMap((deviceId) => {
+            const name = takenOffNames.nameOf(deviceId);
+            return name === undefined ? [] : [[deviceId, name]];
+          }),
+          ...canvasLabels,
+        ]),
         fork?.canvas_data?.nodes,
       );
       const hasSkippedLines = (result.constrained_edges_skipped?.length ?? 0) > 0;
