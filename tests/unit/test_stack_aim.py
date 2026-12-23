@@ -94,7 +94,7 @@ MOVED = {
 }
 CI_PORTS = {"HERD_GATEWAY_HTTP_PORT": "10080", "HERD_GATEWAY_HTTPS_PORT": "10443"}
 AT_50443 = {"HERD_BASE_URL": "https://localhost:50443/api"}
-# What make exports to every recipe, `make test-root` (CI's backend job) included, with
+# What make exports to every recipe, `make test-root` (CI's backend-guards job) included, with
 # no `.env`; a pytest that a unit test starts inherits it.
 MAKE_EXPORTS = {
     "HERD_BASE_URL": "https://localhost/api",

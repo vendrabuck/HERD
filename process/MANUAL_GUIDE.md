@@ -480,7 +480,7 @@ Run each from the checkout's root (in a worktree, `env -u VIRTUAL_ENV uv sync --
    from.
 6. `make change-scope BASE=origin/main` (section 6).
 
-What runs without you: per pull request, the backend job runs `tests/unit` (the three
+What runs without you: per pull request, the `backend-guards` job runs `tests/unit` (the three
 manual guards and `tests/unit/test_manual_shots.py` among them) and the frontend job runs
 the vitest suite with `frontend/src/test/manual/manualSearch.test.ts` and
 `frontend/src/test/manual/manualAnnotate.test.ts`, which runs annotate.js on every
