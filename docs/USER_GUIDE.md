@@ -63,7 +63,7 @@ The same rule applies to the buttons on a row, the detail modal, and the bulk ac
 
 The Reservations list sorts from its column headings (issue #844): **Owner**, **Status**, **Period** (sorts by start time), and **Purpose** (the purpose category). Click a heading once for ascending, again for descending, and a third time to return to the default order (newest created first). **Status** sorts alphabetically by status name. ID, Topology (the topology's name), Type (PHYSICAL or CLOUD), and Devices are plain headings. Your choice is saved and restored the next time you open the page.
 
-The panel on the left of the Reservations list searches and filters it (issue #959). **Search reservations** matches the purpose text, ignoring case; a term of 8 or more hex digits (the short ID the list shows, or a longer part of the full ID) also matches reservations whose ID starts with it. **Status** limits the list to one status. **Category** limits it to one purpose category, or to **Unclassified** for reservations with none. **Period** shows **Upcoming** (starting now or later), **Current** (started and not yet ended), or **Past** (already ended), by time only, whatever the status. For admins and superadmins the "All reservations" toggle sits at the bottom of the panel. Filters combine with each other, with the sort, and with "All reservations"; any filter change returns to the first page. Your search and filters are saved and restored the next time you open the page, and a saved value that no longer exists (for example a category removed from the list) falls back to All. When nothing matches, the list says so and offers **Clear filters**.
+The panel on the left of the Reservations list searches and filters it (issue #959). **Search reservations** matches the purpose text, ignoring case; a term of 8 or more hex digits (the short ID the list shows, or a longer part of the full ID) also matches reservations whose ID starts with it. **Status** limits the list to one status. **Category** limits it to one purpose category, or to **Unclassified** for reservations with none. **Period** shows **Upcoming** (starting now or later), **Current** (started and not yet ended), or **Past** (already ended), by time only, whatever the status. For admins and superadmins the "All reservations" toggle sits at the bottom of the panel. Filters combine with each other, with the sort, and with "All reservations"; any filter change returns to the first page. Your search and filters are saved and restored the next time you open the page, and a saved value that no longer exists (for example a category removed from the list) falls back to All. If the category list cannot be loaded, the page says so beside the filter, with a **Retry** button, and shows the reservations without your saved category filter; the filter stays saved and applies again once the list loads. When nothing matches, the list says so and offers **Clear filters**.
 
 Transitions the system runs automatically:
 
@@ -161,7 +161,9 @@ and the count next to "All Devices" is the number of matching devices. **Clear f
 appears whenever a filter or the search is active and resets all of them. When nothing
 matches, the table says so and offers the same control. Your choices are saved and restored
 the next time you open the page; a saved status, topology, or template that no longer
-exists falls back to **All**. The "Show reserved" toggle lives in the topology editor's
+exists falls back to **All**. If the template list cannot be loaded, the page says so beside the
+filter, with a **Retry** button, and shows the devices without your saved template filter;
+the filter stays saved and applies again once the list loads. The "Show reserved" toggle lives in the topology editor's
 equipment palette (Equipment Browser), not on this page; see
 [TOPOLOGY_EDITOR.md](TOPOLOGY_EDITOR.md#the-equipment-palette).
 

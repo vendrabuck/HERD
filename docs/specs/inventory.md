@@ -1167,11 +1167,22 @@ filter pages through the device templates instead of stopping at the first 500
   omitted, and an old object holding only `search` still loads. \
   Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`, `serializeInventoryFilter`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`persists every field, merges the search write with the filters, and round-trips`, `an old saved { search } object keeps working`, `restores saved filters into the controls and the first request`)
-- **INV-LIST-8.** A saved status or topology outside the known values, or a saved
-  template id that is not among the loaded device templates, falls back to All and is
-  never sent; the device query waits while a saved template id is being checked. \
-  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
-  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`)
+- **INV-LIST-8.** A saved status or topology outside the known values falls back to All
+  and is never sent. A saved template id is checked against the device templates, and only
+  a read of that list that succeeded counts (issue #2226): when the list read does not have
+  the id, the filter falls back to All, the id is not sent, and the next save of the
+  page's filters leaves it out. While the list is loading or its read has failed, the id is
+  not sent either, but every save of the page's filters keeps it. While the list loads, the
+  device query waits. When the read failed, the page asks for the devices without the
+  Template filter and shows, beside that filter, `Could not load templates.` with the
+  reason and Retry (`LoadError`), and, when a template is saved, `Your saved Template
+  filter is not applied until the templates load.` In both states the select shows the
+  saved choice, not All, as `Loading name` or `Unknown template`, and Clear filters is
+  offered, so an explicit All or Clear filters erases the saved template at any moment.
+  When a later read succeeds and has the template, the filter applies and the list goes
+  back to its first page. Rendering alone never saves a filter. \
+  Enforced in: `frontend/src/lib/inventoryFilters.ts` (`parseSavedInventoryFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
+  Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `a Retry that fails again shows the error again and still keeps the value`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
   preferences finish loading is held until they arrive and then saved merged over the

@@ -1453,9 +1453,19 @@ section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-L
   Enforced in: `frontend/src/lib/reservationFilters.ts` (`reservationListFilters`) \
   Pinned by: `frontend/src/test/lib/reservationFilters.test.ts` (`maps each period onto the half-open window at the anchor`); `frontend/src/test/pages/ReservationsPageFilters.test.tsx` (`paging keeps the period anchor fixed`)
 - **RES-LIST-11.** A saved filter value that no longer exists (status, period, or a
-  removed category) falls back to All and is never sent. \
-  Enforced in: `frontend/src/lib/reservationFilters.ts` (`parseSavedReservationFilter`, `effectivePurposeCategory`) \
-  Pinned by: `frontend/src/test/lib/reservationFilters.test.ts` (`drops a stale status or period and a non-string field`); `frontend/src/test/pages/ReservationsPageFilters.test.tsx` (`never sends a stale saved value`)
+  removed category) falls back to All and is never sent. A saved category is checked
+  against the configured categories by the rule of INV-LIST-8 (issue #2226): only a read
+  of that list that succeeded can drop it, from the request and from the next save. While
+  the list is loading (the reservations query waits) or its read has failed, or answered
+  without a list, every save of the page's filters keeps the category. After a failed
+  read the page asks for the reservations without the Category filter and shows, beside
+  it, `Could not load categories.` with the reason and Retry, and, when a category is
+  saved, `Your saved Category filter is not applied until the categories load.` The select
+  shows the saved category meanwhile, an explicit All or Clear filters erases it at any
+  moment, and it applies, from the first page, once a read succeeds and has it.
+  Unclassified (`none`) is not an entry of the list and is sent without a check. \
+  Enforced in: `frontend/src/lib/reservationFilters.ts` (`parseSavedReservationFilter`); `frontend/src/hooks/useCheckedFilter.ts` (`checkFilter`, `useCheckedFilter`); `frontend/src/components/ui/FilterListError.tsx` (`FilterListError`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
+  Pinned by: `frontend/src/test/lib/reservationFilters.test.ts` (`drops a stale status or period and a non-string field`); `frontend/src/test/pages/ReservationsPageFilters.test.tsx` (`never sends a stale saved value`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `a Retry that fails again shows the error again and still keeps the value`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`, `a saved Unclassified is sent while the category list is failed: it is not checked`, `an answer with no category list is a failed read, so the saved value is kept`); `tests/e2e/test_reservations_filters_playwright.py` (`test_a_saved_category_filter_outlives_a_failed_category_list`)
 - **RES-LIST-12.** A heading click cycles ascending, descending, then back to the
   default, and the choice persists per user. \
   Enforced in: `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \

@@ -21,6 +21,9 @@ session on the account. The test reads both baselines, resets them to the defaul
 waits for the debounced preference PATCH that carries each final choice (a late PATCH
 after the restore would poison the next run), and restores both in a finally with a
 read-back. Cleanup cancels every booked reservation, even on failure.
+
+A second test books nothing: it fails the category list in the browser and checks that a
+saved Category filter outlives it (issue #2226).
 """
 
 import time
@@ -329,3 +332,75 @@ def test_search_and_status_filters_and_bulk_on_a_filtered_list(pw_page, filter_t
                     "reservations preferences not restored: "
                     f"{got_filter!r}/{got_sort!r} != {baseline_filter!r}/{baseline_sort!r}"
                 )
+
+
+def test_a_saved_category_filter_outlives_a_failed_category_list(pw_page):
+    """Issue #2226: the list is shown unfiltered under the error, a Status change made
+    meanwhile keeps the saved category, and the filter applies again after a Retry and
+    after a reload."""
+    page = pw_page
+    pw_login(page)
+    prefs = _read_prefs(page)
+    baseline_filter = (prefs.get("saved_filters") or {}).get(FILTER_PREF_KEY) or {}
+    baseline_sort = (prefs.get("extras") or {}).get(SORT_PREF_KEY)
+    category = pw_api(page, "GET", "/reservations/purpose-categories").json()["categories"][0]
+    saved = {"search": "", "purpose_category": category}
+    both = {"purpose_category": category, "status": "CANCELLED"}
+    categories = {"down": True}
+
+    def answer_categories(route):
+        if categories["down"]:
+            route.fulfill(status=503, json={"detail": "categories are down for this test"})
+        else:
+            route.continue_()
+
+    _set_prefs(page, saved, None)
+    try:
+        page.route("**/api/reservations/purpose-categories", answer_categories)
+        with page.expect_response(lambda r: _is_list_request(r, {}), timeout=WAIT_MS):
+            page.goto(f"{HOST_BASE_URL}/reservations")
+        panel = page.get_by_role("region", name="Filters")
+        category_select = panel.get_by_label("Category", exact=True)
+        status = panel.get_by_label("Status", exact=True)
+        error = panel.get_by_role("alert")
+        expect(error).to_contain_text("categories are down for this test", timeout=WAIT_MS)
+        expect(error).to_contain_text(
+            "Your saved Category filter is not applied until the categories load."
+        )
+        # The saved choice, not All: the preferences have arrived.
+        expect(category_select).to_have_value(category)
+
+        kept = {**saved, "status": "CANCELLED"}
+        with page.expect_response(
+            lambda r: pw_prefs_patch_carries(r, FILTER_PREF_KEY, kept), timeout=WAIT_MS
+        ):
+            with page.expect_response(
+                lambda r: _is_list_request(r, {"status": "CANCELLED"}), timeout=WAIT_MS
+            ):
+                status.select_option("CANCELLED")
+        assert _read_prefs(page)["saved_filters"][FILTER_PREF_KEY] == kept
+
+        categories["down"] = False
+        with page.expect_response(lambda r: _is_list_request(r, both), timeout=WAIT_MS) as listed:
+            panel.get_by_role("button", name="Retry loading categories").click()
+        expect(error).to_have_count(0)
+        _assert_matches_api(page, listed.value)
+
+        with page.expect_response(lambda r: _is_list_request(r, both), timeout=WAIT_MS) as listed:
+            page.reload()
+        expect(category_select).to_have_value(category, timeout=WAIT_MS)
+        expect(status).to_have_value("CANCELLED")
+        _assert_matches_api(page, listed.value)
+        assert _read_prefs(page)["saved_filters"][FILTER_PREF_KEY] == kept
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(page)
+        _set_prefs(page, baseline_filter, baseline_sort)
+        restored = _read_prefs(page)
+        got_filter = (restored.get("saved_filters") or {}).get(FILTER_PREF_KEY) or {}
+        got_sort = (restored.get("extras") or {}).get(SORT_PREF_KEY)
+        if got_filter != baseline_filter or got_sort != baseline_sort:
+            pytest.fail(
+                "reservations preferences not restored: "
+                f"{got_filter!r}/{got_sort!r} != {baseline_filter!r}/{baseline_sort!r}"
+            )

@@ -145,6 +145,10 @@ describe("InventoryPage", () => {
 
   it("renders an error state when the device list fetch fails", async () => {
     server.use(
+      // Served, so the only alert is the device list's.
+      http.get("/api/inventory/templates", () =>
+        HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 }),
+      ),
       http.get("/api/inventory/devices", () =>
         HttpResponse.json({ detail: "boom" }, { status: 500 }),
       ),

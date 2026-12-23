@@ -353,6 +353,8 @@ describe("ReservationsPage", () => {
 
   it("renders an error state when the fetch fails", async () => {
     server.use(
+      // Served, so the only alert is the reservation list's.
+      http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
       http.get("/api/reservations/", () =>
         HttpResponse.json({ detail: "boom" }, { status: 500 }),
       ),

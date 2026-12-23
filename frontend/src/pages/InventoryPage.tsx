@@ -50,7 +50,10 @@ import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmptyState";
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { templateLabel } from "@/lib/nameLabels";
+import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
@@ -337,7 +340,7 @@ export function InventoryPage() {
   // Column filters: null means the user has not touched the control, so the
   // saved value shows; "" is an explicit All. Saved values are validated on read
   // (parseSavedInventoryFilter drops an unknown status or topology; a template id
-  // is checked against the loaded template list below), so a stale preference
+  // is checked against the template list below), so a stale preference
   // never reaches the API.
   const [userStatus, setUserStatus] = useState<DeviceStatus | "" | null>(null);
   const [userTemplate, setUserTemplate] = useState<string | null>(null);
@@ -347,12 +350,22 @@ export function InventoryPage() {
   const rawTemplate = userTemplate ?? stored.templateId;
 
   // Device templates only: vendor and model are template fields, so filtering by
-  // template covers them. The list is the server's first page of up to 500.
-  const { data: templates, isLoading: templatesLoading } = useTemplates("device");
-  const templateId = templates?.some((t) => t.id === rawTemplate) ? rawTemplate : "";
-  // Hold the device query while a saved template id awaits validation, so a
-  // stale id is never sent and a valid one does not flash an unfiltered page.
-  const templatePending = rawTemplate !== "" && templatesLoading;
+  // template covers them.
+  const templatesQuery = useTemplates("device");
+  const { data: templates } = templatesQuery;
+  // The id to send and the id to save are two values (issue #2226): only a list
+  // that was read can say a saved template is gone. The device query is held
+  // while the list loads, so a stale id is never sent and a valid one does not
+  // flash an unfiltered page; when the list fails, the devices show unfiltered
+  // under the error beside the filter.
+  const template = useCheckedFilter(
+    rawTemplate,
+    templatesQuery,
+    { has: (list, id) => list.some((t) => t.id === id), isValid: Array.isArray },
+    () => setSkip(0),
+  );
+  const templateId = template.applied;
+  const templatePending = template.pending;
 
   // The last value of every persisted field. Both the search debounce and the
   // filter handlers write the WHOLE object through persistFilters, so whichever
@@ -360,12 +373,12 @@ export function InventoryPage() {
   const latestRef = useRef<InventoryFilterState>({
     search: debouncedSearch,
     status,
-    templateId,
+    templateId: template.keep,
     topologyType,
   });
   useEffect(() => {
-    latestRef.current = { search: debouncedSearch, status, templateId, topologyType };
-  }, [debouncedSearch, status, templateId, topologyType]);
+    latestRef.current = { search: debouncedSearch, status, templateId: template.keep, topologyType };
+  }, [debouncedSearch, status, template.keep, topologyType]);
   const persistFilters = (patch: Partial<InventoryFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
     setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
@@ -441,7 +454,7 @@ export function InventoryPage() {
     setSkip(0);
     persistFilters({ search: "", status: "", templateId: "", topologyType: "" });
   };
-  const showClear = filtersApplied || searchInput !== "";
+  const showClear = filtersApplied || searchInput !== "" || template.keep !== "";
   const listLoading = isLoading || (templatePending && !data);
   const devices = data?.items;
   const total = data?.total ?? 0;
@@ -656,14 +669,27 @@ export function InventoryPage() {
                     </option>
                   ))}
                 </FilterSelect>
-                <FilterSelect label="Template" value={templateId} onChange={changeTemplate}>
+                <FilterSelect label="Template" value={template.keep} onChange={changeTemplate}>
                   <option value="">All</option>
+                  {/* A saved template the list cannot name yet. Showing All in
+                      its place would leave no way to choose All. */}
+                  {template.keep !== templateId && (
+                    <option value={template.keep}>
+                      {templateLabel(template.keep, templatesQuery, isAdmin).text}
+                    </option>
+                  )}
                   {templates?.map((t) => (
                     <option key={t.id} value={t.id}>
                       {templateOptionLabel(t)}
                     </option>
                   ))}
                 </FilterSelect>
+                <FilterListError
+                  label="Template"
+                  what="templates"
+                  filter={template}
+                  list={templatesQuery}
+                />
                 <FilterSelect label="Topology" value={topologyType} onChange={changeTopology}>
                   <option value="">All</option>
                   {TOPOLOGY_TYPES.map((v) => (

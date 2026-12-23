@@ -39,7 +39,6 @@ import {
   RESERVATION_PERIODS,
   RESERVATION_STATUSES,
   STATUS_LABELS,
-  effectivePurposeCategory,
   parseSavedReservationFilter,
   reservationListFilters,
   serializeReservationFilter,
@@ -67,8 +66,10 @@ import { PurposeCategoryTag } from "@/components/reservations/PurposeCategoryTag
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import type {
@@ -429,13 +430,23 @@ export function ReservationsPage() {
   const status = userStatus ?? stored.status;
   const period = userPeriod ?? stored.period;
   const rawCategory = userCategory ?? stored.purposeCategory;
-  // A saved category is checked against the server's current list; the list
-  // query is held while it loads so a stale category is never sent.
-  const { data: categoryData, isLoading: categoriesLoading } = usePurposeCategories();
-  const categories = categoryData?.categories;
-  const purposeCategory = effectivePurposeCategory(rawCategory, categories);
-  const categoryPending =
-    rawCategory !== "" && rawCategory !== PURPOSE_CATEGORY_NONE && categoriesLoading;
+  // A saved category is checked against the server's current list, by the rule
+  // InventoryPage uses for its template (issue #2226): the category to send and
+  // the category to save are two values.
+  const categoriesQuery = usePurposeCategories();
+  const category = useCheckedFilter(
+    rawCategory,
+    categoriesQuery,
+    {
+      has: (answer, value) => answer.categories.includes(value),
+      isValid: (answer) => Array.isArray(answer?.categories),
+      unchecked: [PURPOSE_CATEGORY_NONE],
+    },
+    () => setSkip(0),
+  );
+  const categories = category.listFailed ? undefined : categoriesQuery.data?.categories;
+  const purposeCategory = category.applied;
+  const categoryPending = category.pending;
 
   // The period anchor: one instant per view, refreshed when a filter changes,
   // never per request, so paging through one view stays consistent.
@@ -445,12 +456,17 @@ export function ReservationsPage() {
   const latestRef = useRef<ReservationFilterState>({
     search: debouncedSearch,
     status,
-    purposeCategory,
+    purposeCategory: category.keep,
     period,
   });
   useEffect(() => {
-    latestRef.current = { search: debouncedSearch, status, purposeCategory, period };
-  }, [debouncedSearch, status, purposeCategory, period]);
+    latestRef.current = {
+      search: debouncedSearch,
+      status,
+      purposeCategory: category.keep,
+      period,
+    };
+  }, [debouncedSearch, status, category.keep, period]);
   const persistFilters = (patch: Partial<ReservationFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
     setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
@@ -507,7 +523,7 @@ export function ReservationsPage() {
     periodNow,
   );
   const filtersApplied = Object.keys(filters).length > 0;
-  const showClear = filtersApplied || searchInput !== "";
+  const showClear = filtersApplied || searchInput !== "" || category.keep !== "";
 
   const handleSort = (field: ReservationSortField) => {
     setSkip(0);
@@ -661,15 +677,25 @@ export function ReservationsPage() {
               </FilterSelect>
               {/* "Category", not "Purpose category": the detail modal already
                   uses that text and label, and tests find it by it. */}
-              <FilterSelect label="Category" value={purposeCategory} onChange={changeCategory}>
+              <FilterSelect label="Category" value={category.keep} onChange={changeCategory}>
                 <option value="">All</option>
                 <option value={PURPOSE_CATEGORY_NONE}>Unclassified</option>
+                {/* A saved category the list has not confirmed (see InventoryPage). */}
+                {category.keep !== purposeCategory && (
+                  <option value={category.keep}>{purposeCategoryLabel(category.keep)}</option>
+                )}
                 {categories?.map((c) => (
                   <option key={c} value={c}>
                     {purposeCategoryLabel(c)}
                   </option>
                 ))}
               </FilterSelect>
+              <FilterListError
+                label="Category"
+                what="categories"
+                filter={category}
+                list={categoriesQuery}
+              />
               <FilterSelect label="Period" value={period} onChange={changePeriod}>
                 <option value="">All</option>
                 {RESERVATION_PERIODS.map((v) => (
