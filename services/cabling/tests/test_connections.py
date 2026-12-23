@@ -203,8 +203,8 @@ async def test_user_cannot_delete(user_client_no_admin):
 @pytest.mark.asyncio
 async def test_user_can_get_connection(admin_client, user_client):
     """A non-admin reads a connection with at least one visible end (issue #1008:
-    the single read follows the list's issue #719 rule, so one visible end is the
-    full row, exactly as the list returns it)."""
+    the single read follows the list's issue #719 rule, so one visible end answers
+    the row, with the fields TOPO-CONN-9 gives the role)."""
     body = _connection_body()
     create_resp = await admin_client.post("/connections", json=body)
     conn_id = create_resp.json()["id"]
