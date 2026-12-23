@@ -414,7 +414,40 @@ async def test_a_cable_created_during_the_walk_hides_no_far_end(upstream, monkey
     monkeypatch.setattr(Upstream, "__call__", then_one_is_created)
     peers = await fetch_cable_peer_names(uuid.UUID(dut), "Bearer t")
     assert {str(p) for p, _ in peers} == set(far)
-    assert [c["params"]["skip"] for c in fake.calls if c["path"] == "/connections"] == [0, 3, 6]
+    # Six distinct cables of a `total` of 7: the walk asks once more and gets an empty page.
+    skips = [c["params"]["skip"] for c in fake.calls if c["path"] == "/connections"]
+    assert skips == [0, 3, 6, 7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_sizes", "skips"),
+    [((3, 500, 497), [0, 3, 503]), ((250, 250, 250, 250), [0, 250, 500, 750])],
+    ids=["a-short-first-page", "a-smaller-page-cap"],
+)
+async def test_a_short_page_does_not_end_the_walk_before_the_total(
+    upstream, monkeypatch, page_sizes, skips
+):
+    """RES-VIEW-9: a cabling that answers fewer cables than asked for while `total` says
+    there are more. The walk goes on from the row after the last one read and names all
+    1,000 far ends, never the short page's alone."""
+    dut = str(uuid.uuid4())
+    far = [str(uuid.uuid4()) for _ in range(1000)]
+    cables = [_cable(dut, f) for f in far]
+    fake = upstream([], {f: f"n-{f}" for f in far})
+    real = Upstream.__call__
+    sizes = iter(page_sizes)
+
+    async def short_pages(self, base_url, method, path, *, params=None, **kwargs):
+        if path == "/connections":
+            page = cables[params["skip"] : params["skip"] + next(sizes)]
+            self.connections_answer = httpx.Response(200, json={"items": page, "total": 1000})
+        return await real(self, base_url, method, path, params=params, **kwargs)
+
+    monkeypatch.setattr(Upstream, "__call__", short_pages)
+    peers = await fetch_cable_peer_names(uuid.UUID(dut), "Bearer t")
+    assert {str(p) for p, _ in peers} == set(far)
+    assert [c["params"]["skip"] for c in fake.calls if c["path"] == "/connections"] == skips
 
 
 # --- failures: 503 with fixed words, never upstream text --------------------

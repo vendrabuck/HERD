@@ -118,10 +118,12 @@ def _page_far_ends(
 async def _far_ends(device_id: uuid.UUID, authorization: str) -> list[uuid.UUID]:
     """Every far end of the device's cables the caller's own connections read shows.
 
-    The walk ends on a page shorter than `CONNECTIONS_PAGE_SIZE`, or once the distinct
-    cables read reach `total` (issue #2021). Cabling lists newest first (`created_at`
-    descending, then `id`), so a cable created during the walk makes an honest later
-    page repeat one: a repeated cable is not counted again and the walk goes on. A
+    The walk ends on an empty page, or once the distinct cables read reach `total` (issue
+    #2021). A page shorter than `CONNECTIONS_PAGE_SIZE` does not end it: the next page is
+    asked for from the row after the last one read. Cabling lists newest first
+    (`created_at` descending, then `id`), so a cable created during the walk makes an
+    honest later page repeat one: a repeated cable is not counted again and the walk goes
+    on, which costs one more request when the last page then falls short of `total`. A
     listing not ended within `LIST_WALK_MAX_PAGES` pages, as from a cabling that
     answers its first page again for every `skip`, is an answer that cannot be used.
     """
@@ -149,8 +151,8 @@ async def _far_ends(device_id: uuid.UUID, authorization: str) -> list[uuid.UUID]
         page, cables, total = _page_far_ends(resp, device_id)
         far.update(dict.fromkeys(page))
         seen.update(cables)
-        skip += CONNECTIONS_PAGE_SIZE
-        if len(cables) < CONNECTIONS_PAGE_SIZE or len(seen) >= total:
+        skip += len(cables)
+        if not cables or len(seen) >= total:
             return list(far)
     raise _unusable(CONNECTIONS_CALL)
 
