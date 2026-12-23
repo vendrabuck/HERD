@@ -1736,11 +1736,11 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     // "Previewing version 1" flips synchronously on click, BEFORE the
     // version fetch and the subsequent async hydrate+loadCanvas swap the
     // store's nodes; wait for the actual canvas swap (the ghosted preview
-    // node's isProposal flag) instead, or this assertion races the fix it
+    // node's isPreview flag) instead, or this assertion races the fix it
     // means to prove.
     await waitFor(() => {
       const nodes = rfProps.current?.nodes as Array<{ id: string; data: Record<string, unknown> }>;
-      expect(nodes.find((n) => n.id === "fork-node")?.data.isProposal).toBe(true);
+      expect(nodes.find((n) => n.id === "fork-node")?.data.isPreview).toBe(true);
     });
 
     const nodesDuringPreview = rfProps.current?.nodes as Array<{ id: string; data: Record<string, unknown> }>;

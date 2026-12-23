@@ -393,7 +393,7 @@ describe("TopologyEditorPage version history", () => {
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("v1-node"),
     );
     expect(
-      useTopologyStore.getState().nodes.every((n) => (n.data as { isProposal?: boolean }).isProposal),
+      useTopologyStore.getState().nodes.every((n) => (n.data as { isPreview?: boolean }).isPreview),
     ).toBe(true);
     expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
     // The description input is disabled while previewing.
@@ -665,7 +665,7 @@ describe("TopologyEditorPage version Preview when the inventory batch never answ
 
     await waitFor(() => expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["v1-node"]));
     const node = useTopologyStore.getState().nodes[0];
-    expect(node.data).toMatchObject({ label: "d-v1", isProposal: true });
+    expect(node.data).toMatchObject({ label: "d-v1", isPreview: true });
     expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
     expect(toastError).not.toHaveBeenCalled();
 
