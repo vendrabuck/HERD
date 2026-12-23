@@ -28,6 +28,7 @@ name of its own engine:
   - a tick never waits for a booking's row locks: it passes over the locked rows of both
     kinds, fills each share with the next ones, and takes the others at a later tick;
   - two ticks at once ask about different rows outside the registry, a full share each;
+  - a tick takes no row that a peer's tick took between its read and its locks;
   - two ticks, the refresh statement, and a booking at once over the same devices
     raise nothing, lose no row of a device that exists, and poll no device twice.
 
@@ -493,6 +494,31 @@ async def test_two_ticks_at_once_ask_about_different_rows_a_full_share_each(ledg
             assert [len(ids) for ids in ledger.asked] == [4, 4]
             assert sorted(d for ids in ledger.asked for d in ids) == sorted(outside)
             assert sorted(ledger.polled) == sorted(registered)
+
+
+async def test_a_tick_leaves_the_rows_a_peer_took_after_its_read(ledger, monkeypatch):
+    """A peer's whole tick runs between this tick's read of the due ids and its locks.
+    The rows are no longer due when they are locked, so neither kind is taken again: no
+    second question, no second poll, and the peer's schedule stands."""
+    registered = await _due_devices(ledger, 3, registered=True)
+    outside = await _due_devices(ledger, 3, registered=False)
+    real_due_ids, after_peer = health_scheduler._due_ids, {}
+
+    async def _read_then_peer_tick(db, now):
+        due = await real_due_ids(db, now)
+        monkeypatch.setattr(health_scheduler, "_due_ids", real_due_ids)
+        async with _Writer(ledger) as peer:
+            await ledger.tick(peer.sf)
+        after_peer.update(await ledger.own())
+        assert set(due) == set(after_peer)
+        return due
+
+    monkeypatch.setattr(health_scheduler, "_due_ids", _read_then_peer_tick)
+    await ledger.tick()
+
+    assert [sorted(ids) for ids in ledger.asked] == [sorted(outside)]
+    assert sorted(ledger.polled) == sorted(registered)
+    assert await ledger.own() == after_peer
 
 
 async def test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice(

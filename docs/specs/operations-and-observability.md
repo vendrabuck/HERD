@@ -1808,18 +1808,18 @@ INV-POLL-3); the event in section 6.
   registry says nothing about a device, and pushing its row would put off a poll that is
   due. \
   How late a poll starts: a row of a registered device with r rows of registered devices
-  due before it is taken in tick floor(r / `HEALTH_POLL_BATCH_SIZE`) + 1 after it comes
-  due, so in the first one while fewer than that many are due before it, however many
-  rows of devices outside the registry exist. A tick follows the one before it by
+  due no later than it is taken at the latest in tick
+  floor(r / `HEALTH_POLL_BATCH_SIZE`) + 1 after it comes due, so in the first one while r
+  is below that size, however many rows of devices outside the registry exist. A tick follows the one before it by
   `HEALTH_POLL_SCHEDULER_TICK_SECONDS` plus that tick's own work, of which the rows
   outside the registry are at most one request (10 seconds at worst) and 500 removals,
   plus the updates of OPS-POLL-16 in a tick that refreshes the registry. A row whose lock
-  another writer holds just then waits one more tick. \
+  another writer holds just then is left for the first tick that finds it free. \
   The other share keeps up with 500 rows for each tick of a refresh period, about 5000
   rows at the defaults. Past that each row waits its turn, so it is asked about less than
   once a refresh; polls do not wait. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_due_ids`, `_due_rows`, `UNREGISTERED_ROWS_PER_TICK`, `run_tick`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`)
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_a_tick_leaves_the_rows_a_peer_took_after_its_read`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`)
 - **OPS-POLL-5.** A poll first claims its row with a conditional update that moves
   `next_poll_at` five minutes ahead only while the row is still due; a lost claim skips
   the poll, so concurrent ticks and replicas poll each device once. \
