@@ -184,6 +184,18 @@ async def test_disabled_hypervisor_refused_with_422_naming_it(client, internal_t
     assert await _reservation_count() == 0
 
 
+async def test_a_disabled_hypervisor_without_a_name_is_unnamed_never_its_id(client, internal_token):
+    with respx.mock:
+        respx.get(f"{INV}/templates/{DYN_TEMPLATE}").respond(200, json=_template())
+        respx.get(f"{INV}/hypervisors/{HYPERVISOR}/internal").respond(
+            200, json=_hypervisor(enabled=False, name=None)
+        )
+        resp = await client.post("/", json=_booking())
+    assert resp.status_code == 422
+    assert resp.json()["detail"].startswith("Hypervisor 'unnamed' is disabled; ")
+    assert str(HYPERVISOR) not in resp.text
+
+
 async def test_enabled_hypervisor_books(client, internal_token):
     with (
         respx.mock,

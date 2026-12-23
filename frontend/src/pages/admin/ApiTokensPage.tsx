@@ -8,6 +8,8 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { apiTokenStatus, type ApiTokenStatus } from "@/lib/apiTokens";
 import { loadState, noEntries } from "@/lib/loadState";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { accountLabel } from "@/lib/nameLabels";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { useAuthStore } from "@/stores/authStore";
@@ -128,7 +130,11 @@ export function ApiTokensPage() {
                       <tr key={token.id} className="hover:bg-gray-50">
                         <td className="px-4 py-3 font-medium text-gray-900 break-all">{token.name}</td>
                         <td className="px-4 py-3 text-gray-600" title={token.principal_id}>
-                          <span>{principal ? principal.username : token.principal_id.slice(0, 8) + "..."}</span>
+                          <NameOrWords
+                            label={accountLabel(token.principal_id, usersQuery)}
+                            kind="Account"
+                            id={token.principal_id}
+                          />
                           {/* The exchange refuses a token whose account is
                               inactive (IAM-APITOK-8), whatever its own status. */}
                           {principal && !principal.is_active && (

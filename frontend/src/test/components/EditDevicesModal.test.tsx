@@ -340,6 +340,25 @@ describe("EditDevicesModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("names a device the server did not find, not by its id (issue #2152)", async () => {
+    server.use(
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          { detail: "Device d-1 not found in inventory", missing_device_ids: ["d-1", "d-gone"] },
+          { status: 400 },
+        ),
+      ),
+    );
+    renderModal();
+    await waitFor(() => expect(screen.getByText("router-alpha")).toBeInTheDocument());
+    fireEvent.click(await screen.findByText("switch-gamma"));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe(
+      "Update refused: 2 devices were not found. Each was deleted, or you cannot see it.\n\u2068router-alpha\u2069\nUnknown device",
+    );
+  });
+
   it("surfaces a server error as a toast without closing", async () => {
     server.use(
       http.patch("/api/reservations/:id", () =>

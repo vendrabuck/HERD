@@ -74,6 +74,7 @@ import { server } from "../mocks/server";
 import { waitForCanvasReady } from "../canvasReady";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { NODE_KEYBOARD_HELP_READ_ONLY, nodeKeyboardHelp } from "@/lib/canvasConnect";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
@@ -93,6 +94,15 @@ function forkNode(id: string, deviceId: string) {
     position: { x: 0, y: 0 },
     data: { device: { id: deviceId, name: deviceId, topology_type: "PHYSICAL" }, label: deviceId, topologyType: "PHYSICAL" },
   };
+}
+
+// A device whose name on the canvas differs from its id (issue #2152).
+const FORK_NODE_NAME = "core-1";
+function makeNamedFork() {
+  const node = forkNode("fork-node", "d-fork");
+  node.data.device.name = FORK_NODE_NAME;
+  node.data.label = FORK_NODE_NAME;
+  return makeFork({ canvas_data: { nodes: [node], edges: [], selectedEdgeLayer: "L2" } });
 }
 
 function makeFork(overrides: Record<string, unknown> = {}) {
@@ -1609,10 +1619,10 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     // pins the save-time refusal (a device the PATCH could not add, or a
     // race with a concurrent removal), not the pre-save PATCH path.
     server.use(
-      ...baseHandlers(makeFork()),
+      ...baseHandlers(makeNamedFork()),
       http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
         HttpResponse.json(
-          { detail: { error: "fork_device_not_member", device_ids: ["d-x", "d-y"] } },
+          { detail: { error: "fork_device_not_member", device_ids: ["d-fork", "d-y"] } },
           { status: 409 },
         ),
       ),
@@ -1627,7 +1637,8 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
 
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
-        "These devices are not part of the reservation: d-x, d-y",
+        `These devices are not part of the reservation: \u2068${FORK_NODE_NAME}\u2069, Unknown device`,
+        { className: BREAK_ANYWHERE_CLASS },
       ),
     );
   });
@@ -1768,6 +1779,38 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitFor(() =>
       expect(toastError).toHaveBeenCalledWith(
         "Routing intent malformed: 'l3' must be an object with exactly one key: 'routes'",
+        { className: BREAK_ANYWHERE_CLASS },
+      ),
+    );
+  });
+
+  it("a route-limit refusal names the switch as the canvas does, never by its id (issue #2152)", async () => {
+    server.use(
+      ...baseHandlers(makeNamedFork()),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
+        HttpResponse.json(
+          {
+            detail: {
+              error: "l3_intent_malformed",
+              node_id: "fork-node",
+              message:
+                "switch 3f2b9c1e-1111-4222-8333-444455556666 has 1001 distinct routes; a switch carries at most 1000",
+            },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+    );
+    await waitForCanvasReady();
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        `Routing intent malformed: switch \u2068${FORK_NODE_NAME}\u2069 has 1001 distinct routes; a switch carries at most 1000`,
+        { className: BREAK_ANYWHERE_CLASS },
       ),
     );
   });
@@ -1777,8 +1820,12 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
   // one keeps the routing wording with a fixed reason.
   describe("an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)", () => {
     it.each([
-      ["an object message", { text: "bad" }, "Failed to save the reservation fork"],
-      ["a blank message", "  ", "Routing intent malformed: no reason given"],
+      ["an object message", { text: "bad" }, ["Failed to save the reservation fork"]],
+      [
+        "a blank message",
+        "  ",
+        ["Routing intent malformed: no reason given", { className: BREAK_ANYWHERE_CLASS }],
+      ],
     ])("with %s", async (_name, message, expected) => {
       server.use(
         ...baseHandlers(makeFork()),
@@ -1795,7 +1842,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
 
       fireEvent.click(commit);
 
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith(expected));
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(...expected));
       // Read after the render that ends the commit, which follows the toast.
       await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
       expect(screen.getByText("EDITING LIVE RESERVATION")).toBeInTheDocument();

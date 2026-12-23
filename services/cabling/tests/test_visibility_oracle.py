@@ -616,12 +616,15 @@ async def test_import_non_admin_hidden_l3_switch_via_smuggled_id_is_redacted():
     row = report.rows[0]
     assert row.action == "reject"
     assert row.reason.startswith("topology validation failed: ")
-    assert "missing_device(a-sw)" in row.reason
-    assert "missing_device(sw-b)" in row.reason
+    # The two lines are named by their ends; the smuggled node has no name to give.
+    assert row.reason == (
+        "topology validation failed: missing_device(dut-a to unnamed device), "
+        "missing_device(unnamed device to dut-b)"
+    )
     # DUT_A to DUT_B is physically reachable THROUGH the hidden switch (the
     # same connections _seed_chain wires up); redaction removes the node, not
     # the cabling, so that edge is not in the reject reason at all.
-    assert "a-b" not in row.reason
+    assert "dut-a to dut-b" not in row.reason
     # The hidden switch's routing intent never reached the L3 pass: no
     # inventory call, and no l3_* reason of any kind in the report.
     assert calls == []

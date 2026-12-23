@@ -17,16 +17,29 @@ export function isLayer3Switch(device: Device): boolean {
 // invalid_routes entries with. A switch-level entry (index null, e.g.
 // l3_malformed, l3_not_a_router, l3_switch_unconfigured,
 // l3_switch_unattached) renders its index as "-" rather than the string
-// "null". Uses the shared `canvasNodeLabel` (review fix F11); falls back to
-// the raw node_id if the node is no longer on the canvas (should not happen
+// "null". Uses the shared `canvasNodeLabel` (review fix F11), which says
+// `Unknown device` if the node is no longer on the canvas (should not happen
 // within one render, but a stale result from a prior canvas must not crash
 // the toast). The device name is operator text inside the toast's sentence,
 // so it goes through `isolated` (issue #1854).
 export function routeProblemLabel(route: InvalidRoute, nodes: Node<CanvasNodeData>[]): string {
   const node = nodes.find((n) => n.id === route.node_id);
-  const deviceName = canvasNodeLabel(node, route.node_id);
+  const deviceName = canvasNodeLabel(node);
   const index = route.index === null ? "-" : String(route.index);
   return `${isolated(deviceName)}[${index}] ${route.reason}`;
+}
+
+/**
+ * A routing refusal's sentence as a person reads it (issue #2152): cabling's
+ * route-limit sentence names the switch by its device id (`route_limit_message`,
+ * for machine readers), and this puts the switch's name on the canvas there. Any
+ * other sentence names no device and is returned as it is.
+ */
+export function routingSentence(text: string, switchName: string): string {
+  return text.replace(
+    /^switch [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} has /i,
+    () => `switch ${isolated(switchName)} has `,
+  );
 }
 
 // ADR 0014 phase 2 (issue #34), E3: the Routing panel's gating rule, factored

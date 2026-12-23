@@ -2,7 +2,7 @@
 # with local sign-in and registration open, so the card shows the email and password
 # form and the Register link. The version beside the title is the build's; the caption
 # quotes none.
-alt = "The HERD sign-in card: the H tile, the HERD title with the version beside it, the Email field with its hint for directory accounts, the Password field, the Sign in button, the Register link, and the wrench icon in the card's bottom right corner."
+alt = "The HERD sign-in card: the HERD logo, the HERD title with the version beside it, the Email field with its hint for directory accounts, the Password field, the Sign in button, the Register link, and the wrench icon in the card's bottom right corner."
 user = "none"
 route = "/login"
 clip = 'div:has(> a[aria-label="System configuration"])'

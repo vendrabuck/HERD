@@ -406,6 +406,23 @@ describe("RoutingPanel", () => {
       expect(screen.getByText("l3_malformed: 'l3' must be an object")).toBeTruthy();
     });
 
+    it("names the switch in the route-limit detail, never by its id (issue #2152)", () => {
+      seedStoreAndRender(
+        [route()],
+        [
+          problem({
+            reason: "l3_malformed",
+            detail:
+              "switch 3f2b9c1e-1111-4222-8333-444455556666 has 1001 distinct routes; a switch carries at most 1000",
+          }),
+        ],
+      );
+      expect(
+        screen.getByText(/^l3_malformed: switch \u2068.+\u2069 has 1001 distinct routes; a switch carries at most 1000$/),
+      ).toBeTruthy();
+      expect(screen.queryByText(/3f2b9c1e/)).toBeNull();
+    });
+
     it("renders l3_duplicate_route as an amber informational line, not red", () => {
       seedStoreAndRender(
         [route()],

@@ -103,8 +103,6 @@
 /* ---- login screen ---- */
 .hd-login{min-height:520px;display:flex;align-items:center;justify-content:center;background:var(--gray-100);padding:40px 20px;}
 .hd-logincard{background:#fff;border:1px solid var(--gray-200);border-radius:var(--radius-xl);box-shadow:var(--shadow-sm);width:100%;max-width:380px;padding:32px;position:relative;}
-.hd-logincard .tile{width:52px;height:52px;border-radius:13px;background:var(--slate-800);margin:0 auto 16px;display:flex;align-items:center;justify-content:center;}
-.hd-logincard .tile span{font-family:var(--font-mono);font-weight:700;font-size:30px;color:var(--sky-400);}
 .hd-logincard h1{text-align:center;font-size:24px;font-weight:700;margin:0 0 4px;color:var(--gray-900);}
 .hd-logincard .tag{text-align:center;font-size:13px;color:var(--gray-500);margin:0 0 22px;}
 .hd-logincard .reg{text-align:center;font-size:13px;color:var(--gray-500);margin-top:16px;}

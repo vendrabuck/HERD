@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import { useRegister } from "@/api/auth";
 import { AuthorCredit } from "@/components/layout/AuthorCredit";
+import { HerdMark } from "@/components/layout/HerdMark";
 import { Button } from "@/components/ui/Button";
 import { profileSaveErrorText } from "@/lib/errors";
 import { FULL_NAME_MAX_LENGTH } from "@/lib/profileEdit";
@@ -38,9 +39,7 @@ export function RegisterPage() {
       <div className="w-full max-w-sm bg-white rounded-xl shadow-sm border border-gray-200 p-8">
         <div className="mb-6 text-center">
           <div className="flex items-center justify-center gap-3">
-            <div className="w-12 h-12 rounded-lg bg-slate-800 flex items-center justify-center shrink-0">
-              <span className="font-mono font-bold text-2xl text-sky-400">H</span>
-            </div>
+            <HerdMark />
             <h1 className="text-2xl font-bold text-gray-900">HERD</h1>
           </div>
           <p className="text-sm text-gray-500 mt-1">Create your account</p>

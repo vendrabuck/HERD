@@ -201,6 +201,25 @@ describe("ReservationWiringTab", () => {
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
+  it("a failed row's reason leaves out the switch's id, which the heading names (issue #2152)", () => {
+    const id = "3f2b9c1e-1111-4222-8333-444455556666";
+    setStatus({
+      data: status({
+        connections: [
+          conn({
+            switch_device_id: id,
+            switch_name: "core-1",
+            status: "FAILED",
+            last_error: `recorded hop unresolvable: L2 switch ${id} not found`,
+          }),
+        ],
+      }),
+    });
+    const { container } = render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("recorded hop unresolvable: L2 switch not found")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("3f2b");
+  });
+
   it("an ended reservation renders read-only (no retry button) even with a retryable FAILED row", () => {
     setStatus({
       data: status({
