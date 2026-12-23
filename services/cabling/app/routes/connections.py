@@ -25,6 +25,7 @@ from app.schemas.connection import (
     SharingChainResponse,
 )
 from app.services.connection_service import (
+    answered_connection,
     connections_naming_port,
     create_connection,
     create_connections_bulk,
@@ -90,7 +91,8 @@ async def list_connections_endpoint(
     the ends of the rows being answered are named, after the visibility filter has chosen
     them: no id the caller sends is ever named by itself. A name that is withheld or
     cannot be read is null and never costs the caller the cable. No pooled database
-    connection is held during the name read.
+    connection is held during the name read. `notes` is null for a non-admin
+    (``answered_connection``, TOPO-CONN-9).
     """
     visible_ids = await resolve_caller_visibility(
         payload,
@@ -118,7 +120,7 @@ async def list_connections_endpoint(
 
     items = [
         ListedConnectionResponse(
-            **ConnectionResponse.model_validate(row).model_dump(),
+            **answered_connection(row, visible_ids).model_dump(),
             device_a_name=name(row.device_a_id, row.device_b_id),
             device_a_visible=visible(row.device_a_id),
             device_b_name=name(row.device_b_id, row.device_a_id),
@@ -186,6 +188,7 @@ async def get_connection_endpoint(
     unknown id gets (issue #1008), so hidden and absent are indistinguishable.
     Visibility is resolved first, through ``resolve_caller_visibility``, so an
     unanswerable lookup is a 503 for every id and never an existence oracle.
+    `notes` is null for a non-admin (``answered_connection``, TOPO-CONN-9).
     """
     visible_ids = await resolve_caller_visibility(
         payload,
@@ -202,7 +205,7 @@ async def get_connection_endpoint(
         and conn.device_b_id not in visible_ids
     ):
         raise HTTPException(status_code=404, detail="Connection not found")
-    return conn
+    return answered_connection(conn, visible_ids)
 
 
 @router.post("", response_model=ConnectionResponse, status_code=status.HTTP_201_CREATED)
