@@ -2,6 +2,12 @@ import logging
 import uuid
 
 import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -11,8 +17,8 @@ logger = logging.getLogger(__name__)
 class DeviceNotFoundError(Exception):
     """Raised when inventory confirms the device does not exist (404).
 
-    Distinct from the None-returning fail-open path below, which covers
-    transport failures and non-404 error responses: those are genuine
+    Distinct from the None-returning path below, which covers transport
+    failures, non-404 error responses, and an unusable body: those are genuine
     "could not verify" cases, while a 404 is inventory affirmatively saying
     the device is gone. See issue #392.
     """
@@ -26,9 +32,11 @@ async def fetch_device_group_ids(device_id: uuid.UUID, bearer_token: str) -> set
     """Return the set of device-group ids the device belongs to.
 
     An empty set means the device is in no group. None means membership could
-    not be determined (inventory unreachable or returned a non-404 error);
-    callers treat None as fail-open so an inventory hiccup does not block
-    admin cabling. Raises DeviceNotFoundError on a 404, so callers can
+    not be determined: inventory unreachable, a non-404 error, or a body that is
+    not a list of objects each with a UUID `id`, which is never read as "in no
+    group". A single create treats None as fail-open so an inventory hiccup does
+    not block admin cabling (TOPO-BOUND-3); a bulk create refuses the batch
+    (TOPO-BOUND-4). Raises DeviceNotFoundError on a 404, so callers can
     distinguish "device confirmed gone" from "could not verify" instead of
     fail-open on both.
 
@@ -48,12 +56,21 @@ async def fetch_device_group_ids(device_id: uuid.UUID, bearer_token: str) -> set
                     extra={"status": resp.status_code, "device_id": str(device_id)},
                 )
                 return None
-            return {str(group["id"]) for group in resp.json()}
+            groups = read_json_body(resp, expect=list)
+            if not all(isinstance(g, dict) and is_uuid_text(g.get("id")) for g in groups):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            return {group["id"] for group in groups}
     except DeviceNotFoundError:
         raise
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "device_group_guard_bad_body",
+            extra={"device_id": str(device_id), "reason": exc.reason},
+        )
+        return None
     except Exception as exc:
         # The detail and the log carry the class name; a failure that is not the
-        # call's own (the body's parsing here) also logs its traceback.
+        # call's own also logs its traceback.
         logger.warning(
             "device_group_guard_unreachable",
             extra={"device_id": str(device_id), "error": type(exc).__name__},

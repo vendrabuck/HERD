@@ -24,6 +24,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from herd_common.acl import user_has_grant
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_client import ForwardedAuth, call_service
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,7 +91,9 @@ def _principal_id(payload: dict) -> uuid.UUID | None:
 async def _granted_secret_ids(user_id: str, permission: str, authorization: str) -> set[uuid.UUID]:
     """IDs of secrets the user holds `permission` on, via ACL /resources.
 
-    Closed-by-default like herd_common.acl: any failure returns the empty set.
+    Closed-by-default like herd_common.acl: any failure returns the empty set, a 200
+    whose body is not a list of objects each with a UUID `resource_id` included (one
+    unusable id makes the whole answer unusable).
     """
     params = {"user_id": user_id, "resource_type": "secret", "permission": permission}
     try:
@@ -103,9 +111,13 @@ async def _granted_secret_ids(user_id: str, permission: str, authorization: str)
     if resp.status_code != 200:
         return set()
     try:
-        return {uuid.UUID(item["resource_id"]) for item in resp.json()}
-    except (ValueError, KeyError, TypeError):
+        items = read_json_body(resp, expect=list)
+        if not all(isinstance(i, dict) and is_uuid_text(i.get("resource_id")) for i in items):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.info("acl_resources_unusable", extra={"reason": exc.reason})
         return set()
+    return {uuid.UUID(item["resource_id"]) for item in items}
 
 
 async def _has_grant(

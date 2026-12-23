@@ -46,7 +46,7 @@ async def check_permission_internal(
     """Same shape and evaluation as POST /check, token-guarded instead of JWT-guarded.
 
     Closed by default: fetch_user_groups_internal returns an empty group
-    list on any transport failure or non-200 response from auth, and
+    list on any transport failure, non-200 response, or unusable body from auth, and
     check_permission already treats an empty group list as "no grant
     possible" (returns False, []) rather than raising, so an unreachable
     auth service yields allowed=False here without special-casing.
