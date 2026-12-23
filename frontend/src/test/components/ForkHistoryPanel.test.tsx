@@ -51,6 +51,7 @@ function makePreview(overrides: Partial<UseForkVersionPreviewResult> = {}): UseF
     exit: vi.fn(),
     restoreVersion: vi.fn().mockResolvedValue(undefined),
     isRestoring: false,
+    isRestoreUnsettled: false,
     ...overrides,
   };
 }

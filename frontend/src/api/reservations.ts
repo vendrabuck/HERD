@@ -7,7 +7,7 @@ import {
   keepPreviousData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { CanceledError, isAxiosError } from "axios";
+import { isAxiosError } from "axios";
 import toast from "react-hot-toast";
 import type {
   AvailabilityRequest,
@@ -44,7 +44,7 @@ import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { OwnerDeviceAnswer } from "@/lib/ownerDeviceAccess";
 import type { ReservationReadMode } from "@/lib/reservationStatus";
-import apiClient, { withClientTimeout } from "./client";
+import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import {
@@ -593,11 +593,7 @@ export async function fetchAvailability(
             return resp.data.devices;
           }),
         ),
-        new Promise<never>((_, reject) => {
-          const fail = () => reject(new CanceledError());
-          if (bound.aborted) fail();
-          else bound.addEventListener("abort", fail, { once: true });
-        }),
+        rejectOnAbort(bound),
       ]),
     signal,
   );
@@ -926,12 +922,28 @@ export async function fetchForkVersion(
   return resp.data;
 }
 
+/**
+ * The client-side limit on each of a fork restore's two waits: what it waits for
+ * before it is sent (`useForkVersionPreview`), and its own answer. The editor is
+ * read-only meanwhile, so neither may go on without end (TOPO-UIFORK-6).
+ */
+export const FORK_RESTORE_TIMEOUT_MS = 15000;
+
+// A restore with no answer within the bound fails as one that got no answer. The
+// request is aborted then, so one still waiting on a token refresh is never sent.
 export async function restoreForkVersion(
   reservationId: string,
   versionId: string,
 ): Promise<ForkVersionRestoreResult> {
-  const resp = await apiClient.post<ForkVersionRestoreResult>(
-    `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
+  const resp = await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+    Promise.race([
+      apiClient.post<ForkVersionRestoreResult>(
+        `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
+        undefined,
+        { signal: bound },
+      ),
+      rejectOnAbort(bound),
+    ]),
   );
   return resp.data;
 }
@@ -957,6 +969,9 @@ export function useRestoreForkVersion(reservationId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (versionId: string) => restoreForkVersion(reservationId, versionId),
+    // Sent at once even when the browser reports no network: a paused restore would
+    // hold the editor past the bound and go out later, unasked.
+    networkMode: "always",
     onSuccess: () => {
       // The fork's draft canvas_data AND draft_restored_from_id changed
       // server-side (no new version yet: that lands on the next Save); refresh

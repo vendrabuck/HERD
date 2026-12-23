@@ -21,6 +21,9 @@ interface LiveEditBarProps {
   // A version restore is under way (TOPO-UIFORK-6): the canvas on screen is about to
   // be replaced, so Commit waits for the restored one.
   isRestoring?: boolean;
+  // A version restore got no answer that says what became of it (TOPO-UIFORK-15): the
+  // stored draft may not be the canvas on screen, so it is neither saved nor committed.
+  isRestoreUnsettled?: boolean;
   // False until the reservation's fork has been fetched and hydrated onto the
   // canvas (TopologyEditorPage's forkLoaded state). Committing before then
   // would save whatever is currently in the store, which is an empty canvas
@@ -46,6 +49,9 @@ const AUTOSAVE_LABEL: Record<ForkAutosaveStatus, string> = {
   error: "Draft save failed",
 };
 
+const RESTORE_UNSETTLED_TEXT =
+  "The restored version may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore the version again.";
+
 // Shown when the topology editor is opened bound to a live (ACTIVE) reservation
 // (/topology/:id?reservationId=...). Editing the canvas here re-wires the
 // reservation's fork: edits autosave as loose drafts, and committing reconciles
@@ -60,6 +66,7 @@ export function LiveEditBar({
   serverInvalidEdgeCount = 0,
   isCommitting,
   isRestoring = false,
+  isRestoreUnsettled = false,
   forkLoaded,
   reservationStatus,
   autosaveStatus,
@@ -89,7 +96,7 @@ export function LiveEditBar({
             <span className="text-sm font-medium text-gray-900">
               {deviceCount} device{deviceCount !== 1 ? "s" : ""}
             </span>
-            {autosaveStatus && (
+            {autosaveStatus && !isRestoreUnsettled && (
               <span
                 className={`text-xs ${
                   autosaveStatus === "error" ? "text-red-600" : "text-gray-400"
@@ -105,6 +112,11 @@ export function LiveEditBar({
             Edits autosave as drafts; committing saves a fork version and
             leaves the master topology untouched.
           </p>
+          {isRestoreUnsettled && (
+            <p className="text-xs text-red-600 mt-1" role="alert">
+              {RESTORE_UNSETTLED_TEXT}
+            </p>
+          )}
           {autosaveRefusal && (
             <p className="text-xs text-red-600 mt-1" role="alert">
               Draft not saved: {autosaveRefusal.replace(/\.$/, "")}. Remove the devices the
@@ -146,7 +158,14 @@ export function LiveEditBar({
           </button>
           <button
             onClick={onCommit}
-            disabled={blocked || isCommitting || isRestoring || !forkLoaded || !reservationLoaded}
+            disabled={
+              blocked ||
+              isCommitting ||
+              isRestoring ||
+              isRestoreUnsettled ||
+              !forkLoaded ||
+              !reservationLoaded
+            }
             title={
               blocked
                 ? `Cannot commit: ${invalidEdgeCount} edge${invalidEdgeCount !== 1 ? "s" : ""} have no physical path`

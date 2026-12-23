@@ -523,8 +523,8 @@ function TopologyEditorInner() {
 
   // Indirection for autosave.flush (issue #622 review): useForkVersionPreview
   // needs a flush callback to call before it hijacks the canvas store, but
-  // useForkAutosave's own `enabled` depends on isReadOnly, which depends on
-  // forkPreview.isActive below: autosave can only be constructed AFTER
+  // useForkAutosave's own `enabled` depends on forkPreview's restore state
+  // (`isHeldByRestore` below): autosave can only be constructed AFTER
   // forkPreview. A ref breaks the cycle: forkPreview gets a stable wrapper
   // now, autosave is constructed later, and an effect keeps the ref pointed
   // at the current flush.
@@ -548,6 +548,10 @@ function TopologyEditorInner() {
     onDraftReplaced: forgetDraftBaseline,
   });
   const isHistoryViewActive = forkPreview.isActive;
+  // A restore is replacing the stored draft, or may have replaced it and no answer said
+  // so: nothing of the canvas held here may be sent over it. The server cannot refuse
+  // it, since a draft and a Commit name no revision (TOPO-UIFORK-6, TOPO-UIFORK-15).
+  const isHeldByRestore = forkPreview.isRestoring || forkPreview.isRestoreUnsettled;
 
   // The person's own canvas as a save would send it, whatever is on screen: while a
   // version or a diff stands in for it, the one Exit brings back (TOPO-UI-41,
@@ -565,8 +569,9 @@ function TopologyEditorInner() {
   // hijacked the store's nodes/edges (see useForkVersionPreview), so an edit
   // made while it is up would corrupt the overlay and, if it ever reached
   // autosave, the draft itself. So does a restore, from its confirm until the
-  // restored canvas is on screen: it replaces whatever is there (issue #2241).
-  const isReadOnly = isArchivedFork || isHistoryViewActive || forkPreview.isRestoring;
+  // restored canvas is on screen: it replaces whatever is there (issue #2241). And
+  // so does a restore no answer settled: an edit made then could never be stored.
+  const isReadOnly = isArchivedFork || isHistoryViewActive || isHeldByRestore;
   // A stored version (or a fork diff) stands in for the live canvas. The proposal
   // bar is hidden meanwhile, since the items it decides on are not on screen; they
   // and it come back on exit (issue #2228).
@@ -1122,7 +1127,7 @@ function TopologyEditorInner() {
   // Debounced fork-draft autosave: PUTs the loose canvas a couple of seconds
   // after edits pause and flushes on unmount. Enabled only for an editable
   // (non-archived) fork that has finished loading, and not while a restore is
-  // replacing the draft. It goes on during a preview or a diff, on the draft kept for
+  // replacing the draft or may have replaced it. It goes on during a preview or a diff, on the draft kept for
   // Exit: `persistableCanvas` is never the version (TOPO-UIFORK-14).
   const handleDraftValidated = useCallback((result: ForkCanvasDraftResult) => {
     setServerEdgeProblems(serverEdgeProblemsFrom(result.invalid_edges));
@@ -1130,7 +1135,7 @@ function TopologyEditorInner() {
   const autosave = useForkAutosave({
     reservationId: isLiveEdit ? reservationId : null,
     canvas: persistableCanvas,
-    enabled: isLiveEdit && !isArchivedFork && !forkPreview.isRestoring && forkLoaded,
+    enabled: isLiveEdit && !isArchivedFork && !isHeldByRestore && forkLoaded,
     onDraftValidated: handleDraftValidated,
   });
   useEffect(() => {
@@ -1864,8 +1869,8 @@ function TopologyEditorInner() {
       return;
     }
     // The bar offers no Commit then (issue #2241): the canvas is a version's, or is
-    // about to be replaced by the restored one.
-    if (isHistoryViewActive || forkPreview.isRestoring) return;
+    // about to be replaced by the restored one, or may be older than the stored draft.
+    if (isHistoryViewActive || isHeldByRestore) return;
     if (hasInvalidEdges) {
       toast.error("Fix unreachable edges before committing");
       return;
@@ -2060,7 +2065,7 @@ function TopologyEditorInner() {
     reservationId,
     forkLoaded,
     isHistoryViewActive,
-    forkPreview.isRestoring,
+    isHeldByRestore,
     hasInvalidEdges,
     liveReservation,
     reservationStatus,
@@ -2739,7 +2744,7 @@ function TopologyEditorInner() {
             </FloatingPanel>
           )}
 
-          {pendingProposal && !isVersionOnScreen && !forkPreview.isRestoring && (
+          {pendingProposal && !isVersionOnScreen && !isHeldByRestore && (
             <AIProposalBar
               purpose={pendingProposal.purpose}
               deviceCount={pendingProposal.devices.length}
@@ -2751,13 +2756,17 @@ function TopologyEditorInner() {
             />
           )}
 
-          {isLiveEdit && !isArchivedFork && !isHistoryViewActive && !pendingProposal && (
+          {isLiveEdit &&
+            !isArchivedFork &&
+            !isHistoryViewActive &&
+            (!pendingProposal || forkPreview.isRestoreUnsettled) && (
             <LiveEditBar
               deviceCount={allDeviceIds.length}
               invalidEdgeCount={invalidEdges.length}
               serverInvalidEdgeCount={serverOnlyInvalidEdgeCount}
               isCommitting={isCommitting}
               isRestoring={forkPreview.isRestoring}
+              isRestoreUnsettled={forkPreview.isRestoreUnsettled}
               forkLoaded={forkLoaded}
               reservationStatus={reservationStatus}
               autosaveStatus={autosave.status}

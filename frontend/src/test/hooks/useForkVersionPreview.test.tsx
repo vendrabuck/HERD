@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +22,7 @@ vi.mock("@/api/inventory", () => ({ hydrateCanvasNodes: hydrateCanvasNodesMock }
 
 import { server } from "../mocks/server";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
-import { useReservationFork } from "@/api/reservations";
+import { FORK_RESTORE_TIMEOUT_MS, useReservationFork } from "@/api/reservations";
 import { toastText } from "../toastText";
 import type { CanvasData } from "@/types/topology.types";
 import type { ForkVersionSummary } from "@/types/reservation.types";
@@ -863,6 +863,67 @@ describe("useForkVersionPreview restore that fails", () => {
       }
     },
   );
+
+  it("a read of the held devices that never answers ends at the bound, with no restore sent (issue #2241)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    answerRestore(() => HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }));
+    const readHeldDeviceIds = vi.fn(() => new Promise<readonly string[]>(() => {}));
+    const loadCanvas = vi.fn<LoadCanvas>();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { result } = renderHook(
+        () =>
+          useForkVersionPreview({
+            reservationId: RES_ID,
+            currentCanvas: canvasWithNode("current"),
+            liveCanvas: canvasWithNode("current"),
+            loadCanvas,
+            readHeldDeviceIds,
+            flushAutosave: vi.fn(),
+          }),
+        { wrapper },
+      );
+      const settled = vi.fn();
+      act(() => void result.current.restoreVersion(V1).then(settled));
+      for (let i = 0; i < 500 && readHeldDeviceIds.mock.calls.length === 0; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 0));
+        });
+      }
+      await act(() => vi.advanceTimersByTimeAsync(FORK_RESTORE_TIMEOUT_MS - 1));
+      expect(result.current.isRestoring).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(result.current).toMatchObject({ isRestoring: false, isRestoreUnsettled: false });
+      expect(toastError.mock.calls.map(([message]) => toastText(message))).toEqual([
+        "v1 was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.",
+      ]);
+      expect(restores).toBe(0);
+      expect(loadCanvas).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A mutation held for the network would neither end nor fail, and would send the
+  // restore once the network is back, long after the person was told of a failure.
+  it("a restore is sent at once while the browser reports no network, never kept for later (issue #2241)", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    answerRestore(() => HttpResponse.error());
+    const { result } = renderPreview(vi.fn<LoadCanvas>());
+    onlineManager.setOnline(false);
+    try {
+      await act(async () => {
+        await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      });
+      expect(restores).toBe(1);
+      expect(result.current).toMatchObject({ isRestoring: false, isRestoreUnsettled: true });
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    expect(restores).toBe(1);
+  });
 
   // The restore reads the version the preview already holds and never
   // refetches it: a failed refetch would put the preview's own query in error,

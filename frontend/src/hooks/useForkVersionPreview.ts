@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import { isCancel } from "axios";
 import toast from "react-hot-toast";
 
-import { fetchForkVersion, forkVersionKey, useForkVersion, useRestoreForkVersion } from "@/api/reservations";
+import { rejectOnAbort, withClientTimeout } from "@/api/client";
+import {
+  FORK_RESTORE_TIMEOUT_MS,
+  fetchForkVersion,
+  forkVersionKey,
+  useForkVersion,
+  useRestoreForkVersion,
+} from "@/api/reservations";
 import type { ForkVersionDetail, ForkVersionSummary } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import { buildForkDiffOverlayCanvas, diffForkCanvases, type ForkCanvasDiff } from "@/lib/forkDiff";
@@ -11,12 +19,19 @@ import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
+import { REFUSES_WITH_4XX_ONLY } from "@/lib/removalOutcome";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
 
 export type ForkDiffCompareTarget =
   | { kind: "version"; version: ForkVersionSummary }
   | { kind: "current" };
+
+/** A restore given up before it was sent: what it waits for did not answer in time. */
+export function restoreNotSentText(versionNumber: number): string {
+  return `v${versionNumber} was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.`;
+}
 
 const NONE_HELD: readonly string[] = [];
 const readNoneHeld = () => Promise.resolve(NONE_HELD);
@@ -76,8 +91,14 @@ export interface UseForkVersionPreviewResult {
   restoreVersion: (version: ForkVersionSummary) => Promise<void>;
   // True from a restore's confirm until the restored canvas is on screen or the
   // restore has failed, its inventory read included. The canvas on screen for that
-  // time is about to be replaced, so callers lock editing and Commit on this.
+  // time is about to be replaced, so callers lock editing and Commit on this. Each
+  // wait of a restore has a bound, so it always ends.
   isRestoring: boolean;
+  // True once a restore was sent and got no answer that says what became of it, until
+  // a later restore lands. The stored draft may be the restored version, and a draft
+  // or a Commit names no revision the server could refuse it by, so callers send
+  // nothing of the canvas held here (TOPO-UIFORK-15).
+  isRestoreUnsettled: boolean;
 }
 
 /**
@@ -109,6 +130,7 @@ export function useForkVersionPreview({
   const [diffBase, setDiffBase] = useState<ForkVersionSummary | null>(null);
   const [diffCompare, setDiffCompare] = useState<ForkDiffCompareTarget | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
+  const [isRestoreUnsettled, setIsRestoreUnsettled] = useState(false);
 
   // The live canvas and the draft of it, as they stood the instant a history view
   // was entered: the first to restore on exit, the second as the "current draft"
@@ -279,23 +301,32 @@ export function useForkVersionPreview({
       // #1765).
       let detail: ForkVersionDetail;
       let held: readonly string[];
-      try {
-        detail =
+      const readForRestore = async () => {
+        const read =
           queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(reservationId, version.id)) ??
           (await fetchForkVersion(reservationId, version.id));
-        held = await readHeldDeviceIds(detail.canvas_data);
+        const heldNow = await readHeldDeviceIds(read.canvas_data);
+        await draftsAnswered;
+        return [read, heldNow] as const;
+      };
+      try {
+        // One bound over everything the restore waits for before it is sent.
+        [detail, held] = await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+          Promise.race([readForRestore(), rejectOnAbort(bound)]),
+        );
       } catch (err: unknown) {
         // The restore was never sent.
         setIsRestoring(false);
-        toast.error(errorDetail(err, "Failed to restore version"));
+        if (isCancel(err)) toastErrorUntilDismissed(restoreNotSentText(version.version_number));
+        else toast.error(errorDetail(err, "Failed to restore version"));
         return;
       }
-      await draftsAnswered;
       try {
         await restoreMutation.mutateAsync(version.id);
-      } catch {
-        // `useRestoreForkVersion`'s onError has shown the refusal.
+      } catch (err: unknown) {
+        // `useRestoreForkVersion`'s onError has shown the failure, by the same rule.
         setIsRestoring(false);
+        if (REFUSES_WITH_4XX_ONLY(err)) setIsRestoreUnsettled(true);
         return;
       }
       onDraftReplaced?.();
@@ -312,6 +343,7 @@ export function useForkVersionPreview({
           flushSync(() => {
             clearHistoryView();
             setIsRestoring(false);
+            setIsRestoreUnsettled(false);
             loadCanvas(hydrated);
           });
           if (mountedRef.current) toastLeftOutProposal(detail.canvas_data, "reservation", held);
@@ -353,5 +385,6 @@ export function useForkVersionPreview({
     exit,
     restoreVersion,
     isRestoring,
+    isRestoreUnsettled,
   };
 }

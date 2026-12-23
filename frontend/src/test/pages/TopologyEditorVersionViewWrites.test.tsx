@@ -73,7 +73,9 @@ vi.mock("@/components/reservations/CreateReservationModal", () => ({
 
 import { server } from "../mocks/server";
 import { waitForCanvasReady } from "../canvasReady";
+import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
+import { FORK_RESTORE_TIMEOUT_MS } from "@/api/reservations";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
 import { useAuthStore } from "@/stores/authStore";
 import { useTopologyStore } from "@/stores/topologyStore";
@@ -130,7 +132,7 @@ function serve() {
     draft: async (): Promise<Response | void> => {},
     forkSave: async (): Promise<void> => {},
     restore: async (): Promise<Response | void> => {},
-    version: async (): Promise<void> => {},
+    version: async (): Promise<Response | void> => {},
   };
   let topology = {
     id: TOPO_ID,
@@ -169,8 +171,8 @@ function serve() {
     created_at: "2026-05-01T00:00:00Z",
   };
   const readVersion = async ({ params }: { params: Record<string, unknown> }) => {
-    await answer.version();
-    return HttpResponse.json(versions.find((v) => v.id === params.version)!);
+    const other = await answer.version();
+    return other ?? HttpResponse.json(versions.find((v) => v.id === params.version)!);
   };
   server.use(
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })),
@@ -303,6 +305,19 @@ async function confirmForkRestore() {
   await clickInHistory("Restore");
   const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
   fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+}
+
+// An AI proposal of one device put under review on the canvas.
+function propose() {
+  act(() =>
+    (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
+      purpose: "Lab from AI",
+      devices: [{ role: "r", device: { id: "d-ai", name: "ai", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
+      edges: [],
+      notes: "",
+      file_summaries: [],
+    } as unknown as AIGenerateResponse),
+  );
 }
 
 const conflictDialog = async () =>
@@ -519,6 +534,20 @@ describe("live edit sends nothing of a version on screen (issue #2241)", () => {
     await waitFor(() => expect(lab.sent.drafts).toHaveLength(2));
     expect(lab.sent.drafts[1].nodes[0].position).toEqual({ x: 40, y: 0 });
   });
+
+  it("a draft that failed is still sent when the page is left from inside the preview", async () => {
+    const lab = serve();
+    const view = await open("live");
+    lab.answer.draft = async () => new HttpResponse(null, { status: 503 });
+    moveOwnNode(40);
+    await previewForkVersion(1);
+    await waitFor(() => expect(lab.sent.log).toHaveLength(2));
+    lab.answer.draft = async () => {};
+    view.unmount();
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(2));
+    expect(idsOf(lab.sent.drafts[1])).toEqual(["n-own"]);
+    expect(lab.sent.drafts[1].nodes[0].position).toEqual({ x: 40, y: 0 });
+  });
 });
 
 describe("a fork Restore is read-only until the restored canvas is on screen (issue #2241)", () => {
@@ -601,6 +630,236 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
     await waitFor(() => expect(lab.sent.drafts).toHaveLength(2), { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 });
     expect(lab.sent.drafts[1].nodes[0].position).toEqual({ x: 40, y: 0 });
   }, 15000);
+
+  it("a restore whose version cannot be read gives the canvas and Commit back, and is never sent", async () => {
+    const lab = serve();
+    await open("live");
+    lab.answer.version = async () => new HttpResponse(null, { status: 503 });
+    await confirmForkRestore();
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+    expect(lab.sent.restores).toBe(0);
+  });
+
+  it("a restore from the live draft hides the proposal bar until it ends", async () => {
+    const lab = serve();
+    await open("live");
+    propose();
+    button("Accept");
+    const answered = held();
+    lab.answer.restore = async () => {
+      await answered.until;
+      return HttpResponse.json({ detail: "Not now" }, { status: 409 });
+    };
+    await confirmForkRestore();
+    await waitFor(() => expect(lab.sent.restores).toBe(1));
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    answered.release();
+    await screen.findByRole("button", { name: "Accept" });
+  });
+
+  describe("the hold always ends", () => {
+    const NOT_SENT =
+      "v1 was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.";
+    const LOST =
+      "No usable answer came back, so the draft may have been replaced with the restored version. Reload the page before editing to see the stored draft.";
+    const UNSETTLED =
+      "The restored version may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore the version again.";
+    const errorsShown = () => toastError.mock.calls.map(([message]) => toastText(message));
+
+    // The clock moves only when the test moves it, so nothing but a bound can end a wait.
+    const stopClock = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    afterEach(() => vi.useRealTimers());
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    async function until(done: () => boolean) {
+      for (let i = 0; i < 500 && !done(); i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 0));
+        });
+      }
+      expect(done()).toBe(true);
+    }
+    // Long enough for an answer the network already holds to arrive.
+    async function settle() {
+      for (let i = 0; i < 20; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+          await new Promise((resolve) => realSetTimeout(resolve, 5));
+        });
+      }
+    }
+    const nothingSentOver = (sent: ReturnType<typeof serve>["sent"]) => {
+      expect(sent.drafts).toEqual([]);
+      expect(sent.forkSaves).toEqual([]);
+      expect(sent.patches).toEqual([]);
+    };
+
+    it.each(["a draft", "the version"])(
+      "%s never answered: at the bound the restore is given up unsent, and the canvas and Commit come back",
+      async (unanswered) => {
+        const lab = serve();
+        await open("live");
+        moveOwnNode(40);
+        const never = held();
+        let asked = false;
+        const wait = () => {
+          asked = true;
+          return never.until;
+        };
+        if (unanswered === "a draft") lab.answer.draft = wait;
+        else lab.answer.version = wait;
+        // Open the confirmation first: its own waits need the real clock.
+        await clickInHistory("Restore");
+        const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
+        stopClock();
+        fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+        await until(() => asked);
+        await pass(FORK_RESTORE_TIMEOUT_MS - 1);
+        await settle();
+        canvasLocked();
+        expect(button("Restoring version...")).toBeDisabled();
+        expect(toastError).not.toHaveBeenCalled();
+
+        await pass(1);
+        await until(() => screen.queryByRole("button", { name: "Commit to reservation" }) !== null);
+        expect(button("Commit to reservation")).toBeEnabled();
+        expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+        expect(errorsShown()).toEqual([NOT_SENT]);
+        expect(onScreen()).toEqual(["n-own"]);
+        expect(store().nodes[0].position).toEqual({ x: 40, y: 0 });
+
+        // The answer that comes after all sends no restore, and the edit is still kept.
+        lab.answer.draft = async () => {};
+        never.release();
+        await settle();
+        await pass(FORK_AUTOSAVE_DELAY_MS);
+        await settle();
+        expect(lab.sent.restores).toBe(0);
+        const last = lab.sent.drafts[lab.sent.drafts.length - 1];
+        expect(last.nodes[0].position).toEqual({ x: 40, y: 0 });
+      },
+    );
+
+    async function restoreUnderStoppedClock(from: string, lab: ReturnType<typeof serve>) {
+      if (from === "a preview") await previewForkVersion(1);
+      await clickInHistory("Restore");
+      const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
+      stopClock();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await until(() => lab.sent.restores === 1);
+    }
+
+    it.each([
+      ["never answered", "the live draft"],
+      ["never answered", "a preview"],
+      ["answered 503", "the live draft"],
+    ])(
+      "a restore %s, from %s: the restore ends, and no draft and no Commit carries the canvas from before it",
+      async (answer, from) => {
+        const lab = serve();
+        const view = await open("live");
+        lab.answer.restore =
+          answer === "answered 503"
+            ? async () => new HttpResponse(null, { status: 503 })
+            : () => new Promise<void>(() => {});
+        await restoreUnderStoppedClock(from, lab);
+        if (answer === "never answered") {
+          await pass(FORK_RESTORE_TIMEOUT_MS - 1);
+          await settle();
+          canvasLocked();
+          expect(toastError).not.toHaveBeenCalled();
+          await pass(1);
+        }
+        await until(() => toastError.mock.calls.length > 0);
+        await settle();
+        expect(errorsShown()).toEqual([LOST]);
+        if (from === "a preview") fireEvent.click(button("Exit preview (v1)"));
+        expect(onScreen()).toEqual(["n-own"]);
+        expect(screen.queryByRole("button", { name: "Restoring version..." })).toBeNull();
+        expect(screen.getByRole("alert")).toHaveTextContent(UNSETTLED);
+        expect(screen.queryByText(/^Draft (up to date|saved)$/)).toBeNull();
+
+        const commit = button("Commit to reservation");
+        expect(commit).toBeDisabled();
+        fireEvent.click(commit);
+        canvasLocked();
+        moveOwnNode(40);
+        await pass(FORK_AUTOSAVE_DELAY_MS * 2);
+        await settle();
+        view.unmount();
+        await settle();
+        nothingSentOver(lab.sent);
+      },
+    );
+
+    it("after a restore with no answer, restoring again brings editing and Commit back on the restored canvas", async () => {
+      const lab = serve();
+      await open("live");
+      lab.answer.restore = () => new Promise<void>(() => {});
+      await restoreUnderStoppedClock("the live draft", lab);
+      await pass(FORK_RESTORE_TIMEOUT_MS);
+      await until(() => toastError.mock.calls.length > 0);
+      vi.useRealTimers();
+
+      // A refusal of the second one says nothing about the first.
+      lab.answer.restore = async () => HttpResponse.json({ detail: "Not now" }, { status: 409 });
+      await confirmForkRestore();
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(button("Commit to reservation")).toBeDisabled());
+      canvasLocked();
+
+      lab.answer.restore = async () => {};
+      await confirmForkRestore();
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(onScreen()).toEqual(idsOf(V1_CANVAS));
+      expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+      nothingSentOver(lab.sent);
+      fireEvent.click(button("Commit to reservation"));
+      await waitFor(() => expect(lab.sent.forkSaves.map(idsOf)).toEqual([idsOf(V1_CANVAS)]));
+    });
+
+    it("a proposal under review does not hide why the canvas is held", async () => {
+      const lab = serve();
+      await open("live");
+      propose();
+      lab.answer.restore = async () => new HttpResponse(null, { status: 503 });
+      await confirmForkRestore();
+      await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(UNSETTLED));
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    });
+
+    it("answers just inside each bound restore as before, and no bound fires later", async () => {
+      const lab = serve();
+      await open("live");
+      moveOwnNode(40);
+      const draft = held();
+      const restore = held();
+      lab.answer.draft = () => draft.until;
+      lab.answer.restore = () => restore.until;
+      await clickInHistory("Restore");
+      const dialog = (await screen.findByText("Restore v1?")).closest("dialog") as HTMLElement;
+      stopClock();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
+      await until(() => lab.sent.drafts.length === 1);
+      await pass(FORK_RESTORE_TIMEOUT_MS - 1);
+      expect(lab.sent.restores).toBe(0);
+      draft.release();
+      await until(() => lab.sent.restores === 1);
+      await pass(FORK_RESTORE_TIMEOUT_MS - 1);
+      restore.release();
+      await until(() => screen.queryByRole("button", { name: "Commit to reservation" }) !== null);
+      expect(onScreen()).toEqual(idsOf(V1_CANVAS));
+      await pass(FORK_RESTORE_TIMEOUT_MS * 3);
+      await settle();
+      expect(button("Commit to reservation")).toBeEnabled();
+      expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+      expect(toastError).not.toHaveBeenCalled();
+      expect(lab.sent.log).toEqual(["draft", "draft answered", "restore"]);
+    });
+  });
 });
 
 describe("nothing is booked or saved from a version on screen (issue #2242)", () => {
@@ -658,19 +917,35 @@ describe("nothing is booked or saved from a version on screen (issue #2242)", ()
     });
   });
 
+  it("a proposal under review when the version lands: the count and an open booking dialog hold no proposed device", async () => {
+    const lab = serve();
+    await open("plain");
+    propose();
+    const version = held();
+    lab.answer.version = () => version.until;
+    await clickInHistory("View");
+    fireEvent.click(button("Reserve Topology (1 device)"));
+    version.release();
+    await screen.findByRole("button", { name: "Exit preview (v1)" });
+    button("Reserve Topology (1 device)");
+    expect(reserveProps.current).toMatchObject({ deviceIds: ["d-own"] });
+  });
+
+  it("the page hands the booking dialog the device names the stored canvas holds, and none for another id", async () => {
+    serve();
+    await open("plain");
+    fireEvent.click(button("Reserve Topology (1 device)"));
+    const nameOf = reserveProps.current?.topologyDeviceName as (id: string) => string | undefined;
+    expect(nameOf("d-own")).toBe("name-d-own");
+    expect(nameOf("d-other")).toBeUndefined();
+    expect(nameOf("constructor")).toBeUndefined();
+  });
+
   it("a proposal committed while a version is on screen leaves none of it on the person's canvas", async () => {
     serve();
     await open("plain");
     moveOwnNode(40);
-    act(() =>
-      (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
-        purpose: "Lab from AI",
-        devices: [{ role: "r", device: { id: "d-ai", name: "ai", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
-        edges: [],
-        notes: "",
-        file_summaries: [],
-      } as unknown as AIGenerateResponse),
-    );
+    propose();
     expect(onScreen()).toHaveLength(2);
     fireEvent.click(button("Accept"));
     await viewVersion1();
