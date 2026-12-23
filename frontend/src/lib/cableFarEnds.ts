@@ -14,8 +14,9 @@ export interface CableFarEnd {
 
 /**
  * A far end with no name that the viewer may not read is hidden from them, in
- * the words a hidden device has elsewhere (cabling withholds the name behind a
- * switch, TOPO-CONN-15). With no name and readable, the name could not be read.
+ * the words a hidden device has elsewhere (cabling names it only from a device
+ * under test the viewer may read, TOPO-CONN-15). With no name and readable, the
+ * name could not be read.
  */
 const farEndLabel = (name: string | null, readable: boolean): NameLabel =>
   name === null && readable === false

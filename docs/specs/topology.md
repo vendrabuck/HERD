@@ -335,13 +335,17 @@ run on.
   device (`device_a_visible`, `device_b_visible`: always true for an admin, else whether
   it is in the visible set that filtered the list). By decision (issue #2154, owner
   decision 2026-12-22): a device the caller may read is always named; one they may not
-  read is named only when the row's other end is a device they may read that is not a
-  switch, so a user reads what their own device is cabled to, and a switch they share
-  with others does not name the hidden devices behind it. Whether a device is a switch is
-  `connection_type_is_switch` of the connection type inventory answers, so a device whose
-  template has no driver (a patch panel) or a `Hypervisor` one is not a switch. The rule
-  is the row's: a hidden device named on its cable to the user's device is null on its
-  cable to a switch they share. A withheld name is null in the answer; the row is
+  read is named only when the row's other end is a device under test they may read, so a
+  user reads what their own device under test is cabled to, and a switch they share with
+  others does not name the hidden devices behind it. Whether a device is a device under
+  test is `connection_type_is_dut` of the connection type inventory answers, the
+  definition its `dut_only` filter keeps (`inventory.md`, INV-LIST-3): true for
+  `Management` alone. Every other end withholds the name: a switch of any layer; a
+  `Hypervisor` one, which is always a dynamic instance, a reservation's own virtual
+  machine included; one with no driver, which only an old row can be, since a device
+  template must have a driver (`inventory.md`, INV-TPL-13); one of a type HERD does not
+  know. The rule is the row's: a hidden device named on its cable to the user's device
+  under test is null on its cable to a switch they share. A withheld name is null in the answer; the row is
   answered either way. Of a device the caller may not read, a row carries its id and the
   port the cable is on, as it did before that decision, the false flag, and its name when
   the rule gives it, and nothing else about that device. Only the ends of the rows
@@ -358,11 +362,11 @@ run on.
   seconds for the whole page leaves the names not yet read null, logs
   `cable_device_names_unavailable` with a class name or fixed reason, and answers every
   cable as before; a device inventory does not return is null too, and a hidden device is
-  not named while whether the row's other end is a switch was not read. No pooled database
-  connection is held during it. `GET /connections/{id}`, the writes, and
+  not named while the connection type of the row's other end was not read. No pooled
+  database connection is held during it. `GET /connections/{id}`, the writes, and
   `GET /connections/internal` carry no names. \
-  Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/device_types.py` (`fetch_cable_ends`, `answered_name`, `DEVICE_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/common/herd_common/connection_types.py` (`connection_type_is_switch`); `services/cabling/app/schemas/connection.py` (`ListedConnectionResponse`) \
-  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_hidden_far_end_is_named_only_when_the_near_end_is_not_a_switch`, `test_a_cable_between_two_hidden_devices_is_an_admins_only`, `test_one_device_is_named_on_the_dut_s_cable_and_not_on_the_switch_s`, `test_a_kind_that_was_not_answered_withholds_the_hidden_name_only`, `test_a_near_end_whose_batch_failed_withholds_the_hidden_name`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_the_deadline_is_four_seconds_for_every_batch_together`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`, `test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`)
+  Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/device_types.py` (`fetch_cable_ends`, `answered_name`, `DEVICE_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/common/herd_common/connection_types.py` (`connection_type_is_dut`, `DUT_CONNECTION_TYPES`); `services/cabling/app/schemas/connection.py` (`ListedConnectionResponse`) \
+  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_hidden_far_end_is_named_only_when_the_near_end_is_a_device_under_test`, `test_with_both_ends_hidden_neither_is_named`, `test_a_cable_between_two_hidden_devices_is_an_admins_only`, `test_one_device_is_named_on_the_dut_s_cable_and_not_on_the_switch_s`, `test_a_kind_that_was_not_answered_withholds_the_hidden_name_only`, `test_a_near_end_whose_batch_failed_withholds_the_hidden_name`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_the_deadline_is_four_seconds_for_every_batch_together`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`, `test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`)
 - **TOPO-CONN-16.** The device page's Ports table, the Inventory list's expanded row, and
   a reservation's Inventory tab say what a port is connected to from that list alone,
   through one helper and one component: `<device>, <port>`, the name a link to the
@@ -519,8 +523,8 @@ status (section 8.15) and ai-orchestrator (`ai-features.md`) call them.
   lookup; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
   for their own id with their own JWT (5 s); a transport error or a non-200 is a 503 with
   the route's own wording, and a missing `Authorization` header is a 500. On the
-  connection list the same set also decides which device names a row carries
-  (TOPO-CONN-15). \
+  connection list the same set, with the connection type of a row's visible end, also
+  decides which device names the row carries (TOPO-CONN-15). \
   Enforced in: `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`, `fetch_visible_device_ids`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_validate_admin_never_calls_the_visibility_lookup`, `test_list_connections_admin_never_calls_the_visibility_lookup`); `services/cabling/tests/test_connections.py` (`test_non_admin_list_connections_missing_authorization_header`)
 

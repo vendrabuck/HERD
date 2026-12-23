@@ -1632,13 +1632,15 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   the far end of each cable as the device page and the Inventory list do, from the cable
   list alone, by one rule for every viewer and in every status (`topology.md`,
   TOPO-CONN-15 and TOPO-CONN-16, issue #2154): a device the viewer may not see is named
-  when the row's device is not a switch and reads `Hidden device` when it is. \
+  when the row's device is a device under test and reads `Hidden device` when it is
+  anything else, such as a switch or a dynamic instance. \
   Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `hopLabel`); `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`ReservationInventoryTab`, `rowNameState`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
   Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names the instance device and the granted switch from one batch read, for the ids the listing lacks only`, `says Unknown device to an admin for an id the batch read answered without`, `says Loading name while the batch read is out and Unknown device when it fails, never the id`, `keeps Hidden device for a hop the server redacted, and asks nothing for it`, `renders a reachable route card with device names and hop count`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a %s's row whose device read answers %d reads %s, never the id`, `a row says Loading name while its device read is out`, `a row whose device read answers a name of only white space reads Unnamed device`); `frontend/src/test/lint/reservationDeviceNames.test.ts` (`no file but the shared source and the listed ones calls a raw name read`, `no reservation screen cuts a device's id`, `every honest cut still matches its line, so the list never outlives its reason`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **RES-VIEW-9.** Withdrawn (issue #2154): it described a route of this service that
   named the switches at the far ends of a reservation device's cables and no longer
-  exists. The cable list, `GET /api/cabling/connections`, names them (`topology.md`,
-  TOPO-CONN-15).
+  exists. The cable list, `GET /api/cabling/connections`, names the far ends of a device
+  under test's cables, and of any other device's only those the caller may read
+  (`topology.md`, TOPO-CONN-15).
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \

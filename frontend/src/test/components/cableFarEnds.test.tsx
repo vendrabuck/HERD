@@ -156,8 +156,9 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     },
   );
 
-  // Null and not readable is what cabling answers for a hidden device behind a
-  // switch (TOPO-CONN-15): the words a hidden device has elsewhere.
+  // Null and not readable is what cabling answers for a hidden device cabled to
+  // anything but a device under test the viewer may read (TOPO-CONN-15): the
+  // words a hidden device has elsewhere.
   it.each([
     [null, "Hidden device"],
     ["", "Unnamed device"],

@@ -133,9 +133,10 @@ Connection not found` an unknown id gets (issue #1008). Admins are unfiltered. I
 the visibility lookup cannot be answered, both reads fail closed with a 503.
 The list also names the device at each end of the connections it returns and says
 whether the caller may read it (issue #2154). A device they may not read is named only
-when the connection's other end is a device they can see that is not a switch: a user
-reads what their own device is cabled to, and a switch their group shares does not name
-the hidden devices behind it (their names are null). Of a device they may not read, a
+when the connection's other end is a device under test they can see (a device whose
+driver is a `Management` one): a user reads what their own device under test is cabled
+to, and a switch their group shares, or anything else that is not a device under test,
+does not name the hidden devices behind it (their names are null). Of a device they may not read, a
 connection carries its id and the port the cable is on, which it always held, that they
 may not read it, and its name under that rule; no status, template, type, group, or other
 port. Their device visibility does not change, and a device they hold no visible cable to
@@ -1906,8 +1907,8 @@ lookup at all.
 
 Each item carries `device_a_name` and `device_b_name` and `device_a_visible` and
 `device_b_visible`, whether the caller may read that device. A name is null when it is
-withheld (a device the caller may not read, at the other end from a switch), could not be
-read, or belongs to a device that no longer exists. A failed name read never fails the
+withheld (a device the caller may not read, unless the other end is a device under test
+they may read), could not be read, or belongs to a device that no longer exists. A failed name read never fails the
 list.
 
 ### Find physical paths between devices

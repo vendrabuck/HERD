@@ -85,12 +85,12 @@ async def list_connections_endpoint(
 
     Each cable carries the NAME of the device at each end and whether the caller may read
     that device (issue #2154, TOPO-CONN-15). A device they may not read is named only when
-    the other end is a device they may read that is not a switch (`answered_name`), so a
-    regular user reads what their device is cabled to without any wider device
-    visibility. Only the ends of the rows being answered are named, after the visibility
-    filter has chosen them: no id the caller sends is ever named by itself. A name that is
-    withheld or cannot be read is null and never costs the caller the cable. No pooled
-    database connection is held during the name read.
+    the other end is a device under test they may read (`answered_name`), so a regular
+    user reads what their device is cabled to without any wider device visibility. Only
+    the ends of the rows being answered are named, after the visibility filter has chosen
+    them: no id the caller sends is ever named by itself. A name that is withheld or
+    cannot be read is null and never costs the caller the cable. No pooled database
+    connection is held during the name read.
     """
     visible_ids = await resolve_caller_visibility(
         payload,

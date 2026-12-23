@@ -2,11 +2,12 @@
 (TOPO-CONN-15, issue #2154), through the service's own route.
 
 A regular user reads the name of the device their device is cabled to and, beside its id
-and port, nothing else about it; a device they may not read is not named behind a switch;
-and no request names a device that no cable of theirs reaches. Inventory is
-stood in for by one ``httpx.MockTransport`` behind the real ``call_service``: it answers
-the caller's visible ids from their own token, and the internal batch read with every
-field the real one has, so a field that leaked would be seen here.
+and port, nothing else about it; a device they may not read is named only from a device
+under test they may read; and no request names a device that no cable of theirs reaches.
+Inventory is stood in for by one ``httpx.MockTransport`` behind the real
+``call_service``: it answers the caller's visible ids from their own token, and the
+internal batch read with every field the real one has, so a field that leaked would be
+seen here.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from app.dependencies import get_current_user_payload
 from app.main import app
 from app.models.connection import Connection
 from app.services import device_types
+from app.services.device_types import CableEnd, answered_name
 from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete
@@ -32,6 +34,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 TOKEN = "test-internal-token"
 BEARER = {"Authorization": "Bearer the-callers-own-token"}
 USER_ID = uuid.uuid4()
+# A device whose entry in the batch answer holds no `connection_type` at all.
+LEFT_OUT = "(field left out)"
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
@@ -97,7 +101,7 @@ class Inventory:
                         "connection_type": self.types[d],
                         "status": "MAINTENANCE",
                     }.items()
-                    if k not in self.left_out
+                    if k not in self.left_out and v != LEFT_OUT
                 }
                 for d in ids
                 if d in self.names
@@ -182,8 +186,12 @@ async def test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it(
 
 
 SWITCHES = ("Layer 1 Switch", "Layer 2 Switch", "Layer 3 Switch")
-# The near end is a device the caller sees; None is a template with no driver.
-NEAR_KINDS = ("Management", None, "Hypervisor", *SWITCHES)
+# What inventory may say of the near end, a device the caller sees: each connection type
+# it accepts, null (a template with no driver), no field at all, and strings that are no
+# type of today's.
+NEAR_KINDS = (
+    "Management", *SWITCHES, "Hypervisor", None, LEFT_OUT, "", "A Kind Added Later"
+)  # fmt: skip
 FAR_ENDS = ("visible", "hidden DUT", "hidden switch", "deleted")
 
 
@@ -193,14 +201,14 @@ def _expected_far_end(role: str, near_kind: str | None, far: str) -> tuple[str |
         return None, role != "user"
     if role != "user" or far == "visible":
         return "far", True
-    return (None if near_kind in SWITCHES else "far"), False
+    return ("far" if near_kind == "Management" else None), False
 
 
 @pytest.mark.parametrize("near_side", ["a", "b"])
 @pytest.mark.parametrize("far", FAR_ENDS)
 @pytest.mark.parametrize("near_kind", NEAR_KINDS)
 @pytest.mark.parametrize("role", ["user", "admin", "superadmin"])
-async def test_a_hidden_far_end_is_named_only_when_the_near_end_is_not_a_switch(
+async def test_a_hidden_far_end_is_named_only_when_the_near_end_is_a_device_under_test(
     inventory, as_role, role, near_kind, far, near_side
 ):
     near = inventory.device("near", visible=True, kind=near_kind)
@@ -227,6 +235,15 @@ async def test_a_hidden_far_end_is_named_only_when_the_near_end_is_not_a_switch(
         assert '"far"' not in json.dumps(answer)
     # One read brought the names and the kinds.
     assert len(inventory.name_calls) == 1
+
+
+@pytest.mark.parametrize("other_is_dut", [True, False])
+def test_with_both_ends_hidden_neither_is_named(other_is_dut):
+    """The list returns no such row to a regular user; the rule itself withholds too."""
+    end, other = CableEnd("secret", True), CableEnd("other", other_is_dut)
+    assert answered_name(end, False, other, False) is None
+    # The same two ends with the other one visible: only its being a DUT names this one.
+    assert answered_name(end, False, other, True) == ("secret" if other_is_dut else None)
 
 
 async def test_a_cable_between_two_hidden_devices_is_an_admins_only(inventory, as_role):

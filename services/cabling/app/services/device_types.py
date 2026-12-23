@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 
 import httpx
-from herd_common.connection_types import connection_type_is_switch
+from herd_common.connection_types import connection_type_is_dut
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
@@ -42,9 +42,9 @@ class CableEnd:
     """What the name read says of one device at the end of a cable."""
 
     name: str | None
-    # None when the answer held no connection type at all: a caller must not take that
-    # for "not a switch". A device whose template has no driver is False.
-    is_switch: bool | None
+    # True only when the read said so: a kind that is null, unknown, or left out of the
+    # answer is False.
+    is_dut: bool
 
 
 async def _read_batch(
@@ -107,8 +107,8 @@ async def fetch_device_types(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str
 
 
 async def fetch_cable_ends(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, CableEnd]:
-    """The name of each device and whether it is a switch, for the cables a caller is
-    being answered.
+    """The name of each device and whether it is a device under test, for the cables a
+    caller is being answered.
 
     The ids must be ends of cables the caller may read, and which of these names the
     caller is answered is `answered_name`'s to say: this read asks with the internal token
@@ -123,12 +123,8 @@ async def fetch_cable_ends(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, Cable
             for batch in _batches(device_ids):
                 read = await _read_batch(batch, "name", "connection_type")
                 for device, values in read.items():
-                    is_switch = (
-                        connection_type_is_switch(values["connection_type"])
-                        if "connection_type" in values
-                        else None
-                    )
-                    ends[device] = CableEnd(values.get("name"), is_switch)
+                    is_dut = connection_type_is_dut(values.get("connection_type"))
+                    ends[device] = CableEnd(values.get("name"), is_dut)
     except (DeviceTypesUnavailable, TimeoutError) as exc:
         reason = str(exc) or type(exc).__name__
         logger.warning("cable_device_names_unavailable", extra={"reason": reason})
@@ -141,13 +137,13 @@ def answered_name(
     """The name of one end of a cable as its caller is answered it, or None (issue #2154,
     owner decision 2026-12-22): the ONE rule of which names the cable list gives.
 
-    A device the caller may read is always named. One they may not read is named only as
-    what their own device is cabled to: when the cable's other end is a device they may
-    read that is not a switch. Behind a switch, shared by everyone who sees it, a hidden
-    device stays unnamed; so it does when whether the other end is a switch was not read.
+    A device the caller may read is always named. One they may not read is named only when
+    the cable's other end is a device under test they may read (`connection_type_is_dut`).
+    From any other end (a switch, a dynamic instance, a device with no driver, or one whose
+    kind is unknown or was not read) a hidden device stays unnamed.
     """
     if end is None:
         return None
-    if end_visible or (other_visible and other is not None and other.is_switch is False):
+    if end_visible or (other_visible and other is not None and other.is_dut):
         return end.name
     return None

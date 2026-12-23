@@ -1014,8 +1014,8 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
   `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
-  device cabled to a visible one that is not a switch reaches them with the cable, not
-  from here (`topology.md`, TOPO-CONN-15). \
+  device cabled to a visible device under test (INV-LIST-3) reaches them with the cable,
+  not from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
@@ -1141,9 +1141,10 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
-  `Management` package. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
+  `Management` package: HERD's one definition of a device under test, which cabling's
+  cable list judges by too (`topology.md`, TOPO-CONN-15). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`); `services/common/herd_common/connection_types.py` (`DUT_CONNECTION_TYPES`, `connection_type_is_dut`) \
+  Pinned by: `services/inventory/tests/test_dut_connection_types.py` (`test_every_connection_type_is_classified`, `test_the_shared_set_is_exactly_the_dut_members`, `test_dut_only_keeps_exactly_the_devices_the_shared_judgment_calls_duts`); `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
