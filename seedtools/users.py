@@ -5,7 +5,7 @@ import threading
 import httpx
 
 from .catalog import SEED_USERS
-from .client import BASE, LISTING_MAX_PAGES, listing_unended
+from .client import BASE, walk_listing
 from .groups import get_user_id
 from .pool import (
     USER_POOL_SIZE,
@@ -84,26 +84,23 @@ def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> 
     does without the wait: a partial list would leave an admin it missed without
     its role, and the run would not say so.
 
-    The walk ends on a page shorter than ACCOUNTS_PAGE or once the next `skip`
-    reaches `total`, and asks for at most LISTING_MAX_PAGES pages (issue #1991): a
-    listing not ended by then raises SeedRequestError (`listing_unended`).
+    The walk is `client.walk_listing`, which says when it ends and what fails it. Auth
+    lists accounts oldest first (`created_at`, then `id`), so an account whose
+    registration starts during the walk lands after the rows read, and a repeated row
+    fails the seed. The one honest repeat left, an account whose registration began
+    before, and committed after, others already listed, costs a rerun.
     """
-    accounts: list[dict] = []
-    skip = 0
-    for _page in range(LISTING_MAX_PAGES):
-        resp = send_with_retry(
+
+    def fetch(offset: int) -> httpx.Response:
+        return send_with_retry(
             client,
             "GET",
-            f"{BASE}/auth/users?skip={skip}&limit={ACCOUNTS_PAGE}",
+            f"{BASE}/auth/users?skip={offset}&limit={ACCOUNTS_PAGE}",
             accept=frozenset({200}),
             stop=stop,
         )
-        data = resp.json()
-        accounts.extend(data["items"])
-        skip += ACCOUNTS_PAGE
-        if len(data["items"]) < ACCOUNTS_PAGE or skip >= data["total"]:
-            return accounts
-    raise listing_unended("GET", f"{BASE}/auth/users")
+
+    return walk_listing(f"{BASE}/auth/users", ACCOUNTS_PAGE, fetch, refuse_repeats=True)
 
 
 def _restore_admin_roles(

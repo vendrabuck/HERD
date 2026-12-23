@@ -26,6 +26,7 @@ from herd_common.pagination import paginate
 from herd_common.retry import retry_with_backoff
 from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import (
+    LIST_REPEATED,
     LIST_UNENDED,
     WRONG_FIELD,
     UpstreamBodyUnusable,
@@ -1968,8 +1969,8 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     error status; the caller treats a fetch failure as non-fatal to the rest of the
     sweep.
 
-    Stops on a short page (fewer rows than requested) as well as on reaching
-    `total` (issue #710): a short page is definitive proof no more rows exist,
+    Stops on a short page (fewer rows than requested) as well as on reading
+    `total` distinct forks (issue #710): a short page is definitive proof no more rows exist,
     cheaper than one extra round-trip to confirm it via `total`, and does not
     depend on `total` staying consistent across pages for a set that a concurrent
     save or archive can mutate mid-walk. A `total` that is present but is not a
@@ -1978,16 +1979,30 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     absent `total` leaves only a short page to end the walk (it used to stand in as
     the count read so far, which ended the walk after the first full page too).
 
+    A page whose `forks` is missing or is not a list is an unusable answer as well
+    (`wrong_field`, issue #2021), never an empty page: cabling's response model always
+    sends the key, and an absent one read as empty would end the walk with the forks of
+    the later pages missing. An honest empty page (`"forks": []`) ends the walk.
+
     The walk asks for at most `LIST_WALK_MAX_PAGES` pages (`list_walk_pages`, issue
     #1991). When the last of them is full and does not reach a `total`, it raises
     the unusable-answer type with `list_unended`: a listing cut there and read as
     the whole ACTIVE set would hide the forks on the pages not read, so the tick's
     archive, heal, and missing-fork backstop are skipped (RES-FORK-15), never run
     against part of the set.
+
+    A reservation id the walk has already read raises the unusable-answer type with
+    `list_repeated` (issue #2021): a cabling that answers its first page again would
+    otherwise reach `total` with the later forks never read. Cabling lists oldest first
+    (`created_at`, then `id`), so a fork created during the walk lands after the rows
+    read and repeats none. The one honest repeat left is a fork whose create began
+    before, and committed after, creates already listed; it costs that tick's reconcile,
+    which the next tick runs.
     """
     if not settings.internal_api_token:
         return []
     forks: list[tuple[uuid.UUID, int]] = []
+    seen: set[uuid.UUID] = set()
     skip = 0
     limit = 200
     async with httpx.AsyncClient() as client:
@@ -2005,7 +2020,7 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
             # the helper's fixed-text exception, never a conversion error that
             # quotes the value into the caller's exc_info log.
             body = read_json_body(resp, expect=dict)
-            entries = body.get("forks", [])
+            entries = body.get("forks")
             if not isinstance(entries, list) or not all(
                 _usable_active_fork_entry(entry) for entry in entries
             ):
@@ -2014,13 +2029,17 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
                 (uuid.UUID(entry["reservation_id"]), entry["latest_fork_version"])
                 for entry in entries
             ]
+            for reservation_id, _version in page:
+                if reservation_id in seen:
+                    raise UpstreamBodyUnusable(LIST_REPEATED)
+                seen.add(reservation_id)
             forks.extend(page)
             has_total = "total" in body
             total = body.get("total")
             if has_total and not is_page_total(total):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             skip += limit
-            if not page or len(page) < limit or (has_total and skip >= total):
+            if not page or len(page) < limit or (has_total and len(seen) >= total):
                 break
         else:
             raise UpstreamBodyUnusable(LIST_UNENDED)

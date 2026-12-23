@@ -7,7 +7,7 @@ from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from herd_common.json_depth import answer_stored_object
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -33,6 +33,8 @@ from app.services.inventory_service import (
     get_device,
     get_devices_by_ids,
     list_devices,
+    resolve_poll_interval,
+    resolved_poll_interval,
     set_device_status,
     set_device_statuses,
     update_device,
@@ -127,17 +129,21 @@ class DeviceStatusBatchResponse(BaseModel):
 class InternalDeviceBatchEntry(BaseModel):
     """One device's identity and type, for a service-to-service caller that needs
     no field_data, driver, or template detail (ADR 0014 phase 1's cabling L3
-    validation pass is the first consumer: it only needs connection_type)."""
+    validation pass is the first consumer: it only needs connection_type).
+
+    `resolved_poll_interval_seconds` is the health poller's (issue #2216): the value the
+    registry route (`GET /devices/health-config`) gives for the device, null for a device
+    that route leaves out. It is always in the answer, so a caller can tell null from an
+    inventory that predates the field."""
 
     id: uuid.UUID
     name: str
     connection_type: str | None = None
     status: DeviceStatus
+    resolved_poll_interval_seconds: int | None
 
 
 def _device_to_response(device: Device, *, redact_passwords: bool = False) -> DeviceResponse:
-    template_poll = device.template.poll_interval_seconds if device.template else None
-    resolved_poll = device.poll_interval_seconds or template_poll
     # A stored field_data nested deeper than JSON_OBJECT_MAX_DEPTH levels is answered
     # without the top-level keys that make it so, with field_data_withheld true
     # (INV-DEV-19, issue #1842). Every request bounds field_data at that depth
@@ -189,7 +195,7 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         modified_by=device.modified_by,
         modified_by_name=device.modified_by_name,
         poll_interval_seconds=device.poll_interval_seconds,
-        resolved_poll_interval_seconds=resolved_poll,
+        resolved_poll_interval_seconds=resolved_poll_interval(device),
         request_id=device.request_id,
     )
 
@@ -312,21 +318,26 @@ async def list_devices_health_config(
 ):
     """Resolved poll-interval per device for the health-polling scheduler.
 
-    Returns one row per device where COALESCE(device.poll_interval_seconds,
-    template.poll_interval_seconds) is not null. The scheduler in the
+    Returns one row per device that has a resolved poll interval
+    (`resolve_poll_interval`: its own, else its template's). The scheduler in the
     execution service refreshes this list periodically. Internal token only.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
-    resolved = func.coalesce(Device.poll_interval_seconds, DeviceTemplate.poll_interval_seconds)
     query = (
-        select(Device.id, resolved.label("interval"))
+        select(Device.id, Device.poll_interval_seconds, DeviceTemplate.poll_interval_seconds)
         .join(DeviceTemplate, Device.template_id == DeviceTemplate.id)
-        .where(resolved.is_not(None))
+        .where(
+            or_(
+                Device.poll_interval_seconds.is_not(None),
+                DeviceTemplate.poll_interval_seconds.is_not(None),
+            )
+        )
     )
-    rows = (await db.execute(query)).all()
     return [
-        HealthConfigEntry(device_id=row.id, resolved_interval_seconds=row.interval) for row in rows
+        HealthConfigEntry(device_id=device_id, resolved_interval_seconds=interval)
+        for device_id, own, inherited in (await db.execute(query)).all()
+        if (interval := resolve_poll_interval(own, inherited)) is not None
     ]
 
 
@@ -446,7 +457,9 @@ async def get_devices_batch_internal(
     Feeds cabling's L3 routing-intent validation pass, which needs each
     L3-carrying switch node's connection_type and has no acting user to forward.
     Deliberately thinner than the public `/devices/batch` (no field_data, driver,
-    or template detail): only identity and type. Ids that do not exist are
+    or template detail): identity, type, and the resolved poll interval, by which
+    execution's health poller learns that a device its registry lacks has one (issue
+    #2216). Ids that do not exist are
     OMITTED from the response, mirroring the public batch route's convention;
     requesting no ids returns an empty list with no query.
     """
@@ -464,6 +477,7 @@ async def get_devices_batch_internal(
                 d.template.driver.connection_type if d.template and d.template.driver else None
             ),
             status=d.status,
+            resolved_poll_interval_seconds=resolved_poll_interval(d),
         )
         for d in devices
     ]

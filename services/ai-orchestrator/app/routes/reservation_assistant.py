@@ -216,9 +216,15 @@ def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply
     any. Shared by the normal persistence path (_persist_turn) and the
     incomplete-turn path (_finalize_incomplete_turn, issue #871) so both read
     dispatcher.side_effects the same way.
+
+    None too when the most recent job's id is not known, because inventory stored the
+    job and its answer could not be read (issue #2249): the dialog polls the job by its
+    id, and an earlier job of the turn is not the one just scheduled.
     """
     for entry in reversed(dispatcher.side_effects):
         if entry.get("kind") == "scheduled_apply":
+            if entry["job_id"] is None:
+                return None
             return PendingApply(
                 job_id=entry["job_id"],
                 version_id=entry["version_id"],

@@ -212,7 +212,7 @@ import httpx
 from .cabling import CREATED as CABLE_CREATED
 from .cabling import EXISTED as CABLE_EXISTED
 from .cabling import connection_key, ensure_connection, listed_connections
-from .client import BASE, LISTING_MAX_PAGES, REPO_ROOT, fetch_all_items, listing_unended
+from .client import BASE, REPO_ROOT, fetch_all_items, walk_listing
 from .drivers import _make_driver_zip_from_dir, get_or_create_driver
 from .icons import LAYER_1_SWITCH, LAYER_3_SWITCH, SWITCH, VIRTUAL_MACHINE, icon_for
 from .inventory import ensure_ports, fill_template_icon
@@ -2203,16 +2203,16 @@ NOTIFICATION_PAGE = 200  # the notifications listing's largest `limit`
 
 def _all_notifications(client: httpx.Client) -> list[dict]:
     """Every notification of the signed-in account, newest first, page by page (the
-    listing pages by `offset`, not `skip`, so `fetch_all_items` does not fit it)."""
+    listing pages by `offset`, not `skip`, so `fetch_all_items` does not fit it). A
+    notification that arrives during the walk makes a later page repeat one, which
+    `walk_listing` drops."""
     url = f"{BASE}/notifications/notifications"
-    items: list[dict] = []
-    for _page in range(LISTING_MAX_PAGES):
-        params = {"limit": NOTIFICATION_PAGE, "offset": len(items)}
-        page = expect(client.get(url, params=params), {200}).json()
-        items.extend(page["items"])
-        if len(page["items"]) < NOTIFICATION_PAGE or len(items) >= page["total"]:
-            return items
-    raise listing_unended("GET", url)
+
+    def fetch(offset: int) -> httpx.Response:
+        params = {"limit": NOTIFICATION_PAGE, "offset": offset}
+        return expect(client.get(url, params=params), {200})
+
+    return walk_listing(url, NOTIFICATION_PAGE, fetch)
 
 
 def _find_future(story: Story) -> dict | None:

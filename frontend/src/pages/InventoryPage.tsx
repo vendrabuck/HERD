@@ -57,6 +57,7 @@ import { rowsOnScreen, type RowsOnScreen } from "@/lib/rowsOnScreen";
 import { templateLabel } from "@/lib/nameLabels";
 import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
@@ -371,6 +372,10 @@ export function InventoryPage() {
     latestRef.current = { ...latestRef.current, ...patch };
     setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
   };
+  useRestartOnLatePreferences(
+    JSON.stringify([limit, debouncedSearch, status, rawTemplate, topologyType]),
+    () => setSkip(0),
+  );
 
   const handlePageSizeChange = (size: number) => {
     setPageSize("inventory", size);
@@ -446,7 +451,9 @@ export function InventoryPage() {
     setUserTemplate("");
     setUserTopology("");
     setSkip(0);
-    persistFilters({ search: "", status: "", templateId: "", topologyType: "" });
+    // Every field is the person's choice, also over preferences not read yet.
+    latestRef.current = { search: "", status: "", templateId: "", topologyType: "" };
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), true);
   };
   const showClear = filtersApplied || searchInput !== "" || template.keep !== "";
   const listLoading = devicesQuery.isLoading || templatePending;
