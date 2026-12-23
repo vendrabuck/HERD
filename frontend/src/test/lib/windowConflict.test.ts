@@ -250,15 +250,17 @@ describe("toastReservationSaveFailure on a device-set edit (issue #2240)", () =>
     ]);
   });
 
-  it("adds the caller's hint to a refusal that names lines, and to no other", () => {
-    const lines = {
-      detail: "Topology has unreachable edges",
+  it("adds the caller's hint to a refusal for lines of the reservation, and to no other", () => {
+    const ofTheTopology = {
+      detail: "a sentence with ids",
       unreachable_edges: [{ source_device_id: DEV_A, target_device_id: null, reason: "no_path" }],
     };
+    const lines = { ...ofTheTopology, wiring_of: "reservation" };
     toastReservationSaveFailure(conflictError(lines, 400), "Fallback", nameOf, "Do this first.");
     toastReservationSaveFailure(conflictError(lines, 400), "Fallback", nameOf);
+    toastReservationSaveFailure(conflictError(ofTheTopology, 400), "Fallback", nameOf, "Do this first.");
     toastReservationSaveFailure(conflictError(WELL_FORMED), "Fallback", nameOf, "Do this first.");
-    expect(said().map((text) => text.endsWith("\nDo this first."))).toEqual([true, false, false]);
+    expect(said().map((text) => text.endsWith("\nDo this first."))).toEqual([true, false, false, false]);
   });
 });
 

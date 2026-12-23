@@ -22,6 +22,9 @@ interface RefusedIds {
     target_device_id: string | null;
     reason: string;
   }[];
+  /** `reservation` when the refused lines are of the reservation's own wiring, its fork,
+   * and not of the topology (RES-PATCH-8). */
+  wiring_of?: string;
 }
 
 const isId = (value: unknown) => value === null || typeof value === "string";
@@ -47,9 +50,11 @@ function refusedIds(err: unknown): RefusedIds | null {
   return null;
 }
 
-/** Whether a refusal names lines that cannot be wired (`unreachable_edges`). */
-export function refusesUnwireableLines(err: unknown): boolean {
-  return refusedIds(err)?.unreachable_edges !== undefined;
+/** Whether a refusal names lines of the reservation's own wiring that cannot be wired:
+ * its last committed canvas holds them, so a live edit is where they are put right. */
+export function refusesLinesOfTheReservation(err: unknown): boolean {
+  const ids = refusedIds(err);
+  return ids?.unreachable_edges !== undefined && ids.wiring_of === "reservation";
 }
 
 /** How many refused lines a toast lists before "and N more". */
@@ -104,10 +109,9 @@ export function refusedByNameText(
     );
   }
   const edges = ids.unreachable_edges ?? [];
+  const drawnOn = ids.wiring_of === "reservation" ? "the reservation's wiring" : "the topology";
   return listed(
-    edges.length === 1
-      ? `${refused}: 1 line of the topology cannot be wired`
-      : `${refused}: ${edges.length} lines of the topology cannot be wired`,
+    `${refused}: ${edges.length === 1 ? "1 line" : `${edges.length} lines`} of ${drawnOn} cannot be wired`,
     edges.map(
       (edge) =>
         `${device(edge.source_device_id)} to ${device(edge.target_device_id)}: ${invalidEdgeReasonText(edge.reason)}`,

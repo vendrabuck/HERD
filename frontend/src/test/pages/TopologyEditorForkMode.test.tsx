@@ -1898,7 +1898,10 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     );
   });
 
-  it("a device-set PATCH failure after a successful fork save gets its own toast, distinct from a save failure", async () => {
+  it.each([
+    [500, "confirmed"],
+    [503, "updated"],
+  ])("a %i for the device set after a successful fork save gets its own toast, distinct from a save failure", async (status, word) => {
     server.use(
       ...baseHandlers(makeFork()),
       http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
@@ -1910,7 +1913,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
           unchanged_count: 0,
         }),
       ),
-      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json({ detail: "boom" }, { status: 500 })),
+      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json({ detail: "boom" }, { status })),
     );
     renderPage();
     await waitFor(() =>
@@ -1923,7 +1926,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     // The canvas took no device off, so the message names none.
     await waitFor(() =>
       expect(errorTexts()).toEqual([
-        "Canvas saved, but the reservation's devices were not confirmed. boom. Commit again to retry.",
+        `Canvas saved, but the reservation's devices were not ${word}. boom. Commit again to retry.`,
       ]),
     );
     // The fork-save toast still fired: the two failures are reported distinctly.
@@ -1942,17 +1945,20 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
       else delete (node.data.device as { name?: string }).name;
       const batches: string[][] = [];
       const saves: unknown[] = [];
+      const fork = makeFork({
+        canvas_data: {
+          nodes: [forkNode("fork-node", "d-fork"), ...(drawn ? [node] : [])],
+          edges: [],
+          selectedEdgeLayer: "L2",
+        },
+      });
       server.use(
-        ...baseHandlers(
-          makeFork({
-            canvas_data: {
-              nodes: [forkNode("fork-node", "d-fork"), ...(drawn ? [node] : [])],
-              edges: [],
-              selectedEdgeLayer: "L2",
-            },
-          }),
-          { ...RESERVATION, device_ids: ["d-fork", "d-other"] },
-        ),
+        // The fork comes after the reservation: no name is asked for until it is here.
+        http.get(`/api/reservations/${RES_ID}/fork`, async () => {
+          await new Promise((resolve) => realSetTimeout(resolve, 100));
+          return HttpResponse.json(fork);
+        }),
+        ...baseHandlers(fork, { ...RESERVATION, device_ids: ["d-fork", "d-other"] }),
         http.post("/api/inventory/devices/batch", async ({ request }) => {
           batches.push(((await request.json()) as { device_ids: string[] }).device_ids);
           return HttpResponse.json({ items: [{ id: "d-other", name: "leaf-other" }] });
@@ -2061,8 +2067,9 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
       http.patch(`/api/reservations/${RES_ID}`, () =>
         HttpResponse.json(
           {
-            detail: "Topology has unreachable edges in the cabling graph: e1 (no_path)",
+            detail: "The reservation's wiring has unreachable edges in the cabling graph: e1 (no_path)",
             unreachable_edges: [{ source_device_id: "d-fork", target_device_id: "d-old", reason: "no_path" }],
+            wiring_of: "reservation",
           },
           { status: 400 },
         ),
@@ -2077,7 +2084,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(errorTexts()).toEqual([
-      "Update refused: 1 line of the topology cannot be wired\n" +
+      "Update refused: 1 line of the reservation's wiring cannot be wired\n" +
         `\u2068${FORK_NODE_NAME}\u2069 to \u2068leaf-old\u2069: ${invalidEdgeReasonText("no_path")}\n` +
         COMMIT_WITHOUT_NEW_DEVICES_TEXT,
     ]);

@@ -1,6 +1,7 @@
 import { AxiosError, type AxiosResponse } from "axios";
 import { describe, expect, it } from "vitest";
 import {
+  ASK_FOR_ACCESS_TEXT,
   COMMIT_AGAIN_TEXT,
   RELOAD_RESERVATION_TEXT,
   STILL_BOOKED_SHOWN,
@@ -40,9 +41,9 @@ describe("deviceSetAfterSaveText", () => {
     ["the reservation is not theirs any more", answered(404, { detail: "Reservation not found" }),
       STILL_ON, "Reservation not found.", RELOAD_RESERVATION_TEXT],
     ["a device that is kept is no longer visible", answered(403, { detail: "You do not have access to one or more requested devices" }),
-      STILL_ON, "You do not have access to one or more requested devices.", TAKE_REFUSED_OFF_TEXT],
+      STILL_ON, "You do not have access to one or more requested devices.", ASK_FOR_ACCESS_TEXT],
     ["the owner cannot see one of them", answered(403, { detail: "The reservation's owner does not have access to one or more of the devices being added" }),
-      STILL_ON, "The reservation's owner does not have access to one or more of the devices being added.", TAKE_REFUSED_OFF_TEXT],
+      STILL_ON, "The reservation's owner does not have access to one or more of the devices being added.", ASK_FOR_ACCESS_TEXT],
     ["a kept device is gone", answered(400, { detail: "Devices not found: ['d-9']", missing_device_ids: ["d-9"] }),
       STILL_ON, "Update refused: 1 device was not found. It was deleted, or you cannot see it.\nUnknown device.", TAKE_REFUSED_OFF_TEXT],
     ["the topology still judges", answered(400, { detail: { error: "topology_device_not_member", device_ids: ["d-b"] } }),
@@ -63,9 +64,34 @@ describe("deviceSetAfterSaveText", () => {
     expect(long).not.toContain("d-10");
   });
 
-  it("claims nothing about devices when the canvas took none off", () => {
-    expect(deviceSetAfterSaveText(answered(503), [], nameOf)).toBe(
-      `Canvas saved, but the reservation's devices were not confirmed. The server answered with HTTP 503. ${COMMIT_AGAIN_TEXT}`,
+  it("names no device when the canvas took none off, and says what is known of the set", () => {
+    const none = (status: number) => deviceSetAfterSaveText(answered(status), [], nameOf);
+    for (const [status, next] of [
+      [503, COMMIT_AGAIN_TEXT],
+      [429, COMMIT_AGAIN_TEXT],
+      [403, ASK_FOR_ACCESS_TEXT],
+      [409, RELOAD_RESERVATION_TEXT],
+      [400, RELOAD_RESERVATION_TEXT],
+    ] as const) {
+      expect(none(status)).toBe(
+        `Canvas saved, but the reservation's devices were not updated. The server answered with HTTP ${status}. ${next}`,
+      );
+    }
+    for (const status of [500, 502, 504]) {
+      expect(none(status)).toBe(
+        `Canvas saved, but the reservation's devices were not confirmed. The server answered with HTTP ${status}. ${COMMIT_AGAIN_TEXT}`,
+      );
+    }
+  });
+
+  it("tells a person refused access what they can do, though the answer names no device", () => {
+    expect(ASK_FOR_ACCESS_TEXT).toBe(
+      "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. " +
+        "Ask an admin for access to it, then commit.",
     );
+  });
+
+  it("offers another try after a request timeout", () => {
+    expect(text(answered(408))).toBe(`${STILL_ON} The server answered with HTTP 408. ${COMMIT_AGAIN_TEXT}`);
   });
 });

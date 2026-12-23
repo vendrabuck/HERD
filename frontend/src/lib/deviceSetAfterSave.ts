@@ -20,8 +20,15 @@ export const COMMIT_WITHOUT_NEW_DEVICES_TEXT =
   "The last committed canvas has this line. Commit without the new devices first, then add them.";
 
 export const COMMIT_AGAIN_TEXT = "Commit again to retry.";
+/** The last line of the same refusal in Edit Resources, whose way out is a live edit. */
+export const TAKE_LINE_OFF_IN_LIVE_EDIT_TEXT =
+  "To take the line off, press Edit topology on the reservation, delete it, and commit. Then change the devices here.";
+
 export const TAKE_REFUSED_OFF_TEXT =
   "Take each refused device off the canvas, or ask an admin for access to it, then commit.";
+/** After a 403, whose sentence does not say which device it is about. */
+export const ASK_FOR_ACCESS_TEXT =
+  "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. Ask an admin for access to it, then commit.";
 export const RELOAD_RESERVATION_TEXT = "Reload the page to see the reservation as it is now.";
 
 const TOAST_ID = "device-set-after-save";
@@ -56,7 +63,8 @@ function nextStep(err: unknown): string {
   const status = responseStatus(err);
   const data = (err as { response?: { data?: unknown } }).response?.data;
   const notFound = !!data && typeof data === "object" && "missing_device_ids" in data;
-  return status === 403 || notFound ? TAKE_REFUSED_OFF_TEXT : RELOAD_RESERVATION_TEXT;
+  if (status === 403) return ASK_FOR_ACCESS_TEXT;
+  return notFound ? TAKE_REFUSED_OFF_TEXT : RELOAD_RESERVATION_TEXT;
 }
 
 /**
@@ -74,10 +82,11 @@ export function deviceSetAfterSaveText(
 ): string {
   const count = removedIds.length;
   const devices = count === 1 ? "1 device" : `${count} devices`;
+  const unchanged = knownUnchanged(responseStatus(err));
   const stands =
     count === 0
-      ? "Canvas saved, but the reservation's devices were not confirmed."
-      : knownUnchanged(responseStatus(err))
+      ? `Canvas saved, but the reservation's devices were not ${unchanged ? "updated" : "confirmed"}.`
+      : unchanged
         ? `Canvas saved, but ${devices} ${count === 1 ? "is" : "are"} still on the reservation: `
         : `Canvas saved, but taking ${devices} off the reservation was not confirmed: `;
   const names = removedIds.slice(0, STILL_BOOKED_SHOWN).map((id) => deviceText(id, nameOf));

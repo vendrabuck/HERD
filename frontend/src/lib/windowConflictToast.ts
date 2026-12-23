@@ -8,7 +8,7 @@ import {
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import {
   refusedByNameText,
-  refusesUnwireableLines,
+  refusesLinesOfTheReservation,
   topologyKeepsDeviceText,
 } from "@/lib/reservationRefusal";
 
@@ -29,20 +29,20 @@ export function namedRefusalText(err: unknown, nameOf: DeviceNameLookup): string
 /**
  * The error toast for a failed reservation create or PATCH (issue #1939): the text of
  * `namedRefusalText`; for every other failure, an older server's plain 409 included, the
- * server's sentence through `errorDetail`, or `fallback`. `unwireableHint` is a last line
- * for a refusal that names lines that cannot be wired.
+ * server's sentence through `errorDetail`, or `fallback`. `liveLineHint` is a last line,
+ * the next step, for a refusal that names lines of the reservation's own wiring.
  */
 export function toastReservationSaveFailure(
   err: unknown,
   fallback: string,
   nameOf: DeviceNameLookup,
-  unwireableHint?: string,
+  liveLineHint?: string,
 ): void {
   const named = namedRefusalText(err, nameOf);
   if (named === null) {
     toast.error(errorDetail(err, fallback));
     return;
   }
-  const hint = unwireableHint !== undefined && refusesUnwireableLines(err) ? `\n${unwireableHint}` : "";
+  const hint = liveLineHint !== undefined && refusesLinesOfTheReservation(err) ? `\n${liveLineHint}` : "";
   toast.error(named + hint, { className: BREAK_ANYWHERE_CLASS });
 }
