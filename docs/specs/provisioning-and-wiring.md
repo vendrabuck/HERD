@@ -3979,7 +3979,9 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   record whether it owed a removal, so this holds as well for a pending join that owed
   none, one whose add was never driven or whose reason is pinned included: on a
   one-access-VLAN device its port's join can end `ACTIVE` on the older allocation with
-  the port's access VLAN reset, where moving the row, as before, drove no removal. By
+  the port's access VLAN reset, where moving the row, as before, drove no removal. It holds
+  too for a pending join parked because its port is `ACTIVE` on another allocation
+  (WIRE-L2-8), whose removal no pass drove before the reservation ended. By
   decision the order stays: the save does not drive the removal before the join. A
   pending join on a `RELEASED` allocation is moved with no removal. On code that keeps an
   allocation while a `FAILED` row names it, such a row owes none; for one an earlier

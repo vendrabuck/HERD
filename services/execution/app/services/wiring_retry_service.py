@@ -852,7 +852,7 @@ async def _reattempt_l2_rows(
     # reservation is never driven (the join gate of _apply_l2_memberships), so the pass
     # that loaded it settles it here, before any upstream read, allocation, or switch
     # session, and the due select does not pick it as a join again. One another pass
-    # holds is left to that pass (claims.lost). It is this pass's business no more.
+    # holds is left to that pass (claims.lost). Either way this pass drives no add for it.
     settled_ids: set[uuid.UUID] = set()
     async with get_db_session() as db:
         beside_active = await pending_joins_beside_an_active_row(db, row_ids=retry_ids)
