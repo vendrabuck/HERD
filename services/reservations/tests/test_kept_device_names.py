@@ -28,9 +28,9 @@ from app.config import settings
 from app.database import Base, engine, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.activity_ledger import ActivityLedgerStart
 from app.models.reservation import (
     DEVICE_NAME_MAX_LENGTH,
-    ENDED_STATUSES,
     Reservation,
     ReservationDevice,
     ReservationDynamicRequest,
@@ -51,6 +51,9 @@ OWNER, OTHER, ADMIN = (uuid.uuid4() for _ in range(3))
 FW, SW, NEW, VM = (uuid.uuid4() for _ in range(4))
 TEMPLATE = uuid.uuid4()
 S = ReservationStatus
+# Spelled out, not the app's `ENDED_STATUSES`: a test that takes its expectation from the
+# constant it holds passes whatever the constant says.
+ENDED = (S.COMPLETED, S.CANCELLED, S.FAILED)
 
 
 @pytest.fixture(autouse=True)
@@ -93,20 +96,23 @@ def record(device_id: uuid.UUID, name: object, request_id: object = None, **fiel
     }
 
 
-def inventory(*records: dict):
-    """Inventory as the two writers that act for a user read it, and nothing else out."""
+def inventory(*records: dict, judge: bool = False):
+    """Inventory as the two writers that act for a user read it, and nothing else out.
+    The judge of an admin's add (RES-PATCH-7) is passed unless `judge`."""
 
     async def fetch(device_ids, token):
         by_id = {r["id"]: r for r in records}
         return [by_id[str(d)] for d in device_ids]
 
-    return (
+    patches = [
         patch(f"{SVC}._fetch_devices", new=fetch),
         patch(f"{SVC}._update_device_statuses", new=AsyncMock()),
         patch(f"{SVC}._release_exclusive_devices_best_effort", new=AsyncMock()),
         patch("app.routers.reservations._fetch_visible_device_ids", AsyncMock(return_value=None)),
-        patch(f"{SVC}._judge_added_devices_for_owner", new=AsyncMock()),
-    )
+    ]
+    if not judge:
+        patches.append(patch(f"{SVC}._judge_added_devices_for_owner", new=AsyncMock()))
+    return patches
 
 
 class _All:
@@ -232,6 +238,39 @@ async def test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name(cal
     assert await stored(rid) == {FW: named, NEW: "new-01"}
 
 
+@pytest.mark.parametrize(
+    ("owner_is_admin", "visible", "status"),
+    [
+        (False, httpx.Response(200, json={"device_ids": []}), 403),
+        (False, httpx.Response(503), 503),
+        (False, httpx.Response(200, json={"device_ids": [str(NEW)]}), 200),
+        (True, httpx.Response(503), 200),
+    ],
+    ids=["hidden", "unreadable", "visible", "owner-is-an-admin"],
+)
+async def test_an_admins_edit_stores_no_name_the_owner_could_not_read(
+    monkeypatch, owner_is_admin, visible, status
+):
+    """Through the real judge (RES-PATCH-7), with auth's and inventory's answers faked
+    under it: a refused add stores nothing, an accepted one is named, and the nameless
+    device already on the reservation stays nameless either way."""
+    monkeypatch.setattr(settings, "internal_api_token", TOKEN)
+    rid = await insert({FW: None})
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{settings.auth_service_url}/internal/admins").respond(
+            json=[str(OWNER)] if owner_is_admin else []
+        )
+        router.get(f"{settings.inventory_service_url}/device-groups/visible-devices").mock(
+            return_value=visible
+        )
+        with _All(inventory(record(FW, "fw-01"), record(NEW, "new-01"), judge=True)):
+            async with as_user(ADMIN, "admin") as client:
+                resp = await client.patch(f"/{rid}", json={"device_ids": [str(FW), str(NEW)]})
+    assert resp.status_code == status, resp.text
+    added = {NEW: "new-01"} if status == 200 else {}
+    assert await stored(rid) == {FW: None, **added}
+
+
 async def test_the_attach_names_instance_devices_only(monkeypatch):
     """The system's read names a device only when it carries a request id: no other kind
     is shown to the owner through the reservation. A device that could not be read
@@ -263,39 +302,64 @@ async def test_the_attach_names_instance_devices_only(monkeypatch):
 
 
 def _set_writes(source: str) -> list[str]:
-    """Each write in `source` of a reservation's device set that carries no names: a
-    `device_ids=` given to `Reservation(...)`, an assignment to an attribute `device_ids`
-    or `devices`, a mutating call on either, and a `ReservationDevice(...)` built.
+    """Each write in `source` that could give a reservation a device, or a membership a
+    name, past the two model methods:
 
-    Limits: a set reached through another name (`ids = r.device_ids; ids.append(x)`,
-    `setattr`) and a bulk SQL insert under an alias are not seen, nor is an assignment
-    through `self`, which the error classes with a `device_ids` of their own make."""
+    - `ReservationDevice(...)` built, and `Reservation(...)` given `device_ids=` or
+      `devices=`;
+    - an attribute `device_ids`, `devices`, or `device_name` assigned (alone, in a tuple,
+      augmented, by index or slice, by `setattr` with the name written out) or deleted;
+    - a mutating call on an attribute `device_ids` or `devices`;
+    - a call whose name contains `insert` with `ReservationDevice` in its arguments or in
+      what it is called on, and a `.values(...)` that names `device_name`, as a keyword or
+      as a key of a dict written out.
+
+    A class or function counts by its last name, so `models.ReservationDevice` is seen.
+    It knows no types: any other object's attribute of one of those three names is taken
+    for a reservation's, except one assigned directly on `self`, as the error classes
+    with a `device_ids` of their own do.
+
+    Limits, not seen: a class, function, or set under another name (`import ... as RD`,
+    `ids = r.device_ids; ids.append(x)`), `Reservation(**fields)`, `setattr` or `values`
+    with a name made at run time, raw SQL, and a write through one of the two methods that
+    gives them wrong names or none (`add_devices(ids, {})`)."""
     found = []
     mutators = {"append", "extend", "insert", "remove", "clear", "pop"}
+
+    def last_name(node):
+        return getattr(node, "id", None) or getattr(node, "attr", None)
 
     def is_set(node):
         return isinstance(node, ast.Attribute) and node.attr in ("device_ids", "devices")
 
+    def is_kept(node):
+        return is_set(node) or (isinstance(node, ast.Attribute) and node.attr == "device_name")
+
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Call):
-            called = getattr(node.func, "id", None)
-            if called == "ReservationDevice":
-                found.append("ReservationDevice(...)")
-            if called == "Reservation" and "device_ids" in {k.arg for k in node.keywords}:
-                found.append("Reservation(device_ids=)")
-            if (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr in mutators
-                and is_set(node.func.value)
-            ):
-                found.append(f"{node.func.value.attr}.{node.func.attr}")
-        targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-            found += [
-                f"{t.attr} ="
-                for t in targets
-                if is_set(t) and getattr(t.value, "id", None) != "self"
-            ]
+        written = isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del))
+        if written and is_kept(node) and last_name(node.value) != "self":
+            found.append(f"{node.attr} =")
+        if written and isinstance(node, ast.Subscript) and is_set(node.value):
+            found.append(f"{node.value.attr}[] =")
+        if not isinstance(node, ast.Call):
+            continue
+        called = last_name(node.func) or ""
+        keywords = {k.arg for k in node.keywords}
+        if called == "ReservationDevice":
+            found.append("ReservationDevice(...)")
+        if called == "Reservation" and keywords & {"device_ids", "devices"}:
+            found.append("Reservation(devices)")
+        if called in mutators and is_set(getattr(node.func, "value", None)):
+            found.append(f"{node.func.value.attr}.{called}")
+        if "insert" in called and any(
+            last_name(n) == "ReservationDevice" for n in ast.walk(node) if n is not node
+        ):
+            found.append("insert(ReservationDevice)")
+        literals = {n.value for a in node.args for n in ast.walk(a) if isinstance(n, ast.Constant)}
+        if called == "values" and "device_name" in keywords | literals:
+            found.append("values(device_name)")
+        if called == "setattr" and literals & {"device_ids", "devices", "device_name"}:
+            found.append("setattr")
     return found
 
 
@@ -303,15 +367,45 @@ def _set_writes(source: str) -> list[str]:
     "source",
     [
         "Reservation(user_id=u, device_ids=ids)",
+        "models.Reservation(user_id=u, device_ids=ids)",
+        "Reservation(user_id=u, devices=rows)",
         "r.device_ids = ids",
+        "r.device_ids, x = ids, 1",
         "r.devices += rows",
+        "r.devices[:] = rows",
+        "del r.devices[0]",
+        "setattr(r, 'devices', rows)",
         "r.device_ids.append(d)",
         "row.devices.clear()",
         "db.add(ReservationDevice(reservation_id=r, device_id=d))",
+        "db.add(models.ReservationDevice(reservation_id=r, device_id=d))",
+        "insert(ReservationDevice).values(reservation_id=r, device_id=d)",
+        "pg_insert(models.ReservationDevice)",
+        "ReservationDevice.__table__.insert()",
+        "db.bulk_insert_mappings(ReservationDevice, rows)",
+        "member.device_name = n",
+        "update(ReservationDevice).values(device_name=n)",
+        "update(ReservationDevice).values({'device_name': n})",
     ],
 )
-def test_the_scan_sees_a_write_without_names(source):
-    assert _set_writes(source)
+def test_the_scan_sees_a_write_past_the_two_methods(source):
+    assert len(_set_writes(source)) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "r.add_devices(ids, names)",
+        "r.replace_devices(ids, names, name_kept=True)",
+        "self.device_ids = device_ids",
+        "select(ReservationDevice.device_name).where(ReservationDevice.device_id.in_(ids))",
+        "names = {m.device_id: m.device_name for m in r.devices}",
+        "DeviceBucket(device_id=d, device_name=n)",
+        "insert(OutboxEvent).values(subject=s)",
+    ],
+)
+def test_the_scan_passes_a_read_and_a_write_through_the_methods(source):
+    assert _set_writes(source) == []
 
 
 def test_no_writer_goes_past_the_methods_that_take_the_names():
@@ -321,14 +415,17 @@ def test_no_writer_goes_past_the_methods_that_take_the_names():
         for path in sorted(root.rglob("*.py"))
         if (writes := _set_writes(path.read_text()))
     }
-    # The two model methods themselves, and the `device_ids` proxy the tests write by.
     assert found == {
+        # The two model methods themselves, and the `device_ids` proxy the tests write by.
         "models/reservation.py": [
             "ReservationDevice(...)",
             "ReservationDevice(...)",
+            "device_name =",
             "devices.append",
             "devices.remove",
-        ]
+        ],
+        # The sweep's fill of a missing name (RES-SWEEP-12).
+        "services/reservation_service.py": ["values(device_name)"],
     }
 
 
@@ -444,11 +541,11 @@ async def test_the_names_are_answered_only_once_the_reservation_has_ended(status
         read = (await client.get(f"/{rid}")).json()
         listed = (await client.get("/")).json()["items"][0]
         shown = (await _calendar(client, [FW, SW]))[rid]
-    want = {str(FW): "fw-01"} if status in ENDED_STATUSES else {}
+    want = {str(FW): "fw-01"} if status in ENDED else {}
     assert [r["device_names"] for r in (read, listed, shown)] == [want] * 3
 
 
-@pytest.mark.parametrize("status", ENDED_STATUSES)
+@pytest.mark.parametrize("status", ENDED)
 async def test_another_regular_user_is_answered_no_kept_name(status):
     """Not on the calendar, the one route that shows them the row, even for a device they
     may see now; and a row whose device is gone, so not visible, they do not get at all."""
@@ -530,12 +627,21 @@ async def test_the_report_names_a_device_by_its_current_name_else_the_kept_one(
         str(SW): "sw-now" if inventory_answers else "",
     }
 
+    # The activity section counts the hours after the ledger's start, of reserved devices.
+    async with SessionLocal() as db:
+        await db.execute(update(ActivityLedgerStart).values(started_at=now - timedelta(days=9)))
+        await db.commit()
+    reserved = {d: n for d, n in want.items() if d != str(SW)}
+
     body = (await _report("/reports/utilization")).json()
     for section in ("by_device", "by_device_purpose"):
         assert {b["device_id"]: b["device_name"] for b in body[section]} == want
+    assert {b["id"]: b["name"] for b in body["activity"]["by_device"]} == reserved
     assert [b["owner_name"] for b in body["by_user_purpose"]] == ["booker"]
     for section in ("device", "device_purpose"):
         assert {r["device_id"]: r["device_name"] for r in await _csv(section)} == want
+    rows = [r for r in await _csv("activity") if r["scope"] == "device"]
+    assert {r["id"]: r["name"] for r in rows} == reserved
 
 
 async def test_a_blank_current_name_does_not_hide_the_kept_one(upstreams):
