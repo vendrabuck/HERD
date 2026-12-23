@@ -957,10 +957,15 @@ def _refusal_text(resp: httpx.Response) -> str:
 
 
 def _validation_entry_text(entry: Any) -> str:
-    """One entry of a FastAPI validation list as `<path>: <message>`."""
+    """One entry of a FastAPI validation list as `<path>: <message>`; each part of the
+    path is text or a whole number (no boolean), the two types FastAPI writes."""
     loc = entry.get("loc") if isinstance(entry, dict) else None
     msg = entry.get("msg") if isinstance(entry, dict) else None
-    if not isinstance(loc, list) or not isinstance(msg, str):
+    if (
+        not isinstance(loc, list)
+        or not all(type(part) in (str, int) for part in loc)
+        or not isinstance(msg, str)
+    ):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return f"{'.'.join(str(part) for part in loc)}: {msg}"
 
@@ -996,9 +1001,13 @@ def _iso_time(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value).isoformat()
+        at = datetime.fromisoformat(value)
     except ValueError:
         return None
+    offset = at.utcoffset()
+    if offset is not None and offset.total_seconds() % 60:
+        return None  # the response model reads an offset of whole minutes only
+    return at.isoformat()
 
 
 class ToolDispatcher:

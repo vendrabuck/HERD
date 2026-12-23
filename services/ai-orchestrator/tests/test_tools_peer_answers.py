@@ -617,6 +617,8 @@ async def test_a_refusal_is_cut_to_the_bound(tool, write, status, form):
         {"detail": [MARKER]},
         {"detail": [{"loc": MARKER, "msg": "m"}]},
         {"detail": [{"loc": ["body"], "msg": {MARKER: 1}}]},
+        {"detail": [{"loc": ["body", {"input": "RAW"}], "msg": "m"}]},
+        {"detail": [{"loc": ["body", True], "msg": "m"}]},
     ),
 )
 async def test_a_refusal_that_cannot_be_read_is_fixed_words_and_the_status(
@@ -720,6 +722,7 @@ async def test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_do
         ("scheduled_for", None),
         ("scheduled_for", MARKER),
         ("scheduled_for", 5),
+        ("scheduled_for", "2027-01-01T00:00:00+05:30:15"),
         ("status", "absent"),
         ("dry_run", "absent"),
         ("scheduled_for", "absent"),
