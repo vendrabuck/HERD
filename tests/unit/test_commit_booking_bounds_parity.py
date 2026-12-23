@@ -19,13 +19,18 @@ commit forwards:
 The forwarded fields are read from the body `_create_reservation` posts (its dict literal
 and each `body[<key>] = ...`). So a new bound, a new validator, a new refusal in one there
 is, a new shared window check, another setting, or a newly forwarded field fails here until
-the commit makes the check and the table names it.
+the commit makes the check and the table names it, within the limits below.
 
 Limits. `max_length` is read only from the field's own `Field(...)` call, as a number or as
 a constant of the same file; another constraint there (`min_length`, `gt`) is not seen, and
 neither is a key `body` gets another way (`body.update(...)`, a helper). A refusal is
 counted, not read: a condition changed in place, one `raise` replaced by another, an
 `assert`, and a check made in the route or the service behind the schema are not seen.
+Only validators written in `ReservationCreate`'s own body are read, with the module-level
+functions of the same file they call by name. So these are not seen either: a validator
+inherited from a base class; a refusal inside a function imported from another module, other
+than a new call to one of `herd_common.reservation_window`; and a refusal inside a method of
+another class.
 Settings are compared by name; that both services fill them from one variable is
 docker-compose.yml's. That a check is applied, before any call, is for the tests
 AI-COMMIT-2 names.
