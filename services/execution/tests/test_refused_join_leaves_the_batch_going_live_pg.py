@@ -137,7 +137,7 @@ async def stage():
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         live = _LiveStage(async_sessionmaker(engine, expire_on_commit=False))
-        live.schema = name
+        live.app_name = name
         await live.seed_foreign()
         yield live
         assert len(live.foreign_before) == 4
@@ -203,7 +203,7 @@ async def test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays(
         )
         try:
             async with asyncio.timeout(4), stage.sessions() as watcher:
-                while not await watcher.scalar(waiting, {"app": stage.schema}):
+                while not await watcher.scalar(waiting, {"app": stage.app_name}):
                     await watcher.rollback()
                     await asyncio.sleep(0.02)
             await writer.commit()
