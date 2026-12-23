@@ -382,9 +382,11 @@ async def test_a_claim_another_scheduler_took_over_puts_nothing_back(lab, monkey
 async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab):
     now = datetime.now(timezone.utc)
 
-    async def untried(due: int):
+    low, high = sorted([uuid.uuid4(), uuid.uuid4()])
+
+    async def untried(due: int, job_id: uuid.UUID):
         await lab.add_device()  # a device each: the jobs of one device wait for each other
-        return await lab.job(due=timedelta(seconds=due))
+        return await lab.job(id=job_id, due=timedelta(seconds=due))
 
     async def waiting(seconds_ago: int, due: int):
         await lab.add_device()
@@ -395,8 +397,8 @@ async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab
 
     recent = await waiting(10, due=-900)
     longest = await waiting(90, due=-300)
-    untried_new = await untried(due=-5)
-    untried_old = await untried(due=-50)
+    untried_new = await untried(due=-5, job_id=low)
+    untried_old = await untried(due=-50, job_id=high)
     order = [untried_old, untried_new, longest, recent]
     assert await apply_scheduler._list_due_job_ids(lab.sf, now) == order
 
@@ -471,7 +473,10 @@ async def test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finis
 
         for (status, unanswered), due, other_dry, dry, tried, one_device in cases:
             low, high = sorted([uuid.uuid4(), uuid.uuid4()])
-            other_id, job_id = (high, low) if due.endswith("higher id") else (low, high)
+            # Due at different times, the ids say the opposite of the times.
+            other_id, job_id = (
+                (low, high) if due.endswith("lower id") or due == "after" else (high, low)
+            )
             theirs = await device_with_version()
             mine = theirs if one_device else await device_with_version()
             seconds = {"before": -10, "after": 10}.get(due, 0)
@@ -653,7 +658,8 @@ async def test_two_schedulers_send_the_applies_of_a_device_in_the_order_they_wer
         devices = []
         for first, second in some:
             await lab.add_device()
-            ids = sorted(uuid.uuid4() for _ in range(3))
+            # At one instant the ids are the order; else they are the opposite of it.
+            ids = sorted((uuid.uuid4() for _ in range(3)), reverse=apart != 0)
             due = [schedulers.start + timedelta(seconds=apart * n - 10) for n in range(3)]
             # Stored last first, so neither the insert order nor `created_at` helps.
             for n, outcome in reversed(list(enumerate((first, second, "yes")))):
