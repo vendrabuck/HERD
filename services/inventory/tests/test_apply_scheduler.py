@@ -28,6 +28,7 @@ from app.services.apply_scheduler import (
     _mark_failed_in_fresh_session,
     _post_internal_execute,
     _reservation_active,
+    _ReservationNotKnown,
     _resweep_stale_running,
     fire_job,
 )
@@ -393,12 +394,12 @@ async def test_fire_job_positive_control_authorized_creator_fires(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fire_job_skips_when_authority_check_unreachable(monkeypatch):
-    """Spec #704 test (4): the authority check itself failing closed (auth
-    or acl unreachable) skips the job, exercised end to end through the
-    real herd_common helper rather than a stubbed _creator_still_authorized,
-    by making the underlying httpx.AsyncClient raise a connection error for
-    every call the helper makes.
+async def test_fire_job_puts_the_job_back_when_the_authority_check_is_unreachable(monkeypatch):
+    """Issue #2254: with acl and reservations unreachable the job is not fired and
+    not ended either; it is back in the queue with no outcome. Exercised end to end
+    through the real herd_common helper rather than a stubbed
+    _creator_still_authorized, by making the underlying httpx.AsyncClient raise a
+    connection error for every call the helper makes.
     """
 
     class _RaisingAsyncClient:
@@ -429,8 +430,8 @@ async def test_fire_job_skips_when_authority_check_unreachable(monkeypatch):
         )
         await fire_job(db, job, client)
         await db.refresh(job)
-        assert job.status == "skipped"
-        assert job.error == CREATOR_UNAUTHORIZED_ERROR
+        assert (job.status, job.error, job.fired_at) == ("pending", None, None)
+        assert job.claimed_at is None
         assert client.posts == []
 
 
@@ -464,14 +465,12 @@ async def test_reservation_gate_hits_internal_url(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reservation_gate_closed_default_when_token_missing(monkeypatch):
-    """When internal_api_token is unset, gate returns False (do not fire).
+async def test_reservation_gate_lets_no_job_through_when_token_missing(monkeypatch):
+    """When internal_api_token is unset, the gate cannot ask, so the job is not fired
+    and waits (issue #2254).
 
-    Closed-default behavior is intentional: an unreachable gate must not let a
-    job through. The creator re-check is stubbed to allow, so the reservation
-    gate is the only thing that can skip the job; the pinned error text proves
-    it was this gate and not the creator re-check (which also fails closed
-    without a token).
+    The creator re-check is stubbed to allow, so the reservation gate is the only
+    thing that can hold the job back.
     """
     _patch_creator_authorized(monkeypatch, allowed=True)
     async with TestSessionLocal() as db:
@@ -485,8 +484,7 @@ async def test_reservation_gate_closed_default_when_token_missing(monkeypatch):
         client = FakeClient()
         await fire_job(db, job, client)
         await db.refresh(job)
-        assert job.status == "skipped"
-        assert job.error == "reservation not currently active"
+        assert (job.status, job.error, job.fired_at) == ("pending", None, None)
         # No GET should even be attempted when token is unset.
         assert client.gets == []
         # Nothing was sent to execution.
@@ -494,13 +492,13 @@ async def test_reservation_gate_closed_default_when_token_missing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reservation_gate_closed_default_on_403(monkeypatch):
+async def test_reservation_gate_lets_no_job_through_on_403(monkeypatch):
     """A 403 from the reservations service must close the gate, not let through.
 
     The 403 body carries `is_active: True`, so only the status check can
     refuse it: a gate that read the body of a non-200 answer would fire. The
-    creator re-check is stubbed to allow, so the pinned error text proves the
-    reservation gate is what skipped the job.
+    creator re-check is stubbed to allow, so the reservation gate is what held the
+    job back.
     """
     _patch_creator_authorized(monkeypatch, allowed=True)
     async with TestSessionLocal() as db:
@@ -516,8 +514,7 @@ async def test_reservation_gate_closed_default_on_403(monkeypatch):
         )
         await fire_job(db, job, client)
         await db.refresh(job)
-        assert job.status == "skipped"
-        assert job.error == "reservation not currently active"
+        assert (job.status, job.error, job.fired_at) == ("pending", None, None)
         assert len(client.gets) == 1
         # Nothing was sent to execution.
         assert client.posts == []
@@ -734,18 +731,19 @@ class _MalformedJSONResponse:
 
 
 @pytest.mark.asyncio
-async def test_reservation_active_http_error_returns_false(monkeypatch):
+async def test_reservation_active_http_error_is_not_known(monkeypatch):
     import httpx
 
     monkeypatch.setattr(
         "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
     )
     client = _RaisingGetClient(httpx.ConnectError("down"))
-    assert await _reservation_active(client, uuid.uuid4()) is False
+    with pytest.raises(_ReservationNotKnown):
+        await _reservation_active(client, uuid.uuid4())
 
 
 @pytest.mark.asyncio
-async def test_reservation_active_malformed_json_returns_false(monkeypatch):
+async def test_reservation_active_malformed_json_is_not_known(monkeypatch):
     monkeypatch.setattr(
         "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
     )
@@ -754,14 +752,15 @@ async def test_reservation_active_malformed_json_returns_false(monkeypatch):
         async def get(self, url, headers=None, timeout=None):
             return _MalformedJSONResponse(200)
 
-    assert await _reservation_active(_Client(), uuid.uuid4()) is False
+    with pytest.raises(_ReservationNotKnown):
+        await _reservation_active(_Client(), uuid.uuid4())
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", [[{"is_active": True}], "true", 1, None])
-async def test_reservation_active_answer_not_an_object_returns_false(monkeypatch, body):
-    """A 200 whose JSON is not an object means "do not fire", like any other
-    unusable answer, and never raises (issue #1096)."""
+async def test_reservation_active_answer_not_an_object_is_not_known(monkeypatch, body):
+    """A 200 whose JSON is not an object is no answer, like any other unusable body
+    (issues #1096, #2254)."""
     monkeypatch.setattr(
         "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
     )
@@ -776,7 +775,8 @@ async def test_reservation_active_answer_not_an_object_returns_false(monkeypatch
         async def get(self, url, headers=None, timeout=None):
             return _Resp()
 
-    assert await _reservation_active(_Client(), uuid.uuid4()) is False
+    with pytest.raises(_ReservationNotKnown):
+        await _reservation_active(_Client(), uuid.uuid4())
 
 
 # --- _post_internal_execute direct branches ---------------------------------
@@ -1499,6 +1499,12 @@ async def _crash_write(job_id):
     await _mark_failed_in_fresh_session(TestSessionLocal, job_id, _OURS, "scheduler crash")
 
 
+async def _unanswered(job_id):
+    async with TestSessionLocal() as db:
+        job = await db.get(DeviceConfigApplyJob, job_id)
+        await apply_scheduler._put_back(db, job, _OURS, "not asked")
+
+
 # writer: (the call, {starting row it moves: the status it leaves}); every other
 # starting row is left exactly as it was.
 _WRITERS = {
@@ -1535,6 +1541,8 @@ _WRITERS = {
         _terminal_write,
         {"running under this claim": "success", "pending": "success"},
     ),
+    # Putting a job back is strict too: only a job running under this claim.
+    "put back": (_unanswered, {"running under this claim": "pending"}),
     # The crash write stays strict: only a job running under this claim.
     "crash write": (_crash_write, {"running under this claim": "failed"}),
 }

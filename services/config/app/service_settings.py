@@ -49,6 +49,7 @@ SERVICE_SETTING_FIELDS = frozenset(
         "algorithm",
         "allow_driver_pip_install",
         "anthropic_api_key",
+        "apply_job_check_retry_seconds",
         "apply_job_max_horizon_days",
         "apply_scheduler_enabled",
         "apply_scheduler_interval_seconds",

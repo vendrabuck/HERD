@@ -1,7 +1,10 @@
+from typing import Annotated
+
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.jetstream import StreamMaxAgeSeconds
 from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
+from pydantic import Field
 
 
 class Settings(HerdBaseSettings):
@@ -24,6 +27,12 @@ class Settings(HerdBaseSettings):
     # reservation window or ACL grant is likely to remain valid, widening
     # the gap the fire-time authority re-check has to cover.
     apply_job_max_horizon_days: int = 30
+    # How long a due job is kept and tried again while a service that decides whether it
+    # may still fire does not answer (issue #2254), from the first unanswered try. Twice
+    # the scheduler's longest wait between ticks at the default interval (300 seconds,
+    # after failed ticks), so one such wait never uses it up. 0 keeps no job: the first
+    # unanswered try ends it.
+    apply_job_check_retry_seconds: Annotated[int, Field(ge=0, le=86400)] = 600
     minio_endpoint: str = ""
     minio_access_key: str = ""
     minio_secret_key: str = ""
