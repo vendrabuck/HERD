@@ -12,6 +12,10 @@ They pin, without a stack:
   one stopped in the middle all release what they booked; a task stopped while its
   create is being answered does too, for each task that books;
 - a stopped edit task ends early instead of making its other edits;
+- a stopped task whose request is never answered is cut off after STOP_WAIT_SECONDS, with
+  an error in the log, and the stop ends: the booking is released when the release is
+  answered, and stays booked when that is not answered either;
+- the editor is always exactly one user;
 - the counts by row: every made edit under its own name, a refusal because the device is
   held (the 409 of a window conflict, the 400 of a device that is not available) under
   `[edit refused]` and no failure; any other status, those two statuses with another
@@ -43,10 +47,13 @@ END_TIME = "PATCH /api/reservations/[id] [edit end time]"
 REFUSED = "PATCH /api/reservations/[id] [edit refused]"
 RELEASE = "PUT /api/reservations/[id]/release"
 ROUNDS = 4
+# A stop that hangs fails its test after this many seconds. A stop whose request is never
+# answered takes 0.5 s when the release is answered and 1 s when it is not.
+STOP_ENDS_WITHIN = 30
 
 _CHILD = textwrap.dedent(
     """
-    import importlib.util, json, sys
+    import importlib.util, json, logging, sys
 
     spec = json.loads(sys.stdin.read())
     sys.path.insert(0, spec["load_dir"])
@@ -61,6 +68,11 @@ _CHILD = textwrap.dedent(
     sys.modules["locustfile"] = locustfile
     module_spec.loader.exec_module(locustfile)
 
+    errors = []
+    log = logging.Handler(logging.ERROR)
+    log.emit = lambda record: errors.append(record.getMessage())
+    locustfile.logger.addHandler(log)
+
 
     class Stub:
         \"\"\"The routes the tasks call, for one case.\"\"\"
@@ -68,13 +80,16 @@ _CHILD = textwrap.dedent(
         def __init__(self, case):
             self.case, self.live, self.edits, self.booked = case, {}, 0, []
             # The request a stop case holds: `reached` when it arrives, answered once
-            # `answer` is set.
+            # `answer` is set. An `unanswered` one is held too, and `answer` is then set
+            # only after the case's results are read.
             self.reached, self.answer = Event(), Event()
 
         def hold(self, what):
             if self.case.get("stop_during") == what:
                 self.reached.set()
-                self.answer.wait(30)
+                self.answer.wait()
+            elif what in self.case.get("unanswered", ()):
+                self.answer.wait()
 
         def __call__(self, environ, start_response):
             length = int(environ.get("CONTENT_LENGTH") or 0)
@@ -100,11 +115,14 @@ _CHILD = textwrap.dedent(
                 return 201, {"id": key}
             key = path.split("/")[3]
             if method == "PUT":
+                self.hold("release")
                 self.live.pop(key, None)
                 return 200, {}
             self.edits += 1
             if self.edits == 3:
                 self.hold("third edit")
+                if key not in self.live:
+                    return 404, {"detail": "released while this edit was held"}
             status, detail = self.case.get("answers", {}).get(str(self.edits), (200, None))
             if status != 200:
                 return status, {"detail": detail}
@@ -122,6 +140,11 @@ _CHILD = textwrap.dedent(
         server.start()
         user_class = getattr(locustfile, case["user"])
         user_class.ROUND_PAUSE_SECONDS = 0
+        # Short only where the wait must run out; elsewhere no slow host may reach it.
+        unanswered = case.get("unanswered", ())
+        locustfile.STOP_WAIT_SECONDS = 0.5 if unanswered else 60
+        errors.clear()
+        stop_ended = None
         user_class.host = f"http://127.0.0.1:{server.server_port}"
         env = Environment(user_classes=[user_class])
         env.create_local_runner()
@@ -134,8 +157,15 @@ _CHILD = textwrap.dedent(
             with gevent.Timeout(5, False):
                 while not (user.stopping or task.dead):
                     gevent.sleep(0)
-            stub.answer.set()
-            stop.join()
+            if not unanswered:
+                stub.answer.set()
+            stop.join(spec["stop_ends_within"])
+            stop_ended = stop.ready()
+            if unanswered and "release" not in unanswered:
+                # The release may still be on its way on a slow host.
+                with gevent.Timeout(30, False):
+                    while ("/api/reservations/[id]/release", "PUT") not in env.stats.entries:
+                        gevent.sleep(0.01)
         else:
             task.join()
         results[case["id"]] = {
@@ -143,12 +173,16 @@ _CHILD = textwrap.dedent(
             "booked": stub.booked,
             "pool": getattr(user, "_pool", None),
             "edits": stub.edits,
+            "fixed_count": user_class.fixed_count,
+            "stop_ended": stop_ended,
+            "errors": list(errors),
             "raised": type(task.exception).__name__ if task.exception else None,
             "rows": {
                 f"{e.method} {e.name}": [e.num_requests, e.num_failures]
                 for e in env.stats.entries.values()
             },
         }
+        stub.answer.set()
         server.stop()
     print(json.dumps(results))
     """
@@ -179,6 +213,10 @@ _ODD_LIST = [
 ]
 
 _EDITOR = {"user": "ReservationEditor", "task": "book_edit_and_release", "devices": _LIST}
+_UNANSWERED = {
+    "unanswered-edit": ["third edit"],
+    "unanswered-edit-and-release": ["third edit", "release"],
+}
 _CASES = [
     {"id": "whole", **_EDITOR},
     # Edits 1, 3, 5, 7 change the devices; 2, 4, 6, 8 the end time.
@@ -216,12 +254,21 @@ _CASES = [
         }
         for task in ("create_and_release", "create_and_release_several")
     ),
+    *(
+        {"id": key, **_EDITOR, "stop_during": "third edit", "unanswered": requests}
+        for key, requests in _UNANSWERED.items()
+    ),
 ]
 
 
 @pytest.fixture(scope="module")
 def results(tmp_path_factory):
-    spec = {"load_dir": str(LOCUSTFILE.parent), "locustfile": str(LOCUSTFILE), "cases": _CASES}
+    spec = {
+        "load_dir": str(LOCUSTFILE.parent),
+        "locustfile": str(LOCUSTFILE),
+        "stop_ends_within": STOP_ENDS_WITHIN,
+        "cases": _CASES,
+    }
     result = subprocess.run(
         [sys.executable, "-c", _CHILD],
         input=json.dumps(spec),
@@ -235,7 +282,10 @@ def results(tmp_path_factory):
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
-@pytest.mark.parametrize("case", [c["id"] for c in _CASES if c["id"] != "too-few-devices"])
+_NO_RELEASE = ("too-few-devices", "unanswered-edit-and-release")
+
+
+@pytest.mark.parametrize("case", [c["id"] for c in _CASES if c["id"] not in _NO_RELEASE])
 def test_every_way_out_of_a_booking_task_releases_what_it_booked(results, case):
     assert len(results[case]["booked"]) == 1
     assert results[case]["live"] == []
@@ -272,6 +322,29 @@ def test_a_stopped_edit_task_ends_after_the_round_it_is_in(results):
     stopped = results["stopped-in-an-edit"]
     assert stopped["edits"] == 4
     assert results["stopped-in-the-create"]["edits"] == 0
+
+
+@pytest.mark.parametrize("case", _UNANSWERED)
+def test_a_stop_ends_and_logs_an_error_when_a_request_is_never_answered(results, case):
+    assert results[case]["stop_ended"] is True
+    assert [e.split(" did not end")[0] for e in results[case]["errors"]] == [
+        "book_edit_and_release"
+    ]
+    assert results[case]["edits"] == 3
+
+
+def test_a_release_that_is_never_answered_leaves_the_booking(results):
+    """What the stop cannot do: the booking then ends by itself after its window."""
+    assert results["unanswered-edit-and-release"]["live"] == ["r0"]
+
+
+def test_only_an_unanswered_request_is_logged_as_an_error(results):
+    assert {case for case in results if results[case]["errors"]} == set(_UNANSWERED)
+
+
+def test_the_editor_is_always_exactly_one_user(results):
+    """Its steady number of edits rests on it (tests/load/p95_budgets.py)."""
+    assert results["whole"]["fixed_count"] == 1
 
 
 def test_the_editor_books_free_exclusive_physical_devices_past_the_first_hundred(results):

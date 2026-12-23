@@ -29,7 +29,7 @@ Exercises the reservation flow as an admin.
   - `read_a_year_of_utilization` (weight 1): `GET /api/reservations/reports/utilization` over the last 365 days, whose activity section is one ledger read for the window (issue #1946; row `/api/reservations/reports/utilization [year]`, unbudgeted)
   - `create_and_release` (weight 1): `POST /api/reservations/` then `PUT /api/reservations/{id}/release`
   - `create_and_release_several` (weight 1): the same with three devices (row `/api/reservations/ [create several]`)
-- A task that books finishes when locust stops the user in the middle of it (`finish_when_stopped`), so its reservation is released.
+- A task that books finishes when locust stops the user in the middle of it (`finish_when_stopped`), so its reservation is released. When a request gets no answer, the task is cut off 10 seconds after the stop (`STOP_WAIT_SECONDS`) with an error in the log and has 10 more to release, so the run still ends, and a booking whose release cannot be sent in that time ends by itself after its window.
 - Think time: 1 to 3 seconds between tasks.
 
 ### `ReservationEditor` (exactly one user)
@@ -37,9 +37,9 @@ Exercises the reservation flow as an admin.
 Edits reservations as an admin (issue #2230): without it no request of the run changed one.
 
 - `on_start`: signs in and reads 500 devices once. It books from the free, exclusive, physical ones past the first hundred, since `ReservationUser` books from the list's first page; with fewer than four of those it takes them from the whole list. It never takes a `DeviceConfigUser`'s device, whose `on_stop` cancels a reservation that holds it.
-- Task: books three devices (row `/api/reservations/ [create several]`), makes four rounds of edits with 0.4 seconds after each, and releases the booking. A round is one swap of a device for another (`PATCH /api/reservations/{id}`, row `/api/reservations/[id] [edit devices]`), one move of the end time by a minute (row `/api/reservations/[id] [edit end time]`), and one `GET /api/reservations/`, the list the page reads again after a save. Every swap does the same work: the checks, the device locks, the commit, one hold and one release in inventory, and the fork's prune.
+- Task: books three devices (row `/api/reservations/ [create several]`), makes four rounds of edits with 0.4 seconds after each, and releases the booking. A round is one swap of a device for another (`PATCH /api/reservations/{id}`, row `/api/reservations/[id] [edit devices]`), one move of the end time by a minute (row `/api/reservations/[id] [edit end time]`), and one `GET /api/reservations/`, the list the page reads again after a save. Every swap does the same work: the checks, the device locks, the commit, one hold and one release in inventory, and a prune call to cabling, which finds no fork because the booking has no topology.
 - An edit must answer 200 with the reservation as edited. A refusal because another user holds the device is no failure and is recorded as `/api/reservations/[id] [edit refused]`, apart from the edits, since a refusal is quicker than an edit and would pull their p95 down. The route answers it in two ways: 409 `Time conflict: devices ...` for a booking in the window, and 400 `The following devices are not available: ...` for a device that is held now (RES-PATCH-9). Any other answer, another 409 or 400 included, is a recorded failure and the run exits 1.
-- It releases the booking on every way out: after an exception, and when locust stops the user in the middle, where it ends after the round it is in. A killed locust process cannot; such a booking ends by itself, 5 to 9 minutes after its create. `tests/unit/test_load_reservation_edits.py` runs each way out on real locust objects against a stub.
+- It releases the booking on every way out: after an exception, and when locust stops the user in the middle, where it ends after the round it is in. A killed locust process cannot, nor can a task whose release gets no answer in time (`finish_when_stopped`, above); such a booking ends by itself, 5 to 9 minutes after its create. `tests/unit/test_load_reservation_edits.py` runs each way out on real locust objects against a stub.
 - It is one user on one loop, not a task of `ReservationUser`, so that the number of edits is about the same in every run: 52 to 60 of each kind in the one-minute runs of issue #2230, where 21 are needed ("p95 latency budgets").
 - Think time: 1 to 2 seconds.
 
@@ -103,7 +103,7 @@ an admin.
 Simulates a user polling and tuning notifications.
 
 - Tasks:
-  - `unread_count` (weight 5): `GET /api/notifications/notifications/unread-count`
+  - `unread_count` (weight 8): `GET /api/notifications/notifications/unread-count`
   - `list_notifications` (weight 3): `GET /api/notifications/notifications`
   - `update_preferences` (weight 1): updates the user's notification preferences
 
@@ -342,8 +342,9 @@ What the rule does not do:
 - One run of 1 to 20 requests takes a row out for good, a budgeted one too, since a
   stored run counts for good. The refresh prints `LOST ITS BUDGET` with the first such
   run and its count; nothing fails. So a budgeted row needs a count well above 21, not
-  just above it: the weights of `list_topologies`, `get_device_detail`, and `batch_check`
-  carry their rows, and `ReservationEditor`'s list reads carry `GET /api/reservations/`.
+  just above it: the weights of `list_topologies`, `get_device_detail`, `batch_check`, and
+  `unread_count` carry their rows, and `ReservationEditor`'s list reads carry
+  `GET /api/reservations/`.
 - A row with no budget yet that stops being recorded fails no run. The unit tests see it
   when the locustfile no longer sends it.
 - A nightly counts only once a refresh has stored it: until then a new row is reported as

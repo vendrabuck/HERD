@@ -150,6 +150,10 @@ def _login_limited(resp) -> int | None:
     return wait
 
 
+# How long a stopped task may take to finish, and then to release after it is cut off.
+STOP_WAIT_SECONDS = 10
+
+
 def finish_when_stopped(body):
     """Let a task that books something end by itself when locust stops its user.
 
@@ -157,8 +161,11 @@ def finish_when_stopped(body):
     between a create and its release, or while the create's answer is on its way, would
     leave the reservation booked. This runs the task body in a greenlet of its own, which
     the stop does not reach: `stopping` is set, the body runs to its end (a long one
-    looks at `stopping` and ends early), and only then does the user stop. What it does
-    not cover: a killed locust process, and a create whose 201 never arrived."""
+    looks at `stopping` and ends early), and only then does the user stop. A body still
+    running STOP_WAIT_SECONDS after the stop, because a request got no answer, is logged
+    as an error and cut off, so that it cannot hold the run open, and has as long again
+    for the release its `finally` sends. What it does not cover: a killed locust process,
+    a create whose 201 never arrived, and a release that gets no answer in that time."""
 
     @functools.wraps(body)
     def run(self):
@@ -167,7 +174,15 @@ def finish_when_stopped(body):
             work.get()
         except gevent.GreenletExit:
             self.stopping = True
-            work.join()
+            work.join(timeout=STOP_WAIT_SECONDS)
+            if not work.ready():
+                logger.error(
+                    "%s did not end %s s after locust stopped it: a request got no answer, and "
+                    "what it booked may still be booked",
+                    body.__name__,
+                    STOP_WAIT_SECONDS,
+                )
+                work.kill(timeout=STOP_WAIT_SECONDS)
             raise
 
     return run
@@ -462,8 +477,8 @@ class ReservationEditor(HerdUser):
     task (`finish_when_stopped`). A round is two edits and one list read:
 
     - `[edit devices]` swaps one device for another, so every such edit does the same
-      work: the checks, the locks, the commit, one hold, one release in inventory, and
-      the fork's prune;
+      work: the checks, the locks, the commit, one hold, one release in inventory, and a
+      prune call to cabling, which finds no fork because the booking has no topology;
     - `[edit end time]` moves the end one minute later;
     - the reservations list, which the page reads again after a save.
 
@@ -859,7 +874,7 @@ class NotificationUser(HerdUser):
         if self._original_full_name:
             self._auth_patch("/api/auth/me/profile", json={"full_name": self._original_full_name})
 
-    @task(5)
+    @task(8)
     def unread_count(self):
         self._auth_get("/api/notifications/notifications/unread-count")
 
