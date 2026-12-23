@@ -103,6 +103,7 @@ from app.services.reservation_service import (
     TopologyRoutingIntentInvalid,
     WindowConflict,
     _cabling_fork_call,
+    _end_read_transaction,
     _execution_wiring_call,
     _is_uuid_text,
     _lazy_create_reservation_fork,
@@ -1539,6 +1540,8 @@ async def get_reservation_fork(
             # membership fix): fail closed if it cannot be read off the already-
             # loaded reservation (it always can; the property is a plain in-memory
             # association proxy over an eager-loaded relationship, never an HTTP call).
+            # The create stores its outcome in a session of its own (issue #2013).
+            await _end_read_transaction(db)
             await _lazy_create_reservation_fork(
                 reservation_id,
                 reservation.topology_id,
