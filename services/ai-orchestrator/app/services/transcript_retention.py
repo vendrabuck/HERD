@@ -30,6 +30,7 @@ import uuid
 
 import httpx
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 
@@ -74,17 +75,17 @@ async def reservation_keeps_transcript(reservation_id: uuid.UUID) -> bool:
     if resp.status_code != 200:
         return _lookup_failed(reservation_id, "status", status_code=resp.status_code)
     try:
-        body = resp.json()
-    except ValueError:
-        return _lookup_failed(reservation_id, "malformed")
-    if not isinstance(body, dict):
-        return _lookup_failed(reservation_id, "malformed")
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable as exc:
+        return _lookup_failed(reservation_id, "malformed", body_reason=exc.reason)
     status = body.get("status")
+    if not isinstance(status, str):
+        return _lookup_failed(reservation_id, "malformed", body_reason=WRONG_FIELD)
     if status in LIVE_STATUSES:
         return True
     if status in TERMINAL_STATUSES:
         pending = body.get("purpose_classification_pending")
         if not isinstance(pending, bool):
-            return _lookup_failed(reservation_id, "malformed")
+            return _lookup_failed(reservation_id, "malformed", body_reason=WRONG_FIELD)
         return pending
     return _lookup_failed(reservation_id, "unknown_status")

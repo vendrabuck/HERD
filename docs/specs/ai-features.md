@@ -487,8 +487,8 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_a_device_booked_over_the_whole_window_is_not_counted_and_not_drawn`, `test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_device`, `test_bookings_that_only_touch_the_window_leave_the_device_free`, `test_the_status_now_decides_what_may_be_offered`, `test_the_start_now_line_is_the_grace_plus_the_review_margin`, `test_no_commit_within_the_margin_finds_an_offered_window_inside_the_grace`, `test_the_issues_sequence_no_longer_offers_the_reserved_device`, `test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices`, `test_every_request_carries_the_callers_jwt_and_the_window_as_utc`, `test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, `test_a_windowed_block_says_what_available_means_and_keeps_each_line`, `test_each_availability_request_carries_the_15_second_timeout`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_with_a_window_counts_and_resolves_only_devices_free_for_it`, `test_generate_offers_a_reserved_device_only_past_the_review_margin`, `test_generate_with_a_window_whose_devices_are_all_booked_is_409_without_a_model_call`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_generate_route_with_a_window_still_gets_a_proposal_from_the_mock`); `infra/ai-mock/tests/test_ai_mock_scripts.py` (`test_topology_reads_a_summary_written_for_a_window`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_inventory_list_is_inventory_unavailable`)
 - **AI-GEN-19.** Every `POST /availability` of AI-GEN-18 and AI-RESOLVE-16 fails closed:
   a transport error, a timeout, any non-2xx but a 400 or a 422 (a 401, 403, 404, 409, or
-  429 included), a body that is not JSON, or a body that does not name every asked
-  device exactly once, and no other, with a string `device_id` and a boolean `free`,
+  429 included), a body that is not JSON, is nested too deep to parse, or is not an object
+  (issue #2249), or a body that does not name every asked device exactly once, and no other, with a string `device_id` and a boolean `free`,
   answers 503 `Could not check device availability for the requested window; no topology
   was generated. Retry the request.`, with no upstream text. A 400 or a 422 says the
   request itself is wrong, which a retry cannot mend, so it answers 422 `Reservations
@@ -504,7 +504,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   deadline (AI-GEN-21, AI-RESOLVE-17) answers the inventory 503 instead, whichever
   request was in flight. \
   Enforced in: `services/ai-orchestrator/app/services/availability_client.py` (`free_device_ids`, `_free_ids_from`, `AvailabilityUnavailableError`, `AvailabilityWindowRefusedError`, `REQUEST_REFUSED_STATUSES`); `services/ai-orchestrator/app/services/generator.py` (`AVAILABILITY_UNAVAILABLE_DETAIL`, `AVAILABILITY_WINDOW_REFUSED_DETAIL`, `_resolve_devices`); `services/ai-orchestrator/app/routes/generate.py` (`_window_inventory_provider`) \
-  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_every_unusable_availability_read_fails_closed`, `test_a_refusal_of_the_request_itself_is_its_own_error`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`, `test_an_inventory_failure_with_a_window_is_still_inventory_unavailable`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_availability_failure_on_the_summary_is_503_before_any_model_call`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`, `test_generate_availability_refusing_the_request_is_422_not_retry`, `test_generate_availability_refusing_the_request_while_resolving_is_422`)
+  Pinned by: `services/ai-orchestrator/tests/test_inventory_client_window.py` (`test_every_unusable_availability_read_fails_closed`, `test_a_refusal_of_the_request_itself_is_its_own_error`, `test_a_failure_in_a_later_chunk_fails_the_whole_read`, `test_an_inventory_failure_with_a_window_is_still_inventory_unavailable`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_availability_failure_on_the_summary_is_503_before_any_model_call`, `test_generate_availability_failure_while_resolving_is_503_and_not_repaired`, `test_generate_availability_refusing_the_request_is_422_not_retry`, `test_generate_availability_refusing_the_request_while_resolving_is_422`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_an_unusable_availability_is_no_answer`, `test_generate_answers_the_availability_503`)
 - **AI-GEN-20.** The response carries `window`: `{start_time, end_time}`, the request's
   two UTC instants, or null without a window, files attached or not. The generator sets
   it after the proposal validates. A model answer's own `window` and `file_summaries`
@@ -1020,11 +1020,14 @@ the pure search in `services/ai-orchestrator/app/services/resolver.py`, and cabl
   Enforced in: `services/ai-orchestrator/app/services/resolver.py` (`candidate_pairs`, `pair_key`) \
   Pinned by: `services/ai-orchestrator/tests/test_resolver.py` (`test_candidate_pairs_are_deduplicated_and_order_independent`)
 - **AI-RESOLVE-6.** The pathfind call fails closed: a transport error, a non-200, a
-  non-JSON body, or a body without a `results` list stops generation with 503
+  body that is not JSON, is nested too deep to parse, or is not an object, or a body whose
+  `results` does not answer the pairs asked, one object a pair in the order asked
+  (TOPO-PATH-7), each naming its pair, with a boolean `reachable` and an `error` that is
+  text or null (issue #2249), stops generation with 503
   `Could not verify cabling paths; no topology was generated. Retry the request.`;
-  reachability is never assumed. \
-  Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_pathfind_batch`, `CablingUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`CABLING_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`)
+  reachability is never assumed, and a result left out is never read as "not reachable". \
+  Enforced in: `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_pathfind_batch`, `_chunk_results`, `CablingUnavailableError`); `services/ai-orchestrator/app/services/generator.py` (`CABLING_UNAVAILABLE_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_pathfind_is_unavailable`, `test_pathfind_batch_fails_closed_when_cabling_cannot_answer`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_the_paths_are_answered_in_the_order_asked`, `test_an_unusable_batch_of_paths_is_no_answer`, `test_generate_answers_the_cabling_503`)
 - **AI-RESOLVE-7.** Pairs are sent in chunks of 200 per request with the caller's JWT and a
   20 second timeout. The chunks of one batch share one deadline, `PATHFIND_DEADLINE_SECONDS`
   (60; issue #2016). A proposal has no maximum number of roles, so at t seconds a chunk
@@ -1370,12 +1373,15 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   either. A conversation whose seed was stored before issue #2178 keeps the seed it has. \
   Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`_SEED_RESERVATION_FIELDS`, `_SEED_RENDERED_FIELDS`, `_SEED_DEVICE_FIELDS`, `_name_topology`, `_seed_line_text`, `render_seed_block`, `TOPOLOGY_NAME_TIMEOUT_SECONDS`, `UNNAMED_TOPOLOGY_DESCRIPTION`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`); `services/ai-orchestrator/app/services/cabling_client.py` (`fetch_topology_name`); `services/ai-orchestrator/app/services/conversation_repo.py` (`create`, `set_seed_with_question`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_context.py` (`test_seed_gather_returns_thin_bundle`, `test_seed_gather_skips_missing_devices`, `test_render_seed_emits_xml_blocks_without_topology`); `services/ai-orchestrator/tests/test_seed_topology_name.py` (`test_the_seed_names_the_topology_with_the_callers_own_token`, `test_the_topologys_id_is_matched_in_any_spelling`, `test_the_topology_is_read_beside_the_devices`, `test_a_reservation_without_a_topology_reads_and_says_nothing`, `test_a_failed_name_read_never_fails_the_seed`, `test_a_topology_id_that_is_not_a_uuid_costs_only_the_name`, `test_an_answer_that_does_not_name_the_topology_is_words`, `test_a_hanging_name_read_ends_at_its_own_bound`, `test_the_seeds_topology_keys_are_never_the_reservations_own`, `test_the_prompt_says_how_the_seed_writes_a_names_angle_brackets`, `test_a_topology_name_cannot_leave_its_line_or_its_block`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_seed_script_reads_the_topologys_name`); `tests/integration/test_ai_assistant_run_names.py` (`test_the_assistant_names_a_wiring_runs_switch_driver_and_the_topology`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_create_persists_seed_as_first_user_message`, `test_set_seed_with_question_wraps_question_in_first_message`)
-- **AI-CONV-3.** A transport error, any other non-2xx, or a body that is not JSON from
+- **AI-CONV-3.** A transport error, any other non-2xx, or a body that cannot be used from
   reservations or inventory during the seed read answers 503
   `Could not read the reservation or its devices; retry the request.`, with no upstream
-  text. \
-  Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`_get_json`, `ContextUpstreamUnavailableError`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`get_reservation_seed_dep`, `RESERVATION_CONTEXT_UNAVAILABLE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_context.py` (`test_seed_gather_reservations_non_2xx_is_upstream_unavailable`, `test_seed_gather_transport_error_is_upstream_unavailable`, `test_seed_gather_device_5xx_is_upstream_unavailable`, `test_seed_gather_non_json_reservation_body_is_upstream_unavailable`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_seed_dep_maps_upstream_unavailable_to_503`)
+  text. A body cannot be used when it is not JSON, is nested too deep to parse, or is not
+  an object that carries the id asked about, and, for the reservation, a list of UUIDs
+  under `device_ids` (issue #2249). Only a 404 says that a record is not there: `null` or
+  an empty object never does. \
+  Enforced in: `services/ai-orchestrator/app/services/reservation_context.py` (`_get_record`, `_fetch_reservation`, `_fetch_device`, `ContextUpstreamUnavailableError`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`get_reservation_seed_dep`, `RESERVATION_CONTEXT_UNAVAILABLE_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_context.py` (`test_seed_gather_reservations_non_2xx_is_upstream_unavailable`, `test_seed_gather_transport_error_is_upstream_unavailable`, `test_seed_gather_device_5xx_is_upstream_unavailable`, `test_seed_gather_non_json_reservation_body_is_upstream_unavailable`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_seed_dep_maps_upstream_unavailable_to_503`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_only_a_404_says_a_record_is_not_there`, `test_an_unusable_seed_record_is_unavailable_never_not_found`, `test_the_first_turn_answers_the_seeds_503`)
 - **AI-CONV-4.** A turn with a `conversation_id` requires a conversation created by this
   caller for this reservation id; anything else, including another user's conversation,
   answers 404 `Conversation not found`. \
@@ -1419,12 +1425,14 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   in `reservations.md`), so the end pass can read the transcript
   (AI-PURPOSE-6). It asks reservations `GET /internal/{id}` with the internal token once
   per reservation per cycle, 8 at a time, after its read transaction ends, and fails
-  closed: a transport error, a missing token, a non-200 other than 404, a malformed body,
-  or an unknown status keeps the conversation and logs
-  `conversation_retention_lookup_failed`; a 404 releases it. With either flag off no
+  closed: a transport error, a missing token, a non-200 other than 404, a malformed body
+  (not JSON, nested too deep to parse, not an object, a `status` that is not text, or a
+  pending flag that is not a boolean; issue #2249), or an unknown status keeps the
+  conversation and logs `conversation_retention_lookup_failed`; a 404 releases it. One
+  reservation's answer never stops the cycle for the others. With either flag off no
   lookup is made and AI-CONV-9 applies unchanged (issue #1039). \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/services/transcript_retention.py` (`reservation_keeps_transcript`, `transcripts_owed_to_classifier`) \
-  Pinned by: `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_live_reservation_keeps_its_transcript`, `test_a_terminal_reservation_awaiting_classification_keeps_its_transcript`, `test_a_terminal_reservation_already_classified_releases_its_transcript`, `test_an_unknown_reservation_releases_its_transcript`, `test_an_unclear_answer_keeps_the_transcript`, `test_an_unreachable_reservations_service_keeps_the_transcript`, `test_a_missing_internal_token_keeps_the_transcript`, `test_the_sweep_keeps_only_what_the_classifier_still_owes`, `test_the_sweep_asks_once_per_reservation`, `test_without_a_transcript_reader_the_plain_ttl_applies_with_no_lookup`, `test_a_failed_lookup_is_logged_by_reason_and_status`, `test_the_sweep_releases_a_transcript_whose_classification_hit_the_attempt_cap`)
+  Pinned by: `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_live_reservation_keeps_its_transcript`, `test_a_terminal_reservation_awaiting_classification_keeps_its_transcript`, `test_a_terminal_reservation_already_classified_releases_its_transcript`, `test_an_unknown_reservation_releases_its_transcript`, `test_an_unclear_answer_keeps_the_transcript`, `test_an_unreachable_reservations_service_keeps_the_transcript`, `test_a_missing_internal_token_keeps_the_transcript`, `test_the_sweep_keeps_only_what_the_classifier_still_owes`, `test_the_sweep_asks_once_per_reservation`, `test_without_a_transcript_reader_the_plain_ttl_applies_with_no_lookup`, `test_a_failed_lookup_is_logged_by_reason_and_status`, `test_the_sweep_releases_a_transcript_whose_classification_hit_the_attempt_cap`); `services/ai-orchestrator/tests/test_single_peer_reads.py` (`test_one_unusable_answer_keeps_its_conversation_and_no_other`)
 - **AI-CONV-10.** `ASSISTANT_CONVERSATION_TTL_HOURS` of 0 or less is refused at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`_validate_assistant_conversation_ttl_hours`) \
   Pinned by: `services/ai-orchestrator/tests/test_config.py` (`test_zero_or_negative_ttl_hours_rejected`)
@@ -1532,9 +1540,12 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `_summarise_args`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_response_propagates_tool_error_in_summary`); `services/ai-orchestrator/tests/test_tools.py` (`test_dispatch_records_duration_and_args_summary`)
 - **AI-TURN-3.** `pending_apply` is built from the most recent `scheduled_apply` side effect
-  of the turn and is null when there is none; a created config version never sets it. \
+  of the turn and is null when there is none; a created config version never sets it. It is
+  null too when that side effect has no job id, because inventory's answer could not be
+  read (AI-WRITE-5): the dialog polls the job by its id, and an earlier job of the turn
+  never stands in for the last one. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_pending_apply_from_side_effects`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_persist_turn_surfaces_pending_apply_from_side_effect`, `test_persist_turn_no_side_effect_returns_none`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_persist_turn_surfaces_pending_apply_from_side_effect`, `test_persist_turn_no_side_effect_returns_none`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_the_dialog_names_the_most_recent_job_or_none`, `test_a_job_whose_answer_is_read_still_opens_the_dialog`)
 - **AI-TURN-4.** `ASSISTANT_OVERALL_DEADLINE_S` bounds the model-and-tool loop only;
   saving a finished turn runs outside it, at most once. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `reservation_assistant_stream`) \
@@ -1636,13 +1647,13 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `<argument> is not a device of this reservation` and no call reaches inventory, cabling,
   or execution. The device list is reservations `GET /{id}` read with the caller's JWT
   once per turn, on the first call that carries a device argument; it fails closed: a
-  non-200 answer, a transport error, or a body without a list of UUIDs under `device_ids`
-  refuses every device-scoped call with `the reservation's device list could not be read`,
+  non-200 answer, a transport error, or a body that is not JSON, is nested too deep to
+  parse, or has no list of UUIDs written as text under `device_ids` refuses every device-scoped call with `the reservation's device list could not be read`,
   and a failed read is retried on the next call rather than cached. A malformed id is
   refused by AI-TOOL-10 before the read; a call with no device argument (for example
   `list_executions_for_reservation` with no filter) reads nothing (issue #1054). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `_enforce_device_scope`, `_fetch_reservation_devices`, `DEVICE_ID_ARGUMENTS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_device_scope.py` (`test_every_device_id_property_is_scoped`, `test_a_device_outside_the_reservation_is_refused_before_any_downstream_call`, `test_a_device_of_the_reservation_reaches_the_handler`, `test_find_path_refuses_when_only_the_target_is_outside`, `test_the_device_list_is_read_with_the_callers_jwt_once_per_turn`, `test_an_unreadable_device_list_fails_closed`, `test_a_failed_device_list_read_is_retried_on_the_next_call`, `test_list_executions_without_a_device_filter_reads_no_device_list`, `test_a_refusal_is_logged_by_tool_and_argument_only`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools_device_scope.py` (`test_every_device_id_property_is_scoped`, `test_a_device_outside_the_reservation_is_refused_before_any_downstream_call`, `test_a_device_of_the_reservation_reaches_the_handler`, `test_find_path_refuses_when_only_the_target_is_outside`, `test_the_device_list_is_read_with_the_callers_jwt_once_per_turn`, `test_an_unreadable_device_list_fails_closed`, `test_a_failed_device_list_read_is_retried_on_the_next_call`, `test_list_executions_without_a_device_filter_reads_no_device_list`, `test_a_refusal_is_logged_by_tool_and_argument_only`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_unreadable_device_list_refuses_the_call`, `test_a_device_id_sent_as_a_number_is_no_device_of_the_reservation`)
 - **AI-TOOL-3.** A tool result is serialized to JSON and cut at
   `ASSISTANT_TOOL_RESULT_CHAR_CAP` characters with a `... [truncated: N chars omitted]`
   marker. \
@@ -1656,9 +1667,13 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   template does not define is kept unless it equals a password field's key in another
   case (`herd_common.field_masking.any_case_match`: the same key under `str.upper` or
   under `str.casefold`, the comparison inventory and execution use). A row with no template id has every key dropped, on any template type; when the
-  template cannot be read, `field_data` is emptied entirely. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`)
+  template cannot be read, `field_data` is emptied entirely. A template cannot be read
+  when its request fails, or when its answer does not say which fields it defines:
+  `sections` must be a list of at least one object (INV-TPL-4), each with a list of
+  `fields`, each an object with a non-empty text `key` (`_sections_usable`, issue #2249).
+  `field_data` that is not an object is emptied too. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_strip_password_fields`, `_template_fields`, `_sections_usable`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_strips_password_field_data`, `test_get_device_closed_by_default_when_template_unfetchable`, `test_get_device_ports_strips_passwords_using_port_template_cache`); `services/ai-orchestrator/tests/test_tools_untyped_field_keys.py` (`test_each_tool_drops_every_key_the_rule_names_and_keeps_typed_fields`, `test_against_main_each_tool_only_drops_more_and_keeps_typed_fields`, `test_a_row_with_no_template_id_has_every_key_dropped`, `test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_dropped`, `test_a_field_whose_type_is_missing_or_unknown_is_dropped_like_a_password`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_template_that_cannot_be_read_empties_field_data`, `test_a_row_that_cannot_be_checked_has_its_field_data_emptied`)
 - **AI-TOOL-5.** `get_device_current_config` answers the configuration version last
   applied to the device: the version inventory's current-config pointer names, which
   only a successful real apply moves (`device-configuration.md`, CFG-VER-17), never the
@@ -1672,7 +1687,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   fixed `NOT_APPLIED_NOTE` (`No configuration version has been applied to this device
   for real, so HERD does not know what configuration it runs. Any saved versions
   (saved_versions counts them) are drafts, not the device's configuration.`), and reads
-  no version. A listing that is not an object, that has no pointer, whose pointer is
+  no version. A listing that is not JSON, is nested too deep to parse, is not an object, that has no pointer, whose pointer is
   neither null nor a UUID, or whose `total` is not a whole number of 0 or more beside a
   null pointer is the tool error `inventory did not say which configuration version was
   last applied to the device`, never read as the newest version. Otherwise it reads the version the
@@ -1687,22 +1702,25 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   always the newest saved one, and that a failed apply or a change made outside HERD
   can leave the device running something else. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_get_device_current_config`, `_config_version_result`, `_is_uuid_text`, `NOT_APPLIED_NOTE`, `CURRENT_VERSION_UNKNOWN_ERROR`, `CURRENT_VERSION_GONE_ERROR`, `TOOL_DEFINITIONS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_answers_the_applied_version_not_the_newest`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_never_offers_a_saved_version_as_applied`, `test_get_device_current_config_refuses_a_listing_that_does_not_say`, `test_get_device_current_config_pointer_to_a_version_that_is_gone`, `test_get_device_current_config_device_the_user_cannot_see`, `test_get_device_current_config_inventory_unreachable`, `test_get_device_current_config_description_matches_the_behavior`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_current_config_two_hop_returns_payload`, `test_get_device_current_config_answers_the_applied_version_not_the_newest`, `test_get_device_current_config_no_versions_returns_has_config_false`, `test_get_device_current_config_never_offers_a_saved_version_as_applied`, `test_get_device_current_config_refuses_a_listing_that_does_not_say`, `test_get_device_current_config_pointer_to_a_version_that_is_gone`, `test_get_device_current_config_device_the_user_cannot_see`, `test_get_device_current_config_inventory_unreachable`, `test_get_device_current_config_description_matches_the_behavior`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_unreadable_listing_does_not_say_what_was_applied`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_keyed_nested_and_multiline_values`, `test_current_config_masks_every_field_of_the_version_not_only_config`, `test_current_config_without_credentials_is_returned_whole_and_marked_false`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`)
 - **AI-TOOL-6.** `list_device_config_history` takes `limit` 1 to 50, default 10, and
   answers `{items, current_config_version_id, redacted}`: inventory's listing items,
   newest first, each masked as AI-TOOL-12 says, and the id of the version the device
   runs (CFG-VER-17, issue #2070), relayed when inventory answers it as null or a UUID
   and left out otherwise, never turned into a null. Inventory's listing carries version
   metadata only (no payload, no diff); an item that ever carries more is masked whole
-  the same way. A listing whose items are not a list is a tool error. \
+  the same way. A listing that is not an object holding a list under `items` cannot be
+  read (AI-TOOL-18); a missing list is never an empty history. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_device_config_history`, `_is_uuid_text`, `_mask_items`, `_mark_masked`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_device_config_history_passes_limit`, `test_list_device_config_history_rejects_bad_limit`, `test_list_device_config_history_relays_only_a_pointer_it_can_read`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_history_masks_every_item`, `test_history_without_credentials_is_returned_whole_and_marked_false`, `test_history_refuses_a_listing_of_an_unexpected_shape`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_device_config_history_passes_limit`, `test_list_device_config_history_rejects_bad_limit`, `test_list_device_config_history_relays_only_a_pointer_it_can_read`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_history_masks_every_item`, `test_history_without_credentials_is_returned_whole_and_marked_false`, `test_history_refuses_a_listing_of_an_unexpected_shape`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
 - **AI-TOOL-7.** `get_device_config_schema` answers the driver's published schema
   (`source: driver`) through inventory's config-schema proxy when there is one, else the
   connection type's registry schema (`registry`), else `schema: null` (`none`); any proxy
-  failure falls back to the registry, and answers are cached per turn. \
+  failure, a body that cannot be used included, falls back to the registry, and answers
+  are cached per turn. A null `template_id` or `connection_type` is an answer (`none`); a
+  missing or mistyped one cannot be read (AI-TOOL-18, issue #2249). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_get_device_config_schema`, `_fetch_published_schema_for_driver`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_config_schema_returns_driver_published_schema`, `test_get_device_config_schema_falls_back_to_registry_when_source_not_driver`, `test_get_device_config_schema_falls_back_to_registry_when_proxy_errors`, `test_get_device_config_schema_null_schema_for_unregistered_connection_type`, `test_get_device_config_schema_caches_per_dispatcher`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_get_device_config_schema_returns_driver_published_schema`, `test_get_device_config_schema_falls_back_to_registry_when_source_not_driver`, `test_get_device_config_schema_falls_back_to_registry_when_proxy_errors`, `test_get_device_config_schema_null_schema_for_unregistered_connection_type`, `test_get_device_config_schema_caches_per_dispatcher`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_unreadable_published_schema_is_the_built_in_one`, `test_a_driver_id_that_is_no_uuid_asks_for_no_schema`, `test_a_template_with_no_driver_is_an_answer`, `test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
 - **AI-TOOL-8.** `list_executions_for_reservation` always queries execution `GET /runs`
   for the route's reservation id, which the model cannot supply; it accepts `device_id`,
   `status`, and `limit` 1 to 100 (default 20), and maps a 403 to a plain tool error.
@@ -1713,13 +1731,16 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   device's echo), masked as a structure by the mask's JSON-in-a-string rule and
   written back as JSON text, or line by line when it is not JSON or is over 256 KiB.
   The masked rows are then named as AI-TOOL-17 says.
-  An answer without a list under `items` is a tool error. \
+  An answer that is not an object holding a list under `items` cannot be read
+  (AI-TOOL-18). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_executions_for_reservation`, `_mask_record`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_executions_schema_has_no_reservation_id_property`, `test_list_executions_injects_reservation_id_ignoring_model_input`, `test_list_executions_forwards_device_id_and_status_filters`, `test_list_executions_translates_403_to_friendly_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_masks_arguments_output_and_error`, `test_run_output_that_is_not_json_is_masked_line_by_line`, `test_run_list_without_credentials_is_returned_whole_and_marked_false`, `test_run_list_refuses_an_answer_of_an_unexpected_shape`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_executions_schema_has_no_reservation_id_property`, `test_list_executions_injects_reservation_id_ignoring_model_input`, `test_list_executions_forwards_device_id_and_status_filters`, `test_list_executions_translates_403_to_friendly_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_masks_arguments_output_and_error`, `test_run_output_that_is_not_json_is_masked_line_by_line`, `test_run_list_without_credentials_is_returned_whole_and_marked_false`, `test_run_list_refuses_an_answer_of_an_unexpected_shape`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
 - **AI-TOOL-9.** `find_path` calls cabling `POST /pathfind` and maps a 404 to a tool
-  error; each hop of the answer is named as AI-TOOL-16 says. \
+  error; each hop of the answer is named as AI-TOOL-16 says. An answer without a boolean
+  `reachable`, a whole-number `hop_count`, and `paths` as a list of lists of objects
+  cannot be read (AI-TOOL-18, issue #2249). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_find_path`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_find_path_posts_both_uuids`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_find_path_posts_both_uuids`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
 - **AI-TOOL-10.** A device or version argument that is missing or not a UUID is refused as
   a tool error before any HTTP call. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_require_uuid`) \
@@ -1741,7 +1762,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   every one the stored record or upstream envelope carried is removed and the tool
   writes its own, every time, FIRST in the result, so the char cap of AI-TOOL-3 never
   cuts them off (`_with_markers`). Masking fails closed, the way AI-TOOL-4 empties `field_data`: a version detail
-  whose `config` is not an object, that is not JSON, or whose masking raises is answered
+  whose `config` is not an object, that is not JSON or is nested too deep to parse, or whose
+  masking raises is answered
   with its masked metadata (the listing's item for the same version when the detail is
   not an object), no
   `config`, `config_withheld: true`, and `CONFIG_WITHHELD_NOTE`, or with the version id
@@ -1750,7 +1772,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `ITEMS_WITHHELD_NOTE`. Nothing is ever passed through unmasked. The other tools relay
   no stored configuration; section 13 lists what each sends and the mask's limits. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_mask_record`, `_mask_items`, `_mark_masked`, `_with_markers`, `_MARKER_KEYS`, `_config_version_result`, `_withheld_version_result`, `REDACTED_NOTE`, `CONFIG_WITHHELD_NOTE`, `ITEMS_WITHHELD_NOTE`); `services/common/herd_common/config_redaction.py` (`redact_config`, `redact_command_text`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_the_shapes_the_review_found_leaking`, `test_run_output_holding_escaped_text_is_masked`, `test_current_config_marker_cannot_be_overwritten_by_the_stored_record`, `test_current_config_markers_are_always_the_tools_own`, `test_run_list_envelope_cannot_set_a_marker`, `test_withheld_version_markers_replace_the_stored_ones`, `test_current_config_withholds_a_payload_that_is_not_an_object`, `test_current_config_withholds_a_detail_that_is_not_an_object`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`, `test_current_config_withholds_when_masking_the_payload_fails`, `test_current_config_keeps_only_the_id_when_nothing_can_be_masked`, `test_history_leaves_out_an_item_it_cannot_mask`, `test_history_leaves_out_an_item_whose_masking_fails`, `test_run_list_leaves_out_a_row_it_cannot_mask`, `test_run_list_leaves_out_a_row_whose_masking_fails`); `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_no_stored_credential_reaches_the_provider_or_the_stored_conversation`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_current_config_masks_every_in_repo_driver_shape`, `test_current_config_masks_the_shapes_the_review_found_leaking`, `test_run_output_holding_escaped_text_is_masked`, `test_current_config_marker_cannot_be_overwritten_by_the_stored_record`, `test_current_config_markers_are_always_the_tools_own`, `test_run_list_envelope_cannot_set_a_marker`, `test_withheld_version_markers_replace_the_stored_ones`, `test_current_config_withholds_a_payload_that_is_not_an_object`, `test_current_config_withholds_a_detail_that_is_not_an_object`, `test_withheld_detail_never_takes_the_metadata_of_another_listed_version`, `test_current_config_withholds_when_masking_the_payload_fails`, `test_current_config_keeps_only_the_id_when_nothing_can_be_masked`, `test_history_leaves_out_an_item_it_cannot_mask`, `test_history_leaves_out_an_item_whose_masking_fails`, `test_run_list_leaves_out_a_row_it_cannot_mask`, `test_run_list_leaves_out_a_row_whose_masking_fails`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_unreadable_version_is_the_withheld_result`); `services/ai-orchestrator/tests/test_assistant_credential_masking_route.py` (`test_no_stored_credential_reaches_the_provider_or_the_stored_conversation`)
 - **AI-TOOL-13.** A conversation's stored tool results are masked again each time the
   conversation is loaded for a provider call, so a conversation stored before
   AI-TOOL-12 never resends an unmasked configuration or run output (issue #1464). Each
@@ -1859,8 +1881,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   helper's own refusal (a `ValueError`, which the ids find_path sends never draw) is
   logged once as `ai_tool_path_names_unavailable` with the error's class, status, and
   fixed reason only, and the call answers the path with every hop described in words,
-  not an error; an id is never written where a name goes. A pathfind answer whose
-  `paths` is not a list of lists is answered as cabling sent it, with no read. A name
+  not an error; an id is never written where a name goes. A name
   is data inside the tool result, which the system prompt tells the model to treat as
   untrusted data, as it does the seed. The tool's description tells the model to call
   each hop by `device_name` or `device_description`, not by `device_id` unless the
@@ -1930,6 +1951,19 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   land inside a row. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_executions_for_reservation`, `_name_run_rows`, `_read_device_names`, `_read_names_by_id`, `_named_run`, `_run_user`, `_on_hypervisor`, `_usable_name`, `_log_name_lookup_failure`, `_RUN_NAME_KEYS`, `_HERD_RUN_USERS`, `RUN_NAMES_TIMEOUT_SECONDS`, `HYPERVISOR_DESCRIPTION`, `UNNAMED_DRIVER_DESCRIPTION`, `OTHER_USER_DESCRIPTION`, `OTHER_ADMIN_DESCRIPTION`, `TOOL_DEFINITIONS`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `reservation_assistant_stream`); `services/ai-orchestrator/app/services/ai_client.py` (`RESERVATION_ASSISTANT_TOOL_SYSTEM_PROMPT`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_run_names.py` (`test_each_run_is_named_for_exactly_the_callers_reach`, `test_a_run_keeps_every_field_and_each_name_follows_its_id`, `test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_no_runs_read_no_names`, `test_a_failed_name_read_costs_its_own_names_only`, `test_one_failed_driver_read_leaves_the_other_drivers_named`, `test_a_record_that_is_not_the_callers_to_read_is_no_failure`, `test_the_name_reads_together_are_bounded_and_keep_what_had_answered`, `test_a_runs_user_is_the_asker_or_words`, `test_who_retried_a_run_is_the_asker_or_an_administrator`, `test_an_id_is_matched_in_any_spelling_a_uuid_has`, `test_an_asker_whose_token_carries_no_name_is_described`, `test_a_record_without_a_usable_name_of_its_own_names_nothing`, `test_the_tools_own_name_keys_replace_any_execution_sent`, `test_a_name_is_data_inside_the_result_and_never_a_field_of_its_own`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, `test_the_tool_description_asks_for_names_not_ids`); `services/ai-orchestrator/tests/test_assistant_run_names_route.py` (`test_the_askers_own_run_is_named_from_their_token`); `services/ai-orchestrator/tests/test_tools_path_names.py` (`test_every_assistant_prompt_asks_for_names_and_an_id_only_when_asked`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_the_runs_script_names_each_run_as_the_caller_may_read_it`); `tests/integration/test_ai_assistant_run_names.py` (`test_the_assistant_names_a_wiring_runs_switch_driver_and_the_topology`)
+- **AI-TOOL-18.** Every body a tool reads from another HERD service goes through
+  `herd_common.upstream_body.read_json_body` with the top-level type its route answers, and
+  the reading function checks the fields it uses (issue #2249). A body that cannot be used
+  is never read as an empty list, an empty record, or "not found". Unless a rule above
+  names another outcome (AI-TOOL-4, AI-TOOL-5, AI-TOOL-7, AI-TOOL-11, AI-TOOL-12, AI-TOOL-16,
+  AI-TOOL-17) or the tool is a write (AI-WRITE-2, AI-WRITE-5, AI-WRITE-6), the call is a tool
+  error in one fixed sentence that names the tool and the reader's fixed reason:
+  `<tool> could not read what another HERD service answered (<reason>); what was asked is
+  not known, so never report it as empty, missing, or not found`. The device a tool asks
+  for by id must carry that id, and a device's ports are a list of objects. The log lines
+  carry the reason, never the body or a decoder's text. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `UNREADABLE_ANSWER_ERROR`, `_fetch_device`, `_tool_get_device_ports`, `_log_tool_failure`, `_log_unread_answer`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_every_tool_works_on_the_answers_the_services_send`, `test_the_table_names_every_tool`, `test_a_read_that_cannot_be_used_is_one_fixed_sentence`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_read_that_cannot_be_used_reaches_the_model_as_fixed_text`); `tests/unit/test_upstream_json_reads.py` (`test_a_peers_json_is_read_only_through_the_shared_helper`)
 - **AI-WRITE-1.** `propose_config_change` and `schedule_config_apply` are offered only when
   `AI_WRITE_TOOLS_ENABLED` is set, and a call to either while it is off is refused at
   dispatch (`write tools are disabled`) even if the model names it; read tools are
@@ -1937,18 +1971,20 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`get_active_tool_definitions`, `dispatch`, `WRITE_TOOL_NAMES`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_get_active_tool_definitions_flag_off_omits_write_tools`, `test_get_active_tool_definitions_flag_on_includes_write_tools`, `test_propose_config_change_blocked_when_flag_off`, `test_schedule_config_apply_blocked_when_flag_off`, `test_read_only_tool_dispatches_when_flag_off`)
 - **AI-WRITE-2.** `propose_config_change` refuses a payload containing any of the
-  template's password field keys at any depth, and refuses outright when the template
-  cannot be read; otherwise it creates a config version through inventory with the
+  template's password field keys at any depth, and refuses, with no write request, when it
+  cannot read the template it checks the fields against (AI-TOOL-4 says when; the device's
+  answer must name it) with `could not load device template; refusing to write`, or when the
+  device has none with `the device has no template to check the payload against; refusing to
+  write`; otherwise it creates a config version through inventory with the
   description cut to 500 characters. A 422 comes back as a soft
-  `{validation: errors, detail}` result and a 403 as a tool error; success records a
-  `config_version_created` side effect. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_flatten_password_keys_present`) \
-  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`)
+  `{validation: errors, detail}` result, its `detail` as AI-WRITE-6 says, and a 403 as a
+  tool error; success records a `config_version_created` side effect. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_password_keys_of_device`, `_sections_usable`, `_flatten_password_keys_present`) \
+  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
 - **AI-WRITE-3.** `schedule_config_apply` always schedules a dry run, whatever the
   arguments say, `delay_seconds` (5 to 600, default 30) from now and tagged with the
-  route's reservation id; a 403, 409, or 422 becomes a tool error carrying the detail (a
-  structured detail's `message`), and only success records a `scheduled_apply` side
-  effect. Confirming a dry run into a real apply is a separate non-AI route
+  route's reservation id; a 403, 409, or 422 becomes a tool error carrying the refusal's
+  words (AI-WRITE-6), and only success records a `scheduled_apply` side effect. Confirming a dry run into a real apply is a separate non-AI route
   (`device-configuration.md`). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_schedule_config_apply`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_schedule_config_apply_defaults_dry_run_true`, `test_schedule_config_apply_ignores_attacker_supplied_dry_run_false`, `test_schedule_config_apply_delay_seconds_clamped_to_range`, `test_schedule_config_apply_records_side_effect`, `test_schedule_config_apply_422_from_inventory_bubbles_up`, `test_schedule_config_apply_no_side_effect_on_failure`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_schedule_config_apply_409_structured_detail_surfaces_message`)
@@ -1963,6 +1999,33 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   inline image becomes, `[inline image omitted]`, is refused the same way (AI-TOOL-15). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_holds_marker`, `REDACTED_MARKER_REFUSAL`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_propose_config_change_refuses_a_payload_holding_the_redacted_marker`)
+- **AI-WRITE-5.** A write inventory answered with a 2xx is done, whatever its body
+  (issue #2249). When that body cannot be used (not JSON, nested too deep to parse, not an
+  object, or without the fields the tool returns: a version's UUID `id` and `version_number`
+  of 1 or more; a job's UUID `id`, boolean `dry_run`, ISO 8601 `scheduled_for`, and text
+  `status`), the answer is taken for none of its fields, and the call is still a success:
+  `is_error` false, no `error` in `tool_calls`, and the side effect of AI-WRITE-2 or
+  AI-WRITE-3 recorded, so AI-TURN-6 keeps the turn. The result carries null for what only the
+  answer held (`version_id` and `version_number`; `job_id` and `status`), `dry_run` and
+  `scheduled_for` as they were asked for, `answer_unreadable` with the reader's fixed reason,
+  and a fixed `note` (`VERSION_STORED_UNREAD_NOTE`, `DRY_RUN_SCHEDULED_UNREAD_NOTE`) that
+  says the write is done, tells the model not to repeat it, and says where on the device's
+  page the person finds it. A job whose id is not known leaves `pending_apply` null
+  (AI-TURN-3). When the tool cannot know whether inventory took the write (a transport error
+  after the request may have been sent, or a 5xx other than a 503, which inventory answers
+  before it writes), the call is a tool error that says exactly that
+  (`WRITE_OUTCOME_UNKNOWN_ERROR`), and no side effect is recorded. A request that was never
+  sent, a 503, and a 4xx are plain failures. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_tool_schedule_config_apply`, `_post_write`, `_write_outcome_unknown`, `WRITE_SUBJECTS`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_the_note_says_the_write_is_done_and_not_to_repeat_it`, `test_every_write_tool_has_its_outcome_words_and_its_cases`, `test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_write_that_landed_is_never_told_as_failed`, `test_a_turn_that_fails_after_an_unread_write_is_kept`)
+- **AI-WRITE-6.** The text of a refusal a write tool relays is inventory's words for a
+  person, by one rule for both tools (`_refusal_text`, issue #2249): a `detail` that is
+  text; the `message` of a structured `detail`; the paths and messages of a validation list
+  as `<path>: <message>`, joined by `; `, never the input it quotes. Any other body is
+  `inventory refused this (HTTP <status>) and its reason could not be read (<reason>)`,
+  never text of the body. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_refusal_text`, `_validation_entry_text`, `REFUSAL_UNREADABLE_TEXT`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_refusal_is_relayed_in_the_words_written_for_a_person`, `test_a_refusal_that_cannot_be_read_is_fixed_words_and_the_status`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_propose_config_change_422_non_json_body_is_fixed_words`, `test_schedule_config_apply_403_non_json_body_is_fixed_words`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,
 which admits a device `manage` grant or an active reservation of the device through
@@ -2428,8 +2491,9 @@ log extras is `operations-and-observability.md`.
   (<ExceptionClass>); ...`, an upload's PDF or archive parse error
   names the class, and a failed tool call's result (which reaches the model and
   `tool_calls[].error`) is `upstream service answered HTTP <status>`,
-  `upstream service unreachable (<ExceptionClass>)`, or `tool failed (<ExceptionClass>)`,
-  logged as `ai_tool_call_failed` with the tool, class, and status only. \
+  `upstream service unreachable (<ExceptionClass>)`, the fixed sentence of AI-TOOL-18, or
+  `tool failed (<ExceptionClass>)`, logged as `ai_tool_call_failed` with the tool, class,
+  status, and the fixed reason of a body that cannot be used only. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_inventory_provider`); `services/ai-orchestrator/app/services/committer.py` (`_fetch_device_ports`, `_validate_topology_wireable`, `_apply_configs`, `commit_proposal`); `services/ai-orchestrator/app/services/extractor.py` (`_extract_pdf`, `_extract_tgz`); `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `_http_error_message`, `_log_tool_failure`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_dispatcher_handles_httpx_failure`, `test_dispatcher_http_status_error_carries_no_url`, `test_dispatcher_unexpected_exception_carries_only_the_class`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_validate_5xx_fails_closed_with_503`, `test_commit_validate_transport_failure_fails_closed_with_503`, `test_commit_aborts_with_503_when_ports_fetch_hits_5xx`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_commit_unexpected_error_rolls_back_and_wraps_502`); `services/ai-orchestrator/tests/test_extractor.py` (`test_extract_pdf_raises_for_garbage`, `test_extract_tgz_invalid_archive_raises`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_503_when_inventory_summary_fails`)
 
@@ -2825,7 +2889,8 @@ Successes that report a failure inside: an assistant turn whose later step faile
 write landed answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
 failed answers 200 with `failed` entries in `config_results`, and one whose push got no
 answer or was not reached by the deadline with `unknown` or `skipped` entries carrying an
-`error` (AI-COMMIT-16, AI-COMMIT-20); a tool refusal
+`error` (AI-COMMIT-16, AI-COMMIT-20); a write tool whose 2xx could not be read is a
+successful call with `answer_unreadable` (AI-WRITE-5); a tool refusal
 is an `is_error` tool result, not an HTTP error (AI-TOOL-2).
 
 ## 10. Interactions with other services
@@ -2918,7 +2983,7 @@ availability chunk (200) and timeout (15 s).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | None | No locust task calls an AI route or uploads an archive. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
@@ -3025,8 +3090,8 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
   credential in a field the template types as something other than `password` is sent;
   `get_device_config_schema` sends the driver's published schema or the registry's
   (driver-authored text); `find_path` sends cabling's path (device and port names);
-  `propose_config_change` echoes only the new version's id and number, or inventory's
-  422 refusal, which quotes no configuration value (CFG-SCHEMA-13); `schedule_config_apply`
+  `propose_config_change` echoes only the new version's id and number, or the words of
+  inventory's 422 refusal, which quote no configuration value (CFG-SCHEMA-13, AI-WRITE-6); `schedule_config_apply`
   echoes the job's id, mode, time, and status; the documentation tools send
   operator-approved pages; the seed sends reservation, topology, and device names, statuses, and
   the purpose text (AI-CONV-2). Generation sends template names, vendors, models, and

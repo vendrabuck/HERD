@@ -30,8 +30,8 @@ RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE_A = uuid.UUID("33333333-3333-3333-3333-333333333333")
 DEVICE_B = uuid.UUID("44444444-4444-4444-4444-444444444444")
 VERSION_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
-TEMPLATE_ID = "tpl-fw"
-PORT_TEMPLATE_ID = "tpl-port"
+TEMPLATE_ID = "70000000-0000-4000-8000-000000000001"
+PORT_TEMPLATE_ID = "70000000-0000-4000-8000-000000000002"
 TOKEN = "test-token"
 CAP = 8000
 
@@ -105,7 +105,7 @@ def _inventory(request: httpx.Request) -> httpx.Response:
     if path.endswith(f"/templates/{PORT_TEMPLATE_ID}"):
         return httpx.Response(200, json=_template(PORT_TEMPLATE_ID, ["speed_mbps"]))
     if path.endswith("/ports"):
-        return httpx.Response(200, json={"items": [_port(n) for n in range(3)], "total": 3})
+        return httpx.Response(200, json=[_port(n) for n in range(3)])
     if path.endswith(f"/devices/{DEVICE_A}"):
         return httpx.Response(200, json=_device(DEVICE_A))
     return httpx.Response(404, json={"detail": f"unmocked {request.method} {path}"})

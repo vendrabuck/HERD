@@ -257,10 +257,8 @@ async def test_a_hop_whose_id_is_not_a_uuid_is_not_asked_about():
     [
         {"reachable": False, "hop_count": 0, "paths": []},
         {"reachable": True, "hop_count": 1, "paths": [[]]},
-        {"reachable": True, "paths": "not a list"},
-        {"reachable": True, "paths": ["not a path"]},
     ],
-    ids=["unreachable", "empty-path", "paths-not-a-list", "a-path-not-a-list"],
+    ids=["unreachable", "empty-path"],
 )
 async def test_nothing_to_name_reads_nothing_and_answers_as_cabling_sent(pathfind):
     world = PathWorld(pathfind_body=pathfind)

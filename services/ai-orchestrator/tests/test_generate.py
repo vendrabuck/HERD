@@ -2311,7 +2311,9 @@ async def test_pathfind_batch_chunks_at_200_with_the_callers_jwt(monkeypatch):
         pairs = _json.loads(request.content)["pairs"]
         sizes.append(len(pairs))
         auth.append(request.headers["Authorization"])
-        return httpx.Response(200, json={"results": [{"reachable": True} for _ in pairs]})
+        return httpx.Response(
+            200, json={"results": [{**pair, "reachable": True} for pair in pairs]}
+        )
 
     real_client = httpx.AsyncClient
 
@@ -2375,8 +2377,8 @@ def _pathfind_no_results(request):
     [
         (_pathfind_connect_error, "pathfind request failed"),
         (_pathfind_503, "pathfind returned HTTP 503"),
-        (_pathfind_non_json, "pathfind returned a non-JSON body"),
-        (_pathfind_no_results, "pathfind returned no results list"),
+        (_pathfind_non_json, "pathfind returned an unusable body"),
+        (_pathfind_no_results, "pathfind returned an unusable body"),
     ],
     ids=["transport-error", "non-200", "non-json-body", "missing-results-list"],
 )
@@ -3371,7 +3373,9 @@ def _slow_pathfind(delay: float, asked: list[int]):
         pairs = json.loads(request.content)["pairs"]
         asked.append(len(pairs))
         await asyncio.sleep(delay)
-        return httpx.Response(200, json={"results": [{"reachable": True} for _ in pairs]})
+        return httpx.Response(
+            200, json={"results": [{**pair, "reachable": True} for pair in pairs]}
+        )
 
     return handler
 

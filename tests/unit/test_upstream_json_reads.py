@@ -25,9 +25,9 @@ Pure AST, no imports of the scanned code: the scan reads every `*.py` file under
 
 An import anywhere in the file binds the name for the whole file, a function-local
 one included, and so does an assignment. Reservations, execution, and inventory must have
-no finding, and `herd_common` one: the reader's own `resp.json(...)`. Six files of
-ai-orchestrator are not moved yet: `AI_ORCHESTRATOR_NOT_MOVED` names each with the most
-findings it may have, so a new bare read fails in every file of that service, a listed
+no finding, and `herd_common` one: the reader's own `resp.json(...)`. One file of
+ai-orchestrator is not moved yet: `AI_ORCHESTRATOR_NOT_MOVED` names it with the most
+findings it may have, so a new bare read fails in every file of that service, the listed
 one included, while a file that moves some of its reads passes with the old number (lower
 it then).
 
@@ -84,12 +84,7 @@ THE_READER = {"services/common/herd_common/upstream_body.py": 1}
 # The files of ai-orchestrator that still read a peer's body with a bare `.json()`, and
 # the most findings each may have. Lower a number, or drop the file, when it moves.
 AI_ORCHESTRATOR_NOT_MOVED = {
-    "services/ai-orchestrator/app/services/availability_client.py": 1,
-    "services/ai-orchestrator/app/services/cabling_client.py": 1,
     "services/ai-orchestrator/app/services/committer.py": 9,
-    "services/ai-orchestrator/app/services/reservation_context.py": 1,
-    "services/ai-orchestrator/app/services/tools.py": 15,
-    "services/ai-orchestrator/app/services/transcript_retention.py": 1,
 }
 
 
