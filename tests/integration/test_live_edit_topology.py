@@ -317,3 +317,41 @@ async def test_patch_device_set_rejected_when_topology_edge_unreachable(
         await delete_topology_checked(admin_client, topology_id)
         if connection_id:
             await admin_client.delete(f"/cabling/connections/{connection_id}")
+
+
+async def test_patch_device_set_is_judged_by_the_forks_lines_not_the_topologys(
+    admin_client, fresh_devices
+):
+    """RES-PATCH-8 (issue #2240): the topology's only line lost its cable, and the
+    reservation's fork no longer draws that line, so adding a device is accepted."""
+    devices = await fresh_devices(3)
+    a_id, b_id, c_id = devices[0]["id"], devices[1]["id"], devices[2]["id"]
+
+    connection_id: str | None = await _create_connection(admin_client, a_id, b_id)
+    topology_id = await _create_topology(admin_client)
+    reservation_id: str | None = None
+    try:
+        drawn = _canvas_with_edge(a_id, b_id)
+        (await _set_canvas(admin_client, topology_id, drawn)).raise_for_status()
+        reservation_id = await _create_reservation(admin_client, [a_id, b_id], topology_id)
+
+        del_resp = await admin_client.delete(f"/cabling/connections/{connection_id}")
+        assert del_resp.status_code == 204
+        connection_id = None
+        save = await admin_client.post(
+            f"/reservations/{reservation_id}/fork/save",
+            json={"canvas_data": {**drawn, "edges": []}},
+        )
+        assert save.status_code == 200, save.text
+
+        resp = await admin_client.patch(
+            f"/reservations/{reservation_id}", json={"device_ids": [a_id, b_id, c_id]}
+        )
+        assert resp.status_code == 200, resp.text
+        assert sorted(resp.json()["device_ids"]) == sorted([a_id, b_id, c_id])
+    finally:
+        if reservation_id:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        await delete_topology_checked(admin_client, topology_id)
+        if connection_id:
+            await admin_client.delete(f"/cabling/connections/{connection_id}")

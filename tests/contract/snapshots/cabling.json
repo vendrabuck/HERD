@@ -81,6 +81,10 @@
       "/internal/forks/{reservation_id}/save"
     ],
     [
+      "POST",
+      "/internal/forks/{reservation_id}/validate"
+    ],
+    [
       "GET",
       "/internal/forks/{reservation_id}/versions/{version_id}"
     ],
@@ -474,7 +478,8 @@
         "reservation_id": "string",
         "status": "string",
         "updated_at": "string",
-        "versions": "array"
+        "versions": "array",
+        "wires_keyed_by_line": "boolean"
       },
       "required": [
         "connections",
@@ -483,7 +488,8 @@
         "reservation_id",
         "status",
         "updated_at",
-        "versions"
+        "versions",
+        "wires_keyed_by_line"
       ],
       "type": "object"
     },
@@ -587,6 +593,15 @@
         "released",
         "unchanged_count",
         "version_number"
+      ],
+      "type": "object"
+    },
+    "ForkValidateRequest": {
+      "properties": {
+        "member_device_ids": "array"
+      },
+      "required": [
+        "member_device_ids"
       ],
       "type": "object"
     },

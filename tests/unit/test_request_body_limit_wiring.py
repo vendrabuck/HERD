@@ -313,6 +313,9 @@ UNBOUNDED_AT_THE_DEFAULT = {
     ("cabling", "POST", "/internal/forks/{reservation_id}/prune-devices"): (
         "reservations' bounded call: at most 250 device ids (10 KB)"
     ),
+    ("cabling", "POST", "/internal/forks/{reservation_id}/validate"): (
+        "reservations' bounded call: at most 250 member device ids (10 KB)"
+    ),
     ("cabling", "POST", "/templates/{template_id}/instantiate"): (
         "a name and one device id per role of the template: about 80 bytes a role, so"
         " about 150 KB for the 1,800 devices the canvas allowance holds"
@@ -707,6 +710,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         "services/reservations/app/services/reservation_service.py",
         "_prune_removed_devices_from_fork",
         '_cabling_fork_call POST f"/internal/forks/{reservation_id}/prune-devices"',
+    ): ("bounded", (10000, "at most 250 device ids")),
+    (
+        "services/reservations/app/services/reservation_service.py",
+        "_validate_fork_connectivity",
+        '_cabling_fork_call POST f"/internal/forks/{reservation_id}/validate"',
     ): ("bounded", (10000, "at most 250 device ids")),
     (
         "services/reservations/app/services/reservation_service.py",

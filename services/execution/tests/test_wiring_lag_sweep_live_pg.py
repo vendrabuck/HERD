@@ -360,7 +360,7 @@ async def test_a_consumer_pass_inside_the_sweeps_pass_waits_and_then_applies_on_
         )
         assert [d for d, a in calls if a == "disconnect_ports"] == [lab.sw_b]
         assert [d for d, a in calls if a == "connect_ports"] == [lab.sw_c], (
-            "the consumer's carried build finds the sweep's row and drives nothing again"
+            "the consumer's pass finds the sweep's row and drives nothing again"
         )
         assert await _rows(sessions, [lab.res, foreign.res], own=False) == before_foreign
     finally:
@@ -468,7 +468,7 @@ async def test_another_replicas_consumer_pass_waits_for_the_sweeps_pass_and_keep
     """The reviewer's race 1, staged: replica A's sweep reconciles version 2 from the
     intent it read (kept only). While its protected-port read is in flight, replica B's
     consumer gets a fresh save, version 3, which builds e3 on switch C. B waits for the
-    pass lock A holds, so A's pass ends first (e2 released, stamped 2) and B's carried
+    pass lock A holds, so A's pass ends first (e2 released, stamped 2) and B's
     build lands on top: e3 stays live and the stamp is 3. Without the lock, B finished
     first and A's stale intent released e3 while the stamp read 3, so no later tick saw
     a lag. A holds the lock on a connection that is idle, not in a transaction."""
@@ -737,7 +737,7 @@ def _gated_driver_stack(calls, switch, action, inside, release):
 
 
 async def test_a_pass_whose_lock_backend_is_terminated_before_l1_drives_nothing(sessions):
-    """Replica A's carried pass of version 2 (release e2) reads its fork; while it waits
+    """Replica A's pass of version 2 (release e2) reads its fork; while it waits
     there, its lock backend is terminated. Replica B's heal of version 3 (cabling now
     keeps e2 and adds e3) enters at once, applies alone, and stamps 3. A then finds its
     lock gone at the L1 check: it drives nothing, enters no later layer, stamps nothing,

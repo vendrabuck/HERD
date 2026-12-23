@@ -302,7 +302,9 @@ def _sweep_cabling(status_code: int | None):
     elif status_code == 200:
         mock = AsyncMock(return_value=_resp(200, _converged_body()))
     else:
-        mock = AsyncMock(return_value=_resp(status_code, {"detail": "x"}))
+        # A 404 is cabling's own "no fork", the only one that can converge.
+        detail = "Fork not found" if status_code == 404 else "x"
+        mock = AsyncMock(return_value=_resp(status_code, {"detail": detail}))
     return patch("app.services.reservation_service._cabling_fork_call", new=mock)
 
 

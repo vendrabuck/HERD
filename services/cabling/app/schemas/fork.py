@@ -149,6 +149,10 @@ class ForkDetailResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     connections: list[ForkConnectionResponse]
+    # Always true: each connection's `edge_key` is the key of the line it serves now
+    # (TOPO-FORK-27, issue #2283). Execution pairs a line's hops by it, and applies nothing
+    # from an answer that does not say so, which is one of a cabling from before that rule.
+    wires_keyed_by_line: bool
     versions: list[ForkVersionSummary]
     # ADR 0014 phase 1 (issue #34): the fork's resolved Layer 3 routing intent,
     # sorted by (device_id, route_key). Additive; reservations' user-facing
@@ -249,6 +253,16 @@ class ForkSaveResponse(BaseModel):
     # Additive, defaulted to empty; the save still answers 200 (the no-fallback rule
     # of issue #531 stands), and this list is how the caller learns what was dropped.
     constrained_edges_skipped: list[SkippedConstrainedEdgeResponse] = []
+
+
+class ForkValidateRequest(BaseModel):
+    """Body for POST /internal/forks/{reservation_id}/validate (issue #2240).
+
+    ``member_device_ids`` is the device set the reservation would hold after the edit
+    being judged. Required, as on create and save. Reservations is the only caller.
+    """
+
+    member_device_ids: UUIDStrList
 
 
 class ForkPruneRequest(BaseModel):
