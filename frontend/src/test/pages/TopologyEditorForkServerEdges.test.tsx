@@ -341,7 +341,7 @@ describe("TopologyEditorPage fork server edge verdicts (issue #1066)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     await waitFor(() => expect(screen.getByText(/Previewing version 1/)).toBeInTheDocument());
     await waitFor(() =>
-      expect(useTopologyStore.getState().nodes.every((n) => n.data?.isProposal === true)).toBe(
+      expect(useTopologyStore.getState().nodes.every((n) => n.data?.isPreview === true)).toBe(
         true,
       ),
     );

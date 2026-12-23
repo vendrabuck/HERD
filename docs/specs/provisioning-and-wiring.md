@@ -216,8 +216,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   settled (WIRE-LEDGER-16), and the allocation is kept until then (WIRE-VLAN-4). A
   pending join that never carried one, one with a pinned reason included, is parked the
   same way, and its removal is driven or settled too. When the port's join on the other
-  allocation landed, that removal is driven after it, so the one-access-VLAN limit of
-  section 13 applies to it as well. A pending join on a `RELEASED`
+  allocation landed, that removal is driven after it, so it relies on the driver
+  contract of WIRE-L2-3, and the limit of section 13 for a driver that ignores the
+  contract applies to it as well. A pending join on a `RELEASED`
   allocation, on the nil placeholder, or on an allocation that no longer exists is still
   moved onto the writer's allocation: it carries no owed removal, since an allocation is
   not released while a `FAILED` row names it (WIRE-VLAN-4), but for a row an earlier
@@ -491,9 +492,12 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   VLAN per port (classic IOS) a newer add replaces the old number, and `no switchport
   access vlan <N>` resets the port's access VLAN to the default; whether such a device
   ignores or rejects a removal naming a number the port is not in is not verified
-  here. The seeded drivers in `seedtools/drivers.py` are record-only stubs that send
-  IOS-like command strings (their add sends `switchport mode tagged`, not a real IOS
-  mode), a model of neither device. So an ordinary L2 release row (a failed leave, a
+  here. A driver for one must not depend on that: the contract of WIRE-L2-3 has it
+  leave a port in another number alone. HERD cannot tell a driver that ignores the
+  contract, so the rule below does not assume it. The seeded drivers in
+  `seedtools/drivers.py` are record-only stubs that send IOS-like command strings
+  (their add sends `switchport mode tagged`, not a real IOS mode), a model of neither
+  device. So an ordinary L2 release row (a failed leave, a
   parked stale or teardown build, or a pending join parked when its port joined on
   another allocation, WIRE-LEDGER-3) keeps the rule above, whatever number the holder is
   in: on a one-access-VLAN device the holder's add already took the port out of the
@@ -503,16 +507,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   number (`port_holds_number_live`): a failed leave keeps its row when the port joins
   again, and the join usually takes the same number (WIRE-VLAN-2), which a removal
   would take out of the port. This reservation's ACTIVE membership in another number
-  does not settle it, and the removal is driven, which on a one-access-VLAN device may
-  reset the port's access VLAN under that membership (section 13). A row parked for an add known
+  does not settle it, and the removal is driven, which on a one-access-VLAN device
+  whose driver ignores the contract may reset the port's access VLAN under that
+  membership (section 13). A row parked for an add known
   to have landed on the row's own number after it could no longer be recorded `ACTIVE`
   (`FROZEN_JOIN_PENDING_REMOVAL`, WIRE-LEDGER-4, and `JOIN_UNDO_PENDING_REMOVAL`,
   WIRE-VLAN-4) is settled that way only when an ACTIVE membership on that (switch,
   port), of any reservation, sits on an ACTIVE allocation holding the row's own number
   (`port_holds_number_live`); a holder in another number does not settle it, and the
-  removal of the row's number is driven (#1413), which on a one-access-VLAN device may
-  strip that holder. Both failure writers keep these two reasons on a failed removal
-  whose reason is retryable (by key and by row id), so the rule holds across retries;
+  removal of the row's number is driven (#1413), which on a one-access-VLAN device
+  whose driver ignores the contract may strip that holder. Both failure writers keep
+  these two reasons on a failed removal whose reason is retryable (by key and by row id), so the rule holds across retries;
   one WARNING line with the action `l2_landed_add_removal_failed` and no error text
   says the removal failed. A failure with a pinned non-retryable reason (a deleted
   switch, a broken driver package) replaces the reason as on any row, so the tick
@@ -1690,9 +1695,12 @@ goes, the port leaves it.
 - **WIRE-L2-3.** Per switch: one `login`, `remove_from_vlan` (`port`, `vlan_id`) for each
   removal still believed live, `add_to_vlan` (`port`, `vlan_id`, `tag` `tagged`) for each
   addition not already ACTIVE, then one `logout`. A member is believed live when its row
-  is ACTIVE or FAILED intended `RELEASED`. \
+  is ACTIVE or FAILED intended `RELEASED`. Every `remove_from_vlan` HERD drives relies on
+  the driver contract that it touches only the VLAN it names
+  ([DRIVERS.md](../DRIVERS.md), "A removal touches only the VLAN it names", #2202); HERD
+  does not check a driver against it (section 13). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_l2_memberships`, `_apply_one_vlan_action`); `services/execution/app/services/l2_membership_service.py` (`membership_needs_remove`, `is_membership_active`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call`, `test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call`); `services/execution/tests/test_l2_membership_service.py` (`test_membership_needs_remove_true_for_failed_release`, `test_membership_needs_remove_false_for_failed_build`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call`, `test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call`); `services/execution/tests/test_l2_membership_service.py` (`test_membership_needs_remove_true_for_failed_release`, `test_membership_needs_remove_false_for_failed_build`); `tests/unit/test_layer2_driver_contract.py` (`test_srl_l2_removal_touches_only_the_vlan_it_names`)
 - **WIRE-L2-4.** A removal drives the VLAN number of the allocation its row points at,
   ACTIVE or already released. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_vlan_ids_for`) \
@@ -3756,8 +3764,9 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     removal and either the two numbers are equal (a re-allocation of the same
     reservation usually takes the same number, since its preferred VLAN is derived
     from its id, WIRE-VLAN-2),
-    or the device keeps one access VLAN per port, where `no switchport access vlan <N1>`
-    may reset the port's access VLAN: the row then names a membership the device no
+    or the device keeps one access VLAN per port and its driver ignores the contract of
+    WIRE-L2-3, so that `no switchport access vlan <N1>` may reset the port's access VLAN:
+    the row then names a membership the device no
     longer has, and nothing drives an `ACTIVE` row again. Before #1413 such a row was
     released, which is wrong in the other orders.
   - On the retry path the owed removal is written by row id (WIRE-LEDGER-8): when the
@@ -3782,22 +3791,40 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     the pass's allocation releases are not driven; the event is redelivered as for any
     other exception in it, and the retry tick logs the L2 batch as failed with its rows
     left as they are.
-  - The two device models of WIRE-LEDGER-16. An ordinary release row (a failed leave,
+  - The two device models of WIRE-LEDGER-16, and an uploaded driver that ignores the
+    contract of WIRE-L2-3. Since #2202 the driver contract requires that
+    `remove_from_vlan` touch only the VLAN it names, whichever model the switch follows
+    ([DRIVERS.md](../DRIVERS.md), "A removal touches only the VLAN it names"). In this
+    repository `drivers/srl_l2` is pinned to it through the shared checks of
+    `drivers/layer2_contract.py`, in `tests/unit/test_layer2_driver_contract.py`
+    (`test_srl_l2_removal_touches_only_the_vlan_it_names`) against an in-memory switch
+    and in `tests/nos_lab/test_srl_l2_driver_live.py`
+    (`test_a_removal_touches_only_the_vlan_it_names`) on the lab node; the two seeded
+    stubs contact no device, and only their recorded text is pinned to the safe shape
+    (`test_a_seeded_stub_records_the_read_before_the_change`); `drivers/mock_l2` keeps
+    no state, so it has no other membership to touch. HERD cannot enforce the contract on
+    an uploaded package: no upload or load check looks for it, and HERD does not know
+    which model a switch follows. So each effect below on a one-access-VLAN device needs
+    a driver that ignores the contract; with one that keeps it, a removal naming a
+    number the port is not in leaves the port where it is. The order of the passes and
+    the ledger are the same either way. An ordinary release row (a failed leave,
     a parked stale or teardown build) whose port another reservation holds `ACTIVE` in
     a different number is settled with no removal; on a per-number device such as the
     SR Linux driver the port then stays in the row's number with no row naming it. That
     predates #1413; applying the own-number rule to those rows too is an owner
-    decision, since on a one-access-VLAN device the removal it would drive could strip
-    the holder. Conversely, a row parked for a landed add is removed from its number
-    even when the holder is in another one: on a one-access-VLAN device that removal is
-    not needed, and `no switchport access vlan <N>` resets the port's access VLAN to the
-    default, so, unless such a device ignores or rejects a number the port is not in
-    (not verified here), it strips the holder. Since #2132 the same holds for an
+    decision, since on a one-access-VLAN device whose driver ignores the contract the
+    removal it would drive could strip the holder. Conversely, a row parked for a landed
+    add is removed from its number even when the holder is in another one: on a
+    one-access-VLAN device that removal is not needed, and with a driver that sends
+    `no switchport access vlan <N>` without reading the port's access VLAN first, it
+    strips the holder, unless the device ignores or rejects a number the port is not in
+    (not verified here). Since #2132 the same holds for an
     ordinary release row whose port joined again on another allocation of the same
     reservation in a different number: the join's row is `ACTIVE`, the row owing the
     removal of the old number keeps it, and the retry drives that removal after the
-    join, which on a one-access-VLAN device may reset the port's access VLAN under the
-    `ACTIVE` membership; the ledger then names a membership the device no longer has.
+    join, which on a one-access-VLAN device whose driver ignores the contract may reset
+    the port's access VLAN under the `ACTIVE` membership; the ledger then names a
+    membership the device no longer has, and no pass drives an `ACTIVE` row again.
     Before #2132 the row was moved onto the join's allocation and no removal was driven,
     which on a per-number device left the port in the old number with no row naming it.
     When the two numbers are equal the removal is not driven (WIRE-LEDGER-16).
@@ -3931,12 +3958,12 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   next join resolves the older one (WIRE-VLAN-1), and its pending join on the other is
   parked there as an owed removal (WIRE-LEDGER-3). The retry drives that removal, not
   the save, so after a join that landed, as for every owed removal beside a join (Open
-  defects, the two device models): on a one-access-VLAN device it may reset the port's
-  access VLAN under the `ACTIVE` membership when the two numbers differ; when they are
+  defects, the two device models): on a one-access-VLAN device whose driver ignores the
+  contract of WIRE-L2-3 it may reset the port's access VLAN under the `ACTIVE` membership when the two numbers differ; when they are
   equal it is settled with no driver call once the join is `ACTIVE`. The row does not
   record whether it owed a removal, so this holds as well for a pending join that owed
-  none, one whose add was never driven or whose reason is pinned included: on a
-  one-access-VLAN device its port's join can end `ACTIVE` on the older allocation with
+  none, one whose add was never driven or whose reason is pinned included: on such a
+  device with such a driver its port's join can end `ACTIVE` on the older allocation with
   the port's access VLAN reset, where moving the row, as before, drove no removal. By
   decision the order stays: the save does not drive the removal before the join. A
   pending join on a `RELEASED` allocation is moved with no removal. On code that keeps an

@@ -45,8 +45,8 @@ export function routingSentence(text: string, switchName: string): string {
 // ADR 0014 phase 2 (issue #34), E3: the Routing panel's gating rule, factored
 // out of TopologyEditorPage.tsx (matching the canvasNodes.ts precedent) so it
 // is importable and unit-testable without mounting the page. The panel
-// renders only when exactly one device node is selected, it is not a
-// proposal (ghost) node, and its device is a Layer 3 Switch. `isReadOnly` is
+// renders only when exactly one device node is selected, it is not a ghost
+// (an AI proposal's, or a version preview's), and its device is a Layer 3 Switch. `isReadOnly` is
 // the page's own union of an archived fork's as-built record and a
 // fork-history preview/diff overlay, the same flag every other edit
 // affordance on the canvas already gates on.
@@ -58,7 +58,7 @@ export function selectRoutingPanelNode(
   const selectedDeviceNodes = nodes.filter((n) => n.selected && isDeviceNode(n));
   if (selectedDeviceNodes.length !== 1) return null;
   const node = selectedDeviceNodes[0] as Node<DeviceNodeData>;
-  if (node.data.isProposal) return null;
+  if (node.data.isProposal || node.data.isPreview) return null;
   if (!isLayer3Switch(node.data.device)) return null;
   return node;
 }
