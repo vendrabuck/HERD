@@ -17,7 +17,6 @@ const mockDeletePort = vi.fn();
 const mockUsePorts = vi.fn();
 const mockUseTemplates = vi.fn();
 const mockUseDeviceConnections = vi.fn();
-const mockUseAllDeviceNames = vi.fn();
 
 vi.mock("@/api/ports", () => ({
   usePorts: (...args: unknown[]) => mockUsePorts(...args),
@@ -32,10 +31,6 @@ vi.mock("@/api/templates", () => ({
 
 vi.mock("@/api/connections", () => ({
   useDeviceConnections: (...args: unknown[]) => mockUseDeviceConnections(...args),
-}));
-
-vi.mock("@/api/inventory", () => ({
-  useAllDeviceNames: (...args: unknown[]) => mockUseAllDeviceNames(...args),
 }));
 
 // The dynamic field renderer is exercised by its own test; stub it so the port
@@ -106,7 +101,6 @@ beforeEach(() => {
   mockUsePorts.mockReturnValue({ data: [], isLoading: false });
   mockUseTemplates.mockReturnValue({ data: [PORT_TEMPLATE] });
   mockUseDeviceConnections.mockReturnValue({ data: [] });
-  mockUseAllDeviceNames.mockReturnValue({ data: new Map<string, string>() });
 });
 
 describe("PortsSection", () => {
@@ -161,11 +155,12 @@ describe("PortsSection", () => {
           port_a: "GigE0/1",
           device_b_id: "device-2",
           port_b: "GigE0/2",
+          device_a_name: "leaf-01",
+          device_a_visible: true,
+          device_b_name: "spine-01",
+          device_b_visible: true,
         },
       ],
-    });
-    mockUseAllDeviceNames.mockReturnValue({
-      data: new Map([["device-2", "spine-01"]]),
     });
     renderWithProviders(<PortsSection deviceId={DEVICE_ID} />);
     const link = screen.getByRole("link", { name: "spine-01, GigE0/2" });
