@@ -508,6 +508,8 @@ async def _park_frozen_build(
         row.status = "FAILED"
         row.intended = "RELEASED"
         row.last_error = FROZEN_BUILD_PENDING_RELEASE
+        # The time of this connect, as on the flip in record_l1_connect.
+        row.created_at = func.now()
         # This write finalizes the row for the release channel; drop the claim so the
         # pending disconnect is drivable at once (issue #817).
         row.claimed_until = None

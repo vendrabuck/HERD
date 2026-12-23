@@ -6405,7 +6405,7 @@ async def _apply_wiring_changed(
             )
 
             # FAILED first, then ACTIVE: a retry's connect recorded between the two reads
-            # is then in the second list, or in both. In the other order it is in neither.
+            # is then in the second list, or in both.
             failed_rows = await failed_assignments_for_reservation(db, reservation_id)
             active_rows = await active_assignments_for_reservation(db, reservation_id)
         current: dict[tuple[str, str, str], None] = {}

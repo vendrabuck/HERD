@@ -351,7 +351,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   not recorded ACTIVE: the row is inserted, or this reservation's FAILED row flipped, as
   `FAILED` intended `RELEASED` with a fixed reason (`FROZEN_BUILD_PENDING_RELEASE`,
   `FROZEN_JOIN_PENDING_REMOVAL`, `FROZEN_PROVISION_PENDING_REMOVAL`) and unchanged
-  attempts, so the release-direction retry channels remove what was built. An L3 flip
+  attempts, so the release-direction retry channels remove what was built. The L1 flip
+  sets `created_at` as WIRE-LEDGER-2 does. An L3 flip
   keeps the stored routes and adds the routes just configured (`union_routes`), so the
   removal covers both. An L1 pair this reservation already holds ACTIVE is returned
   unchanged before the freeze check. The L2 flip is one UPDATE matching the row only
@@ -498,8 +499,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a terminal teardown removes them all (WIRE-TEARDOWN-6). \
   Enforced in: `services/execution/app/services/route_service.py` (`record_route_reconcile_failed`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_route_service.py` (`test_record_route_reconcile_failed_keeps_previous_pin`, `test_record_route_reconcile_failed_is_not_guarded_by_412_unlike_record_route_failed`, `test_record_route_reconcile_failed_stale_previous_routes_is_a_noop`, `test_record_route_reconcile_failed_returns_none_when_not_active`, `test_record_route_reconcile_failed_records_possibly_installed_routes`, `test_record_route_reconcile_failed_stale_writer_ignores_possibly_installed`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_delta_partial_failure_records_possibly_installed_routes_lands_failed`, `test_failed_delta_records_previous_and_added_routes_when_remove_fails`)
-- **WIRE-LEDGER-16.** Of two rows that name one port of a Layer 1 switch, the one recorded
-  last is the one the switch is asked about (section 13 names the limits). A row due for
+- **WIRE-LEDGER-16.** When rows of two reservations name one port of a Layer 1 switch, the
+  one recorded last decides whether the switch is asked (section 13 names the limits). A
+  row due for
   release is settled `RELEASED` with no driver call when another reservation holds an ACTIVE
   row on the same switch claiming either port of the pair, recorded no earlier than this row
   (`created_at`, renewed when a FAILED row is connected): a matrix port carries one
@@ -589,7 +591,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   park and remove, by the number of the allocation it read the row on (#2092,
   WIRE-STALE-2), and never applies the ordinary rule to it either. \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`supersede_release_if_reclaimed`, `settle_release_if_port_held`); `services/execution/app/services/l2_membership_service.py` (`supersede_l2_release_if_reclaimed`, `_own_number_pending_removal`, `_owes_landed_join`, `owes_a_landed_join`, `_landed_join_failure`, `settle_removal_if_number_held`, `park_stale_l2_build_unless_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_teardown_from_ledgers`, `_reconcile_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_of_two_rows_on_a_port_the_newer_one_decides`, `test_the_newer_of_two_rows_on_a_port_is_the_one_disconnected`, `test_a_failed_row_takes_the_time_of_its_connect`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_two_rows_on_a_port_are_settled_by_the_newer_one`, `test_a_row_connected_after_a_failure_is_ordered_by_its_connect`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join`, `test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_join_that_lands_after_its_row_was_parked_has_its_removal_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
+  Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_of_two_rows_on_a_port_the_newer_one_decides`, `test_the_newer_of_two_rows_on_a_port_is_the_one_disconnected`, `test_a_failed_row_takes_the_time_of_its_connect`, `test_an_active_row_keeps_its_time_when_its_connect_is_recorded_again`, `test_a_connect_recorded_after_the_freeze_renews_the_time_of_its_row`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_two_rows_on_a_port_are_settled_by_the_newer_one`, `test_a_row_connected_after_a_failure_is_ordered_by_its_connect`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join`, `test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_join_that_lands_after_its_row_was_parked_has_its_removal_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
 - **WIRE-LEDGER-17.** A build failure written by key (the reconcile path: `record_l1_failed`,
   `record_l2_failed`, `record_route_failed` with no row id, and
   `record_route_reconcile_failed`) on a reservation whose wiring is frozen is recorded
@@ -1522,8 +1524,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   missing route, a gateway's page, a body that cannot be read) says nothing about the fork
   (issue #2283): like any other non-200, a 5xx, or a transport error it raises
   `TransientUpstreamError`, the message is nacked, no driver is called on any layer, and
-  nothing is stamped. Before #2283 every 404 read as the empty set on L2 and L3, and
-  on L1 at a gap or a heal. So does a 200 whose body is not readable intent (issue
+  nothing is stamped. So does a 200 whose body is not readable intent (issue
   #2032): `read_json_body` refuses it, `wires_keyed_by_line` is not true (a cabling from
   before #2283, whose keys do not say which line a wire serves, TOPO-FORK-9),
   `connections` is not a list of objects, a `layer` is
@@ -3231,7 +3232,8 @@ reservations' proxy.
 **Rules.**
 
 - **WIRE-STATUS-1.** The status answer lists every row of the reservation in all three
-  ledgers, every status, L1 then L2 then L3 and each oldest first, with its layer, status,
+  ledgers, every status, L1 then L2 then L3 and each oldest first (`created_at`, which a
+  connect renews on a FAILED L1 row, WIRE-LEDGER-2), with its layer, status,
   intended, attempts, `last_error`, and `retryable` (FAILED without a pinned reason), plus
   `last_applied_fork_version` and `frozen`. \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_status`, `WiringConnectionStatus`) \
@@ -4173,8 +4175,8 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   `_fetch_fork_intended_wires` and in issues #460 and #2283.
 - The check of WIRE-LEDGER-16 is made once: by the reconcile and the teardown right before
   each disconnect, by a retry pass for its whole batch before the first drive. A row
-  recorded after it is not read. `created_at` is the time a row was recorded, or the time a
-  later connect made it `ACTIVE`.
+  recorded after it is not read. `created_at` is the time a row was recorded, or the time
+  a later connect was recorded on it while it was `FAILED`.
 - A pair past the retry cap has no automatic path, with the retry channel on or off
   (WIRE-STALE-5): it waits for a manual retry or for its line to change. Recorded in ADR
   0007 (the amendment for issue #2283).

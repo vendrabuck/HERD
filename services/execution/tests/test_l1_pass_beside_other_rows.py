@@ -24,7 +24,12 @@ from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
-from app.services.l1_assignment_service import due_failed_rows
+from app.services.l1_assignment_service import (
+    due_failed_rows,
+    freeze_reservation_wiring,
+    record_l1_connect,
+    supersede_release_if_reclaimed,
+)
 from app.services.nats_consumer import (
     WIRING_UNRESOLVABLE_REASON,
     WiringPairHeld,
@@ -424,13 +429,30 @@ async def test_the_newer_of_two_rows_on_a_port_is_the_one_disconnected():
 
 
 async def test_a_failed_row_takes_the_time_of_its_connect():
-    """`created_at` orders two rows on a port, so a connect renews it on a FAILED row and an
-    ACTIVE one keeps it."""
+    """`created_at` orders two rows on a port, so a connect renews it on a FAILED row."""
     row_id = await _seed("FAILED")
     await _Switch().commit(1, PAIR)
     row = await _row(row_id)
     assert row.status == "ACTIVE"
     assert row.created_at.replace(tzinfo=timezone.utc) > T0
-    connected = row.created_at
-    await _Switch().commit(2, PAIR, BESIDE)
-    assert (await _row(row_id)).created_at == connected
+
+
+async def test_an_active_row_keeps_its_time_when_its_connect_is_recorded_again():
+    row_id = await _seed("ACTIVE")
+    async with Session() as db:
+        await record_l1_connect(db, RES, SWITCH, *PAIR)
+    row = await _row(row_id)
+    assert (row.status, row.created_at.replace(tzinfo=timezone.utc)) == ("ACTIVE", T0)
+
+
+async def test_a_connect_recorded_after_the_freeze_renews_the_time_of_its_row():
+    """The row is parked for release, and its order on the port is that of its connect: a
+    row of the port recorded before the connect does not settle it."""
+    row_id = await _seed("FAILED")
+    await _seed("ACTIVE", (PAIR[1], "p3"), res=OTHER, created_at=T0 + timedelta(hours=1))
+    async with Session() as db:
+        await freeze_reservation_wiring(db, RES)
+        await record_l1_connect(db, RES, SWITCH, *PAIR)
+        parked = await db.get(L1ConnectionAssignment, row_id)
+        assert (parked.status, parked.intended) == ("FAILED", "RELEASED")
+        assert not await supersede_release_if_reclaimed(db, parked)
