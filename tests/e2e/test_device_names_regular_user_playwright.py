@@ -11,20 +11,24 @@ The far end of a cable is named by the cable itself (issue #2154, TOPO-CONN-15):
 cable list answers the name of each end of the cables it returns, so the device page's
 Ports table, the Inventory list's expanded row, and the reservation's Inventory tab all
 name the switch the user may not see, as plain text and not as a link to a page they
-could not open, while the granted switch stays a link. No part of any id is shown. A
+could not open, while the granted switch stays a link. On the granted switch's own page
+and Inventory tab row, the devices behind it that the user may not see read `Hidden
+device`: a shared switch does not name them. No part of any id is shown. A
 second regular user in the same group reads the same names on the reservation they do not
 own, since they may read the same cables.
 
 Self-seeds, as the admin: a mock L1 driver and template with two switches, a bare
-Management driver and template with two DUTs and a port template, a port on each DUT,
-cables (DUT A eth0 and DUT B eth0 to the granted switch, DUT A eth1 to the other), a
+Management driver and template with three DUTs and a port template, ports on DUTs A and B
+and the granted switch, cables (DUTs A, B, and C eth0 and the other switch p4 to the
+granted switch, DUT A eth1 to the other switch), a
 fresh role="user" account and a second one (self-registered; auth has no user delete,
 so the marker-named accounts persist), and a user group holding both and a device group
-granting it the two DUTs and the first switch (the `names_lab` fixture). One test reads
-the Inventory list and the device page. The other books all three for the coming hour,
-with no topology, and reads the calendar, then the reservation's Routes and Inventory
-tabs, and the second user reads the Inventory tab. Teardown follows the contract: cancel
-the reservation, then delete the cables, the devices, and the rest.
+granting it DUTs A and B and the first switch (the `names_lab` fixture). One test reads
+the Inventory list and the device page, one the granted switch's page. The other books
+all three for the coming hour, with no topology, and reads the calendar, then the
+reservation's Routes and Inventory tabs, and the second user reads the Inventory tab.
+Teardown follows the contract: cancel the reservation, then delete the cables, the
+devices, and the rest.
 """
 
 import io
@@ -156,6 +160,21 @@ def _expect_far_ends(place, lab) -> None:
         expect(place).not_to_contain_text(short)
 
 
+def _expect_hidden_behind_the_switch(place, lab) -> None:
+    """`place` names what the granted switch is cabled to: the user's two DUTs as links,
+    the two devices they may not see in words, with the cable's port and no link."""
+    for dut, port in ((lab.dut_a, "eth0"), (lab.dut_b, "eth0")):
+        expect(place.get_by_role("link", name=f"{dut['name']}, {port}", exact=True)).to_be_visible()
+    for port in ("eth0", "p4"):
+        expect(place.get_by_text(f"Hidden device, {port}", exact=True)).to_have_count(1)
+    expect(place.get_by_role("link", name=re.compile("Hidden device"))).to_have_count(0)
+    for hidden in (lab.dut_c, lab.ungranted):
+        expect(place).not_to_contain_text(hidden["name"])
+        expect(place.locator(f"a[href*='{hidden['id']}']")).to_have_count(0)
+    for short in lab.short_ids:
+        expect(place).not_to_contain_text(short)
+
+
 @pytest.fixture
 def names_lab(pw_page, pw_contexts):
     """The devices, cables, groups, and two signed-in regular users of the module
@@ -206,8 +225,13 @@ def names_lab(pw_page, pw_contexts):
         ungranted = _device(admin, f"pw-2141-other-sw-{suffix}", l1_template)
         dut_a = _device(admin, f"pw-2141-dut-a-{suffix}", dut_template)
         dut_b = _device(admin, f"pw-2141-dut-b-{suffix}", dut_template)
-        created["devices"] += [d["id"] for d in (granted, ungranted, dut_a, dut_b)]
-        for dut, ports in ((dut_a, ("eth0", "eth1")), (dut_b, ("eth0",))):
+        dut_c = _device(admin, f"pw-2141-dut-c-{suffix}", dut_template)
+        created["devices"] += [d["id"] for d in (granted, ungranted, dut_a, dut_b, dut_c)]
+        for dut, ports in (
+            (dut_a, ("eth0", "eth1")),
+            (dut_b, ("eth0",)),
+            (granted, ("p1", "p2", "p3", "p4")),
+        ):
             for port in ports:
                 pw_api(
                     admin,
@@ -219,6 +243,8 @@ def names_lab(pw_page, pw_contexts):
             (dut_a, "eth0", granted, "p1"),
             (dut_b, "eth0", granted, "p2"),
             (dut_a, "eth1", ungranted, "p1"),
+            (dut_c, "eth0", granted, "p3"),
+            (granted, "p4", ungranted, "p4"),
         ):
             created["connections"].append(
                 pw_api(
@@ -286,7 +312,8 @@ def names_lab(pw_page, pw_contexts):
             ungranted=ungranted,
             dut_a=dut_a,
             dut_b=dut_b,
-            short_ids=[d["id"][:8] for d in (granted, ungranted, dut_a, dut_b)],
+            dut_c=dut_c,
+            short_ids=[d["id"][:8] for d in (granted, ungranted, dut_a, dut_b, dut_c)],
             suffix=suffix,
             reservations=reservations,
         )
@@ -356,6 +383,23 @@ def test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_li
     expect(user.get_by_role("heading", name=lab.granted["name"])).to_be_visible()
 
 
+def test_a_shared_switch_does_not_name_the_hidden_devices_behind_it(names_lab):
+    """Issue #2154: the user may open the granted switch, and what else is cabled to it
+    stays unnamed, in the page and in the answer the page read."""
+    lab = names_lab
+    user = lab.user
+    with user.expect_response(
+        lambda r: "/api/cabling/connections?" in r.url and lab.granted["id"] in r.url
+    ) as read:
+        user.goto(f"{HOST_BASE_URL}/inventory/{lab.granted['id']}")
+    expect(user.get_by_role("heading", name=lab.granted["name"])).to_be_visible()
+    _expect_hidden_behind_the_switch(user.locator("table", has_text="Connected To"), lab)
+    answer = read.value.text()
+    assert lab.dut_a["name"] in answer
+    for hidden in (lab.dut_c, lab.ungranted):
+        assert hidden["name"] not in answer
+
+
 def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs(names_lab):
     lab = names_lab
     user, stranger = lab.user, lab.stranger
@@ -420,6 +464,11 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
     dialog.get_by_role("button", name="Inventory", exact=True).click()
     dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"]))).click()
     _expect_far_ends(dialog, lab)
+
+    # The granted switch's row: what is behind it and not theirs to see stays unnamed.
+    dialog.get_by_role("button", name=re.compile(re.escape(dut_a["name"]))).click()
+    dialog.get_by_role("button", name=re.compile("^" + re.escape(granted["name"]))).click()
+    _expect_hidden_behind_the_switch(dialog, lab)
 
     # --- The second user, who does not own the reservation, opens it from the calendar
     # and reads the same cables of a device they may see, so the same names ---

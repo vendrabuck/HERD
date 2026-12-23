@@ -20,8 +20,8 @@ export interface Connection {
 
 /**
  * One cable of GET /cabling/connections, with the name of the device at each end
- * (issue #2154, TOPO-CONN-15): null when it could not be read or there is no such
- * device. `device_a_visible` and `device_b_visible` say whether the caller may
+ * (issue #2154, TOPO-CONN-15): null when it is withheld from the caller, could not be
+ * read, or there is no such device. `device_a_visible` and `device_b_visible` say whether the caller may
  * read that device, so whether its page opens for them.
  */
 export interface ListedConnection extends Connection {

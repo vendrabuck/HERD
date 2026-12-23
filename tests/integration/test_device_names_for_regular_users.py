@@ -9,9 +9,10 @@ read of the ids it lacks, which applies the caller's visibility with no DUT filt
 (INV-BATCH-4). This test drives those exact reads as the user: the list names the DUT and
 not the granted switch; the batch names the granted switch and leaves out the two devices
 they may not see; the user's calendar holds their reservation (RES-CAL-3); the cable list
-that says what a port is connected to names every far end, granted or not, and says which
-of them the user may read (issue #2154, TOPO-CONN-15), while every hidden device stays as
-hidden from them as before. A second test pins that the cable list names a switch only to
+that says what a port is connected to names every far end of the DUT, granted or not, and
+says which of them the user may read (issue #2154, TOPO-CONN-15); on the granted switch's
+own cables the two hidden devices have no name; and every hidden device stays as hidden
+from them as before. A second test pins that the cable list names a switch only to
 a user who holds a cable to it now: not one they have no cable to, and not one they were
 cabled to before.
 
@@ -230,6 +231,9 @@ async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_ma
     await _cable(admin_client, dut["id"], "eth0", granted["id"], "p1")
     await _cable(admin_client, dut["id"], "eth1", ungranted["id"], "p1")
     await _cable(admin_client, dut["id"], "eth2", other_dut["id"], "eth2")
+    # The granted switch reaches both hidden devices too.
+    await _cable(admin_client, granted["id"], "p2", other_dut["id"], "eth0")
+    await _cable(admin_client, ungranted["id"], "p2", granted["id"], "p3")
     await grant_to_user([dut["id"], granted["id"]])
 
     future_id = None
@@ -271,6 +275,21 @@ async def test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_ma
         # Nothing else about a device comes with its name.
         assert {k for c in cables for k in c if k.startswith("device_")} == {
             f"device_{side}_{field}" for side in "ab" for field in ("id", "name", "visible")
+        }
+
+        # Behind the switch their group shares, the two hidden devices are not named, by
+        # the switch's own cables or by any other row of the list (TOPO-CONN-15).
+        behind = _far_ends(await _cables(user_client, device_id=granted["id"]), granted["id"])
+        assert behind == {
+            dut["id"]: ("eth0", dut["name"], True),
+            other_dut["id"]: ("eth0", None, False),
+            ungranted["id"]: ("p2", None, False),
+        }
+        admins = _far_ends(await _cables(admin_client, device_id=granted["id"]), granted["id"])
+        assert admins == {
+            dut["id"]: ("eth0", dut["name"], True),
+            other_dut["id"]: ("eth0", other_dut["name"], True),
+            ungranted["id"]: ("p2", ungranted["name"], True),
         }
 
         # The shared source asks the batch read for exactly what the list lacks: it

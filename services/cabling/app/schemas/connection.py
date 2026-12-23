@@ -62,10 +62,11 @@ class ListedConnectionResponse(ConnectionResponse):
     """One cable of `GET /connections`, with the name of the device at each end
     (TOPO-CONN-15, issue #2154).
 
-    A name is null when it could not be read or inventory has no such device; it is
-    otherwise exactly as inventory holds it. `device_a_visible` and `device_b_visible`
-    say whether the caller may read that device; nothing else about a device they may
-    not read is answered.
+    A name is null when the caller may not have it (a device they may not read, at the
+    other end from a switch), when it could not be read, or when inventory has no such
+    device; it is otherwise exactly as inventory holds it. `device_a_visible` and
+    `device_b_visible` say whether the caller may read that device; beside its id and its
+    port, nothing else about a device they may not read is answered.
     """
 
     device_a_name: str | None

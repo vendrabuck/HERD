@@ -156,8 +156,10 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     },
   );
 
+  // Null and not readable is what cabling answers for a hidden device behind a
+  // switch (TOPO-CONN-15): the words a hidden device has elsewhere.
   it.each([
-    [null, "Unknown device"],
+    [null, "Hidden device"],
     ["", "Unnamed device"],
     ["  ", "Unnamed device"],
   ])("a name of %j reads %s, with the cable's port, and never the id", async (name, words) => {
@@ -173,6 +175,17 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     const link = within(await cell()).getByRole("link", { name: "Unknown device, p1" });
     expect(link).toHaveAttribute("href", `/inventory/${FAR}`);
     expect(document.body.textContent).not.toContain(FAR.slice(0, 8));
+  });
+
+  it("a cable from a cabling service that answers no names reads Unknown device, with no link", async () => {
+    const { device_b_name: _name, device_b_visible: _visible, ...older } = cable("eth0", {
+      name: null,
+      visible: false,
+    });
+    serve([older as ListedConnection]);
+    const td = await cell();
+    expect(td).toHaveTextContent(/^Unknown device, p1$/);
+    expect(within(td).queryByRole("link")).toBeNull();
   });
 
   it("two cables on one port both show", async () => {

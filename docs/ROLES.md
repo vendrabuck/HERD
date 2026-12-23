@@ -132,11 +132,14 @@ same rule, answering a connection with no visible end with the same `404
 Connection not found` an unknown id gets (issue #1008). Admins are unfiltered. If
 the visibility lookup cannot be answered, both reads fail closed with a 503.
 The list also names the device at each end of the connections it returns and says
-whether the caller may read it (issue #2154). Of a device they may not read, cabled to
-one they can see, a user reads its id and the port the cable is on, which the
-connection always held, its name, and that they may not read it; no status, template,
-type, group, or other port. Their device visibility does not change, and a device they
-hold no visible cable to is never named.
+whether the caller may read it (issue #2154). A device they may not read is named only
+when the connection's other end is a device they can see that is not a switch: a user
+reads what their own device is cabled to, and a switch their group shares does not name
+the hidden devices behind it (their names are null). Of a device they may not read, a
+connection carries its id and the port the cable is on, which it always held, that they
+may not read it, and its name under that rule; no status, template, type, group, or other
+port. Their device visibility does not change, and a device they hold no visible cable to
+is never named.
 
 ### Superadmin
 
@@ -1901,9 +1904,11 @@ If the device-visibility lookup cannot be answered, a non-admin's request fails 
 with a 503 rather than falling back to an unfiltered list; admins never trigger this
 lookup at all.
 
-Each item carries `device_a_name` and `device_b_name` (null when the name could not be
-read) and `device_a_visible` and `device_b_visible`, whether the caller may read that
-device. A failed name read never fails the list.
+Each item carries `device_a_name` and `device_b_name` and `device_a_visible` and
+`device_b_visible`, whether the caller may read that device. A name is null when it is
+withheld (a device the caller may not read, at the other end from a switch), could not be
+read, or belongs to a device that no longer exists. A failed name read never fails the
+list.
 
 ### Find physical paths between devices
 

@@ -1,3 +1,4 @@
+import { reservationDeviceLabel } from "@/lib/deviceLabels";
 import { resolvedDeviceLabel, type NameLabel } from "@/lib/nameLabels";
 import type { ListedConnection } from "@/types/connection.types";
 
@@ -10,6 +11,16 @@ export interface CableFarEnd {
   /** The viewer may read that device, so its page opens for them. */
   readable: boolean;
 }
+
+/**
+ * A far end with no name that the viewer may not read is hidden from them, in
+ * the words a hidden device has elsewhere (cabling withholds the name behind a
+ * switch, TOPO-CONN-15). With no name and readable, the name could not be read.
+ */
+const farEndLabel = (name: string | null, readable: boolean): NameLabel =>
+  name === null && readable === false
+    ? reservationDeviceLabel({ kind: "withheld" }, false)
+    : resolvedDeviceLabel(name);
 
 /**
  * The far ends of a device's cables by the device's own port name, for every
@@ -30,7 +41,7 @@ export function cableFarEndsByPort(
         connectionId: c.id,
         deviceId: c.device_b_id,
         portName: c.port_b,
-        label: resolvedDeviceLabel(c.device_b_name),
+        label: farEndLabel(c.device_b_name, c.device_b_visible),
         readable: c.device_b_visible,
       });
     }
@@ -39,7 +50,7 @@ export function cableFarEndsByPort(
         connectionId: c.id,
         deviceId: c.device_a_id,
         portName: c.port_a,
-        label: resolvedDeviceLabel(c.device_a_name),
+        label: farEndLabel(c.device_a_name, c.device_a_visible),
         readable: c.device_a_visible,
       });
     }

@@ -147,7 +147,7 @@ The Inventory page lists devices you have visibility on. The table has five colu
 - Status (`AVAILABLE`, `RESERVED`, etc.)
 - ID
 
-Expand a row to see device audit info (who created/modified, when), device-group membership, and the device's ports. Each cabled port shows the device and port at the other end under **Connected To**: a link when you can open that device, and its name as plain text when you cannot.
+Expand a row to see device audit info (who created/modified, when), device-group membership, and the device's ports. Each cabled port shows the device and port at the other end under **Connected To**: a link when you can open that device. When you cannot, you read its name as plain text, or **Hidden device** when the row you expanded is a switch.
 
 Click a row to open the device detail page. A left-hand sidebar on that page shows the same audit and group information (created / modified dates, created-by and modified-by names, device groups, and the user groups that have access through each device group), so you do not need to navigate back to the table to see it.
 

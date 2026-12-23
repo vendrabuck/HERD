@@ -1,8 +1,9 @@
 """The names of the devices at the ends of the cables `GET /connections` answers
 (TOPO-CONN-15, issue #2154), through the service's own route.
 
-A regular user reads the name of the device their device is cabled to and nothing else
-about it, and no request names a device that no cable of theirs reaches. Inventory is
+A regular user reads the name of the device their device is cabled to and, beside its id
+and port, nothing else about it; a device they may not read is not named behind a switch;
+and no request names a device that no cable of theirs reaches. Inventory is
 stood in for by one ``httpx.MockTransport`` behind the real ``call_service``: it answers
 the caller's visible ids from their own token, and the internal batch read with every
 field the real one has, so a field that leaked would be seen here.
@@ -51,15 +52,21 @@ class Inventory:
 
     def __init__(self) -> None:
         self.names: dict[uuid.UUID, str] = {}
+        self.types: dict[uuid.UUID, str | None] = {}
+        # Fields a scripted answer leaves out of every device.
+        self.left_out: set[str] = set()
         self.visible: set[uuid.UUID] = set()
         self.name_calls: list[list[uuid.UUID]] = []
         self.visibility_calls = 0
         # Per batch call, in order: an answer in place of the scripted names.
         self.name_answers: list[httpx.Response | Exception | None] = []
 
-    def device(self, name: str, *, visible: bool = False) -> uuid.UUID:
+    def device(
+        self, name: str, *, visible: bool = False, kind: str | None = "Management"
+    ) -> uuid.UUID:
         device_id = uuid.uuid4()
         self.names[device_id] = name
+        self.types[device_id] = kind
         if visible:
             self.visible.add(device_id)
         return device_id
@@ -83,10 +90,14 @@ class Inventory:
             200,
             json=[
                 {
-                    "id": str(d),
-                    "name": self.names[d],
-                    "connection_type": "Layer 2 Switch",
-                    "status": "MAINTENANCE",
+                    k: v
+                    for k, v in {
+                        "id": str(d),
+                        "name": self.names[d],
+                        "connection_type": self.types[d],
+                        "status": "MAINTENANCE",
+                    }.items()
+                    if k not in self.left_out
                 }
                 for d in ids
                 if d in self.names
@@ -146,7 +157,7 @@ async def test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it(
     inventory, as_role, dut_side
 ):
     dut = inventory.device("dut-1", visible=True)
-    switch = inventory.device("core-sw")
+    switch = inventory.device("core-sw", kind="Layer 2 Switch")
     ends = [(dut, "eth0"), (switch, "p7")]
     await _cable(*(ends[0] + ends[1] if dut_side == "a" else ends[1] + ends[0]))
 
@@ -168,6 +179,107 @@ async def test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it(
     assert item[f"device_{dut_side}_visible"] is True
     assert "MAINTENANCE" not in json.dumps(item)
     assert "Layer 2 Switch" not in json.dumps(item)
+
+
+SWITCHES = ("Layer 1 Switch", "Layer 2 Switch", "Layer 3 Switch")
+# The near end is a device the caller sees; None is a template with no driver.
+NEAR_KINDS = ("Management", None, "Hypervisor", *SWITCHES)
+FAR_ENDS = ("visible", "hidden DUT", "hidden switch", "deleted")
+
+
+def _expected_far_end(role: str, near_kind: str | None, far: str) -> tuple[str | None, bool]:
+    """The far end's name and readable flag, by the owner's rule (2026-12-22)."""
+    if far == "deleted":
+        return None, role != "user"
+    if role != "user" or far == "visible":
+        return "far", True
+    return (None if near_kind in SWITCHES else "far"), False
+
+
+@pytest.mark.parametrize("near_side", ["a", "b"])
+@pytest.mark.parametrize("far", FAR_ENDS)
+@pytest.mark.parametrize("near_kind", NEAR_KINDS)
+@pytest.mark.parametrize("role", ["user", "admin", "superadmin"])
+async def test_a_hidden_far_end_is_named_only_when_the_near_end_is_not_a_switch(
+    inventory, as_role, role, near_kind, far, near_side
+):
+    near = inventory.device("near", visible=True, kind=near_kind)
+    if far == "deleted":
+        other = uuid.uuid4()
+    else:
+        far_kind = "Layer 2 Switch" if far == "hidden switch" else "Management"
+        other = inventory.device("far", visible=far == "visible", kind=far_kind)
+    ends = [(near, "n1"), (other, "f1")]
+    await _cable(*(ends[0] + ends[1] if near_side == "a" else ends[1] + ends[0]))
+
+    answer = await _list(as_role(role), device_id=str(near))
+    (item,) = answer["items"]
+    far_side = "b" if near_side == "a" else "a"
+    name, readable = _expected_far_end(role, near_kind, far)
+    assert item[f"device_{far_side}_name"] == name
+    assert item[f"device_{far_side}_visible"] is readable
+    # The row itself is what it was: the far end's id and port, whoever asks.
+    assert item[f"device_{far_side}_id"] == str(other)
+    assert item[f"port_{far_side}"] == "f1"
+    assert item[f"device_{near_side}_name"] == "near"
+    assert item[f"device_{near_side}_visible"] is True
+    if name is None:
+        assert '"far"' not in json.dumps(answer)
+    # One read brought the names and the kinds.
+    assert len(inventory.name_calls) == 1
+
+
+async def test_a_cable_between_two_hidden_devices_is_an_admins_only(inventory, as_role):
+    inventory.device("mine", visible=True)
+    a, b = inventory.device("secret-dut"), inventory.device("secret-sw", kind=SWITCHES[0])
+    await _cable(a, "p1", b, "p2")
+    for params in ({}, {"device_id": str(a)}, {"device_id": str(b)}):
+        answer = await _list(as_role("user"), **params)
+        assert (answer["items"], answer["total"]) == ([], 0)
+        (item,) = (await _list(as_role("admin"), **params))["items"]
+        assert (item["device_a_name"], item["device_b_name"]) == ("secret-dut", "secret-sw")
+
+
+async def test_one_device_is_named_on_the_dut_s_cable_and_not_on_the_switch_s(inventory, as_role):
+    """The rule is a row's: a hidden switch the user's own device is cabled to keeps no
+    name on its cable to a switch they share."""
+    dut = inventory.device("dut-1", visible=True)
+    shared = inventory.device("shared-sw", visible=True, kind="Layer 2 Switch")
+    hidden = inventory.device("hidden-sw", kind="Layer 2 Switch")
+    await _cable(dut, "eth0", hidden, "p1")
+    await _cable(hidden, "p2", shared, "p1")
+    items = (await _list(as_role("user")))["items"]
+    named = {
+        i[f"port_{s}"]: i[f"device_{s}_name"]
+        for i in items
+        for s in "ab"
+        if i[f"device_{s}_id"] == str(hidden)
+    }
+    assert named == {"p1": "hidden-sw", "p2": None}
+
+
+@pytest.mark.parametrize("role", ["user", "admin"])
+async def test_a_kind_that_was_not_answered_withholds_the_hidden_name_only(
+    inventory, as_role, role
+):
+    dut = inventory.device("dut-1", visible=True)
+    await _cable(dut, "eth0", inventory.device("hidden-sw", kind="Layer 2 Switch"), "p1")
+    inventory.left_out = {"connection_type"}
+    (item,) = (await _list(as_role(role)))["items"]
+    assert item["device_a_name"] == "dut-1"
+    assert item["device_b_name"] == (None if role == "user" else "hidden-sw")
+
+
+async def test_a_near_end_whose_batch_failed_withholds_the_hidden_name(
+    inventory, as_role, monkeypatch
+):
+    monkeypatch.setattr(device_types, "INVENTORY_BATCH_MAX_IDS", 1)
+    hidden = inventory.device("hidden-sw", kind="Layer 2 Switch")
+    await _cable(hidden, "p1", inventory.device("dut-1", visible=True), "eth0")
+    inventory.name_answers = [None, httpx.Response(500)]
+    (item,) = (await _list(as_role("user")))["items"]
+    assert inventory.name_calls[0] == [hidden]
+    assert item["device_a_name"] is item["device_b_name"] is None
 
 
 async def test_a_far_end_the_caller_may_read_is_marked_visible(inventory, as_role):
@@ -261,8 +373,19 @@ async def test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_ke
         httpx.Response(200, json=[{"name": "no id"}]),
         httpx.Response(200, json=[{"id": "not-a-uuid", "name": "x"}]),
         httpx.Response(200, json=[{"id": str(uuid.uuid4()), "name": 7}]),
+        httpx.Response(200, json=[{"id": str(uuid.uuid4()), "name": "x", "connection_type": 7}]),
     ],
-    ids=["refused", "timeout", "503", "not-json", "not-a-list", "no-id", "bad-id", "bad-name"],
+    ids=[
+        "refused",
+        "timeout",
+        "503",
+        "not-json",
+        "not-a-list",
+        "no-id",
+        "bad-id",
+        "bad-name",
+        "bad-kind",
+    ],  # fmt: skip
 )
 async def test_a_failed_name_read_costs_the_name_and_never_the_cable(
     inventory, as_role, caplog, failure
@@ -315,21 +438,21 @@ async def test_the_deadline_is_four_seconds_for_every_batch_together(
     batch is read, so the host's speed decides nothing."""
     now = 1000.0
 
-    async def slow(device_ids, field):
+    async def slow(device_ids, *fields):
         nonlocal now
         now += seconds_a_batch
         # Turns of the loop, in which a deadline that has passed cancels this read.
         for _ in range(10):
             await asyncio.sleep(0)
-        return {d: "named" for d in device_ids}
+        return {d: {"name": "named", "connection_type": None} for d in device_ids}
 
     monkeypatch.setattr(device_types, "INVENTORY_BATCH_MAX_IDS", 2)
     monkeypatch.setattr(device_types, "_read_batch", slow)
     ids = [uuid.uuid4() for _ in range(4)]
     with monkeypatch.context() as clock:
         clock.setattr(asyncio.get_running_loop(), "time", lambda: now)
-        names = await device_types.fetch_device_names(ids)
-    assert list(names) == ids[: 2 * batches_named]
+        ends = await device_types.fetch_cable_ends(ids)
+    assert list(ends) == ids[: 2 * batches_named]
 
 
 async def test_forty_cables_cost_one_name_read(inventory, as_role):
@@ -374,7 +497,7 @@ async def test_no_database_connection_is_held_during_the_name_read(inventory, as
         held.extend(s.in_transaction() for s in client.sessions)
         return {}
 
-    monkeypatch.setattr(route, "fetch_device_names", noting)
+    monkeypatch.setattr(route, "fetch_cable_ends", noting)
     await _list(client)
     assert held == [False]
 

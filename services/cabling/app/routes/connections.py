@@ -32,7 +32,7 @@ from app.services.connection_service import (
     get_connection,
     list_connections,
 )
-from app.services.device_types import fetch_device_names
+from app.services.device_types import answered_name, fetch_cable_ends
 from app.services.link_sharing import (
     INVENTORY_UNAVAILABLE_DETAIL,
     DeviceTypesUnavailable,
@@ -84,11 +84,13 @@ async def list_connections_endpoint(
     short-circuits to an empty page without querying the database.
 
     Each cable carries the NAME of the device at each end and whether the caller may read
-    that device (issue #2154, TOPO-CONN-15), so a regular user reads what their device is
-    cabled to without any wider device visibility. Only the ends of the rows being
-    answered are named, after the visibility filter has chosen them: no id the caller
-    sends is ever named by itself. A name that cannot be read is null and never costs the
-    caller the cable. No pooled database connection is held during the name read.
+    that device (issue #2154, TOPO-CONN-15). A device they may not read is named only when
+    the other end is a device they may read that is not a switch (`answered_name`), so a
+    regular user reads what their device is cabled to without any wider device
+    visibility. Only the ends of the rows being answered are named, after the visibility
+    filter has chosen them: no id the caller sends is ever named by itself. A name that is
+    withheld or cannot be read is null and never costs the caller the cable. No pooled
+    database connection is held during the name read.
     """
     visible_ids = await resolve_caller_visibility(
         payload,
@@ -105,18 +107,21 @@ async def list_connections_endpoint(
     )
     # `close()` expunges the rows without expiring them, so they stay readable.
     await db.close()
-    ends = dict.fromkeys(end for row in rows for end in (row.device_a_id, row.device_b_id))
-    names = await fetch_device_names(list(ends))
+    ids = dict.fromkeys(end for row in rows for end in (row.device_a_id, row.device_b_id))
+    ends = await fetch_cable_ends(list(ids))
 
     def visible(device: uuid.UUID) -> bool:
         return visible_ids is None or device in visible_ids
 
+    def name(device: uuid.UUID, other: uuid.UUID) -> str | None:
+        return answered_name(ends.get(device), visible(device), ends.get(other), visible(other))
+
     items = [
         ListedConnectionResponse(
             **ConnectionResponse.model_validate(row).model_dump(),
-            device_a_name=names.get(row.device_a_id),
+            device_a_name=name(row.device_a_id, row.device_b_id),
             device_a_visible=visible(row.device_a_id),
-            device_b_name=names.get(row.device_b_id),
+            device_b_name=name(row.device_b_id, row.device_a_id),
             device_b_visible=visible(row.device_b_id),
         )
         for row in rows

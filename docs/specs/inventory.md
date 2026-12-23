@@ -1013,9 +1013,9 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
-  `dut_only` on, so a granted non-Management device is not listed. The name of a device
-  cabled to a visible one reaches them with the cable, not from here (`topology.md`,
-  TOPO-CONN-15). \
+  `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
+  device cabled to a visible one that is not a switch reaches them with the cable, not
+  from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
