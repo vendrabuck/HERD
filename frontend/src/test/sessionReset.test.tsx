@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
@@ -15,7 +15,7 @@ import { LoginPage } from "@/pages/LoginPage";
 import apiClient from "@/api/client";
 import { useLogout } from "@/api/auth";
 import { tokenSubject, useAuthStore } from "@/stores/authStore";
-import { usePreferencesStore } from "@/stores/preferencesStore";
+import { _flushPendingPatchForTest, usePreferencesStore } from "@/stores/preferencesStore";
 
 /*
  * Issue #1333 review, finding 1: every path into the signed-out state empties
@@ -232,5 +232,73 @@ describe("every sign-out empties the cache and unbinds the return path (issue #1
     expect(cacheSizeAtSignOut).toEqual([0]);
     expect(useAuthStore.getState().accessToken).toBe(BOB);
     expect(usePreferencesStore.getState().savedFilters).toEqual({});
+  });
+});
+
+describe("a change of the signed-in account with no sign-out clears both too (issue #2253)", () => {
+  const FILTER = { search: "alice", status: "OFFLINE" };
+  let patches: number;
+
+  beforeEach(() => {
+    patches = 0;
+    server.use(
+      http.patch("/api/user-profile/preferences", () => {
+        patches += 1;
+        return HttpResponse.json({});
+      }),
+    );
+  });
+
+  it("the preferences store is cleared, and a change not yet sent is dropped", async () => {
+    usePreferencesStore.getState().setSavedFilter("inventory", FILTER);
+    useAuthStore.getState().setTokens(BOB, "RB");
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+    expect(cacheSizeAtSignOut).toEqual([]);
+    expect(usePreferencesStore.getState()).toMatchObject({
+      savedFilters: {},
+      pageSizes: {},
+      extras: {},
+      loaded: false,
+      loadFailure: null,
+    });
+    _flushPendingPatchForTest();
+    // Past the store's debounce and one request.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(patches).toBe(0);
+  });
+
+  it("the query cache is cleared: a query in use is asked again, one out is not accepted", async () => {
+    renderApp();
+    expect(await screen.findByText("Alice's private reservation")).toBeInTheDocument();
+    client.setQueryData(["reservations"], ["alice's list"]);
+    let answer!: (value: string) => void;
+    const out = client
+      .fetchQuery({
+        queryKey: ["devices"],
+        queryFn: () => new Promise<string>((resolve) => (answer = resolve)),
+      })
+      .catch(() => "refused");
+
+    act(() => useAuthStore.getState().setTokens(BOB, "RB"));
+    expect(client.getQueryData(["reservations"])).toBeUndefined();
+    await waitFor(() =>
+      expect(screen.queryByText("Alice's private reservation")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(["reservation", "alice-res-1"])?.status).toBe("error"),
+    );
+    answer("alice's devices");
+    await out;
+    expect(client.getQueryData(["devices"])).toBeUndefined();
+  });
+
+  it("new tokens of the same account clear neither", () => {
+    client.setQueryData(["reservations"], ["alice's list"]);
+    useAuthStore.getState().setTokens(fakeJwt("alice", 2), "RA2");
+    expect(client.getQueryData(["reservations"])).toEqual(["alice's list"]);
+    expect(usePreferencesStore.getState()).toMatchObject({
+      loaded: true,
+      savedFilters: { inventory: { search: "alice" } },
+    });
   });
 });
