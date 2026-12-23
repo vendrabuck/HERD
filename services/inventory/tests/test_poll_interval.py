@@ -286,3 +286,62 @@ async def test_health_config_route_not_swallowed_by_device_id_path(client):
     )
     assert resp.status_code == 200
     assert resp.json() == []
+
+
+# --- One resolution of the interval, whichever route names it (issue #2216) ---
+
+# (the device's stored value, its template's, the resolved one). The API refuses a value
+# below 30; a direct database change can leave one, and every route then names it as it is.
+STORED = {
+    "own": (120, None, 120),
+    "own_over_template": (60, 300, 60),
+    "template": (None, 300, 300),
+    "none": (None, None, None),
+    "own_below_floor": (10, 300, 10),
+    "template_below_floor": (None, 5, 5),
+    "own_zero": (0, 300, 0),
+    "template_zero": (None, 0, 0),
+    "largest": (2147483647, 300, 2147483647),
+}
+
+
+@pytest.mark.asyncio
+async def test_every_route_names_the_same_interval_for_a_device(client):
+    """The internal batch answer, the registry route, and the device reads. A device with
+    no interval is null in the batch answer, its field present, and not in the registry."""
+    from app.models.device import Device
+    from app.models.template import DeviceTemplate
+    from sqlalchemy import update
+
+    ids = {}
+    for case, (own, inherited, _) in STORED.items():
+        template_id = await _make_template(client)
+        ids[case] = (await _make_device(client, template_id))["id"]
+        async with TestSessionLocal() as db:
+            await db.execute(
+                update(DeviceTemplate)
+                .where(DeviceTemplate.id == uuid.UUID(template_id))
+                .values(poll_interval_seconds=inherited)
+            )
+            await db.execute(
+                update(Device)
+                .where(Device.id == uuid.UUID(ids[case]))
+                .values(poll_interval_seconds=own)
+            )
+            await db.commit()
+    token = {"X-Internal-Token": "test-token"}
+
+    batch = await client.post(
+        "/internal/devices/batch", json={"device_ids": list(ids.values())}, headers=token
+    )
+    registry = await client.get("/devices/health-config", headers=token)
+
+    assert (batch.status_code, registry.status_code) == (200, 200)
+    named = {row["id"]: row["resolved_poll_interval_seconds"] for row in batch.json()}
+    listed = {row["device_id"]: row["resolved_interval_seconds"] for row in registry.json()}
+    expected = {ids[case]: resolved for case, (_, _, resolved) in STORED.items()}
+    assert named == expected
+    assert listed == {d: value for d, value in expected.items() if value is not None}
+    for device_id, resolved in expected.items():
+        body = (await client.get(f"/devices/{device_id}")).json()
+        assert body["resolved_poll_interval_seconds"] == resolved
