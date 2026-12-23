@@ -10,6 +10,9 @@ from app.services.inventory_client import (
     fetch_inventory_summary,
 )
 
+TPL_1 = "11111111-1111-1111-1111-111111111111"
+TPL_2 = "22222222-2222-2222-2222-222222222222"
+
 
 def test_summary_prompt_block_sorted():
     s = InventorySummary({"Bravo": 2, "Alpha": 5})
@@ -53,13 +56,13 @@ async def test_fetch_inventory_summary_aggregates_counts(monkeypatch):
                 json={
                     "items": [
                         {
-                            "id": "tpl-1",
+                            "id": TPL_1,
                             "name": "EX3400",
                             "vendor": "Juniper Networks",
                             "model": "EX3400",
                         },
                         {
-                            "id": "tpl-2",
+                            "id": TPL_2,
                             "name": "Ubuntu Client",
                             "vendor": "Canonical",
                             "model": "Ubuntu",
@@ -72,7 +75,7 @@ async def test_fetch_inventory_summary_aggregates_counts(monkeypatch):
             )
         if request.url.path.endswith("/devices"):
             tid = request.url.params.get("template_id")
-            total = 5 if tid == "tpl-1" else 2
+            total = 5 if tid == TPL_1 else 2
             return httpx.Response(
                 200,
                 json={"items": [], "total": total, "skip": 0, "limit": 1},
@@ -134,7 +137,7 @@ async def test_fetch_inventory_summary_raises_on_devices_5xx(monkeypatch):
             return httpx.Response(
                 200,
                 json={
-                    "items": [{"id": "tpl-1", "name": "PA"}],
+                    "items": [{"id": TPL_1, "name": "PA"}],
                     "total": 1,
                     "skip": 0,
                     "limit": 500,
@@ -169,8 +172,8 @@ async def test_fetch_inventory_summary_raises_on_auth_failure(monkeypatch):
 async def test_fetch_available_devices_short_circuits_on_zero_count():
     from app.services.inventory_client import fetch_available_devices
 
-    assert await fetch_available_devices("token", "tpl-1", 0) == []
-    assert await fetch_available_devices("token", "tpl-1", -5) == []
+    assert await fetch_available_devices("token", TPL_1, 0) == []
+    assert await fetch_available_devices("token", TPL_1, -5) == []
 
 
 @pytest.mark.asyncio
@@ -182,7 +185,7 @@ async def test_fetch_available_devices_raises_on_5xx(monkeypatch):
 
     _patch_transport(monkeypatch, handler)
     with pytest.raises(InventoryUnavailableError) as exc:
-        await fetch_available_devices("token", "tpl-1", 2)
+        await fetch_available_devices("token", TPL_1, 2)
     assert exc.value.operation == "candidates"
     assert exc.value.status_code == 503
     assert "inventory:8000" not in str(exc.value)
@@ -199,7 +202,7 @@ async def test_fetch_available_devices_transport_error_is_inventory_unavailable(
 
     _patch_transport(monkeypatch, handler)
     with pytest.raises(InventoryUnavailableError) as exc:
-        await fetch_available_devices("token", "tpl-1", 2)
+        await fetch_available_devices("token", TPL_1, 2)
     assert exc.value.error_class == "ConnectError"
     assert exc.value.status_code is None
     assert "inventory:8000" not in str(exc.value)
@@ -213,7 +216,7 @@ async def test_fetch_inventory_summary_non_json_body_is_inventory_unavailable(mo
     _patch_transport(monkeypatch, handler)
     with pytest.raises(InventoryUnavailableError) as exc:
         await fetch_inventory_summary("token")
-    assert exc.value.error_class == "JSONDecodeError"
+    assert exc.value.error_class == "UpstreamBodyUnusable"
 
 
 @pytest.mark.asyncio
@@ -242,7 +245,7 @@ def _summary_handler(devices_answer):
             return httpx.Response(
                 200,
                 json={
-                    "items": [{"id": "tpl-1", "name": "PA"}],
+                    "items": [{"id": TPL_1, "name": "PA"}],
                     "total": 1,
                     "skip": 0,
                     "limit": 500,

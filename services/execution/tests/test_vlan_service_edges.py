@@ -21,6 +21,7 @@ from app.services.vlan_service import (
     VLAN_MAX,
     VLAN_MIN,
     FabricResolver,
+    VlanAllocationContended,
     _derive_vlan_id,
     fetch_fabric_id,
     find_or_assign_vlan,
@@ -222,7 +223,7 @@ async def test_assign_vlan_raises_on_persistent_contention(db, monkeypatch):
     monkeypatch.setattr(db, "rollback", _count_rollback)
 
     rid = str(uuid.uuid4())
-    with pytest.raises(RuntimeError, match="persistent contention"):
+    with pytest.raises(VlanAllocationContended, match="persistent contention"):
         await find_or_assign_vlan(db, rid, FABRIC, [SWITCH], _resolver())
 
     # One rollback per retry attempt.

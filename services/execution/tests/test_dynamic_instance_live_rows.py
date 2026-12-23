@@ -393,12 +393,15 @@ async def test_every_other_status_of_the_hold_read_is_transient(status):
         "found a number",
     ],
 )
-async def test_a_malformed_hold_body_is_transient(body):
+async def test_a_malformed_hold_body_is_transient(body, request):
     from app.services.wiring.upstream import TransientUpstreamError, _fetch_recipe_hold
 
     async with _hold_client(200, body, []) as client:
         with pytest.raises(TransientUpstreamError) as excinfo:
             await _fetch_recipe_hold(HOLD_TEMPLATE, HOLD_HYPERVISOR, client)
+    reason = {"not json": "not_json", "a list": "wrong_type"}.get(
+        request.node.callspec.id, "wrong_field"
+    )
     assert str(excinfo.value) == (
-        f"hold template {HOLD_TEMPLATE}: upstream answered with a malformed body"
+        f"hold template {HOLD_TEMPLATE}: upstream answered with a malformed body ({reason})"
     )

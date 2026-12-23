@@ -299,7 +299,7 @@ async def test_scheduler_forwards_dry_run_to_execution():
     class _FakeResp:
         status_code = 201
 
-        def json(self):
+        def json(self, **_kwargs):
             return {"id": str(uuid.uuid4()), "status": "SUCCESS"}
 
     async def _capture_post(url, json=None, headers=None, timeout=None):

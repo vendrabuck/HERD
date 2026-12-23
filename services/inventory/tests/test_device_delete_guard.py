@@ -312,7 +312,7 @@ async def test_reservations_unparseable_body_blocks_delete_with_503():
     class _HtmlResponse:
         status_code = 200
 
-        def json(self):
+        def json(self, **_kwargs):
             raise ValueError("Expecting value: line 1 column 1 (char 0)")
 
     with (
