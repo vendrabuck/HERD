@@ -212,14 +212,17 @@ def test_a_move_leaves_out_a_ticked_user_the_search_hides(pw_page):
         )
         assert members() == {hidden["id"]}
     finally:
-        resp = pw_api(pw_page, "DELETE", f"/auth/groups/{group_id}", allow_errors=True)
-        log_cleanup_failure("user group", group_id, resp)
-        if in_default:
-            resp = pw_api(
-                pw_page,
-                "POST",
-                f"/auth/groups/{default_group}/members/bulk",
-                json={"user_ids": in_default},
-                allow_errors=True,
-            )
-            log_cleanup_failure("Not Grouped membership", str(in_default), resp)
+        # Each cleanup runs also when the other raises (a timeout).
+        try:
+            if in_default:
+                resp = pw_api(
+                    pw_page,
+                    "POST",
+                    f"/auth/groups/{default_group}/members/bulk",
+                    json={"user_ids": in_default},
+                    allow_errors=True,
+                )
+                log_cleanup_failure("Not Grouped membership", str(in_default), resp)
+        finally:
+            resp = pw_api(pw_page, "DELETE", f"/auth/groups/{group_id}", allow_errors=True)
+            log_cleanup_failure("user group", group_id, resp)
