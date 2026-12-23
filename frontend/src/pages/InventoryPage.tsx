@@ -6,7 +6,6 @@ import {
   usePaginatedDevices,
   useCreateDevice,
   useBulkDeleteDevices,
-  useAllDeviceNames,
   deviceCabledCount,
   DEVICE_LISTS_KEY,
 } from "@/api/inventory";
@@ -16,6 +15,7 @@ import { fetchPorts, useCreatePort, usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { fetchTemplate, useTemplates } from "@/api/templates";
 import { useAuthStore } from "@/stores/authStore";
+import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { copyName } from "@/lib/copyName";
 import {
   copyOutcomeText,
@@ -41,6 +41,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
+import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
@@ -108,9 +109,8 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
+function ExpandedPortsRow({ device, colSpan }: {
   device: Device;
-  deviceNameMap: Map<string, string> | undefined;
   colSpan: number;
 }) {
   const portsQuery = usePorts(device.id);
@@ -122,19 +122,7 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
   // port (issue #1320), so it fails the panel like a failed ports fetch.
   const connectionsState = loadState(connectionsQuery);
 
-  const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
-    if (!connections) return map;
-    for (const conn of connections) {
-      const isA = conn.device_a_id === device.id;
-      const thisPort = isA ? conn.port_a : conn.port_b;
-      const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
-      const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
-    }
-    return map;
-  }, [connections, device.id, deviceNameMap]);
+  const farEnds = useMemo(() => cableFarEndsByPort(connections, device.id), [connections, device.id]);
 
   return (
     <tr className="bg-gray-50/50">
@@ -180,18 +168,13 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
                   </thead>
                   <tbody>
                     {ports.map((port) => {
-                      const conn = connectionMap.get(port.name);
+                      const ends = farEnds.get(port.name);
                       return (
                         <tr key={port.id} className="border-t border-gray-100">
                           <td className="py-1 pr-4 font-mono text-gray-900">{port.name}</td>
                           <td className="py-1 text-gray-600">
-                            {conn ? (
-                              <Link
-                                to={`/inventory/${conn.deviceId}`}
-                                className="text-blue-600 hover:text-blue-800 hover:underline"
-                              >
-                                {conn.deviceName}, {conn.portName}
-                              </Link>
+                            {ends ? (
+                              <CableFarEnds ends={ends} />
                             ) : (
                               <span className="text-gray-400">Not connected</span>
                             )}
@@ -466,7 +449,6 @@ export function InventoryPage() {
   const listLoading = devicesQuery.isLoading || templatePending;
   const devices = data?.items;
   const total = data?.total ?? 0;
-  const { data: deviceNameMap } = useAllDeviceNames();
 
   // The bulk selection is tagged with the view it was made in (page, page
   // size, applied search, and filters) and dropped under any other view; under
@@ -826,7 +808,6 @@ export function InventoryPage() {
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}
-                                deviceNameMap={deviceNameMap}
                                 colSpan={isAdmin ? 8 : 6}
                               />
                             )}

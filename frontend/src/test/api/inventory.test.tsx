@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
@@ -8,7 +8,10 @@ import { describe, it, expect, vi } from "vitest";
 import { server } from "../mocks/server";
 import {
   deleteDeviceErrorMessage,
+  useBulkDeleteDevices,
+  useDeleteDevice,
   useDevice,
+  useUpdateDevice,
   usePaginatedDevices,
   useAllDeviceNames,
   useAllDevices,
@@ -18,6 +21,7 @@ import {
   HYDRATION_TIMEOUT_MS,
 } from "@/api/inventory";
 import apiClient, { REFRESH_TIMEOUT_MS } from "@/api/client";
+import { useDeviceConnections } from "@/api/connections";
 import { useAuthStore } from "@/stores/authStore";
 import type { CanvasData, DeviceNodeData } from "@/types/topology.types";
 
@@ -709,6 +713,71 @@ describe("hydrateCanvasNodes", () => {
     // blank default renderer, so the discriminator is set regardless.
     expect(hydrated.nodes[0].type).toBe("deviceNode");
   });
+});
+
+// The tables that say what a port is cabled to take the far device's name from
+// the cable (TOPO-CONN-15), kept for the app's 30 seconds under ["connections"].
+describe("a change to a device that the cables' names follow (issue #2154)", () => {
+  type Act = { mutateAsync: (variables: never) => Promise<unknown> };
+  const noContent = () => new HttpResponse(null, { status: 204 });
+  const ROWS: [string, () => Act, unknown, "put" | "delete", () => Response, string[]][] = [
+    [
+      "useUpdateDevice",
+      useUpdateDevice as () => Act,
+      { id: "far", data: { name: "new-name" } },
+      "put",
+      () => HttpResponse.json(device({ id: "far", name: "new-name" })),
+      ["new-name"],
+    ],
+    ["useDeleteDevice", useDeleteDevice as () => Act, "far", "delete", noContent, []],
+    [
+      "useDeleteDevice, its answer lost,",
+      useDeleteDevice as () => Act,
+      "far",
+      "delete",
+      () => HttpResponse.error(),
+      [],
+    ],
+    ["useBulkDeleteDevices", useBulkDeleteDevices as () => Act, ["far"], "delete", noContent, []],
+  ];
+
+  it.each(ROWS)(
+    "%s has the cables read again, so no table keeps the old name",
+    async (_name, useAction, variables, method, answer, after) => {
+      let names = ["old-name"];
+      server.use(
+        http.get("/api/cabling/connections", () =>
+          HttpResponse.json({
+            items: names.map((name) => ({ id: "c1", device_b_id: "far", device_b_name: name })),
+            total: names.length,
+            skip: 0,
+            limit: 500,
+          }),
+        ),
+        http[method]("/api/inventory/devices/far", () => {
+          names = after;
+          return answer();
+        }),
+      );
+      const client = createQueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+      });
+      const { result } = renderHook(
+        () => ({ cables: useDeviceConnections("near"), action: useAction() }),
+        {
+          wrapper: ({ children }: { children: ReactNode }) => (
+            <QueryClientProvider client={client}>{children}</QueryClientProvider>
+          ),
+        },
+      );
+      const shown = () => result.current.cables.data?.map((c) => c.device_b_name);
+      await waitFor(() => expect(shown()).toEqual(["old-name"]));
+      await act(async () => {
+        await result.current.action.mutateAsync(variables as never).catch(() => undefined);
+      });
+      await waitFor(() => expect(shown()).toEqual(after));
+    },
+  );
 });
 
 describe("deleteDeviceErrorMessage text shapes (issue #1314)", () => {
