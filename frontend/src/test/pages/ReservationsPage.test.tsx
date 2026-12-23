@@ -123,6 +123,8 @@ beforeEach(() => {
     http.get("/api/inventory/devices", () =>
       HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 }),
     ),
+    // An unserved category list is a failed one, which the Category filter reports (#2226).
+    http.get("/api/reservations/purpose-categories", () => HttpResponse.json({ categories: [] })),
     // The create-reservation modal fetches dynamic templates once opened.
     http.get("/api/inventory/templates", () =>
       HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 }),

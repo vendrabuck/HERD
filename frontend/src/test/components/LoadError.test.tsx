@@ -22,6 +22,15 @@ describe("LoadError (issue #1320)", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it("puts the page's note on its own line after the reason", () => {
+    render(<LoadError what="drivers" error={null} note="The rest still works." onRetry={() => {}} />);
+    const alert = screen.getByRole("alert");
+    expect([...alert.querySelectorAll("p")].map((p) => p.textContent)).toEqual([
+      "Could not load drivers. The server's answer could not be read.",
+      "The rest still works.",
+    ]);
+  });
+
   it("renders a detail that looks like markup as text", () => {
     render(
       <LoadError
