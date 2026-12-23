@@ -2,18 +2,21 @@ import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useCurrentUser, useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
-import { usePreferencesStore } from "@/stores/preferencesStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
+import { PreferencesLoadNotice } from "@/components/layout/PreferencesLoadNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
+import { usePreferencesLoad } from "@/hooks/usePreferencesLoad";
 import { useRouteTitle } from "@/hooks/useRouteTitle";
 
 export function AppLayout() {
   const { data: user } = useCurrentUser();
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const account = useAuthStore((s) => s.lastSubject);
   const logout = useLogout();
   const navigate = useNavigate();
   const location = useLocation();
@@ -44,8 +47,9 @@ export function AppLayout() {
 
   useEffect(() => {
     useAuthStore.getState().setUser(user ?? null);
-    if (user) usePreferencesStore.getState().load();
   }, [user]);
+  // The cached user outlives a sign-out until this layout unmounts.
+  usePreferencesLoad(isAuthenticated ? (user?.id ?? null) : null, location.pathname);
 
   const handleLogout = async () => {
     // A refused logout still signs the user out: logoutUnderRefreshLock clears
@@ -205,8 +209,12 @@ export function AppLayout() {
         </div>
       </header>
 
+      <PreferencesLoadNotice />
+
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
-        <RouteErrorBoundary>
+        {/* Issue #2253: a page holds filters and typed text of its own, so it
+            starts anew when the signed-in account changes under it. */}
+        <RouteErrorBoundary key={account}>
           {/* Issue #1340: a lazy page suspends here while its chunk loads, so
               the header and navigation stay mounted; a failed load throws
               PageLoadError to the boundary above. */}

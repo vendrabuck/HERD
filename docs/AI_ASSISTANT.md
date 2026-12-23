@@ -176,6 +176,8 @@ Errors:
 
 The three statuses above (502/503/504) all have the same carve-out: if a write tool already produced a real side effect (a scheduled config apply or a proposed config version, for example) before the failure struck on a LATER step of the same turn, the assistant does not roll the turn back either. It returns 200 instead, with the real `tool_calls` and `pending_apply` from what ran, a fixed answer ("The steps above ran, but the assistant could not finish this reply. Review the results before continuing."), `stop_reason: "incomplete"`, and `incomplete` set to a reason code: `"timeout"`, `"provider_unavailable"`, or `"ai_error"` (the last one also covers the tool-iteration budget being exhausted). `incomplete` is `null` on every ordinary response, including the no-text-after-tools fallback above. A turn that fails before any tool produced a side effect keeps the plain error status and rollback described above.
 
+When inventory accepted a write tool's request but its answer could not be read, the call still counts as done: its `error` is null, the model is told not to repeat it and where on the device's page the person finds the version or the dry run, and `pending_apply` is null for a dry run whose job id is not known, so no confirmation dialog opens.
+
 Note: the iter-1 413 response (rendered context exceeded a size ceiling) no longer exists. Per-tool-result truncation handles oversized payloads instead, with a `... [truncated: N chars omitted]` marker appended to the affected tool result.
 
 ## Streaming endpoint (SSE)

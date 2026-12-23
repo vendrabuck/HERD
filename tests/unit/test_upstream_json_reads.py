@@ -25,11 +25,10 @@ Pure AST, no imports of the scanned code: the scan reads every `*.py` file under
 
 An import anywhere in the file binds the name for the whole file, a function-local
 one included, and so does an assignment. Reservations, execution, and inventory must have
-no finding, and `herd_common` one: the reader's own `resp.json(...)`. Five files of
-ai-orchestrator are not moved yet: `AI_ORCHESTRATOR_NOT_MOVED` names each with the most
-findings it may have, so a new bare read fails in every file of that service, a listed
-one included, while a file that moves some of its reads passes with the old number (lower
-it then).
+no finding, and `herd_common` one: the reader's own `resp.json(...)`. No file of
+ai-orchestrator may have one either: `AI_ORCHESTRATOR_NOT_MOVED`, which would name a file
+and the most findings it may have, is empty, so a new bare read fails in every file of
+that service.
 
 Limits. The scan reads the source; it does not run it:
 
@@ -43,8 +42,7 @@ Limits. The scan reads the source; it does not run it:
 - not caught in execution, inventory, and `herd_common`: `json.loads` of a body put in a name first
   (`raw = resp.text`, then `json.loads(raw)`), or read by another attribute;
 - not caught in ai-orchestrator: any `json.loads`, since the service parses model text
-  held in attributes named `text`; and a new bare read in a listed file that replaces a
-  moved one before the number is lowered;
+  held in attributes named `text`;
 - not looked for: another JSON library (`orjson`, `ujson`, `simplejson`),
   `json.JSONDecoder`, and pydantic's `model_validate_json` or
   `TypeAdapter.validate_json`; whether a site checks the fields it uses; what it logs;
@@ -81,15 +79,9 @@ SCANNED = {
 # The one bare read there is: the shared reader's own.
 THE_READER = {"services/common/herd_common/upstream_body.py": 1}
 
-# The files of ai-orchestrator that still read a peer's body with a bare `.json()`, and
-# the most findings each may have. Lower a number, or drop the file, when it moves.
-AI_ORCHESTRATOR_NOT_MOVED = {
-    "services/ai-orchestrator/app/services/availability_client.py": 1,
-    "services/ai-orchestrator/app/services/cabling_client.py": 1,
-    "services/ai-orchestrator/app/services/reservation_context.py": 1,
-    "services/ai-orchestrator/app/services/tools.py": 15,
-    "services/ai-orchestrator/app/services/transcript_retention.py": 1,
-}
+# The files of ai-orchestrator that read a peer's body with a bare `.json()`, and the most
+# findings each may have: none.
+AI_ORCHESTRATOR_NOT_MOVED: dict[str, int] = {}
 
 
 def _holds_a_body(call: ast.Call) -> bool:

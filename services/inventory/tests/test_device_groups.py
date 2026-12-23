@@ -1396,6 +1396,11 @@ def _auth_ignores_skip(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
     return _group_rows(0)
 
 
+def _auth_never_ends(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
+    """A full page of groups not listed before, on every request."""
+    return _group_rows(page)
+
+
 def _auth_honest(full_pages: int, last: int = 0):
     def page_rows(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
         index = skip // 500
@@ -1407,9 +1412,9 @@ def _auth_honest(full_pages: int, last: int = 0):
 
 
 UNENDED_GROUP_LISTS = {
-    "ignores-skip-no-total": (_auth_ignores_skip, _ABSENT_TOTAL),
-    "ignores-skip-huge-total": (_auth_ignores_skip, 10**9),
-    "ignores-skip-string-total": (_auth_ignores_skip, "500"),
+    "never-ends-no-total": (_auth_never_ends, _ABSENT_TOTAL),
+    "never-ends-huge-total": (_auth_never_ends, 10**9),
+    "never-ends-string-total": (_auth_never_ends, "500"),
     "honest-pages-total-past-the-bound": (_auth_honest(205), 100_001),
     "one-page-over-the-bound": (_auth_honest(200, 1), 100_001),
     "bound-full-pages-no-total": (_auth_honest(200), _ABSENT_TOTAL),
@@ -1423,7 +1428,7 @@ UNENDED_GROUP_LISTS = {
 )
 async def test_fetch_user_group_names_list_not_ended_within_the_bound_is_503(page_rows, total):
     """INV-GRP-12 (issue #1991): an auth whose group list has not ended after 200 pages
-    (it ignores `skip`, sends no `total` or one that is not a count, or one past what
+    (it never sends a short page, and no `total` or one that is not a count, or one past what
     200 pages hold), while a wanted group is still unnamed, gets exactly 200 requests at
     skips 0 to 99,500 and the lookup answers the 503 of INV-GRP-11; it never returns
     the groups not read as unnamed. With the bound removed, request 201 raises
@@ -1481,7 +1486,7 @@ async def test_fetch_user_group_names_list_that_ends_within_the_bound_is_answere
 @pytest.mark.timeout(60)
 async def test_device_groups_route_answers_503_when_auth_group_list_never_ends(client):
     """INV-GRP-11 and INV-GRP-12 through the route (issue #1991): auth's group list,
-    faked at `call_service`, ignores `skip` and never ends; the by-device lookup
+    faked at `call_service`, never ends; the by-device lookup
     answers 503 with the fixed detail after 200 requests."""
     from app.services import auth_groups as ag
 
@@ -1490,7 +1495,7 @@ async def test_device_groups_route_answers_503_when_auth_group_list_never_ends(c
     group = await _create_device_group(client, "EndlessGroup")
     await _populate(client, group["id"], [dev["id"]], [str(uuid.UUID(int=10**12))])
 
-    fake = _fake_auth(_auth_ignores_skip, _ABSENT_TOTAL)
+    fake = _fake_auth(_auth_never_ends, _ABSENT_TOTAL)
     with patch.object(ag, "call_service", new=fake):
         resp = await client.get(
             f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
@@ -1499,6 +1504,79 @@ async def test_device_groups_route_answers_503_when_auth_group_list_never_ends(c
     assert resp.status_code == 503, resp.text
     assert resp.json() == {"detail": UNENDED_DETAIL}
     assert fake.await_count == GROUP_WALK_BOUND
+
+
+# --- issue #2021: the walk counts distinct groups, and a repeated group is unusable ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [1000, 10**9, _ABSENT_TOTAL], ids=["two-pages", "huge", "absent"])
+async def test_an_auth_that_repeats_its_first_page_is_503_never_an_unnamed_group(total, caplog):
+    """INV-GRP-12: an auth that ignores `skip` and answers page 1 again, with a `total` of
+    two pages, used to end the walk and leave the wanted group on page 2 unnamed. Now the
+    second request's page is an unusable answer: the 503 of INV-GRP-11, logged by its
+    fixed reason."""
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    fake = _fake_auth(_auth_ignores_skip, total)
+    with patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([_group_rows(1)[3][0]], "Bearer t")
+    assert (exc.value.status_code, exc.value.detail) == (503, UNUSABLE_NAMES_DETAIL)
+    assert "(list_repeated)" in caplog.text
+    assert [c.kwargs["params"]["skip"] for c in fake.await_args_list] == [0, 500]
+
+
+@pytest.mark.asyncio
+async def test_one_group_repeated_on_the_last_page_is_503():
+    """One repeat is enough, beside the wanted group and on a short page too."""
+    from app.services import auth_groups as ag
+    from fastapi import HTTPException
+
+    def page_rows(page: int, skip: int) -> list[tuple[uuid.UUID, str]]:
+        return _group_rows(0) if page == 0 else [_group_rows(0)[-1], *_group_rows(1, 2)]
+
+    fake = _fake_auth(page_rows, _ABSENT_TOTAL)
+    with patch.object(ag, "call_service", new=fake):
+        with pytest.raises(HTTPException) as exc:
+            await ag.fetch_user_group_names([_group_rows(1)[0][0]], "Bearer t")
+    assert (exc.value.status_code, exc.value.detail) == (503, UNUSABLE_NAMES_DETAIL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [1000, _ABSENT_TOTAL], ids=["by-total", "by-short-page"])
+async def test_an_honest_two_page_group_list_names_a_group_on_each_page(total):
+    """The control: distinct groups on both pages are all read, and a group auth does not
+    list stays unnamed once the list ended."""
+    from app.services import auth_groups as ag
+
+    (first, first_name), (last, last_name) = _group_rows(0)[0], _group_rows(1)[-1]
+    fake = _fake_auth(_auth_honest(2), total)
+    with patch.object(ag, "call_service", new=fake):
+        named = await ag.fetch_user_group_names([first, last, uuid.UUID(int=10**12)], "Bearer t")
+    assert named == {first: first_name, last: last_name}
+
+
+@pytest.mark.asyncio
+async def test_device_groups_route_answers_503_when_auth_repeats_its_first_page(client):
+    """INV-GRP-11 and INV-GRP-12 through `GET /device-groups/device/{id}` (issue #2021)."""
+    from app.services import auth_groups as ag
+
+    template = await _create_template(client, "RepeatTpl")
+    dev = await _create_device(client, template["id"], "repeat-dev")
+    group = await _create_device_group(client, "RepeatGroup")
+    await _populate(client, group["id"], [dev["id"]], [str(_group_rows(1)[3][0])])
+
+    fake = _fake_auth(_auth_ignores_skip, 1000)
+    with patch.object(ag, "call_service", new=fake):
+        resp = await client.get(
+            f"/device-groups/device/{dev['id']}", headers={"Authorization": "Bearer t"}
+        )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"detail": UNUSABLE_NAMES_DETAIL}
+    assert fake.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1520,7 +1598,7 @@ async def test_fetch_user_group_names_takes_its_bound_from_the_shared_constant(m
         calls += 1
         if calls > 3:
             raise _AuthHardStop(f"request {calls} past the shared bound of 3")
-        rows = _group_rows(0)
+        rows = _group_rows(calls - 1)
         return httpx.Response(200, json={"items": [{"id": str(g), "name": n} for g, n in rows]})
 
     fake = AsyncMock(side_effect=answer)
