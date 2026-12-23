@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation), reservations (the names of a reservation device's cable far ends that are switches: name and connection type), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1013,7 +1013,9 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
-  `dut_only` on, so a granted non-Management device is not listed. \
+  `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
+  device cabled to a visible device under test (INV-LIST-3) reaches them with the cable,
+  not from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
@@ -1139,9 +1141,10 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
-  `Management` package. \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
+  `Management` package: HERD's one definition of a device under test, which cabling's
+  cable list judges by too (`topology.md`, TOPO-CONN-15). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`); `services/common/herd_common/connection_types.py` (`DUT_CONNECTION_TYPES`, `connection_type_is_dut`) \
+  Pinned by: `services/inventory/tests/test_dut_connection_types.py` (`test_every_connection_type_is_classified`, `test_the_shared_set_is_exactly_the_dut_members`, `test_dut_only_keeps_exactly_the_devices_the_shared_judgment_calls_duts`); `services/inventory/tests/test_devices.py` (`test_list_devices_dut_only_filter`); `services/inventory/tests/test_drivers.py` (`test_dut_only_filters_infrastructure_devices`)
 - **INV-LIST-4.** `skip` is at least 0 and `limit` is 1 to 500 (default 50); `total`
   counts every matching device, not just the page. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`); `services/inventory/app/services/inventory_service.py` (`list_devices`) \
@@ -1194,7 +1197,8 @@ filter pages through the device templates instead of stopping at the first 500
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`keeps an expanded row open when a list change still contains it`, `drops an expanded row whose id left the list and does not resurrect it`, `still clears the bulk selection on a list change while keeping the expansion`); `frontend/src/test/pages/InventoryPage.test.tsx` (`prunes expansion and clears selection when a filter changes the list`, `keeps a refused row and a listed row with no usable answer selected, and drops the deleted ones once the list is read`)
 - **INV-LIST-13.** An expanded row lists the device's ports and, per port, the device
-  and port it is cabled to, matched by port name. When the ports fetch fails, the row
+  and port it is cabled to, matched by port name and drawn as TOPO-CONN-16 says
+  (`topology.md`). When the ports fetch fails, the row
   shows `Could not load this device's ports.` and the server's reason with Retry in place
   of the list, never `No ports configured`; a device whose ports fetch answered empty
   shows `No ports configured` whatever its connections fetch did. For a device with
