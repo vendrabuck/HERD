@@ -20,6 +20,8 @@ import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { groupLabel, resolvedDeviceLabel } from "@/lib/nameLabels";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { useReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -57,7 +59,7 @@ export function DeviceGroupDetailPage() {
   const devicesQuery = useAllDevices();
   const { data: allDevices } = devicesQuery;
   const userGroupsQuery = useGroups();
-  const { data: allUserGroups } = userGroupsQuery;
+  const { data: allUserGroups, isError: userGroupsFailed } = userGroupsQuery;
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -99,7 +101,7 @@ export function DeviceGroupDetailPage() {
     () =>
       (group?.devices ?? []).map((d) => ({
         id: d.device_id,
-        label: d.device_name ?? d.device_id,
+        label: resolvedDeviceLabel(d.device_name).text,
         sublabel: d.template_name ?? undefined,
       })),
     [group?.devices]
@@ -119,15 +121,13 @@ export function DeviceGroupDetailPage() {
 
   const assignedUGs: TransferItem[] = useMemo(
     () =>
-      (group?.user_groups ?? []).map((ug) => {
-        const found = allUserGroups?.find((g) => g.id === ug.user_group_id);
-        return {
-          id: ug.user_group_id,
-          label: found?.name ?? ug.user_group_id,
-          sublabel: found?.description ?? undefined,
-        };
-      }),
-    [group?.user_groups, allUserGroups]
+      (group?.user_groups ?? []).map((ug) => ({
+        id: ug.user_group_id,
+        label: groupLabel(ug.user_group_id, { data: allUserGroups, isError: userGroupsFailed }).text,
+        sublabel:
+          allUserGroups?.find((g) => g.id === ug.user_group_id)?.description ?? undefined,
+      })),
+    [group?.user_groups, allUserGroups, userGroupsFailed]
   );
 
   if (groupState === "loading") {
@@ -345,7 +345,11 @@ export function DeviceGroupDetailPage() {
                     {group.devices.map((d) => (
                       <tr key={d.device_id} className="hover:bg-gray-50">
                         <td className="px-4 py-2 font-medium text-gray-900">
-                          {d.device_name ?? d.device_id}
+                          <NameOrWords
+                            label={resolvedDeviceLabel(d.device_name)}
+                            kind="Device"
+                            id={d.device_id}
+                          />
                         </td>
                         <td className="px-4 py-2 text-gray-600">
                           {d.template_name ?? "-"}
@@ -388,19 +392,20 @@ export function DeviceGroupDetailPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {group.user_groups.map((ug) => {
-                      const found = allUserGroups?.find((g) => g.id === ug.user_group_id);
-                      return (
-                        <tr key={ug.user_group_id} className="hover:bg-gray-50">
-                          <td className="px-4 py-2 font-medium text-gray-900">
-                            {found?.name ?? ug.user_group_id}
-                          </td>
-                          <td className="px-4 py-2 text-gray-500">
-                            {new Date(ug.assigned_at).toLocaleDateString()}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {group.user_groups.map((ug) => (
+                      <tr key={ug.user_group_id} className="hover:bg-gray-50">
+                        <td className="px-4 py-2 font-medium text-gray-900">
+                          <NameOrWords
+                            label={groupLabel(ug.user_group_id, userGroupsQuery)}
+                            kind="Group"
+                            id={ug.user_group_id}
+                          />
+                        </td>
+                        <td className="px-4 py-2 text-gray-500">
+                          {new Date(ug.assigned_at).toLocaleDateString()}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>

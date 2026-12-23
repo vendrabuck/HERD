@@ -261,6 +261,8 @@ async def test_build_canvas_device_with_no_ports_skips_attachment_with_warning(c
 
 # --- _fetch_device_ports: fail closed on an unanswerable question (#717) ---
 
+AUTH = {"Authorization": "Bearer t"}
+
 
 async def test_fetch_device_ports_404_is_treated_as_no_ports():
     """A genuine 404 means the device has no ports: not an error."""
@@ -269,7 +271,9 @@ async def test_fetch_device_ports_404_is_treated_as_no_ports():
             f"{config_module.settings.inventory_service_url.rstrip('/')}/devices/{DEVICE_A}/ports"
         ).respond(404, json={"detail": "not found"})
         async with httpx.AsyncClient() as client:
-            ports = await _fetch_device_ports(client, {"Authorization": "Bearer t"}, DEVICE_A)
+            ports = await _fetch_device_ports(
+                client, {"Authorization": "Bearer t"}, "fw-a", DEVICE_A
+            )
     assert ports == []
 
 
@@ -286,8 +290,11 @@ async def test_fetch_device_ports_5xx_raises_commit_error(caplog):
         with caplog.at_level(logging.WARNING):
             async with httpx.AsyncClient() as client:
                 with pytest.raises(CommitError) as exc_info:
-                    await _fetch_device_ports(client, {"Authorization": "Bearer t"}, DEVICE_A)
+                    await _fetch_device_ports(
+                        client, {"Authorization": "Bearer t"}, "fw-a", DEVICE_A
+                    )
     assert exc_info.value.status_code == 503
+    assert exc_info.value.message.startswith("Failed to fetch ports for fw-a")
     assert any(r.message == "ai_commit_device_ports_fetch_failed" for r in caplog.records)
 
 
@@ -304,8 +311,11 @@ async def test_fetch_device_ports_transport_failure_raises_commit_error(caplog):
             ).mock(side_effect=httpx.ConnectError("inventory unreachable"))
             with caplog.at_level(logging.WARNING):
                 with pytest.raises(CommitError) as exc_info:
-                    await _fetch_device_ports(client, {"Authorization": "Bearer t"}, DEVICE_A)
+                    await _fetch_device_ports(
+                        client, {"Authorization": "Bearer t"}, "fw-a", DEVICE_A
+                    )
     assert exc_info.value.status_code == 503
+    assert exc_info.value.message.startswith("Failed to fetch ports for fw-a")
     assert any(r.message == "ai_commit_device_ports_fetch_failed" for r in caplog.records)
 
 
@@ -371,7 +381,9 @@ async def test_port_reads_past_their_deadline_fail_the_commit_closed(monkeypatch
     # Each device is asked once: a read run again after the deadline asks one twice.
     assert len(set(asked)) == len(asked)
     assert exc.value.status_code == 503
-    assert exc.value.message == f"Failed to fetch ports for device {asked[-1]}"
+    # The device's proposal role, never its id (issue #2152).
+    role = next(d.role for d in req.devices if d.device_id == asked[-1])
+    assert exc.value.message == f"Failed to fetch ports for {role}"
     failures = [r for r in caplog.records if r.message == "ai_commit_device_ports_fetch_failed"]
     assert [r.error_class for r in failures] == ["TimeoutError"]
 

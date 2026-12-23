@@ -342,10 +342,14 @@ describe("ReservationDetailModal", () => {
     expect(screen.queryByText(/Dynamic instances/)).not.toBeInTheDocument();
   });
 
-  it("renders dynamic requests grouped by template with resolved names (issue #473)", async () => {
+  it.each([
+    ["admin", "Unknown template"],
+    ["user", "Hidden template"],
+  ])("renders dynamic requests grouped by template with resolved names (issue #473), role %s", async (role, words) => {
+    setCallerRole(role);
     // The modal resolves template ids through GET /inventory/templates
     // (template_type=dynamic). tpl-vm resolves to a name; tpl-db is absent from
-    // the response, so its row falls back to the truncated id.
+    // the response, so its row says so in words (issue #2152).
     server.use(
       http.get("/api/inventory/templates", () =>
         HttpResponse.json({
@@ -368,9 +372,22 @@ describe("ReservationDetailModal", () => {
     expect(screen.getByText("Dynamic instances (3)")).toBeInTheDocument();
     expect(await screen.findByText("ubuntu-vm")).toBeInTheDocument();
     expect(screen.getByText("x2")).toBeInTheDocument();
-    // Unresolvable template id renders truncated.
-    expect(screen.getByText("tpl-db-2")).toBeInTheDocument();
+    expect(screen.getByText(words)).toHaveAttribute("title", "Template id tpl-db-22222222");
+    expect(screen.queryByText(/tpl-db/)).not.toBeInTheDocument();
     expect(screen.getByText("x1")).toBeInTheDocument();
+  });
+
+  it("says Loading name for a dynamic template while the list is out, and Unknown template when it fails (issue #2152)", async () => {
+    let answer: (response: Response) => void = () => {};
+    server.use(
+      http.get("/api/inventory/templates", () => new Promise<Response>((r) => (answer = r))),
+    );
+    renderModal({ dynamic_requests: [{ id: "dr-1", template_id: "tpl-db-22222222" }] });
+    expect(await screen.findByText("Loading name")).toBeInTheDocument();
+    expect(screen.queryByText(/tpl-db/)).not.toBeInTheDocument();
+    answer(HttpResponse.json({ detail: "down" }, { status: 503 }));
+    expect(await screen.findByText("Unknown template")).toBeInTheDocument();
+    expect(screen.queryByText(/tpl-db/)).not.toBeInTheDocument();
   });
 
   it("releases the reservation and closes on success", async () => {

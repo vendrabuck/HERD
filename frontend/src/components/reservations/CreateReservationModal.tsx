@@ -7,6 +7,9 @@ import {
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
+import { usableName } from "@/lib/deviceLabels";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { refusedByNameText } from "@/lib/reservationRefusal";
 import { useAIStatus } from "@/api/ai";
 import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
@@ -254,6 +257,15 @@ export function CreateReservationModal({
       if (conflict) {
         setRefused({ key: requestKey, conflict });
         toast.error(`Reservation refused: ${bookedInWindowText(conflict.conflicts.length)}`);
+        return;
+      }
+      // Issue #2152: a device or template inventory did not find, or a line
+      // that cannot be wired, is named here; the server's sentence holds ids.
+      const byName = refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
+        usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
+      );
+      if (byName !== null) {
+        toast.error(byName, { className: BREAK_ANYWHERE_CLASS });
         return;
       }
       // Review fix F8 (issue #34): the old hand-extraction here passed an

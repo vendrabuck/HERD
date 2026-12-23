@@ -421,6 +421,21 @@ describe("LdapSyncPage", () => {
     );
   });
 
+  it.each([
+    ["is no longer listed", { data: [], isError: false }],
+    ["is still loading", { data: undefined, isError: false }],
+    ["could not be read", { data: undefined, isError: true, refetch: vi.fn() }],
+  ])("the delete confirmation quotes no name for a HERD group that %s (issue #2152)", (_, groups) => {
+    mockUseGroups.mockReturnValue(groups);
+    render(<LdapSyncPage />);
+    fireEvent.click(screen.getAllByText("Delete")[0]);
+    const confirmDialog = screen.getByText("Delete mapping").closest("dialog") as HTMLDialogElement;
+    const text = document.getElementById(confirmDialog.getAttribute("aria-describedby") ?? "") as HTMLElement;
+    expect(text.textContent).toBe(
+      `Delete the mapping for "${SAMPLE_MAPPING.group_dn}"? Its HERD group keeps its current members; it simply stops syncing from the directory.`,
+    );
+  });
+
   // --- Item 3: pagination clamp ---
 
   it("clamps mappings skip to the last valid page after a delete empties the current page", async () => {

@@ -1140,9 +1140,9 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_build_canvas_element_node_shape`, `test_build_canvas_attachment_edge_has_device_as_source_with_chosen_port`, `test_build_canvas_two_attachments_from_one_device_get_distinct_ports`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_with_element_produces_canvas_with_element_and_attachment`)
 - **AI-COMMIT-6.** The port lookup answers "no ports" on a 404 or another 4xx, and the
   attachment is then dropped with a warning; a 5xx answers 503
-  `Failed to fetch ports for device <id>: inventory answered HTTP <status>` and a transport
-  error 503 `Failed to fetch ports for device <id>`, before any topology is created, with no
-  upstream text. The lookups, one per device that attaches to an element, run one after
+  `Failed to fetch ports for <role>: inventory answered HTTP <status>` and a transport
+  error 503 `Failed to fetch ports for <role>`, before any topology is created, naming the
+  device by its proposal role, never its id (issue #2152), with no upstream text. The lookups, one per device that attaches to an element, run one after
   another, each with a 15 second timeout, and share one deadline set before the first,
   `PORT_READS_DEADLINE_SECONDS` (20; issue #2016): a commit can book at most 200
   devices (`reservations.md`, RES-CREATE-1), and at t seconds a read the deadline holds
@@ -1171,7 +1171,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_validate_5xx_fails_closed_with_503`, `test_commit_validate_transport_failure_fails_closed_with_503`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_validate_non_json_200_body_fails_closed_with_503`, `test_commit_validate_body_missing_valid_key_fails_closed_with_503`)
 - **AI-COMMIT-10.** `valid: false` answers 422
   `{"error": "topology_unwireable", "invalid_edges": [{edge_id, source_role, target_role, reason}], "message"}`,
-  naming devices by proposal role (an unknown id stays the id, a missing one is
+  naming devices by proposal role (an id outside the proposal and a missing one are
   `unknown`). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_validate_topology_wireable`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_unwireable_topology_with_structured_detail`)
@@ -1186,9 +1186,12 @@ route `POST /commit` (body `CommitRequest`); the flow in
   `start_time` and `end_time` are strings naming instants is relayed instead as 409 `{"error": "reservation_window_conflict",
   "message": "Failed to create reservation: <detail>", "conflicts": [...]}`, each entry
   rebuilt from those four fields alone, so no other key of the upstream body is relayed;
-  any other 409 keeps the text relay (issue #2140). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
+  any other 409 keeps the text relay (issue #2140). A refusal with `missing_device_ids`
+  beside its `detail` (RES-CREATE-23) that names devices of the commit is relayed as
+  `Failed to create reservation: <roles> not found in inventory`, their proposal roles in
+  the commit's order, never their ids (issue #2152). \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
@@ -2733,7 +2736,7 @@ stream opens are `error` frames, listed at the end.
 | 503 | `Could not read inventory; no topology was generated. Retry the request.` | inventory failed the summary or candidate read | AI-GEN-2, AI-RESOLVE-3 |
 | 503 | `Could not check device availability for the requested window; no topology was generated. Retry the request.` | reservations' availability read failed for a generate window | AI-GEN-19 |
 | 503 | `Could not read the reservation or its devices; retry the request.` | reservations or inventory failed the first-turn seed read | AI-CONV-3 |
-| 503 | `Failed to fetch ports for device <id>` (transport or the port reads' deadline) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx, transport, or deadline at commit | AI-COMMIT-6 |
+| 503 | `Failed to fetch ports for <role>` (transport or the port reads' deadline) or `...: inventory answered HTTP <status>` (5xx) | port lookup 5xx, transport, or deadline at commit | AI-COMMIT-6 |
 | 503 | `Failed to validate topology wireability: ...` | validate unreachable, 5xx, or unreadable | AI-COMMIT-9 |
 | 503 | `Recipe validator is unreachable` | execution validate-package failed | AI-RECIPE-8 |
 | 504 | `The AI model did not answer in time; no topology was generated. Retry the request.` | a generation model request past its timeout or the deadline | AI-GEN-22 |
