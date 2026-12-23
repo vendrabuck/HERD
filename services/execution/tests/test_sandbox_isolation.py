@@ -511,7 +511,12 @@ def test_checked_in_mock_l1_driver_still_runs_in_the_isolated_child(tmp_path):
     (the transcript row only exists if it did)."""
     repo_root = Path(__file__).resolve().parents[3]
     driver_dir = tmp_path / "mock_l1"
-    shutil.copytree(repo_root / "drivers" / "mock_l1", driver_dir)
+    # Without the bytecode: another suite may be writing it there during the copy (#2266).
+    shutil.copytree(
+        repo_root / "drivers" / "mock_l1",
+        driver_dir,
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
 
     result = execute_driver_method(
         str(driver_dir),
