@@ -1474,12 +1474,20 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   tooltip (`Move 2 to members`), and is disabled when there are none. A tick lasts only
   while its user is listed: a search that hides the user, or a read of the group or of
   the users that takes them from the pane, drops the tick for good, so it is not back
-  when the user is listed again; a tick on a user who stays listed is kept. The rule is
-  the page's: the bulk routes take any ids an admin sends (IAM-GROUP-8, IAM-GROUP-9,
-  IAM-GROUP-13). The device group page's two lists are the same component
+  when the user is listed again; a tick on a user who stays listed is kept until the
+  button is pressed. A press clears that pane's ticks whatever the server answers, so
+  after a refused move they are ticked again by hand; it leaves the other pane's ticks
+  and both searches. The pane says how many ticks were dropped, in a status line under
+  its search box (`role="status"`, so a screen reader announces a change of it politely):
+  `1 ticked item is no longer listed, so it was unticked.`, or, with their number,
+  `2 ticked items are no longer listed, so they were unticked.` The number counts every
+  tick dropped since the last tick, untick, or move in that pane, any of which empties
+  the line; the line stays when a dropped item is listed again. The rule is the page's:
+  the bulk routes judge the ids alone and cannot know what was listed (IAM-GROUP-8,
+  IAM-GROUP-9, IAM-GROUP-13). The device group page's two lists are the same component
   (`inventory.md`, INV-GRP-22). \
-  Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`) \
-  Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`with two ticked and a search for one of them, only that one moves`, `with a search that hides every ticked item, nothing can be moved`, `a tick the search hid does not come back when the search is cleared, and one it kept stays`, `a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `a ticked item that a new read renames out of the search is not moved`, `a new read of the same items, or Loading in between, keeps the ticks and the search`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`); `tests/e2e/test_user_groups_playwright.py` (`test_a_move_leaves_out_a_ticked_user_the_search_hides`)
+  Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`, `droppedText`) \
+  Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays`, `the pane says how many ticks were dropped, until the next tick or move there`, `with two ticked and a search for one of them, only that one moves`, `with a search that hides every ticked item, nothing can be moved`, `a tick the search hid does not come back when the search is cleared, and one it kept stays`, `a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `a ticked item that a new read renames out of the search is not moved`, `a new read of the same items, or Loading in between, keeps the ticks and the search`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`); `tests/e2e/test_user_groups_playwright.py` (`test_a_move_leaves_out_a_ticked_user_the_search_hides`)
 
 **Out of scope.** Device groups and device visibility are in `inventory.md`.
 
