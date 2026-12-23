@@ -341,10 +341,11 @@ run on.
   test is `connection_type_is_dut` of the connection type inventory answers, the
   definition its `dut_only` filter keeps (`inventory.md`, INV-LIST-3): true for
   `Management` alone. Every other end withholds the name: a switch of any layer; a
-  `Hypervisor` one, which is always a dynamic instance (`inventory.md`, INV-TPL-13), so
-  the virtual machine of the user's own reservation too; one with no driver, which only an
-  old row can be, since a device template must have a driver (INV-TPL-9); one of a type
-  HERD does not know. The rule is the row's: a hidden device named on its cable to the
+  `Hypervisor` one, which HERD makes only as a dynamic instance (`inventory.md`,
+  INV-TPL-13), so the virtual machine of the user's own reservation too; one with no
+  driver, which only an old row can be, since a device template can be neither created
+  without a driver nor updated to have none (INV-TPL-9, INV-TPL-16); one of a type HERD
+  does not know. The rule is the row's: a hidden device named on its cable to the
   user's device under test is null on its cable to a switch they share. A withheld name is
   null in the answer; the row is answered either way. Of a device the caller may not read, a row carries its id and the
   port the cable is on, as it did before that decision, the false flag, and its name when
