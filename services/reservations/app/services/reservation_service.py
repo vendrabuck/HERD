@@ -1970,6 +1970,11 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
     absent `total` leaves only a short page to end the walk (it used to stand in as
     the count read so far, which ended the walk after the first full page too).
 
+    A page whose `forks` is missing or is not a list is an unusable answer as well
+    (`wrong_field`, issue #2021), never an empty page: cabling's response model always
+    sends the key, and an absent one read as empty would end the walk with the forks of
+    the later pages missing. An honest empty page (`"forks": []`) ends the walk.
+
     The walk asks for at most `LIST_WALK_MAX_PAGES` pages (`list_walk_pages`, issue
     #1991). When the last of them is full and does not reach a `total`, it raises
     the unusable-answer type with `list_unended`: a listing cut there and read as
@@ -2006,7 +2011,7 @@ async def _fetch_active_forks() -> list[tuple[uuid.UUID, int]]:
             # the helper's fixed-text exception, never a conversion error that
             # quotes the value into the caller's exc_info log.
             body = read_json_body(resp, expect=dict)
-            entries = body.get("forks", [])
+            entries = body.get("forks")
             if not isinstance(entries, list) or not all(
                 _usable_active_fork_entry(entry) for entry in entries
             ):

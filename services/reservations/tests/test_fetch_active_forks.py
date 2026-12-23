@@ -421,3 +421,37 @@ async def test_an_honest_two_page_listing_is_returned_whole(total):
     """The control: two pages of distinct forks are returned in cabling's order."""
     outcome, _skips = await _bounded_walk(_honest(2), total)
     assert outcome == _rows(0) + _rows(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [2 * LIMIT, _ABSENT], ids=["total", "no-total"])
+async def test_a_page_without_a_forks_list_is_unusable_and_an_empty_one_ends_the_walk(total):
+    """RES-FORK-15: page 2 of a listing whose page 1 was full. With no `forks` key, or a
+    `forks` that is not a list, the page is unusable (`wrong_field`); it used to read as
+    empty when the key was missing, and page 1's forks were taken as the whole ACTIVE
+    set. An honest empty page, `"forks": []`, still ends the walk."""
+
+    async def walk(second_page: dict) -> object:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params["skip"] == "0":
+                return httpx.Response(200, json=_forks_page(_rows(0), total))
+            body = second_page if total is _ABSENT else {**second_page, "total": total}
+            return httpx.Response(200, json=body)
+
+        with (
+            patch("app.services.reservation_service.settings") as mock_settings,
+            patch(
+                "app.services.reservation_service.httpx.AsyncClient",
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            ),
+        ):
+            mock_settings.internal_api_token = "tok"
+            mock_settings.cabling_service_url = "http://cabling"
+            try:
+                return await _fetch_active_forks()
+            except UpstreamBodyUnusable as exc:
+                return exc.reason
+
+    for unusable in ({}, {"forks": None}, {"forks": {}}, {"reservation_ids": []}):
+        assert await walk(unusable) == "wrong_field", unusable
+    assert await walk({"forks": []}) == _rows(0)

@@ -15,6 +15,8 @@ test instead of hanging it.
 
 import asyncio
 import logging
+import uuid
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -22,8 +24,12 @@ import pytest
 import respx
 from app.config import settings
 from app.database import Base, engine
+from app.models.fork_wiring_ledger import ForkWiringLedger
+from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.tasks import expiration
 from app.tasks.expiration import _run_fork_archive_reconcile
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 CAB = settings.cabling_service_url
 BOUND = 200  # RES-FORK-15's page bound, written out so a change of it fails here.
@@ -220,3 +226,75 @@ async def test_a_listing_that_repeats_its_first_page_skips_the_tick_reconcile(ne
     assert writes.call_count == 0
     [failure] = _fetch_failures(caplog)
     assert failure.exc_info[1].reason == "list_repeated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_page_without_the_forks_key_does_nothing_this_tick_and_the_next_tick_runs(
+    network, caplog, app_tables
+):
+    """RES-FORK-15 (issue #2021): page 1 lists an ended reservation's fork and an ACTIVE
+    one behind its ledger; page 2, which holds a second ACTIVE reservation's fork, comes
+    without its `forks` key. That tick archives, heals, and creates nothing: read as an
+    empty page it would have archived and healed off page 1 and asked cabling to create
+    the fork page 2 holds. The next tick reads both pages and does the owed work."""
+    now = datetime.now(timezone.utc)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    ended, behind, on_page_2 = (uuid.uuid4() for _ in range(3))
+    async with sessions() as db:
+        for rid, status in (
+            (ended, ReservationStatus.COMPLETED),
+            (behind, ReservationStatus.ACTIVE),
+            (on_page_2, ReservationStatus.ACTIVE),
+        ):
+            db.add(
+                Reservation(
+                    id=rid,
+                    user_id=uuid.uuid4(),
+                    owner_name="owner",
+                    device_ids=[str(uuid.uuid4())],
+                    topology_id=uuid.uuid4(),
+                    topology_type=TopologyType.PHYSICAL,
+                    purpose="t",
+                    start_time=now - timedelta(hours=1),
+                    end_time=now + timedelta(hours=2),
+                    status=status,
+                )
+            )
+        await db.commit()
+
+    async def staged() -> set[uuid.UUID]:
+        async with sessions() as db:
+            return set((await db.execute(select(ForkWiringLedger.reservation_id))).scalars())
+
+    def entry(rid: uuid.UUID) -> dict:
+        return {"reservation_id": str(rid), "latest_fork_version": 1}
+
+    page_1 = {
+        "forks": [entry(ended), entry(behind), *_full_page()["forks"][2:]],
+        "total": LIMIT + 1,
+    }
+    page_2: dict = {"total": LIMIT + 1}
+    network.get(url__startswith=f"{CAB}/internal/forks").mock(
+        side_effect=lambda request: httpx.Response(
+            200, json=page_1 if request.url.params["skip"] == "0" else page_2
+        )
+    )
+    writes = network.route(method="POST").mock(return_value=httpx.Response(200, json={}))
+    caplog.set_level(logging.ERROR, logger="app.tasks.expiration")
+
+    try:
+        await _run_fork_archive_reconcile()
+        assert writes.call_count == 0
+        assert await staged() == set()
+        [failure] = _fetch_failures(caplog)
+        assert failure.exc_info[1].reason == "wrong_field"
+
+        page_2["forks"] = [entry(on_page_2)]
+        await _run_fork_archive_reconcile()
+    finally:
+        expiration._unknown_reservation_warned.clear()
+
+    assert [str(c.request.url) for c in writes.calls] == [f"{CAB}/internal/forks/{ended}/archive"]
+    assert await staged() == {behind, on_page_2}
+    assert len(_fetch_failures(caplog)) == 1
