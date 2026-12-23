@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import gc
 import importlib.util
+import itertools
 import json
 import re
+import sys
+import threading
 import time
 import tracemalloc
 import urllib.request
@@ -67,6 +70,8 @@ from herd_common.device_config import (
     schema_error_text,
     validate_device_config_with_schema,
 )
+
+from tests import _cost
 
 # Written into every schema the tests build: no message may carry it.
 MARKER = "drv-marker-b7d3"
@@ -2814,6 +2819,503 @@ def test_every_error_a_judgment_keeps_has_an_empty_message():
     for each in [error, *error.context]:
         assert each.message == ""
         assert each.args == ()
+
+
+# --- The clock readings of a judgment's walks ---------------------------------------
+
+# The members a config value has below, and the most loop turns a judgment takes
+# between two readings of its clock: twenty for each of the 256 members (entries of a
+# loop, or units of work, which these tests also read the clock every 256 of) between
+# two readings. It is less than one turn for each member.
+MEMBERS = 6_000
+MOST_TURNS = 20 * 256
+assert MOST_TURNS < MEMBERS
+
+# Every keyword the published validator evaluates, with values that loop over the
+# members of a list or an object, over a subschema, or over the keyword's own value.
+# `if` is judged with `then` and `else`, `contains` with its two bounds.
+KEYWORD_VALUES: dict[str, list[Any]] = {
+    "$ref": ["#/$defs/each"],
+    "additionalProperties": [True, False, {}],
+    "allOf": [[True], [{}], [{"$ref": "#/$defs/each"}]],
+    "anyOf": [[True], [False, {}], [False, {"$ref": "#/$defs/each"}]],
+    "const": [0, [0] * 200],
+    "contains": [True, False, {}],
+    "dependentRequired": [{"k0": ["k1", "k2"]}],
+    "dependentSchemas": [{"k0": True}, {"k0": {"$ref": "#/$defs/each"}}],
+    "enum": [[0, 1], [[0] * 200] * 3],
+    "exclusiveMaximum": [0],
+    "exclusiveMinimum": [0],
+    "format": ["email"],
+    "if": [True, False, {"$ref": "#/$defs/each"}],
+    "items": [True, False, {}],
+    "maxItems": [1],
+    "maxLength": [1],
+    "maxProperties": [1],
+    "maximum": [0],
+    "minItems": [MEMBERS + 1],
+    "minLength": [1],
+    "minProperties": [MEMBERS + 1],
+    "minimum": [0],
+    "multipleOf": [2],
+    "not": [True, {}, {"$ref": "#/$defs/each"}],
+    "oneOf": [[True, True], [{}, False], [{"$ref": "#/$defs/each"}]],
+    "pattern": ["^a"],
+    "patternProperties": [{}, {"^k": True}, {"^z": {}}],
+    "prefixItems": [[True] * 100, [{}]],
+    "properties": [{f"k{i}": True for i in range(100)}],
+    "propertyNames": [True, {}],
+    "required": [["k0", "k1"]],
+    "type": ["string", ["array", "object"]],
+    "unevaluatedItems": [True, False, {}],
+    "unevaluatedProperties": [True, False, {}],
+    "uniqueItems": [True],
+}
+BESIDE: list[dict[str, Any]] = [
+    {},
+    {"unevaluatedItems": True},
+    {"unevaluatedItems": {}},
+    {"unevaluatedProperties": True},
+    {"unevaluatedProperties": {}},
+]
+
+
+def _looping_values() -> dict[str, Any]:
+    """Config values of MEMBERS members: at the top, or under a few members."""
+    return {
+        "a-list": [0] * MEMBERS,
+        "an-object": {f"k{i}": 0 for i in range(MEMBERS)},
+        "a-list-in-a-list": [[0] * MEMBERS],
+        "an-object-in-an-object": {"k0": {f"m{i}": 0 for i in range(MEMBERS)}},
+        "two-equal-lists": [[float(i) for i in range(MEMBERS)] for _ in range(2)],
+        "two-equal-objects": [{f"m{i}": float(i) for i in range(MEMBERS)} for _ in range(2)],
+        "two-equal-trees": [
+            [[float(i) for i in range(40)] for _ in range(MEMBERS // 40)] for _ in range(2)
+        ],
+    }
+
+
+class _TurnClock:
+    """A clock that stands still and counts, with `sys.monitoring`, the loop turns
+    Python code takes between two readings of it, the library's code included: a JUMP
+    event comes at least once for each turn of a `for`, a `while`, or a comprehension.
+    `most` is the largest count between two readings, or after the last. No time is
+    read, so the count is the same on any host."""
+
+    def __init__(self) -> None:
+        self.turns = self.most = self.reads = 0
+        self.thread = threading.get_ident()
+
+    def __call__(self) -> float:
+        self.most, self.turns = max(self.most, self.turns), 0
+        self.reads += 1
+        return 0.0
+
+    def _turn(self, *_where: Any) -> None:
+        if threading.get_ident() == self.thread:
+            self.turns += 1
+
+    def judge(self, schema: dict, config: dict[str, Any]) -> None:
+        cleaned = _sanitize_published_schema(schema)
+        monitoring, jump = sys.monitoring, sys.monitoring.events.JUMP
+        tool = next((each for each in _cost._TOOL_IDS if monitoring.get_tool(each) is None), None)
+        assert tool is not None, f"sys.monitoring tool ids {_cost._TOOL_IDS} are all taken"
+        monitoring.use_tool_id(tool, "herd judgment loop turns")
+        try:
+            monitoring.register_callback(tool, jump, self._turn)
+            monitoring.set_events(tool, jump)
+            try:
+                _published_judgment(config, cleaned, budget=BUDGET, clock=self)
+            except _StepBudgetSpent:
+                pass  # ended at a counted bound: what it did until then is counted
+            finally:
+                monitoring.set_events(tool, 0)
+                monitoring.register_callback(tool, jump, None)
+        finally:
+            monitoring.free_tool_id(tool)
+        self()
+
+
+def _keyword_schema(keyword: str, value: Any, beside: dict[str, Any]) -> dict:
+    schema = {keyword: value}
+    if keyword == "if":
+        schema |= {"then": {"$ref": "#/$defs/each"}, "else": {"$ref": "#/$defs/each"}}
+    if keyword == "contains":
+        schema |= {"minContains": 1, "maxContains": MEMBERS}
+    each = {"items": True, "contains": True, "propertyNames": True, "unevaluatedProperties": True}
+    return {"$defs": {"each": each}, "properties": {"x": {**beside, **schema}}}
+
+
+def test_the_keywords_below_are_every_keyword_the_published_validator_evaluates():
+    """A keyword added to the published validator fails here until it is given values.
+    `$dynamicRef` is the one left out: the cleaning removes it."""
+    assert set(KEYWORD_VALUES) == set(device_config._PUBLISHED_KEYWORDS) - {"$dynamicRef"}
+
+
+@pytest.mark.parametrize("keyword", sorted(KEYWORD_VALUES))
+def test_loop_turns_between_two_clock_readings(monkeypatch, keyword):
+    """Each keyword alone and beside each `unevaluated*` keyword, over lists and
+    objects of 6,000 members: a judgment takes at most MOST_TURNS loop turns between
+    two readings of its clock. The count reads no time."""
+    monkeypatch.setattr(device_config, "_WORK_PER_CLOCK_READ", CLOCK_CHECK_STEPS)
+    values, most_reads = _looping_values(), 0
+    for value in KEYWORD_VALUES[keyword]:
+        for beside in BESIDE:
+            schema = _keyword_schema(keyword, value, beside)
+            for name, config_value in values.items():
+                clock = _TurnClock()
+                clock.judge(schema, {"x": config_value})
+                assert clock.most <= MOST_TURNS, (value, beside, name)
+                most_reads = max(most_reads, clock.reads)
+    # The first reading sets the deadline and the last is this test's own.
+    assert most_reads > 2
+
+
+def test_the_count_of_turns_counts_every_turn():
+    """The measure itself: a loop over the members between two readings is counted, one
+    turn or more for each."""
+    clock = _TurnClock()
+
+    def counted(validator: Any, value: Any, instance: Any, schema: Any) -> list[Any]:
+        assert not [member for member in instance if member]
+        return []
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setitem(_PublishedValidator.VALIDATORS, "maxItems", counted)
+        clock.judge({"properties": {"x": {"maxItems": 1}}}, {"x": [0] * MEMBERS})
+    assert clock.most >= MEMBERS
+
+
+# The clock readings of a judgment whose loops walk 2,560 members, ten times 256, after
+# the one that sets the deadline: one at each charge of 256 steps or more, and one at
+# every 256 members of a loop. Each case: the schema of `x`,
+# its value, and the readings, counted loop by loop.
+TEN = 2_560
+LIST_OF_TEN = [0] * TEN
+KEYS_OF_TEN = {f"k{i}": 0 for i in range(TEN)}
+READINGS: dict[str, tuple[dict[str, Any], Any, int]] = {
+    # The keyword's charge, then its `true` entered for each item.
+    "contains": ({"contains": True}, LIST_OF_TEN, 1 + 10),
+    "items": ({"items": True}, LIST_OF_TEN, 1 + 10),
+    "propertyNames": ({"propertyNames": True}, KEYS_OF_TEN, 1 + 10),
+    # The keyword's charge, then the keys that no other keyword covers.
+    "additionalProperties": ({"additionalProperties": True}, KEYS_OF_TEN, 1 + 10),
+    # The same, the refused keys read back in the object's order, and its error's charge.
+    # The weights walked are under 4,096 units.
+    "additionalProperties-refused": (
+        {"additionalProperties": False},
+        KEYS_OF_TEN,
+        1 + 10 + 10 + 1 + 1,
+    ),
+    # The keyword's charge and the walk's, `true` entered for each item, the evaluated
+    # indexes, and the items looked up in them.
+    "unevaluatedItems": ({"unevaluatedItems": True}, LIST_OF_TEN, 1 + 1 + 10 + 10 + 10),
+    # The same over `items`, which evaluates every index without entering one, with the
+    # `items` keyword's own charge and entries first.
+    "unevaluatedItems-beside-items": (
+        {"items": True, "unevaluatedItems": False},
+        LIST_OF_TEN,
+        (1 + 10) + (1 + 1 + 10 + 10),
+    ),
+    # The keyword's charge and the walk's, `true` entered for each key, the evaluated
+    # keys, and the keys looked up in them.
+    "unevaluatedProperties": ({"unevaluatedProperties": True}, KEYS_OF_TEN, 1 + 1 + 10 + 10 + 10),
+    # With a `patternProperties` that holds no pattern: its charge, and the walk's loop
+    # over the keys for it.
+    "unevaluatedProperties-beside-patterns": (
+        {"patternProperties": {}, "unevaluatedProperties": True},
+        KEYS_OF_TEN,
+        1 + (1 + 1 + 10 + 10 + 10 + 10),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(READINGS))
+def test_a_loop_reads_the_clock_every_256_members(case):
+    schema, value, readings = READINGS[case]
+    clock = _checks({"properties": {"x": schema}}, {"x": value}, 0.0)
+    assert clock.reads - 1 == readings
+
+
+UNITS = 4_096
+VALUE_WALKS = {
+    "a-list": lambda count: [0] * (count - 1),
+    "an-object": lambda count: {f"k{i}": 0 for i in range((count - 1) // 2)},
+}
+
+
+@pytest.mark.parametrize("walked", list(VALUE_WALKS))
+def test_weighing_a_value_reads_the_clock_every_4096_values_and_keys(walked):
+    """A value is weighed whole before its weight is charged: one value fewer than
+    three times 4,096 (each key of an object counted too) reads the clock twice."""
+    for count, readings in ((3 * UNITS - 1, 2), (3 * UNITS + 1, 3)):
+        clock = _Clock(0.0)
+        judgment = device_config._Judgment(BUDGET, clock, CPU_SECONDS, [])
+        token = device_config._JUDGMENT.set(judgment)
+        try:
+            device_config._weight(VALUE_WALKS[walked](count))
+        finally:
+            device_config._JUDGMENT.reset(token)
+        assert clock.reads - 1 == readings
+
+
+def _judging(call: Callable[[], Any]) -> tuple[Any, int]:
+    """What `call` answers inside a judgment, and the clock readings it makes."""
+    clock = _Clock(0.0)
+    token = device_config._JUDGMENT.set(device_config._Judgment(10**9, clock, CPU_SECONDS, []))
+    try:
+        return call(), clock.reads - 1
+    finally:
+        device_config._JUDGMENT.reset(token)
+
+
+def _twins(count: int) -> dict[str, tuple[Any, Any]]:
+    """Pairs of equal values, no part shared, that hold `count` members in all."""
+
+    def pair(build: Callable[[], Any]) -> tuple[Any, Any]:
+        return build(), build()
+
+    half = count // 2
+    return {
+        "a-list": pair(lambda: [float(i) for i in range(count)]),
+        "lists-in-a-list": pair(lambda: [[float(i)] for i in range(half)]),
+        "objects-in-a-list": pair(lambda: [{"a": float(i)} for i in range(half)]),
+    }
+
+
+@pytest.mark.parametrize("name", list(_twins(2)))
+def test_comparing_two_values_reads_the_clock_every_4096_members(name):
+    one, two = _twins(3 * UNITS)[name]
+    assert _judging(lambda: device_config._equal(one, two, itertools.count(1))) == (True, 3)
+
+
+@pytest.mark.parametrize("name", ["a-list", "lists-in-a-list"])
+def test_ordering_two_lists_reads_the_clock_every_4096_members(name):
+    """Two lists alike to the last member are ordered by it: each comparison the sort
+    makes (one or two, by the interpreter's version) walks them once."""
+    one, two = _twins(3 * UNITS)[name]
+    ordered, readings = _judging(lambda: device_config._in_order([two + [2], one + [1]]))
+    assert [item[-1] for item in ordered] == [1, 2]
+    assert readings in (3, 6)
+
+
+def test_unique_items_reads_the_clock_as_it_weighs_sorts_and_compares():
+    """Two lists of 12,287 members and a last one of their own: weighing them reads the
+    clock 6 times (24,579 values), the charge once, ordering them 3 times for each
+    comparison the sort makes (one or two), and comparing them 3 times."""
+    one, two = _twins(3 * UNITS - 1)["a-list"]
+    clock = _checks(UNIQUE_SCHEMA, {"x": [two + [2], one + [1]]}, 0.0)
+    assert clock.reads - 1 in (6 + 1 + 3 + 3, 6 + 1 + 6 + 3)
+
+
+def test_unique_items_counts_the_members_of_all_its_comparisons_together(monkeypatch):
+    """Nine lists of 1,024 members, alike to the last one, in order already: the eight
+    comparisons of neighbours walk 8,192 members and read the clock twice, though none
+    walks 4,096."""
+    monkeypatch.setattr(device_config, "_in_order", sorted)
+    items = [[float(i) for i in range(1_023)] + [last] for last in range(9)]
+    assert _judging(lambda: device_config._unique(items)) == (True, 2)
+
+
+# Values of every JSON type, nested, some equal in Python and apart in JSON Schema.
+ASSORTED: list[Any] = [
+    None, True, False, 0, 1, 1.0, 2, 1.5, 10**17, 1e17, "", "a", "b", "\U0001f600",
+    [], [0], [1], [True], [1.0], [1, 2], [1, "a"], [None], [[1]], [[2]], [[1], 2], [[True]],
+    [{"a": 1}],
+    {}, {"a": 1}, {"a": True}, {"a": 1.0}, {"b": 1}, {"a": [1]}, {"a": 1, "b": 2}, {"b": 2, "a": 1},
+]  # fmt: skip
+
+
+def test_two_values_compare_and_order_as_the_library_and_python_have_them():
+    """`_equal` answers as the library's `equal`, and `_in_order` as `sorted`, its
+    TypeError included, for every pair and for every three lists of the values."""
+
+    def outcome(order: Callable[[list[Any]], list[Any]], items: list[Any]) -> Any:
+        try:
+            return repr(order(items))
+        except TypeError:
+            return TypeError
+
+    def compare() -> set[bool]:
+        for one, two in itertools.product(ASSORTED, repeat=2):
+            two = json.loads(json.dumps(two))
+            library = jsonschema._utils.equal(one, two)
+            assert device_config._equal(one, two, itertools.count(1)) is library, (one, two)
+        sorts = set()
+        lists = [value for value in ASSORTED if isinstance(value, list)]
+        groups = itertools.chain(
+            itertools.product(ASSORTED, repeat=2), itertools.product(lists, repeat=3)
+        )
+        for group in groups:
+            items = json.loads(json.dumps(group))
+            expected = outcome(sorted, items)
+            assert outcome(device_config._in_order, items) == expected, items
+            sorts.add(expected is not TypeError)
+        return sorts
+
+    assert _judging(compare)[0] == {True, False}
+
+
+def test_every_error_under_an_unevaluated_key_is_counted():
+    """A key refused by two keywords of the `unevaluatedProperties` schema costs both
+    errors: the second one's 3 steps are 1, plus the weight of the value (1), plus the
+    weight of the keyword's value (1)."""
+
+    def steps(maximum: int) -> int:
+        schema = {"unevaluatedProperties": {"type": "string", "maximum": maximum}}
+        return _steps({"properties": {"x": schema}}, {"x": {"a": 1}})
+
+    assert steps(0) - steps(1) == 3
+
+
+class _UnwritableList(list):
+    def __repr__(self) -> str:
+        raise AssertionError("a config value was written out")
+
+    __str__ = __repr__
+
+
+class _UnwritableObject(dict):
+    __repr__ = __str__ = _UnwritableList.__repr__
+
+
+class _UnwritableText(str):
+    __slots__ = ()
+    __repr__ = __str__ = _UnwritableList.__repr__
+
+
+# Each keyword that refuses a list, an object, or a string, with a value it refuses.
+REFUSING: dict[str, tuple[dict[str, Any], Any]] = {
+    "additionalProperties": ({"additionalProperties": False}, _UnwritableObject(a=1)),
+    "anyOf": ({"anyOf": [False, {"type": "integer"}]}, _UnwritableList([1])),
+    "const": ({"const": 1}, _UnwritableList([1])),
+    "contains": ({"contains": {"type": "string"}}, _UnwritableList([1])),
+    "enum": ({"enum": [1, [2]]}, _UnwritableList([1])),
+    "items": ({"items": False}, _UnwritableList([_UnwritableList([1])])),
+    "maxItems": ({"maxItems": 0}, _UnwritableList([1])),
+    "maxLength": ({"maxLength": 0}, _UnwritableText("a")),
+    "maxProperties": ({"maxProperties": 0}, _UnwritableObject(a=1)),
+    "minItems": ({"minItems": 2}, _UnwritableList([1])),
+    "minLength": ({"minLength": 2}, _UnwritableText("a")),
+    "minProperties": ({"minProperties": 2}, _UnwritableObject(a=1)),
+    "not": ({"not": {}}, _UnwritableList([1])),
+    "oneOf": ({"oneOf": [False, {"type": "integer"}]}, _UnwritableList([1])),
+    "oneOf-two-taking-it": ({"oneOf": [{}, {}]}, _UnwritableList([1])),
+    "pattern": ({"pattern": "^b"}, _UnwritableText("a")),
+    "propertyNames": ({"propertyNames": {"maxLength": 0}}, {_UnwritableText("a"): 1}),
+    "required": ({"required": ["b"]}, _UnwritableObject(a=1)),
+    "dependentRequired": ({"dependentRequired": {"a": ["b"]}}, _UnwritableObject(a=1)),
+    "type": ({"type": "integer"}, _UnwritableList([1])),
+    "unevaluatedItems": ({"unevaluatedItems": False}, _UnwritableList([_UnwritableList([1])])),
+    "unevaluatedProperties": (
+        {"unevaluatedProperties": False},
+        {_UnwritableText("a"): _UnwritableList([1])},
+    ),
+    "unevaluatedProperties-with-a-schema": (
+        {"unevaluatedProperties": {"type": "integer"}},
+        {_UnwritableText("a"): _UnwritableList([1])},
+    ),
+    "uniqueItems": ({"uniqueItems": True}, _UnwritableList([1, 1])),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSING))
+def test_no_keyword_writes_out_a_list_an_object_or_a_string_of_the_config(case):
+    """Each value raises when it is written out, and each keyword refuses it."""
+    schema, value = REFUSING[case]
+    error, _ = _published_judgment(
+        {"x": value}, _sanitize_published_schema({"properties": {"x": schema}}), budget=BUDGET
+    )
+    assert error is not None
+
+
+# Every keyword HERD judges in place of the library's own, several values of each.
+REPLACED: list[dict[str, Any]] = [
+    *({"type": value} for value in ("array", "integer", "number", ["string", "null"], ["object"])),
+    *({"enum": value} for value in ([1], [True, "a"], [[1], {"a": 1}], [None, [True]])),
+    *({"not": value} for value in (True, False, {"type": "array"}, {"minItems": 1})),
+    *(
+        {keyword: value}
+        for keyword in ("anyOf", "oneOf")
+        for value in (
+            [True],
+            [False],
+            [True, True],
+            [{"type": "array"}, {"minItems": 1}, {"maxItems": 1}],
+            [{"type": "integer"}, {"type": "string", "minLength": 1}, False],
+            [{"items": {"type": "integer"}}, {"properties": {"a": {"type": "string"}}}],
+        )
+    ),
+    *(
+        {"contains": value, **bounds}
+        for value in (True, False, {"type": "integer"})
+        for bounds in ({}, {"minContains": 0}, {"minContains": 2}, {"maxContains": 1})
+    ),
+    *(
+        {"items": value, **prefix}
+        for value in (True, False, {"type": "integer"})
+        for prefix in ({}, {"prefixItems": [True]}, {"prefixItems": [{"type": "string"}, True]})
+    ),
+    *(
+        {f"{side}{what}": bound}
+        for side in ("min", "max")
+        for what in ("Items", "Length", "Properties")
+        for bound in (0, 1, 2)
+    ),
+    {"uniqueItems": True},
+    {"pattern": "^a"},
+    *(
+        {"unevaluatedItems": value, "prefixItems": [True]}
+        for value in (True, False, {"type": "integer"})
+    ),
+    *(
+        {"unevaluatedProperties": value, "properties": {"a": True}}
+        for value in (True, False, {"type": "integer"})
+    ),
+    *({"additionalProperties": value} for value in (True, False, {"type": "integer"})),
+]
+
+
+def _facts(error: Any) -> tuple[Any, ...]:
+    """What `best_match` and the refusal text read of an error, and of those it holds."""
+    return (
+        error.validator,
+        error.validator_value,
+        list(error.path),
+        list(error.schema_path),
+        error.instance,
+        error.schema,
+        [_facts(held) for held in error.context],
+    )
+
+
+@pytest.mark.parametrize("schema", REPLACED, ids=json.dumps)
+def test_the_replaced_keywords_make_the_errors_the_library_makes(schema):
+    """Every error, in the library's order, for every one of the assorted values."""
+
+    def errors() -> list[list[Any]]:
+        validator = _PublishedValidator(schema, registry=device_config._NO_RETRIEVAL)
+        return [[_facts(each) for each in validator.iter_errors(value)] for value in ASSORTED]
+
+    library = jsonschema.Draft202012Validator(schema)
+    expected = [[_facts(each) for each in library.iter_errors(value)] for value in ASSORTED]
+    assert repr(_judging(errors)[0]) == repr(expected)
+
+
+def test_a_judgment_of_a_long_list_stops_at_the_ceiling(monkeypatch):
+    """A list judged by `items: true`: a clock that passes the ceiling at the sixth
+    reading of the loop makes the schema unusable for the config, with the ceiling's own
+    text, and reads the clock no more; one that stands still judges it."""
+    schema = {"title": MARKER, "properties": {"x": {"items": True}}}
+    _judge(schema, {"x": LIST_OF_TEN})
+    clock = _Clock(CPU_SECONDS / 6)
+    monkeypatch.setattr(device_config, "_cpu_clock", clock)
+    with pytest.raises(PublishedSchemaError) as exc:
+        _judge(schema, {"x": LIST_OF_TEN})
+    _assert_fixed(exc, CPU_CEILING_TEXT)
+    # The deadline's reading, the charge's, and those of the loop up to the ceiling.
+    assert clock.reads == 1 + 1 + 6
+    assert clock.reads < 1 + READINGS["items"][2]
 
 
 # --- The clocks every test here reads ----------------------------------------------
