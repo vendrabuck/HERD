@@ -17,6 +17,16 @@ suite: it `needs:` the shard jobs and passes when all of them passed. Pinned:
   job failed, was cancelled, or was skipped unless its condition says otherwise, and a
   skipped required check counts as passed. `needs:` names every job whose id starts with
   `backend-`, and at least one.
+- Neither ci.yml's top level, nor `backend`, nor a shard sets `env:` or `defaults:`, and
+  no step of a shard that calls make has an `env:`. None of them has one today. A
+  variable there can keep a suite from running while its step passes (`MAKEFLAGS: n`
+  makes make print the commands and run none), and `defaults:` can swap the shell of
+  every step (`shell: 'true {0}'` runs nothing). An `env:` that is ever needed there is
+  first allowed here by its exact name, with the reason.
+- A shard's `actions/checkout` steps take no input but `fetch-depth`, `fetch-tags`,
+  `persist-credentials`, and `show-progress`, which change no checked-out file. Any
+  other (`ref`, `repository`, `path`, `sparse-checkout`) is refused: the shard could
+  test another commit, or part of this one.
 - `backend` has one step: a `run:` script with only `name`, `env`, and `run`, no
   expression in the script, and an environment of plain words and
   `${{ needs.<job>.result }}`. The script, run here with every combination of `success`,
@@ -78,9 +88,17 @@ Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
 
 - GitHub's evaluation is not modelled: what `always()`, a skipped job, and
   `continue-on-error` do is taken from GitHub's documentation, and only the results a
-  `needs` entry can hold are tried. An `if:` that means the same in other words, and a
-  workflow- or job-level `defaults:` that changes the shell, are not read (the first is
-  refused, the second is not seen).
+  `needs` entry can hold are tried. An `if:` that means the same in other words is
+  refused. The `backend` script runs here with this host's PATH and its step's own
+  `env:`, not with a runner's whole environment.
+- What a shard's other steps do before its suite step is not seen: a variable written to
+  `$GITHUB_ENV` (`MAKEFLAGS` too), a directory added through `$GITHUB_PATH`, a file
+  changed, another commit checked out by a git command or by another action. A `shell:`
+  on a step other than the suite step, an `env:` on a step that does not call make, and a
+  job key not named above (`runs-on`, `container`) are not read either.
+- The steps of `backend-guards` that run no suite (the lock check, lint, format,
+  herd-common's closure, the image check) can be skipped or have their failure dropped
+  (`|| true`) unseen (issue #2218).
 - A suite started in a shard other than through a make target of those names (a direct
   `uv run pytest`, a script) is not seen, and neither is one in a job `backend` does
   not need; a suite that runs only there is reported as dropped. Whether a shard's time
@@ -242,6 +260,10 @@ _SUITE_TARGET = re.compile(r"(test|coverage)(-[A-Za-z0-9_-]+)?")
 _SHARD_MAKE_OPTION = re.compile(r"-j\d+|-Otarget")
 _RESULT_EXPRESSION = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}")
 _XML_REPORT = "--cov-report=xml:"
+# Keys that reach every step below them: a variable make or bash obeys, another shell.
+_REACHES_EVERY_STEP = ("env", "defaults")
+# actions/checkout's inputs that change no checked-out file.
+_CHECKOUT_INPUTS = {"fetch-depth", "fetch-tags", "persist-credentials", "show-progress"}
 
 
 def needed_jobs(job: dict) -> list[str]:
@@ -276,13 +298,23 @@ def verdict(step: dict, results: dict[str, str]) -> int:
     ).returncode
 
 
+def _reaching_keys(where: str, holder: dict) -> list[str]:
+    return [
+        f"{where} sets {key}, which reaches every step below it: allow it in this guard by "
+        "exact name, with the reason, if it is needed"
+        for key in _REACHES_EVERY_STEP
+        if key in holder
+    ]
+
+
 def aggregate_problems(workflow: dict) -> list[str]:
-    """What is wrong with the `backend` job itself."""
+    """What is wrong with the `backend` job itself, and with ci.yml's top level."""
     jobs = workflow["jobs"]
     job = jobs.get("backend")
     if job is None:
         return ["ci.yml has no job backend"]
-    problems = [
+    problems = _reaching_keys("ci.yml's top level", workflow) + _reaching_keys("backend", job)
+    problems += [
         f"backend sets {key}" for key in ("name", "strategy", "continue-on-error") if key in job
     ]
     if _condition(job.get("if")) != "always()":
@@ -307,6 +339,30 @@ def aggregate_problems(workflow: dict) -> list[str]:
         if passed != all(r == "success" for r in results):
             said = "passes" if passed else "fails"
             problems.append(f"backend {said} for {dict(zip(needs, results))}")
+    return problems
+
+
+def _calls_make(step: dict) -> bool:
+    commands = shell_commands(str(step.get("run") or ""))
+    return any(c.words[:1] == ("make",) for c in commands)
+
+
+def _step_problems(name: str, step: dict) -> list[str]:
+    """What is wrong with any one step of a shard, in either mode."""
+    problems = []
+    if "continue-on-error" in step:
+        problems.append(f"{name} has a step with continue-on-error")
+    if "env" in step and _calls_make(step):
+        problems.append(
+            f"{name} has a step that calls make with an env: allow the variable in this "
+            "guard by exact name, with the reason, if it is needed"
+        )
+    if str(step.get("uses", "")).lower().startswith("actions/checkout@"):
+        problems += [
+            f"{name}'s checkout sets {key}, which may change what is checked out"
+            for key in step.get("with") or {}
+            if key not in _CHECKOUT_INPUTS
+        ]
     return problems
 
 
@@ -370,9 +426,8 @@ def shard_problems(workflow: dict, commands_of=suite_commands, gate: str | None 
         problems += [
             f"{name} sets {key}" for key in ("if", "strategy", "continue-on-error") if key in job
         ]
-        problems += [
-            f"{name} has a step with continue-on-error" for s in steps if "continue-on-error" in s
-        ]
+        problems += _reaching_keys(name, job)
+        problems += [problem for s in steps for problem in _step_problems(name, s)]
         if not _has_timeout(job):
             problems.append(f"{name} sets no timeout-minutes")
         suites = []
@@ -868,8 +923,9 @@ def _shard(name: str, *steps: dict) -> dict:
     return {"timeout-minutes": 30, "steps": [{"name": "s", "if": FULL_RUN, "run": run}, *steps]}
 
 
-def _shards(edit=lambda jobs: None) -> dict:
-    """A sound workflow with the real `backend` job, after `edit` changed its jobs."""
+def _shards(edit=lambda jobs: None, **top) -> dict:
+    """A sound workflow with the real `backend` job, after `edit` changed its jobs, with
+    the keys `top` at its top level."""
     jobs = {
         "backend-guards": _shard("guards", {"if": DOCS_ONLY_RUN, "run": "make test-root"}),
         "backend-execution": _shard("execution", _upload("execution")),
@@ -878,7 +934,7 @@ def _shards(edit=lambda jobs: None) -> dict:
         "frontend": {"steps": [{"run": "make test-frontend"}]},
     }
     edit(jobs)
-    return {"jobs": jobs}
+    return {**top, "jobs": jobs}
 
 
 def _scan(workflow: dict) -> list[str]:
@@ -903,6 +959,16 @@ def _one_shard(jobs: dict) -> None:
     _verdict(jobs, '[ "$R" = success ]', R="${{ needs.backend-rest.result }}")
 
 
+def _checkout(job: str, **inputs):
+    step = {"uses": "actions/checkout@abc", "with": inputs}
+    return lambda jobs: jobs[job]["steps"].insert(0, step)
+
+
+def _reorder(jobs: dict) -> None:
+    for name, job in jobs.items():
+        jobs[name] = dict(reversed(job.items()))
+
+
 HONEST_SHARDS = {
     "as it is": lambda j: None,
     "always() in an expression": lambda j: j["backend"].update({"if": "${{ always() }}"}),
@@ -914,6 +980,16 @@ HONEST_SHARDS = {
     "another timeout": lambda j: j["backend-rest"].update({"timeout-minutes": 50}),
     "a step that runs no suite": lambda j: j["backend-guards"]["steps"].insert(
         0, {"if": FULL_RUN, "run": "make check-herd-common-closure"}
+    ),
+    "keys in another order": _reorder,
+    "a checkout with inputs that change no file": _checkout(
+        "backend-rest", **{"persist-credentials": False, "fetch-depth": 2, "show-progress": False}
+    ),
+    "an env on a step that calls no make": lambda j: j["backend-rest"]["steps"].insert(
+        0, {"if": FULL_RUN, "run": "uv sync --all-extras", "env": {"UV_LINK_MODE": "copy"}}
+    ),
+    "an env and defaults on a job that is no shard": lambda j: j["frontend"].update(
+        env={"TZ": "UTC"}, defaults={"run": {"working-directory": "frontend"}}
     ),
 }
 
@@ -936,6 +1012,8 @@ def _suite_step(job: str, **values):
 _NOT_FAILURE = 'case "$ALL" in *failure*) exit 1;; esac'
 _NOT_PLAIN = "is not a plain step under exactly the full-run condition"
 _NOT_ONE_CALL = "is not one make call of one target with COV_XML=1"
+_DRY_RUN = {"MAKEFLAGS": "n"}
+_NO_SHELL = {"run": {"shell": "true {0}"}}
 
 BROKEN_SHARDS = {
     "no backend job": (lambda j: j.pop("backend"), "ci.yml has no job backend"),
@@ -1074,6 +1152,45 @@ BROKEN_SHARDS = {
         lambda j: j["backend-rest"]["steps"][1]["with"].update(name="coverage-report-execution"),
         "2 steps upload the artifact coverage-report-execution",
     ),
+    "an env on backend": (_set("backend", env={"BASH_ENV": "x"}), "backend sets env,"),
+    "defaults on backend": (_set("backend", defaults=_NO_SHELL), "backend sets defaults,"),
+    "an env on a shard": (_set("backend-rest", env=_DRY_RUN), "backend-rest sets env,"),
+    "defaults on a shard": (
+        _set("backend-rest", defaults=_NO_SHELL),
+        "backend-rest sets defaults,",
+    ),
+    "an env on the docs-only make step": (
+        lambda j: j["backend-guards"]["steps"][1].update(env=_DRY_RUN),
+        "backend-guards has a step that calls make with an env",
+    ),
+    "an env on a make step that runs no suite": (
+        lambda j: j["backend-guards"]["steps"].append(
+            {"if": FULL_RUN, "run": "make check-herd-common-closure", "env": _DRY_RUN}
+        ),
+        "backend-guards has a step that calls make with an env",
+    ),
+    "a checkout of another commit": (
+        _checkout("backend-rest", ref="main"),
+        "backend-rest's checkout sets ref,",
+    ),
+    "a checkout of another repository": (
+        _checkout("backend-guards", repository="someone/fork"),
+        "backend-guards's checkout sets repository,",
+    ),
+    "a checkout of some files": (
+        _checkout("backend-execution", **{"sparse-checkout": "services"}),
+        "backend-execution's checkout sets sparse-checkout,",
+    ),
+    "a checkout to another directory": (
+        _checkout("backend-rest", path="elsewhere"),
+        "backend-rest's checkout sets path,",
+    ),
+}
+
+# Broken keys at the workflow's top level, beside sound jobs.
+BROKEN_TOPS = {
+    "an env at the top": ({"env": _DRY_RUN}, "ci.yml's top level sets env,"),
+    "defaults at the top": ({"defaults": _NO_SHELL}, "ci.yml's top level sets defaults,"),
 }
 
 
@@ -1081,6 +1198,13 @@ BROKEN_SHARDS = {
 def test_the_shard_scan_refuses_a_broken_layout(case: str):
     edit, expected = BROKEN_SHARDS[case]
     problems = _scan(_shards(edit))
+    assert any(expected in p for p in problems), (case, problems)
+
+
+@pytest.mark.parametrize("case", sorted(BROKEN_TOPS))
+def test_the_shard_scan_refuses_a_broken_top_level(case: str):
+    top, expected = BROKEN_TOPS[case]
+    problems = _scan(_shards(**top))
     assert any(expected in p for p in problems), (case, problems)
 
 

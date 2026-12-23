@@ -416,7 +416,7 @@ audit:  ## Audit Python and frontend deps for known vulnerabilities
 # master is the full "one command validates everything" pipeline and brings up
 # an ephemeral stack for integration + e2e before tearing it back down.
 #
-# `uv lock --check` runs BEFORE `uv sync`, as in ci.yml's backend job: without
+# `uv lock --check` runs BEFORE `uv sync`, as in ci.yml's backend-guards job: without
 # --locked, `uv sync` rewrites a stale uv.lock in place, so the drift CI fails
 # on would otherwise be repaired silently in the working tree and the gate would
 # go green. tests/unit/test_gate_ci_parity_wiring.py pins the order.
@@ -1293,7 +1293,7 @@ $(addprefix migrate-,$(DB_SERVICES)):
 # nats and crypto extras included) and nothing of any service, nor the root dev
 # group. tests/unit/test_herd_common_declared_deps.py reads the declarations as
 # text; this runs them. --frozen installs from uv.lock without rewriting it, so it
-# cannot drift from the lock. ci.yml's backend job runs the
+# cannot drift from the lock. ci.yml's backend-guards job runs the
 # same target, and master-quick and everything call it after linting.
 check-herd-common-closure:  ## Import every herd_common module with only herd-common's declared dependencies (no service packages)
 	uv run --frozen --isolated --no-default-groups --package herd-common --extra nats --extra crypto python -c "import importlib, pkgutil, herd_common; [importlib.import_module(m.name) for m in pkgutil.walk_packages(herd_common.__path__, 'herd_common.')]"
