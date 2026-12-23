@@ -64,8 +64,6 @@ const RAW_NAME_READERS: Record<string, string> = {
     "walks the listing once for the page and passes it to the detail dialog, which completes it through useDeviceNames (RES-VIEW-5)",
   "/src/components/reservations/ReservationWiringTab.tsx":
     "the row's switch_name is the Wiring tab's name source; the listing is only its fallback (WIRE-STATUS-13); the refusal's ports go through useDeviceNames",
-  "/src/components/devices/PortsSection.tsx": "the device page, outside a reservation (not issue #2141)",
-  "/src/pages/InventoryPage.tsx": "the Inventory list, outside a reservation (not issue #2141)",
   "/src/pages/admin/ConnectionsPage.tsx": "an admin page; an admin's listing holds every device",
   "/src/pages/ReportingPage.tsx": "an admin report, outside a reservation screen",
 };
