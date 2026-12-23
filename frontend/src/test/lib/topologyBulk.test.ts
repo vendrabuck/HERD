@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  allStillListed,
   bulkDeleteConfirmLabel,
   bulkDeleteDescription,
   canDeleteTopologyAs,
@@ -167,5 +168,19 @@ describe("summarizeDelete", () => {
     ).toBe(
       "Deleted 1, failed 1. No usable answer came back for 2 topologies, so they may have been deleted. Check the list before trying again.",
     );
+  });
+});
+
+describe("allStillListed (issue #2252)", () => {
+  const [a, b, c] = ["a", "b", "c"].map((id) => topology(id));
+
+  it("is true only when the current answer has every topology to delete", () => {
+    expect(allStillListed([a, b], [b, c, a])).toBe(true);
+    expect(allStillListed([a, b], [a, c])).toBe(false);
+    expect(allStillListed([a], [])).toBe(false);
+  });
+
+  it("no current answer has none of them", () => {
+    expect(allStillListed([a], undefined)).toBe(false);
   });
 });
