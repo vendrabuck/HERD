@@ -553,8 +553,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   re-drive matches the pinned reason before it (WIRE-RETRY-21). A later
   retryable failure leaves `LANDED_JOIN_PENDING_REMOVAL` alone on the row again. So no
   failed removal changes the rule such a row is judged by; what ends it is a removal that
-  succeeds, the port holding the row's own number live, or a join of the port on the same
-  allocation, which takes the row (WIRE-LEDGER-2). Below, "under
+  succeeds, the port holding the row's own number live, or a re-add of the port on the
+  same allocation, which takes the row whether it lands (WIRE-LEDGER-2) or, on a live
+  reservation, fails (the build failure by key above). Below, "under
   `LANDED_JOIN_PENDING_REMOVAL`" means either form. Which rule applies, and the
   row's number, are read from the row as it stands under the retry's row lock, not
   from the copy the retry loaded, and a row of the second kind whose allocation no
