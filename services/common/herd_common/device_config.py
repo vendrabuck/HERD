@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import itertools
 import json
 import math
+import operator
 import re
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
-from itertools import pairwise
 from typing import Any
 from urllib.parse import unquote
 
@@ -915,18 +916,22 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # every _CLOCK_CHECK_STEPS steps the judgment reads the processor time of its thread
 # (`_cpu_clock`) and stops once PUBLISHED_SCHEMA_CPU_SECONDS have passed since it
 # began; it also reads it after each pattern's first use in the judgment
-# (`_counted_match`) and while `uniqueItems` compares items that do not sort
-# (`_unique`). A clock that is read only between pieces of work cannot stop one that
-# is already running, so a judgment ends by the ceiling plus the longest stretch
-# between two readings, and a read by the work before its first reading plus its
-# ceiling plus the longest stretch between two of its readings plus the work after
-# its last; each piece of work in a stretch is held small by the bounds here (the
-# structural bounds, the cap on one match, the route's limit on a config).
+# (`_counted_match`) and, counting no step, in its walks over a config value: every
+# _CLOCK_CHECK_STEPS `true` subschemas entered (`_enter_true`) or entries of a loop
+# over members (`_clocked`), and every _WORK_PER_CLOCK_READ units of a walk of a
+# whole value: weighing it (`_weight`), and ordering and comparing the items of
+# `uniqueItems` (`_order`, `_equal`, `_unique`). A clock that is read only between
+# pieces of work cannot stop one that is already running, so a judgment ends by the
+# ceiling plus the longest stretch between two readings, and a read by the work
+# before its first reading plus its ceiling plus the longest stretch between two of
+# its readings plus the work after its last; each piece of work in a stretch is held
+# small by the bounds here (the structural bounds, the step budget, the cap on one
+# match, the cap on errors, the route's limit on a config).
 # What a step is:
 #
 # - entering a subschema costs 1 step (the library sets up a validator and a
 #   resolver for it), wherever the library enters one (`iter_errors`, `descend`);
-#   entering `true` costs nothing, and entering `false` costs 1 step and yields an
+#   entering `true` costs no step, and entering `false` costs 1 step and yields an
 #   error whose message is fixed text (`_false_error`);
 # - every keyword the library evaluates costs 1 step, plus 1 per entry of its
 #   value when that value is a list or an object (`anyOf`'s subschemas,
@@ -941,8 +946,8 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 #   validator follows it and where the `unevaluated*` walks below do;
 # - every error costs 1 step each time it passes a keyword on its way up; where a
 #   keyword makes it, it also costs the weight of the config value it judged and
-#   the weight of the keyword's value in the schema (the library's message can show
-#   both, and is written before HERD drops it); where `properties`,
+#   the weight of the keyword's value in the schema (the two values the library's
+#   message for it can show); where `properties`,
 #   `patternProperties`, or `additionalProperties` passes it up from a member of the
 #   config object, 1 more per _CHARS_PER_STEP characters of that member's key, which
 #   starts the error's path (`best_match` compares paths);
@@ -977,8 +982,9 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # keys, once per schema per judgment (`_published_keywords_of`), linear in the
 # schema; compiling a pattern again in a judgment when the compiled-pattern cache has
 # dropped it, at most once per pattern per judgment, followed by a reading of the
-# clock; the message a keyword writes before its error is charged (at most one config
-# value, which the route bounds); the release of the errors, at most
+# clock; the message a keyword left to the library writes before its error is charged
+# (at most one number of the config, or a part of the schema; the keywords of HERD's
+# own write none); the release of the errors, at most
 # PUBLISHED_SCHEMA_MAX_ERRORS of them; and the refusal text, which matches no pattern
 # (the fields `additionalProperties: false` refused travel on its error,
 # `_FieldsRefused`), shows at most 16 path parts and 10 field names, and masks each
@@ -1060,7 +1066,7 @@ _MATCH_UNITS_PER_STEP = 256
 PUBLISHED_SCHEMA_MAX_ERRORS = 16_384
 _RE2_MAX_MEM = 1 << 20
 _PATTERN_CACHE_ENTRIES = 64
-_UNIQUE_WORK_PER_CLOCK_READ = 4096
+_WORK_PER_CLOCK_READ = 4096
 
 # The RE2 module's pattern class, which `re2.compile` builds through the module's own
 # cache. Read here, so an installed google-re2 without it fails at import.
@@ -1121,7 +1127,8 @@ _read_cpu_clock: Callable[[], float] = time.thread_time
 
 class _Judgment:
     """The steps one judgment may spend and has spent, when it next reads its clock,
-    the clock reading past which it stops, its memo of each schema's keywords, the
+    the clock reading past which it stops, how many `true` subschemas it has entered
+    since `_enter_true` last read the clock, its memo of each schema's keywords, the
     errors it has made, and those of them that hold other errors (`parents`, whose
     links `_release_errors` undoes once the call is done with them)."""
 
@@ -1135,6 +1142,7 @@ class _Judgment:
         "parents",
         "patterns",
         "spent",
+        "trues",
     )
 
     def __init__(
@@ -1149,6 +1157,7 @@ class _Judgment:
         self.clock = clock
         self.deadline = clock() + cpu_seconds
         self.next_check = _CLOCK_CHECK_STEPS
+        self.trues = 0
         self.keywords: dict[int, tuple[Any, list[tuple[str, Any]]]] = {}
         self.patterns: dict[str, Any] = {}
         self.errors = 0
@@ -1178,7 +1187,8 @@ def _spend(steps: int) -> None:
 
 def _read_clock() -> None:
     """Read the judgment's processor-time clock between charges, counting no step:
-    inside one keyword's work, between its own parts (`_unique`), and after a
+    inside a loop over the members of a value (`_clocked`, `_weight`, `_equal`,
+    `_order`, `_unique`), as `true` subschemas are entered (`_enter_true`), and after a
     pattern's first use in the judgment (`_counted_match`); past the ceiling the
     judgment stops."""
     judgment = _JUDGMENT.get()
@@ -1186,6 +1196,27 @@ def _read_clock() -> None:
         raise _StepBudgetSpent
     if judgment.clock() > judgment.deadline:
         raise _CpuCeilingPassed
+
+
+def _clocked(members: Iterable[Any]) -> Iterator[Any]:
+    """`members`, with the clock read after every _CLOCK_CHECK_STEPS of them: for a
+    loop whose length was charged before it runs and whose turns charge nothing."""
+    for count, member in enumerate(members, 1):
+        yield member
+        if not count % _CLOCK_CHECK_STEPS:
+            _read_clock()
+
+
+def _enter_true() -> None:
+    """Entering a `true` subschema, which costs no step: the clock is read at every
+    _CLOCK_CHECK_STEPS of them the judgment enters."""
+    judgment = _JUDGMENT.get()
+    if judgment is None:
+        raise _StepBudgetSpent
+    judgment.trues += 1
+    if judgment.trues >= _CLOCK_CHECK_STEPS:
+        judgment.trues = 0
+        _read_clock()
 
 
 def _made(error: Any) -> None:
@@ -1253,12 +1284,16 @@ def _weight(value: Any) -> int:
     key in it, plus, for each integer in it, 1 per _INTEGER_BITS_PER_STEP bits and 1
     per _INTEGER_BITS_SQUARED_PER_STEP of its bit length squared (writing an integer
     in decimal, as a message does, takes time that grows with the square of its
-    length)."""
+    length). The clock is read after every _WORK_PER_CLOCK_READ values and keys."""
     total = 0
+    walked = 0
     stack = [value]
     while stack:
         node = stack.pop()
         total += 1
+        walked += 1
+        if not walked % _WORK_PER_CLOCK_READ:
+            _read_clock()
         if isinstance(node, str):
             total += len(node) // _CHARS_PER_STEP
         elif isinstance(node, bool):
@@ -1271,6 +1306,9 @@ def _weight(value: Any) -> int:
                 if isinstance(key, str):
                     total += len(key) // _CHARS_PER_STEP
                 stack.append(member)
+                walked += 1
+                if not walked % _WORK_PER_CLOCK_READ:
+                    _read_clock()
         elif isinstance(node, list):
             stack.extend(node)
     return total
@@ -1376,17 +1414,84 @@ def _ref(validator: Any, ref: Any, instance: Any, schema: Any) -> Iterator[Any]:
         yield error
 
 
+def _equal(one: Any, two: Any, walked: Iterator[int]) -> bool:
+    """jsonschema 4.26's `equal` (jsonschema/_utils.py, with its `_sequence_equal` and
+    `_mapping_equal`) over JSON values, with the clock read after every
+    _WORK_PER_CLOCK_READ members it walks, at whatever depth: `walked` counts them,
+    from 1, across every call it is passed to."""
+    if one is two:
+        return True
+    if isinstance(one, list) and isinstance(two, list):
+        if len(one) != len(two):
+            return False
+        for earlier, later in zip(one, two, strict=True):
+            if not next(walked) % _WORK_PER_CLOCK_READ:
+                _read_clock()
+            if not _equal(earlier, later, walked):
+                return False
+        return True
+    if isinstance(one, dict) and isinstance(two, dict):
+        if len(one) != len(two):
+            return False
+        for key, member in one.items():
+            if not next(walked) % _WORK_PER_CLOCK_READ:
+                _read_clock()
+            if key not in two or not _equal(member, two[key], walked):
+                return False
+        return True
+    unbool = jsonschema._utils.unbool
+    return unbool(one) == unbool(two)
+
+
+def _order(one: list[Any], two: list[Any], walked: Iterator[int]) -> int:
+    """How Python orders two lists: negative when `one < two`, 0 when they are equal,
+    positive otherwise, and TypeError when the first members that differ have no order.
+    One pass over the members of the lists, at whatever depth, with the clock read
+    after every _WORK_PER_CLOCK_READ of them (`walked`, as in `_equal`); any other
+    member, an object included, is compared by Python in one step."""
+    for earlier, later in zip(one, two, strict=False):
+        if not next(walked) % _WORK_PER_CLOCK_READ:
+            _read_clock()
+        if isinstance(earlier, list) and isinstance(later, list):
+            order = _order(earlier, later, walked)
+            if order:
+                return order
+        elif earlier is not later and earlier != later:
+            return -1 if earlier < later else 1
+    return len(one) - len(two)
+
+
+def _in_order(items: list[Any]) -> list[Any]:
+    """`sorted(items)`, with the clock read while it orders lists (`_order`); items
+    that are not lists are compared by Python itself."""
+    if not any(isinstance(item, list) for item in items):
+        return sorted(items)
+    walked = itertools.count(1)
+
+    def compare(one: Any, two: Any) -> int:
+        if isinstance(one, list) and isinstance(two, list):
+            return _order(one, two, walked)
+        return -1 if one < two else 1
+
+    return sorted(items, key=functools.cmp_to_key(compare))
+
+
 def _unique(items: list[Any]) -> bool:
     """jsonschema 4.26's `uniq` (jsonschema/_utils.py, with its `equal` and
-    `unbool`), with the clock read while it compares items that do not sort, pair by
-    pair: every _UNIQUE_WORK_PER_CLOCK_READ units of work, a comparison being the
-    weight of the later item (`_weight`) units. Its steps are charged before it runs
-    (`uniqueItems: true` costs the list's length times its weight)."""
-    equal, unbool = jsonschema._utils.equal, jsonschema._utils.unbool
+    `unbool`), with the clock read while it sorts (`_in_order`) and while it compares.
+    Items that sort are compared with the next in order, and the clock is read after
+    every _WORK_PER_CLOCK_READ members those comparisons walk, all of them together
+    (`_equal`). Items that do not sort are compared pair by pair, and it is read every
+    _WORK_PER_CLOCK_READ units of work, a comparison being the weight of the later item
+    (`_weight`) units, and after every _WORK_PER_CLOCK_READ members one comparison
+    walks. Its steps are charged before it runs (`uniqueItems: true` costs the list's
+    length times its weight)."""
+    unbool = jsonschema._utils.unbool
     try:
-        ordered = sorted(unbool(item) for item in items)
-        for earlier, later in pairwise(ordered):
-            if equal(earlier, later):
+        ordered = _in_order([unbool(item) for item in items])
+        walked = itertools.count(1)
+        for earlier, later in itertools.pairwise(ordered):
+            if _equal(earlier, later, walked):
                 return False
     except (NotImplementedError, TypeError):
         seen: list[Any] = []
@@ -1395,24 +1500,127 @@ def _unique(items: list[Any]) -> bool:
             item = unbool(item)
             weight = _weight(item)
             for earlier in seen:
-                if equal(earlier, item):
+                if _equal(earlier, item, itertools.count(1)):
                     return False
                 work += weight
-                if work >= _UNIQUE_WORK_PER_CLOCK_READ:
+                if work >= _WORK_PER_CLOCK_READ:
                     work = 0
                     _read_clock()
             seen.append(item)
     return True
 
 
+# The keywords below, down to `_items`, judge as jsonschema 4.26's own
+# (jsonschema/_keywords.py) and write no message, since `_errors_counted` drops every
+# message; `test_published_schema_budget.py` holds them to the library's errors. The
+# keywords left to the library write at most one number of the config, or a part of
+# the schema, into theirs.
+def _error() -> jsonschema.ValidationError:
+    """An error with no message, as every keyword of HERD's own makes it."""
+    return jsonschema.ValidationError("")
+
+
 def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> Iterator[Any]:
     if unique and validator.is_type(instance, "array") and not _unique(instance):
-        yield jsonschema.ValidationError(f"{instance!r} has non-unique elements")
+        yield _error()
 
 
 def _pattern(validator: Any, patrn: Any, instance: Any, schema: Any) -> Iterator[Any]:
     if validator.is_type(instance, "string") and not _counted_match(patrn, instance):
-        yield jsonschema.ValidationError(f"{instance!r} does not match {patrn!r}")
+        yield _error()
+
+
+def _length_bound(judged: str, refuses: Callable[[int, Any], bool]) -> Callable[..., Any]:
+    """A keyword that bounds the length of a value of the type `judged`."""
+
+    def length_bound(validator: Any, bound: Any, instance: Any, schema: Any) -> Iterator[Any]:
+        if validator.is_type(instance, judged) and refuses(len(instance), bound):
+            yield _error()
+
+    return length_bound
+
+
+def _type(validator: Any, types: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    named = [types] if isinstance(types, str) else types
+    if not any(validator.is_type(instance, name) for name in named):
+        yield _error()
+
+
+def _enum(validator: Any, enums: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    # The library's `equal` walks no further than the schema's value.
+    if not any(jsonschema._utils.equal(each, instance) for each in enums):
+        yield _error()
+
+
+def _not(validator: Any, not_schema: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    if validator.evolve(schema=not_schema).is_valid(instance):
+        yield _error()
+
+
+def _any_of(validator: Any, any_of: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    held: list[Any] = []
+    for index, subschema in enumerate(any_of):
+        errors = list(validator.descend(instance, subschema, schema_path=index))
+        if not errors:
+            return
+        held.extend(errors)
+    yield jsonschema.ValidationError("", context=held)
+
+
+def _one_of(validator: Any, one_of: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    subschemas = enumerate(one_of)
+    held: list[Any] = []
+    for index, subschema in subschemas:
+        errors = list(validator.descend(instance, subschema, schema_path=index))
+        if not errors:
+            break
+        held.extend(errors)
+    else:
+        yield jsonschema.ValidationError("", context=held)
+    # Every subschema after the first that takes the value is judged, as in the library.
+    more_valid = [
+        index
+        for index, subschema in subschemas
+        if validator.evolve(schema=subschema).is_valid(instance)
+    ]
+    if more_valid:
+        yield _error()
+
+
+def _contains(validator: Any, contains: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    if not validator.is_type(instance, "array"):
+        return
+    matches = 0
+    min_contains = schema.get("minContains", 1)
+    max_contains = schema.get("maxContains", len(instance))
+    contains_validator = validator.evolve(schema=contains)
+    for item in instance:
+        if contains_validator.is_valid(item):
+            matches += 1
+            if matches > max_contains:
+                yield jsonschema.ValidationError(
+                    "", validator="maxContains", validator_value=max_contains
+                )
+                return
+    if matches < min_contains:
+        if matches:
+            yield jsonschema.ValidationError(
+                "", validator="minContains", validator_value=min_contains
+            )
+        else:
+            yield _error()
+
+
+def _items(validator: Any, items: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    if not validator.is_type(instance, "array"):
+        return
+    prefix = len(schema.get("prefixItems", []))
+    if items is False:
+        if len(instance) > prefix:
+            yield _error()
+        return
+    for index in range(prefix, len(instance)):
+        yield from validator.descend(instance=instance[index], schema=items, path=index)
 
 
 def _pattern_properties(
@@ -1430,17 +1638,12 @@ def _additional_keys(instance: dict[str, Any], schema: dict[str, Any]) -> Iterat
     """The keys of `instance` neither `properties` nor `patternProperties` covers."""
     properties = schema.get("properties", {})
     patterns = list(schema.get("patternProperties", {}))
-    for key in instance:
+    for key in _clocked(instance):
         if key in properties:
             continue
         if any(_counted_match(pattern, key) for pattern in patterns):
             continue
         yield key
-
-
-def _extras_text(extras: list[Any]) -> str:
-    verb = "was" if len(extras) == 1 else "were"
-    return f"{', '.join(repr(extra) for extra in extras)} {verb}"
 
 
 class _FieldsRefused(jsonschema.ValidationError):
@@ -1465,7 +1668,7 @@ def _additional_properties(
         # The library's message is not written (`_errors_counted` drops every
         # message); the refused keys travel on the error instead.
         error = _FieldsRefused("")
-        error.fields = [key for key in instance if key in extras]
+        error.fields = [key for key in _clocked(instance) if key in extras]
         yield error
 
 
@@ -1522,7 +1725,7 @@ def _evaluated_property_keys(validator: Any, instance: Any, schema: Any) -> list
         )
 
     if "patternProperties" in schema:
-        for key in instance:
+        for key in _clocked(instance):
             for pattern in schema["patternProperties"]:
                 if _counted_match(pattern, key):
                     evaluated.append(key)
@@ -1602,23 +1805,15 @@ def _unevaluated_properties(
 ) -> Iterator[Any]:
     if not validator.is_type(instance, "object"):
         return
-    evaluated = set(_evaluated_property_keys(validator, instance, schema))
-    unevaluated_keys = []
-    for key in instance:
+    evaluated = set(_clocked(_evaluated_property_keys(validator, instance, schema)))
+    refused = False
+    for key in _clocked(instance):
         if key not in evaluated:
+            # Every error is taken, not only the first: each one is counted.
             for _ in validator.descend(instance[key], unevaluated, path=key, schema_path=key):
-                unevaluated_keys.append(key)  # noqa: PERF401 (the library's shape)
-    if unevaluated_keys:
-        if unevaluated is False:
-            extras = sorted(unevaluated_keys, key=str)
-            yield jsonschema.ValidationError(
-                f"Unevaluated properties are not allowed ({_extras_text(extras)} unexpected)"
-            )
-        else:
-            yield jsonschema.ValidationError(
-                "Unevaluated properties are not valid under the given schema "
-                f"({_extras_text(unevaluated_keys)} unevaluated and invalid)"
-            )
+                refused = True
+    if refused:
+        yield _error()
 
 
 def _unevaluated_items(
@@ -1626,12 +1821,9 @@ def _unevaluated_items(
 ) -> Iterator[Any]:
     if not validator.is_type(instance, "array"):
         return
-    evaluated = set(_evaluated_item_indexes(validator, instance, schema))
-    unevaluated_items = [item for index, item in enumerate(instance) if index not in evaluated]
-    if unevaluated_items:
-        yield jsonschema.ValidationError(
-            f"Unevaluated items are not allowed ({_extras_text(unevaluated_items)} unexpected)"
-        )
+    evaluated = set(_clocked(_evaluated_item_indexes(validator, instance, schema)))
+    if any(index not in evaluated for index in _clocked(range(len(instance)))):
+        yield _error()
 
 
 _DRAFT_2020_12 = jsonschema.Draft202012Validator
@@ -1645,6 +1837,19 @@ _PUBLISHED_KEYWORDS: dict[str, Callable[..., Any]] = {
         "unevaluatedProperties": _unevaluated_properties,
         "unevaluatedItems": _unevaluated_items,
         "uniqueItems": _unique_items,
+        "type": _type,
+        "enum": _enum,
+        "not": _not,
+        "anyOf": _any_of,
+        "oneOf": _one_of,
+        "contains": _contains,
+        "items": _items,
+        "minItems": _length_bound("array", operator.lt),
+        "maxItems": _length_bound("array", operator.gt),
+        "minLength": _length_bound("string", operator.lt),
+        "maxLength": _length_bound("string", operator.gt),
+        "minProperties": _length_bound("object", operator.lt),
+        "maxProperties": _length_bound("object", operator.gt),
     }.items()
 }
 _PUBLISHED_KEYWORDS["$ref"] = _ref
@@ -1707,7 +1912,9 @@ def _iter_errors(self: Any, instance: Any, _schema: Any = None) -> Iterator[Any]
     schema = self.schema if _schema is None else _schema
     if schema is False:
         return _false_error(instance)
-    if schema is not True:
+    if schema is True:
+        _enter_true()
+    else:
         # Entering a subschema: the library sets up a validator and a resolver for it.
         _spend(1)
     return _library_iter_errors(self, instance, _schema)
@@ -1723,7 +1930,9 @@ def _descend(
 ) -> Iterator[Any]:
     if schema is False:
         return _false_error(instance)
-    if schema is not True:
+    if schema is True:
+        _enter_true()
+    else:
         _spend(1)
     return _library_descend(self, instance, schema, path, schema_path, resolver)
 
@@ -1753,10 +1962,10 @@ def _published_judgment(
     _ErrorsPastTheCap past PUBLISHED_SCHEMA_MAX_ERRORS errors made, and
     _CpuCeilingPassed once `clock` (the thread's processor time, `_cpu_clock`, unless
     given) has passed `cpu_seconds` since the judgment began, read every
-    _CLOCK_CHECK_STEPS steps and while `uniqueItems` compares (`_unique`). Both the
-    library's walk (`iter_errors`) and the choice among its errors (`best_match`,
-    which drives the walk) run inside the one judgment. The errors made that hold
-    others are appended to `parents` when it is given, for the caller to release
+    _CLOCK_CHECK_STEPS steps and in the walks over a config value (`_read_clock`). Both
+    the library's walk (`iter_errors`) and the choice among its errors (`best_match`,
+    which drives the walk) run inside the one judgment. The errors made that hold others
+    are appended to `parents` when it is given, for the caller to release
     (`_release_errors`)."""
     judgment = _Judgment(
         budget, clock or _cpu_clock, cpu_seconds, [] if parents is None else parents
