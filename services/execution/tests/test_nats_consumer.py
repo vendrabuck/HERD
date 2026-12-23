@@ -803,7 +803,7 @@ async def test_sibling_read_reads_a_200_as_before(helper, record_id, path, what)
     """A 200 is read exactly as before #1216: the body, or a secret's `data` mapping."""
     from app.config import settings
 
-    body = {"id": record_id, "name": "x", "data": {"username": "root"}}
+    body = {"id": record_id, "name": "x", "config": {}, "data": {"username": "root"}}
     seen: list = []
     async with _sibling_client(200, body, seen) as client:
         result = await helper(record_id, client)
@@ -924,20 +924,21 @@ async def test_fetch_latest_config_raises_on_5xx():
 async def test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer():
     """The success path: a real 200 is parsed, filtered to L1 rows (a row with no
     `layer` key defaults to L1, a non-L1 row is dropped)."""
+    a, b, c, d, e, f = (str(uuid.UUID(int=n)) for n in range(1, 7))
     payload = {
         "connections": [
-            {"device_a_id": "a", "port_a": "p1", "device_b_id": "b", "port_b": "p2"},
+            {"device_a_id": a, "port_a": "p1", "device_b_id": b, "port_b": "p2"},
             {
-                "device_a_id": "c",
+                "device_a_id": c,
                 "port_a": "p3",
-                "device_b_id": "d",
+                "device_b_id": d,
                 "port_b": "p4",
                 "layer": "L1",
             },
             {
-                "device_a_id": "e",
+                "device_a_id": e,
                 "port_a": "p5",
-                "device_b_id": "f",
+                "device_b_id": f,
                 "port_b": "p6",
                 "layer": "L2",
             },
@@ -946,7 +947,7 @@ async def test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer():
     with _patch_httpx_get(status_code=200, json_body=payload):
         result = await _fetch_fork_intended_wires("res-1")
 
-    assert [c["device_a_id"] for c in result] == ["a", "c"]
+    assert [wire["device_a_id"] for wire in result] == [a, c]
 
 
 @pytest.mark.asyncio
