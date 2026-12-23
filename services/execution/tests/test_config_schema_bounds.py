@@ -55,7 +55,20 @@ def _objects(count: int) -> dict:
     return {"type": "object", "title": MARKER, "x-objects": [{} for _ in range(count - 1)]}
 
 
-AT_THE_BOUNDS = {"size": _sized(65_536), "objects": _objects(200)}
+def _data_named_after_keywords() -> dict:
+    """A schema of exactly 200 objects whose `default` holds booleans and lists under
+    keys named after subschema keywords: they are data, and add nothing to the 200."""
+    data = {"not": True, "items": [], "allOf": [True, False], "properties": {"a": True, "b": []}}
+    schema = {**_objects(197), "default": data, "properties": {}}
+    assert json.dumps(schema).count("{") == 200
+    return schema
+
+
+AT_THE_BOUNDS = {
+    "size": _sized(65_536),
+    "objects": _objects(200),
+    "objects-with-data-named-after-keywords": _data_named_after_keywords(),
+}
 PAST_A_BOUND = {
     "size": (_sized(65_537), TOO_LARGE),
     "objects": (_objects(201), TOO_MANY_OBJECTS),
@@ -217,6 +230,18 @@ async def client():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
     app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("bound", list(AT_THE_BOUNDS))
+async def test_the_route_answers_a_stored_schema_at_the_bounds_whole(client, caplog, bound):
+    driver_id = await _seed(json.dumps(AT_THE_BOUNDS[bound]))
+    caplog.set_level(logging.INFO)
+    params = {"sha256": "abc", "filename": "driver.zip", "connection_type": "Management"}
+    with patch.object(ex_router, "load_driver", new=AsyncMock(return_value="/tmp/driver")):
+        resp = await client.get(f"/drivers/{driver_id}/config-schema", params=params)
+    assert resp.status_code == 200
+    assert (resp.json()["has_schema"], resp.json()["schema"]) == (True, AT_THE_BOUNDS[bound])
+    assert _records(caplog, READ_ACTION) == []
 
 
 @pytest.mark.parametrize("bound", list(PAST_A_BOUND))
