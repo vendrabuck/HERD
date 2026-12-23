@@ -85,8 +85,10 @@ def _all_accounts(client: httpx.Client, stop: threading.Event | None = None) -> 
     its role, and the run would not say so.
 
     The walk is `client.walk_listing`, which says when it ends and what fails it. Auth
-    lists accounts oldest first (`created_at`, then `id`), so an account registered
-    during the walk lands after the rows read, and a repeated row fails the seed.
+    lists accounts oldest first (`created_at`, then `id`), so an account whose
+    registration starts during the walk lands after the rows read, and a repeated row
+    fails the seed. The one honest repeat left, an account whose registration began
+    before, and committed after, others already listed, costs a rerun.
     """
 
     def fetch(offset: int) -> httpx.Response:

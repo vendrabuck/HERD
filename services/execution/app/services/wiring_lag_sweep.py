@@ -183,8 +183,9 @@ async def fetch_live_forks(client) -> list[LiveFork]:
     Raises TransientUpstreamError on a transport error or any status but 200, and
     UpstreamBodyUnusable on a body it cannot use, a walk that the page bound
     (`list_walk_pages`) cut before the listing ended, or a reservation id it has already
-    read (`list_repeated`, issue #2021): cabling lists oldest first, so a fork created
-    during the walk repeats none, and a repeat means pages were not read.
+    read (`list_repeated`, issue #2021): cabling lists oldest first, so a fork whose create
+    starts during the walk repeats none. The one honest repeat left, a fork whose create
+    began before, and committed after, creates already listed, costs that tick.
     """
     forks: list[LiveFork] = []
     seen: set[uuid.UUID] = set()

@@ -237,11 +237,13 @@ def require_the_mock(api: Api) -> None:
 
 
 def list_reservations(api: Api, statuses: Iterable[str]) -> list[dict]:
-    """Every reservation in `statuses`, oldest first, each id once. Oldest first, so a
-    reservation that ends during the walk can only repeat a row, never hide one. The
-    walk ends on a short page, or once the distinct rows read reach a `total` that is a
-    JSON integer at or above 0 and no boolean; any other `total` fails the step (issue
-    #2021, the seed's `walk_listing` rule)."""
+    """Every reservation in `statuses`, oldest first, each id once. Over
+    `TERMINAL_STATUSES`, a reservation that ends during the walk joins the list, so it can
+    only repeat a row, never hide one. Over `LIVE_STATUSES` it leaves the list and can hide
+    the next row; only the count the report prints reads that list. The walk ends on a short
+    page, or once the distinct rows read reach a `total` that is a JSON integer at or above
+    0 and no boolean; any other `total` fails the step (issue #2021, the seed's
+    `walk_listing` rule)."""
     params: list[tuple[str, str | int]] = [
         ("all", "true"),
         ("sort_by", "created_at"),

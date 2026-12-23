@@ -166,7 +166,14 @@ def list_walk_pages() -> range:
     the walk lands after the rows read, so a repeat is an unusable answer
     (`list_repeated`). In any order where a new row can land before the rows read
     (newest first), an honest insert during the walk repeats a row, so the walk drops
-    the repeat and goes on."""
+    the repeat and goes on.
+
+    What a walk does not promise is a complete list. A row deleted in the peer during the
+    walk shifts the rows after it, so one can cross a page boundary unread, with no sign of
+    it. A peer whose `total` is below the rows it holds, or whose page is empty (or short,
+    where a short page ends the walk) before the end, or whose order changes between
+    requests (where repeats are dropped) gives a short list the same way. So "not in the list" is never leave to tear down or
+    release: at most it leaves the row to a later pass or to an idempotent write."""
     return range(LIST_WALK_MAX_PAGES)
 
 
