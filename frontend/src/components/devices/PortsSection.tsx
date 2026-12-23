@@ -12,8 +12,8 @@ import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { deletePortErrorText, errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
-import { LoadError } from "@/components/ui/LoadError";
-import { loadState, noEntries } from "@/lib/loadState";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { loadState, noEntries, type LoadState } from "@/lib/loadState";
 import { definedFieldTypes, fieldValueText } from "@/lib/untypedFieldKeys";
 import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
@@ -26,6 +26,17 @@ interface PortsSectionProps {
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the port may have been deleted. Check the list before trying again.";
+
+/**
+ * What Connected To reads for a port with no cable in hand. `-` says the port is
+ * not cabled, so only an answered connections read may say it (issue #2154).
+ */
+const NO_CABLE_TEXT: Record<LoadState, string> = {
+  loading: "Loading ports...",
+  error: "Could not load",
+  empty: "-",
+  loaded: "-",
+};
 
 export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
   const portsQuery = usePorts(deviceId);
@@ -51,6 +62,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
 
   const connectionsQuery = useDeviceConnections(deviceId);
   const { data: connections } = connectionsQuery;
+  const connectionsState = loadState(connectionsQuery);
 
   const farEnds = useMemo(() => cableFarEndsByPort(connections, deviceId), [connections, deviceId]);
 
@@ -198,14 +210,23 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
         />
       )}
 
-      {/* A failed connections fetch would leave every Connected To cell
-          reading "-", as if nothing were cabled (issue #1320). */}
-      {portsState === "loaded" && loadState(connectionsQuery) === "error" && (
+      {/* A failed connections fetch is said here and in every Connected To
+          cell, which never reads "-" for it (issue #1320). */}
+      {portsState === "loaded" && connectionsState === "error" && (
         <LoadError
           what="this device's connections"
           error={connectionsQuery.error}
           onRetry={() => void connectionsQuery.refetch()}
           retrying={connectionsQuery.isFetching}
+          className="mb-2"
+        />
+      )}
+
+      {/* A failed connections refresh keeps the far ends it already read. */}
+      {portsState === "loaded" && (
+        <LoadErrorNotice
+          what="this device's connections"
+          query={connectionsQuery}
           className="mb-2"
         />
       )}
@@ -252,7 +273,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
                   {p.field_data_withheld === true && <ValuesWithheldBadge />}
                 </td>
                 <td className="px-3 py-1.5 text-gray-500">
-                  {farEnds.has(p.name) ? <CableFarEnds ends={farEnds.get(p.name)!} /> : "-"}
+                  {farEnds.has(p.name) ? <CableFarEnds ends={farEnds.get(p.name)!} /> : NO_CABLE_TEXT[connectionsState]}
                 </td>
                 {isAdmin && (
                   <td className="px-3 py-1.5">

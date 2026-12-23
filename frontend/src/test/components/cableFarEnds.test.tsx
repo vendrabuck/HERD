@@ -11,6 +11,7 @@ import { ReservationInventoryTab } from "@/components/reservations/ReservationIn
 import { InventoryPage } from "@/pages/InventoryPage";
 import { useAuthStore } from "@/stores/authStore";
 import type { ListedConnection } from "@/types/connection.types";
+import { flushPending } from "../flushPending";
 import { server } from "../mocks/server";
 
 // Issue #2154: the far end of a cable reads the same on the device page, the
@@ -112,15 +113,20 @@ beforeEach(() => {
 });
 
 describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
-  async function cell(port = "eth0"): Promise<HTMLElement> {
+  let client: ReturnType<typeof createQueryClient>;
+
+  async function show() {
+    client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <QueryClientProvider
-        client={createQueryClient({ defaultOptions: { queries: { retry: false } } })}
-      >
+      <QueryClientProvider client={client}>
         <MemoryRouter>{place()}</MemoryRouter>
       </QueryClientProvider>,
     );
     await open();
+  }
+
+  async function cell(port = "eth0"): Promise<HTMLElement> {
+    await show();
     let found: HTMLElement | undefined;
     await waitFor(() => {
       const row = screen.getByText(port, { selector: "td" }).closest("tr")!;
@@ -189,6 +195,51 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     expect(other).toHaveTextContent(`${DUT_NAME}, p1`);
   });
 
+  /** What Connected To, the last column, reads for the port; null with no table shown. */
+  const connectedTo = () =>
+    screen.queryByText("eth0", { selector: "td" })?.closest("tr")?.lastElementChild?.textContent ??
+    null;
+
+  it("no port reads as not cabled while the cable read is out", async () => {
+    serve([]);
+    server.use(http.get("/api/cabling/connections", () => new Promise<never>(() => {})));
+    await show();
+    await flushPending();
+    expect(screen.getByText("Loading ports...")).toBeInTheDocument();
+    expect([null, "Loading ports..."]).toContain(connectedTo());
+  });
+
+  it("no port reads as not cabled when the cable read fails, and the shared error shows", async () => {
+    serve([]);
+    server.use(
+      http.get("/api/cabling/connections", () => HttpResponse.json({ detail: "x" }, { status: 500 })),
+    );
+    await show();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load this device's connections.",
+    );
+    expect([null, "Could not load"]).toContain(connectedTo());
+  });
+
+  it("a port with no cable reads as not cabled once the cable read has answered", async () => {
+    serve([]);
+    await show();
+    await waitFor(() => expect(connectedTo()).toMatch(/^(-|Not connected)$/));
+  });
+
+  it("a failed refresh keeps the far ends and says so", async () => {
+    serve([cable("eth0", { name: "core-sw", visible: false })]);
+    const td = await cell();
+    server.use(
+      http.get("/api/cabling/connections", () => HttpResponse.json({ detail: "x" }, { status: 500 })),
+    );
+    void client.invalidateQueries({ queryKey: ["connections"] });
+    expect(
+      await screen.findByText(/Could not refresh this device's connections\./),
+    ).toBeInTheDocument();
+    expect(td).toHaveTextContent("core-sw, p1");
+  });
+
   it("forty cables cost one cable read and no name read", async () => {
     const ports = Array.from({ length: 40 }, (_unused, n) => `eth${n}`);
     serve(
@@ -199,7 +250,6 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     const to = (part: string) => requests.filter((r) => r.includes(part));
     expect(to("/cabling/connections")).toHaveLength(1);
     expect(to("/devices/batch")).toEqual([]);
-    expect(to("cable-peer-names")).toEqual([]);
     // No walk of the device list for names (the Inventory page's own list aside).
     expect(to("/inventory/devices?").filter((r) => r.includes("limit=500"))).toEqual([]);
   });

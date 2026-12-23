@@ -1530,7 +1530,8 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`a regular user who does not own the reservation sends no read`, `an %s who does not own the reservation reads it through the admin lookup alone and shows it`, `an %s's lookup that answers another reservation is not shown: the snapshot stays`, `an %s's own reservation is read by id alone, with no lookup`, `the owner's modal sends the by-id read alone (the twin of the cases above)`, `shows the reservation read by id over the clicked row's snapshot`, `keeps the snapshot when the read fails`, `keeps the open tab when the live answer arrives`, `does not poll the rows on a frozen copy for a viewer who does not own it`, `polls the rows while the owner's live read says PENDING_PROVISION`, `re-reads the owner's reservation every interval while in flight, and stops at rest`); `frontend/src/test/lib/reservationStatus.test.ts` (`an %s reads another user's known row through the lookup alone, and by id otherwise`); `frontend/src/test/api/reservationPolling.test.tsx` (`refetches while PENDING_PROVISION and stops once ACTIVE`, `treats a status this build does not know as in flight`, `never polls for a caller that does not ask (the topology editor)`, `re-reads a reservation provisioning since long ago every 30 seconds, not every 4`, `switches from 4 to 30 seconds once the work passes the threshold`)
 - **RES-VIEW-5.** The detail modal names each of the reservation's devices, in its
   Devices list and in its Activity table, by the device's name, through THE shared name
-  source `useDeviceNames` (issue #2141), which every reservation screen uses: the
+  source `useDeviceNames` (issue #2141), which every reservation screen uses but the
+  Inventory tab (RES-VIEW-8): the
   device listing (here the page's own, passed in; elsewhere the hook walks it), which for
   a non-admin holds only DUTs and so leaves out the instance devices a dynamic request
   booked and a switch granted to their group, although they may read them
@@ -1572,8 +1573,9 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `ROUTES_TAB_HEADING`, `ROUTES_TAB_NOTE`) \
   Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`says what it shows: possible routes, one per device sequence, with the wiring on the Wiring tab, and asks pathfind with no port`)
 - **RES-VIEW-8.** The detail dialog's Routes and Inventory tabs name every device by
-  its name, for every role, through the shared name source of RES-VIEW-5, with its
-  labels where no name can be had (issue #2141). The Routes tab asks it once its routes
+  its name, for every role, and in words where no name can be had (issue #2141). The
+  Routes tab names them through the shared name source of RES-VIEW-5, with its labels;
+  the Inventory tab does not use that source. The Routes tab asks it once its routes
   are in, for every booked device and every hop the routes pass, so the tab sends at most
   one batch read; a route card's two ends and each hop show the label, and a hop the
   server redacted (no `device_id`, TOPO-PATH-9) keeps `Hidden device` and is asked about
@@ -1587,10 +1589,10 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   #2154). \
   Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `hopLabel`); `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`ReservationInventoryTab`, `rowNameState`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
   Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names the instance device and the granted switch from one batch read, for the ids the listing lacks only`, `says Unknown device to an admin for an id the batch read answered without`, `says Loading name while the batch read is out and Unknown device when it fails, never the id`, `keeps Hidden device for a hop the server redacted, and asks nothing for it`, `renders a reachable route card with device names and hop count`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a %s's row whose device read answers %d reads %s, never the id`, `a row says Loading name while its device read is out`, `a row whose device read answers a name of only white space reads Unnamed device`); `frontend/src/test/lint/reservationDeviceNames.test.ts` (`no file but the shared source and the listed ones calls a raw name read`, `no reservation screen cuts a device's id`, `every honest cut still matches its line, so the list never outlives its reason`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
-- **RES-VIEW-9.** Withdrawn (issue #2154): it described
-  `GET /{id}/devices/{device_id}/cable-peer-names`, which named the switches at the far
-  ends of a reservation device's cables and no longer exists. The cable list names them
-  (`topology.md`, TOPO-CONN-15).
+- **RES-VIEW-9.** Withdrawn (issue #2154): it described a route of this service that
+  named the switches at the far ends of a reservation device's cables and no longer
+  exists. The cable list, `GET /api/cabling/connections`, names them (`topology.md`,
+  TOPO-CONN-15).
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \

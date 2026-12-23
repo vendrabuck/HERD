@@ -334,9 +334,10 @@ run on.
   device's name (`device_a_name`, `device_b_name`) and whether the caller may read that
   device (`device_a_visible`, `device_b_visible`: always true for an admin, else whether
   it is in the visible set that filtered the list). By decision (issue #2154): a regular
-  user reads the name of the device cabled to a device of theirs, and nothing else about
-  one they may not read. Only the ends of the rows already chosen for the page
-  (TOPO-CONN-6, TOPO-CONN-8) are named, so no id a caller sends is ever named by itself:
+  user reads the name of the device cabled to a device of theirs. Of one they may not
+  read, a row carries its id and the port the cable is on, as it did before that
+  decision, its name, and the false flag, and nothing else about that device. Only the
+  ends of the rows already chosen for the page (TOPO-CONN-6, TOPO-CONN-8) are named, so no id a caller sends is ever named by itself:
   a `device_id` with no cable the caller may see answers an empty page and asks for no
   name, and a deleted cable takes its names with it. The names come from inventory's
   `POST /internal/devices/batch` with the internal token, each distinct device once, at
@@ -350,7 +351,7 @@ run on.
   connection is held during it. `GET /connections/{id}`, the writes, and
   `GET /connections/internal` carry no names. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/device_types.py` (`fetch_device_names`, `DEVICE_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/cabling/app/schemas/connection.py` (`ListedConnectionResponse`) \
-  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`)
+  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_the_deadline_is_four_seconds_for_every_batch_together`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`)
 - **TOPO-CONN-16.** The device page's Ports table, the Inventory list's expanded row, and
   a reservation's Inventory tab say what a port is connected to from that list alone,
   through one helper and one component: `<device>, <port>`, the name a link to the
@@ -360,9 +361,16 @@ run on.
   device the caller may read keeps its link. No part of an id is ever the text. A port
   with two cables shows both, and a cable between two ports of the device shows on both.
   Each table sends one connections read per 500 cables of the device and no read for
-  names. \
-  Enforced in: `frontend/src/lib/cableFarEnds.ts` (`cableFarEndsByPort`); `frontend/src/components/devices/CableFarEnds.tsx` (`CableFarEnds`); `frontend/src/lib/nameLabels.ts` (`resolvedDeviceLabel`) \
-  Pinned by: `frontend/src/test/components/cableFarEnds.test.tsx` (`a far end the viewer may read is a link to its page, named (far end on side %s)`, `one the viewer may not see is its name as plain text, with no link (far end on side %s)`, `a name of %j reads %s, with the cable's port, and never the id`, `a readable far end whose name could not be read keeps its link, under the words`, `two cables on one port both show`, `a cable between two ports of the device shows on both`, `forty cables cost one cable read and no name read`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page`, `test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
+  names. A port is said not to be cabled (`-`, on the Inventory list `Not connected`) only
+  once that read has answered. While it is out, the two expanded rows show
+  `Loading ports...` in place of the table and the device page shows it in the column.
+  When it fails, each place shows the shared load error, on the device page above the
+  table, whose column then reads `Could not load`. When only a refresh fails, `Could not
+  refresh this device's connections.` stands above the far ends already read. Renaming
+  or deleting a device reads the connections again in the browser tab that did it, so its
+  tables do not keep the old name. \
+  Enforced in: `frontend/src/lib/cableFarEnds.ts` (`cableFarEndsByPort`); `frontend/src/components/devices/CableFarEnds.tsx` (`CableFarEnds`); `frontend/src/components/devices/PortsSection.tsx` (`NO_CABLE_TEXT`); `frontend/src/api/inventory.ts` (`useUpdateDevice`, `useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/nameLabels.ts` (`resolvedDeviceLabel`) \
+  Pinned by: `frontend/src/test/components/cableFarEnds.test.tsx` (`a far end the viewer may read is a link to its page, named (far end on side %s)`, `one the viewer may not see is its name as plain text, with no link (far end on side %s)`, `a name of %j reads %s, with the cable's port, and never the id`, `a readable far end whose name could not be read keeps its link, under the words`, `two cables on one port both show`, `a cable between two ports of the device shows on both`, `forty cables cost one cable read and no name read`, `no port reads as not cabled while the cable read is out`, `no port reads as not cabled when the cable read fails, and the shared error shows`, `a port with no cable reads as not cabled once the cable read has answered`, `a failed refresh keeps the far ends and says so`); `frontend/src/test/api/inventory.test.tsx` (`%s has the cables read again, so no table keeps the old name`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page`, `test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **TOPO-CONNINT-1.** `GET /connections/internal` takes the same parameters as the
   user-facing list and answers unfiltered. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_internal`) \

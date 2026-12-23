@@ -306,6 +306,32 @@ async def test_a_name_read_that_hangs_is_given_up_at_the_deadline(inventory, as_
     assert item["device_b_name"] is None
 
 
+@pytest.mark.parametrize(("seconds_a_batch", "batches_named"), [(1.9, 2), (2.5, 1)])
+async def test_the_deadline_is_four_seconds_for_every_batch_together(
+    monkeypatch, seconds_a_batch, batches_named
+):
+    """Two batches, each inside 4 seconds: both are named when their sum is too, and only
+    the first when it is not. The loop's clock is the test's own and moves only when a
+    batch is read, so the host's speed decides nothing."""
+    now = 1000.0
+
+    async def slow(device_ids, field):
+        nonlocal now
+        now += seconds_a_batch
+        # Turns of the loop, in which a deadline that has passed cancels this read.
+        for _ in range(10):
+            await asyncio.sleep(0)
+        return {d: "named" for d in device_ids}
+
+    monkeypatch.setattr(device_types, "INVENTORY_BATCH_MAX_IDS", 2)
+    monkeypatch.setattr(device_types, "_read_batch", slow)
+    ids = [uuid.uuid4() for _ in range(4)]
+    with monkeypatch.context() as clock:
+        clock.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        names = await device_types.fetch_device_names(ids)
+    assert list(names) == ids[: 2 * batches_named]
+
+
 async def test_forty_cables_cost_one_name_read(inventory, as_role):
     dut = inventory.device("dut-1", visible=True)
     switches = [inventory.device(f"sw-{n}") for n in range(8)]

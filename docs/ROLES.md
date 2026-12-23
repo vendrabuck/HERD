@@ -132,9 +132,11 @@ same rule, answering a connection with no visible end with the same `404
 Connection not found` an unknown id gets (issue #1008). Admins are unfiltered. If
 the visibility lookup cannot be answered, both reads fail closed with a 503.
 The list also names the device at each end of the connections it returns and says
-whether the caller may read it, so a user reads the name, and nothing else, of a device
-cabled to one they can see (issue #2154). Their device visibility does not change, and a
-device they hold no visible cable to is never named.
+whether the caller may read it (issue #2154). Of a device they may not read, cabled to
+one they can see, a user reads its id and the port the cable is on, which the
+connection always held, its name, and that they may not read it; no status, template,
+type, group, or other port. Their device visibility does not change, and a device they
+hold no visible cable to is never named.
 
 ### Superadmin
 
