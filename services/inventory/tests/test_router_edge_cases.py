@@ -233,6 +233,52 @@ async def test_apply_handles_execution_transport_error(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,status,error",
+    [
+        (httpx.ConnectTimeout("x"), "failed", "execution service unreachable (ConnectTimeout)"),
+        (httpx.ReadTimeout("x"), "unknown", "no answer from execution, ReadTimeout"),
+        (httpx.RemoteProtocolError("x"), "unknown", "no answer from execution"),
+        (httpx.Response(500, text="boom"), "unknown", "execution answered HTTP 500"),
+        (httpx.Response(503, json={"detail": "x"}), "failed", "execution answered HTTP 503"),
+        (
+            httpx.Response(
+                409, json={"detail": {"error": "device_configure_in_progress", "message": "Busy."}}
+            ),
+            "failed",
+            "execution answered HTTP 409: Busy.",
+        ),
+    ],
+)
+async def test_an_apply_is_failed_only_when_nothing_was_applied(client, answer, status, error):
+    """Issue #2296, CFG-APPLY-7: with no usable answer to a request that may have arrived,
+    the outcome is not known and the answer says so. The wait for it covers execution's own
+    bound on the driver call, not 30 seconds."""
+    device_id, version_id = await _seed_device(client)
+    real_client, waits = httpx.AsyncClient, []
+
+    def respond(request):
+        waits.append(request.extensions["timeout"]["read"])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def sender(**kwargs):
+        return real_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    with patch("app.routers.device_configs.httpx.AsyncClient", sender):
+        resp = await client.post(
+            f"/devices/{device_id}/config-versions/{version_id}/apply",
+            headers={"Authorization": "Bearer t"},
+        )
+    assert (resp.status_code, resp.json()["status"]) == (200, status)
+    assert error in resp.json()["error"]
+    said_so = "it is not known whether the configuration was applied" in resp.json()["error"]
+    assert said_so == (status == "unknown")
+    assert waits == [30 + 90]
+
+
+@pytest.mark.asyncio
 async def test_apply_handles_non_json_error_body(client):
     """A >=400 response whose body is not JSON reports the status only; the raw
     text is logged, never returned (issue #1093)."""

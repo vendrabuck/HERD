@@ -76,6 +76,8 @@ class Lab:
         self.execute = lambda _request: _json(
             {"id": str(uuid.uuid4()), "status": "SUCCESS"}, status=201
         )
+        # What execution says of a run asked for by its id: no such run.
+        self.run = lambda _request: _json({"detail": "Execution run not found"}, status=404)
         monkeypatch.setattr(apply_scheduler, "_utc_now", lambda: self.now)
         monkeypatch.setattr(settings, "internal_api_token", "test-token")
         monkeypatch.setattr(settings, "apply_scheduler_interval_seconds", INTERVAL)
@@ -91,7 +93,9 @@ class Lab:
     def _answer(self, request: httpx.Request) -> httpx.Response:
         host, path = request.url.host, request.url.path
         assert request.headers["x-internal-token"] == "test-token"
-        if host == "execution":
+        if host == "execution" and request.method == "GET":
+            answer = self.run(request)
+        elif host == "execution":
             body = json.loads(request.content)
             self.executed.append(body["device_id"])
             sent_at = (self.now - START).total_seconds()
@@ -581,15 +585,20 @@ async def test_a_waiting_job_can_be_cancelled_and_then_never_fires(lab):
 
 @pytest.mark.asyncio
 async def test_an_apply_execution_did_not_answer_is_never_repeated(lab):
-    """The call may have reached the device, so only the checks before it are tried again:
-    a job that waited and then lost its execute call fails, once."""
+    """The call may have reached the device, so only the checks before it are tried again: a
+    job that waited and then lost its execute call is not sent twice. It is `running` while
+    its run is, and then ends as the run did (issue #2296, CFG-STATE-10)."""
     job_id, peer, _ = await _waiting_job(lab, "the creator's grant")
     await lab.ticks(1)
     setattr(lab, peer, True)
     lab.execute = lambda _request: httpx.ReadTimeout("slow")
+    lab.run = lambda _request: _json({"status": "RUNNING"})
     await lab.ticks(3)
+    assert await lab.outcome(job_id) == ("running", None, None)
+    lab.run = lambda _request: _json({"status": "FAILED", "error": "driver raised OSError"})
+    await lab.ticks(1)
     status, error, _ = await lab.outcome(job_id)
-    assert (status, error) == ("failed", "execution service unreachable (ReadTimeout)")
+    assert (status, error) == ("failed", "driver raised OSError")
     assert len(lab.executed) == 1
 
 

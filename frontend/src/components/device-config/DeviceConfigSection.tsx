@@ -325,10 +325,14 @@ export function DeviceConfigSection({ deviceId }: Props) {
               } else {
                 try {
                   const result = await applyVersion.mutateAsync(applyVersionId);
-                  if (result.status === "failed") {
-                    toast.error(`Apply failed: ${result.error ?? "unknown"}`);
-                  } else {
+                  // Only `success` is applied: a run can also end `timeout`, and
+                  // `unknown` means HERD does not know (issue #2296).
+                  if (result.status === "success") {
                     toast.success(`Applied (run ${result.run_id?.slice(0, 8) ?? "n/a"})`);
+                  } else if (result.status === "unknown") {
+                    toast.error(`Apply not confirmed: ${result.error ?? "check the device"}`);
+                  } else {
+                    toast.error(`Apply failed: ${result.error ?? "unknown"}`);
                   }
                 } catch (err: unknown) {
                   toast.error(configApplyErrorText(err, "Apply request failed"));

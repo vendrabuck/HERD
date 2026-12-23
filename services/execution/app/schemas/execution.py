@@ -115,6 +115,17 @@ class DeviceCheckResponse(BaseModel):
         return str(value)
 
 
+class RunOutcomeResponse(BaseModel):
+    """How a run ended, for the service that sent it (CFG-RUN-12)."""
+
+    id: uuid.UUID
+    status: str
+    error: str | None = None
+    started_at: datetime | None = None
+
+    model_config = {"from_attributes": True}
+
+
 class ManualExecuteRequest(BaseModel):
     device_id: uuid.UUID
     # Written to execution_runs.action and port_a, port_b before the run starts: each
@@ -138,3 +149,9 @@ class ManualExecuteRequest(BaseModel):
     # apply paths send it). The run stores its arguments masked, so a retry reads
     # the configuration back from this version (retry_run, CFG-RUN-7).
     config_version_id: uuid.UUID | None = None
+
+
+class InternalExecuteRequest(ManualExecuteRequest):
+    # The id the run is written under, chosen by the caller, so that a caller whose
+    # answer was lost can ask how the run ended (CFG-RUN-12). A new one when absent.
+    run_id: uuid.UUID | None = None

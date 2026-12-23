@@ -72,7 +72,10 @@ def test_the_value_builder_nests_exactly_the_levels_asked():
 
 
 def test_every_request_object_field_is_guarded_by_the_depth_bound():
-    assert request_object_fields(app) == {"ManualExecuteRequest.method_kwargs": True}
+    assert request_object_fields(app) == {
+        "InternalExecuteRequest.method_kwargs": True,
+        "ManualExecuteRequest.method_kwargs": True,
+    }
 
 
 def _admin() -> dict:

@@ -470,7 +470,7 @@ async def test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing(
 # A claim this old is past the stale threshold (CFG-STATE-5) by the real clock, so the
 # real sweep re-queues it without a clock moved forward; a sweep run with a later
 # "now" would also re-queue other suites' recently claimed jobs on a shared database.
-STALE_CLAIM_AGE = timedelta(seconds=apply_scheduler.STALE_RUNNING_AFTER_SECONDS + 100)
+STALE_CLAIM_AGE = timedelta(seconds=apply_scheduler.stale_running_after() + 100)
 
 
 async def _job_record(session_factory, job_id) -> tuple:

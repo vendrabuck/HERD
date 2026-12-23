@@ -33,7 +33,10 @@ from app.schemas.device_config import (
 )
 from app.services.activity_events import stage_config_version_activity
 from app.services.apply_outcome import (
+    NOT_SENT_ERRORS,
+    OUTCOME_NOT_KNOWN_ERROR,
     STORED_CONFIG_TOO_DEEP_DETAIL,
+    execute_timeout,
     judge_success_answer,
     move_current_config_pointer,
     refusal_error,
@@ -554,15 +557,33 @@ async def apply_config_version(
     }
     headers = {"Authorization": authorization} if authorization else {}
 
+    # The reads are done: hold no pooled connection while execution works.
+    await db.commit()
+    not_known: str | None = None
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=execute_timeout()) as client:
             resp = await client.post(url, json=body, headers=headers)
-    except httpx.HTTPError as exc:
+    except NOT_SENT_ERRORS as exc:
         return DeviceConfigApplyResponse(
             version_id=version.id,
             run_id=None,
             status="failed",
             error=unreachable_error(exc),
+        )
+    except httpx.HTTPError as exc:
+        unreachable_error(exc)
+        not_known = f"no answer from execution, {type(exc).__name__}"
+    else:
+        # A 500 says nothing about the run: it may come before or after the driver call.
+        if resp.status_code == 500:
+            not_known = refusal_error(resp)
+    if not_known is not None:
+        # The configuration may have been applied, or may still be (issue #2296).
+        return DeviceConfigApplyResponse(
+            version_id=version.id,
+            run_id=None,
+            status="unknown",
+            error=OUTCOME_NOT_KNOWN_ERROR.format(why=not_known),
         )
 
     if resp.status_code >= 400:
@@ -586,7 +607,7 @@ async def apply_config_version(
         # failed one leaves it on whatever was applied last (or NULL if none).
         # The scheduled path moves it by the same helper.
         if outcome.succeeded:
-            await move_current_config_pointer(db, device.id, version.id)
+            await move_current_config_pointer(db, device.id, version.id, outcome.started_at)
         await db.commit()
 
     return DeviceConfigApplyResponse(

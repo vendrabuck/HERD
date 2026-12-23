@@ -354,3 +354,111 @@ async def test_a_refused_frr_config_is_never_quoted_back_or_stored(admin_client,
     assert [(item["status"], item["error"]) for item in items] == [("FAILED", expected)]
     for text in (version.text, run.text, runs.text):
         assert canary not in text
+
+
+# A Management driver whose configure takes ten seconds: long enough for a second request
+# to be answered while the first is seen RUNNING, and inside execution's default bound.
+SLOW_DRIVER = b"""import time
+
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def login(self):
+        return {"success": True}
+
+    def logout(self):
+        return {"success": True}
+
+    def status(self):
+        return {"reachable": True}
+
+    def configure(self, **config):
+        time.sleep(10)
+        return {"success": True}
+"""
+
+
+def _slow_tarball() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("driver.py")
+        info.size = len(SLOW_DRIVER)
+        tf.addfile(info, io.BytesIO(SLOW_DRIVER))
+    return buf.getvalue()
+
+
+async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
+    """CFG-EXEC-22 (issue #2296) through the gateway, inventory, and execution: while one
+    configure of a device runs, an immediate apply of another version is answered that
+    nothing was sent, writes no run, and leaves the current version to the first."""
+    suffix = uuid.uuid4().hex[:8]
+    driver = await admin_client.post(
+        "/inventory/drivers",
+        files={"file": ("slow.tar.gz", _slow_tarball(), "application/gzip")},
+        data={"name": f"int-slow-{suffix}", "connection_type": "Management"},
+    )
+    assert driver.status_code == 201, driver.text
+    driver_id = driver.json()["id"]
+    template = await admin_client.post(
+        "/inventory/templates",
+        json={
+            "name": f"int-slow-tpl-{suffix}",
+            "template_type": "device",
+            "driver_id": driver_id,
+            "sections": [],
+        },
+    )
+    assert template.status_code == 201, template.text
+    template_id = template.json()["id"]
+    created = await admin_client.post(
+        "/inventory/devices",
+        json={
+            "name": f"int-slow-dev-{suffix}",
+            "template_id": template_id,
+            "topology_type": "PHYSICAL",
+            "status": "AVAILABLE",
+            "field_data": {},
+        },
+    )
+    assert created.status_code == 201, created.text
+    device_id = created.json()["id"]
+    versions = f"/inventory/devices/{device_id}/config-versions"
+    runs_of_device = {"device_id": device_id}
+    first: asyncio.Task | None = None
+    try:
+        ids = []
+        for name in ("a", "b"):
+            version = await admin_client.post(
+                versions, json={"config": {"hostname": f"int-{name}"}}
+            )
+            assert version.status_code == 201, version.text
+            ids.append(version.json()["id"])
+        first = asyncio.create_task(admin_client.post(f"{versions}/{ids[0]}/apply"))
+        deadline = time.monotonic() + 9
+        while True:
+            runs = await admin_client.get("/execution/runs", params=runs_of_device)
+            assert runs.status_code == 200, runs.text
+            if [run["status"] for run in runs.json()["items"]] == ["RUNNING"]:
+                break
+            assert time.monotonic() < deadline and not first.done(), runs.json()
+            await asyncio.sleep(0.2)
+
+        second = await admin_client.post(f"{versions}/{ids[1]}/apply")
+        assert second.status_code == 200, second.text
+        assert (second.json()["status"], second.json()["run_id"]) == ("failed", None)
+        assert "so this one was not sent" in second.json()["error"]
+
+        answer = await first
+        assert answer.json()["status"] == "success", answer.text
+        runs = await admin_client.get("/execution/runs", params=runs_of_device)
+        assert [run["status"] for run in runs.json()["items"]] == ["SUCCESS"]
+        listing = await admin_client.get(versions)
+        assert listing.json()["current_config_version_id"] == ids[0]
+    finally:
+        if first is not None and not first.done():
+            await asyncio.wait([first])
+        await delete_device_checked(admin_client, device_id)
+        await admin_client.delete(f"/inventory/templates/{template_id}")
+        await admin_client.delete(f"/inventory/drivers/{driver_id}")

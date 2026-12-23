@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import partial
 
 import httpx
 from fastapi import HTTPException
@@ -22,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.execution_command import ExecutionCommand
 from app.models.execution_run import ExecutionRun, RunInitiator
+from app.services import configure_lease
 from app.services.activity_events import activity_kind, stage_run_activity
 from app.services.driver_loader import (
     DriverPackageError,
@@ -72,8 +75,9 @@ async def create_execution_run(
     *,
     initiator: RunInitiator,
     retried_by: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
 ) -> ExecutionRun:
-    """Write a run row, PENDING, and return it.
+    """Write a run row, PENDING, and return it. `run_id` is its id when given.
 
     `initiator` is required and has no default (issue #1937, CFG-RUN-10): every writer
     says what started the run, in the same INSERT as the row. A run whose initiator is
@@ -123,6 +127,7 @@ async def create_execution_run(
     # event's occurred_at (issue #1944, CFG-RUN-11).
     created_at = datetime.now(timezone.utc)
     run = ExecutionRun(
+        id=run_id or uuid.uuid4(),
         device_id=device_id,
         driver_id=driver_id,
         driver_sha256=driver_sha256,
@@ -821,8 +826,12 @@ async def run_driver_action(
     *,
     initiator: RunInitiator,
     retried_by: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
 ) -> ExecutionRun:
     """Core execution logic: build context, load driver, run in sandbox, record result.
+
+    A real `configure` holds its device from here to its end, refused with 409 while
+    another one does (`configure_lease`, CFG-EXEC-22), before the run row is written.
 
     `initiator` (required, no default) and `retried_by` are written on the run as
     `create_execution_run` takes them (CFG-RUN-10).
@@ -833,6 +842,8 @@ async def run_driver_action(
     _assert_action_permitted(device_data, action)
     device_id = uuid.UUID(device_data["id"])
     await _assert_ports_unprotected(device_id, action, port_a, port_b, method_kwargs)
+    run_id = run_id or uuid.uuid4()
+    changes_device = action == "configure" and not dry_run
     driver_id = uuid.UUID(device_data["driver_id"])
     driver_sha256 = device_data.get("driver_sha256", "unknown")
     driver_filename = device_data.get("driver_filename", "driver.zip")
@@ -870,52 +881,54 @@ async def run_driver_action(
         },
     )
 
-    # Create execution run record
-    run = await create_execution_run(
-        db,
-        device_id=device_id,
-        driver_id=driver_id,
-        driver_sha256=driver_sha256,
-        action=action,
-        user_id=user_id,
-        input_params=redacted,
-        reservation_id=reservation_id,
-        port_a=port_a,
-        port_b=port_b,
-        method_kwargs=method_kwargs,
-        dry_run=dry_run,
-        config_version_id=config_version_id,
-        initiator=initiator,
-        retried_by=retried_by,
-    )
-    run_id = run.id
-
-    # Everything after the row is written runs under one guard (issue #1097): an
-    # exception nothing below anticipates (a database error on the driver cache,
-    # a bug) must not leave the run PENDING or RUNNING for good, since nothing
-    # sweeps such rows. The 422 for a refused configure input is an HTTPException
-    # that has already finished the run FAILED, so it passes through.
-    try:
-        return await _drive_run(
+    lease = configure_lease.device_lease(db, device_id, run_id) if changes_device else nullcontext()
+    async with lease:
+        # Create execution run record
+        run = await create_execution_run(
             db,
-            run,
-            device_data=device_data,
-            action=action,
+            device_id=device_id,
             driver_id=driver_id,
             driver_sha256=driver_sha256,
-            driver_filename=driver_filename,
-            connection_type=connection_type,
-            context=context,
-            password_keys=password_keys,
+            action=action,
+            user_id=user_id,
+            input_params=redacted,
+            reservation_id=reservation_id,
             port_a=port_a,
             port_b=port_b,
             method_kwargs=method_kwargs,
             dry_run=dry_run,
+            config_version_id=config_version_id,
+            initiator=initiator,
+            retried_by=retried_by,
+            run_id=run_id,
         )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        return await _fail_run_unexpected(db, run_id, exc)
+
+        # Everything after the row is written runs under one guard (issue #1097): an
+        # exception nothing below anticipates (a database error on the driver cache,
+        # a bug) must not leave the run PENDING or RUNNING for good, since nothing
+        # sweeps such rows. The 422 for a refused configure input is an HTTPException
+        # that has already finished the run FAILED, so it passes through.
+        try:
+            return await _drive_run(
+                db,
+                run,
+                device_data=device_data,
+                action=action,
+                driver_id=driver_id,
+                driver_sha256=driver_sha256,
+                driver_filename=driver_filename,
+                connection_type=connection_type,
+                context=context,
+                password_keys=password_keys,
+                port_a=port_a,
+                port_b=port_b,
+                method_kwargs=method_kwargs,
+                dry_run=dry_run,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return await _fail_run_unexpected(db, run_id, exc)
 
 
 UNEXPECTED_FAILURE_PREFIX = "execution failed"
@@ -1075,8 +1088,12 @@ async def _drive_run(
     run = await update_execution_run(db, run, status="RUNNING", started_at=started_at)
 
     try:
+        drive = execute_driver_method
+        if action == "configure" and not dry_run:
+            latest = await configure_lease.latest_start(db, run.device_id, run.id)
+            drive = partial(configure_lease.start_by, latest, execute_driver_method)
         result = await asyncio.to_thread(
-            execute_driver_method,
+            drive,
             driver_path=driver_path,
             action=action,
             context=context,
@@ -1086,6 +1103,15 @@ async def _drive_run(
             dry_run=dry_run,
             driver_metadata=driver_metadata,
             password_keys=password_keys,
+        )
+    except configure_lease.ConfigureLeaseSpent:
+        logger.warning("Run %s not driven: its configure lease was spent", run.id)
+        return await update_execution_run(
+            db,
+            run,
+            status="FAILED",
+            error=configure_lease.CONFIGURE_LEASE_SPENT_ERROR,
+            completed_at=datetime.now(timezone.utc),
         )
     except DryRunRefused as exc:
         run = await update_execution_run(

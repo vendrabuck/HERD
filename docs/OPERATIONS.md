@@ -923,6 +923,14 @@ There is no built-in Prometheus/Grafana stack; roll your own based on the JSON l
 - In inventory's log each unanswered try is a WARNING with `action` `apply_job_check_unanswered`, and the end of a job `apply_job_check_gave_up`; acl logs `user_groups_unavailable` when auth is what did not answer.
 - A job `skipped` before inventory had this rule may say `creator no longer authorized for this device` or `reservation not currently active` when a service was only out at that moment. Those rows are not changed.
 
+### Execution was slow, restarted, or unreachable during a config apply
+
+- A scheduled apply whose answer did not arrive stays `running`. At every tick inventory asks execution how its run ended and records that, so a slow device or a dropped connection needs nothing (issue #2296, CFG-STATE-10 in `docs/specs/device-configuration.md`). Later scheduled applies of the same device wait behind it, and it cannot be cancelled meanwhile.
+- While execution does not answer, such a job stays `running` for as long as that lasts, and inventory logs `execution did not say how a run ended`. Recover: bring execution back; the job is settled at the next tick.
+- An execution container that was killed during a configure leaves a run that never ends. `EXECUTION_TIMEOUT_SECONDS` plus 350 seconds after its claim (380 by default) the job ends `failed` with `it is not known whether the configuration was applied`. Look at the device, then apply again if needed. HERD does not send it again by itself.
+- Execution applies one configuration to a device at a time. Another one is refused with `device_configure_in_progress` until the first ends, or, when execution died during it, for at most `EXECUTION_TIMEOUT_SECONDS` plus 260 seconds (290 by default). A scheduled apply waits and is tried again; repeat an immediate one by hand.
+- The clocks of the hosts that run inventory and execution must agree within 30 seconds. When execution's is further ahead, scheduled applies are refused as sent too late (inventory logs `was not started and is tried again`) and stay `pending`.
+
 ### Config volume is wiped
 
 A missing `config.json` is not an error for the app services: every setting falls back to the environment, so a stack whose `.env` carries the required values keeps running, and a running service keeps the values it read at startup. What is lost:
