@@ -1175,9 +1175,11 @@ pending-prune reconcile, and the names of instance devices that lack one.
   reservation's `updated_at` where it is; with no nameless membership inventory is asked
   nothing. So a reservation that was live at the upgrade, or was written meanwhile by a
   replica of the release before, or whose instance device could not be read at the attach,
-  has the name before its instance is torn down, as long as one pass reaches it first. \
+  has the name before its instance is torn down, as long as one pass reaches it first.
+  A shutdown that cancels the loop during the read ends it there, and no name of that
+  batch is stored. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`name_live_instance_devices`, `DEVICE_NAME_FILL_BATCH`); `services/reservations/app/tasks/expiration.py` (`expiration_loop`) \
-  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_sweep_names_a_nameless_instance_device_of_a_live_reservation`, `test_the_sweep_asks_nothing_when_no_instance_booking_lacks_a_name`, `test_devices_that_cannot_be_named_never_hold_the_batch`, `test_the_sweep_never_writes_over_a_name_stored_meanwhile`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_the_sweep_reaches_every_nameless_instance_device_once`)
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_sweep_names_a_nameless_instance_device_of_a_live_reservation`, `test_the_sweep_asks_nothing_when_no_instance_booking_lacks_a_name`, `test_devices_that_cannot_be_named_never_hold_the_batch`, `test_the_sweep_never_writes_over_a_name_stored_meanwhile`, `test_a_cancel_during_the_sweeps_read_ends_the_loop_and_stores_no_name`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_the_sweep_reaches_every_nameless_instance_device_once`)
 
 **Out of scope.** What execution does with the events.
 

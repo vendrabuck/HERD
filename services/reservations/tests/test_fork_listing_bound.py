@@ -25,6 +25,8 @@ from app.database import Base, engine
 from app.tasks import expiration
 from app.tasks.expiration import _run_fork_archive_reconcile
 
+from tests._loop_steps import EXPIRATION_STEPS
+
 CAB = settings.cabling_service_url
 BOUND = 200  # RES-FORK-15's page bound, written out so a change of it fails here.
 LIMIT = 200
@@ -177,23 +179,22 @@ async def test_the_sweep_tick_runs_its_next_step_after_an_endless_listing(networ
     ran: list[str] = []
 
     def step(name):
-        async def run():
+        async def run(*_args):
             ran.append(name)
 
         return run
 
+    others = [name for name in EXPIRATION_STEPS if name != "_run_fork_archive_reconcile"]
     caplog.set_level(logging.ERROR, logger="app.tasks.expiration")
     with (
-        patch.object(expiration, "_run_expiration_cycle", new=step("expiration")),
-        patch.object(expiration, "_run_reminder_cycle", new=step("reminder")),
-        patch.object(expiration, "_run_pending_prune_reconcile", new=step("prune")),
+        patch.multiple(expiration, **{name: step(name) for name in others}),
         patch.object(expiration.asyncio, "sleep", new=AsyncMock(side_effect=_StopLoop())),
     ):
         with pytest.raises(_StopLoop):
             await expiration.expiration_loop(interval_seconds=7)
 
     assert len(seen) == BOUND
-    assert sorted(ran) == ["expiration", "prune", "reminder"]
+    assert sorted(ran) == sorted(others)
     assert len(_fetch_failures(caplog)) == 1
 
 

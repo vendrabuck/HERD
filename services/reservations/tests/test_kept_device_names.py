@@ -4,7 +4,8 @@
   attach of instance devices) stores each device's name with its membership; a device
   that stays keeps the name it joined with. A scan of `app/` holds the writers to the two
   model methods that take the names.
-- RES-SWEEP-12: the sweep names the nameless instance devices of live reservations.
+- RES-SWEEP-12: the sweep names the nameless instance devices of live reservations, and
+  a cancel of the sweep passes through it.
 - RES-VIEW-10: `device_names` is answered once the reservation has ended, to its owner and
   admins only.
 - OPS-REPORT-25: the report names a device row by inventory's current name, else by the
@@ -14,6 +15,7 @@ Uses app.database's engine: the sweep's own sessions are bound to it.
 """
 
 import ast
+import asyncio
 import csv
 import io
 import uuid
@@ -39,10 +41,13 @@ from app.models.reservation import (
 )
 from app.routers.reservations import bearer_scheme
 from app.services import reservation_service as svc
+from app.tasks import expiration
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests._loop_steps import EXPIRATION_STEPS
 
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 SVC = "app.services.reservation_service"
@@ -512,6 +517,45 @@ async def test_the_sweep_never_writes_over_a_name_stored_meanwhile(monkeypatch):
     monkeypatch.setattr(svc, "_fetch_devices_best_effort", read)
     await svc.name_live_instance_devices(None)
     assert await stored(rid) == {VM: "first"}
+
+
+@pytest.mark.timeout(60)
+async def test_a_cancel_during_the_sweeps_read_ends_the_loop_and_stores_no_name(monkeypatch):
+    """The real loop, its real fill, and the real inventory read, with the HTTP answers
+    faked: one of two instance devices has answered and the other never will when the
+    loop is cancelled, as a shutdown does. The fill neither catches the cancel nor holds
+    it up (no database session is open during the read), and stores neither name."""
+    monkeypatch.setattr(settings, "internal_api_token", TOKEN)
+    rid = await insert({VM: None, NEW: None}, instances=1)
+    waiting, answered = asyncio.Event(), asyncio.Event()
+
+    async def answer(request):
+        if str(VM) in str(request.url):
+            answered.set()
+            return httpx.Response(200, json=record(VM, "vm-01", request_id=uuid.uuid4()))
+        waiting.set()
+        await asyncio.Event().wait()
+
+    others = [name for name in EXPIRATION_STEPS if name != "name_live_instance_devices"]
+    with (
+        patch.multiple(expiration, **{name: AsyncMock() for name in others}),
+        respx.mock() as router,
+    ):
+        router.get(url__startswith=f"{settings.inventory_service_url}/devices/").mock(
+            side_effect=answer
+        )
+        loop = asyncio.create_task(expiration.expiration_loop(interval_seconds=3600))
+        try:
+            await waiting.wait()
+            await answered.wait()
+            loop.cancel()
+            for _ in range(200):  # the lifecycle suite's bound for every loop
+                await asyncio.sleep(0)
+            assert loop.cancelled()
+        finally:
+            loop.cancel()
+            await asyncio.wait([loop])
+    assert await stored(rid) == {VM: None, NEW: None}
 
 
 # --- The readers (RES-VIEW-10) ----------------------------------------------------
