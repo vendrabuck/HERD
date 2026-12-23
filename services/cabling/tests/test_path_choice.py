@@ -1036,7 +1036,8 @@ STEPS_BOUND = 4.2
 # fails and prints its steps per link. A change that is meant to do more work per link and
 # fails here updates the figure in the same commit and says why; one that does much less
 # work lowers it, or a later slowdown hides in the room it left.
-# Issue #2283 raised all four by about 100: the resolver reads each line's key once.
+# Issue #2283 raised all four by about 100: the resolver reads each line's key once (87), and
+# classifies each edge a second time to count the attachments (16).
 STEPS_PER_LINK = {"place": 888, "kept": 581, "legacy": 912, "legacy_foreign": 912}
 STEPS_MARGIN = 1.15
 # Heartbeats of the loop (one per 1 ms sleep) that must land while the choices of 1,000

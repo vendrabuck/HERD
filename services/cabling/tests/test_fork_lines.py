@@ -29,7 +29,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 pytestmark = pytest.mark.asyncio
 
 HDR = {"X-Internal-Token": "test-internal-token"}
-A, B, C, D, E, SW = (uuid.UUID(int=n) for n in range(1, 7))
+# Ids with a letter in them, so that their capitals are another spelling.
+A, B, C, D, E, SW = (uuid.UUID(int=0xA0 + n) for n in range(1, 7))
 ALL = [A, B, C, D, E]
 
 # The cables, by the switch port they land on: (device, its port).
@@ -214,6 +215,15 @@ async def _redrawn(client):
     return rid, [_line("e1x", A, B)], {"e1x": {"p1", "p2"}}
 
 
+async def _device_ids_in_capitals(client):
+    """A canvas written through the API may spell a device's id in any case."""
+    canvas = _canvas(_line("e1", A, B), OTHER)
+    for node in canvas["nodes"]:
+        node["data"]["device"]["id"] = node["data"]["device"]["id"].upper()
+    rid = await _fork(client, canvas)
+    return rid, [_line("e1", A, B)], {"e1": {"p1", "p2"}}
+
+
 async def _moved_with_a_new_line_on_the_old_ports(client):
     lines = [_line("e1", A, B, "e1"), _line("e2", A, B)]
     rid = await _fork(client, _canvas(_line("e1", A, B), OTHER), _canvas(*lines, OTHER))
@@ -278,6 +288,7 @@ async def _no_stored_paths_and_no_ids(client):
 CASES = {
     "unchanged": _unchanged,
     "redrawn": _redrawn,
+    "device_ids_in_capitals": _device_ids_in_capitals,
     "moved": _moved_with_a_new_line_on_the_old_ports,
     "no_id": _no_id,
     "two_with_no_id": _two_with_no_id,
@@ -381,6 +392,15 @@ async def test_a_device_taken_off_releases_every_cable_of_its_lines(client, case
     assert sorted(_switch_port(w) for w in pruned["released"]) == sorted(going)
     assert await _groups(client, rid) == {"other": {"p3", "p4"}}
     assert await _versions(rid) == versions + 1
+    async with Session() as db:
+        saved = await db.scalar(
+            select(ForkVersion.canvas_data)
+            .join(ReservationFork, ForkVersion.fork_id == ReservationFork.id)
+            .where(ReservationFork.reservation_id == rid)
+            .order_by(ForkVersion.version_number.desc())
+            .limit(1)
+        )
+    assert {node["id"] for node in saved["nodes"]} == {f"n-{d}" for d in ALL if d != B}
 
     again = await _prune(client, rid, B)
     assert (again["changed"], again["released"]) == (False, [])
@@ -481,9 +501,25 @@ async def test_a_prune_of_a_line_only_drawn_again_appends_nothing(client):
     assert await _groups(client, rid) == {**groups, "other": {"p3", "p4"}}
 
 
-async def test_a_cable_two_lines_share_stays_for_the_line_that_stays(client, monkeypatch):
-    """A to the panel is one cable under two lines. Taking B off ends one of them; the
-    cable is the other's then, by its key too."""
+@pytest.mark.parametrize("stored", ["e1", None], ids=["one_id", "no_id"])
+async def test_two_lines_stored_under_one_id_get_their_version_from_a_prune(client, stored):
+    """The rows of two lines that share an id, or have none, were grouped as one line. A
+    prune of a device neither ends on puts both right with one version."""
+    rid = await _fork(client, _canvas(_line("e1", A, B), OTHER))
+    await _store_ids(rid, dict.fromkeys(["p1", "p2", "p3", "p4"], stored))
+    versions = await _versions(rid)
+    pruned = await _prune(client, rid, E)
+    assert (pruned["changed"], pruned["released"]) == (True, [])
+    assert await _versions(rid) == versions + 1
+    assert await _groups(client, rid) == {"e1": {"p1", "p2"}, "other": {"p3", "p4"}}
+    assert (await _prune(client, rid, E))["changed"] is False
+
+
+@pytest.fixture
+async def shared_cable(client, monkeypatch):
+    """A fork of two lines, A to B and A to C, through a panel A reaches over one cable:
+    (its id, the canvas, what reads the key of each panel port from the store, and what
+    reads it from the fork read)."""
 
     async def no_switches(device_ids):
         return {device_id: "Patch panel" for device_id in device_ids}
@@ -503,15 +539,42 @@ async def test_a_cable_two_lines_share_stays_for_the_line_that_stays(client, mon
                 )
             )
         await db.commit()
-    lines = [_line("ab", A, B, "x"), _line("ac", A, C, "x")]
-    rid = await _fork(client, _canvas(*lines))
+    canvas = _canvas(_line("ab", A, B, "x"), _line("ac", A, C, "x"))
+    rid = await _fork(client, canvas)
 
-    def panel_ports(rows):
+    async def stored():
+        rows = await _rows(rid)
         return {r.port_a if r.device_a_id == panel else r.port_b: r.edge_key for r in rows}
 
-    assert panel_ports(await _rows(rid)) == {"in": "ab", "out1": "ab", "out2": "ac"}
+    async def read():
+        wires = (await client.get(f"/internal/forks/{rid}", headers=HDR)).json()["connections"]
+        return {
+            w["port_a"] if w["device_a_id"] == str(panel) else w["port_b"]: w["edge_key"]
+            for w in wires
+        }
+
+    return rid, canvas, stored, read
+
+
+async def test_a_cable_two_lines_share_stays_for_the_line_that_stays(client, shared_cable):
+    """A to the panel is one cable under two lines. Taking B off ends one of them; the
+    cable is the other's then, by its key too."""
+    rid, _drawn, stored, _read = shared_cable
+    assert await stored() == {"in": "ab", "out1": "ab", "out2": "ac"}
     assert len((await _prune(client, rid, B))["released"]) == 1
-    assert panel_ports(await _rows(rid)) == {"in": "ac", "out2": "ac"}
+    assert await stored() == {"in": "ac", "out2": "ac"}
+
+
+async def test_a_cable_two_staying_lines_share_reads_as_a_save_stores_it(client, shared_cable):
+    """It goes to the first line in canvas order, before a save that changes nothing and
+    after it, so the save gives execution nothing to do."""
+    rid, canvas, stored, read = shared_cable
+    first = {"in": "ab", "out1": "ab", "out2": "ac"}
+    assert await read() == first
+    saved = await _save(client, rid, canvas)
+    assert (saved["released"], saved["built"]) == ([], [])
+    assert await stored() == first
+    assert await read() == first
 
 
 async def test_a_cable_stored_twice_goes_with_both_its_rows(client):
@@ -574,3 +637,27 @@ async def test_an_unreadable_saved_canvas_still_releases_whole_lines(client, pat
     pruned = await _prune(client, rid, B)
     assert sorted(_switch_port(w) for w in pruned["released"]) == ["p1", "p2"]
     assert [ports for ports in (await _groups(client, rid)).values()] == [{"p3", "p4"}]
+
+
+async def test_two_prunes_over_an_unreadable_canvas_each_release_whole_lines(client):
+    """The first prune's version holds neither a canvas nor paths, so the second knows no
+    line but by the stored keys. That is not a canvas with no lines: every cable of the
+    lines on the second device goes."""
+    rid = await _fork(client, _canvas(_line("e1", A, B), OTHER))
+    await _forget_paths(rid)
+    async with Session() as db:
+        await db.execute(update(ForkVersion).values(canvas_data={"nodes": [3], "edges": []}))
+        await db.commit()
+    first = await _prune(client, rid, D)
+    assert sorted(_switch_port(w) for w in first["released"]) == ["p3", "p4"]
+    assert await _groups(client, rid) == {"e1": {"p1", "p2"}}
+    second = await _prune(client, rid, B)
+    assert sorted(_switch_port(w) for w in second["released"]) == ["p1", "p2"]
+    assert await _rows(rid) == []
+
+
+async def test_the_fork_read_says_its_wires_are_keyed_by_line(client):
+    """Execution applies nothing from an answer without it (WIRE-ORDER-6)."""
+    rid = await _fork(client, _canvas(_line("e1", A, B)))
+    resp = await client.get(f"/internal/forks/{rid}", headers=HDR)
+    assert resp.json()["wires_keyed_by_line"] is True

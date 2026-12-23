@@ -155,12 +155,7 @@ async def _fork_lines(
     paths = None
     if latest is not None:
         paths = await db.scalar(select(ForkVersion.link_paths).where(ForkVersion.id == latest.id))
-    return await load_fork_lines(
-        canvas,
-        paths,
-        rows,
-        readable=canvas is not None or latest is None or latest.canvas_data is None,
-    )
+    return await load_fork_lines(canvas, paths, rows)
 
 
 async def _refuse_empty_canvas_over_unreadable_draft(
@@ -624,6 +619,7 @@ async def get_fork_internal(
             ).model_copy(update={"edge_key": lines.key_of(c, keys)})
             for c in connections
         ],
+        wires_keyed_by_line=True,
         versions=[ForkVersionSummary.model_validate(v) for v in versions],
         l3_routes=[ForkL3RouteResponse.model_validate(r) for r in l3_routes],
     )

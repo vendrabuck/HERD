@@ -522,8 +522,11 @@ class ForkPathContext:
         wires carry no edge id (rows written before migration 0008, or a line drawn
         with no id), or, for a link whose own wires carry a stale id, a route whose
         wires carry a stale id too (both lines deleted and drawn again under the old
-        code); a tie goes to the smaller port names. The version the save writes
-        stores the paths, so this runs at most once per fork."""
+        code); a tie goes to the smaller port names. The version a save writes stores the
+        paths, so a save runs this at most once per fork; the fork read, the prune, and the
+        device-set check (``load_fork_lines``) run it each time until then. On a canvas of
+        hundreds of lines it is most of the fork read's time (measured 2026-12-23, SQLite,
+        one switch, 400 lines: 514 ms, against 41 ms once the paths are stored)."""
         adjacency: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, str | None]]] = {}
         for da, pa, db_dev, pb, edge_key in self.old_rows:
             if (da, pa, db_dev, pb) not in phys_index:
@@ -798,7 +801,7 @@ class ForkLines:
     id, and a row written before #2283 kept the old one. ``paths`` is the version's own
     ``link_paths``; for a version that stored none it is read from the rows once, the way
     path choice reads it (``ForkPathContext.legacy_kept_paths``, the only use of the
-    stored ids); None when that version's canvas cannot be read either.
+    stored ids); None when that version holds no canvas that can be read either.
     """
 
     lines: tuple[tuple[int, tuple], ...]
@@ -830,13 +833,15 @@ class ForkLines:
 
 
 async def load_fork_lines(
-    canvas: dict | None, stored_link_paths, rows: list[ForkConnection], *, readable: bool = True
+    canvas: dict | None, stored_link_paths, rows: list[ForkConnection]
 ) -> ForkLines:
-    """``ForkLines`` of a fork whose latest version holds ``canvas`` (already judged by
-    the shape check; ``readable`` False when it failed) and ``stored_link_paths``."""
+    """``ForkLines`` of a fork whose latest version holds ``stored_link_paths`` and
+    ``canvas``: None when it holds none, or one that failed the shape check. Without a
+    canvas and without stored paths no line is known, which is not the same as a canvas
+    with no lines (issue #2283)."""
     lines = device_lines(canvas)
     paths = link_paths_from_json(stored_link_paths)
-    if paths is None and readable:
+    if paths is None and canvas is not None:
         context = ForkPathContext(
             fork_id=None,
             held=frozenset(),
@@ -1790,8 +1795,8 @@ def _rows_released_by_prune(
     - otherwise releases when its cable serves a line that ends on a removed device
       (every hop of the line, far ones too), or when it touches a removed device.
 
-    With no line known (a version that stored no paths and whose canvas cannot be read)
-    a row releases when it touches a removed device, and so does every row that shares
+    With no line known (a version that stored no paths and holds no canvas that can be
+    read) a row releases when it touches a removed device, and so does every row that shares
     its stored ``edge_key``.
     """
 
@@ -1938,7 +1943,6 @@ async def prune_fork_devices(
             saved,
             version.link_paths if version is not None else None,
             rows,
-            readable=saved is not None or stored is None,
         )
         released = _rows_released_by_prune(rows, removed, lines)
         gone = {row.id for row in released}
