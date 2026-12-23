@@ -38,8 +38,16 @@ cabling service. There is no cross-schema bulk path.
 | `GET /api/cabling/topologies/export?format=csv\|json` | topologies | any authenticated user |
 | `POST /api/cabling/topologies/import?format=csv\|json&dry_run=true\|false` | topologies | any authenticated user (create); creator or admin, per row (update) |
 
-Import endpoints accept a single multipart file field named `file`. `format`
-defaults to `json`. `dry_run` defaults to `false`.
+Admin means the admin or superadmin role throughout. Import endpoints accept a
+single multipart file field named `file`. `format` defaults to `json`. `dry_run`
+defaults to `false`.
+
+The web UI offers the same on three pages: **Inventory** and **Templates** (admin only)
+and **Topology** (every signed-in user), each with **Export JSON**, **Export CSV**, and
+**Import**. The import dialog takes the format from the file's extension (`.csv` is CSV,
+anything else JSON), which the **Format** list can change; **Dry run** shows the
+preview and **Import now** writes. The dialog lists the rejected rows with their reason
+and counts rows from 1, where `row` in the report counts from 0.
 
 The file may be at most 10 MiB (`IMPORT_UPLOAD_BYTES`, issue #1417). A larger
 file answers 413 with one item, `{"type": "body_too_large", "loc": ["body"],
@@ -70,7 +78,10 @@ the stored value on import. The service logs one warning per such device, with
 `X-Export-Skipped` says how many devices were left out this way (`0` when none
 was), for JSON and CSV, as the topology export's header does. An export taken as a
 backup does not contain such a device: find it by the id the warning names and
-delete it or replace its `field_data`. Every other device is exported as stored.
+delete it or replace its `field_data`. Every other device is exported as stored, the
+values of its `password` fields included, so keep an export file as you would keep the
+credentials in it. The web UI does not show the header: a download from the page can
+leave a device or a topology out without saying so there.
 
 Topology import enforces the same creator-or-admin gate as
 `PUT /api/cabling/topologies/{id}`, per row on the update path: a row whose
@@ -106,11 +117,14 @@ Every import returns a `BulkImportReport`:
 - `update`: a resource matched by identity would be or was updated.
 - `skip`: reserved for byte-identical matches; not currently emitted by any
   importer, which all report `update` on an identity match (the topology
-  importer treats a byte-identical re-import as a no-op update rather than a
+  importer treats a re-import that changes nothing as a no-op update rather than a
   `skip`).
 - `reject`: the row failed validation or reference resolution. The `reason`
   explains why. A reject never aborts the batch; every other row is still
-  processed. Import is per-row transactional: a rejected row is rolled back and
+  processed. The one thing that stops a topology import partway is a HERD service it
+  needs for a row not answering: the request then answers 503 with no report, and the
+  rows before that one stay written, so run the import again.
+  Import is per-row transactional: a rejected row is rolled back and
   leaves no partial write. In a JSON import, an item that is not an object is
   rejected with `row is not an object`, and one whose `name` is not a string with
   `name: must be a string`. A topology item's `canvas` is held to the shape every
@@ -156,7 +170,9 @@ A JSON import file, for devices, templates, or topologies, that the parser canno
 read for its shape is refused as a whole with HTTP 422 `Invalid JSON: the document
 is nested too deeply or holds a number too long to read`: one nested deeper than
 Python's JSON parser recurses (just under 10,000 levels on the service image's
-Python 3.12), or one holding an integer longer than 4,300 digits. A device or
+Python 3.12), or one holding an integer longer than 4,300 digits. Any other JSON
+syntax error is refused as a whole too, with HTTP 422 `Invalid JSON: ` and the
+parser's message, line, and column. A device or
 template `field_data` or `sections` written as JSON text like that, a CSV cell or a
 JSON string in a JSON import, rejects only its row, with the reason `a JSON cell is
 nested too deeply or holds a number too long to read`.
@@ -195,7 +211,8 @@ import accepts that object or a bare list of item objects.
 CSV uses the column order `name, template_name, topology_type, status,
 field_data, poll_interval_seconds`. `field_data` is a JSON object encoded into a
 single cell. `topology_type` is `PHYSICAL` or `CLOUD`; `status` is one of
-`AVAILABLE`, `RESERVED`, `OFFLINE`, `MAINTENANCE`.
+`AVAILABLE`, `RESERVED`, `OFFLINE`, `MAINTENANCE`, and a new device whose row has no
+`status` is `AVAILABLE`. `poll_interval_seconds` is a whole number, 30 or more.
 
 A row whose `name` matches an existing device updates it in place, and only the
 columns the row carries with a value are written: an omitted or empty
@@ -203,8 +220,10 @@ columns the row carries with a value are written: an omitted or empty
 stored value, so a file with only `name, template_name, status` changes the
 status and nothing else. A `field_data` cell that is present replaces the whole
 object. An import cannot clear a poll interval override; use the device update
-route for that. A row for a new device must carry `topology_type`, or it is
-rejected with `missing required field: topology_type`.
+route for that. Nor can it move a device to another template: every row must carry a
+`template_name` that resolves, but on an update row it is only checked, never applied,
+and the row still reports `update`. A row for a new device must carry
+`topology_type`, or it is rejected with `missing required field: topology_type`.
 
 ### Templates
 
@@ -241,8 +260,13 @@ rejected with `missing required field: topology_type`.
 CSV column order: `name, template_type, driver_name, hypervisor_name, exclusive,
 icon, description, vendor, model, part_number, sections, poll_interval_seconds`.
 `sections` is the JSON section/field definition list encoded into a single cell.
-`driver_name` may be empty for a port template; a device template must resolve a
-driver and supply `vendor` and `model`.
+`template_type` is `device`, `port`, or `dynamic`, and `device` when empty.
+`driver_name` is empty for a port template; a device template must resolve a
+driver and supply `vendor` and `model`. A new template needs at least one section.
+
+A row whose `name` matches an existing template updates it, and only the columns the
+row carries with a value are written, as for devices: an empty column keeps the stored
+value, so an import cannot clear one. `template_type` is not applied on an update row.
 
 `hypervisor_name` (issue #1024) is set only on a `dynamic` template and names the
 hypervisor its instances are created on; it is empty or null for every other
@@ -271,18 +295,21 @@ Topology import is update-by-name, matching devices and templates: a row whose
 `name` already exists updates that topology in place (rewriting its canvas and
 appending a new version), while a new `name` creates a new topology. Re-importing
 an exported file therefore updates the originals rather than creating duplicates,
-and each row's report `action` reads `update` or `create` accordingly. A
-byte-identical re-import is a no-op update (no new version is appended). If
+and each row's report `action` reads `update` or `create` accordingly. A re-import
+that changes nothing on the canvas is a no-op update (no new version is appended);
+names and other fields the editor fills in from inventory do not count as a change. If
 historical create-only imports left duplicate names behind, the update targets
 the earliest-created topology of that name.
 
 Update safety mirrors the interactive `PUT /topologies/{id}` reservation-scoped
-lock: a topology whose wiring would change while it is held by an active
-reservation owned by another user is not silently rewired. That row is rejected
+lock: a topology whose canvas would change while a `PENDING`, `PENDING_PROVISION`, or
+`ACTIVE` reservation of another user is booked on it is not silently rewired. Any change
+to the canvas counts, a moved device included. That row is rejected
 with the reason `topology is in use by an active reservation owned by another
 user; bulk import cannot rewire it`, and the rest of the batch still processes.
 Admins bypass this lock, and a user's own reservation never blocks their own
-import, exactly as the interactive edit path behaves.
+import, exactly as the interactive edit path behaves. When the reservations service
+does not answer, the check is skipped and the update goes ahead.
 
 Unlike the interactive `PUT`, an import names no revision (issue #1813, TOPO-EDIT-7):
 a row replaces the stored canvas by name, from a file, not from a canvas it read. An
@@ -336,8 +363,8 @@ every other canvas node kind.
 
 Every free-text CSV cell HERD writes (topology names, device and port names on
 the topology export, device and template names and their free-text columns on
-the inventory exports, and the utilization report's owner_name and fleet
-device name) is passed through `herd_common.csv_safety.csv_safe_cell` before
+the inventory exports, and the utilization report's owner, device, and group
+names) is passed through `herd_common.csv_safety.csv_safe_cell` before
 it is written. A cell whose text begins with a spreadsheet formula trigger
 (`=`, `+`, `-`, `@`, a tab, or a carriage return), ignoring any leading ASCII
 spaces, gets a single quote prefixed. That is the OWASP-recommended
