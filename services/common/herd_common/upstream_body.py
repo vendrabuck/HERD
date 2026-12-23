@@ -31,7 +31,12 @@ A caller that checks the fields it needs raises the same exception with
 to its documented failure path (a fixed 503, a closed or open answer, a
 skipped and logged row). A paging loop that reaches `LIST_WALK_MAX_PAGES`
 pages before the list ended raises it with `list_unended` (issue #1991; see
-`list_walk_pages`).
+`list_walk_pages`), and one over a list that grows at its end raises it with
+`list_repeated` for a row id it has already read (issue #2021; see `list_walk_pages`).
+
+A relay, a route that answers its own caller with the body another service sent, reads
+it through `read_relayed_body`, which also refuses (`too_deep`) a value nested deeper
+than the relay's bound, so what it hands back can be rendered again (issue #2033).
 
 The exception never carries body text: its message is the fixed reason, and it
 is raised outside the decoder's `except` block, so neither `__cause__` nor
@@ -45,6 +50,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.validation_errors import holds_lone_surrogate
 
 NOT_JSON = "not_json"
@@ -52,13 +58,13 @@ TOO_DEEP = "too_deep"
 WRONG_TYPE = "wrong_type"
 WRONG_FIELD = "wrong_field"
 LIST_UNENDED = "list_unended"
+LIST_REPEATED = "list_repeated"
 
 REASONS = frozenset({NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED, LIST_REPEATED})
 
 # The most pages one walk over another HERD service's list may request (issue
 # #1991). Every such walk loops over `list_walk_pages()`, so this is the one bound.
 # Sized from the walks it covers: cabling's active forks at 200 a page is 40,000
-LIST_REPEATED = "list_repeated"
 # forks, and inventory's devices and auth's groups at 500 a page are 100,000 each,
 # against a seeded demo of 1,000 devices (two pages of devices) and a handful of
 # groups. The fleet report held the same 100,000-device cap before this constant
@@ -105,6 +111,27 @@ def read_json_body(resp: Any, *, expect: type | tuple[type, ...]) -> Any:
         raise UpstreamBodyUnusable(NOT_JSON)
     if not isinstance(body, expect):
         raise UpstreamBodyUnusable(WRONG_TYPE)
+    return body
+
+
+def read_relayed_body(
+    resp: Any,
+    *,
+    expect: type | tuple[type, ...] = object,
+    max_depth: int = JSON_OBJECT_MAX_DEPTH,
+) -> Any:
+    """Parse a body the caller answers its own caller with (issue #2033).
+
+    `read_json_body`, plus the depth a relay needs: a value whose objects and arrays
+    nest deeper than `max_depth` levels (itself being level 1) raises
+    `UpstreamBodyUnusable` with `too_deep`. `read_json_body` alone refuses only what the
+    decoder cannot read, and FastAPI's encoder, which walks a relayed value in Python
+    frames, gives up well short of that depth: the route would answer 500. A relay whose
+    peer may honestly answer deeper than the default names its own bound.
+    """
+    body = read_json_body(resp, expect=expect)
+    if nested_deeper_than(body, max_depth):
+        raise UpstreamBodyUnusable(TOO_DEEP)
     return body
 
 

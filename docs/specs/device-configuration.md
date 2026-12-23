@@ -1032,18 +1032,20 @@ versions to the device immediately and sees whether the push worked.
   when the detail is an object carrying a non-empty string `message` (the structured
   `driver_cannot_configure`, `device_has_no_driver`, and `device_field_data_withheld`
   refusals). A plain string detail,
-  a validation list, and a body that is not JSON are never relayed; the exception text
+  a validation list, and a body that cannot be read (not JSON, nested past the decoder's
+  recursion limit, or holding `NaN`, `Infinity`, or a lone surrogate, which no response
+  can render again; issue #2033) are never relayed; the exception text
   and the raw body go to the log message only. A version whose stored config nests
   deeper than 63 levels never reaches execution: the apply answers the fixed 409 of
   CFG-VER-3 before the driver gate, calls execution zero times, and changes neither the
   version's `last_apply_run_id` nor the device's pointer; a version at the bound applies
   as any other. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`, `_refuse_too_deep_config`); `services/inventory/app/services/apply_outcome.py` (`unreachable_error`, `refusal_error`) \
-  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_execution_transport_error`, `test_apply_handles_non_json_error_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_reports_execution_403_by_status_only`); `services/inventory/tests/test_apply_outcome_errors.py` (`test_unreachable_error_is_the_class_name_only`, `test_unreachable_error_names_each_transport_class`, `test_refusal_error_carries_status_and_structured_message_only`, `test_refusal_error_non_json_body_is_status_only_and_logged`); `services/inventory/tests/test_field_data_depth.py` (`test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`)
+  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_execution_transport_error`, `test_apply_handles_non_json_error_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_reports_execution_403_by_status_only`); `services/inventory/tests/test_apply_outcome_errors.py` (`test_unreachable_error_is_the_class_name_only`, `test_unreachable_error_names_each_transport_class`, `test_refusal_error_carries_status_and_structured_message_only`, `test_refusal_error_non_json_body_is_status_only_and_logged`, `test_an_answer_that_cannot_be_rendered_again_gives_no_text`); `services/inventory/tests/test_field_data_depth.py` (`test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`)
 - **CFG-APPLY-3.** Both apply paths judge a 2xx answer by one rule: only a JSON object
   whose run `status` is `SUCCESS` (any case) is a success. A missing or null status is
-  `failed` with `execution returned non-success status`, and a body that is not JSON, or
-  JSON that is not an object, is `failed` with `execution returned malformed JSON`. For
+  `failed` with `execution returned non-success status`, and a body that cannot be read
+  (as in CFG-APPLY-2), or JSON that is not an object, is `failed` with `execution returned malformed JSON`. For
   the immediate apply `status` is otherwise the run's status in lower case and `error`
   the run's (`execution returned non-success status` when it has none); a scheduled job
   records the same verdict as `success` or `failed` (CFG-SCHED-9). \

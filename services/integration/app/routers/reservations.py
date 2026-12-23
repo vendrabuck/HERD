@@ -19,13 +19,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_client import ForwardedAuth, call_service
-from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.upstream_body import (
-    TOO_DEEP,
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
     read_json_body,
+    read_relayed_body,
 )
 from pydantic import ValidationError
 
@@ -49,6 +48,9 @@ bearer_scheme = HTTPBearer()
 # The one failure of a facade route whose upstream cannot be used: unreachable, too
 # slow, or a 2xx whose body is not the documented shape (INTEG-FACADE-14, -16).
 UNAVAILABLE_DETAIL = "Reservations service unavailable"
+
+# The detail of a relayed non-2xx whose body cannot be answered again (INTEG-FACADE-13).
+UPSTREAM_ERROR_DETAIL = "Upstream error"
 
 # The fields `_to_v1` needs in a reservation, and those of them that are times. A time
 # must be an ISO 8601 time with an offset, as reservations renders its timezone-aware
@@ -113,16 +115,26 @@ def _propagate_if_error(resp: httpx.Response) -> None:
 
     A 403/404/409/422 from reservations becomes the same to the v1 client, so the
     facade is transparent for error semantics. The detail is taken from the upstream
-    JSON `detail` when present, else the raw body.
+    JSON `detail` when present, else the whole JSON body. A body that is not JSON, or
+    that this service could not render again (nested deeper than
+    `JSON_OBJECT_MAX_DEPTH` levels, a lone surrogate, a non-finite number; issue #2033),
+    keeps the status with the fixed `UPSTREAM_ERROR_DETAIL`, never the body's text, and
+    is logged by the helper's fixed reason.
     """
     if resp.is_success:
         return
     detail: Any
     try:
-        body = resp.json()
+        body = read_relayed_body(resp)
         detail = body.get("detail", body) if isinstance(body, dict) else body
-    except ValueError:
-        detail = resp.text or "Upstream error"
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "reservations answered HTTP %s with a body that could not be relayed (%s)",
+            resp.status_code,
+            exc.reason,
+            extra={"action": "v1_reservations_error_body_unusable", "reason": exc.reason},
+        )
+        detail = UPSTREAM_ERROR_DETAIL
     raise HTTPException(status_code=resp.status_code, detail=detail)
 
 
@@ -323,9 +335,6 @@ async def get_reservation_wiring_status(
     resp = await _forward("GET", path, token=credentials.credentials)
     _propagate_if_error(resp)
     try:
-        body = read_json_body(resp, expect=dict)
-        if nested_deeper_than(body, JSON_OBJECT_MAX_DEPTH):
-            raise UpstreamBodyUnusable(TOO_DEEP)
-        return body
+        return read_relayed_body(resp, expect=dict)
     except UpstreamBodyUnusable as exc:
         raise _unusable("GET", path, exc) from None
