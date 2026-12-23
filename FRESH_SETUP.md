@@ -8,7 +8,7 @@ Complete guide for building HERD from scratch on a new machine.
 - Git
 - GNU make and Python 3.9 or newer as `python3` (step 2's `make init` needs both; it was checked on 3.9 to 3.14)
 - Node.js 22.22.2+ and npm 11.11.0+ (for local frontend dev/testing; `frontend/package.json` declares `engines.node: ">=22"`, but `engine-strict` in `frontend/.npmrc` binds every dependency's own engines floor too, and jsdom 31 declares `^22.22.2 || ^24.15.0 || >=26`, so a Node 22.x host below 22.22.2 is refused by `npm ci`/`npm install`, issue #885)
-- uv (for local backend dev/testing); it runs the Python 3.12 that `.python-version` pins, and downloads one when the host has none
+- uv (for `make seed` and for local backend dev/testing); it runs the Python 3.12 that `.python-version` pins, and downloads one when the host has none. The images and CI use uv 0.14.0; an older uv can rewrite `uv.lock` when it runs, so prefer that version
 - openssl (`make up` uses it to make the self-signed TLS certificate when there is none)
 - For the browser tests on a minimal Debian or Ubuntu host (reported on the Ubuntu 24.04 server cloud image): `libatomic1`, which the Node.js that Playwright bundles needs before any Playwright command can start, `--with-deps` included: `sudo apt-get install -y libatomic1` (step 7)
 
@@ -152,6 +152,10 @@ make logs
 
 Log in with the superadmin credentials you set in `.env`.
 
+For demo users, devices, cabling, and topologies to look around in, run `make seed` against the running stack (it needs uv). It can be run again: rows that exist are kept.
+
+The configuration page, behind the wrench icon on the sign-in page, has a password of its own, `CONFIG_ADMIN_PASSWORD`. Left blank, it is a random password in the config service's log under `make prod`, and the fixed test password in `docker-compose.override.yml` under `make up`, so set a value on any `make up` stack that other machines can reach.
+
 ## 7. Local development setup (optional)
 
 For running tests and linting locally (outside Docker):
@@ -184,7 +188,12 @@ make test-cabling
 make test-acl
 make test-execution
 make test-secrets
+make test-ai-orchestrator
+make test-user-profile
+make test-notifications
+make test-config
 make test-integration-service  # the integration service's unit suite
+make test-root          # the repo-root suite under tests/unit/
 cd frontend && npm test  # frontend tests (vitest)
 make test-frontend-tz    # the same suite under TZ=America/Los_Angeles, as CI runs it a second time
 ```
@@ -249,7 +258,7 @@ make migrate-inventory
 make migrate-reservations
 make migrate-cabling
 make migrate-acl
-make migrate-execution
+make migrate-execution  # and likewise for ai-orchestrator, user-profile, notifications, integration, and secrets
 ```
 
 ## Useful commands
