@@ -6,7 +6,6 @@ import {
   usePaginatedDevices,
   useCreateDevice,
   useBulkDeleteDevices,
-  useAllDeviceNames,
   deviceCabledCount,
   DEVICE_LISTS_KEY,
 } from "@/api/inventory";
@@ -16,6 +15,7 @@ import { fetchPorts, useCreatePort, usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { fetchTemplate, useTemplates } from "@/api/templates";
 import { useAuthStore } from "@/stores/authStore";
+import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { copyName } from "@/lib/copyName";
 import {
   copyOutcomeText,
@@ -41,6 +41,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
+import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
@@ -64,7 +65,7 @@ import type { SectionDefinition } from "@/types/template.types";
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-function SelectAllCheckbox({ checked, indeterminate, disabled, onChange }: { checked: boolean; indeterminate: boolean; disabled: boolean; onChange: () => void }) {
+function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked: boolean; indeterminate: boolean; held: boolean; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.indeterminate = indeterminate;
@@ -75,7 +76,7 @@ function SelectAllCheckbox({ checked, indeterminate, disabled, onChange }: { che
       type="checkbox"
       checked={checked}
       onChange={onChange}
-      disabled={disabled}
+      aria-disabled={held || undefined}
       aria-label="Select all devices on this page"
       className="rounded border-gray-300"
     />
@@ -108,9 +109,8 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
+function ExpandedPortsRow({ device, colSpan }: {
   device: Device;
-  deviceNameMap: Map<string, string> | undefined;
   colSpan: number;
 }) {
   const portsQuery = usePorts(device.id);
@@ -122,19 +122,7 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
   // port (issue #1320), so it fails the panel like a failed ports fetch.
   const connectionsState = loadState(connectionsQuery);
 
-  const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
-    if (!connections) return map;
-    for (const conn of connections) {
-      const isA = conn.device_a_id === device.id;
-      const thisPort = isA ? conn.port_a : conn.port_b;
-      const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
-      const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
-    }
-    return map;
-  }, [connections, device.id, deviceNameMap]);
+  const farEnds = useMemo(() => cableFarEndsByPort(connections, device.id), [connections, device.id]);
 
   return (
     <tr className="bg-gray-50/50">
@@ -180,18 +168,13 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
                   </thead>
                   <tbody>
                     {ports.map((port) => {
-                      const conn = connectionMap.get(port.name);
+                      const ends = farEnds.get(port.name);
                       return (
                         <tr key={port.id} className="border-t border-gray-100">
                           <td className="py-1 pr-4 font-mono text-gray-900">{port.name}</td>
                           <td className="py-1 text-gray-600">
-                            {conn ? (
-                              <Link
-                                to={`/inventory/${conn.deviceId}`}
-                                className="text-blue-600 hover:text-blue-800 hover:underline"
-                              >
-                                {conn.deviceName}, {conn.portName}
-                              </Link>
+                            {ends ? (
+                              <CableFarEnds ends={ends} />
                             ) : (
                               <span className="text-gray-400">Not connected</span>
                             )}
@@ -230,7 +213,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selec
             type="checkbox"
             checked={selected}
             onChange={onToggle}
-            disabled={!selectable}
+            aria-disabled={!selectable || undefined}
             onClick={(e) => e.stopPropagation()}
             aria-label={`Select device ${device.name}`}
             className="rounded border-gray-300"
@@ -422,7 +405,7 @@ export function InventoryPage() {
   const devicesQuery = usePaginatedDevices(filters, skip, limit, {
     enabled: !templatePending,
   });
-  // The rows on screen answer the filters beside them, or the page says it is
+  // The rows on screen answer the filters applied, or the page says it is
   // loading (issue #2226). While the saved template waits for its list no
   // request goes out, so no row is shown, not even one already fetched. While a
   // request for new filters or another page is out, the rows are the previous
@@ -466,7 +449,8 @@ export function InventoryPage() {
   const listLoading = devicesQuery.isLoading || templatePending;
   const devices = data?.items;
   const total = data?.total ?? 0;
-  const { data: deviceNameMap } = useAllDeviceNames();
+  // Only rows are dimmed: an empty previous view shows the loading sentence.
+  const rowsDimmed = rowsOutdated && devices !== undefined && devices.length > 0;
 
   // The bulk selection is tagged with the view it was made in (page, page
   // size, applied search, and filters) and dropped under any other view; under
@@ -505,7 +489,10 @@ export function InventoryPage() {
     }
   }
 
+  // Outdated rows ignore their checkboxes, which are aria-disabled rather than
+  // disabled so that one with the focus keeps it.
   const toggleOne = (id: string) => {
+    if (rowsOutdated) return;
     const next = new Set(selected);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -513,7 +500,7 @@ export function InventoryPage() {
   };
 
   const toggleAll = () => {
-    if (!devices) return;
+    if (!devices || rowsOutdated) return;
     const allSelected = devices.every((d) => selected.has(d.id));
     if (allSelected) {
       setSelected(NO_SELECTION);
@@ -731,11 +718,10 @@ export function InventoryPage() {
             )}
             <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
               <LoadErrorNotice what="devices" query={devicesQuery} className="m-4" />
-              {listLoading && (
-                <div role="status" aria-live="polite">
-                  <SkeletonRows rows={5} />
-                </div>
-              )}
+              <div role="status" aria-live="polite">
+                {listLoading && <SkeletonRows rows={5} />}
+                {rowsDimmed && <span className="sr-only">Loading devices...</span>}
+              </div>
               {!templatePending && loadState(devicesQuery) === "error" && (
                 <LoadError
                   what="devices"
@@ -747,8 +733,8 @@ export function InventoryPage() {
               )}
               {!listLoading && devices && (
                 <div
-                  aria-busy={rowsOutdated}
-                  className={`overflow-x-auto ${rowsOutdated ? "opacity-50" : ""}`}
+                  aria-busy={rowsDimmed}
+                  className={`overflow-x-auto ${rowsDimmed ? "opacity-50" : ""}`}
                 >
                 {/* Vertical scroll lives on the outer page wrapper (h-full overflow-y-auto);
                     sticky header cells resolve against that scroll parent. */}
@@ -761,7 +747,7 @@ export function InventoryPage() {
                           <SelectAllCheckbox
                             checked={devices.length > 0 && devices.every((d) => selected.has(d.id))}
                             indeterminate={selected.size > 0 && !devices.every((d) => selected.has(d.id))}
-                            disabled={rowsOutdated}
+                            held={rowsOutdated}
                             onChange={toggleAll}
                           />
                         </th>
@@ -826,7 +812,6 @@ export function InventoryPage() {
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}
-                                deviceNameMap={deviceNameMap}
                                 colSpan={isAdmin ? 8 : 6}
                               />
                             )}

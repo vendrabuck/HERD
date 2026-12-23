@@ -112,7 +112,10 @@ export function resolvedGroupLabel(name: string | null | undefined): NameLabel {
   return label(resolvedName(name), { missing: DELETED_GROUP_LABEL, failed: UNKNOWN_GROUP_LABEL });
 }
 
-/** A device the server named itself: a null name is a device inventory no longer has. */
+/**
+ * A device the server named itself: a null name is a device inventory no longer
+ * has or, on a cable (TOPO-CONN-15), one whose name could not be read.
+ */
 export function resolvedDeviceLabel(name: string | null | undefined): NameLabel {
   return label(resolvedName(name), {
     missing: UNKNOWN_DEVICE_LABEL,

@@ -58,6 +58,30 @@ class PaginatedConnectionResponse(BaseModel):
     limit: int
 
 
+class ListedConnectionResponse(ConnectionResponse):
+    """One cable of `GET /connections`, with the name of the device at each end
+    (TOPO-CONN-15, issue #2154).
+
+    A name is null when the caller may not have it (a device they may not read, unless the
+    other end is a device under test they may read), when it could not be read, or when
+    inventory has no such device; it is otherwise exactly as inventory holds it.
+    `device_a_visible` and `device_b_visible` say whether the caller may read that device;
+    beside its id and its port, nothing else about a device they may not read is answered.
+    """
+
+    device_a_name: str | None
+    device_a_visible: bool
+    device_b_name: str | None
+    device_b_visible: bool
+
+
+class PaginatedListedConnectionResponse(BaseModel):
+    items: list[ListedConnectionResponse]
+    total: int
+    skip: int
+    limit: int
+
+
 class ConnectionsByPortResponse(BaseModel):
     """GET /connections/internal/by-port result (issue #1023).
 
