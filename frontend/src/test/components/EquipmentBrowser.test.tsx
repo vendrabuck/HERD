@@ -4,7 +4,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { useState, type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 
 import { server } from "../mocks/server";
@@ -19,6 +19,7 @@ import {
 } from "@/lib/deviceEmptyState";
 import type { Device } from "@/types/device.types";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
+import { ownerDeviceAccess, type OwnerDeviceAnswer } from "@/lib/ownerDeviceAccess";
 
 // EquipmentBrowser is data-driven through TanStack Query hooks:
 // useTemplates("device") and useTemplates("dynamic") read GET /api/inventory/templates,
@@ -758,5 +759,82 @@ describe("EquipmentBrowser Add to canvas (issue #1323)", () => {
     view.rerender(ui(["d1"]));
     await waitFor(() => expect(screen.queryByText("fw-1")).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Add to canvas: fw-2" })).not.toHaveFocus();
+  });
+});
+
+// Issue #2169: in live edit the palette marks the devices the reservation's
+// owner cannot see, in the way it marks an unavailable one.
+describe("EquipmentBrowser marks what the reservation's owner cannot see (issue #2169)", () => {
+  const REASON = "\u2068alice\u2069 cannot see this device";
+  const reservation = { owner_name: "alice", device_ids: ["d-held"] };
+  const DEVICES = [
+    makeDevice({ id: "d-seen", name: "fw-seen" }),
+    makeDevice({ id: "d-held", name: "fw-held" }),
+    makeDevice({ id: "d-hidden", name: "fw-hidden" }),
+    makeDevice({ id: "d-hidden-busy", name: "fw-hidden-busy", status: "RESERVED" }),
+  ];
+  const access = (answer: OwnerDeviceAnswer | undefined, failed = false) =>
+    ownerDeviceAccess(reservation, answer, failed);
+  const SEES_ONE = access({ judged: true, visible: new Set(["d-seen"]) });
+  const button = (name: string) => screen.findByRole("button", { name: `Add to canvas: ${name}` });
+
+  beforeEach(() => {
+    stubTemplates();
+    stubDevices(DEVICES);
+  });
+
+  it("marks exactly the devices outside the answer that are not on the reservation", async () => {
+    const onAdd = vi.fn(() => true);
+    renderWithProviders(<EquipmentBrowser onAddToCanvas={onAdd} ownerAccess={SEES_ONE} />);
+    for (const name of ["fw-hidden", "fw-hidden-busy"]) {
+      const add = await button(name);
+      expect(add).toHaveAttribute("aria-disabled", "true");
+      expect(add).not.toBeDisabled();
+      expect(add).toHaveAccessibleDescription(REASON);
+      add.focus();
+      expect(add).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await userEvent.click(add);
+    }
+    expect(onAdd).not.toHaveBeenCalled();
+    for (const name of ["fw-seen", "fw-held"]) {
+      expect(await button(name)).not.toHaveAttribute("aria-disabled");
+    }
+    expect(screen.queryByTestId("owner-access-notice")).toBeNull();
+  });
+
+  it("starts no drag of a marked card, and says why on it", async () => {
+    renderWithProviders(<EquipmentBrowser ownerAccess={SEES_ONE} />);
+    const card = (await screen.findByText("fw-hidden")).closest("[draggable]") as HTMLElement;
+    expect(card).toHaveAttribute("draggable", "false");
+    expect(card).toHaveAttribute("title", REASON);
+    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
+    fireEvent.dragStart(card, { dataTransfer });
+    expect(dataTransfer.setData).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["loading", false],
+    ["failed", true],
+  ])("while the answer is %s, marks nothing and shows the line above the list", async (_, failed) => {
+    renderWithProviders(
+      <EquipmentBrowser onAddToCanvas={() => true} ownerAccess={access(undefined, failed)} />,
+    );
+    expect(await button("fw-hidden")).not.toHaveAttribute("aria-disabled");
+    expect(screen.getByTestId("owner-access-notice").textContent).toBe(
+      "Could not check which devices alice can see. The save checks it.",
+    );
+  });
+
+  it("marks nothing and shows no line when nothing is judged, or outside live edit", async () => {
+    for (const ownerAccess of [access({ judged: false }), undefined]) {
+      const { unmount } = renderWithProviders(
+        <EquipmentBrowser onAddToCanvas={() => true} ownerAccess={ownerAccess} />,
+      );
+      expect(await button("fw-hidden")).not.toHaveAttribute("aria-disabled");
+      expect(await button("fw-hidden-busy")).toHaveAccessibleDescription("Not available: RESERVED");
+      expect(screen.queryByTestId("owner-access-notice")).toBeNull();
+      unmount();
+    }
   });
 });

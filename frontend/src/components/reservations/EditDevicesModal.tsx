@@ -17,6 +17,9 @@ import {
 import { freeFromText } from "@/lib/errors";
 import type { DeviceAvailability, Reservation } from "@/types/reservation.types";
 import { AvailabilityCheckFailed, BusyBadge, BusyFreeFrom } from "./WindowAvailability";
+import { OwnerAccessNotice, OwnerCannotSee } from "@/components/devices/OwnerDeviceAccess";
+import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
+import { ownerCannotSeeLabel } from "@/lib/ownerDeviceAccess";
 
 interface Props {
   reservation: Reservation;
@@ -112,6 +115,12 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
     const answer = answerById.get(id);
     return answer && !answer.free ? answer : null;
   };
+
+  // Issue #2169: an admin adds to another user's reservation only devices its
+  // owner can see (RES-PATCH-7), so a candidate the owner cannot see is marked,
+  // from the save's own judge, and cannot be added. It is marked, not removed:
+  // the "more match" count is the server's. Without an answer nothing is marked.
+  const ownerAccess = useOwnerDeviceAccess(reservation);
 
   // The selected devices' names, through the shared name source (issue #2141):
   // the device listing, and one batch read for the ids it lacks, such as the
@@ -231,11 +240,15 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                     >
                       {names.text(id)}
                     </span>
-                    {busyAnswer(id) && (
-                      <>
-                        <BusyBadge />
-                        <BusyFreeFrom device={busyAnswer(id)!} />
-                      </>
+                    {ownerAccess.refuses(id) ? (
+                      <OwnerCannotSee ownerName={ownerAccess.ownerName} />
+                    ) : (
+                      busyAnswer(id) && (
+                        <>
+                          <BusyBadge />
+                          <BusyFreeFrom device={busyAnswer(id)!} />
+                        </>
+                      )
                     )}
                   </span>
                   <button
@@ -277,6 +290,7 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
               className="mb-2"
             />
           )}
+          <OwnerAccessNotice access={ownerAccess} className="mb-2" />
           <div ref={addListRef} className="border border-gray-200 rounded max-h-48 overflow-y-auto">
             {availableState === "loading" && (
               <p className="text-sm text-gray-400 text-center py-3">Loading...</p>
@@ -299,20 +313,28 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
               // Like a port that cannot be picked (PortColumn), it is exposed
               // as a disabled button out of the Tab order, named for the
               // device, that it is busy, and when it is free, with its
-              // template as the description, as the Add rows are.
+              // template as the description, as the Add rows are. A device the
+              // reservation's owner cannot see (issue #2169) is the same row
+              // with that reason, whether or not it is busy too: waiting for it
+              // to be free would not help.
               let addIndex = 0;
               return availableDevices
                 .filter((d) => !selectedIds.has(d.id))
                 .map((d) => {
+                  const hidden = ownerAccess.refuses(d.id);
                   const busy = busyAnswer(d.id);
-                  if (busy) {
+                  if (hidden || busy) {
                     return (
                       <div
                         key={d.id}
                         role="button"
                         aria-disabled="true"
                         tabIndex={-1}
-                        aria-label={busyRowLabel(d.name, busy)}
+                        aria-label={
+                          hidden || !busy
+                            ? `${d.name}: ${ownerCannotSeeLabel(ownerAccess.ownerName)}`
+                            : busyRowLabel(d.name, busy)
+                        }
                         aria-describedby={d.template_name ? `${rowIdBase}-template-${d.id}` : undefined}
                         className="w-full flex items-center justify-between gap-2 px-3 py-1.5 border-b border-gray-100 last:border-b-0"
                       >
@@ -323,8 +345,14 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
                           </span>
                         </span>
                         <span className="flex flex-wrap items-center justify-end gap-2">
-                          <BusyBadge />
-                          <BusyFreeFrom device={busy} />
+                          {hidden || !busy ? (
+                            <OwnerCannotSee ownerName={ownerAccess.ownerName} />
+                          ) : (
+                            <>
+                              <BusyBadge />
+                              <BusyFreeFrom device={busy} />
+                            </>
+                          )}
                         </span>
                       </div>
                     );

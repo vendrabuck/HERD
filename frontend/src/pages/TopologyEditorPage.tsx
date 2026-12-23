@@ -62,6 +62,8 @@ import {
   sameJson,
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
+import { ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
 import { useAIStatus } from "@/api/ai";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
@@ -335,6 +337,10 @@ function TopologyEditorInner() {
         ? "not-owner"
         : "failed";
   const isLiveEdit = !!reservationId;
+  // Issue #2169: the devices an admin's draft and Commit would be refused for,
+  // because this reservation's owner cannot see them (RES-FORK-4, RES-PATCH-7).
+  // Nothing is asked outside live edit, where there is no reservation.
+  const ownerAccess = useOwnerDeviceAccess(liveReservation);
   const updateReservation = useUpdateReservation();
   const {
     data: fork,
@@ -1182,6 +1188,16 @@ function TopologyEditorInner() {
       // Prevent adding the same device twice
       if (allDeviceIds.includes(device.id)) return false;
 
+      // Issue #2169: the palette marks this device and starts no drag of it, but
+      // a drag begun before the answer came, or from another window, ends here.
+      if (ownerAccess.refuses(device.id)) {
+        toast.error(ownerCannotSeeText(ownerAccess.ownerName), {
+          id: "owner-cannot-see",
+          className: BREAK_ANYWHERE_CLASS,
+        });
+        return false;
+      }
+
       const newNode: Node<DeviceNodeData> = {
         id: genId(),
         type: "deviceNode",
@@ -1196,7 +1212,15 @@ function TopologyEditorInner() {
       addDeviceNode(newNode);
       return true;
     },
-    [isPaletteLocked, canvasReady, isLiveEdit, addDeviceNode, allDeviceIds, dynamicPrefill]
+    [
+      isPaletteLocked,
+      canvasReady,
+      isLiveEdit,
+      addDeviceNode,
+      allDeviceIds,
+      dynamicPrefill,
+      ownerAccess,
+    ]
   );
 
   const onDrop = useCallback(
@@ -2505,6 +2529,7 @@ function TopologyEditorInner() {
               canvasDeviceIds={allDeviceIds}
               onAddToCanvas={isPaletteLocked ? undefined : handleAddToCanvas}
               addDisabled={!canvasReady}
+              ownerAccess={ownerAccess}
             />
           </FloatingPanel>
 

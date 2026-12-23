@@ -25,6 +25,7 @@ import type {
   ForkVersionDetail,
   ForkVersionRestoreResult,
   LongRunningDeclaration,
+  OwnerDeviceAccessResponse,
   PurposeBackfillResponse,
   PurposeCategoriesResponse,
   PurposeClassifyResponse,
@@ -42,6 +43,7 @@ import type {
 } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import type { OwnerDeviceAnswer } from "@/lib/ownerDeviceAccess";
 import type { ReservationReadMode } from "@/lib/reservationStatus";
 import apiClient, { withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
@@ -899,6 +901,50 @@ export function useRestoreForkVersion(reservationId: string) {
       toastRemovalFailure(err, FORK_RESTORE_ANSWER_LOST_TEXT, "Failed to restore version", REFUSES_WITH_4XX_ONLY);
       readAgainWithoutWaiting(queryClient, { queryKey: forkKey(reservationId) });
     },
+  });
+}
+
+// --- The devices an admin may add for another owner (issue #2169) ----------
+// The save judges an admin's add to another user's reservation for its owner
+// (RES-PATCH-7, RES-FORK-4); this read answers with the judge's own set, so the
+// page can mark what the save would refuse (RES-PATCH-16).
+
+export function ownerDeviceAccessKey(reservationId: string): string[] {
+  return ["reservations", reservationId, "owner-device-access"];
+}
+
+/**
+ * Whether an added device is judged, and against which ids. An answer that is
+ * neither `{judged: false}` nor `{judged: true}` with a list of id strings is a
+ * failed read, so nothing is ever marked from an answer the page cannot read.
+ */
+export async function fetchOwnerDeviceAnswer(reservationId: string): Promise<OwnerDeviceAnswer> {
+  const resp = await apiClient.get<OwnerDeviceAccessResponse | null>(
+    `/reservations/${reservationId}/owner-device-access`,
+  );
+  // Read as unknown: the answer is checked here, field by field.
+  const judged: unknown = resp.data?.judged;
+  const ids: unknown = resp.data?.device_ids;
+  if (judged === false) return { judged: false };
+  if (judged !== true || !isStringList(ids)) {
+    throw new Error("owner device access answer is not readable");
+  }
+  return { judged: true, visible: new Set(ids as string[]) };
+}
+
+/**
+ * Asks nothing while the id is null. The answer is not kept once nothing shows
+ * it (`gcTime: 0`) and is read again when the window regains focus
+ * (`staleTime: 0`), so a mark does not outlive a change to the owner's device
+ * groups for long.
+ */
+export function useOwnerDeviceAnswer(reservationId: string | null) {
+  return useQuery({
+    queryKey: ownerDeviceAccessKey(reservationId ?? ""),
+    queryFn: () => fetchOwnerDeviceAnswer(reservationId!),
+    enabled: reservationId !== null,
+    staleTime: 0,
+    gcTime: 0,
   });
 }
 
