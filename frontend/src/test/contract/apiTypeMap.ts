@@ -173,6 +173,9 @@ export const API_TYPE_MAP: ApiTypeMap = {
     // GET /reservations/{id}/activity (issue #1944), read by the detail modal.
     ReservationActivity: ["reservations.ReservationActivity"],
     DeviceActivity: ["reservations.DeviceActivity"],
+    // GET /reservations/{id}/owner-device-access (issue #2169), read by Edit
+    // Resources and the live-edit palette.
+    OwnerDeviceAccessResponse: ["reservations.OwnerDeviceAccessResponse"],
     // POST /reservations/availability (issue #1939). The UI reads a
     // non-admin's shape for every caller; an admin's extra holder field is
     // listed under unmappedSchemas below.

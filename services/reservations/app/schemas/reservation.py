@@ -882,3 +882,12 @@ class ReservationActivity(BaseModel):
     long_running_declared_at: datetime | None
     long_running_note: str | None
     scope: str
+
+
+class OwnerDeviceAccessResponse(BaseModel):
+    """`GET /{id}/owner-device-access` (issue #2169, RES-PATCH-16): whether a device the
+    caller adds to this reservation is judged for its owner (RES-PATCH-7), and against
+    which device ids. `judged` false is answered alone, with no `device_ids`."""
+
+    judged: bool
+    device_ids: list[str] | None = None

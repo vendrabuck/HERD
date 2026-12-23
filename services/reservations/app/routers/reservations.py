@@ -45,6 +45,7 @@ from app.schemas.reservation import (
     DeviceAvailabilityWithHolders,
     HeldDevicesResponse,
     LongRunningDeclaration,
+    OwnerDeviceAccessResponse,
     OwnsActiveResponse,
     PaginatedReservationResponse,
     ProvisionResultRequest,
@@ -109,6 +110,7 @@ from app.services.reservation_service import (
     list_all_reservations,
     list_calendar_reservations,
     list_user_reservations,
+    owner_device_access,
     release_reservation,
     reservations_by_ids,
     set_purpose_category,
@@ -1089,6 +1091,47 @@ async def update_reservation_by_id(
     return reservation
 
 
+@router.get(
+    "/{reservation_id}/owner-device-access",
+    response_model=OwnerDeviceAccessResponse,
+    response_model_exclude_none=True,
+)
+async def get_owner_device_access(
+    reservation_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(get_current_user_payload),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    """Which devices this caller may add to the reservation for its owner (issue #2169,
+    RES-PATCH-16), so the page marks exactly what the save would refuse.
+
+    The owner or any admin (`_load_owned_or_admin`), in every status; anyone else, and
+    an unknown id, gets 404 before any other service is asked. The answer is the judge's
+    own (`owner_device_access`, RES-PATCH-7): `judged` false, with nothing else, for the
+    caller's own reservation and for an owner who is an active admin or superadmin;
+    otherwise `judged` true with the owner's visible device ids, which an admin may
+    already read from inventory's `GET /device-groups/visible-devices` for any user. 503
+    when the owner's role or visibility cannot be read.
+    """
+    user_id = uuid.UUID(payload["sub"])
+    role = payload.get("role", "user")
+    reservation = await _load_owned_or_admin(db, reservation_id, user_id, role)
+    if reservation is None:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    # The reads below may wait on auth and inventory: no pooled database connection is
+    # held while they do (as the cable peer names).
+    await db.close()
+    try:
+        visible = await owner_device_access(
+            reservation, user_id, _owner_visible_device_ids_reader(credentials.credentials)
+        )
+    except OwnerVisibilityUnavailable:
+        raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
+    if visible is None:
+        return OwnerDeviceAccessResponse(judged=False)
+    return OwnerDeviceAccessResponse(judged=True, device_ids=sorted(visible))
+
+
 @router.delete("/{reservation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_reservation_by_id(
     reservation_id: uuid.UUID,
@@ -2006,10 +2049,10 @@ async def _fetch_visible_device_ids_strict(user_id: uuid.UUID, token: str) -> se
 
 def _owner_visible_device_ids_reader(token: str) -> OwnerVisibleDeviceIds:
     """The reader of a reservation owner's visible device ids for an admin's add to
-    their reservation (RES-PATCH-7) or an admin's fork canvas draft of it
-    (RES-FORK-4): inventory is asked with the admin's token (inventory lets an admin
-    ask about any user), and a lookup that cannot be answered raises, so the service
-    refuses (issue #2164)."""
+    their reservation (RES-PATCH-7), an admin's fork canvas draft of it (RES-FORK-4),
+    and the answer the page marks devices from (RES-PATCH-16): inventory is asked with
+    the admin's token (inventory lets an admin ask about any user), and a lookup that
+    cannot be answered raises, so the service refuses (issue #2164)."""
 
     async def owner_visible_device_ids(owner_id: uuid.UUID) -> set[str]:
         return await _fetch_visible_device_ids_strict(owner_id, token)

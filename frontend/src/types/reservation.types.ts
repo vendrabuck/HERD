@@ -152,6 +152,14 @@ export interface ReservationActivitySummary {
   scope: string;
 }
 
+// GET /reservations/{id}/owner-device-access (issue #2169, RES-PATCH-16): the
+// device ids an admin's add to this reservation is judged against. `judged`
+// false comes alone, with no `device_ids`.
+export interface OwnerDeviceAccessResponse {
+  judged: boolean;
+  device_ids?: string[] | null;
+}
+
 // One device of GET /reservations/{id}/activity (issue #1944, RES-ACTIVITY-8).
 export interface DeviceActivity {
   device_id: string;

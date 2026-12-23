@@ -1,5 +1,6 @@
 import {
   actsOnReservationAs,
+  addsForAnotherOwnerAs,
   canCancel,
   canCancelAs,
   canClassifyPurpose,
@@ -145,6 +146,8 @@ describe("the edit helpers by caller and status (issue #2164)", () => {
       expect(actsOnReservationAs(reservation, user)).toBe(acts);
       expect(canEditAs(reservation, user)).toBe(want.edit);
       expect(canEditForkAs(reservation, user)).toBe(want.fork);
+      // Issue #2169: judged for the owner only when someone else may edit it.
+      expect(addsForAnotherOwnerAs(reservation, user)).toBe(want.edit && user?.id !== "owner-1");
       expect(canViewAsBuiltAs(reservation, user)).toBe(want.asBuilt);
       expect(canCancelAs(reservation, user)).toBe(want.cancel);
       expect(canReleaseAs(reservation, user)).toBe(want.release);

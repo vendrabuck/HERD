@@ -118,6 +118,19 @@ export function canEditAs(
 }
 
 /**
+ * Whether the devices this caller adds to the reservation are judged for its owner
+ * (RES-PATCH-7, RES-FORK-4), so the page asks which ones the owner can see (issue
+ * #2169): the caller may edit it (`canEditAs`) and does not own it, which leaves an
+ * admin or superadmin. An owner who is an admin too is the server's to say.
+ */
+export function addsForAnotherOwnerAs(
+  reservation: Pick<Reservation, "status" | "user_id">,
+  user: Caller,
+): boolean {
+  return canEditAs(reservation, user) && user?.id !== reservation.user_id;
+}
+
+/**
  * Whether the dialog offers Edit topology, the live-edit editor on the
  * reservation's fork: the caller rule above, an ACTIVE reservation (the fork
  * routes that write answer 409 otherwise, RES-FORK-6), and a topology to fork.

@@ -2092,6 +2092,7 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/calendar` | GET | yes | yes | yes |
 | `/api/reservations/{id}` | GET | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see |
+| `/api/reservations/{id}/owner-device-access` | GET | owner only; answers only that nothing is judged | owner or admin; another regular user's reservation answers the device ids its owner can see | owner or admin; another regular user's reservation answers the device ids its owner can see |
 | `/api/reservations/{id}` | DELETE | yes (owner only) | any reservation | any reservation |
 | `/api/reservations/{id}/release` | PUT | yes (owner only) | any reservation, ACTIVE | any reservation, ACTIVE |
 | `/api/reservations/{id}/long-running` | PUT | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE | owner only, PENDING or ACTIVE |
@@ -2205,7 +2206,13 @@ refused with 503 and nothing changes (RES-PATCH-7). The same rule covers an admi
 superadmin's `PUT /api/reservations/{id}/fork/canvas` (the editor's autosave of the
 draft) on another user's reservation: a device the draft names that is not already on
 the reservation is judged for the owner, with the same 403 and 503, and a refused draft
-is not stored (RES-FORK-4).
+is not stored (RES-FORK-4). `GET /api/reservations/{id}/owner-device-access` (issue
+#2169, RES-PATCH-16) answers the same judgement in advance, so the page can mark the
+devices a save would refuse: for another regular user's reservation, the device ids its
+owner can see, which `GET /api/inventory/device-groups/visible-devices` already answers
+an admin for any user; for the caller's own reservation, and for an owner who is an
+active admin or superadmin, only that nothing is judged. A regular user who does not own
+the reservation gets 404, and an owner's role or visibility that cannot be read is 503.
 
 `GET /api/reservations/` defaults to the caller's own reservations. Admins and
 superadmins may pass `all=true` to list every user's reservations; a non-admin who
