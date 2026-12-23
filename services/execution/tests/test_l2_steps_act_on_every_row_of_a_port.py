@@ -206,6 +206,29 @@ async def test_a_pending_join_another_pass_holds_is_left_to_it(stage, by):
     assert [await stage.columns(r) for r in rows] == before
 
 
+@pytest.mark.parametrize("step", ["before_the_plan", "at_the_gate"])
+async def test_a_claim_taken_after_the_tick_loaded_the_row_is_respected(stage, step):
+    """The claim is read under the row's lock at the settlement, not when the tick selected
+    the row: another pass that claimed it in between keeps it, unchanged."""
+    first = ACTIVE if step == "before_the_plan" else PENDING
+    _n0_row, n1_row = await stage.two_rows(first, PENDING, "n0_first")
+    until = datetime.now(timezone.utc) + timedelta(hours=1)
+    name = "pending_joins_beside_an_active_row" if first == ACTIVE else "is_membership_active"
+    real, claimed = getattr(l2, name), []
+
+    async def then_another_pass_claims(*args, **kwargs):
+        answer = await real(*args, **kwargs)
+        if answer and not claimed:
+            await stage.set_row(n1_row, claimed_until=until)
+            claimed.append(await stage.columns(n1_row))
+        return answer
+
+    with patch.object(l2, name, new=then_another_pass_claims):
+        await stage.tick(P1, stage.far)
+    assert claimed == [await stage.columns(n1_row)]
+    assert ("add_to_vlan", stage.vlan) not in stage.port_calls()
+
+
 async def test_the_manual_retry_settles_a_pending_join_at_the_cap(stage):
     cap = settings.wiring_retry_max_attempts
     await stage.two_rows(ACTIVE, PENDING, "n0_first", attempts=cap)
