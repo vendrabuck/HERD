@@ -120,7 +120,9 @@ class PathWorld:
         token = caller_of(request)
         url = str(request.url)
         if request.method == "GET" and url == RESERVATION_URL:
-            return httpx.Response(200, json={"device_ids": [DUT_A, DUT_B]})
+            return httpx.Response(
+                200, json={"id": str(RESERVATION_ID), "device_ids": [DUT_A, DUT_B]}
+            )
         if request.method == "POST" and url == PATHFIND_URL:
             if self._pathfind_body is not None:
                 return httpx.Response(200, json=self._pathfind_body)
