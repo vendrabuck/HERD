@@ -1276,13 +1276,17 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         # torn, uncommitted write on the session. Without this rollback the
         # finally's commit would flush that partial write together with the
         # run-row finalization, silently landing a half-applied membership
-        # change alongside a "failed" run.
-        await db.rollback()
+        # change alongside a "failed" run. In this arm and the next two the
+        # cause is recorded first: the rollback raises when the run's own
+        # connection is gone (a Postgres restart), and the finally's commit,
+        # on this same session, then takes a new connection.
         error = "cancelled during service shutdown"
         pending_cancel = exc
+        # suppress(Exception) lets a cancellation through, here and below.
+        with contextlib.suppress(Exception):
+            await db.rollback()
         raise
     except SyncLockLost as exc:
-        await db.rollback()
         error = LOCK_LOST_ERROR
         logger.warning(
             "LDAP sync run lost its lock; it stops before its next write",
@@ -1293,13 +1297,16 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
                 "error_class": exc.error_class,
             },
         )
+        with contextlib.suppress(Exception):
+            await db.rollback()
     except Exception as exc:
-        await db.rollback()
         error = str(exc)
         logger.exception(
             "LDAP sync run failed",
             extra={"action": "ldap_sync_run_failed", "run_id": str(run_id)},
         )
+        with contextlib.suppress(Exception):
+            await db.rollback()
     finally:
         tally.apply_to(run)
         run.status = status
@@ -1515,7 +1522,7 @@ _ADVISORY_LOCK_KEY = "herd_ldap_group_sync"
 
 # The bound on one "do I still hold it" read (_SyncSlot.ensure_held), the value of
 # execution's WIRING_PASS_HELD_READ_DEADLINE_SECONDS: a read with no answer within it
-# counts as a lost lock, so a run whose database stopped answering stops.
+# counts as a lost lock, so a run whose lock connection stopped answering stops.
 LOCK_HELD_READ_DEADLINE_SECONDS = 5
 
 # The run row's error when the run stopped because its lock was gone (IAM-SERIAL-5).

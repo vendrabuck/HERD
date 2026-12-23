@@ -31,7 +31,8 @@ Two parts:
   tests of a lost lock, a fake directory answers (_sync_directory.py).
 
 A lock is lost by ending its backend, whose pid is read first, as the one holder
-of an advisory lock in the test's own database, and then ended by that number.
+of an advisory lock in the test's own database, and then ended by that number. The
+run's own backend, where a test ends it too, is the one pooled session there.
 
 No sleep decides an outcome. The service engine's pool timeout is short, so a
 run that needs a second pooled connection fails in seconds, not in 30.
@@ -263,10 +264,11 @@ class _Observer:
                 text("SELECT state FROM pg_stat_activity WHERE pid = :pid"), {"pid": pid}
             )
 
-    async def terminate(self, pid: int) -> None:
+    async def terminate(self, *pids: int) -> None:
         async with self._engine.connect() as conn:
-            assert await conn.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
-        await self.until_no_lock_connection(f"backend {pid} was terminated")
+            for pid in pids:
+                assert await conn.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        await self.until_no_lock_connection(f"backends {pids} were terminated")
 
     async def until_no_lock_connection(self, context: str) -> None:
         """No session outside the pools and no advisory lock on any session. Postgres
@@ -716,6 +718,18 @@ async def _lose_the_lock(observer) -> None:
     assert await observer.lock_pids() == set(), "another replica can start here"
 
 
+async def _lose_every_connection(observer) -> None:
+    """What a Postgres restart ends: the lock's backend and the run's own pooled one,
+    which has a transaction open here, so the run's next statement on it raises."""
+    (lock_pid,) = await observer.lock_pids()
+    (run_pid,) = await observer.session_pids(pooled=True)
+    assert await observer.state_of(run_pid) == "idle in transaction"
+    await observer.terminate(run_pid, lock_pid)
+    async with asyncio.timeout(COORDINATION_TIMEOUT):
+        while await observer.session_pids(pooled=True):
+            await asyncio.sleep(0.01)
+
+
 def _after_the_first_mapping(monkeypatch, then) -> None:
     """Await `then()` once, between the first mapping's last write and what follows."""
     real = ldap_sync_service._reconcile_mapping
@@ -736,14 +750,16 @@ def _logged(caplog, action: str) -> list:
 
 
 @PATHS
+@pytest.mark.parametrize("lose", [_lose_the_lock, _lose_every_connection])
 async def test_a_run_whose_lock_backend_ends_between_two_mappings_stops_there(
-    path, replica, observer, directory, monkeypatch, caplog
+    lose, path, replica, observer, directory, monkeypatch, caplog
 ):
     """The second mapping and the sweep write nothing, the row says why, nothing is
-    left of the lock, and the next run starts and does the rest."""
+    left of the lock, and the next run starts and does the rest. The same when the
+    run's own connection is gone too and its rollback raises."""
     corpse = await _seed_corpse(replica)
     await directory.seed(2)
-    _after_the_first_mapping(monkeypatch, lambda: _lose_the_lock(observer))
+    _after_the_first_mapping(monkeypatch, lambda: lose(observer))
 
     await path(replica)
     assert directory.calls == ["group0"]

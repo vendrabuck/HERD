@@ -27,6 +27,7 @@ from app.models.ldap_sync_run import LdapSyncRun
 from app.services import ldap_sync_service
 from herd_common import advisory_lock
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests._harness import TestSessionLocal
 from tests._sync_directory import SyncDirectory
@@ -386,6 +387,67 @@ async def test_a_run_that_lost_its_lock_stops_before_its_next_write(
     assert record.exc_info is None
     assert _run_log(caplog, "ldap_sync_run_failed") == []
     assert "hunter2" not in caplog.text
+    assert lock.events == ["try-lock", "unlock", "closed"]
+    assert not ldap_sync_service._sync_lock.locked()
+
+
+@pytest.mark.parametrize(
+    ("stopped_by", "rollback_error", "error", "action"),
+    [
+        (None, ConnectionError(SECRET), LOST_TEXT, "ldap_sync_run_lock_lost"),
+        (None, asyncio.CancelledError(), LOST_TEXT, "ldap_sync_run_lock_lost"),
+        (
+            RuntimeError("client bug"),
+            ConnectionError(SECRET),
+            "client bug",
+            "ldap_sync_run_failed",
+        ),
+        (
+            asyncio.CancelledError(),
+            ConnectionError(SECRET),
+            "cancelled during service shutdown",
+            None,
+        ),
+    ],
+    ids=["lost-lock", "lost-lock-cancelled-in-the-rollback", "exception", "cancellation"],
+)
+async def test_a_rollback_that_raises_does_not_hide_why_the_run_stopped(
+    lock, directory, timeline, monkeypatch, caplog, stopped_by, rollback_error, error, action
+):
+    """The run's own connection can be gone too, as after a Postgres restart. The
+    rollback here does what SQLAlchemy's does then: it resets the session and raises
+    the driver's error. A cancellation, before or during the rollback, still reaches
+    the caller."""
+    real, rolled_back = AsyncSession.rollback, []
+
+    async def rollback(session):
+        await real(session)
+        rolled_back.append(session)
+        raise rollback_error
+
+    async def stop(name):
+        if name == "group1":
+            raise stopped_by
+
+    await directory.seed(2)
+    if stopped_by is None:
+        timeline.lose_at, timeline.answer = 1, _not_held
+    else:
+        directory.during = stop
+    monkeypatch.setattr(AsyncSession, "rollback", rollback)
+    cancelled = any(isinstance(e, asyncio.CancelledError) for e in (stopped_by, rollback_error))
+    with pytest.raises(asyncio.CancelledError) if cancelled else contextlib.nullcontext():
+        async with TestSessionLocal() as db:
+            await ldap_sync_service.run_sync(db)
+
+    assert len(rolled_back) == 1
+    async with TestSessionLocal() as db:
+        (run,) = (await db.execute(select(LdapSyncRun))).scalars()
+    assert (run.status, run.error, run.members_added) == ("failed", error, 1)
+    assert run.finished_at is not None
+    stops = {"ldap_sync_run_lock_lost", "ldap_sync_run_failed"}
+    assert [a for a in _actions(caplog) if a in stops] == ([action] if action else [])
+    await directory.assert_rows(synced=1, swept=False)
     assert lock.events == ["try-lock", "unlock", "closed"]
     assert not ldap_sync_service._sync_lock.locked()
 

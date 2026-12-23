@@ -188,19 +188,21 @@ except in the window IAM-SERIAL-5 names after a lost lock connection.
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`, `_Tally`) \
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_set_difference_applies_exact_diff_through_group_service`, `test_member_skip_reasons_counted_without_failing_group`, `test_tally_apply_to_writes_deactivation_counters_and_stays_non_degrading`)
 - **IAM-RUN-3.** A tripped circuit breaker (IAM-SWEEP-7) makes the run `aborted` with
-  the breaker message as `error`, overriding `success` and `partial`. \
+  the breaker message as `error`, overriding `success` and `partial`; a lock found lost
+  after that, before the sweep's reactivations, overrides it (IAM-SERIAL-5). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`) \
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_breaker_both_terms_exceeded_aborts_but_still_reactivates`)
 - **IAM-RUN-4.** An exception in the run machinery rolls back the uncommitted work and
-  ends the run `failed` with the exception text as `error`; the exception is not
-  re-raised. \
+  ends the run `failed` with the exception text as `error`, also when the rollback
+  itself fails; the exception is not re-raised. A lost lock is the exception to the
+  text: its `error` is fixed (IAM-SERIAL-5). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_machinery_exception_yields_failed_run_with_error`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_machinery_exception_yields_failed_run_with_error`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`)
 - **IAM-RUN-5.** A cancellation (service shutdown) rolls back, ends the run `failed`
   with error `cancelled during service shutdown`, and re-raises the cancellation, also
-  when the finalizing commit itself fails. \
+  when the rollback or the finalizing commit itself fails. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_execute_run_cancelled_mid_reconcile_commits_failed_with_cancelled_error`, `test_execute_run_cancelled_with_broken_finalize_commit_still_raises_cancelled`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_execute_run_cancelled_mid_reconcile_commits_failed_with_cancelled_error`, `test_execute_run_cancelled_with_broken_finalize_commit_still_raises_cancelled`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`)
 - **IAM-RUN-6.** The reaper sets every row still `running` whose `started_at` is older
   than the stale threshold (IAM-REAP-2) to `failed` with error `run did not finalize
   (process died mid-run)` and a `finished_at`, by one conditional update, so a run that
@@ -1835,14 +1837,21 @@ copy of the auth service.
   status because, like a cancelled run (IAM-RUN-5), it did not reach its end: `partial`
   is a run that did, and `aborted` is the breaker's. One WARNING is logged (action
   `ldap_sync_run_lock_lost`, with the run id, the step `mapping`, `sweep`, or
-  `sweep_writes`, and an exception's class name only). The slot is released as after any
-  run (IAM-SERIAL-3), where the unlock on a lost connection logs
-  `ldap_sync_advisory_unlock_failed`, and the next run starts normally. The run row's own
-  final write is not guarded: it is that run's record. Without a lock connection (a
+  `sweep_writes`, and an exception's class name only). Both the error and the WARNING
+  are set before the run's rollback, so they stand when the run's own connection is gone
+  too, as after a restart, and that rollback fails; the row is then written on a new
+  connection. If Postgres still refuses connections at that write, it fails
+  (`ldap_sync_run_finalize_commit_failed`) and the row stays `running` until the reaper
+  (IAM-RUN-6). The slot is released as after any run (IAM-SERIAL-3), where the unlock on
+  a lost connection logs `ldap_sync_advisory_unlock_failed`, and the next run starts
+  normally once the lock's old session has ended on the server: after a network loss
+  that Postgres has not noticed, it keeps that session and its lock, and until it drops
+  them a run on any replica is refused as busy `replica` (IAM-SERIAL-1). The run row's
+  own final write is not guarded: it is that run's record. Without a lock connection (a
   database that is not Postgres) nothing is asked. A lock lost inside a step is noticed
   only at the next ask (section 13, Limits by decision). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `SyncLockLost`, `_ensure_lock_held`, `execute_run`, `_run_deactivation_sweep`, `LOCK_HELD_READ_DEADLINE_SECONDS`, `LOCK_LOST_ERROR`); `services/common/herd_common/advisory_lock.py` (`session_lock_held`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_run_asks_before_each_mapping_before_the_sweep_and_before_its_writes`, `test_a_run_with_the_sweep_off_asks_before_each_mapping_only`, `test_a_sweep_with_nothing_to_write_does_not_ask_a_second_time`, `test_a_run_that_lost_its_lock_stops_before_its_next_write`, `test_a_lost_lock_outranks_a_tripped_breaker`, `test_sync_now_stops_the_same_way_and_the_next_run_does_the_rest`, `test_a_slow_read_that_answers_within_the_bound_does_not_stop_the_run`, `test_a_cancellation_during_the_held_read_stays_a_cancellation`, `test_a_run_without_a_lock_connection_asks_nothing`, `test_the_slot_a_run_asks_is_cleared_with_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_whose_lock_backend_ends_between_two_mappings_stops_there`, `test_an_admin_reads_why_a_run_that_lost_its_lock_stopped`, `test_a_run_that_lost_its_lock_writes_nothing_beside_another_replicas_run`, `test_a_lock_lost_while_the_directory_is_listed_stops_the_sweeps_writes`, `test_a_held_lock_read_slowly_stops_nothing_and_opens_no_transaction`, `test_a_held_read_the_server_does_not_answer_in_time_stops_the_run`, `test_a_run_with_a_mapping_cancelled_at_any_await_leaves_nothing`)
+  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_run_asks_before_each_mapping_before_the_sweep_and_before_its_writes`, `test_a_run_with_the_sweep_off_asks_before_each_mapping_only`, `test_a_sweep_with_nothing_to_write_does_not_ask_a_second_time`, `test_a_run_that_lost_its_lock_stops_before_its_next_write`, `test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`, `test_a_lost_lock_outranks_a_tripped_breaker`, `test_sync_now_stops_the_same_way_and_the_next_run_does_the_rest`, `test_a_slow_read_that_answers_within_the_bound_does_not_stop_the_run`, `test_a_cancellation_during_the_held_read_stays_a_cancellation`, `test_a_run_without_a_lock_connection_asks_nothing`, `test_the_slot_a_run_asks_is_cleared_with_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_whose_lock_backend_ends_between_two_mappings_stops_there`, `test_an_admin_reads_why_a_run_that_lost_its_lock_stopped`, `test_a_run_that_lost_its_lock_writes_nothing_beside_another_replicas_run`, `test_a_lock_lost_while_the_directory_is_listed_stops_the_sweeps_writes`, `test_a_held_lock_read_slowly_stops_nothing_and_opens_no_transaction`, `test_a_held_read_the_server_does_not_answer_in_time_stops_the_run`, `test_a_run_with_a_mapping_cancelled_at_any_await_leaves_nothing`)
 - **IAM-REAP-1.** The stale-run reaper runs at the start of every run, inside the slot,
   on its own session; a busy slot reaps nothing, and a reaper failure is logged and
   never fails the run. \
