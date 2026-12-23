@@ -8,6 +8,7 @@ import {
   responseStatus,
   structuredDetail,
 } from "@/lib/errors";
+import { reservationNameText } from "@/lib/nameLabels";
 import { isolated } from "@/lib/operatorText";
 import type { Connection, ConnectionSharing } from "@/types/connection.types";
 
@@ -287,14 +288,7 @@ export function reservationLabel(
   reservation: { purpose: string | null; owner_name: string } | undefined,
   id: string,
 ): string {
-  const shortId = "reservation " + id.slice(0, 8);
-  if (!reservation) return shortId;
-  const owner = reservation.owner_name?.trim();
-  const purpose = reservation.purpose?.trim();
-  if (purpose && owner) return `${isolated(purpose)} (${isolated(owner)})`;
-  if (purpose) return isolated(purpose);
-  if (owner) return `a reservation of ${isolated(owner)}`;
-  return shortId;
+  return (reservation && reservationNameText(reservation)) ?? "reservation " + id.slice(0, 8);
 }
 
 /** What a reader is told of a reservation they may not see. */

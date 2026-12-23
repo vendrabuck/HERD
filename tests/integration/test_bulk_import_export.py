@@ -145,7 +145,9 @@ async def test_topology_import_rejects_unreachable_edge(admin_client, fresh_devi
     assert report["rejected"] == 1
     # The exact reason (issue #1147): "validation failed" alone matched every
     # validator refusal, not the unreachable edge this test builds.
-    assert report["rows"][0]["reason"] == "topology validation failed: no_path(e1)", report
+    # The line is named by its two devices, never by its id (issue #2152).
+    named = f"topology validation failed: no_path({a['name']} to {b['name']})"
+    assert report["rows"][0]["reason"] == named, report
 
 
 @pytest.mark.asyncio

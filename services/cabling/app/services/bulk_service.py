@@ -69,8 +69,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.topology import Topology, TopologyVersion
 from app.schemas._types import NAME_MAX_LENGTH
 from app.schemas.bulk import BulkImportReport, RowResult
+from app.schemas.topology import TopologyValidationResponse
 from app.services.canvas_nodes import (
     canvas_save_changed,
+    is_element_node,
     redact_invisible_device_nodes,
     strip_device_nodes,
 )
@@ -212,6 +214,46 @@ def _tally(report: BulkImportReport) -> BulkImportReport:
 
 def _node_device(node: dict[str, Any]) -> dict[str, Any]:
     return (node.get("data") or {}).get("device") or {}
+
+
+def _node_names(canvas: dict[str, Any]) -> dict[str, str]:
+    """What a reject reason calls each node of an imported canvas, by node id (issue
+    #2152): the device's name in the file, else the node's label, else words;
+    never the node's id."""
+    names: dict[str, str] = {}
+    for node in canvas.get("nodes") or []:
+        data = node.get("data") or {}
+        element = is_element_node(node)
+        name = (
+            (data.get("element") or {}).get("label") if element else _node_device(node).get("name")
+        )
+        shown = (name or "").strip() or (data.get("label") or "").strip()
+        names[node.get("id")] = shown or ("unnamed element" if element else "unnamed device")
+    return names
+
+
+def _validation_reasons(
+    canvas: dict[str, Any], validation: TopologyValidationResponse
+) -> list[str]:
+    """Each refused line as `<reason>(<name> to <name>)` and each refused route as
+    `<name>[<index>] (<reason>)`, named from the imported canvas (`_node_names`).
+
+    A line is found by its id. Two lines of a file may share one, or have none, and
+    then nothing says which was refused, so it is `an unnamed line`.
+    """
+    names = _node_names(canvas)
+    lines: dict[str, str] = {}
+    for edge in canvas.get("edges") or []:
+        ends = [names.get(edge.get(end), "unknown device") for end in ("source", "target")]
+        key = str(edge.get("id") or "")
+        lines[key] = "an unnamed line" if key in lines else " to ".join(ends)
+    return [
+        f"{e.reason}({lines.get(e.edge_id, 'an unnamed line')})" for e in validation.invalid_edges
+    ] + [
+        f"{names.get(r.node_id, 'unknown device')}"
+        f"[{r.index if r.index is not None else '-'}] ({r.reason})"
+        for r in validation.invalid_routes
+    ]
 
 
 def canvas_ids_to_names(canvas: dict[str, Any] | None) -> dict[str, Any]:
@@ -643,21 +685,15 @@ async def _import_topology_rows(
             # for a canvas carrying data.l3, inventory) but never touching this row.
             validation = await run_full_topology_validation(rewritten, db)
             if not validation.valid:
-                reasons = [f"{e.reason}({e.edge_id})" for e in validation.invalid_edges]
-                # S9 review fix, round 2: route reasons ride the same per-row
-                # reject message as edge reasons, "<node_id>[<index>] (<reason>)",
-                # so a routes-only (or combined) failure names what's actually
-                # wrong instead of an empty edges-only reason string.
-                reasons += [
-                    f"{r.node_id}[{r.index if r.index is not None else '-'}] ({r.reason})"
-                    for r in validation.invalid_routes
-                ]
+                # Named from the canvas as the file holds it: the rewritten one has
+                # lost the names of the nodes the visibility check redacted.
+                refused = _validation_reasons(canvas, validation)
                 report.rows.append(
                     RowResult(
                         row=index,
                         action="reject",
                         identity=name,
-                        reason=f"topology validation failed: {', '.join(reasons)}",
+                        reason=f"topology validation failed: {', '.join(refused)}",
                     )
                 )
                 continue

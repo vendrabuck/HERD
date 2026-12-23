@@ -16,6 +16,8 @@ import { errorDetail } from "@/lib/errors";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { deletedSecretText, groupLabel, secretLabel } from "@/lib/nameLabels";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
@@ -172,15 +174,10 @@ export function HypervisorsPage() {
     setDeleteTarget(null);
   };
 
-  // Issue #456: a deleted secret leaves an orphaned reference; render that
-  // state explicitly instead of a bare truncated id. While secrets are still
-  // loading, absence proves nothing, so keep the neutral truncated fallback.
+  // Issue #456: a deleted secret leaves an orphaned reference; the table and
+  // the form say so (`deletedSecretText`). While secrets are still loading,
+  // absence proves nothing, so the words say that instead (issue #2152).
   const secretIsOrphaned = (id: string) => Boolean(secrets && !secrets.some((s) => s.id === id));
-  const secretName = (id: string) => {
-    const match = secrets?.find((s) => s.id === id);
-    if (match) return match.name;
-    return secrets ? `Deleted secret ${id.slice(0, 8)}` : id.slice(0, 8) + "...";
-  };
 
   // Issue #1650: a secret a service manages (a webhook signing key) is never a
   // hypervisor credential, so the picker offers only unmanaged secrets. The
@@ -197,14 +194,8 @@ export function HypervisorsPage() {
     : undefined;
 
   // Issue #1053: the device group names who may see and book the hypervisor's
-  // dynamic templates. A group the list does not contain (deleted, or not yet
-  // loaded) keeps a neutral fallback rather than a misleading name.
-  const deviceGroupName = (id: string | null) => {
-    if (!id) return "Admins only";
-    const match = deviceGroups?.find((g) => g.id === id);
-    if (match) return match.name;
-    return id.slice(0, 8) + "...";
-  };
+  // dynamic templates; none means admins only. A group the list does not
+  // contain (deleted, or not yet loaded) reads as `groupLabel`'s words.
 
   const renderForm = (onSubmit: () => void, submitLabel: string, pending: boolean) => (
     <div className="space-y-4">
@@ -270,7 +261,7 @@ export function HypervisorsPage() {
         >
           <option value="">Select a secret</option>
           {form.secretId && secretIsOrphaned(form.secretId) && (
-            <option value={form.secretId}>Deleted secret {form.secretId.slice(0, 8)}</option>
+            <option value={form.secretId}>{deletedSecretText(form.secretId)}</option>
           )}
           {/* A secret's name in an option's label, which takes text only, goes
               through `isolated`; the value stays the id (issue #1854). */}
@@ -332,7 +323,9 @@ export function HypervisorsPage() {
         >
           <option value="">Admins only</option>
           {form.deviceGroupId && !deviceGroups?.some((g) => g.id === form.deviceGroupId) && (
-            <option value={form.deviceGroupId}>{deviceGroupName(form.deviceGroupId)}</option>
+            <option value={form.deviceGroupId}>
+              {groupLabel(form.deviceGroupId, deviceGroupsQuery).text}
+            </option>
           )}
           {deviceGroups?.map((g) => (
             <option key={g.id} value={g.id}>
@@ -438,15 +431,24 @@ export function HypervisorsPage() {
                       <td className="px-4 py-3 font-medium text-gray-900">{h.name}</td>
                       <td className="px-4 py-3 text-gray-600">{h.hypervisor_type}</td>
                       <td className="px-4 py-3 text-gray-600 font-mono text-xs">{h.endpoint}</td>
-                      <td
-                        className={`px-4 py-3 ${
-                          secretIsOrphaned(h.secret_id) ? "text-amber-600" : "text-gray-600"
-                        }`}
-                      >
-                        {secretName(h.secret_id)}
+                      <td className="px-4 py-3 text-gray-600">
+                        <NameOrWords
+                          label={secretLabel(h.secret_id, secretsQuery)}
+                          kind="Secret"
+                          id={h.secret_id}
+                          warning={secretIsOrphaned(h.secret_id)}
+                        />
                       </td>
                       <td className="px-4 py-3 text-gray-600">
-                        {deviceGroupName(h.device_group_id)}
+                        {h.device_group_id ? (
+                          <NameOrWords
+                            label={groupLabel(h.device_group_id, deviceGroupsQuery)}
+                            kind="Device group"
+                            id={h.device_group_id}
+                          />
+                        ) : (
+                          "Admins only"
+                        )}
                       </td>
                       <td className="px-4 py-3 text-gray-600">{h.enabled ? "Yes" : "No"}</td>
                       <td className="px-4 py-3 text-gray-500">

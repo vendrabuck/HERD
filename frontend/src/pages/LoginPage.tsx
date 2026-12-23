@@ -5,6 +5,7 @@ import { ChevronRight, Wrench } from "lucide-react";
 import { useLogin, useLoginOptions } from "@/api/auth";
 import { useConfigStatus } from "@/api/config";
 import { AuthorCredit } from "@/components/layout/AuthorCredit";
+import { HerdMark } from "@/components/layout/HerdMark";
 import { Button } from "@/components/ui/Button";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { APP_VERSION } from "@/lib/appVersion";
@@ -156,9 +157,7 @@ export function LoginPage() {
       <div className="w-full max-w-sm bg-white rounded-xl shadow-sm border border-gray-200 p-8 relative">
         <div className="mb-6 text-center">
           <div className="flex items-center justify-center gap-3">
-            <div className="w-12 h-12 rounded-lg bg-slate-800 flex items-center justify-center shrink-0">
-              <span className="font-mono font-bold text-2xl text-sky-400">H</span>
-            </div>
+            <HerdMark />
             <span className="flex items-baseline gap-1.5">
               <h1 className="text-2xl font-bold text-gray-900">HERD</h1>
               <span data-testid="app-version-login" className="text-xs text-gray-400">

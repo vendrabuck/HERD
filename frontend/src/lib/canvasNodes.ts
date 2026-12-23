@@ -1,7 +1,13 @@
 import type { Node } from "@xyflow/react";
 import type { Device } from "@/types/device.types";
 import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
-import { canvasRecord, canvasText } from "@/lib/canvasValues";
+import {
+  UNKNOWN_DEVICE_LABEL,
+  UNNAMED_DEVICE_LABEL,
+  UNNAMED_ELEMENT_LABEL,
+  canvasRecord,
+  canvasText,
+} from "@/lib/canvasValues";
 
 // Canvas node type predicates, factored out of TopologyEditorPage.tsx (review
 // fix) so collectCanvasDeviceIds is importable and unit-testable without
@@ -149,24 +155,30 @@ export function l3IsMalformed(data: DeviceNodeData | undefined): boolean {
   return !Array.isArray(data.l3.routes);
 }
 
-// Shared device-node display label (review fix F11, issue #34): label, then
-// device name, then the node id itself, in that order. Previously
-// duplicated between `lib/l3.ts`'s `routeProblemLabel` and
-// `ForkHistoryPanel.tsx`'s own `nodeLabel`. `fallbackId` is passed
-// separately rather than read off `node.id` so a caller resolving a node by
-// id that turns out to be absent from the canvas (a stale result naming a
-// node no longer there) can still fall back to that id.
+// Shared node display label (review fix F11, issue #34), for the routing
+// problems and the version and fork diffs: the node's label, then its device's
+// name, or, for a network element, the element's label. A blank one is no
+// name. Where there is none the words say so, never the node's id (issue
+// #2152): `Unnamed device`, `Unnamed element`, or `Unknown device` for a node
+// that is not on the canvas (a stale result naming one no longer there).
 //
 // Issue #1784: a stored label or device name is text or null (cabling refuses
 // any other type); each is taken only as text (canvasText), so the result is
 // always a string a component can draw, and one that is not text falls
 // through to the next.
-export function canvasNodeLabel(
-  node: { data?: unknown } | undefined,
-  fallbackId: string,
-): string {
-  const data = canvasRecord(node?.data);
-  return canvasText(data.label, "") || canvasText(canvasRecord(data.device).name, "") || fallbackId;
+export function canvasNodeLabel(node: { data?: unknown } | undefined): string {
+  if (node === undefined) return UNKNOWN_DEVICE_LABEL;
+  const data = canvasRecord(node.data);
+  const element = data.element;
+  const isElement = typeof element === "object" && element !== null;
+  const names = [
+    data.label,
+    isElement ? canvasRecord(element).label : canvasRecord(data.device).name,
+  ].map((value) => canvasText(value, ""));
+  return (
+    names.find((name) => name.trim() !== "") ??
+    (isElement ? UNNAMED_ELEMENT_LABEL : UNNAMED_DEVICE_LABEL)
+  );
 }
 
 // ADR 0014 phase 2 (issue #34), E5: true when any device node on the canvas

@@ -327,7 +327,7 @@ def _conflict_entry(**overrides):
     return entry
 
 
-async def _commit_against_reservations_answer(async_client, status, body):
+async def _commit_against_reservations_answer(async_client, status, body, commit_body=None):
     with respx.mock(assert_all_called=True) as mock:
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
@@ -336,7 +336,7 @@ async def _commit_against_reservations_answer(async_client, status, body):
         rollback = mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
         headers = {"Authorization": f"Bearer {_user_token()}"}
         async with async_client as client:
-            resp = await client.post("/commit", json=_commit_body(), headers=headers)
+            resp = await client.post("/commit", json=commit_body or _commit_body(), headers=headers)
     assert rollback.called
     return resp
 
@@ -504,6 +504,35 @@ async def test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_l
     assert resp.json()["detail"] == f"Failed to create reservation: {_SENTENCE}"
 
 
+async def test_commit_names_a_device_reservations_did_not_find_by_its_role(async_client):
+    """Issue #2152: `missing_device_ids` beside the refusal's sentence is read back into
+    the proposal's roles, so no id reaches the dialog. The commit sends the id in upper
+    case here, and reservations answers its canonical form."""
+    commit = _commit_body()
+    lost = commit["devices"][1]
+    lost["device_id"] = DEVICE_B.upper()
+    assert lost["device_id"] != DEVICE_B
+    sentence = f"Device {DEVICE_B} not found in inventory"
+    resp = await _commit_against_reservations_answer(
+        async_client,
+        422,
+        {"detail": sentence, "missing_device_ids": [DEVICE_B]},
+        commit_body=commit,
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {
+        "detail": f"Failed to create reservation: {lost['role']} not found in inventory"
+    }
+
+
+@pytest.mark.parametrize("missing", [None, "x", [], ["not-a-device-of-the-commit"], [{}]])
+async def test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read(async_client, missing):
+    resp = await _commit_against_reservations_answer(
+        async_client, 422, {"detail": "a sentence", "missing_device_ids": missing}
+    )
+    assert resp.json() == {"detail": "Failed to create reservation: a sentence"}
+
+
 async def test_commit_keeps_the_text_relay_for_a_409_that_is_not_json(async_client):
     with respx.mock(assert_all_called=True) as mock:
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
@@ -545,7 +574,15 @@ async def test_commit_rejects_unwireable_topology_with_structured_detail(async_c
                         "target_device_id": DEVICE_B,
                         "layer": "L2",
                         "reason": "no_path",
-                    }
+                    },
+                    # An id outside the proposal is never shown (issue #2152).
+                    {
+                        "edge_id": "e2",
+                        "source_device_id": str(uuid.uuid4()),
+                        "target_device_id": None,
+                        "layer": "L2",
+                        "reason": "missing_device",
+                    },
                 ],
             },
         )
@@ -561,9 +598,15 @@ async def test_commit_rejects_unwireable_topology_with_structured_detail(async_c
     detail = resp.json()["detail"]
     assert detail["error"] == "topology_unwireable"
     assert detail["invalid_edges"] == [
-        {"edge_id": "e1", "source_role": "fw-a", "target_role": "fw-b", "reason": "no_path"}
+        {"edge_id": "e1", "source_role": "fw-a", "target_role": "fw-b", "reason": "no_path"},
+        {
+            "edge_id": "e2",
+            "source_role": "unknown",
+            "target_role": "unknown",
+            "reason": "missing_device",
+        },
     ]
-    assert "1" in detail["message"]
+    assert "2" in detail["message"]
     assert rollback.called
 
 
@@ -658,9 +701,9 @@ async def test_commit_aborts_with_503_when_ports_fetch_hits_5xx(async_client):
             resp = await client.post("/commit", json=body, headers=headers)
 
     assert resp.status_code == 503
-    # Issue #1036: the HERD device id and the status, never the upstream body.
-    assert resp.json()["detail"].endswith(": inventory answered HTTP 503")
-    assert resp.json()["detail"].startswith("Failed to fetch ports for device ")
+    # The proposal's role for the device (issue #2152) and the status, never the
+    # device's id or the upstream body (issue #1036).
+    assert resp.json() == {"detail": "Failed to fetch ports for fw-a: inventory answered HTTP 503"}
     assert "inventory unavailable" not in resp.text
 
 
@@ -707,7 +750,7 @@ async def test_commit_port_reads_past_their_deadline_are_503_before_any_write(
     elapsed = time.monotonic() - started
 
     assert resp.status_code == 503, resp.text
-    assert resp.json() == {"detail": f"Failed to fetch ports for device {device_ids[0]}"}
+    assert resp.json() == {"detail": "Failed to fetch ports for dev-0"}
     assert len(asked) == 1
     assert elapsed < slow_seconds
 

@@ -362,7 +362,7 @@ async def test_bulk_cached_device_not_found_rejects_every_row(monkeypatch):
     for row in report.rows:
         assert row.status == "rejected"
         assert row.connection_id is None
-        assert row.error == f"Device {missing} does not exist"
+        assert row.error == "Device A does not exist"
     # Both distinct device ids (missing and other) are resolved concurrently
     # in the batch pre-pass before any row is validated, so this is 2 calls
     # now, not 1: the old "only look at device_a" short-circuit no longer
@@ -399,7 +399,7 @@ async def test_bulk_confirmed_not_found_rejects_only_its_rows_siblings_created(m
     assert [row.status for row in report.rows] == ["rejected", "created", "rejected", "created"]
     for row in report.rows:
         if row.status == "rejected":
-            assert row.error == f"Device {missing} does not exist"
+            assert row.error == "Device A does not exist"
         else:
             assert row.connection_id is not None
 

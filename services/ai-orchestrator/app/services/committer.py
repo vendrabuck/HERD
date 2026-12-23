@@ -263,6 +263,7 @@ def _natural_port_key(name: str) -> tuple[Any, ...]:
 async def _fetch_device_ports(
     client: httpx.AsyncClient,
     headers: dict[str, str],
+    device_role: str,
     device_id: str,
     deadline: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -287,13 +288,14 @@ async def _fetch_device_ports(
         async with asyncio.timeout_at(deadline):
             resp = await client.get(url, headers=headers)
     except Exception as e:
-        # Issue #1036: the detail names the HERD device id, never the
-        # transport error's text (which names the internal URL).
+        # Issues #1036 and #2152: the detail names the device by its proposal role,
+        # never by its id, and never carries the transport error's text (which
+        # names the internal URL).
         logger.warning(
             "ai_commit_device_ports_fetch_failed",
             extra={"device_id": device_id, "error_class": type(e).__name__},
         )
-        raise CommitError(503, f"Failed to fetch ports for device {device_id}") from e
+        raise CommitError(503, f"Failed to fetch ports for {device_role}") from e
     if resp.status_code == 404:
         return []
     if resp.status_code >= 500:
@@ -303,8 +305,7 @@ async def _fetch_device_ports(
         )
         raise CommitError(
             503,
-            f"Failed to fetch ports for device {device_id}: inventory answered HTTP "
-            f"{resp.status_code}",
+            f"Failed to fetch ports for {device_role}: inventory answered HTTP {resp.status_code}",
         )
     if resp.status_code >= 400:
         logger.warning(
@@ -337,7 +338,9 @@ async def _select_element_port(
     attachments triggers one HTTP fetch, not one per edge.
     """
     if device_role not in ports_cache:
-        ports_cache[device_role] = await _fetch_device_ports(client, headers, device_id, deadline)
+        ports_cache[device_role] = await _fetch_device_ports(
+            client, headers, device_role, device_id, deadline
+        )
     claimed = claimed_ports.setdefault(device_role, set())
     for port in ports_cache[device_role]:
         if port["id"] not in claimed:
@@ -585,7 +588,7 @@ async def _validate_topology_wireable(
     def _role(device_id: str | None) -> str:
         if not device_id:
             return "unknown"
-        return role_by_device_id.get(device_id, device_id)
+        return role_by_device_id.get(device_id, "unknown")
 
     invalid_edges = [
         {
@@ -634,6 +637,21 @@ async def _delete_topology(
         )
 
 
+def _roles_not_found(resp: httpx.Response, req: CommitRequest) -> list[str]:
+    """The proposal roles of the devices a refused reservation says inventory did not
+    find (`missing_device_ids` beside its `detail`, issue #2152), so the dialog names
+    them as it proposed them; empty for any other answer."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return []
+    missing = body.get("missing_device_ids") if isinstance(body, dict) else None
+    if not isinstance(missing, list):
+        return []
+    # Reservations answers each id in its canonical form, whatever form was sent.
+    return [d.role for d in req.devices if str(_as_uuid(d.device_id)) in missing]
+
+
 async def _create_reservation(
     client: httpx.AsyncClient,
     headers: dict[str, str],
@@ -650,7 +668,9 @@ async def _create_reservation(
     }
     resp = await client.post(url, json=body, headers=headers)
     if resp.status_code >= 400:
-        message = f"Failed to create reservation: {_detail(resp)}"
+        gone = _roles_not_found(resp, req)
+        reason = f"{', '.join(gone)} not found in inventory" if gone else _detail(resp)
+        message = f"Failed to create reservation: {reason}"
         # Issue #2140: a device lost to another booking is relayed with its
         # structured list, so the dialog can name each device it proposed; the
         # sentence stays in `message` for a reader of text.
