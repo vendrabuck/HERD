@@ -203,7 +203,7 @@ describe("DeviceInfoPanel device groups", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it.each<[string, JsonBodyType]>([
+  it.each([
     ["an object with an items list", { items: [] }],
     ["an empty object", {}],
     ["null", null],
@@ -221,7 +221,7 @@ describe("DeviceInfoPanel device groups", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it.each<[string, JsonBodyType, string]>([
+  it.each([
     ["groups", LAB_GROUPS, "Santa Clara Lab"],
     ["an empty answer", [], "None"],
   ])("keeps %s under a refresh notice when a later read fails", async (_what, body, shown) => {
