@@ -939,8 +939,10 @@ def claim_write_clauses(
 
     Not covered, by design: the reconcile's writes (`claims` is never passed on that
     path), a retry holder's success and release flips (they are unconditional, as on
-    main, issue #1481), and an ACTIVE row (a claim is only ever taken on a FAILED row,
-    and every flip out of FAILED clears it, so no ACTIVE row is held).
+    main, issue #1481; an L2 join's flip compares the direction of the retry's own row,
+    not the claim, `record_l2_membership_active`), and an ACTIVE row (a claim is only
+    ever taken on a FAILED row, and every flip out of FAILED clears it, so no ACTIVE row
+    is held).
     """
     now = datetime.now(timezone.utc)
     if claims is not None:

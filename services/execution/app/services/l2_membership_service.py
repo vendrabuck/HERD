@@ -273,8 +273,9 @@ async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: u
 
     The retry drives the removal, so after a join that landed; by decision the save does
     not drive it before the join. A retry's add that was in flight on this allocation when
-    the claim was cleared, and that then succeeds, flips the row ACTIVE here again (the
-    FAILED flip compares no direction, #1481)."""
+    the claim was cleared, and that then succeeds, leaves the row owing the removal its
+    landed add needs (`record_l2_membership_active` compares the direction of the retry's
+    own row)."""
     result = await db.execute(
         update(L2PortAssignment)
         .where(
@@ -583,8 +584,9 @@ async def record_l2_membership_active(
     the one raised. GeneratorExit, KeyboardInterrupt, and SystemExit from the undo are
     not caught and write nothing. The owed write runs after the undo, not before it, so
     a process that dies inside the undo writes nothing. `row_id` and `claims` are the
-    retry channel's, used only for that failure write (the row-identity
-    compare-and-swap of WIRE-LEDGER-8); the reconcile passes neither and the write is
+    retry channel's, used for that failure write (the row-identity
+    compare-and-swap of WIRE-LEDGER-8) and, `row_id` alone, for the FAILED flip's
+    direction, below; the reconcile passes neither and the write is
     the key-based upsert. The returned row is that failure write's. The existing-ACTIVE
     short-circuit and the frozen park above take no allocation lock: neither writes an
     ACTIVE row. The frozen-holder park of issue #479 reads the other reservations'
@@ -607,6 +609,18 @@ async def record_l2_membership_active(
     moved since) is a lost round, and so is a row still FAILED that names another
     allocation at the flip than the one read. A flip that finds its row ACTIVE or RELEASED
     answers that row as it stands (WIRE-LEDGER-2).
+
+    Given a retry's `row_id`, the FAILED flip takes that row only while it is still
+    intended ACTIVE, compared in the flip's own UPDATE. The pass claimed it as a pending
+    join, so intended RELEASED means another writer parked it while the add was on the
+    wire: a save that joined the port on another allocation (`_park_moved_join`) or that
+    dropped it (`park_stale_l2_build`). The add landed, so the removal the row owes is the
+    one now needed: the row is answered as it is, and one line is logged with the action
+    `l2_join_left_parked_row`. Only the direction is compared, not the claim: a success
+    whose claim was cleared or taken over is still recorded on a row that intends the join
+    (WIRE-CLAIM-8). Any other row, and every row of a save (no `row_id`), is flipped
+    whatever its direction, since joining a port again on the allocation its owed row names
+    is what makes that row the join.
 
     The FAILED flip never takes a row that owes a lost join's undo
     (JOIN_UNDO_PENDING_REMOVAL): moving it to this join's allocation would leave the old
@@ -982,6 +996,12 @@ async def _record_l2_membership_active_once(
         reusable = None
     if reusable is not None:
         reusable_id, read_allocation = reusable.id, reusable.vlan_assignment_id
+        # A retry's own row was a pending join when the pass claimed it: intended RELEASED
+        # now, another writer parked it while the add was on the wire, and the removal it
+        # owes is what the landed add needs. Any other row, and every row of a save, is
+        # flipped in either direction: joining the port again on the allocation its owed
+        # row names is what a re-add is (one live row per key).
+        still_a_join = [L2PortAssignment.intended == "ACTIVE"] if reusable_id == row_id else []
         try:
             result = await db.execute(
                 update(L2PortAssignment)
@@ -996,6 +1016,7 @@ async def _record_l2_membership_active_once(
                     _may_serve_allocation(vlan_uuid),
                     # Nor a row moved since it was read above.
                     L2PortAssignment.vlan_assignment_id.in_((vlan_uuid, read_allocation)),
+                    *still_a_join,
                 )
                 .values(
                     status="ACTIVE",
@@ -1035,6 +1056,21 @@ async def _record_l2_membership_active_once(
                 # lost with the session rolled back, as on every other lost round.
                 await db.rollback()
                 return _ROUND_LOST
+            if still_a_join and winner is not None and winner.status == "FAILED":
+                logger.warning(
+                    "Join of reservation %s on switch %s port %s landed on allocation %s "
+                    "after its row was parked; the row goes on owing the removal",
+                    res_uuid,
+                    switch_uuid,
+                    port,
+                    vlan_uuid,
+                    extra={
+                        "action": "l2_join_left_parked_row",
+                        "reservation_id": str(res_uuid),
+                        "vlan_assignment_id": str(vlan_uuid),
+                    },
+                )
+                return winner
             logger.info(
                 "stale reattempt writer skipped for switch %s port %s, reservation %s: "
                 "row already flipped by a concurrent writer",
@@ -2109,12 +2145,13 @@ async def park_stale_l2_build_unless_number_held(
       exactly as when no membership holds the number, but no removal is driven. The
       release-direction retry later settles the parked row by WIRE-LEDGER-16 (another
       reservation's ACTIVE row on the port: released with no driver call). The build
-      in flight finds its failure write refused (the claim it wrote is gone). When
-      it records its success before the reservation-wide check that ends the reconcile,
-      or that check keeps the allocation it used (an ACTIVE member on it, or another
-      pending join of the reservation), its flip lands and records the row ACTIVE (the
-      #1481 limit); otherwise the flip loses to that check's release and its add is
-      undone, its live-holder check first. A row already
+      in flight finds its failure write refused (the claim it wrote is gone). Its
+      success finds the allocation it used released by the reservation-wide check that
+      ends the reconcile, and its add is undone, its live-holder check first; or it comes
+      before that check, or the check kept that allocation, and then the parked row is not
+      flipped (`record_l2_membership_active`). An add on the row's own allocation leaves
+      the row owing its removal; one on an allocation the retry resolved afresh records a
+      row of its own there, ACTIVE with its intent gone (the #1481 limit). A row already
       intended RELEASED (a release retry's claim) is left as it is, nothing written.
 
     Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`

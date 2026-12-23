@@ -5,6 +5,7 @@ The staged sequences are those of _port_rows_stage.py, which the live-Postgres s
 too; the tests below them take one step each.
 """
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -12,14 +13,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from app.config import settings
 from app.database import Base
+from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service as l2
 from app.services.l2_membership_service import (
     active_memberships_for_reservation,
     pending_joins_beside_an_active_row,
+    record_l2_membership_active,
     settle_pending_join_beside_an_active_row,
 )
 from app.services.nats_consumer import WIRING_PACKAGE_UNLOADABLE_PREFIX, _apply_l2_memberships
 from app.services.wiring.upstream import TransientUpstreamError
+from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -314,3 +318,76 @@ async def test_the_teardown_releases_a_join_with_no_number_beside_an_active_row(
     await stage.teardown()
     assert stage.port_calls() == [("remove_from_vlan", stage.older_vlan)]
     assert [(await stage.row(r))[0] for r in rows] == ["RELEASED", "RELEASED"]
+
+
+# --- a retry's add that lands after its row was parked (WIRE-LEDGER-2) ---
+
+
+async def _claimed(stage: PortRowsStage, row_id) -> WiringRowClaims:
+    claims = WiringRowClaims()
+    async with TestSessionLocal() as s:
+        assert await claims.claim(s, L2PortAssignment, row_id, intended="ACTIVE")
+    return claims
+
+
+async def _the_add_lands(stage: PortRowsStage, row_id, claims, allocation=None):
+    async with TestSessionLocal() as s:
+        return await record_l2_membership_active(
+            s, stage.a, allocation or stage.n1, stage.s1, P1, row_id=row_id, claims=claims
+        )
+
+
+async def test_a_landed_add_leaves_the_row_a_save_parked_owing_the_removal(stage, caplog):
+    """The save dropped the port while a retry was inside its add, and could not log in to
+    the switch, so it left the row owing the removal. The add lands: the row goes on owing
+    it, every column as the save left it, and one line says so."""
+    await stage.seed()
+    row = await stage.seed_row(P1, status="FAILED", attempts=2)
+    claims = await _claimed(stage, row)
+    stage.refuse = {(stage.s1, "login")}
+    await stage.save(stage.far)
+    assert await stage.row(row) == (*OWED, stage.n1)
+    before = await stage.columns(row)
+    with caplog.at_level(logging.WARNING):
+        answered = await _the_add_lands(stage, row, claims)
+    assert (answered.id, answered.status, answered.intended) == (row, *OWED)
+    assert await stage.columns(row) == before
+    lines = [r for r in caplog.records if getattr(r, "action", "") == "l2_join_left_parked_row"]
+    assert [r.vlan_assignment_id for r in lines] == [str(stage.n1)]
+    stage.refuse = set()
+    await stage.tick(stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
+    assert await stage.state() == {}
+
+
+@pytest.mark.parametrize("claim", ["held", "cleared", "taken_over"])
+async def test_a_landed_add_joins_a_row_still_intended_whatever_its_claim(stage, claim):
+    """Only the direction is compared (WIRE-CLAIM-8's limit on a success flip stands)."""
+    await stage.seed()
+    row = await stage.seed_row(P1, status="FAILED")
+    claims = await _claimed(stage, row)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    if claim != "held":
+        await stage.set_row(row, claimed_until=None if claim == "cleared" else later)
+    await _the_add_lands(stage, row, claims)
+    assert await stage.row(row) == (*ACTIVE, stage.n1)
+
+
+async def test_a_save_s_join_still_takes_the_row_that_owes_a_removal_there(stage):
+    """With no row id the flip compares no direction: a re-add is recorded on the row its
+    allocation's owed removal is on."""
+    await stage.seed()
+    row = await stage.seed_row(P1, status="FAILED", intended="RELEASED")
+    await _the_add_lands(stage, None, None)
+    assert await stage.row(row) == (*ACTIVE, stage.n1)
+
+
+async def test_a_retry_s_join_resolved_afresh_takes_another_row_that_owes_a_removal(stage):
+    """The retry's own row names a released allocation, and its add was resolved on N0,
+    where another row of the port owes a removal: that row was not parked under this add,
+    and it is the one row the join on N0 can be recorded on."""
+    n0_row, n1_row = await stage.two_rows(OWED, PENDING, "n0_first")
+    await stage.release_allocation(stage.n1)
+    claims = await _claimed(stage, n1_row)
+    await _the_add_lands(stage, n1_row, claims, stage.n0)
+    assert await stage.row(n0_row) == (*ACTIVE, stage.n0)
