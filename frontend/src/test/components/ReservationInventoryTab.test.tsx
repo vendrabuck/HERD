@@ -270,6 +270,63 @@ describe("ReservationInventoryTab", () => {
     },
   );
 
+  it.each([
+    [404, "vm-1"],
+    [200, "fw-edge-1"],
+  ])(
+    "a row whose device read answers %d reads %s when the reservation kept the name vm-1 (issue #2150)",
+    async (status, text) => {
+      server.use(
+        http.get("/api/inventory/devices/:id", () => HttpResponse.json(DEVICE_A, { status })),
+      );
+      renderWithProviders(
+        <ReservationInventoryTab
+          deviceIds={[DEVICE_A.id]}
+          keptNames={{ [DEVICE_A.id]: "vm-1" }}
+        />,
+      );
+      expect(await screen.findByText(text)).toHaveClass("text-gray-800");
+    },
+  );
+
+  it("a kept name never names the far end of a cable that the viewer may not read (issues #2150, #2154)", async () => {
+    server.use(
+      http.get("/api/inventory/devices/:id/ports", () =>
+        HttpResponse.json([{ id: "p1", name: "eth1/1", device_id: DEVICE_A.id }]),
+      ),
+      http.get("/api/cabling/connections", () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: "c1",
+              device_a_id: DEVICE_A.id,
+              port_a: "eth1/1",
+              device_b_id: DEVICE_B.id,
+              port_b: "eth5/5",
+              device_a_name: DEVICE_A.name,
+              device_a_visible: true,
+              device_b_name: null,
+              device_b_visible: false,
+            },
+          ],
+          total: 1,
+          skip: 0,
+          limit: 500,
+        }),
+      ),
+    );
+    renderWithProviders(
+      <ReservationInventoryTab
+        deviceIds={[DEVICE_A.id]}
+        keptNames={{ [DEVICE_A.id]: "vm-1", [DEVICE_B.id]: "sw-kept" }}
+      />,
+    );
+    fireEvent.click(await screen.findByText("fw-edge-1"));
+    const cell = (await screen.findByText("eth1/1")).closest("tr")!;
+    expect(cell).toHaveTextContent("Hidden device, eth5/5");
+    expect(document.body.textContent).not.toContain("sw-kept");
+  });
+
   it("a row says Loading name while its device read is out", async () => {
     let release: () => void = () => {};
     const held = new Promise<void>((r) => {

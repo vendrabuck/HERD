@@ -14,6 +14,8 @@ import { ownValue } from "@/lib/ownValue";
 
 interface Props {
   deviceIds: string[];
+  /** The names the reservation kept (`Reservation.device_names`), for a row's own device only. */
+  keptNames?: Readonly<Record<string, string>>;
 }
 
 function ChevronIcon({ expanded }: { expanded: boolean }) {
@@ -136,13 +138,13 @@ function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
   return { kind: "failed" };
 }
 
-function DeviceRow({ deviceId }: { deviceId: string }) {
+function DeviceRow({ deviceId, keptName }: { deviceId: string; keptName: string | undefined }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const deviceQuery = useDevice(deviceId);
   const device = deviceQuery.data;
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
-  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin);
+  const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin, keptName);
   const templateName = device?.template_name ?? "-";
   const status = device?.status ?? "-";
 
@@ -185,7 +187,7 @@ function DeviceRow({ deviceId }: { deviceId: string }) {
   );
 }
 
-export function ReservationInventoryTab({ deviceIds }: Props) {
+export function ReservationInventoryTab({ deviceIds, keptNames }: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -199,7 +201,7 @@ export function ReservationInventoryTab({ deviceIds }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} deviceId={id} />
+            <DeviceRow key={id} deviceId={id} keptName={keptNames && ownValue(keptNames, id)} />
           ))}
         </div>
       </div>
