@@ -30,7 +30,7 @@ from app.services.inventory_client import (
     plans_as_start_now,
 )
 
-from tests._window_upstream import WindowUpstream, device_id
+from tests._window_upstream import WindowUpstream, device_id, template_id
 
 NOW = datetime(2030, 3, 1, 9, 0, tzinfo=timezone.utc)
 START = datetime(2030, 3, 2, 10, 0, tzinfo=timezone.utc)
@@ -58,7 +58,7 @@ async def test_a_device_booked_over_the_whole_window_is_not_counted_and_not_draw
     up.book(device_id("sw", 0), START - timedelta(hours=1), END + timedelta(hours=1))
     summary = await _summary()
     assert summary.template_counts == {"sw": 1}
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", 1)]
 
 
@@ -69,7 +69,7 @@ async def test_a_booking_inside_or_across_one_edge_of_the_window_holds_the_devic
     up.book(device_id("sw", 2), END - US, END + timedelta(hours=1))
     summary = await _summary()
     assert summary.template_counts == {"sw": 1}
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", 3)]
 
 
@@ -81,7 +81,7 @@ async def test_bookings_that_only_touch_the_window_leave_the_device_free(monkeyp
     up.book(device_id("sw", 1), END, END + timedelta(hours=3))
     summary = await _summary()
     assert summary.template_counts == {"sw": 2}
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", 0), device_id("sw", 1)]
 
 
@@ -127,7 +127,7 @@ async def test_the_start_now_line_is_the_grace_plus_the_review_margin(monkeypatc
         window = GenerateWindow(start_time=start, end_time=line + timedelta(hours=1))
         assert plans_as_start_now(window, NOW) is start_now
         counted = (await _summary(window)).template_counts
-        drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, window, now=NOW)
+        drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, window, now=NOW)
         if start_now:
             assert counted == {"sw": 1}
             assert [d["status"] for d in drawn] == ["AVAILABLE"]
@@ -165,7 +165,7 @@ async def test_the_issues_sequence_no_longer_offers_the_reserved_device(monkeypa
     start = NOW + timedelta(minutes=8)
     window = GenerateWindow(start_time=start, end_time=start + timedelta(hours=1))
     assert (await _summary(window)).template_counts == {"sw": 0}
-    assert await fetch_free_devices(TOKEN, "tpl-sw", 1, window, now=NOW) == []
+    assert await fetch_free_devices(TOKEN, template_id("sw"), 1, window, now=NOW) == []
 
 
 # --- The requests made ----------------------------------------------------------
@@ -177,7 +177,7 @@ async def test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices(m
     assert summary.template_counts == {"big": 500}
     [devices_request] = up.devices_requests()
     assert dict(devices_request.url.params) == {
-        "template_id": "tpl-big",
+        "template_id": template_id("big"),
         "dut_only": "true",
         "limit": "500",
     }
@@ -189,7 +189,7 @@ async def test_availability_is_asked_in_chunks_of_200_over_at_most_500_devices(m
 async def test_every_request_carries_the_callers_jwt_and_the_window_as_utc(monkeypatch):
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE"]})
     await fetch_inventory_summary_for_window(TOKEN, WINDOW, now=NOW)
-    await fetch_free_devices(TOKEN, "tpl-sw", 1, WINDOW, now=NOW)
+    await fetch_free_devices(TOKEN, template_id("sw"), 1, WINDOW, now=NOW)
     assert {r.headers["authorization"] for r in up.requests} == {f"Bearer {TOKEN}"}
     for body in up.availability_requests():
         assert body["start_time"] == START.isoformat()
@@ -201,7 +201,7 @@ async def test_candidates_stop_asking_once_enough_are_free(monkeypatch):
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 450})
     for i in range(200):
         up.book(device_id("sw", i), START, END)
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", i) for i in range(200, 208)]
     assert [len(b["device_ids"]) for b in up.availability_requests()] == [200, 200]
 
@@ -209,9 +209,9 @@ async def test_candidates_stop_asking_once_enough_are_free(monkeypatch):
 async def test_candidates_short_of_the_count_return_what_is_free(monkeypatch):
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 3})
     up.book(device_id("sw", 1), START, END)
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", 0), device_id("sw", 2)]
-    assert await fetch_free_devices(TOKEN, "tpl-sw", 0, WINDOW, now=NOW) == []
+    assert await fetch_free_devices(TOKEN, template_id("sw"), 0, WINDOW, now=NOW) == []
 
 
 async def test_fifty_templates_of_300_devices_make_at_most_100_availability_calls(monkeypatch):
@@ -229,18 +229,28 @@ async def test_without_a_window_the_requests_are_exactly_todays(monkeypatch):
     parameters as before issue #1948 and never ask reservations."""
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE", "RESERVED"]})
     await fetch_inventory_summary(TOKEN)
-    await fetch_available_devices(TOKEN, "tpl-sw", 8)
+    await fetch_available_devices(TOKEN, template_id("sw"), 8)
     assert [(r.method, r.url.path, dict(r.url.params)) for r in up.requests] == [
         ("GET", "/templates", {"template_type": "device", "limit": "500"}),
         (
             "GET",
             "/devices",
-            {"template_id": "tpl-sw", "status": "AVAILABLE", "dut_only": "true", "limit": "1"},
+            {
+                "template_id": template_id("sw"),
+                "status": "AVAILABLE",
+                "dut_only": "true",
+                "limit": "1",
+            },
         ),
         (
             "GET",
             "/devices",
-            {"template_id": "tpl-sw", "status": "AVAILABLE", "dut_only": "true", "limit": "8"},
+            {
+                "template_id": template_id("sw"),
+                "status": "AVAILABLE",
+                "dut_only": "true",
+                "limit": "8",
+            },
         ),
     ]
 
@@ -309,7 +319,7 @@ async def test_every_unusable_availability_read_fails_closed(monkeypatch, failur
     with pytest.raises(AvailabilityUnavailableError) as summary_exc:
         await _summary()
     with pytest.raises(AvailabilityUnavailableError) as draw_exc:
-        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+        await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     for exc in (summary_exc.value, draw_exc.value):
         assert "reservations:8000" not in str(exc)
         assert "refused" not in str(exc)
@@ -327,7 +337,7 @@ async def test_a_refusal_of_the_request_itself_is_its_own_error(monkeypatch, cod
     with pytest.raises(AvailabilityWindowRefusedError) as summary_exc:
         await _summary()
     with pytest.raises(AvailabilityWindowRefusedError) as draw_exc:
-        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+        await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     for exc in (summary_exc.value, draw_exc.value):
         assert not isinstance(exc, AvailabilityUnavailableError)
         assert exc.status_code == code
@@ -358,7 +368,7 @@ async def test_a_failure_in_a_later_chunk_fails_the_whole_read(monkeypatch):
     # The draw wants more than the first chunk holds free (none), so it asks the
     # second chunk too, which fails.
     with pytest.raises(AvailabilityUnavailableError):
-        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+        await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [len(b["device_ids"]) for b in up.availability_requests()] == [200, 100, 200, 100]
 
 
@@ -368,7 +378,7 @@ async def test_exactly_the_wanted_number_free_in_a_chunk_stops_the_asking(monkey
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 300})
     for i in range(8, 300):
         up.book(device_id("sw", i), START, END)
-    drawn = await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+    drawn = await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert [d["id"] for d in drawn] == [device_id("sw", i) for i in range(8)]
     assert [len(b["device_ids"]) for b in up.availability_requests()] == [200]
 
@@ -378,7 +388,7 @@ async def test_each_availability_request_carries_the_15_second_timeout(monkeypat
     on the request itself, so a hung reservations fails the read closed."""
     up = _upstream(monkeypatch, {"sw": ["AVAILABLE"] * 250})
     await _summary()
-    await fetch_free_devices(TOKEN, "tpl-sw", 220, WINDOW, now=NOW)
+    await fetch_free_devices(TOKEN, template_id("sw"), 220, WINDOW, now=NOW)
     asked = [r for r in up.requests if r.method == "POST"]
     assert len(asked) == 4
     assert availability_module.AVAILABILITY_TIMEOUT_SECONDS == 15.0
@@ -405,7 +415,7 @@ async def test_an_inventory_failure_with_a_window_is_still_inventory_unavailable
         await _summary()
     assert summary_exc.value.operation == "summary"
     with pytest.raises(InventoryUnavailableError) as draw_exc:
-        await fetch_free_devices(TOKEN, "tpl-sw", 8, WINDOW, now=NOW)
+        await fetch_free_devices(TOKEN, template_id("sw"), 8, WINDOW, now=NOW)
     assert draw_exc.value.operation == "candidates"
     assert up.availability_requests() == []
 

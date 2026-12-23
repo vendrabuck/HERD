@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.internal_auth import internal_token_matches
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,9 +100,9 @@ async def _validate_reservation_for_job(
     One 422 detail per caller kind, so a non-admin cannot tell an unknown id,
     an inactive one, another user's, and one without the device apart. The
     check fails closed: no internal token, a transport error, a non-200 other
-    than the status read's 404, a body that is not JSON, a status body that is
-    not an object, or a by-device body that is not a list of objects with
-    string `id` and `user_id` is 503 RESERVATION_UNAVAILABLE_ERROR, and
+    than the status read's 404, a body `read_json_body` refuses, a status body
+    that is not an object with a boolean `is_active`, or a by-device body that is
+    not a list of objects with string `id` and `user_id` is 503 RESERVATION_UNAVAILABLE_ERROR, and
     nothing is scheduled.
     """
     is_admin = _is_admin(payload)
@@ -124,14 +125,14 @@ async def _validate_reservation_for_job(
         if resp.status_code != 200:
             raise _reservation_unavailable(device_id, f"status read answered {resp.status_code}")
         try:
-            status_data = resp.json()
-        except ValueError:
-            status_data = None
-        # A 200 whose JSON is not an object is unusable, the same fail-closed
-        # 503 as a non-JSON body (issue #1096).
-        if not isinstance(status_data, dict):
-            raise _reservation_unavailable(device_id, "status read answered a misshapen body")
-        if not status_data.get("is_active"):
+            is_active = read_json_body(resp, expect=dict).get("is_active")
+            if not isinstance(is_active, bool):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            raise _reservation_unavailable(
+                device_id, f"status read answered an unusable body: {exc.reason}"
+            ) from None
+        if not is_active:
             raise HTTPException(status_code=422, detail=mismatch)
 
         try:
@@ -147,16 +148,18 @@ async def _validate_reservation_for_job(
                 device_id, f"by-device read answered {holders_resp.status_code}"
             )
         try:
-            rows = holders_resp.json()
-        except ValueError:
-            rows = None
-        if not isinstance(rows, list) or not all(
-            isinstance(row, dict)
-            and isinstance(row.get("id"), str)
-            and isinstance(row.get("user_id"), str)
-            for row in rows
-        ):
-            raise _reservation_unavailable(device_id, "by-device read answered a misshapen body")
+            rows = read_json_body(holders_resp, expect=list)
+            if not all(
+                isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and isinstance(row.get("user_id"), str)
+                for row in rows
+            ):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            raise _reservation_unavailable(
+                device_id, f"by-device read answered an unusable body: {exc.reason}"
+            ) from None
     for row in rows:
         try:
             if uuid.UUID(row["id"]) != reservation_id:

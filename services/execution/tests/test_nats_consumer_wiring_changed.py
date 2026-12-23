@@ -1273,7 +1273,7 @@ class _StubResponse:
         self.status_code = status_code
         self._payload = payload if payload is not None else {}
 
-    def json(self):
+    def json(self, **_kwargs):
         return self._payload
 
 

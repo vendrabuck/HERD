@@ -22,6 +22,7 @@ from herd_common.upstream_body import (
     WRONG_TYPE,
     UpstreamBodyUnusable,
     is_page_total,
+    is_uuid_text,
     list_walk_pages,
     read_json_body,
 )
@@ -208,3 +209,20 @@ def test_the_walk_reads_the_bound_when_it_starts(monkeypatch):
     the one place every walk's bound is set; a copy taken at import would not move."""
     monkeypatch.setattr(upstream_body, "LIST_WALK_MAX_PAGES", 3)
     assert list(list_walk_pages()) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("11111111-1111-1111-1111-111111111111", True),
+        ("11111111111111111111111111111111", True),
+        (int("1" * 32), False),
+        ("not-a-uuid", False),
+        ("", False),
+        (None, False),
+        (True, False),
+        (["11111111-1111-1111-1111-111111111111"], False),
+    ],
+)
+def test_an_id_field_is_a_string_that_reads_as_a_uuid(value, expected):
+    assert is_uuid_text(value) is expected

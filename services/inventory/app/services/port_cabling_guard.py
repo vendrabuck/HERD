@@ -23,6 +23,13 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_page_total,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -41,8 +48,9 @@ async def find_connections_naming_port(
     """The true count and a sorted id sample of connections naming the port.
 
     Raises HTTPException(503) on a transport error, a missing internal token, a
-    non-200 response, or a body that lacks or mistypes `connection_count`
-    (non-negative int) or `connection_ids` (list). A cabling build without the
+    non-200 response, or a body `read_json_body` refuses or that lacks or mistypes
+    `connection_count` (non-negative int) or `connection_ids` (list of UUID strings;
+    logged by the fixed reason, never by the body, issue #2032). A cabling build without the
     route answers 404, which reads as unverifiable, never as "not cabled".
     """
     try:
@@ -58,7 +66,7 @@ async def find_connections_naming_port(
         logger.error(
             "cabling service unreachable while checking device %s port for cables: %s",
             device_id,
-            exc,
+            type(exc).__name__,
         )
         raise _unverifiable() from exc
 
@@ -71,19 +79,20 @@ async def find_connections_naming_port(
         raise _unverifiable()
 
     try:
-        body = resp.json()
-        count = body["connection_count"]
-        conn_ids = body["connection_ids"]
-        if not isinstance(conn_ids, list):
-            raise TypeError("connection_ids must be a list")
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise TypeError("connection_count must be a non-negative int")
-        return count, [str(c) for c in conn_ids]
-    except (ValueError, KeyError, TypeError) as exc:
+        body = read_json_body(resp, expect=dict)
+        count, conn_ids = body.get("connection_count"), body.get("connection_ids")
+        if not is_page_total(count):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        if not isinstance(conn_ids, list) or not all(is_uuid_text(c) for c in conn_ids):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
         logger.error(
-            "cabling service returned an unparseable by-port body for device %s", device_id
+            "cabling service returned an unusable by-port body for device %s (%s)",
+            device_id,
+            exc.reason,
         )
-        raise _unverifiable() from exc
+        raise _unverifiable() from None
+    return count, conn_ids
 
 
 async def assert_port_uncabled(device_id: uuid.UUID, port_name: str) -> None:

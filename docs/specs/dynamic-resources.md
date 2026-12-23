@@ -364,10 +364,11 @@ goes live.
   is not dead-lettered as a missing config and a teardown does not leave the row live
   with `recipe_config_missing` for a token refusal. On the template read every other
   non-404 non-200 (a 409, a 422) and a 200 whose body is not a JSON object raise it too
-  (#1203), while the hypervisor and secret reads still treat any other non-200 below
-  500 as missing (DYN-CREATE-9). \
+  (#1203), and so does a 200 to the hypervisor read whose body is not one (#2032), while the hypervisor and secret reads still treat any other non-200 below
+  500 as missing (DYN-CREATE-9). A 200 to the secret read whose body, or whose `data`, is
+  not a JSON object reads as no keys, with one warning naming the fixed reason. \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_template`, `_inventory_record_or_none`, `_fetch_hypervisor`, `_fetch_secret_value`, `_raise_if_token_refused`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_transient_5xx_naks`, `test_fetch_hypervisor_5xx_raises_transient`, `test_fetch_secret_value_5xx_raises_transient`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_config_read_auth_error_naks_then_redelivery_creates`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_raises_transient_on_every_other_status`, `test_sibling_read_raises_transient_on_a_token_refusal`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_transient_5xx_naks`, `test_fetch_hypervisor_5xx_raises_transient`, `test_fetch_secret_value_5xx_raises_transient`, `test_create_template_read_auth_error_naks_and_never_dead_letters`, `test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_create_config_read_auth_error_naks_then_redelivery_creates`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`); `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_raises_transient_on_every_other_status`, `test_sibling_read_raises_transient_on_a_token_refusal`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_an_unusable_secret_reads_as_no_keys_with_a_warning`)
 - **DYN-CREATE-11.** The `CREATING` row is written before the recipe package is loaded
   and before any recipe call, so every later failure leaves a row for teardown. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
@@ -460,13 +461,15 @@ goes live.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/inventory/tests/test_devices_internal.py` (`test_internal_create_keeps_recipe_keys_named_like_driver_context_names`)
 - **DYN-CREATE-22.** A 5xx or transport error from that call raises
   `TransientUpstreamError`; a 201 returns the device, whether inventory created it or
-  returned the one the request id already has (`inventory.md`, INV-DYN-4); any other
+  returned the one the request id already has (`inventory.md`, INV-DYN-4). A 201 whose body
+  is not a JSON object with a UUID `id` raises `TransientUpstreamError` too (issue #2032):
+  the device exists, and the redelivery's same request id is answered with it. Any other
   status, a 200 or a 409 included, returns nothing. Any exception from building the
   request, a body that cannot be encoded, raises `PermanentEventError`
   `create dynamic device: the request body cannot be encoded (<ClassName>)` and sends
   nothing, a backstop behind DYN-CREATE-31 (issue #1835). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`, `test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_answer_below_500_is_not_transient`, `test_an_answer_of_500_is_transient_for_both_writes`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`, `test_create_dynamic_device_raises_on_transport_error`, `test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_answer_below_500_is_not_transient`, `test_an_answer_of_500_is_transient_for_both_writes`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **DYN-CREATE-23.** When inventory refuses the device create, the handler raises
   `PermanentEventError`; the row keeps its `instance_ref` in `CREATING`, so teardown
   destroys the instance by ref once the reservation fails. \
@@ -1165,7 +1168,8 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
   event is nacked with nothing run and no row retired: a transport error, a 5xx, a 401
   or 403, any other status but 200 (`hold template <id>: upstream <status>`), and a 200
   without the four fields, `template_found` and `hypervisor_found` booleans and each id
-  a string or null (`hold template <id>: upstream answered with a malformed body`). A
+  a string or null (`hold template <id>: upstream answered with a malformed body
+  (<reason>)`). A
   404 is one of them, whatever its body: the route never answers 404, so a 404 is a
   server without the route (an inventory older than the hold route answers FastAPI's
   `{"detail": "Not Found"}`) and says nothing about the template. So while execution
@@ -1255,8 +1259,8 @@ Browser refusals (toasts and inline alerts, no request sent):
 | In (from inventory) | inventory | `GET /internal/dynamic-instances/live-count` (internal token; inventory's whole-request timeout 3 s) | the live rows naming a template or a hypervisor, before four admin writes | Inventory fails closed: 503, nothing changed (DYN-HOLD-2) |
 | Out | inventory | `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (internal token, 18 s) | the create's hold read | A 200 with `template_found` or `hypervisor_found` false retires an unstarted row and dead-letters; every other answer, a 404 included, and transport nack (DYN-HOLD-3, DYN-HOLD-4) |
 | Out | inventory | `GET /templates/{id}/internal` (internal token, 10 s) | template, recipe driver and checksum, hypervisor id, fields | Create: 404 dead-letters; any other non-200 (401, 403, 409, 422, 5xx) and transport nack. Teardown: 404 leaves the row live; any other non-200 and transport nack (DYN-CREATE-10, DYN-DESTROY-17) |
-| Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx and transport nack. Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx and transport nack |
-| Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read; a 200 whose body is not an object reads as no keys |
+| Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx, transport, and a 200 whose body is not an object nack (#2032). Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx and transport nack |
+| Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read; but a 200 whose body, or whose `data`, is not an object reads as no keys, with a warning (DYN-CREATE-10) |
 | Out | inventory | recipe package download (`load_driver`) | the recipe | Create: a broken package dead-letters, a download failure nacks. Teardown: any failure leaves the row live and acks (DYN-DESTROY-8) |
 | Out | recipe driver | `login`, `create_instance`, `destroy_instance`, `logout` in the sandbox (`RECIPE_TIMEOUT_SECONDS`) | create and destroy the instance | Create: a failure nacks. Teardown: a failure leaves the row live and acks. Compensation: logged |
 | Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; any other refusal dead-letters, and so does a `field_data` or body that cannot be sent, before any request (DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31) |

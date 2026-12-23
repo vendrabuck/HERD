@@ -1355,13 +1355,14 @@ support.
 - **WIRE-GATE-3.** A transport error (a read still incomplete at the 20 second total
   deadline, `INTERNAL_READ_DEADLINE_SECONDS`, included; issue #1498) or any other
   answer from that check (a 5xx, and since #1215 a 401 or 403 during an
-  `INTERNAL_API_TOKEN` rotation, a 409, or a 422 for a malformed id) raises `TransientUpstreamError`, so the message is nacked and retried,
+  `INTERNAL_API_TOKEN` rotation, a 409, a 422 for a malformed id, or a 200 whose body is
+  not a JSON object with a string `status`, issue #2032) raises `TransientUpstreamError`, so the message is nacked and retried,
   and dead-lettered after the backoff schedule when the answer persists (fail closed:
   the handler never runs on it, and the event is never acked unrun). A cancellation
   from outside the read, an outer deadline that expires first included, propagates as
   itself and is never turned into `TransientUpstreamError`. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`); `services/execution/app/services/wiring/upstream.py` (`get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `internal_record_found`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`)
+  Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-GATE-4.** An event with no table entry, or with no `reservation_id`, makes no
   call and goes straight to its handler. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`) \
@@ -1453,9 +1454,14 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
 - **WIRE-ORDER-6.** The fork is read from cabling on every apply. A 404 reads as an empty
   intended set, so the apply converges everything to released; any other non-200, a 5xx,
   or a transport error raises `TransientUpstreamError`, the message is nacked, and
-  nothing is stamped. \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`)
+  nothing is stamped. So does a 200 whose body is not readable intent (issue #2032):
+  `read_json_body` refuses it, `connections` is not a list of objects, a `layer` is
+  neither a string nor null, an `L1` hop lacks a UUID device id or a string port at either
+  end, or `l3_routes` is neither null nor a list of objects with a UUID `device_id` and a
+  string `destination` and `interface`. Read as empty, or with the odd hop left out, it
+  would release live wiring. \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `_fork_intent`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
 - **WIRE-ORDER-7.** Only connections whose `layer` is `L1` or absent are used as hops;
   the fork's `l3_routes` are grouped by switch id, and a missing `l3_routes` key means no
   routing intent. \
@@ -1480,7 +1486,8 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   `INTERNAL_API_TOKEN` rotation, a 409, a 422, a 5xx), a 200 whose body is not a JSON
   object, and a transport failure raise `TransientUpstreamError` with the text
   `fetch device <id>: upstream <status>` (or `fetch template <id>: ...`,
-  `...: upstream answered with a malformed body`, `...: transport error: <message>`;
+  `...: upstream answered with a malformed body (<reason>)`, the reason being
+  `read_json_body`'s fixed code, `...: transport error: <message>`;
   a read still incomplete at its 20 second total deadline is a transport failure,
   `...: transport error: TimeoutError`, issue #1498),
   so the event is nacked and no row is pinned with `WIRING_UNRESOLVABLE_REASON`: a
@@ -1492,7 +1499,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   template for an allocation's `delete_vlan` is the other exception: it stops only that
   allocation's deletes and is not re-raised (WIRE-VLAN-12). \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`)
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-ORDER-12.** Within one upstream reader (`UpstreamReader`) each device, each
   switch's latest config, and each template read through `get_template` is fetched at
   most once when the read answers (a 404 included). A reader lives for one reservation
@@ -1514,7 +1521,8 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`)
 - **WIRE-ORDER-14.** A switch's latest-config lookup in inventory that answers 5xx or
   fails in transport raises `TransientUpstreamError` (nack), and since #1216 so does a
-  401 or 403 (an `INTERNAL_API_TOKEN` rotation). A 409, which inventory answers for a
+  401 or 403 (an `INTERNAL_API_TOKEN` rotation), and a 200 whose body is not a JSON
+  object with an object `config` (issue #2032). A 409, which inventory answers for a
   latest version stored nested deeper than 63 levels (`device-configuration.md`
   CFG-VER-3, #1842), raises `StoredConfigRefused`, an outcome of its own: not
   transient, since a retry gets the same answer until a new version is created, and
@@ -1535,7 +1543,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   there degrades one switch's routes and not a whole desired set (split from
   WIRE-ORDER-11 by #1203, which moved the device and template lookups to 404-only). \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`, `StoredConfigRefused`); `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`, `_reconcile_l3_adjacency`, `L3_SWITCH_UNCONFIGURED_REASON`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_fetch_latest_config_raises_stored_config_refused_on_409`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases`, `test_intent_gate_records_a_refused_stored_config_unconfigured`, `test_retry_tick_records_a_refused_stored_config_failed_never_releases`)
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_fetch_latest_config_raises_stored_config_refused_on_409`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases`, `test_intent_gate_records_a_refused_stored_config_unconfigured`, `test_retry_tick_records_a_refused_stored_config_failed_never_releases`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 
 **Out of scope.** When reservations stages the event and the ledger that guarantees it
 (`reservations.md`, RES-EVENT-2, RES-EVENT-3); what the fork contains (`topology.md`).
@@ -1760,13 +1768,13 @@ WIRE-VLAN-4.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_groups_switches_by_fabric`, `test_allocation_shares_one_vlan_within_a_fabric`); `tests/integration/test_vlan_assignment.py` (`test_vlan_ids_are_unique_within_same_fabric`)
 - **WIRE-VLAN-6.** The fabric lookup fails closed (#1003): any non-200 answer, a
-  transport error, or an unparseable body raises `TransientUpstreamError` with the text
+  transport error, or a body that is not a JSON object with a UUID `fabric_id` raises `TransientUpstreamError` with the text
   `cabling fabric lookup for device <id>: upstream <status>`, `...: transport error
-  <ExceptionClass>`, or `...: unparseable answer`. Nothing is allocated and no stand-in
+  <ExceptionClass>`, or `...: unparseable answer (<reason>)`. Nothing is allocated and no stand-in
   fabric is used: the reconcile nacks the event (WIRE-ORDER-11), the retry tick leaves
   the rows FAILED, and the manual retry answers 503. A failed lookup is not memoized. \
   Enforced in: `services/execution/app/services/vlan_service.py` (`fetch_fabric_id`, `FabricResolver`); `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`, `_refresh_allocation_scopes`) \
-  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_fetch_fabric_id_non_200_raises_transient`, `test_fetch_fabric_id_transport_error_raises_transient`, `test_fetch_fabric_id_unparseable_answer_raises_transient`); `services/execution/tests/test_vlan_service.py` (`test_outage_during_allocation_raises_and_allocates_nothing`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_fails_closed_when_fabric_lookup_fails`); `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_fabric_outage_fails_closed`)
+  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_fetch_fabric_id_non_200_raises_transient`, `test_fetch_fabric_id_transport_error_raises_transient`, `test_fetch_fabric_id_unparseable_answer_raises_transient`); `services/execution/tests/test_vlan_service.py` (`test_outage_during_allocation_raises_and_allocates_nothing`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_fails_closed_when_fabric_lookup_fails`); `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_fabric_outage_fails_closed`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-VLAN-7.** The definition scope is every `Layer 2 Switch` on any intended hop,
   trunks included; on every reconcile it replaces `switch_device_ids` on each of the
   reservation's ACTIVE allocations with the scope switches whose current fabric id

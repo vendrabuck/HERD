@@ -703,13 +703,19 @@ async def test_inventory_read_raises_transient_on_every_other_status(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "content",
-    [b"null", b"[]", b'[{"id": "dev-1"}]', b"not json"],
-    ids=["null", "empty-list", "list", "unparseable"],
+    "content,reason",
+    [
+        (b"null", "wrong_type"),
+        (b"[]", "wrong_type"),
+        (b'[{"id": "dev-1"}]', "wrong_type"),
+        (b"not json", "not_json"),
+        (b"[" * 100_000 + b"]" * 100_000, "too_deep"),
+    ],
+    ids=["null", "empty-list", "list", "unparseable", "too-deep"],
 )
 @pytest.mark.parametrize("helper,record_id,path,what", _FETCH_HELPERS)
 async def test_inventory_read_raises_transient_on_a_malformed_200_body(
-    helper, record_id, path, what, content
+    helper, record_id, path, what, content, reason
 ):
     """A 200 whose body is not a JSON object is not a record: `null` would otherwise be
     a None that pins the switch as not found, and a list would escape later as an
@@ -722,7 +728,9 @@ async def test_inventory_read_raises_transient_on_a_malformed_200_body(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(TransientUpstreamError) as exc_info:
             await helper(record_id, client)
-    assert str(exc_info.value) == f"{what} {record_id}: upstream answered with a malformed body"
+    assert str(exc_info.value) == (
+        f"{what} {record_id}: upstream answered with a malformed body ({reason})"
+    )
 
 
 @pytest.mark.asyncio
