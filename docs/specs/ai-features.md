@@ -1248,24 +1248,37 @@ route `POST /commit` (body `CommitRequest`); the flow in
   the current cabling`, and logged as AI-COMMIT-21 logs a refusal it cannot read. Every
   `<detail>` here is shown as AI-COMMIT-21 says. A redirect to the save or a create, which
   no service answers, made nothing and is a refusal with status 502. \
-  A create that succeeded has booked the reservation, so from there on nothing is rolled
-  back. When no reservation id (a UUID) can be read from its body, the commit answers 502
-  `The reservation was booked, but reservations' answer could not be read. The reservation
-  and its topology were kept; look for them on the Reservations page before you commit
-  again.`, followed, when `apply_configs` is true, by `No device configuration was
-  applied.`: a push names the reservation, so none is sent. One warning
-  `ai_commit_booking_answer_unreadable` logs the topology id, the status, and the reason
-  code (issue #2220, before which the commit answered AI-COMMIT-12's 502 and sent the
-  rollback delete for the topology of a booked reservation). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_booking_refusal`, `_booked_id`, `_refused`, `_unreachable_lines`, `_unreadable_refusal`, `BOOKED_ANSWER_UNREADABLE_TEXT`, `NO_CONFIG_APPLIED_TEXT`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_answers_fixed_words_for_a_422_body_it_cannot_read`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_reads_a_conflicts_list_only_beside_a_sentence`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_booked_answer_it_cannot_read_keeps_the_booking_and_says_so`, `test_a_redirect_is_neither_a_success_nor_a_status_to_relay`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
+  Once a reservation id (a UUID) is read from the answer of a create that succeeded,
+  nothing is rolled back. When a create answered with a 2xx and no reservation id can be
+  read from its body, the commit sends the topology's delete and answers 502 by what became
+  of it, since reservations answers a create after its own commit and cabling refuses the
+  delete while a reservation holds the topology (TOPO-DEL-2 in `topology.md`): \
+  a 409 whose `detail.error` is `topology_in_use`: `The reservation was booked, but
+  reservations' answer could not be read. The reservation and its topology were kept; look
+  for them on the Reservations page before you commit again.`; \
+  a 204, the delete's one success: `Failed to create reservation: reservations' answer could
+  not be read. Nothing was booked and nothing was kept; you can commit again.` (a
+  reservation cancelled or ended before the delete holds no topology and reads as this); \
+  any other answer, or none: `The reservation may have been booked: reservations' answer
+  could not be read, and HERD could not check. A topology with this name may be left; look
+  on the Reservations page before you commit again.` \
+  The first and the last are followed, when `apply_configs` is true, by `No device
+  configuration was applied.`: a push names the reservation, so none is sent. One warning
+  `ai_commit_booking_answer_unreadable` logs the topology id, the booking's status, the
+  reason code, and the outcome (`booked`, `not_booked`, or `unknown`) (issue #2220, before
+  which the commit sent the same delete and answered AI-COMMIT-12's 502 whatever became of
+  it). A create that timed out or lost its connection is not this case: it is
+  AI-COMMIT-12's. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_booking_refusal`, `_booked_id`, `_refused`, `_unreachable_lines`, `_unreadable_refusal`, `_delete_topology`, `_reservation_holds_topology`, `BOOKED_ANSWER_UNREADABLE_TEXT`, `NOT_BOOKED_ANSWER_UNREADABLE_TEXT`, `MAYBE_BOOKED_ANSWER_UNREADABLE_TEXT`, `NO_CONFIG_APPLIED_TEXT`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_answers_fixed_words_for_a_422_body_it_cannot_read`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_reads_a_conflicts_list_only_beside_a_sentence`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_an_unreadable_booking_is_told_by_what_became_of_the_delete`, `test_every_success_status_with_no_usable_body_is_judged_by_the_delete`, `test_a_booked_answer_it_cannot_read_keeps_the_booking_and_says_so`, `test_a_redirect_is_neither_a_success_nor_a_status_to_relay`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps, such as a transport error of
   the save or of the reservation create, also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
   Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_unexpected_error_rolls_back_and_wraps_502`)
-- **AI-COMMIT-13.** The rollback delete never raises; a refusal (status 300 or above, for
-  example 409 `topology_in_use` when the reservation did land despite the error) keeps the
+- **AI-COMMIT-13.** The topology's delete never raises; a refusal (status 300 or above, for
+  example 409 `topology_in_use` when the reservation did land despite the error, or its
+  answer could not be read, AI-COMMIT-11) keeps the
   topology and logs `rollback_topology_delete_refused`. The delete guard itself is
   `topology.md`. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_delete_topology`) \
@@ -1302,7 +1315,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   AI-COMMIT-21 shows a sentence. A body that is not a JSON object, or one whose `status` is
   not text, whose `error` is neither text nor null or absent, or whose `id` is neither a
   UUID nor null or absent, says nothing of the
-  outcome and counts as `failed`, with no run id and the error `not confirmed: execution's
+  outcome and counts as `unknown`, with no run id and the error `not confirmed: execution's
   answer could not be read, and the configure may have been applied; check the device`; one
   warning `ai_commit_config_push_answer_unreadable` logs the device id, the status, and the
   reason code. The commit answers 200 with the reservation's id all the same (issue #2220). \
@@ -2728,11 +2741,11 @@ plain sentences.
   Otherwise it is an error toast that stays until dismissed: a first line
   `Topology created, but ` followed by one clause per kind present, in this order and
   joined by `; `, then a colon: `<n> device config(s) failed to apply` for `failed`,
-  `<n> device config(s) got no answer in time and may have been configured, so check it
+  `<n> device config(s) could not be confirmed and may have been applied, so check it
   (them)` for `unknown`, and `<n> device config(s) was (were) not attempted before the
-  time limit` for a `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-20; issues
-  #2042, #2066). Only a `failed` result is called failed: a push with no answer may have
-  been applied, and a device left unattempted was not. Then one line per result of those
+  time limit` for a `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-17, AI-COMMIT-20; issues
+  #2042, #2066). Only a `failed` result is called failed: a push with no answer, or with
+  one that could not be read, may have been applied, and a device left unattempted was not. Then one line per result of those
   kinds, in the same order, `<role>: <reason>`, the proposal role and the result's
   `error`, or `no reason given` when the error is missing or blank, each through
   `isolated`, at most five lines and then `and <n> more`; the toast takes
@@ -2740,6 +2753,12 @@ plain sentences.
   `CONFIG_PROBLEM_KINDS`. \
   Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`); `frontend/src/lib/aiCommitConfigToast.ts` (`commitConfigProblemText`, `CONFIG_PROBLEM_KINDS`, `CONFIG_NO_REASON_TEXT`, `CONFIG_PROBLEM_MAX_LINES`); `frontend/src/lib/toastUntilDismissed.ts` (`toastErrorUntilDismissed`); `frontend/src/types/ai.types.ts` (`DeviceConfigResult`) \
   Pinned by: `frontend/src/test/lib/aiCommitConfigToast.test.ts` (`is null when every device applied or had no config`, `names each failed device by role with its reason, after the count, and leaves out the others`, `says one device config in the singular`, `gives a fixed reason when the error is %j`, `lists at most five devices, then how many more`, `holds a role or a reason with a newline, a direction control, or markup inside its isolate`, `never calls a push with no answer failed, and says to check it`, `names the devices the time limit left unattempted, but not one with no config`, `joins every kind present in a fixed order, with the device lines in the same order`); `frontend/src/test/components/AICommitDialog.test.tsx` (`names each failed device config's role and reason in a toast that stays until dismissed`, `calls onCommitted with the successful response`); `frontend/src/test/components/AICommitDialogConfigResults.test.tsx` (`does not call a push with no answer failed`, `names a device the time limit left unattempted, but not one without a config`, `keeps the success toast when every device applied or had no config`, `keeps the failed sentence for a push execution refused`)
+- **AI-UI-23.** When a commit settles, whether it succeeded or failed, the topology and
+  reservation lists are read again, since a commit that ends in an error may have booked a
+  reservation or left a topology (AI-COMMIT-11, AI-COMMIT-12). The dialog does not wait for
+  the read. \
+  Enforced in: `frontend/src/api/ai.ts` (`useAICommit`) \
+  Pinned by: `frontend/src/test/api/ai.test.tsx` (`reads the topology and reservation lists again after a commit that %s`)
 
 **Out of scope.** The Purpose Review page and the Classify now button are reservations
 callers (`reservations.md`, RES-PURPOSE-9 to RES-PURPOSE-15).
@@ -2851,7 +2870,9 @@ stream opens are `error` frames, listed at the end.
 | 502 | `AI referenced unknown templates: ...`, `AI proposed more devices than are available: ...`, `AI returned duplicate role names: ...`, `Edge references unknown role: ...`, `AI proposed a self-loop edge ...`, `AI proposed an element_to_element edge ...`, `AI proposed a duplicate edge ...` | a proposal mistake left after the last repair | AI-GEN-10, AI-GEN-11 |
 | 502 | `Unexpected upstream failure (<ExceptionClass>)` | unexpected exception during commit | AI-COMMIT-12 |
 | 502 | `Failed to create topology: cabling's answer could not be read. ...` | the commit's topology create succeeded with a body that holds no readable id | AI-COMMIT-8 |
-| 502 | `The reservation was booked, but reservations' answer could not be read. ...` | the commit's reservation create succeeded with a body that holds no readable id; the reservation and its topology stand | AI-COMMIT-11 |
+| 502 | `The reservation was booked, but reservations' answer could not be read. ...` | the commit's reservation create answered 2xx with a body that holds no readable id, and cabling refused the topology's delete because a reservation holds it; both stand | AI-COMMIT-11 |
+| 502 | `Failed to create reservation: reservations' answer could not be read. ...` | the same, and the topology was deleted: nothing was booked | AI-COMMIT-11 |
+| 502 | `The reservation may have been booked: reservations' answer could not be read, ...` | the same, and the delete gave no answer or another one: not known | AI-COMMIT-11 |
 | 502 | `Assistant call failed` | buffered assistant model failure with no side effect | AI-TURN-5 |
 | 502 | `AI suggestion failed` or `AI returned a malformed suggestion` | identity model failure or bad answer | AI-IDENT-3, AI-IDENT-4 |
 | 502 | `AI recipe drafting failed` | recipe model failure | AI-RECIPE-13 |
@@ -2873,8 +2894,8 @@ stream opens are `error` frames, listed at the end.
 Successes that report a failure inside: an assistant turn whose later step failed after a
 write landed answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
 failed answers 200 with `failed` entries in `config_results`, and one whose push got no
-answer or was not reached by the deadline with `unknown` or `skipped` entries carrying an
-`error` (AI-COMMIT-16, AI-COMMIT-20); a tool refusal
+answer, or one that could not be read, or was not reached by the deadline with `unknown` or
+`skipped` entries carrying an `error` (AI-COMMIT-16, AI-COMMIT-17, AI-COMMIT-20); a tool refusal
 is an `is_error` tool result, not an HTTP error (AI-TOOL-2).
 
 ## 10. Interactions with other services
@@ -2891,8 +2912,8 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | cabling | `POST /pathfind/batch` (JWT) | resolver reachability | Fail closed: 503 (AI-RESOLVE-6) |
 | Out | inventory | `GET /devices/{id}/ports` (JWT) | element attachment port at commit | 404 and other 4xx: no ports, attachment dropped. 5xx, an unreadable 200, and transport: fail closed, 503 before anything is written (AI-COMMIT-6) |
 | Out | cabling | `POST /topologies`, `PUT /topologies/{id}`, `POST /topologies/{id}/validate`, `DELETE /topologies/{id}` (JWT) | commit and rollback | Create and save: relayed status. Validate: fail closed, 503. Delete: logged, never raised (AI-COMMIT-13) |
-| Out | reservations | `POST /` (JWT) | commit's reservation | Relayed status; topology rolled back. An unreadable answer to a create that succeeded: 502, nothing rolled back (AI-COMMIT-11) |
-| Out | execution | `POST /execute` (JWT) | optional config push | Recorded per device as `failed`; commit stands (AI-COMMIT-16) |
+| Out | reservations | `POST /` (JWT) | commit's reservation | Relayed status; topology rolled back. An unreadable 2xx answer: 502, worded by the outcome of the topology's delete (AI-COMMIT-11) |
+| Out | execution | `POST /execute` (JWT) | optional config push | Recorded per device as `failed`, or `unknown` when the outcome is not known; commit stands (AI-COMMIT-16, AI-COMMIT-17) |
 | Out | reservations | `GET /{id}` (JWT) | assistant seed | 404: 404. Deadline: 504. Other: 503 (AI-CONV-3) |
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | idle-conversation sweeper retention | Fail closed: the conversation is kept; a 404 releases it (AI-CONV-13) |
 | Out | reservations | `GET /{id}` (JWT) | assistant tool device scope | Any failure refuses every device-scoped tool call as an `is_error` result; fail closed (AI-TOOL-11) |

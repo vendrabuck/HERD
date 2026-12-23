@@ -435,7 +435,7 @@ async def test_apply_configs_records_request_exception_as_failed():
 
 
 async def test_apply_configs_handles_non_json_success_body():
-    """A 200 with a non-JSON body is `failed`, saying it could not be confirmed.
+    """A 200 with a non-JSON body is `unknown`, saying it could not be confirmed.
 
     Issue #870, mirroring issue #720's rule on inventory's apply scheduler: a
     response with no status is never a success, so a malformed or status-less
@@ -456,7 +456,7 @@ async def test_apply_configs_handles_non_json_success_body():
                 client, {"Authorization": "Bearer t"}, req, "user-1", RESERVATION_ID
             )
     assert len(results) == 1
-    assert results[0].status == "failed"
+    assert results[0].status == "unknown"
     assert results[0].run_id is None
     assert results[0].error == committer.PUSH_ANSWER_UNREADABLE_TEXT
 

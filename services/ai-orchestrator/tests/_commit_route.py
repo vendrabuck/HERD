@@ -106,22 +106,27 @@ def answer(status: int, body: Any) -> httpx.Response:
 
 
 async def commit(
-    answers: Mapping[str, tuple[int, Any]] | None = None, body: dict[str, Any] | None = None
+    answers: Mapping[str, tuple[int, Any] | Exception] | None = None,
+    body: dict[str, Any] | None = None,
 ) -> tuple[httpx.Response, list[str]]:
-    """(the commit's answer, the steps called in order). A call to no step fails."""
+    """(the commit's answer, the steps called in order). A call to no step fails. A step
+    given an exception raises it in place of an answer."""
     called: list[str] = []
 
-    def _faked(step: str, response: httpx.Response):
+    def _faked(step: str, response: httpx.Response | Exception):
         def _answer(_request: httpx.Request) -> httpx.Response:
             called.append(step)
+            if isinstance(response, Exception):
+                raise response
             return response
 
         return _answer
 
     with respx.mock(assert_all_called=False) as mock:
         for step, (method, url, status, good) in STEPS.items():
-            status, content = (answers or {}).get(step, (status, good))
-            mock.request(method, url).mock(side_effect=_faked(step, answer(status, content)))
+            given = (answers or {}).get(step, (status, good))
+            response = given if isinstance(given, Exception) else answer(*given)
+            mock.request(method, url).mock(side_effect=_faked(step, response))
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/commit", json=body or commit_body(), headers=headers())
     return resp, called

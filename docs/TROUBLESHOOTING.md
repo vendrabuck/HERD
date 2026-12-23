@@ -609,7 +609,7 @@ Commit re-validates the saved canvas against cabling before the reservation is c
 
 ### `The reservation was booked, but reservations' answer could not be read` during AI commit
 
-The reservation exists and so does its topology; the commit answers 502 only because it could not read the new reservation's id. Find the reservation on the Reservations page and use it, or cancel it before you commit again: a second commit would lose its devices to the first. Requested device configurations were not applied. The `ai_commit_booking_answer_unreadable` warning of ai-orchestrator names the topology. `Failed to create topology: cabling's answer could not be read` is the same one step earlier: nothing was booked, and an empty topology with that name may be left to delete.
+The reservation exists and so does its topology; the commit answers 502 only because it could not read the new reservation's id. Find the reservation on the Reservations page and use it, or cancel it before you commit again: a second commit for the same window is refused if any of its devices is exclusive, and books a second reservation if every one can be shared. Requested device configurations were not applied. The `ai_commit_booking_answer_unreadable` warning of ai-orchestrator names the topology and the `outcome`. The commit learns that outcome by asking cabling to delete the new topology, which cabling refuses while a reservation holds it. `Failed to create reservation: reservations' answer could not be read` means the topology was deleted: nothing was booked, and you can commit again. `The reservation may have been booked` means cabling gave no usable answer either: look on the Reservations page first, and for a topology with that name. `Failed to create topology: cabling's answer could not be read` is the same one step earlier: nothing was booked, and an empty topology with that name may be left to delete.
 
 ### `the reason cannot be shown here (HTTP <status>)` during AI commit
 
@@ -627,9 +627,9 @@ The commit toast says how many device configs failed; each failed `config_result
 
 Fix: either uncheck **Apply device configs** in the commit dialog, or have an admin run the configs separately via the execution service.
 
-### `Topology created, but N device configs got no answer in time and may have been configured, so check them`
+### `Topology created, but N device configs could not be confirmed and may have been applied, so check them`
 
-The commit's configuration push for those devices got no answer from execution: each such `config_results` row carries `status: unknown` and an `error` starting `no answer from execution`. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
+The commit does not know how the configuration push for those devices ended: each such `config_results` row carries `status: unknown`. An `error` starting `not confirmed` means execution answered and the answer could not be read; one starting `no answer from execution` means no answer came. Execution answers only once a configure ends, and the push waits `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, so the configure may still be running or may have finished. Its execution run record holds the outcome. If ai-orchestrator and execution were given different `EXECUTION_TIMEOUT_SECONDS` values, give both the same one; compose passes the one variable to both. A toast that says devices `were not attempted before the time limit` means the commit's `AI_COMMIT_CONFIG_DEADLINE_S` (300 seconds) passed before their turn: those devices were not configured.
 
 ### `The AI model did not answer in time; no topology was generated. Retry the request.`
 

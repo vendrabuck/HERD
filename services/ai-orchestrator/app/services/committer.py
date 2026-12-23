@@ -13,8 +13,10 @@ written for one the booking or the configuration push would refuse for what it s
   5. POST /reservations/ for the proposal's devices, tagged with topology_id.
 
 If step 3, 4, or 5 fails, the topology is deleted to roll back so the user
-does not end up with a dangling empty topology. Once reservations has booked,
-nothing is rolled back, whatever its answer or a configuration push's holds.
+does not end up with a dangling empty topology. When reservations answered the booking
+with a success whose body cannot be read, the delete is sent too, and what became of it
+says whether the reservation exists (`_booked_id`). After a booking whose answer was read,
+nothing is rolled back, whatever a configuration push answers.
 Every answer is read through `read_json_body` (issue #2220), and a refusal's text
 reaches a person only through `_shown_reason` (issue #2224). All upstream calls use the
 caller's JWT so existing RBAC and device-visibility rules apply.
@@ -598,12 +600,22 @@ TOPOLOGY_ANSWER_UNREADABLE_TEXT = (
     "empty topology with this name may be left in your topologies."
 )
 
-# The same for the booking (AI-COMMIT-11). The reservation exists and holds its topology, so
-# neither is touched, and with no id there is no push to make for it.
+# The same for the booking (AI-COMMIT-11), by what became of the topology's delete, which
+# cabling refuses while a reservation holds the topology (TOPO-DEL-2). With no reservation
+# id there is no push to make, in any of the three.
 BOOKED_ANSWER_UNREADABLE_TEXT = (
     "The reservation was booked, but reservations' answer could not be read. The "
     "reservation and its topology were kept; look for them on the Reservations page before "
     "you commit again."
+)
+NOT_BOOKED_ANSWER_UNREADABLE_TEXT = (
+    "Failed to create reservation: reservations' answer could not be read. Nothing was "
+    "booked and nothing was kept; you can commit again."
+)
+MAYBE_BOOKED_ANSWER_UNREADABLE_TEXT = (
+    "The reservation may have been booked: reservations' answer could not be read, and "
+    "HERD could not check. A topology with this name may be left; look on the Reservations "
+    "page before you commit again."
 )
 NO_CONFIG_APPLIED_TEXT = " No device configuration was applied."
 
@@ -788,13 +800,15 @@ async def _validate_topology_wireable(
 
 async def _delete_topology(
     client: httpx.AsyncClient, headers: dict[str, str], topology_id: str
-) -> None:
+) -> httpx.Response | None:
+    """Send the rollback delete; never raises. Returns cabling's answer, or None when
+    there was none."""
     url = f"{settings.cabling_service_url.rstrip('/')}/topologies/{topology_id}"
     try:
         resp = await client.delete(url, headers=headers)
     except Exception:
         logger.exception("rollback_topology_delete_failed", extra={"topology_id": topology_id})
-        return
+        return None
     if resp.status_code >= 300:
         # Issue #977: cabling refuses (409 topology_in_use) while a live
         # reservation references the topology, which here means the reservation
@@ -804,6 +818,19 @@ async def _delete_topology(
             "rollback_topology_delete_refused",
             extra={"topology_id": topology_id, "status": resp.status_code},
         )
+    return resp
+
+
+def _reservation_holds_topology(resp: httpx.Response) -> bool:
+    """True for the one refusal of a topology delete that says a reservation holds the
+    topology: 409 with `detail.error` `topology_in_use` (TOPO-DEL-2)."""
+    if resp.status_code != 409:
+        return False
+    try:
+        detail = read_json_body(resp, expect=dict).get("detail")
+    except UpstreamBodyUnusable:
+        return False
+    return isinstance(detail, dict) and detail.get("error") == "topology_in_use"
 
 
 def _roles_not_found(body: dict[str, Any], req: CommitRequest) -> list[str]:
@@ -907,8 +934,8 @@ async def _create_reservation(
     topology_id: str,
 ) -> httpx.Response:
     """Book the reservation: reservations' answer to a create it took, or CommitError for
-    one it refused. The caller reads the answer (`_booked_id`) outside the rollback, since
-    the reservation then exists."""
+    one it refused. The caller reads the answer (`_booked_id`) outside the rollback, which
+    sends its own delete when it cannot."""
     url = f"{settings.reservations_service_url.rstrip('/')}/"
     body = {
         "device_ids": [d.device_id for d in req.devices],
@@ -923,28 +950,51 @@ async def _create_reservation(
     return resp
 
 
-def _booked_id(resp: httpx.Response, topology_id: str, applies_configs: bool) -> str:
-    """The id of the reservation a create booked, or the 502 that says it stands."""
+async def _booked_id(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    resp: httpx.Response,
+    topology_id: str,
+    applies_configs: bool,
+) -> str:
+    """The id of the reservation a create booked, or the 502 for an answer it cannot be
+    read from.
+
+    Reservations answers a create after its own commit, so by now the reservation exists
+    or never will, and cabling's delete guard can tell which. The topology's delete is
+    sent and the 502 says what became of it: refused because a reservation holds the
+    topology, booked; deleted (204, the route's one success), not booked; anything else,
+    not known. A reservation that has already ended (cancelled in those moments) holds no
+    topology, so it reads as not booked.
+    """
     try:
         return _answered_id(resp)
     except UpstreamBodyUnusable as exc:
+        deleted = await _delete_topology(client, headers, topology_id)
+        unapplied = NO_CONFIG_APPLIED_TEXT if applies_configs else ""
+        if deleted is not None and _reservation_holds_topology(deleted):
+            outcome, text = "booked", BOOKED_ANSWER_UNREADABLE_TEXT + unapplied
+        elif deleted is not None and deleted.status_code == 204:
+            outcome, text = "not_booked", NOT_BOOKED_ANSWER_UNREADABLE_TEXT
+        else:
+            outcome, text = "unknown", MAYBE_BOOKED_ANSWER_UNREADABLE_TEXT + unapplied
         logger.warning(
             "ai_commit_booking_answer_unreadable",
             extra={
                 "topology_id": topology_id,
                 "status_code": resp.status_code,
                 "reason": exc.reason,
+                "outcome": outcome,
             },
         )
-        unapplied = NO_CONFIG_APPLIED_TEXT if applies_configs else ""
-        raise CommitError(502, BOOKED_ANSWER_UNREADABLE_TEXT + unapplied) from exc
+        raise CommitError(502, text) from exc
 
 
 def _push_result(
     device: CommitDevice, resp: httpx.Response, roles: Mapping[str, str]
 ) -> DeviceConfigResult:
     """The result of a push execution answered with a success status (AI-COMMIT-17): the
-    run's own `status`, `error`, and `id`, or `failed` with PUSH_ANSWER_UNREADABLE_TEXT."""
+    run's own `status`, `error`, and `id`, or `unknown` with PUSH_ANSWER_UNREADABLE_TEXT."""
     try:
         run = read_json_body(resp, expect=dict)
         run_status, error, run_id = run.get("status"), run.get("error"), run.get("id")
@@ -966,7 +1016,7 @@ def _push_result(
         return DeviceConfigResult(
             role=device.role,
             device_id=device.device_id,
-            status="failed",
+            status="unknown",
             error=PUSH_ANSWER_UNREADABLE_TEXT,
         )
     if error is not None:
@@ -1166,8 +1216,9 @@ async def commit_proposal(
             logger.exception("ai_commit_unexpected_failure")
             raise CommitError(502, f"Unexpected upstream failure ({type(e).__name__})") from e
 
-        # The reservation exists from here on: nothing below deletes its topology.
-        reservation_id = _booked_id(booked, topology_id, req.apply_configs)
+        # Reservations took the create: no failure from here on is a reason to delete the
+        # topology. Only `_booked_id` sends the delete, when it cannot read the answer.
+        reservation_id = await _booked_id(client, headers, booked, topology_id, req.apply_configs)
 
         config_results: list[DeviceConfigResult] = []
         if req.apply_configs:
