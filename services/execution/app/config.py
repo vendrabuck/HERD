@@ -131,10 +131,11 @@ class Settings(HerdBaseSettings):
     # silence alerts without rolling back the publisher code.
     health_poll_notify_enabled: bool = True
 
-    # Fleet-scale polling (issue #24). batch_size caps how many due rows one
-    # tick claims; max_concurrency caps how many driver polls (each a driver
-    # subprocess) are in flight at once within this replica. Defaults match the
-    # pre-#24 behavior exactly: 10 rows per tick, polls fired one at a time.
+    # Fleet-scale polling (issue #24). batch_size caps how many due rows of
+    # registered devices one tick claims; max_concurrency caps how many driver
+    # polls (each a driver subprocess) are in flight at once within this replica.
+    # Defaults match the pre-#24 behavior exactly: 10 rows per tick, polls fired
+    # one at a time.
     health_poll_batch_size: int = 10
     health_poll_max_concurrency: int = 1
 

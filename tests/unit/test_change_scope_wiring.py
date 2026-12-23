@@ -5,12 +5,14 @@ No stack, no Docker, no network: this parses `.github/workflows/ci.yml` and
 `scripts/change_scope.py` by path (its `is_document` is the allowlist), lists the
 tracked files with `git ls-files` (and the tracked symlinks with `git ls-files -s`
 and `git cat-file`), reads the compose builds and Dockerfile COPY
-sources with the helpers of tests/unit/test_dockerignore.py, and parses the tracked
-Python with `ast`.
+sources with the helpers of tests/unit/test_dockerignore.py, parses the tracked
+Python with `ast`, and runs `make -n` (make prints the recipes and runs none) for
+test-root and coverage-shard-guards.
 
 Why: a change that touches only documents used to run every suite, the image build,
 and a full stack boot. Now each ci.yml job classifies the change first (the
-composite action runs the BASE commit's copy of the classifier) and its heavy steps
+composite action runs the BASE commit's copy of the classifier; only `backend`, which
+reads the results of its three shards, does not) and its heavy steps
 carry a condition, so a docs-only pull request still reports every job as SUCCESS
 (a push to main always runs in full). The
 fast path is only as sound as two things this guard pins: every heavy step is
@@ -19,8 +21,11 @@ conditioned, and no allowlisted document is read by anything a skipped step runs
 What it pins:
 
 - ci.yml has push and pull_request triggers with no `paths` or `paths-ignore`
-  filter, and none of the four jobs (`FAST_PATH_JOBS`) has a job-level `if:`, so
-  every required check starts and reports.
+  filter, and none of the six jobs (`FAST_PATH_JOBS`: the three backend shards,
+  frontend, integration, and nos-dialect) has a job-level `if:`, so every one starts
+  and reports. The required check `backend` is not one of them: it classifies nothing
+  and passes when the three shards passed, which
+  tests/unit/test_gate_ci_parity_wiring.py pins.
 - In each of those jobs the first step is actions/checkout with `fetch-depth: 2`
   and the second is `uses: ./.github/actions/change-scope` with `id: scope`, no
   `if:`, no `with:`, and no `continue-on-error`; no other step has that id.
@@ -32,9 +37,10 @@ What it pins:
   top-level `||` counts as neither, since the other side could run the step. So a
   NEW heavy step added without the condition fails here. A name in the two tables
   that no step carries fails too (stale).
-- The backend docs-only step runs exactly `make test-root`, and `coverage-parallel`
-  (the full-mode step) depends on `test-root`, so the repo-root guards run with the
-  same command in both modes.
+- The docs-only step of backend-guards runs exactly `make test-root`, and that is the
+  one suite `make -n coverage-shard-guards` (the shard's full-mode target) prints, the
+  same command both times, so the repo-root guards run with the same command in both
+  modes. No other job has a docs-only step.
 - The composite action: one bash step `classify` whose output is the action's
   `mode`; its environment is exactly the event, the pull request head, and the job
   (it maps no push payload field: a push to main always runs in full, which
@@ -59,7 +65,7 @@ What it pins:
   leading `./` and a trailing `/` are cut, its last component is the file name of a
   tracked document, or it equals or ends with `/` plus one of the non-root
   `DOC_DIRECTORIES`. A Makefile line that is not a comment, and a step `run:` of the
-  four jobs that carries the full-run condition, is refused when it holds a tracked
+  six jobs that carries the full-run condition, is refused when it holds a tracked
   document's path. `READER_EXEMPTIONS` lists each literal that matches but reads no
   document, with why.
 - No tracked symlink reaches a document (the symlink rule): every entry `git
@@ -125,13 +131,21 @@ from tests.unit.test_compose_ports import _load_compose_text
 from tests.unit.test_dockerignore import _builds, _tracked_files, copy_sources
 from tests.unit.test_image_pins import REPO_ROOT, compose_files
 from tests.unit.test_pg_live_gate_wiring import MAKEFILE_PATH, recipe_commands
+from tests.unit.test_suite_bound_wiring import make_dry_run
 
 CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 ACTION = REPO_ROOT / ".github" / "actions" / "change-scope" / "action.yml"
 SCRIPT = REPO_ROOT / "scripts" / "change_scope.py"
 SCRIPT_PATH = "scripts/change_scope.py"
 
-FAST_PATH_JOBS = ("backend", "frontend", "integration", "nos-dialect")
+FAST_PATH_JOBS = (
+    "backend-guards",
+    "backend-execution",
+    "backend-rest",
+    "frontend",
+    "integration",
+    "nos-dialect",
+)
 SCOPE_USES = "./.github/actions/change-scope"
 FULL_RUN = "steps.scope.outputs.mode != 'docs-only'"
 DOCS_ONLY_RUN = "steps.scope.outputs.mode == 'docs-only'"
@@ -139,12 +153,14 @@ DOCS_ONLY_RUN = "steps.scope.outputs.mode == 'docs-only'"
 # Steps that run in both modes, keyed by step name (or by the action of an unnamed
 # step, without its ref), each with why it is light and needed in docs-only mode.
 LIGHT_STEPS: dict[str, dict[str, str]] = {
-    "backend": {
+    "backend-guards": {
         "actions/setup-python": "seconds; the Python make test-root runs on",
         "Install uv": "seconds; make test-root runs through uv",
         "Cache uv": "seconds; keeps the uv sync below a cache restore",
         "Install dependencies": "uv sync: the guards import yaml, pytest plugins, herd_common",
     },
+    "backend-execution": {},
+    "backend-rest": {},
     "frontend": {},
     "integration": {},
     "nos-dialect": {},
@@ -152,7 +168,9 @@ LIGHT_STEPS: dict[str, dict[str, str]] = {
 
 # Steps that run only in docs-only mode, with what they run.
 DOCS_ONLY_STEPS: dict[str, dict[str, str]] = {
-    "backend": {"Repo-root guards (docs-only mode)": "make test-root"},
+    "backend-guards": {"Repo-root guards (docs-only mode)": "make test-root"},
+    "backend-execution": {},
+    "backend-rest": {},
     "frontend": {},
     "integration": {},
     "nos-dialect": {},
@@ -595,18 +613,24 @@ def _workflow() -> dict:
     return yaml.safe_load(CI.read_text())
 
 
-def test_every_heavy_step_of_the_four_jobs_carries_the_full_run_condition():
+def test_every_heavy_step_of_the_six_jobs_carries_the_full_run_condition():
     assert workflow_problems(_workflow()) == []
 
 
-def test_the_docs_only_step_runs_the_guards_coverage_parallel_runs():
-    steps = _workflow()["jobs"]["backend"]["steps"]
-    runs = [
-        str(s.get("run", "")).strip() for s in steps if s.get("name") in DOCS_ONLY_STEPS["backend"]
-    ]
-    assert runs == ["make test-root"], runs
-    prerequisites = re.search(r"^coverage-parallel:([^#\n]*)", MAKEFILE_PATH.read_text(), re.M)
-    assert prerequisites is not None and "test-root" in prerequisites.group(1).split()
+def test_the_docs_only_step_runs_the_guards_the_full_mode_shard_runs():
+    runs = {
+        job: [
+            str(s.get("run", "")).strip()
+            for s in _workflow()["jobs"][job]["steps"]
+            if s.get("name") in DOCS_ONLY_STEPS[job]
+        ]
+        for job in FAST_PATH_JOBS
+    }
+    assert runs.pop("backend-guards") == ["make test-root"]
+    assert not any(runs.values()), runs
+    docs_only = make_dry_run("test-root", extra={})
+    assert " --name test-root -- uv run pytest tests/unit/ " in docs_only
+    assert make_dry_run("coverage-shard-guards", "COV_XML=1", extra={}) == docs_only
     # What `make test-root` runs, in CI's environment and a developer's, is pinned by
     # tests/unit/test_suite_bound_wiring.py.
 
@@ -702,8 +726,12 @@ def _job(*steps: dict, name: str = "frontend") -> dict:
 
 def _ci(job: dict | None = None, job_name: str = "frontend", on=None) -> dict:
     jobs = {name: _job(_STEP_FULL) for name in FAST_PATH_JOBS}
-    jobs["backend"] = _job(
-        *({"name": k, "run": "x"} for k in LIGHT_STEPS["backend"] if not k.startswith("actions/")),
+    jobs["backend-guards"] = _job(
+        *(
+            {"name": k, "run": "x"}
+            for k in LIGHT_STEPS["backend-guards"]
+            if not k.startswith("actions/")
+        ),
         {"uses": "actions/setup-python@abc"},
         {"name": "Repo-root guards (docs-only mode)", "if": DOCS_ONLY_RUN, "run": "make test-root"},
         _STEP_FULL,
@@ -823,26 +851,28 @@ def test_workflow_scan_refuses_a_path_filter_and_a_missing_trigger_or_job():
 
 def test_workflow_scan_refuses_a_conditioned_light_step_and_a_stale_entry():
     workflow = _ci()
-    steps = workflow["jobs"]["backend"]["steps"]
+    steps = workflow["jobs"]["backend-guards"]["steps"]
     install = next(s for s in steps if s.get("name") == "Install dependencies")
     install["if"] = FULL_RUN
     assert workflow_problems(workflow) == [
-        "backend light step 'Install dependencies' has a condition"
+        "backend-guards light step 'Install dependencies' has a condition"
     ]
     steps.remove(install)
     assert workflow_problems(workflow) == [
-        "backend has no step 'Install dependencies' (stale table entry)"
+        "backend-guards has no step 'Install dependencies' (stale table entry)"
     ]
 
 
 def test_workflow_scan_refuses_a_docs_only_step_without_its_condition():
     workflow = _ci()
     step = next(
-        s for s in workflow["jobs"]["backend"]["steps"] if s.get("name", "").startswith("Repo")
+        s
+        for s in workflow["jobs"]["backend-guards"]["steps"]
+        if s.get("name", "").startswith("Repo")
     )
     step["if"] = f"{DOCS_ONLY_RUN} || always()"
     assert workflow_problems(workflow) == [
-        f"backend docs-only step 'Repo-root guards (docs-only mode)' lacks {DOCS_ONLY_RUN}"
+        f"backend-guards docs-only step 'Repo-root guards (docs-only mode)' lacks {DOCS_ONLY_RUN}"
     ]
 
 
