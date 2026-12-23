@@ -352,6 +352,54 @@ describe("TopologyEditorPage fork server edge verdicts (issue #1066)", () => {
     expect(renderedReason("e-unjoined")).toBeUndefined();
   });
 
+  it("a Commit answered while a version is on screen paints none of its lines (issue #2241)", async () => {
+    let answerSave!: () => void;
+    const saveHeld = new Promise<void>((resolve) => (answerSave = resolve));
+    let settled = false;
+    server.use(
+      ...baseHandlers(),
+      http.get(`/api/reservations/${RES_ID}/fork/versions/fv-1`, () =>
+        HttpResponse.json({
+          id: "fv-1",
+          fork_id: "fork-1",
+          version_number: 1,
+          restored_from_id: null,
+          created_at: "2026-06-01T00:00:00Z",
+          canvas_data: CANVAS,
+        }),
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, async () => {
+        await saveHeld;
+        return HttpResponse.json({
+          fork_id: "fork-1",
+          version_number: 2,
+          released: [],
+          built: [],
+          unchanged_count: 1,
+          constrained_edges_skipped: [
+            { edge_id: "e-unjoined", source_device_id: "d-1", target_device_id: "d-2", source_port_name: "p", target_port_name: "q", reason: "no_port_path" },
+          ],
+        });
+      }),
+      http.patch(`/api/reservations/${RES_ID}`, () => {
+        settled = true;
+        return HttpResponse.json({});
+      }),
+    );
+    await loadEditor();
+    const commit = screen.getByRole("button", { name: "Commit to reservation" });
+    await waitFor(() => expect(commit).toBeEnabled());
+    fireEvent.click(commit);
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.every((n) => n.data?.isPreview === true)).toBe(true),
+    );
+    answerSave();
+    await waitFor(() => expect(settled).toBe(true));
+    expect(renderedReason("e-unjoined")).toBeUndefined();
+  });
+
   it("a fork save refreshes the no_port_path verdicts from its skipped list and keeps the others", async () => {
     let skipped: unknown[] = [];
     server.use(

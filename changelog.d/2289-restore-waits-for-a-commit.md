@@ -1,0 +1,1 @@
+- Fixed: In live edit, Restore is not available while a Commit is under way, and says why. Before, the Commit then stored its older canvas over the restored version, and the new version was marked as a restore (#2289).
