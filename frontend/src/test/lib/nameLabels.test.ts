@@ -5,6 +5,7 @@ import {
   deletedSecretText,
   groupLabel,
   listedDeviceLabel,
+  ownerLabel,
   resolvedDeviceLabel,
   resolvedGroupLabel,
   secretLabel,
@@ -79,5 +80,16 @@ describe("names from other sources", () => {
   });
   it("a deleted secret keeps its short id beside the words", () => {
     expect(deletedSecretText(ID)).toBe("Deleted secret 5c1fa0de");
+  });
+});
+
+describe("ownerLabel (issue #2169)", () => {
+  it("is the owner's name, or fixed words in the case the sentence needs", () => {
+    expect(ownerLabel("alice", true)).toEqual({ text: "alice", named: true });
+    expect(ownerLabel("alice", false)).toEqual({ text: "alice", named: true });
+    for (const blank of ["", "  ", null, undefined]) {
+      expect(ownerLabel(blank, true)).toEqual({ text: "The owner", named: false });
+      expect(ownerLabel(blank, false)).toEqual({ text: "the owner", named: false });
+    }
   });
 });
