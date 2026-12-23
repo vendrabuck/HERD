@@ -46,11 +46,19 @@ def _classifier_reads_transcripts(monkeypatch):
     monkeypatch.setattr(settings, "assistant_conversation_ttl_hours", 24)
 
 
-def _status(status: str, pending: bool | None = None) -> httpx.Response:
-    body: dict = {"id": str(uuid.uuid4()), "status": status, "is_active": False}
+def _status(rid: uuid.UUID, status: str, pending: bool | None = None) -> httpx.Response:
+    body: dict = {"id": str(rid), "status": status, "is_active": False}
     if pending is not None:
         body["purpose_classification_pending"] = pending
     return httpx.Response(200, json=body)
+
+
+ASKED = uuid.UUID(int=1)
+
+
+def _answered(**fields) -> dict:
+    """A body that carries the id ASKED."""
+    return {"id": str(ASKED), **fields}
 
 
 async def _idle_conversation(reservation_id: uuid.UUID, *, age_hours: float = 48) -> uuid.UUID:
@@ -81,7 +89,7 @@ async def _sweep() -> int:
 async def test_a_live_reservation_keeps_its_transcript(status):
     rid = uuid.uuid4()
     with respx.mock(assert_all_called=True) as mock:
-        route = mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(status))
+        route = mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(rid, status))
         assert await transcript_retention.reservation_keeps_transcript(rid) is True
     assert route.calls.last.request.headers["x-internal-token"] == TOKEN
 
@@ -90,7 +98,7 @@ async def test_a_live_reservation_keeps_its_transcript(status):
 async def test_a_terminal_reservation_awaiting_classification_keeps_its_transcript(status):
     rid = uuid.uuid4()
     with respx.mock(assert_all_called=True) as mock:
-        mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(status, pending=True))
+        mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(rid, status, pending=True))
         assert await transcript_retention.reservation_keeps_transcript(rid) is True
 
 
@@ -98,7 +106,7 @@ async def test_a_terminal_reservation_awaiting_classification_keeps_its_transcri
 async def test_a_terminal_reservation_already_classified_releases_its_transcript(status):
     rid = uuid.uuid4()
     with respx.mock(assert_all_called=True) as mock:
-        mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(status, pending=False))
+        mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(rid, status, pending=False))
         assert await transcript_retention.reservation_keeps_transcript(rid) is False
 
 
@@ -119,16 +127,18 @@ async def test_an_unknown_reservation_releases_its_transcript():
         (httpx.Response(403, json={"detail": "Invalid internal token"}), "403"),
         (httpx.Response(200, text="not json"), "body not JSON"),
         (httpx.Response(200, json=["COMPLETED"]), "body not an object"),
-        (httpx.Response(200, json={"status": "SOMETHING_NEW"}), "unknown status"),
-        (httpx.Response(200, json={"status": "COMPLETED"}), "pending flag missing"),
+        (httpx.Response(200, json=_answered(status="SOMETHING_NEW")), "unknown status"),
+        (httpx.Response(200, json=_answered(status="COMPLETED")), "pending flag missing"),
         (
-            httpx.Response(200, json={"status": "COMPLETED", "purpose_classification_pending": 1}),
+            httpx.Response(
+                200, json=_answered(status="COMPLETED", purpose_classification_pending=1)
+            ),
             "pending flag not a boolean",
         ),
     ],
 )
 async def test_an_unclear_answer_keeps_the_transcript(response, why):
-    rid = uuid.uuid4()
+    rid = ASKED
     with respx.mock(assert_all_called=True) as mock:
         mock.get(f"{BASE}/internal/{rid}").mock(return_value=response)
         assert await transcript_retention.reservation_keeps_transcript(rid) is True, why
@@ -183,10 +193,12 @@ async def test_the_sweep_keeps_only_what_the_classifier_still_owes():
     fresh = await _idle_conversation(classified, age_hours=1)
 
     with respx.mock(assert_all_called=True) as mock:
-        mock.get(f"{BASE}/internal/{live}").mock(return_value=_status("ACTIVE"))
-        mock.get(f"{BASE}/internal/{pending}").mock(return_value=_status("COMPLETED", pending=True))
+        mock.get(f"{BASE}/internal/{live}").mock(return_value=_status(live, "ACTIVE"))
+        mock.get(f"{BASE}/internal/{pending}").mock(
+            return_value=_status(pending, "COMPLETED", pending=True)
+        )
         mock.get(f"{BASE}/internal/{classified}").mock(
-            return_value=_status("CANCELLED", pending=False)
+            return_value=_status(classified, "CANCELLED", pending=False)
         )
         mock.get(f"{BASE}/internal/{gone}").mock(return_value=httpx.Response(404))
         mock.get(f"{BASE}/internal/{down}").mock(side_effect=httpx.ReadTimeout("slow"))
@@ -231,7 +243,7 @@ async def test_the_sweep_asks_once_per_reservation():
     await _idle_conversation(rid)
 
     with respx.mock(assert_all_called=True) as mock:
-        route = mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status("ACTIVE"))
+        route = mock.get(f"{BASE}/internal/{rid}").mock(return_value=_status(rid, "ACTIVE"))
         assert await _sweep() == 0
 
     assert route.call_count == 1

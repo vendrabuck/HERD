@@ -32,10 +32,12 @@ function user(overrides: Partial<User> = {}): User {
   };
 }
 
-function renderLayout(initialEntry = "/inventory") {
-  const client = createQueryClient({
+function renderLayout(
+  initialEntry = "/inventory",
+  client = createQueryClient({
     defaultOptions: { queries: { retry: false, refetchInterval: false } },
-  });
+  }),
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[initialEntry]}>
@@ -278,6 +280,31 @@ describe("AppLayout", () => {
     await waitFor(() => expect(useAuthStore.getState().isAuthenticated).toBe(false));
     expect(usePreferencesStore.getState().loaded).toBe(false);
     stopReset();
+  });
+
+  it("reads the preferences again when the signed-in user becomes another one", async () => {
+    let reads = 0;
+    server.use(
+      http.get("/api/auth/me", () => HttpResponse.json(user())),
+      http.get("/api/user-profile/preferences", () => {
+        reads += 1;
+        return HttpResponse.json({ saved_filters: {}, page_sizes: {}, extras: {} });
+      }),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    usePreferencesStore.getState().clear();
+    renderLayout("/inventory", client);
+    await waitFor(() => expect(usePreferencesStore.getState().loaded).toBe(true));
+    expect(reads).toBe(1);
+
+    // The user goes from one account to the next with no moment of nobody.
+    act(() => {
+      usePreferencesStore.getState().clear();
+      client.setQueryData(["currentUser"], user({ id: "u-2", username: "bob", full_name: "bob" }));
+    });
+    await screen.findByText("bob");
+    await waitFor(() => expect(usePreferencesStore.getState().loaded).toBe(true));
+    expect(reads).toBe(2);
   });
 
   it("disables the Logout button while the logout request is pending", async () => {

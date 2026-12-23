@@ -10,8 +10,8 @@ from app.services.tools import NOT_APPLIED_NOTE, TOOL_DEFINITIONS, ToolDispatche
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 DEVICE_A = uuid.UUID("33333333-3333-3333-3333-333333333333")
 DEVICE_B = uuid.UUID("44444444-4444-4444-4444-444444444444")
-TEMPLATE_FW = "tpl-fw"
-TEMPLATE_PORT = "tpl-port"
+TEMPLATE_FW = "70000000-0000-4000-8000-000000000001"
+TEMPLATE_PORT = "70000000-0000-4000-8000-000000000002"
 VERSION_ID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 
 TOKEN = "test-token"
@@ -253,6 +253,7 @@ async def test_get_device_ports_strips_passwords_using_port_template_cache():
             return httpx.Response(
                 200,
                 json={
+                    "id": str(TEMPLATE_PORT),
                     "sections": [
                         {
                             "fields": [
@@ -260,7 +261,7 @@ async def test_get_device_ports_strips_passwords_using_port_template_cache():
                                 {"key": "snmp_community", "type": "password"},
                             ]
                         }
-                    ]
+                    ],
                 },
             )
         return httpx.Response(404)
@@ -681,7 +682,9 @@ async def test_get_device_config_schema_names_no_template_id_when_the_template_i
         if request.url.path.endswith(f"/devices/{DEVICE_A}"):
             return httpx.Response(200, json={"id": str(DEVICE_A), "template_id": template_id})
         if request.url.path.endswith(f"/{RESERVATION_ID}"):
-            return httpx.Response(200, json={"device_ids": [str(DEVICE_A)]})
+            return httpx.Response(
+                200, json={"id": str(RESERVATION_ID), "device_ids": [str(DEVICE_A)]}
+            )
         return httpx.Response(404, json={"detail": "Template not found"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

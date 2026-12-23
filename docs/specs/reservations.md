@@ -1592,6 +1592,12 @@ section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-L
   grants name (IAM-ACL-16, `identity-and-access.md`; issue #2152). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`, `RESERVATION_LIST_MAX_IDS`); `services/reservations/app/services/reservation_service.py` (`_apply_list_filters`, `ReservationListFilters`) \
   Pinned by: `services/reservations/tests/test_reservation_list_filters.py` (`test_id_filter_returns_only_that_row_for_an_admin_whoever_owns_it`, `test_id_filter_is_equality_never_a_prefix`, `test_id_filter_takes_repeated_ids_and_counts_a_repeat_once`, `test_many_rows_whose_purpose_holds_the_id_never_hide_the_row`, `test_id_filter_with_all_is_refused_for_a_regular_user`, `test_id_filter_never_shows_a_regular_user_another_users_row`, `test_id_filter_refuses_an_id_that_is_not_a_uuid`, `test_id_filter_takes_100_ids_and_refuses_101`, `test_id_filter_narrows_with_the_other_filters`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`)
+- **RES-LIST-17.** A filter or sort changed before the saved preferences are read is
+  held, not sent, whether their read is still out or has failed, and is saved merged over
+  the stored values once a read succeeds; stored filters that arrive then apply from the
+  first page and under a fresh period anchor (RES-LIST-10; OPS-PREF-12, issue #2253). \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `stored filters that arrive late apply from the first page`, `a late read takes a fresh period anchor for a saved period`)
 
 **Out of scope.** The `/api/v1` facade forwards only `skip` and `limit` by decision
 (`integration.md`).
@@ -2136,15 +2142,22 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   unavailable`; a transport failure is 503. An error body that does not parse (not JSON,
   not UTF-8, nested deeper than the decoder's recursion limit, or holding `NaN`,
   `Infinity`, or a string or key with a lone surrogate, which no response can render
-  again) has no JSON detail: a 4xx keeps its status and answers `Cabling request
-  failed`, never the body's text, and a 5xx is `Cabling service is unavailable`. A 2xx whose body does not parse in the same sense is 503 `Cabling
+  again), or that nests deeper than `JSON_OBJECT_MAX_DEPTH` (63) levels, itself being
+  level 1, has no JSON detail: a 4xx keeps its status and answers `Cabling request
+  failed`, never the body's text, and a 5xx is `Cabling service is unavailable`. A 2xx
+  whose body does not parse in the same sense, or nests deeper than
+  `FORK_ANSWER_MAX_DEPTH` (65) levels, is 503 `Cabling
   service is unavailable`, except on save, where cabling most likely committed: 503
   `Cabling answered the save, but its answer could not be read; reload the fork to see
   whether the save was applied`, and the sweep's wiring heal (RES-FORK-13) stages the
-  version. A 2xx that parses to any other JSON value is relayed unchanged, and a 204 or
-  an empty 2xx relays as null (issue #1577). \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`_relay_cabling_fork_response`, `_relay_success_body`, `_cabling_detail`, `FORK_SAVE_ANSWER_UNREADABLE`, `CABLING_REQUEST_FAILED`) \
-  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`, `test_get_fork_cabling_5xx_with_structured_json_relays_detail`, `test_get_fork_cabling_5xx_with_non_json_body_keeps_generic_message`, `test_get_fork_cabling_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_a_cabling_5xx_without_a_json_body_is_503_cabling_service_is_unavailable`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_a_deep_cabling_error_body_is_relayed_like_any_body_that_does_not_parse`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`)
+  version. The depth is bounded because a relayed 2xx has no response model, so
+  FastAPI's encoder walks it in Python frames, and a value the decoder still reads can
+  be too deep for it (a 500 before issue #2033). The bound of a 2xx is 65, not the shared 63:
+  a fork and a version answer hold the canvas one level down, and cabling accepts and
+  answers a canvas of 64 levels (TOPO-SHAPE-2). Any other JSON value of a 2xx is
+  relayed unchanged, and a 204 or an empty 2xx relays as null (issue #1577). \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_relay_cabling_fork_response`, `_relay_success_body`, `_cabling_detail`, `FORK_ANSWER_MAX_DEPTH`, `FORK_SAVE_ANSWER_UNREADABLE`, `CABLING_REQUEST_FAILED`); `services/common/herd_common/upstream_body.py` (`read_relayed_body`) \
+  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`, `test_get_fork_cabling_5xx_with_structured_json_relays_detail`, `test_get_fork_cabling_5xx_with_non_json_body_keeps_generic_message`, `test_get_fork_cabling_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_a_cabling_5xx_without_a_json_body_is_503_cabling_service_is_unavailable`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_a_deep_cabling_error_body_is_relayed_like_any_body_that_does_not_parse`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`, `test_an_upstream_2xx_at_its_depth_bound_is_relayed_unchanged`, `test_an_upstream_2xx_past_its_depth_bound_is_503_with_fixed_wording`, `test_an_error_detail_is_relayed_at_the_bound_and_fixed_wording_past_it`); `services/common/tests/test_upstream_body.py` (`test_a_relayed_body_is_returned_at_its_bound_and_too_deep_one_level_past`); `tests/unit/test_fork_relay_depth.py` (`test_the_fork_relay_bound_is_the_canvas_bound_plus_its_envelope`)
 - **RES-FORK-11.** Every transition into `COMPLETED`, `CANCELLED`, or `FAILED` except
   the create-path flip failure and the elapsed-window failure asks cabling to archive the
   fork, three attempts, after the commit; failure is logged and never undoes the
@@ -2182,22 +2195,32 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`, `test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling`)
 - **RES-FORK-15.** When cabling's active-fork listing fails, the whole fork reconcile
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
-  or is not the declared shape included: an object whose `forks`, when present, is a
+  or is not the declared shape included: an object whose `forks` is a
   list of objects each with a UUID string `reservation_id` and an integer
   `latest_fork_version`, and whose `total`, when present, is a non-negative JSON integer
-  (not a boolean; issue #1977). A wrong field is refused before it is converted, so its
+  (not a boolean; issue #1977). A page with no `forks` key, on the first request or a
+  later one, is such a failure and not an empty page (issue #2021): cabling always sends
+  the key, and `"forks": []` is how an honest empty page reads. A wrong field is refused before it is converted, so its
   text never reaches the failure's log line (issue #1577). The listing is paged by 200
-  and ends on a short or empty page, or once the next `skip` reaches `total`; with no
-  `total` only the short page ends it. It asks for at most 200 pages (40,000 forks;
+  and ends on a short or empty page, or once the distinct forks read reach `total`; with
+  no `total` only the short page ends it. It asks for at most 200 pages (40,000 forks;
   `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th page is full and there is no
   `total` or it is above 40,000, the listing has failed (reason `list_unended`), so a cabling that
-  ignores `skip` or never ends the list costs 200 requests and the tick's reconcile is
-  skipped, never run on the forks read. A listing not finished within 60 seconds
+  never ends the list costs 200 requests and the tick's reconcile is
+  skipped, never run on the forks read. A `reservation_id` the walk has already read is a
+  failed listing too (reason `list_repeated`, issue #2021), so a cabling that ignores
+  `skip` and answers its first page again fails at the second request instead of
+  reaching `total` with the later forks never read. By decision a repeat fails here
+  rather than being dropped: cabling lists oldest first (`created_at`, then `id`), so a
+  fork whose create starts during the walk lands after the forks read and repeats none. One
+  honest repeat is left, a fork whose create began before, and committed after, creates
+  already listed; it costs that tick's reconcile, which the next tick runs, where a
+  wrong set would drive the archive and the heal. A listing not finished within 60 seconds
   (`ACTIVE_FORK_LISTING_DEADLINE_SECONDS`, equal to the default
   `EXPIRATION_INTERVAL_SECONDS`) is cancelled and has failed too (a
   `TimeoutError`), so the sweep's other steps wait on it no longer. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`, `ACTIVE_FORK_LISTING_DEADLINE_SECONDS`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`, `test_a_listing_that_does_not_end_within_the_bound_is_unusable`, `test_a_listing_that_ends_within_the_bound_is_returned_whole`, `test_a_total_of_the_wrong_type_is_refused_on_the_first_page`, `test_the_walk_takes_its_bound_from_the_shared_constant`); `services/reservations/tests/test_fork_listing_bound.py` (`test_an_endless_listing_skips_the_tick_reconcile_after_the_bound`, `test_a_listing_past_its_deadline_skips_the_tick_reconcile`, `test_a_listing_inside_its_deadline_is_read`, `test_the_sweep_tick_runs_its_next_step_after_an_endless_listing`, `test_the_listing_deadline_is_60_seconds`); `services/common/tests/test_upstream_body.py` (`test_the_page_bound_is_200_pages`, `test_the_walk_reads_the_bound_when_it_starts`)
+  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`, `test_a_listing_that_does_not_end_within_the_bound_is_unusable`, `test_a_listing_that_ends_within_the_bound_is_returned_whole`, `test_a_total_of_the_wrong_type_is_refused_on_the_first_page`, `test_the_walk_takes_its_bound_from_the_shared_constant`, `test_a_cabling_that_repeats_its_first_page_is_unusable`, `test_one_repeated_fork_on_a_short_last_page_is_unusable`, `test_an_honest_two_page_listing_is_returned_whole`, `test_a_page_without_a_forks_list_is_unusable_and_an_empty_one_ends_the_walk`); `services/reservations/tests/test_fork_listing_bound.py` (`test_a_page_without_the_forks_key_does_nothing_this_tick_and_the_next_tick_runs`, `test_a_listing_that_repeats_its_first_page_skips_the_tick_reconcile`, `test_an_endless_listing_skips_the_tick_reconcile_after_the_bound`, `test_a_listing_past_its_deadline_skips_the_tick_reconcile`, `test_a_listing_inside_its_deadline_is_read`, `test_the_sweep_tick_runs_its_next_step_after_an_endless_listing`, `test_the_listing_deadline_is_60_seconds`); `services/common/tests/test_upstream_body.py` (`test_the_page_bound_is_200_pages`, `test_the_walk_reads_the_bound_when_it_starts`)
 - **RES-FORK-16.** The removed-device prune stages cabling's `released` delta; a 404
   keeps the marker only while a fork can still appear (ACTIVE with a topology), a 409
   (archived) clears it, and a 5xx or transport error keeps it. So does a 2xx whose
@@ -2271,14 +2294,15 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-18.** Wiring status is readable in any status; wiring retry is refused with
   409 on `PENDING` and `PENDING_PROVISION`; execution's 4xx keeps its status and
   relays its unwrapped JSON detail, and its 5xx or absence is 503. A 4xx whose body
-  does not parse (in the sense below) keeps its status and answers `Execution request
-  failed`, never the body's text. A 2xx whose body does not parse (not JSON, not UTF-8, nested deeper
-  than the decoder's recursion limit, or holding `NaN`, `Infinity`, or a string or key
-  with a lone surrogate) is 503 `Execution service is unavailable`; a 2xx that parses
-  to any other JSON value is relayed unchanged, and a 204 or an empty 2xx relays as
-  null (issue #1577). \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_wiring_status`, `retry_reservation_wiring`, `_relay_execution_response`, `_relay_success_body`, `EXECUTION_REQUEST_FAILED`) \
-  Pinned by: `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_allowed_for_completed_reservation`, `test_retry_pre_provision_409_pinned_wording`, `test_retry_execution_frozen_409_passthrough`, `test_retry_execution_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`)
+  cannot be relayed (in the sense below) keeps its status and answers `Execution request
+  failed`, never the body's text. A 2xx whose body cannot be relayed (not JSON, not
+  UTF-8, nested deeper than `JSON_OBJECT_MAX_DEPTH`, 63 levels, itself being level 1,
+  or holding `NaN`, `Infinity`, or a string or key with a lone surrogate) is 503
+  `Execution service is unavailable`; any other JSON value of a 2xx is relayed
+  unchanged, and a 204 or an empty 2xx relays as null (issues #1577 and #2033).
+  Execution's own answers nest three levels. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_wiring_status`, `retry_reservation_wiring`, `_relay_execution_response`, `_relay_success_body`, `_cabling_detail`, `EXECUTION_REQUEST_FAILED`); `services/common/herd_common/upstream_body.py` (`read_relayed_body`) \
+  Pinned by: `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_allowed_for_completed_reservation`, `test_retry_pre_provision_409_pinned_wording`, `test_retry_execution_frozen_409_passthrough`, `test_retry_execution_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`, `test_an_upstream_2xx_at_its_depth_bound_is_relayed_unchanged`, `test_an_upstream_2xx_past_its_depth_bound_is_503_with_fixed_wording`, `test_an_error_detail_is_relayed_at_the_bound_and_fixed_wording_past_it`)
 - **RES-FORK-19.** The detail modal offers Edit topology (an `ACTIVE` reservation) and
   View as-built (an ended one) to the owner and to an admin or superadmin whoever owns
   the reservation, as the API serves them (RES-FORK-4, issue #2164), and only when the
@@ -3234,9 +3258,9 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
-| 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse (the latter is always the fixed wording) | RES-FORK-10 |
-| 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse | RES-FORK-10 |
-| 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse | RES-FORK-18 |
+| 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
+| 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
+| 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse or nests past 63 levels | RES-FORK-18 |
 | 503 | `Cabling fork-create returned <status>` | a lazy fork create was refused or failed | RES-FORK-5, RES-UPSTREAM-1 |
 | 503 | `Failed to contact cabling service: <class>` or the execution equivalent | the upstream of a fork or wiring route is unreachable | RES-FORK-10, RES-FORK-18, RES-UPSTREAM-1 |
 | 503 | `internal_api_token not configured; cannot reach cabling forks`, or `...; cannot reach execution` | a fork or wiring route while reservations has no internal token | RES-UPSTREAM-1 |
@@ -3270,11 +3294,11 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
-| Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-10) |
+| Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
 | Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read keeps the marker (RES-FORK-16) |
-| Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
-| Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-18) |
+| Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a repeated fork, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
+| Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 63 levels 503, any other 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
 | In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |
@@ -3359,7 +3383,7 @@ level only, by `services/execution/tests/test_health_poll_audit.py`
 (`test_poll_runs_are_audited_as_the_nil_user`, which counts every outbox row a poll
 stages) and `services/execution/tests/test_run_activity_events.py`
 (`test_a_run_stages_one_event_exactly_when_its_initiator_is_counted` for `health_poll`),
-and not at integration level: a new device can wait about
+and not at integration level: a new device that is not booked can wait about
 `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (300 s by default) for its first poll, longer
 than an integration test's bound.
 

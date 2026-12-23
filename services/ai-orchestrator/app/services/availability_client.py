@@ -16,6 +16,7 @@ import logging
 from datetime import datetime
 
 import httpx
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 
@@ -63,37 +64,37 @@ class AvailabilityWindowRefusedError(Exception):
         self.status_code = status_code
 
 
-def _unavailable(error_class: str, status_code: int | None = None) -> AvailabilityUnavailableError:
+def _unavailable(
+    error_class: str, status_code: int | None = None, reason: str | None = None
+) -> AvailabilityUnavailableError:
     logger.warning(
         "availability_unavailable",
-        extra={"error_class": error_class, "status_code": status_code},
+        extra={"error_class": error_class, "status_code": status_code, "reason": reason},
     )
     return AvailabilityUnavailableError(error_class, status_code)
 
 
-def _free_ids_from(payload: object, asked: list[str], status_code: int) -> set[str]:
-    """The asked ids the answer says are free, or raise when the answer is unusable.
+def _free_ids_from(resp: httpx.Response, asked: list[str]) -> set[str]:
+    """The asked ids the answer says are free, or UpstreamBodyUnusable.
 
     Usable means a JSON object whose `devices` is a list of objects, each with a
     string `device_id` and a boolean `free`, naming every asked id exactly once and
     no other. Anything else is no answer, never a partial one.
     """
-    if not isinstance(payload, dict):
-        raise _unavailable("UnusableBody", status_code)
-    devices = payload.get("devices")
+    devices = read_json_body(resp, expect=dict).get("devices")
     if not isinstance(devices, list):
-        raise _unavailable("UnusableBody", status_code)
+        raise UpstreamBodyUnusable(WRONG_FIELD)
     verdicts: dict[str, bool] = {}
     for entry in devices:
         if not isinstance(entry, dict):
-            raise _unavailable("UnusableBody", status_code)
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         device_id = entry.get("device_id")
         free = entry.get("free")
         if not isinstance(device_id, str) or not isinstance(free, bool) or device_id in verdicts:
-            raise _unavailable("UnusableBody", status_code)
+            raise UpstreamBodyUnusable(WRONG_FIELD)
         verdicts[device_id] = free
     if set(verdicts) != set(asked):
-        raise _unavailable("UnusableBody", status_code)
+        raise UpstreamBodyUnusable(WRONG_FIELD)
     return {device_id for device_id, free in verdicts.items() if free}
 
 
@@ -132,7 +133,6 @@ async def free_device_ids(
     if not 200 <= resp.status_code < 300:
         raise _unavailable("HTTPStatusError", resp.status_code)
     try:
-        payload = resp.json()
-    except ValueError as exc:
-        raise _unavailable(type(exc).__name__, resp.status_code) from exc
-    return _free_ids_from(payload, device_ids, resp.status_code)
+        return _free_ids_from(resp, device_ids)
+    except UpstreamBodyUnusable as exc:
+        raise _unavailable(type(exc).__name__, resp.status_code, exc.reason) from exc

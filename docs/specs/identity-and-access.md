@@ -2422,9 +2422,12 @@ page and the `/login/sso` page are in section 8.19.
   empties the TanStack query cache and resets the preferences store, through one
   subscription to the true-to-false edge of `isAuthenticated` beside the app's query
   client, so the next account to sign in in the tab never sees the previous account's
-  data. \
-  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`, `queryClient`) \
-  Pinned by: `frontend/src/test/sessionReset.test.tsx` (`deliberate logout`, `another tab's logout arriving as a storage event`, `a refused refresh`, `another tab clearing the whole storage`, `a switch to another account processed late (storage already holds bob's session)`)
+  data. The same subscription does so when the signed-in account changes while
+  `isAuthenticated` stays true (new tokens whose `sub` is another, issue #2253): the
+  preferences store is cleared and read again, and the query cache is cleared, the
+  queries in use being asked again. The open page then starts anew. \
+  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`, `queryClient`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`) \
+  Pinned by: `frontend/src/test/sessionReset.test.tsx` (`deliberate logout`, `another tab's logout arriving as a storage event`, `a refused refresh`, `another tab clearing the whole storage`, `a switch to another account processed late (storage already holds bob's session)`, `the preferences store is cleared, and a change not yet sent is dropped`, `the query cache is cleared: a query in use is asked again, one out is not accepted`, `new tokens of the same account clear neither`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`starts anew with the new account's stored filters`)
 - **IAM-UI-16.** When storage holds an access token whose `sub` differs from the one in
   memory (a token whose `sub` cannot be read counts as different), the tab does not
   adopt it directly: it first takes the signed-out state (no tokens, no user), so every

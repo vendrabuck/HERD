@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -1197,8 +1197,9 @@ filter pages through the device templates instead of stopping at the first 500
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`); `frontend/src/test/hooks/useCheckedFilter.test.ts` (`checks a value against a list that is %s`, `applies %j whatever state the list is in`, `stays failed with its reason while a failed list is read again, until it is read`, `reports each change of the applied value once, and no other change of the list`); `frontend/src/test/pages/savedFilterChecked.test.tsx` (`a %s change keeps the saved value in what is saved, and no later save drops it`, `a typed search keeps the saved value in what is saved`, `an explicit All erases the saved value for good`, `Clear filters is offered for the saved value alone, and erases it`, `while the list loads, holds the rows, shows no error, and saves nothing by itself`, `a failed list shows the rows unfiltered under the error, and Retry applies the saved filter`, `while a Retry runs, the error, its sentence, and the focus on its button stay, and the rows stay live`, `a return to the window that reads a failed list again never removes the error`, `while the list loads, rows fetched before are not shown under another filter`, `while the list loads, no row can be selected and no bulk action is offered`, `after a failure, another filter's rows are asked for at once, and until they come the old ones cannot be selected`, `while a changed filter's rows load, a status says so and a focused %s box keeps the focus`, `a background read of the same view dims nothing and keeps the selection`, `an empty previous view says it is loading, undimmed, not that nothing matches`, `when Retry applies the saved filter, the list goes back to its first page`, `with no saved value, a failed list shows the error without the saved-filter sentence`, `a value the loaded list lacks is not sent, and the next save drops it`); `tests/e2e/test_inventory_filters_playwright.py` (`test_a_saved_template_filter_outlives_a_failed_template_list`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
-  preferences finish loading is held until they arrive and then saved merged over the
-  loaded filter, so it never saves an empty search over the saved one (issue #985). \
+  preferences are read, whether their read is still out or has failed, is held until a
+  read succeeds and then saved merged over the stored filter, so it never saves an empty
+  search over the saved one (OPS-PREF-12; issues #985 and #2253). \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`a filter change made before the preferences load keeps the saved search (issue #985)`, `a saved search that loads after mount applies at once and survives a filter change`, `typing after the load still debounces, then applies and persists the typed value`, `debounces user input into the query and persists it as a saved filter`)
 - **INV-LIST-10.** Clear filters resets the search and every filter, the request, and
@@ -1566,9 +1567,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
   name. A failure on any page answers the 503 of INV-GRP-11. The list ends at a page
-  shorter than 500, or once the groups read reach auth's `total` when that is a
+  shorter than 500, or once the distinct groups read reach auth's `total` when that is a
   non-negative JSON integer (not a boolean); any other `total` is ignored, so a
-  boolean or a negative number never ends the walk early (issue #1977). It asks for at
+  boolean or a negative number never ends the walk early (issue #1977). A group id the
+  walk has already read makes the page an unusable body (INV-GRP-11's 503, reason
+  `list_repeated`; issue #2021), so an auth that ignores `skip` and answers its first
+  page again never leaves a group of a later page unnamed. By decision a repeat fails
+  here rather than being dropped: auth lists oldest first (`created_at`, then `id`), so a
+  group whose create starts during the walk lands after the groups read and repeats
+  none; the one honest repeat left, a group whose create began before, and committed
+  after, creates already listed, costs that request its 503. It asks for at
   most 200 pages (100,000 groups; `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th
   page leaves a wanted user group unnamed, is full, and does not bring the groups read
   to such a `total`, it answers 503 `auth service group list did not end within 200
@@ -1583,7 +1591,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   `auth service did not answer the group list within 20 seconds when fetching group
   names`, never the names read so far. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `AUTH_GROUP_PAGE_SIZE`, `GROUP_NAME_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`, `test_an_auth_that_repeats_its_first_page_is_503_never_an_unnamed_group`, `test_one_group_repeated_on_the_last_page_is_503`, `test_an_honest_two_page_group_list_names_a_group_on_each_page`, `test_device_groups_route_answers_503_when_auth_repeats_its_first_page`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
@@ -2699,10 +2707,12 @@ user is acting.
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`, `test_every_device_read_answers_the_stored_template_and_driver_fields`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-INT-3.** `POST /internal/devices/batch` answers only `id`, `name`,
-  `connection_type` (null without a driver), and `status`, for at most 500 ids,
-  collapsing repeats and leaving out unknown ids. \
+  `connection_type` (null without a driver), `status`, and
+  `resolved_poll_interval_seconds` (INV-POLL-3; null for a device with no poll interval,
+  and in every entry), for at most 500 ids, collapsing repeats and leaving out unknown
+  ids. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`, `InternalDeviceBatchEntry`) \
-  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`)
+  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`); `services/inventory/tests/test_poll_interval.py` (`test_every_route_names_the_same_interval_for_a_device`)
 - **INV-INT-4.** An empty id list answers `[]` without a query. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`) \
   Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_empty_ids_returns_empty_list_no_query`)
@@ -2734,9 +2744,14 @@ the poller cannot honor.
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`) \
   Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`); `tests/unit/test_poll_floor_parity.py` (`test_executions_registry_floor_matches_inventorys_floor`)
 - **INV-POLL-3.** A device's resolved interval is its own value, else its template's,
-  else none; the health-config route lists only devices with a resolved interval. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`) \
-  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`)
+  else none; the health-config route lists only devices with a resolved interval. One
+  function resolves it for that route, the device reads, and the internal batch read
+  (INV-INT-3), so all name the same value for a device (issue #2216). They name a stored
+  value as it is: one below the floor, 0 included, which only a direct database change
+  can leave, is named and not replaced by the template's, and execution does not poll at
+  it (OPS-POLL-2). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`resolve_poll_interval`, `resolved_poll_interval`); `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`, `get_devices_batch_internal`) \
+  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`, `test_every_route_names_the_same_interval_for_a_device`)
 - **INV-POLL-4.** The template editor refuses a poll interval below 30 or not a whole
   number before it saves, and treats a blank value as null. \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`handleSave`) \

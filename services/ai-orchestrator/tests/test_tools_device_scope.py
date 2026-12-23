@@ -42,6 +42,10 @@ def _is_reservation_read(request: httpx.Request) -> bool:
     return request.method == "GET" and str(request.url) == RESERVATION_URL
 
 
+def _reservation(**fields) -> dict:
+    return {"id": str(RESERVATION_ID), **fields}
+
+
 class _Recorder:
     """MockTransport handler: answers the reservation read with `reservation`
     and every other request with a 599 the tests never expect to reach."""
@@ -49,9 +53,7 @@ class _Recorder:
     def __init__(self, reservation=None, *, status=200, raise_exc=None):
         self.requests: list[httpx.Request] = []
         self._reservation = (
-            {"id": str(RESERVATION_ID), "device_ids": [str(IN_A), str(IN_B)]}
-            if reservation is None
-            else reservation
+            _reservation(device_ids=[str(IN_A), str(IN_B)]) if reservation is None else reservation
         )
         self._status = status
         self._raise = raise_exc
@@ -219,8 +221,8 @@ async def test_the_device_list_is_read_with_the_callers_jwt_once_per_turn():
         (_Recorder(status=500, reservation={"detail": "boom"}), "500"),
         (_Recorder(raise_exc=httpx.ConnectError("refused")), "transport error"),
         (_Recorder(reservation={"id": str(RESERVATION_ID)}), "no device_ids key"),
-        (_Recorder(reservation={"device_ids": "not-a-list"}), "device_ids not a list"),
-        (_Recorder(reservation={"device_ids": ["not-a-uuid"]}), "malformed id"),
+        (_Recorder(reservation=_reservation(device_ids="not-a-list")), "device_ids not a list"),
+        (_Recorder(reservation=_reservation(device_ids=["not-a-uuid"])), "malformed id"),
         (_Recorder(reservation=[str(IN_A)]), "body not an object"),
         (_Recorder(reservation="<html>not json</html>"), "body not JSON"),
     ],
@@ -239,7 +241,7 @@ async def test_a_failed_device_list_read_is_retried_on_the_next_call():
     answers = iter(
         [
             httpx.Response(503, json={"detail": "busy"}),
-            httpx.Response(200, json={"device_ids": [str(IN_A)]}),
+            httpx.Response(200, json=_reservation(device_ids=[str(IN_A)])),
         ]
     )
     downstream: list[httpx.Request] = []

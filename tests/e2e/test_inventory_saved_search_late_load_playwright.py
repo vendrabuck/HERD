@@ -1,4 +1,5 @@
-"""Inventory saved search that loads after mount (issues #982 and #985), in a real browser.
+"""Inventory saved filters that load after mount (issues #982 and #985) or do not load
+(issue #2253), in a real browser.
 
 On a full load of /inventory the page renders before the user's preferences
 arrive. A saved search that then arrives must apply to the list at once, and a
@@ -6,13 +7,13 @@ filter changed immediately afterwards must persist WITH that search. Before the
 fix the loaded search went through the 300 ms search debounce, so a Status
 change inside that window saved an empty search over the saved one.
 
-The test holds the preferences GET until the page has rendered its first,
+The first test holds the preferences GET until the page has rendered its first,
 unfiltered list, releases it, waits (polling every animation frame) for the
-saved search to reach the search box, and changes Status at once. It then
+saved search to reach the search box, and changes Status at once. Every test
 asserts on the server-side preference via an API read-back, not only on the UI.
 
 The admin's `saved_filters.inventory` preference is per-user server state shared
-with every other session on the same account, so the test reads the baseline
+with every other session on the same account, so each test reads the baseline
 first, waits for the debounced preference PATCH carrying its final choice, and
 restores the baseline in a finally block with a read-back. No devices are
 created: the saved search is a per-run token that matches nothing.
@@ -219,6 +220,95 @@ def test_filter_change_while_preferences_load_is_held_keeps_saved_search(pw_page
         assert _read_inventory_pref(pw_page) == {"search": saved_search, "status": "MAINTENANCE"}
         expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(saved_search)
         expect(status_select).to_have_value("MAINTENANCE")
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": baseline}},
+            allow_errors=True,
+        )
+        restored = _read_inventory_pref(pw_page)
+        if restored != baseline:
+            pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+def test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters(pw_page):
+    """Issue #2253: the read of the preferences fails, then the Status filter is changed.
+
+    The page says the settings could not be loaded and works with its defaults. The
+    change must not replace the saved filters on the server; once Retry reads them, it
+    is saved together with every saved field, and a reload shows both. The list of
+    every preference PATCH the page sent, compared at the end, is what proves that
+    none left before the read succeeded.
+    """
+    pw_login(pw_page)
+    saved = {"search": f"e2e-2253-{uuid.uuid4().hex[:10]}", "topology_type": "CLOUD"}
+    both = {**saved, "status": "MAINTENANCE"}
+    baseline = _read_inventory_pref(pw_page)
+    preferences = {"down": True}
+    patches: list = []
+
+    def misdirect_prefs_get(route):
+        # A path user-profile does not have: its own 404 is the failed read. A write
+        # is never touched, so one the page should not send would reach the server.
+        if route.request.method == "GET" and preferences["down"]:
+            route.continue_(url=f"{HOST_BASE_URL}/api/user-profile/no-such-route-2253")
+        else:
+            route.continue_()
+
+    try:
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": saved}},
+        )
+        assert _read_inventory_pref(pw_page) == saved
+
+        pw_page.on("request", lambda r: patches.append(r) if _is_prefs_patch(r) else None)
+        pw_page.route(PREFS_GLOB, misdirect_prefs_get)
+        pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        notice = pw_page.get_by_role("alert").filter(
+            has_text="Could not load your saved list settings."
+        )
+        expect(notice).to_contain_text("Not Found")
+        expect(notice).to_contain_text(
+            "Changes you make now are kept for this visit and saved once your settings load."
+        )
+        search = pw_page.get_by_placeholder("Search devices by name...")
+        status_select = pw_page.get_by_label("Status", exact=True)
+        topology_select = pw_page.get_by_label("Topology", exact=True)
+        expect(search).to_have_value("")
+
+        # The page works meanwhile: the change filters the list at once.
+        with pw_page.expect_response(
+            lambda r: (
+                _is_page_list_request(r.request)
+                and parse_qs(urlparse(r.url).query).get("status") == ["MAINTENANCE"]
+            )
+        ):
+            status_select.select_option("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == saved
+
+        preferences["down"] = False
+        with pw_page.expect_response(lambda r: pw_prefs_patch_carries(r, "inventory", both)):
+            notice.get_by_role("button", name="Retry loading your saved list settings").click()
+        expect(notice).to_have_count(0)
+        expect(search).to_have_value(saved["search"])
+        expect(topology_select).to_have_value("CLOUD")
+        expect(status_select).to_have_value("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == both
+
+        pw_page.reload()
+        expect(search).to_have_value(saved["search"])
+        expect(topology_select).to_have_value("CLOUD")
+        expect(status_select).to_have_value("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == both
+        sent = [json.loads(r.post_data or "{}")["saved_filters"].get("inventory") for r in patches]
+        assert sent == [both]
     finally:
         # The restore below must be the last preference write: refuse the page's own.
         pw_refuse_preference_writes(pw_page)

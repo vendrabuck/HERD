@@ -119,8 +119,10 @@ All reservation endpoints are under `/api/v1` and take the access JWT as a beare
 token. The facade forwards your JWT to the reservations service, so RBAC,
 device-group visibility, and ACL grants are enforced downstream exactly as for an
 interactive user. Upstream status codes are propagated unchanged (for example a
-`403`, `404`, `409`, or `422` from reservations reaches you as the same status),
-and an unreachable reservations service, or a success answer from it that the facade
+`403`, `404`, `409`, or `422` from reservations reaches you as the same status). When
+the body of such an error is not JSON, the status is still unchanged and `detail` is the
+fixed text `Upstream error`; before issue #2033 it was that body's own text.
+An unreachable reservations service, or a success answer from it that the facade
 cannot read, surfaces as `503` `Reservations service unavailable`. A create answered
 `503` may still have booked the reservation (the facade timed out waiting, or could not
 read reservations' answer): list your reservations before you retry. A retry for an
