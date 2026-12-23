@@ -2398,7 +2398,7 @@ async def test_pathfind_batch_fails_closed_when_cabling_cannot_answer(
 
 
 async def test_a_failed_pathfind_request_is_logged_by_class(monkeypatch, caplog):
-    """The exception's own text can name the internal address, so it is not logged."""
+    """AI-RESOLVE-6: a transport error is logged by its class name only."""
     from app.services import cabling_client
 
     def handler(request: httpx.Request) -> httpx.Response:

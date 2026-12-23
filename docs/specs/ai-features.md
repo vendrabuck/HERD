@@ -2035,8 +2035,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`get_active_tool_definitions`, `dispatch`, `WRITE_TOOL_NAMES`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_get_active_tool_definitions_flag_off_omits_write_tools`, `test_get_active_tool_definitions_flag_on_includes_write_tools`, `test_propose_config_change_blocked_when_flag_off`, `test_schedule_config_apply_blocked_when_flag_off`, `test_read_only_tool_dispatches_when_flag_off`)
 - **AI-WRITE-2.** `propose_config_change` refuses a payload containing any of the
-  template's password field keys at any depth (keys are compared without regard to case,
-  as AI-TOOL-4 compares them), and refuses, with no write request, when it
+  template's password field keys at any depth (keys are compared with `any_case_match`;
+  a key that matches is refused also when the template defines it as a field of another
+  type), and refuses, with no write request, when it
   cannot read the template it checks the fields against (AI-TOOL-4 says when, an answer whose
   `sections` is missing, null, empty, or malformed among them; the device's answer must name
   the template) with `could not load device template; refusing to write`, or when the
