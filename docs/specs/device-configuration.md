@@ -934,7 +934,10 @@ both services.
   `patternProperties`, `properties`, or `dependencies`; the items of such a list count
   as values. A `true`, `false`, or list inside data counts as a value only, whatever
   its key is named, also where a `$ref` makes that data a schema for the judgment,
-  whose steps and errors CFG-SCHEMA-15 holds) and at
+  whose steps and errors CFG-SCHEMA-15 holds. The count is of the schema as published,
+  before the cleaning, which can delete a counted member, such as one named `$id` in a
+  map a `$ref` lands on, and moves none, so it can be higher than what the check then
+  reads, never lower) and at
   most 2,000 JSON values in all, data inside
   `enum`, `const`, `default`, and `examples` included (`PUBLISHED_SCHEMA_MAX_VALUES`);
   every array in it, data included, holds at most 256 items

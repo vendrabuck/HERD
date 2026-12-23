@@ -342,7 +342,9 @@ def _structural_problem(schema: Any) -> str | None:
     `_CHECKED_SUBSCHEMA_MAP_KEYWORDS` object (a member of `dependencies` is also read
     as an array of strings). Such a list is also an array, its items counted as
     values. A `true`, `false`, or list inside data counts as a value only, whatever
-    its key. Every array,
+    its key. The count is of the schema as published, before the cleaning, which can
+    delete a counted member (one named `$id` in a map a `$ref` lands on) and moves
+    none, so it can be higher than what the check then reads, never lower. Every array,
     data included, is held to
     PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS by its length before its items are counted,
     except the value of an `enum` keyword of a schema the library can enter by its

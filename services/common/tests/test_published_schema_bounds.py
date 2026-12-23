@@ -644,7 +644,12 @@ def _generated(draw: random.Random, depth: int) -> Any:
 
 def test_the_count_equals_a_plain_recursion_over_generated_schemas():
     """2,000 generated schemas, seeds 0 to 1999, one each: the walk's count is the plain
-    recursion's, on both sides of the bound."""
+    recursion's, on both sides of the bound. The generator draws its keywords from the
+    module's tables, so a keyword missing from a table is not seen here: the tables are
+    pinned independently in `test_published_schema_budget.py`, by
+    `test_the_places_the_check_reads_are_the_meta_schemas_own` (every table) and
+    `test_the_subschema_keywords_are_the_ones_referencing_walks` (all but
+    `dependencies`)."""
     added = data_only = 0
     for seed in range(2000):
         draw = random.Random(seed)

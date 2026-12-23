@@ -1604,7 +1604,13 @@ What a published schema may be (CFG-SCHEMA-16). A schema past any of these bound
 not stored when your driver is loaded (one WARNING naming the driver and the bound),
 the package validation report leaves it out of its schema section with the bound's
 text as the error, and a schema past one is never used to judge a config: the
-registry judges instead.
+registry judges instead. A load reads the schema of an archive once: a refusal is kept
+with the cached driver for as long as its SHA256 stays the same, across restarts and,
+unless a release says otherwise, HERD upgrades. When a later HERD release accepts a
+schema this one refused, replace the driver's file with an archive whose SHA256 differs
+(`PUT /api/inventory/drivers/{id}/file`; the same files packed again are enough if the
+SHA256 changed, the same archive sent again is not), and the driver's next load reads
+its schema again.
 
 | Bound | Limit |
 |---|---|
