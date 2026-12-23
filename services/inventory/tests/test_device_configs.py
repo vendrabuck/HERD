@@ -1,6 +1,7 @@
 """Tests for /devices/{id}/config-versions router (roadmap item #9 iter 1)."""
 
 import io
+import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -2032,6 +2033,47 @@ async def test_create_with_an_unjudgeable_published_schema_is_judged_by_the_regi
     assert _UNJUDGEABLE_MARKER not in _log_text(caplog.records)
     versions = await client.get(f"/devices/{device_id}/config-versions")
     assert versions.json()["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_create_is_judged_by_a_schema_at_the_object_bound_with_keyword_named_data(
+    answering_client, monkeypatch, caplog
+):
+    """CFG-SCHEMA-16 through the write: a published schema of exactly 200 objects whose
+    `default` holds booleans and lists under keys named after subschema keywords is the
+    schema that judges. `bogus`, which the registry refuses, is taken, and `vlan`, which
+    the registry takes, is refused by the schema's own rule, with no fallback WARNING."""
+    data = {"not": True, "allOf": [True, False], "properties": {"a": True, "b": []}}
+    schema = {
+        "type": "object",
+        "properties": {"bogus": {"type": "integer"}, "vlan": {"type": "string", "default": data}},
+        "x-objects": [{} for _ in range(194)],
+    }
+    assert json.dumps(schema).count("{") == 200
+    client = answering_client
+    device_id = await _create_device(client)
+    name = (await client.get(f"/devices/{device_id}")).json()["name"]
+    asked = _execution_publishes(monkeypatch, schema)
+
+    with caplog.at_level("WARNING"):
+        taken = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"bogus": 1}}
+        )
+        refused = await client.post(
+            f"/devices/{device_id}/config-versions", json={"config": {"vlan": 10}}
+        )
+
+    assert asked, "the published schema was never read"
+    assert taken.status_code == 201, taken.text
+    assert (refused.status_code, refused.json()) == (
+        422,
+        {
+            "detail": f"device '{name}': config failed schema validation at vlan: "
+            "must be of type string"
+        },
+    )
+    assert _fallback_texts(caplog.records, name) == []
+    assert "past a published schema's bounds" not in _log_text(caplog.records)
 
 
 @pytest.mark.asyncio

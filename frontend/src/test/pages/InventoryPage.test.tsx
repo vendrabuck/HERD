@@ -111,7 +111,13 @@ function setAuthRole(role: string | null) {
 
 beforeEach(() => {
   setAuthRole("admin");
-  server.use(defaultDeviceNamesHandler());
+  server.use(
+    defaultDeviceNamesHandler(),
+    // An unserved template list is a failed one, which the Template filter reports (#2226).
+    http.get("/api/inventory/templates", () =>
+      HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 }),
+    ),
+  );
   patchPreferencesMock.mockReset();
   patchPreferencesMock.mockResolvedValue({
     user_id: "u",

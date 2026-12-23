@@ -65,10 +65,10 @@ async def test_every_kind_of_commit_node_and_edge_has_the_shape():
     inventory = config_module.settings.inventory_service_url.rstrip("/")
     with respx.mock(assert_all_called=True) as mock:
         mock.get(f"{inventory}/devices/{DEVICE_A}/ports").respond(
-            200, json=[{"id": "p-1", "name": "eth1"}]
+            200, json=[{"id": "00000000-0000-4000-8000-000000000001", "name": "eth1"}]
         )
         mock.get(f"{inventory}/devices/{DEVICE_B}/ports").respond(
-            200, json=[{"id": "p-2", "name": "eth2"}]
+            200, json=[{"id": "00000000-0000-4000-8000-000000000002", "name": "eth2"}]
         )
         async with httpx.AsyncClient() as client:
             canvas = await _build_canvas_data(client, {"Authorization": "Bearer t"}, req)
