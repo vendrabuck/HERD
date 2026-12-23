@@ -40,7 +40,12 @@ import uuid
 import httpx
 from herd_common.connection_types import connection_type_is_switch
 from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    UpstreamBodyUnusable,
+    is_page_total,
+    list_walk_pages,
+    read_json_body,
+)
 
 from app.config import settings
 from app.services.upstream_failure import UpstreamUnavailable, answered, unreachable
@@ -74,12 +79,15 @@ def _uuid(value: object) -> uuid.UUID | None:
         return None
 
 
-def _page_far_ends(resp: httpx.Response, device_id: uuid.UUID) -> tuple[list[uuid.UUID], int, int]:
-    """The far ends of one page of cables, the page's length, and the total.
+def _page_far_ends(
+    resp: httpx.Response, device_id: uuid.UUID
+) -> tuple[list[uuid.UUID], list[uuid.UUID], int]:
+    """The far ends of one page of cables, the ids of the page's cables, and the total.
 
-    The body must be an object with an `items` list of objects, each with UUID
-    `device_a_id` and `device_b_id`, and an integer `total`. A cable with the device on
-    both ends (a loopback) has no far end of another device and adds nothing.
+    The body must be an object with an `items` list of objects, each with UUID `id`,
+    `device_a_id`, and `device_b_id`, and a `total` that is a non-negative JSON integer
+    (`is_page_total`). A cable with the device on both ends (a loopback) has no far end
+    of another device and adds nothing.
     """
     try:
         data = read_json_body(resp, expect=dict)
@@ -87,28 +95,40 @@ def _page_far_ends(resp: httpx.Response, device_id: uuid.UUID) -> tuple[list[uui
         raise _unusable(CONNECTIONS_CALL) from None
     items = data.get("items")
     total = data.get("total")
-    if not isinstance(items, list) or not isinstance(total, int) or isinstance(total, bool):
+    if not isinstance(items, list) or not is_page_total(total):
         raise _unusable(CONNECTIONS_CALL)
     far: list[uuid.UUID] = []
+    cables: list[uuid.UUID] = []
     for item in items:
         if not isinstance(item, dict):
             raise _unusable(CONNECTIONS_CALL)
+        cable = _uuid(item.get("id"))
         a = _uuid(item.get("device_a_id"))
         b = _uuid(item.get("device_b_id"))
-        if a is None or b is None:
+        if cable is None or a is None or b is None:
             raise _unusable(CONNECTIONS_CALL)
+        cables.append(cable)
         if a == device_id and b != device_id:
             far.append(b)
         elif b == device_id and a != device_id:
             far.append(a)
-    return far, len(items), total
+    return far, cables, total
 
 
 async def _far_ends(device_id: uuid.UUID, authorization: str) -> list[uuid.UUID]:
-    """Every far end of the device's cables the caller's own connections read shows."""
+    """Every far end of the device's cables the caller's own connections read shows.
+
+    The walk ends on a page shorter than `CONNECTIONS_PAGE_SIZE`, or once the distinct
+    cables read reach `total` (issue #2021). Cabling lists newest first (`created_at`
+    descending, then `id`), so a cable created during the walk makes an honest later
+    page repeat one: a repeated cable is not counted again and the walk goes on. A
+    listing not ended within `LIST_WALK_MAX_PAGES` pages, as from a cabling that
+    answers its first page again for every `skip`, is an answer that cannot be used.
+    """
     far: dict[uuid.UUID, None] = {}
+    seen: set[uuid.UUID] = set()
     skip = 0
-    while True:
+    for _page in list_walk_pages():
         try:
             resp = await call_service(
                 settings.cabling_service_url,
@@ -126,13 +146,13 @@ async def _far_ends(device_id: uuid.UUID, authorization: str) -> list[uuid.UUID]
             raise unreachable("cabling", exc) from exc
         if resp.status_code != 200:
             raise answered(CONNECTIONS_CALL, resp.status_code)
-        page, length, total = _page_far_ends(resp, device_id)
+        page, cables, total = _page_far_ends(resp, device_id)
         far.update(dict.fromkeys(page))
-        skip += length
-        # An empty page ends the walk too, so a total that never comes true cannot
-        # hold it in a loop.
-        if length == 0 or skip >= total:
+        seen.update(cables)
+        skip += CONNECTIONS_PAGE_SIZE
+        if len(cables) < CONNECTIONS_PAGE_SIZE or len(seen) >= total:
             return list(far)
+    raise _unusable(CONNECTIONS_CALL)
 
 
 def _switch_names_from_body(resp: httpx.Response) -> dict[uuid.UUID, str]:

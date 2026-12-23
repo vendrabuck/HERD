@@ -39,11 +39,11 @@ class _StopLoop(BaseException):
     """Raised by the patched sleep to end `expiration_loop` after one tick."""
 
 
-def _full_page() -> dict:
+def _full_page(skip: int = 0) -> dict:
     return {
         "forks": [
             {"reservation_id": f"00000000-0000-0000-0000-{i:012d}", "latest_fork_version": 1}
-            for i in range(LIMIT)
+            for i in range(skip, skip + LIMIT)
         ]
     }
 
@@ -67,16 +67,15 @@ def network(monkeypatch):
 
 
 def _endless_cabling(network) -> list[httpx.Request]:
-    """A cabling that ignores `skip` and answers the same full page with no `total`
+    """A cabling that answers a full page of forks not listed before, with no `total`,
     forever; request BOUND + 1 raises _PeerHardStop."""
     seen: list[httpx.Request] = []
-    body = _full_page()
 
     def page(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         if len(seen) > BOUND:
             raise _PeerHardStop(f"request {len(seen)} for the active forks")
-        return httpx.Response(200, json=body)
+        return httpx.Response(200, json=_full_page(int(request.url.params["skip"])))
 
     network.get(url__startswith=f"{CAB}/internal/forks").mock(side_effect=page)
     return seen
@@ -200,3 +199,24 @@ async def test_the_sweep_tick_runs_its_next_step_after_an_endless_listing(networ
 def test_the_listing_deadline_is_60_seconds():
     """RES-FORK-15 states the deadline: 60 seconds, the default tick interval."""
     assert expiration.ACTIVE_FORK_LISTING_DEADLINE_SECONDS == 60.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_a_listing_that_repeats_its_first_page_skips_the_tick_reconcile(network, caplog):
+    """RES-FORK-15 (issue #2021): a cabling that answers its first page for every `skip`
+    with a `total` of two pages. The tick logs `fork_reconcile_fetch_failed` for the
+    `list_repeated` refusal after two requests and archives, heals, and creates nothing;
+    it used to run all three against the first page's forks as the whole ACTIVE set."""
+    listing = network.get(url__startswith=f"{CAB}/internal/forks").mock(
+        return_value=httpx.Response(200, json={**_full_page(), "total": 2 * LIMIT})
+    )
+    writes = network.route(method="POST").mock(return_value=httpx.Response(200, json={}))
+    caplog.set_level(logging.ERROR, logger="app.tasks.expiration")
+
+    await _run_fork_archive_reconcile()
+
+    assert listing.call_count == 2
+    assert writes.call_count == 0
+    [failure] = _fetch_failures(caplog)
+    assert failure.exc_info[1].reason == "list_repeated"

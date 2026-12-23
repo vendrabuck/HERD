@@ -26,6 +26,7 @@ from fastapi import HTTPException
 from herd_common import upstream_body
 from herd_common.internal_client import ForwardedAuth, call_service
 from herd_common.upstream_body import (
+    LIST_REPEATED,
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
@@ -133,6 +134,13 @@ async def fetch_user_group_names(
     page: the groups not read cannot be told apart from groups auth no longer
     lists, so a null name there would be a wrong answer, not a known one.
 
+    A group id the walk has already read answers 503 as an unusable body (issue #2021):
+    an auth that answers its first page again would otherwise reach `total` with the
+    later groups never read. Auth lists oldest first (`created_at`, then `id`), so a
+    group created during the walk lands after the rows read and repeats none; the one
+    honest repeat left, a group whose create began before, and committed after, creates
+    already listed, is this 503 too, and the next request reads the list whole.
+
     The whole walk has `GROUP_NAME_WALK_DEADLINE_SECONDS` (issue #2016): a walk not
     finished by then is cancelled and answers 503 the same way, never the names read
     so far.
@@ -171,6 +179,7 @@ async def _walk_group_names(
     # caller, so paging at auth's maximum page size is the narrowest read.
     wanted = set(user_group_ids)
     name_map: dict[uuid.UUID, str] = {}
+    seen: set[uuid.UUID] = set()
     skip = 0
     for _page in list_walk_pages():
         try:
@@ -202,6 +211,9 @@ async def _walk_group_names(
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             for g in groups:
                 gid = _group_id(g)
+                if gid in seen:
+                    raise UpstreamBodyUnusable(LIST_REPEATED)
+                seen.add(gid)
                 if gid in wanted:
                     if not isinstance(g.get("name"), str):
                         raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -219,7 +231,7 @@ async def _walk_group_names(
             len(name_map) == len(wanted)
             or not isinstance(data, dict)
             or len(groups) < AUTH_GROUP_PAGE_SIZE
-            or (is_page_total(total) and skip >= total)
+            or (is_page_total(total) and len(seen) >= total)
         ):
             return name_map
     # The bound in force, read from herd_common (the one place it is set) when it

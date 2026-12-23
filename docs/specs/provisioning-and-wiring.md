@@ -3292,7 +3292,8 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
 
 - **WIRE-LAG-1.** After every retry tick, healthy or not, the retry loop runs one sweep
   (so only where `WIRING_RETRY_ENABLED` is true, WIRE-RETRY-18). The sweep walks
-  cabling's active-fork listing to its end, 1,000 forks a request and at most
+  cabling's active-fork listing to its end (a short page, or a `total` reached by the
+  distinct reservations read), 1,000 forks a request and at most
   `LIST_WALK_MAX_PAGES` pages, and reads `reservation_wiring_state` for the listed
   reservations, 1,000 a statement. A reservation's lag is due exactly when its wiring is
   not frozen, its `last_applied_fork_version` is missing (no row, or a row with no
@@ -3301,10 +3302,12 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
   delays of deliveries 1 to `NATS_MAX_DELIVER` - 1 plus `NATS_MAX_DELIVER` times
   `NATS_ACK_WAIT_SECONDS`: 231 seconds at the defaults. An entry with no
   `latest_saved_at` (null, or a cabling older than #2107 that sends no such key) is
-  never due. So a lab with no lag costs one listing request per 1,000 live forks and one
+  never due. A listing that repeats a reservation already read gives no answer, as one
+  the page bound cuts, and the sweep does nothing that tick (issue #2021, for the reason
+  RES-FORK-15 gives in `reservations.md`). So a lab with no lag costs one listing request per 1,000 live forks and one
   state read per 1,000 of them each tick, and nothing more. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_loop`); `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`, `fetch_live_forks`, `read_applied_states`, `lag_due`, `redelivery_window_seconds`, `ACTIVE_FORKS_PAGE`, `STATE_READ_CHUNK`) \
-  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_the_window_is_the_consumers_redelivery_delays_plus_five_ack_waits`, `test_the_lag_decision`, `test_a_fork_whose_stored_time_is_unknown_is_never_due`, `test_a_lag_inside_the_window_is_left_to_the_consumer_and_reconciled_after_it`, `test_applied_frozen_and_untimed_reservations_are_never_reconciled`, `test_many_live_reservations_with_no_lag_cost_one_listing_and_one_state_read_per_1000`); `services/execution/tests/test_wiring_retry_service.py` (`test_loop_runs_the_lag_sweep_after_every_tick_and_its_failure_changes_no_backoff`, `test_loop_ends_on_a_cancellation_raised_inside_the_lag_sweep`)
+  Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_the_window_is_the_consumers_redelivery_delays_plus_five_ack_waits`, `test_the_lag_decision`, `test_a_fork_whose_stored_time_is_unknown_is_never_due`, `test_a_lag_inside_the_window_is_left_to_the_consumer_and_reconciled_after_it`, `test_applied_frozen_and_untimed_reservations_are_never_reconciled`, `test_many_live_reservations_with_no_lag_cost_one_listing_and_one_state_read_per_1000`, `test_the_walk_stops_at_the_total_when_it_is_a_multiple_of_the_page`, `test_a_listing_that_repeats_its_first_page_is_no_answer`); `services/execution/tests/test_wiring_retry_service.py` (`test_loop_runs_the_lag_sweep_after_every_tick_and_its_failure_changes_no_backoff`, `test_loop_ends_on_a_cancellation_raised_inside_the_lag_sweep`)
 - **WIRE-LAG-2.** A due reservation is reconciled by the consumer's own path, never a
   second version of it (`reconcile_lagging_wiring`): holding the reservation's pass slot
   (WIRE-LAG-4), the corroboration gate of WIRE-GATE-1 for a

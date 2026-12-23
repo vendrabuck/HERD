@@ -272,6 +272,11 @@ def _ignores_skip(page: int, skip: int) -> list[tuple[UUID, int]]:
     return _rows(0)
 
 
+def _never_ends(page: int, skip: int) -> list[tuple[UUID, int]]:
+    """A full page of forks not listed before, on every request."""
+    return _rows(page)
+
+
 def _honest(full_pages: int, last: int = 0):
     """A cabling holding `full_pages` full pages and then `last` rows, served by skip."""
 
@@ -285,8 +290,8 @@ def _honest(full_pages: int, last: int = 0):
 
 
 UNENDED_PEERS = {
-    "ignores-skip-no-total": (_ignores_skip, _ABSENT),
-    "ignores-skip-huge-total": (_ignores_skip, 10**9),
+    "never-ends-no-total": (_never_ends, _ABSENT),
+    "never-ends-huge-total": (_never_ends, 10**9),
     "honest-pages-total-past-the-bound": (_honest(BOUND + 5), BOUND * LIMIT + 1),
     "honest-pages-no-total-past-the-bound": (_honest(BOUND + 5), _ABSENT),
     "one-page-over-the-bound": (_honest(BOUND, 1), BOUND * LIMIT + 1),
@@ -298,7 +303,7 @@ UNENDED_PEERS = {
 @pytest.mark.parametrize(("page_rows", "total"), UNENDED_PEERS.values(), ids=UNENDED_PEERS.keys())
 async def test_a_listing_that_does_not_end_within_the_bound_is_unusable(page_rows, total):
     """RES-FORK-15 (issue #1991): a cabling whose listing has not ended after BOUND
-    pages (it ignores `skip`, or keeps answering full pages with no `total`, or a
+    pages (it keeps answering full pages of forks not listed before with no `total`, or a
     `total` past what BOUND pages hold) gets exactly BOUND requests, at skips 0 to
     39,800, and the walk raises the unusable-answer type with `list_unended`; it never
     returns the 40,000 rows read as the whole ACTIVE set. With the bound removed the
@@ -364,7 +369,7 @@ async def test_the_walk_takes_its_bound_from_the_shared_constant(monkeypatch):
         skips.append(int(request.url.params["skip"]))
         if len(skips) > 3:
             raise _PeerHardStop(f"request {len(skips)} past the shared bound of 3")
-        return httpx.Response(200, json=_forks_page(_rows(0), _ABSENT))
+        return httpx.Response(200, json=_forks_page(_rows(len(skips) - 1), _ABSENT))
 
     with (
         patch("app.services.reservation_service.settings") as mock_settings,
@@ -379,3 +384,40 @@ async def test_the_walk_takes_its_bound_from_the_shared_constant(monkeypatch):
             await _fetch_active_forks()
     assert exc.value.reason == "list_unended"
     assert skips == [0, 200, 400]
+
+
+# --- issue #2021: the walk counts distinct forks, and a repeated fork is unusable ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [2 * LIMIT, 10**9, _ABSENT], ids=["two-pages", "huge", "absent"])
+async def test_a_cabling_that_repeats_its_first_page_is_unusable(total):
+    """RES-FORK-15: a cabling that ignores `skip` and answers page 1 again, with a
+    `total` of two pages, used to end the walk with page 1 twice and page 2 never read.
+    Now the second request's page raises `list_repeated`, whatever the `total` says."""
+    outcome, skips = await _bounded_walk(_ignores_skip, total)
+    assert isinstance(outcome, UpstreamBodyUnusable), outcome
+    assert outcome.reason == "list_repeated"
+    assert skips == [0, LIMIT]
+
+
+@pytest.mark.asyncio
+async def test_one_repeated_fork_on_a_short_last_page_is_unusable():
+    """A single repeat is enough, on the page that would end the walk too: the row it
+    pushed off is not in the answer, so the set is not cabling's."""
+
+    def page_rows(page: int, skip: int) -> list[tuple[UUID, int]]:
+        return _rows(0) if page == 0 else [_rows(1, 1)[0], _rows(0)[-1]]
+
+    outcome, skips = await _bounded_walk(page_rows, _ABSENT)
+    assert isinstance(outcome, UpstreamBodyUnusable), outcome
+    assert outcome.reason == "list_repeated"
+    assert skips == [0, LIMIT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total", [2 * LIMIT, _ABSENT], ids=["by-total", "by-short-page"])
+async def test_an_honest_two_page_listing_is_returned_whole(total):
+    """The control: two pages of distinct forks are returned in cabling's order."""
+    outcome, _skips = await _bounded_walk(_honest(2), total)
+    assert outcome == _rows(0) + _rows(1)

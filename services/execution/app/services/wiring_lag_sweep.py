@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 import httpx
 from herd_common.jetstream import nak_delay
 from herd_common.upstream_body import (
+    LIST_REPEATED,
     LIST_UNENDED,
     WRONG_FIELD,
     UpstreamBodyUnusable,
@@ -180,10 +181,13 @@ async def fetch_live_forks(client) -> list[LiveFork]:
     """Every ACTIVE fork from cabling's `GET /internal/forks`, walked to its end.
 
     Raises TransientUpstreamError on a transport error or any status but 200, and
-    UpstreamBodyUnusable on a body it cannot use or a walk that the page bound
-    (`list_walk_pages`) cut before the listing ended.
+    UpstreamBodyUnusable on a body it cannot use, a walk that the page bound
+    (`list_walk_pages`) cut before the listing ended, or a reservation id it has already
+    read (`list_repeated`, issue #2021): cabling lists oldest first, so a fork created
+    during the walk repeats none, and a repeat means pages were not read.
     """
     forks: list[LiveFork] = []
+    seen: set[uuid.UUID] = set()
     skip = 0
     for _page in list_walk_pages():
         resp = await get_internal(
@@ -200,13 +204,18 @@ async def fetch_live_forks(client) -> list[LiveFork]:
         entries = body.get("forks")
         if not isinstance(entries, list):
             raise UpstreamBodyUnusable(WRONG_FIELD)
-        forks.extend(_live_fork(entry) for entry in entries)
+        for entry in entries:
+            fork = _live_fork(entry)
+            if fork.reservation_id in seen:
+                raise UpstreamBodyUnusable(LIST_REPEATED)
+            seen.add(fork.reservation_id)
+            forks.append(fork)
         has_total = "total" in body
         total = body.get("total")
         if has_total and not is_page_total(total):
             raise UpstreamBodyUnusable(WRONG_FIELD)
         skip += ACTIVE_FORKS_PAGE
-        if len(entries) < ACTIVE_FORKS_PAGE or (has_total and skip >= total):
+        if len(entries) < ACTIVE_FORKS_PAGE or (has_total and len(seen) >= total):
             break
     else:
         raise UpstreamBodyUnusable(LIST_UNENDED)

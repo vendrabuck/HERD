@@ -371,6 +371,52 @@ async def test_an_empty_page_ends_the_walk_whatever_the_total_says(upstream):
     assert fake.paths() == ["/connections"]
 
 
+# --- the walk over the cables (issue #2021) ----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_cabling_that_repeats_its_first_page_is_503_never_a_part_of_the_names(upstream):
+    """A cabling that ignores `skip` and answers page 1 again, with a `total` of two
+    pages, used to end the walk with the second page's switches missing from the answer.
+    Repeats are not counted, so the walk ends at the shared page bound (200) and the
+    route answers its 503."""
+    dut = str(uuid.uuid4())
+    far = [str(uuid.uuid4()) for _ in range(CONNECTIONS_PAGE_SIZE)]
+    fake = upstream([], {f: "sw" for f in far})
+    fake.connections_answer = httpx.Response(
+        200, json={"items": [_cable(dut, f) for f in far], "total": 2 * CONNECTIONS_PAGE_SIZE}
+    )
+    rid = await _insert_reservation([dut])
+    async with _client_as(OWNER_ID) as c:
+        r = await c.get(f"/{rid}/devices/{dut}/cable-peer-names")
+    assert r.status_code == 503
+    assert r.json() == {"detail": "cabling GET /connections answered a body that could not be read"}
+    assert fake.paths() == ["/connections"] * 200
+
+
+@pytest.mark.asyncio
+async def test_a_cable_created_during_the_walk_hides_no_far_end(upstream, monkeypatch):
+    """Cabling lists newest first, so a cable created after page 1 was read pushes that
+    page's last cable onto page 2 again: an honest answer, not a refusal, and every
+    switch cabled when the walk began is named."""
+    monkeypatch.setattr(cable_peer_names, "CONNECTIONS_PAGE_SIZE", 3)
+    dut = str(uuid.uuid4())
+    far = [str(uuid.uuid4()) for _ in range(6)]
+    fake = upstream([_cable(dut, f) for f in far], {f: f"n-{f}" for f in far})
+    real = Upstream.__call__
+
+    async def then_one_is_created(self, *args, **kwargs):
+        answer = await real(self, *args, **kwargs)
+        if len(self.calls) == 1:
+            self.cables.insert(0, _cable(dut, str(uuid.uuid4())))
+        return answer
+
+    monkeypatch.setattr(Upstream, "__call__", then_one_is_created)
+    peers = await fetch_cable_peer_names(uuid.UUID(dut), "Bearer t")
+    assert {str(p) for p, _ in peers} == set(far)
+    assert [c["params"]["skip"] for c in fake.calls if c["path"] == "/connections"] == [0, 3, 6]
+
+
 # --- failures: 503 with fixed words, never upstream text --------------------
 
 
@@ -406,6 +452,24 @@ async def test_an_empty_page_ends_the_walk_whatever_the_total_says(upstream):
         (
             "connections",
             httpx.Response(200, json={"items": [], "total": True}),
+            "cabling GET /connections answered a body that could not be read",
+        ),
+        (
+            "connections",
+            httpx.Response(200, json={"items": [], "total": -1}),
+            "cabling GET /connections answered a body that could not be read",
+        ),
+        (
+            "connections",
+            httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"device_a_id": str(uuid.UUID(int=1)), "device_b_id": str(uuid.UUID(int=2))}
+                    ],
+                    "total": 1,
+                },
+            ),
             "cabling GET /connections answered a body that could not be read",
         ),
         (

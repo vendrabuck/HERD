@@ -13,6 +13,7 @@ import httpx
 import pytest
 from herd_common import upstream_body
 from herd_common.upstream_body import (
+    LIST_REPEATED,
     LIST_UNENDED,
     LIST_WALK_MAX_PAGES,
     NOT_JSON,
@@ -94,13 +95,21 @@ def test_a_parsed_body_is_returned_or_wrong_type_by_expect(value_name, expect_na
     _assert_carries_nothing(caught.value)
 
 
-def test_the_reasons_are_the_five_fixed_codes_and_no_other_is_accepted():
-    assert REASONS == {NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED}
+def test_the_reasons_are_the_six_fixed_codes_and_no_other_is_accepted():
+    assert REASONS == {
+        NOT_JSON,
+        TOO_DEEP,
+        WRONG_TYPE,
+        WRONG_FIELD,
+        LIST_UNENDED,
+        LIST_REPEATED,
+    }
     assert UpstreamBodyUnusable(WRONG_FIELD).reason == WRONG_FIELD
     assert str(UpstreamBodyUnusable(LIST_UNENDED)) == "upstream body unusable: list_unended"
     with pytest.raises(ValueError):
         UpstreamBodyUnusable(MARKER)
 
+    assert str(UpstreamBodyUnusable(LIST_REPEATED)) == "upstream body unusable: list_repeated"
 
 def test_it_parses_through_the_responses_own_json_method():
     """A stub that defines only `json(**kwargs)` works, as the services' unit tests

@@ -23,8 +23,8 @@ ONE exception, `UpstreamBodyUnusable`, whose `reason` is a fixed code:
   `expect` (a list, a string, a number, a boolean, or JSON `null` where an
   object is expected, and so on).
 
-`read_json_body` itself raises only those three; `wrong_field` and
-`list_unended` are raised by callers, as below.
+`read_json_body` itself raises only those three; `wrong_field`, `list_unended`, and
+`list_repeated` are raised by callers, as below.
 
 A caller that checks the fields it needs raises the same exception with
 `wrong_field` for a missing or wrongly typed field, so each site maps one type
@@ -53,11 +53,12 @@ WRONG_TYPE = "wrong_type"
 WRONG_FIELD = "wrong_field"
 LIST_UNENDED = "list_unended"
 
-REASONS = frozenset({NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED})
+REASONS = frozenset({NOT_JSON, TOO_DEEP, WRONG_TYPE, WRONG_FIELD, LIST_UNENDED, LIST_REPEATED})
 
 # The most pages one walk over another HERD service's list may request (issue
 # #1991). Every such walk loops over `list_walk_pages()`, so this is the one bound.
 # Sized from the walks it covers: cabling's active forks at 200 a page is 40,000
+LIST_REPEATED = "list_repeated"
 # forks, and inventory's devices and auth's groups at 500 a page are 100,000 each,
 # against a seeded demo of 1,000 devices (two pages of devices) and a handful of
 # groups. The fleet report held the same 100,000-device cap before this constant
@@ -129,7 +130,16 @@ def list_walk_pages() -> range:
     which runs only when the last allowed page did not end the list. A peer that
     ignores `skip`, or keeps answering full pages with no `total` that ends the walk,
     then costs at most `LIST_WALK_MAX_PAGES` requests, and the rows read so far are
-    never handed back as the whole list."""
+    never handed back as the whole list.
+
+    A walk counts DISTINCT row ids, never rows, against a usable `total` (issue #2021):
+    a peer that answers its first page again would otherwise reach `total` with the
+    later pages never read. What it does with a row id it has already read follows the
+    peer route's ORDER BY. Oldest first (`created_at`, then `id`), a row created during
+    the walk lands after the rows read, so a repeat is an unusable answer
+    (`list_repeated`). In any order where a new row can land before the rows read
+    (newest first), an honest insert during the walk repeats a row, so the walk drops
+    the repeat and goes on."""
     return range(LIST_WALK_MAX_PAGES)
 
 
