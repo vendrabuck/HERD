@@ -744,8 +744,7 @@ group the cables of one line. The editor gives a line that is deleted and drawn 
 id, and Decision 3 keeps a row whose cable is still wanted as it is, its old id included. So
 a row's id could name a line the canvas no longer draws, or one it now draws elsewhere, and
 every reader that matched by it could go wrong: execution could not pair a line whose far
-end had moved, and the prune and the check of an add could miss a line that had been drawn
-again, or take another one for it.
+end had moved, and any other reader could match the wrong line.
 
 - **Decided.** A line is its two devices and its chosen ports, the identity path choice
   already uses (ADR 0019, BB-PATH-2). A row serves the line whose stored path holds its
@@ -759,10 +758,11 @@ again, or take another one for it.
   wire (Decision 3), so a line drawn again still disconnects nothing.
 - **Rows stored before.** No migration. They read right at once, through the paths the
   latest version stores or, for a version older than those, through the fallback path
-  choice has for it. Execution applied some of them wrongly, though, and applies a fork
-  again only for a newer version. The next save gives it one. So does the next device
-  removal, which appends a version when the stored ids group the rows into other lines than
-  the canvas draws, even when it has no cable to release.
+  choice has for it. The fork read says so (`wires_keyed_by_line`), and execution applies
+  nothing from an answer that does not. Execution applied some of them wrongly, though, and applies a fork
+  again only for a newer version. The next save gives it one, whatever it changes. A prune
+  appends one too when the stored ids group the rows into other lines than the canvas draws
+  (TOPO-FVER-4).
 - **A line with no id**, or with one another line has, gets a key made from the line, so
   execution never sees two lines as one group.
 

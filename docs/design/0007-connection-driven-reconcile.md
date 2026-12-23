@@ -380,9 +380,23 @@ ledger had not changed.
   save of any kind, and a failed build that is no longer wanted is settled by it; both
   waited for a gap or a heal before. A hop whose device is gone is no longer parked for
   release: the ledger names the pair, and the switch is asked to disconnect it.
+- **What is given up.** The original decision limited a save to the connections it changed.
+  That is given up. Any new version may now disconnect or connect any pair of the
+  reservation, so the fork read must be right: an answer that is not cabling's own defers
+  the pass. A pair whose build failed is tried again by every save, three driver attempts
+  each time, also with the retry channel off.
+- **What bounds it.** The pass honors the retry cap: a failed pair the fork still asks for,
+  whose attempts reached `WIRING_RETRY_MAX_ATTEMPTS`, is left to a manual retry, since the
+  save did not change it. A row with a pinned reason is still built, because a save is its
+  recovery. The pass takes no claim through the retry channels' ledger, but it holds the row
+  of a pair it connects, and it leaves a pair a retry pass is driving to that pass; when
+  that drive goes the other way the version is not stamped and the event is applied again
+  (issue #1481 lists the windows this closes on L1; L2 and L3 are as they were). And neither
+  this pass nor the terminal teardown asks a switch to release a port that a newer row of
+  another reservation holds, the rule the retry channels had.
 - **The other half, in cabling.** The hops are paired by the line they serve, and a save
   used to leave the old line's id on the cables it kept. Cabling now answers each row under
   its line's present key (ADR 0006, amendment of the same date).
 
-**Rules.** `docs/specs/provisioning-and-wiring.md` WIRE-ORDER-4, WIRE-ORDER-5, WIRE-ORDER-8,
-WIRE-PAIR-1, and WIRE-PAIR-6.
+**Rules.** `docs/specs/provisioning-and-wiring.md` WIRE-ORDER-4, WIRE-ORDER-5, WIRE-ORDER-6,
+WIRE-ORDER-8, WIRE-PAIR-1, WIRE-PAIR-6, WIRE-CLAIM-11, WIRE-STALE-5, and WIRE-LEDGER-16.

@@ -95,7 +95,7 @@ Four small state machines live here. Only this section states their transitions.
 | `ACTIVE` or `FAILED` (L3: every other live pin of that key) | `RELEASED` | migration 0029's settle step | the key holds more than one live pin | nothing | WIRE-LEDGER-20 |
 | `ACTIVE` or `FAILED` (L1 and L2: the row kept of a key holding more than one live row, by the rule of WIRE-LEDGER-21) | its own status, intent, and reason; attempts the largest of the rows of its direction; claim cleared; L1: an unset physical connection filled | migration 0030's settle step | the key holds more than one live row | nothing | WIRE-LEDGER-21 |
 | `ACTIVE` or `FAILED` (L1 and L2: every other live row of that key) | `RELEASED` | migration 0030's settle step | the key holds more than one live row | nothing | WIRE-LEDGER-21 |
-| `FAILED`, intended `RELEASED` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`) or for a landed join (`LANDED_JOIN_PENDING_REMOVAL`), read from the locked row: instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
+| `FAILED`, intended `RELEASED`; L1 in the reconcile and the terminal teardown (`settle_release_if_port_held`): also `ACTIVE` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port, on L1 one recorded no earlier than this row; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`) or for a landed join (`LANDED_JOIN_PENDING_REMOVAL`), read from the locked row: instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
 | `FAILED` (L2: at terminal teardown, owing a lost join's removal or intended `ACTIVE` with a resolvable allocation; in the reconcile, a row it read as a stale join, also when moved into the release direction since that read) | `RELEASED` | `settle_removal_if_number_held` at terminal teardown and, through `park_stale_l2_build_unless_number_held`, in the wiring_changed reconcile's stale settlement, through `release_l2_membership` with no driver call | an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the number of the allocation the pass read the row on; the row locked and under no live claim (the teardown: inside `write_guard` with an empty claim ledger, before the park; the reconcile: read `FOR UPDATE` at the row's own step, before the park); the release matches the row's id and requires it still `FAILED` on that allocation | nothing | WIRE-TEARDOWN-6, WIRE-STALE-2, WIRE-LEDGER-16 |
 
 No transition leaves `RELEASED` (WIRE-LEDGER-10).
@@ -126,10 +126,10 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | null or in the past | now plus the claim budget (an L3 pin's sized for its whole drive) | `WiringRowClaims.claim` | row status `FAILED`, and the direction the call site drives is admitted (the row intends it, or it is a release on a frozen reservation) | nothing | WIRE-CLAIM-1, WIRE-CLAIM-3 |
-| null or in the past | the park's time plus the hold: the terminal teardown's, one switch's walk of its layer's largest switch (`switch_walk_budget`); the reconcile's, one row's claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
+| null or in the past | the park's time plus the hold: the terminal teardown's, one switch's walk of its layer's largest switch (`switch_walk_budget`); the reconcile's, one row's claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps; and `hold_l1_build`, by the reconcile for an L1 row in either direction whose pair it connects, for one row's claim budget, its other values kept | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
 | the stamp the terminal teardown last wrote on a row it has not reached | the renewal's time plus one switch's walk (`switch_walk_budget` of the switch about to be driven) | `ParkHolds.renew`, called by the shared apply at the start of each switch (L3: each deprovision) with that switch and every switch not started yet, one compare-and-swap UPDATE per row; a row it matches nothing on is no longer the pass's (`ParkHolds.is_lost`) and the apply drives and writes nothing for it | `claimed_until` still equals the stamp this pass last wrote | nothing | WIRE-TEARDOWN-6 |
 | the stamp a pass's park wrote | null | `ParkHolds.clear`, when that teardown or reconcile pass ends (it returned, raised an Exception, or was cancelled; `park_holds_cleared_at_end`) | `claimed_until` still equals that exact stamp | nothing | WIRE-CLAIM-2, WIRE-STALE-4, WIRE-TEARDOWN-6 |
-| any | null | every success flip and release (the reconcile's, the teardown's, and a retry holder's alike), every key-based failure write the reconcile makes, and a park with `hold` (the reconcile's on every layer, the teardown's on L3) of a row still intended `ACTIVE` that a retry pass holds a live claim on | none | nothing | WIRE-CLAIM-2 |
+| any | null | every success flip and release (the reconcile's, the teardown's, and a retry holder's alike), every key-based failure write the reconcile makes, and a park with `hold` (the reconcile's on L2 and L3, the teardown's on L3) of a row still intended `ACTIVE` that a retry pass holds a live claim on | none | nothing | WIRE-CLAIM-2 |
 | the writing retry pass's own stamp, null, or in the past | null | a retry pass's failure write by row id, stale park, or supersession, nil-allocation, or unapplied-pin release | the row's `claimed_until` equals the stamp in the pass's `WiringRowClaims.held`, or (for a row the pass does not hold) is null or in the past, and the failure write's direction is admitted (WIRE-CLAIM-10); for the L3 holder's write after a partly failed switch, the stamp or null or in the past | nothing | WIRE-CLAIM-2, WIRE-CLAIM-8, WIRE-CLAIM-9, WIRE-CLAIM-10 |
 
 **Concurrency.** Inside one replica the consumer handles one message at a time; the
@@ -497,9 +497,19 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a terminal teardown removes them all (WIRE-TEARDOWN-6). \
   Enforced in: `services/execution/app/services/route_service.py` (`record_route_reconcile_failed`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_route_service.py` (`test_record_route_reconcile_failed_keeps_previous_pin`, `test_record_route_reconcile_failed_is_not_guarded_by_412_unlike_record_route_failed`, `test_record_route_reconcile_failed_stale_previous_routes_is_a_noop`, `test_record_route_reconcile_failed_returns_none_when_not_active`, `test_record_route_reconcile_failed_records_possibly_installed_routes`, `test_record_route_reconcile_failed_stale_writer_ignores_possibly_installed`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_delta_partial_failure_records_possibly_installed_routes_lands_failed`, `test_failed_delta_records_previous_and_added_routes_when_remove_fails`)
-- **WIRE-LEDGER-16.** A release-direction FAILED row is settled `RELEASED` with no driver
-  call when another reservation holds an ACTIVE row on the same switch claiming either
-  port of the pair (L1) or the same (switch, port) (L2). L3 has no such settlement:
+- **WIRE-LEDGER-16.** A pass never asks a Layer 1 switch to release a port that a newer row
+  of another reservation holds. A row due for release is settled `RELEASED` with no driver
+  call when another reservation holds an ACTIVE row on the same switch claiming either port
+  of the pair, recorded no earlier than this row (`created_at`): a matrix port carries one
+  cross-connect, so the older row's is gone from the switch. A holder older than this row
+  settles nothing, and the disconnect is driven (#2283). The retry channels and the admin
+  re-drive ask it of each FAILED release row they loaded, before their apply
+  (`supersede_release_if_reclaimed`). Since #2283 the wiring_changed reconcile and the
+  terminal teardown ask it of each pair, its row `ACTIVE` or `FAILED`, right after the
+  release gate of WIRE-L1-1 and right before its disconnect, or before its failure write on
+  a switch that cannot be driven or whose login failed (`settle_release_if_port_held`).
+  On L2 a release-direction FAILED row is settled the same way when another reservation
+  holds an ACTIVE row on the same (switch, port). L3 has no such settlement:
   route pins are per reservation and never displace each other. On L2 two device
   models of a membership meet, and HERD does not know which one a switch follows. On
   the SR Linux driver (`drivers/srl_l2`), the only real L2 driver in the repo, an add
@@ -576,8 +586,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   wiring_changed reconcile does the same for each stale join it would
   park and remove, by the number of the allocation it read the row on (#2092,
   WIRE-STALE-2), and never applies the ordinary rule to it either. \
-  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`supersede_release_if_reclaimed`); `services/execution/app/services/l2_membership_service.py` (`supersede_l2_release_if_reclaimed`, `_own_number_pending_removal`, `_owes_landed_join`, `owes_a_landed_join`, `_landed_join_failure`, `settle_removal_if_number_held`, `park_stale_l2_build_unless_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_teardown_from_ledgers`, `_reconcile_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join`, `test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_join_that_lands_after_its_row_was_parked_has_its_removal_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
+  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`supersede_release_if_reclaimed`, `settle_release_if_port_held`); `services/execution/app/services/l2_membership_service.py` (`supersede_l2_release_if_reclaimed`, `_own_number_pending_removal`, `_owes_landed_join`, `owes_a_landed_join`, `_landed_join_failure`, `settle_removal_if_number_held`, `park_stale_l2_build_unless_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_teardown_from_ledgers`, `_reconcile_l2_memberships`) \
+  Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_a_release_never_asks_for_a_port_a_newer_row_holds`, `test_the_newer_of_two_rows_on_a_port_is_the_one_disconnected`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_port_a_newer_row_holds_is_never_released_by_the_older_one`); `services/execution/tests/test_wiring_retry_service.py` (`test_retry_supersession_flips_release_row_without_driver_call`, `test_retry_no_supersession_when_active_row_same_reservation_fires_driver`); `services/execution/tests/test_l2_membership_service.py` (`test_supersede_when_other_reservation_active_on_same_port`, `test_supersede_false_when_no_other_reservation`); `services/execution/tests/test_wiring_retry_l2.py` (`test_a_landed_add_pending_removal_is_superseded_only_by_a_live_holder_of_its_number`, `test_a_landed_add_pending_removal_with_no_resolvable_number_is_never_superseded`, `test_whether_a_row_owes_its_removal_is_read_from_the_ledger_not_the_loaded_row`, `test_a_failed_removal_keeps_a_landed_adds_reason_so_the_next_tick_still_drives`, `test_a_failed_removal_keeps_only_a_landed_adds_reason`, `test_a_supersession_never_releases_a_row_moved_onto_another_allocation`, `test_the_teardown_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_an_owed_removal_of_a_number_the_port_holds_live_is_settled_on_its_own_row`, `test_an_owed_removal_beside_a_join_in_another_number_is_driven`, `test_the_retry_finishes_the_owed_removal_and_leaves_the_join`); `services/execution/tests/test_l2_owed_removal_keeps_its_row_live_pg.py` (`test_the_retry_finishes_the_owed_removal_beside_the_join`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_parked_row_follows_the_ordinary_supersession_rule`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_failed_removal_keeps_the_reason_of_a_landed_join`, `test_a_pinned_reason_is_recorded_before_the_reason_of_a_landed_join`, `test_the_ledger_and_the_code_recognise_a_landed_join_s_reason_alike`, `test_a_landed_join_s_removal_is_settled_by_a_holder_of_its_number`, `test_a_failed_re_add_over_a_landed_join_s_removal`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_join_that_lands_after_its_row_was_parked_has_its_removal_driven`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_release_is_not_superseded_by_another_reservation_on_same_switch`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_release_is_superseded_only_by_another_reservations_active_row_on_a_shared_port`)
 - **WIRE-LEDGER-17.** A build failure written by key (the reconcile path: `record_l1_failed`,
   `record_l2_failed`, `record_route_failed` with no row id, and
   `record_route_reconcile_failed`) on a reservation whose wiring is frozen is recorded
@@ -1124,7 +1134,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a park with `hold` of a FAILED row already intended `RELEASED` under another pass's
   live claim writes nothing and answers None, and one of a row still intended `ACTIVE`
   under a retry pass's live build claim clears that claim and writes no hold, as every
-  park did before #1814. The teardown's renewal (`ParkHolds.renew`) writes a new stamp
+  park did before #1814, except on L1, where it writes nothing and answers None too
+  (WIRE-CLAIM-11). The reconcile holds the L1 rows it connects the same way. The teardown's renewal (`ParkHolds.renew`) writes a new stamp
   only over the stamp the pass last wrote, so it never extends or overwrites another
   pass's. The release or key-based failure write of the removal the
   pass then drives sets the stamp to null, and when the pass ends for any reason (it
@@ -1174,8 +1185,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   larger of its sum plus N seconds and the three-action sum, and a holder that dies
   mid-drive leaves it unclaimable for no longer than that (#1482). What bounds R is
   the per-switch route limit (WIRE-L3-20, #1493): one provision configures at most
-  1,000 distinct routes. Only a retry pass claims (the reconcile's own drives, deltas
-  included, take no claim), driving a provision (its residue removals, then its route
+  1,000 distinct routes. Only a retry pass claims (the reconcile's own drives take
+  no claim; on L1 it holds the row of a pair it connects for the three-action budget,
+  WIRE-CLAIM-11), driving a provision (its residue removals, then its route
   set) or a deprovision (the row's recorded routes); the wiring_changed reconcile's
   stale park, made at the row's own step, holds a pin for `l3_pin_claim_budget` of its
   recorded routes, the budget of the same deprovision, and an L1 row or L2 membership
@@ -1493,22 +1505,31 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_apply_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_each_step_of_a_line_asks_the_switch_for_exactly_its_pairs`, `test_the_next_version_builds_the_forks_pair`, `test_gap_triggers_full_reconcile`, `test_missing_state_is_gap_then_stamped`, `test_heal_at_last_applied_plus_one_takes_full_reconcile`); `tests/integration/test_wiring_changed_reconcile.py` (`test_delta_less_heal_converges_after_initial_staging_failure`); `tests/integration/test_device_set_patch_wiring.py` (`test_moving_the_far_end_of_a_line_in_one_save_rewires_the_switch`)
 - **WIRE-ORDER-5.** The L1 pass releases this reservation's ACTIVE pairs that are
-  not in the fork's pairs and builds the fork's pairs that are not ACTIVE. \
+  not in the fork's pairs and builds the fork's pairs that are not ACTIVE, but for a pair a
+  retry pass is driving at that moment (WIRE-CLAIM-11), a failed one past the retry cap
+  (WIRE-STALE-5), and a release settled with no driver call (WIRE-LEDGER-16). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_gap_full_reconcile_releases_active_row_no_longer_desired`); `tests/integration/test_wiring_changed_reconcile.py` (`test_fork_save_release_drives_disconnect`)
-- **WIRE-ORDER-6.** The fork is read from cabling on every apply. A 404 reads as an empty
-  intended set, so the apply converges everything to released; any other non-200, a 5xx,
-  or a transport error raises `TransientUpstreamError`, the message is nacked, and
-  nothing is stamped. So does a 200 whose body is not readable intent (issue #2032):
-  `read_json_body` refuses it, `connections` is not a list of objects, a `layer` is
+- **WIRE-ORDER-6.** The fork is read from cabling on every apply, and every layer releases
+  what the answer does not hold, so only an answer that says what the fork holds is read as
+  intent. Cabling's own "no fork", a 404 whose JSON `detail` is `Fork not found`, reads as
+  an empty intended set, so the apply converges everything to released. Any other 404 (a
+  missing route, a gateway's page, a body that cannot be read) says nothing about the fork
+  (issue #2283): like any other non-200, a 5xx, or a transport error it raises
+  `TransientUpstreamError`, the message is nacked, no driver is called on any layer, and
+  nothing is stamped. Before #2283 every 404 read as the empty set on L2 and L3, and
+  on L1 at a gap or a heal. So does a 200 whose body is not readable intent (issue
+  #2032): `read_json_body` refuses it, `wires_keyed_by_line` is not true (a cabling from
+  before #2283, whose keys do not say which line a wire serves, TOPO-FORK-9),
+  `connections` is not a list of objects, a `layer` is
   neither a string nor null, an `L1` hop lacks a UUID device id or a string port at either
   end, or `l3_routes` is neither null nor a list of objects with a UUID `device_id` and a
   string `destination` and `interface`. An id spelled any way but the canonical one
   (upper case, no dashes, braces) is not a UUID here (`is_uuid_text`), because the
   reconcile compares ids as text. Nothing of such an answer is kept and no driver is
-  called. \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `_fork_intent`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`, `test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
+  called. The retry channels read intent through the same function (WIRE-RETRY-7). \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `_says_no_fork`, `_fork_intent`) \
+  Pinned by: `services/execution/tests/test_fork_answer_that_is_not_the_forks.py` (`test_an_answer_that_is_not_the_forks_releases_nothing_on_any_layer`, `test_cablings_own_no_fork_still_converges_every_layer_to_empty`, `test_a_retry_neither_builds_nor_parks_on_such_an_answer`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`, `test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
 - **WIRE-ORDER-7.** Only connections whose `layer` is `L1` or absent are used as hops;
   the fork's `l3_routes` are grouped by switch id, and a missing `l3_routes` key means no
   routing intent. \
@@ -1524,7 +1545,9 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_move_a_wire_releases_before_builds`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_l3_pass_runs_after_l2_within_one_apply`)
 - **WIRE-ORDER-10.** After the three passes the version is stamped, even when rows were
   left FAILED; a raise before that point leaves the version unstamped, so the redelivery
-  repeats the whole apply. \
+  repeats the whole apply. One raise comes after the three passes: `WiringPairHeld`, for an
+  L1 pair a retry pass was driving the other way (WIRE-CLAIM-11). It is a
+  `TransientUpstreamError`, so it is nacked and swept like one. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_driver_failure_acks_and_does_not_raise`, `test_upstream_error_raises_for_nak`)
 - **WIRE-ORDER-11.** A device or template lookup in inventory reads as not found only
@@ -1565,7 +1588,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   device is released at that step, and one the fork's lines ask for and the switch does
   not have yet is made. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`) \
-  Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`, `test_a_line_drawn_again_is_disconnected_when_its_device_leaves`)
+  Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`, `test_the_wires_of_a_line_drawn_again_are_released_whole`)
 - **WIRE-ORDER-14.** A switch's latest-config lookup in inventory that answers 5xx or
   fails in transport raises `TransientUpstreamError` (nack), and since #1216 so does a
   401 or 403 (an `INTERNAL_API_TOKEN` rotation), and a 200 whose body is not a JSON
@@ -1637,7 +1660,8 @@ switch on it must connect, and refuses to guess when the chain is ambiguous.
   hops there pair with nothing, one WARNING line `wiring_hops_pair_with_nothing` names the
   switch (`device_id`) and the `ports`; nothing is connected for them and no row is
   written (issue #2283). That is a canvas with lines drawn to the switch itself, or a fork
-  whose lines cabling cannot tell. \
+  whose lines cabling cannot tell, or three or more lines that share one cable of the
+  switch. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_wires_to_switch_pairs`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_wires_that_pair_with_nothing_on_one_switch_are_logged`)
 
@@ -2438,7 +2462,8 @@ switch.
 - **WIRE-STALE-1.** The L1 pass settles each FAILED intended-`ACTIVE` row whose
   pair is neither intended nor ACTIVE and whose reason is not a pinned one: it adds the
   pair to the release side; the build side still compares the intended set only with
-  ACTIVE rows, so a failed pair that is still intended is built again. The row is
+  ACTIVE rows, so a failed pair that is still intended is built again (WIRE-STALE-5). The
+  row is
   parked (intended `RELEASED`, attempts 0, `WIRING_STALE_BUILD_REASON`) at its own step
   in the apply, right before its pair's `pair_needs_release` gate on its switch (after
   that switch's login and the removals ahead of it; before the failure write on a
@@ -2459,8 +2484,9 @@ switch.
   On a switch that cannot be driven or whose login failed, the parked row's failure
   write records the load's or the login's reason and attempts (the park reset the
   build's), with no hold, due for the next tick. A row still intended `ACTIVE` under a
-  retry pass's live build claim is parked with that claim cleared and no hold, as
-  before (section 13). \
+  retry pass's live build claim is left to its holder, and the version is applied again
+  (WIRE-CLAIM-11); before #2283 its claim was cleared and the pass removed the pair at the
+  same time. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_wiring_changed`, `_apply_wiring_pairs`, `NON_RETRYABLE_REASON_PREFIXES`); `services/execution/app/services/wiring_claim.py` (`RemovalParks`, `park_planned`, `park_holds_cleared_at_end`); `services/execution/app/services/l1_assignment_service.py` (`park_stale_l1_build`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_full_reconcile_settles_stale_failed_build_through_release`, `test_full_reconcile_still_rebuilds_failed_build_that_is_still_intended`, `test_stale_pinned_reason_build_row_is_not_release_driven`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_tick_ahead_of_the_reconciles_step_leaves_one_removal`, `test_a_pass_whose_read_another_pass_then_parked_drives_nothing_for_it`, `test_a_holding_park_over_an_unclaimed_release_row_keeps_its_values`, `test_a_stale_row_built_since_the_reconciles_read_is_removed_once`, `test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels`, `test_a_stale_row_on_a_switch_whose_login_fails_goes_to_the_retry_channels`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_retry_inside_the_reconciles_removal_of_a_stale_row_drives_nothing`, `test_a_claim_landing_inside_a_holding_l1_or_l2_park_waits_and_then_loses`, `test_a_holding_park_of_an_active_row_answers_it_and_releases_its_lock`); `tests/integration/test_wiring_changed_reconcile.py` (`test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnected_once`)
 - **WIRE-STALE-2.** The L2 reconcile does the same for memberships, parking and holding
@@ -2538,6 +2564,16 @@ switch.
   revalidation (section 13). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `handle_wiring_changed`); `services/execution/app/services/wiring_claim.py` (`park_holds_cleared_at_end`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_stale_build_release_failure_parks_failed_intended_released_retryable`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_failed_reconcile_removal_clears_the_hold_for_the_next_tick`, `test_a_reconcile_that_raised_inside_the_removal_leaves_the_row_due_at_once`, `test_a_reconcile_hold_nobody_cleared_expires_after_one_row_budget`, `test_a_reconcile_that_raised_ahead_of_the_row_leaves_it_unparked`)
+- **WIRE-STALE-5.** A FAILED pair the fork still asks for is built again by each new version
+  of the fork, three driver attempts each time and also with the retry channel off, until
+  its attempts reach `WIRING_RETRY_MAX_ATTEMPTS` (issue #2283). From then on the L1 pass
+  leaves it, as the tick does (WIRE-RETRY-13), and a manual retry drives it: the fork asked
+  for that pair already when it failed, so the version did not change it. A row with a pinned
+  reason is built whatever its attempts, since a re-save is its recovery (WIRE-RETRY-4), and
+  so is one intended `RELEASED`, a pair the fork asks for again. A line moved to other ports
+  is another pair, with a row of its own. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_changed`) \
+  Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_a_wanted_pair_past_the_retry_cap_waits_for_a_manual_retry`, `test_a_wanted_pair_the_cap_does_not_hold_is_connected`, `test_a_line_moved_off_a_pair_past_the_cap_is_driven`, `test_commits_over_a_failing_pair_stop_at_the_cap`)
 
 **Out of scope.** None.
 
@@ -3044,7 +3080,8 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   L3 pin once, before its switch's login), never at selection; the reconcile path claims
   nothing through `WiringRowClaims`. What it holds instead is only the stale rows it
   parks itself, through the park's hold, from the row's own step until that row's
-  removal is recorded or the pass ends (WIRE-STALE-1 to WIRE-STALE-3, #1823). \
+  removal is recorded or the pass ends (WIRE-STALE-1 to WIRE-STALE-3, #1823), and on L1
+  the FAILED rows of the pairs it connects, the same way (WIRE-CLAIM-11). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `_apply_one_vlan_action`, `_apply_l3_adjacency`); `services/execution/app/services/wiring_claim.py` (`WiringRowClaims`) \
   Pinned by: `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_row_selected_before_it_was_claimed_loses_the_drive_time_cas`); `services/execution/tests/test_wiring_claim.py` (`test_claim_of_none_row_id_is_always_granted`)
 - **WIRE-CLAIM-5.** A row whose claim is lost gets no execution run, no driver call, and
@@ -3093,9 +3130,10 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   whose claim was taken over still records its success (issue #1481), except that an L2
   join's flip of the retry's own row requires the row to still intend the join
   (WIRE-LEDGER-2), which compares the direction and not the claim; the reconcile
-  passes no ledger, so its key-based failure write, its stale and frozen parks, and its
-  success and release flips still change and free a row a retry pass holds (issue
-  #1481); and no ACTIVE row is ever held, since a claim is taken only on a FAILED row
+  passes no ledger, so on L2 and L3 its key-based failure write, its stale and frozen
+  parks, and its success and release flips still change and free a row a retry pass holds
+  (issue #1481; on L1 it reaches none of them for such a row but the failure write of a
+  build refused for a protected port, WIRE-CLAIM-11); and no ACTIVE row is ever held, since a claim is taken only on a FAILED row
   and every flip out of FAILED clears it (#1479). \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_write_clauses`, `write_guard`); `services/execution/app/services/l1_assignment_service.py` (`record_l1_failed`); `services/execution/app/services/l2_membership_service.py` (`record_l2_failed`); `services/execution/app/services/route_service.py` (`record_route_failed`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_reattempt_l3_rows`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`) \
   Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_failure_write_on_a_row_this_pass_holds_is_written`, `test_failure_write_on_a_row_another_pass_holds_changes_nothing`, `test_failure_write_on_an_unclaimed_row_is_written`, `test_failure_write_on_an_expired_claim_is_written`, `test_a_pass_whose_switch_load_fails_reports_a_held_row_in_progress`, `test_a_stale_build_park_skips_a_row_another_pass_holds`, `test_a_supersession_settle_skips_a_row_another_pass_holds`, `test_the_l2_nil_allocation_release_skips_a_row_another_pass_holds`, `test_the_l3_unapplied_pin_release_skips_a_row_another_pass_holds`, `test_write_guard_does_nothing_without_a_ledger`, `test_write_guard_ends_its_transaction_and_rolls_back_on_an_error`, `test_after_the_reconcile_clears_the_claim_the_holders_success_is_recorded`, `test_after_the_reconcile_clears_the_claim_an_l3_partial_failure_is_recorded`, `test_l1_key_upsert_failure_write_clears_the_claim`, `test_l1_stale_build_park_clears_the_claim`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_load_failure_from_an_early_pass_must_not_rewrite_a_held_row`, `test_a_login_failure_from_an_early_pass_must_not_free_a_held_row`, `test_a_stale_tick_cannot_park_a_row_the_manual_channel_is_driving`, `test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_for_removal`, `test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_it`, `test_the_record_releases_the_row_lock_when_it_writes_nothing`)
@@ -3146,6 +3184,25 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   (WIRE-LEDGER-17), so a late one no longer undoes a park either. \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`direction_admits`, `direction_guarded_values`); `services/execution/app/services/l1_assignment_service.py` (`_record_l1_failed_for_row`); `services/execution/app/services/l2_membership_service.py` (`_record_l2_failed_for_row`); `services/execution/app/services/route_service.py` (`_record_route_failed_for_row`) \
   Pinned by: `services/execution/tests/test_wiring_claim_direction.py` (`test_a_failure_recorded_before_the_claim_does_not_undo_a_park`, `test_a_teardown_park_survives_a_provision_load_failure_on_a_frozen_reservation`, `test_a_failure_write_on_a_row_the_pass_does_not_hold_compares_the_direction`, `test_a_failure_write_on_a_row_the_pass_holds_takes_no_direction_compare`, `test_a_refused_failure_write_is_rolled_back_in_the_callers_session`, `test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure`, `test_known_limit_an_admitted_frozen_release_failure_records_only_its_routes`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_refused_failure_write_is_rolled_back_on_postgres`)
+- **WIRE-CLAIM-11.** The wiring_changed reconcile's L1 pass and a retry pass never drive one
+  pair at the same time (issue #2283). The pass compares the fork's whole set with the
+  ledger, so it meets rows its version did not change. At a pair's own step, before its
+  connect, or before the failure write on a switch that cannot be driven or whose login
+  failed, the pass reads the pair's FAILED row under its row lock (`hold_l1_build`). A row
+  nobody holds is held as a stale park holds one: `claimed_until` now plus one row's claim
+  budget, recorded in the pass's `ParkHolds`, its other values kept, until the connect's
+  record or the end of the pass clears the stamp. A row under a live claim is left as it is,
+  and the pass drives and writes nothing for the pair; so is a stale build under a live
+  build claim (`park_stale_l1_build` with `hold`, WIRE-STALE-1). When the holder connects a
+  pair the fork asks for, the version is stamped: the holder does the pass's work, and its
+  failure stays with the retry channels. When the holder drives the pair the other way (it
+  disconnects one the fork asks for, or connects one the fork no longer asks for), the pass
+  does everything else and then raises `WiringPairHeld` before its stamp (WIRE-ORDER-10), so
+  the event is applied again once the holder is done. A build refused for a protected port
+  is recorded with no such check, since nothing is driven for it. L2 and L3 have no such
+  rule (section 13). \
+  Enforced in: `services/execution/app/services/l1_assignment_service.py` (`hold_l1_build`, `park_stale_l1_build`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_wiring_changed`, `WiringPairHeld`); `services/execution/app/services/wiring_claim.py` (`ParkHolds`) \
+  Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_a_wanted_pair_a_retry_is_connecting_is_left_to_it`, `test_a_pair_a_retry_drives_the_other_way_defers_the_version`, `test_a_pair_the_pass_connects_is_held_from_the_retry_channels`, `test_a_hold_is_cleared_when_the_pass_ends_inside_the_connect`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_wanted_pair_is_connected_once_by_the_reconcile_or_a_retry`, `test_a_pair_a_retry_drives_the_other_way_is_put_right_by_the_redelivery`)
 
 **Out of scope.** The L2 `create_vlan` pre-pass of a retry runs before any row claim (see
 section 13).
@@ -3493,7 +3550,8 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
   bound cut) ends the tick before any state read, logged at DEBUG only; a
   `latest_saved_at` with no offset is read as UTC, and the walk stops at the listing's
   `total`. A reconcile
-  that raises `TransientUpstreamError` (an upstream still down) is logged at DEBUG,
+  that raises `TransientUpstreamError` (an upstream still down, a fork answer that is not
+  cabling's own, or a pair a retry pass is driving, WIRE-CLAIM-11) is logged at DEBUG,
   changes nothing (WIRE-ORDER-6, WIRE-ORDER-10), and is tried again at the next tick.
   Any other exception (a `PermanentEventError` such as an exhausted VLAN pool, or a
   bug) is logged at WARNING with the action `wiring_lag_reconcile_failed`, the
@@ -3608,7 +3666,7 @@ Events are in section 6; the internal routes this area serves are in section 7.
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | corroborate an event's status | Fail closed: a 404 or a non-corroborating 200 acks without acting (WIRE-GATE-2); any other answer (401, 403, 409, 422, 5xx) or a transport error nacks (WIRE-GATE-3) |
-| Out | cabling | `GET /internal/forks/{id}` (internal token, 10 s) | the intended hops and routing intent | Fail closed: 404 is an empty set; any other non-200 or transport nacks the event (WIRE-ORDER-6), and a retry drives no build row of that reservation (WIRE-RETRY-7) |
+| Out | cabling | `GET /internal/forks/{id}` (internal token, 10 s) | the intended hops and routing intent | Fail closed: a 404 with the detail `Fork not found` is an empty set; any other answer that is not a readable fork, another 404 included, or a transport error nacks the event (WIRE-ORDER-6), and a retry drives no build row of that reservation (WIRE-RETRY-7) |
 | Out | cabling | `GET /internal/protected-ports?device_id` (internal token, 10 s per phase, 20 s total, at most 100 ids a request) | the protected ports of the devices a pass can touch (ADR 0019) | Fail closed: any non-200 (404 included), transport error, or body that does not answer every device asked nacks the event with nothing driven (WIRE-PROT-2); in a retry the reservation's builds are not driven and its releases are (WIRE-PROT-5) |
 | Out | cabling | `GET /fabric/internal?device_id` (internal token, 10 s) | the current fabric of an L2 switch, the reachability test for VLAN uniqueness | Fail closed: any non-200, transport error, or bad body nacks the event; in a retry the tick logs it and the manual route answers 503 (WIRE-VLAN-6) |
 | Out | inventory | `GET /devices/{id}/internal`, `GET /templates/{id}/internal` (internal token, 10 s) | classify hop endpoints, load switch drivers | any non-200 other than 404, or a transport error, nacks the event (WIRE-ORDER-11); in a retry the tick logs it and the manual route answers 503; a 404 reads as missing (WIRE-PAIR-4, WIRE-L1-3); for an allocation's `delete_vlan` it stops only that allocation's deletes, logged and not re-raised (WIRE-VLAN-12) |
@@ -3654,7 +3712,7 @@ of one hour for an unchanged line (WIRE-RETRY-25).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path), `test_wiring_lag_sweep.py` (the lag sweep's decision, order, back-off, cost, and a dead-lettered pass recovered through the real consumer); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
+| Unit | `services/execution/tests/` (in-memory SQLite): `test_nats_consumer*.py`, `test_l1_assignment_service.py`, `test_l2_membership_service.py`, `test_route_service.py`, `test_vlan_service*.py`, `test_wiring_retry*.py`, `test_wiring_claim.py`, `test_wiring_driver_*.py`, `test_frozen_wiring_settles.py`, `test_frozen_wiring_warning.py`, `test_wiring_pass_park_holds.py`, `test_l1_pass_beside_other_rows.py`, `test_fork_answer_that_is_not_the_forks.py`, `test_protected_ports.py`, `test_protected_port_wiring.py`, `test_protected_port_call_sites.py` (an AST scan of every driver call path), `test_wiring_lag_sweep.py` (the lag sweep's decision, order, back-off, cost, and a dead-lettered pass recovered through the real consumer); `services/common/tests/test_jetstream.py`; `tests/unit/test_consumer_heartbeat_wiring.py`; `frontend/src/test/components/ReservationWiringTab.test.tsx`, `frontend/src/test/api/reservationWiring.test.tsx` | Driver calls are recorded fakes; `FOR UPDATE SKIP LOCKED` and row locks are no-ops on SQLite |
 | Functional (through the service API) | `services/execution/tests/test_router_wiring_endpoints.py`, `services/execution/tests/test_wiring_status_switch_names.py`, `services/execution/tests/test_wiring_pinned_release_redrive.py`, and `services/execution/tests/test_unreleased_ports_route.py` (httpx against the app); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py`, `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py`, `services/execution/tests/test_vlan_release_cas_live_pg.py`, `services/execution/tests/test_vlan_join_release_race_live_pg.py`, `services/execution/tests/test_reservation_wide_allocation_check_live_pg.py`, and `services/execution/tests/test_wiring_lag_sweep_live_pg.py` against a real Postgres | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_wiring_changed_reconcile.py`, `test_wiring_status_switch_names.py`, `test_l1_provisioning.py`, `test_l2_reconcile.py`, `test_vlan_assignment.py`, `test_l3_reconcile.py`, `test_l3_route_provisioning.py`, `test_l3_intent_execution.py`, `test_l2_l3_result_gating.py`, `test_ledger_teardown.py`, `test_failed_teardown.py`, `test_event_verification_gate.py`, `test_dlq_and_idempotency.py`, `test_device_set_patch_wiring.py`, `test_nats_consumer_configs_live.py`, `test_wiring_pinned_release_redrive.py` (the admin re-drive's gate and 409 only) | Drive the checked-in mock drivers; the NOS lab tiers (`tests/nos_lab/`) drive real FRR and SR Linux and are covered in `device-configuration.md` |
 | Stress and load | `services/execution/tests/test_wiring_lag_sweep.py` (the two cost tests: 2,500 live reservations with no lag, 1,500 with 150 lagging, counting requests and state reads) | No load test drives fork saves, wiring retries, or teardown on a stack; `tests/load/locustfile.py` covers reservations and topology validation only |
@@ -4100,9 +4158,19 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   port (one that drops it leaves the row, WIRE-STALE-1), since no tick
   selects either (WIRE-RETRY-13, WIRE-RETRY-14); the end of the reservation settles the
   first, and leaves the second as it leaves every pinned pending join (WIRE-TEARDOWN-6).
-- An empty fork answer (cabling 404) converges a reservation's wiring to nothing
-  (WIRE-ORDER-6), while every other unreadable answer defers. Recorded in the docstring
-  of `_fetch_fork_intended_wires` and in issue #460.
+- Cabling's own "no fork" (a 404 with the detail `Fork not found`) converges a
+  reservation's wiring to nothing (WIRE-ORDER-6), while every other answer that is not a
+  readable fork, any other 404 included, defers. Recorded in the docstring of
+  `_fetch_fork_intended_wires` and in issues #460 and #2283.
+- The check of WIRE-LEDGER-16 and the disconnect it guards are two steps: a row another
+  reservation records on the port between them is not seen. For the reconcile and the
+  teardown that is the time of the disconnect itself; for a retry pass, which checks its
+  rows before its apply, also the switches of its batch ahead of the row. "Newer" is
+  `created_at`, the time a row was first recorded, which a FAILED row keeps when a later
+  connect flips it `ACTIVE`.
+- Without the retry channel a pair past the retry cap has no automatic path (WIRE-STALE-5):
+  it waits for a manual retry or for its line to change. Recorded in ADR 0007 (the
+  amendment for issue #2283).
 - The fork version is stamped even when rows were left FAILED (WIRE-ORDER-10); the
   failed rows are the retry channels' work. Recorded in ADR 0007 (Decision 6).
 - A pinned-reason row (unresolvable hop, not a simple chain) is never retried and never
@@ -4176,11 +4244,15 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     park clears the holder's claim and writes no hold of its own (#1814 holds only a pin
     no pass holds), so during the teardown's deprovision the retry tick can also select
     the pin and drive the same removal.
-  - The reconcile's stale parks (WIRE-STALE-1 to WIRE-STALE-3) treat a row a retry
+  - The reconcile's L2 and L3 stale parks (WIRE-STALE-2, WIRE-STALE-3) treat a row a retry
     pass holds for a build (still intended `ACTIVE` at the park, the windows of issue
-    #1481) the same way on every layer: the park clears the holder's claim and writes
+    #1481) the same way: the park clears the holder's claim and writes
     no hold, so while the reconcile removes the row the retry tick can also select it
-    and drive the same removal. A row the reconcile itself parks at its own step is
+    and drive the same removal. On L1 the row is left to its holder and the version is
+    applied again (WIRE-CLAIM-11). An L1 row the reconcile holds for its connect is left
+    alone by a terminal teardown that reads it meanwhile, as one a retry pass holds is; the
+    connect's record then makes it a pending release (WIRE-LEDGER-4, WIRE-LEDGER-17), and a
+    process that dies inside the connect leaves it as a retry holder that dies does. A row the reconcile itself parks at its own step is
     held (#1823), and a row another pass already holds in the release direction is
     left to that pass.
   - Moving the reconcile's park to the row's own step (#1823) widens that build-claim
@@ -4197,10 +4269,10 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     step leaves the row `ACTIVE`, and the reconcile's park answers it as it is and the
     pass removes it through the release gate (one connect, then one removal, the row
     `RELEASED`; before the fix for this the park declined an `ACTIVE` row and the wire,
-    membership, or route stayed on the switch). A build still running at the step is
+    membership, or route stayed on the switch). On L2 and L3 a build still running at the step is
     the case above: its claim is cleared, the row is parked with no hold, the reconcile
-    removes it, and the retry's success (the L1 and L3 flips compare no direction, #1481,
-    and on every layer a row already `RELEASED` leaves the success to a fresh row) can
+    removes it, and the retry's success (the L3 flip compares no direction, #1481,
+    and on both layers a row already `RELEASED` leaves the success to a fresh row) can
     land after that removal and record the pair `ACTIVE` again with its intent gone,
     for the next full reconcile or the reservation's teardown to remove. An L2 row still parked
     when the build's add lands goes on owing the removal instead (WIRE-LEDGER-2). An L2
@@ -4231,7 +4303,7 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     reservation stays active and no such reconcile comes. Before #1823 the park at the
     start of the pass reset its attempts first.
   - A removal doubled in either of these windows (the held L3 pin of the teardown, and
-    a held build the reconcile parks) is idempotent on the device. When the
+    a held L2 or L3 build the reconcile parks) is idempotent on the device. When the
     pass that takes no claim (the teardown or the reconcile) is the later of the two
     and its removal fails after the tick's released the row, its key-based failure
     write finds no row of the key that is not `RELEASED` and inserts a new FAILED

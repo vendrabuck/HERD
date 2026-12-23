@@ -479,7 +479,7 @@ async def test_moving_the_far_end_of_a_line_in_one_save_rewires_the_switch(
 
 
 @pytest.mark.timeout(90)
-async def test_a_line_drawn_again_is_disconnected_when_its_device_leaves(admin_client, wired_line):
+async def test_the_wires_of_a_line_drawn_again_are_released_whole(admin_client, wired_line):
     """The line A to B is deleted and drawn again, which gives it a new id and changes no
     cable, and saved. Taking B off then releases the whole line at that step."""
     reservation_id, a, b, c = wired_line
