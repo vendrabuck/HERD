@@ -27,8 +27,9 @@ from app.main import app
 from app.models.outbox import OutboxEvent
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.routers.reservations import bearer_scheme
-from app.schemas.reservation import UTC_RANGE_TEXT, ReservationUpdate, to_utc_instant
+from app.schemas.reservation import UTC_RANGE_TEXT, ReservationUpdate
 from app.services.reservation_service import update_reservation
+from herd_common.timeutil import to_utc_instant
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy import select

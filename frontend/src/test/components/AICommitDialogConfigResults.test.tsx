@@ -132,11 +132,29 @@ describe("AICommitDialog config results", () => {
     await waitFor(() => expect(onCommitted).toHaveBeenCalled());
     expect(toastError).toHaveBeenCalledTimes(1);
     expect(toastText()).toBe(
-      "Topology created, but 1 device config got no answer in time and may have been configured, so check it:\n" +
+      "Topology created, but 1 device config could not be confirmed and may have been applied, so check it:\n" +
         `${I("fw1")}: ${I("no answer from execution")}`,
     );
     expect(toastText()).not.toContain("failed");
     expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  // Issue #2220: execution answered, and the answer could not be read. The clause above
+  // the reason must hold for this way of reaching `unknown` as well.
+  it("does not call a push whose answer could not be read failed", async () => {
+    const reason =
+      "not confirmed: execution's answer could not be read, and the configure may have been " +
+      "applied; check the device";
+    commitAnswering([{ role: "fw1", device_id: "d1", status: "unknown", error: reason }]);
+    const { onCommitted } = renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(onCommitted).toHaveBeenCalled());
+    expect(toastText()).toBe(
+      "Topology created, but 1 device config could not be confirmed and may have been applied, so check it:\n" +
+        `${I("fw1")}: ${I(reason)}`,
+    );
+    expect(toastText()).not.toContain("failed");
+    expect(toastText()).not.toContain("no answer");
   });
 
   it("names a device the time limit left unattempted, but not one without a config", async () => {

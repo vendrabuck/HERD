@@ -88,7 +88,7 @@ describe("commitConfigProblemText", () => {
     expect(
       commitConfigProblemText([result("fw1", "unknown", "no answer from execution")]),
     ).toBe(
-      "Topology created, but 1 device config got no answer in time and may have been configured, so check it:\n" +
+      "Topology created, but 1 device config could not be confirmed and may have been applied, so check it:\n" +
         `${I("fw1")}: ${I("no answer from execution")}`,
     );
     expect(
@@ -96,7 +96,7 @@ describe("commitConfigProblemText", () => {
         "\n",
       )[0],
     ).toBe(
-      "Topology created, but 2 device configs got no answer in time and may have been configured, so check them:",
+      "Topology created, but 2 device configs could not be confirmed and may have been applied, so check them:",
     );
   });
 
@@ -131,7 +131,7 @@ describe("commitConfigProblemText", () => {
     ).toBe(
       [
         "Topology created, but 1 device config failed to apply; " +
-          "1 device config got no answer in time and may have been configured, so check it; " +
+          "1 device config could not be confirmed and may have been applied, so check it; " +
           "1 device config was not attempted before the time limit:",
         `${I("f1")}: ${I("refused")}`,
         `${I("u1")}: ${I("silent")}`,
