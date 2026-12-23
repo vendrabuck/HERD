@@ -184,9 +184,16 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_blank_api_key_becomes_empty_placeholder`)
 - **AI-PROV-14.** Stop reasons are normalized to `end_turn`, `tool_use`, `max_tokens`,
   `stop_sequence`, or `other`; on openai_compat, `stop` is `end_turn`, `tool_calls` and
-  `function_call` are `tool_use`, and `length` is `max_tokens`. \
-  Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_stop_reason_from_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_stop_reason_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_stop_reason_normalization`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_stop_reason_normalization`)
+  `function_call` are `tool_use`, `length` is `max_tokens`, and any other value or none
+  is `other`. An openai_compat reply that holds a tool call and would map to `end_turn`
+  is `tool_use` (issue #1983), since an endpoint can answer a call under `stop`, as vLLM
+  does for a named tool choice. Only `end_turn` is corrected: a reply cut at the token
+  cap keeps `max_tokens` and an unknown reason keeps `other`, whatever they hold. So the
+  assistant loop runs such a call (AI-LOOP-2), whatever tool choice the request sent;
+  the closing call, which has no loop after it, does not (AI-LOOP-9). The anthropic
+  provider maps the endpoint's own value and corrects nothing. \
+  Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_stop_reason_from_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_stop_reason_from_openai`, `_stop_reason_of_reply`) \
+  Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_stop_reason_normalization`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_stop_reason_normalization`, `test_a_reply_holding_a_call_stops_on_tool_use_only_over_end_turn`, `test_a_reply_holding_no_call_keeps_the_mapped_reason`, `test_a_forced_call_over_the_wire`); `services/ai-orchestrator/tests/test_assistant_loop_ending_tool_call_route.py` (`test_calls_an_openai_reply_holds_under_stop_are_dispatched`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_call_the_mock_sends_under_stop_is_dispatched_on_openai_compat`)
 - **AI-PROV-15.** The anthropic stream forwards only non-empty text deltas (a reasoning
   model's thinking is dropped) and ends with the same assembled response the buffered call
   would return. \
@@ -1479,8 +1486,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_with_tools`, `answer_reservation_question_streaming`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_with_tools_segments_and_usage_reflect_partial_progress_on_raise`, `test_streaming_segments_and_usage_reflect_partial_progress_on_raise`)
 - **AI-LOOP-9.** A reply that ends the loop, whatever its stop reason (`end_turn`,
-  `max_tokens`, or another, such as an OpenAI-compatible reply with `finish_reason`
-  `stop` that also holds `tool_calls`), and the closing reply after the iteration cap,
+  which an OpenAI-compatible reply holding a call never has, AI-PROV-14, `max_tokens`,
+  or another), and the closing reply after the iteration cap,
   whatever its stop reason (its request refuses tool use or, after the fallback of
   AI-LOOP-3, offers no tools, but a model can still return a call), are stored without their tool calls: the loop dispatches none of them, so none has a
   result, and both providers refuse a history that holds a tool call with no result, so
