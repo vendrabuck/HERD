@@ -607,6 +607,14 @@ After the repair budget (`AI_GENERATE_MAX_REPAIRS`, default 2) the proposal stil
 
 Commit re-validates the saved canvas against cabling before the reservation is created (issue #827). A `422 topology_unwireable` names each bad edge by role; the new topology is deleted, so nothing is left behind. A `503` means cabling could not answer, and the commit fails closed; check cabling's health and retry. See [AI_GENERATE.md](AI_GENERATE.md#commit-time-wireability-check).
 
+### `The reservation was booked, but reservations' answer could not be read` during AI commit
+
+The reservation exists and so does its topology; the commit answers 502 only because it could not read the new reservation's id. Find the reservation on the Reservations page and use it, or cancel it before you commit again: a second commit would lose its devices to the first. Requested device configurations were not applied. The `ai_commit_booking_answer_unreadable` warning of ai-orchestrator names the topology. `Failed to create topology: cabling's answer could not be read` is the same one step earlier: nothing was booked, and an empty topology with that name may be left to delete.
+
+### `the reason cannot be shown here (HTTP <status>)` during AI commit
+
+Another service refused a step with an answer that has no sentence for a person, or whose sentence names something by an id that is not one of the proposal's devices. The status is the service's own. ai-orchestrator logs one warning for it, `ai_commit_refusal_unreadable` (the answer could not be read) or `ai_commit_upstream_text_withheld` (it held an id), and the refusing service's own log says why.
+
 ### `422` during AI commit with a config-validation error
 
 The LLM produced a `config` key that isn't on the allowlist (`vlan`, `ip`, `hostname`, `description`), or put a config on a non-`Management` connection type. Either accept the proposal without `apply_configs`, or regenerate with a prompt that steers the LLM away from that config.

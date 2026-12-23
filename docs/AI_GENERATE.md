@@ -140,7 +140,7 @@ On **Accept**, a modal opens with:
 
 Click **Commit**. The orchestrator:
 
-1. Validates every device's config against the allowlist (fails with 422 here if anything is off; nothing is written).
+1. Checks what the reservation would refuse for the request alone (a start too far in the past or ahead, a window over the longest duration, a device id that is not one), and validates every device's config against the allowlist. Either fails with 422 here; nothing is written.
 2. Creates the topology in the cabling service.
 3. Saves the canvas data.
 4. Checks the saved canvas is actually wireable (see [Commit-time wireability check](#commit-time-wireability-check) below).
