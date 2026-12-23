@@ -9,13 +9,15 @@ AI-COMMIT-2): the device count by the same number, since a lower one would refus
 that can be booked, and the purpose by a number no higher.
 
 The bounded fields are read from the schema and the forwarded ones from the body
-`_create_reservation` posts, so a new `max_length` on a forwarded field, or a newly
-forwarded bounded field, fails here until it is paired below.
+`_create_reservation` posts (its dict literal and each `body[<key>] = ...`), so a new
+`max_length` on a forwarded field, or a newly forwarded bounded field, fails here until it
+is paired below.
 
 Limits: only `max_length` written in the field's own `Field(...)` call is read, as a number
 or as a constant of the same file. A bound of another kind (`min_length`, an annotated
-type, a validator, the window checks) is not seen. That a bound is applied is for the
-tests AI-COMMIT-2 names.
+type, a validator, the window checks) is not seen, and neither is a key `body` gets another
+way (`body.update(...)`, a helper). That a bound is applied is for the tests AI-COMMIT-2
+names.
 
 No service package is imported (every service names its package `app`); the files are read
 with `ast`, as in tests/unit/test_topology_name_bound_parity.py.
@@ -61,16 +63,17 @@ def _max_lengths(path: Path, class_name: str) -> dict[str, int]:
 
 def _forwarded_fields() -> set[str]:
     """The keys of the `body` dict `_create_reservation` posts to reservations."""
+    keys = []
     for node in ast.walk(ast.parse(COMMITTER_PATH.read_text())):
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "_create_reservation":
             for stmt in ast.walk(node):
-                if (
-                    isinstance(stmt, ast.Assign)
-                    and isinstance(stmt.value, ast.Dict)
-                    and [t.id for t in stmt.targets if isinstance(t, ast.Name)] == ["body"]
-                ):
-                    return {ast.literal_eval(key) for key in stmt.value.keys}
-    raise AssertionError(f"the body of _create_reservation was not found in {COMMITTER_PATH}")
+                for target in stmt.targets if isinstance(stmt, ast.Assign) else []:
+                    if ast.unparse(target) == "body" and isinstance(stmt.value, ast.Dict):
+                        keys += stmt.value.keys
+                    elif isinstance(target, ast.Subscript) and ast.unparse(target.value) == "body":
+                        keys.append(target.slice)
+    assert keys, f"the body of _create_reservation was not found in {COMMITTER_PATH}"
+    return {ast.literal_eval(key) for key in keys}
 
 
 def test_a_commit_takes_exactly_the_devices_a_reservation_takes():
