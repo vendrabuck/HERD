@@ -643,7 +643,7 @@ time (grant revoked, reservation ended), the job resolves `skipped` with the err
 cannot be answered at that moment (ACL, auth, or reservations is out), the job is not
 fired and not refused: it stays `pending` and is asked about again at later ticks, and
 ends `skipped` with `could not check in time whether the creator is authorized for this
-device; nothing was applied` only after `APPLY_JOB_CHECK_RETRY_SECONDS` (600 seconds by
+device` only after `APPLY_JOB_CHECK_RETRY_SECONDS` (600 seconds by
 default, issue #2254). This closes the gap
 where a job scheduled far in advance could still fire once its creator no longer
 qualifies. `scheduled_for` is also bounded (`apply_job_max_horizon_days`, default 30

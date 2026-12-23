@@ -77,11 +77,13 @@ no status.
 
 Apply job:
 
-- `pending`: waiting for its time, or re-queued by the stale sweep.
+- `pending`: waiting for its time or its turn (CFG-SCHED-2), re-queued by the stale
+  sweep, or put back because a fire-time check was not answered (CFG-STATE-9).
 - `running`: claimed by a scheduler and being fired.
 - `success`: execution answered a run whose status is `SUCCESS`.
 - `failed`: anything else went wrong.
-- `skipped`: the job's reservation was not active, or its creator no longer had authority.
+- `skipped`: the job's reservation was not active, its creator no longer had authority, or
+  one of the two could not be checked within the bound (CFG-SCHED-11).
 - `cancelled`: cancelled by its creator or an admin while pending.
 
 Execution run (as written by `run_driver_action`; the wiring and dynamic-instance flows
@@ -96,7 +98,7 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
 | (none) | job `pending` | `POST /devices/{id}/config-versions/{vid}/schedule`; `POST /apply-jobs/{id}/confirm` (a new row) | CFG-JOB-1 to CFG-JOB-7; CFG-JOB-11 | nothing | CFG-STATE-1 |
-| job `pending` | job `running` | the apply scheduler (`fire_job`) | conditional update on `pending` | nothing | CFG-STATE-2 |
+| job `pending` | job `running` | the apply scheduler (`fire_job`) | conditional update on `pending` and on the job's turn (CFG-SCHED-2) | nothing | CFG-STATE-2 |
 | job `pending` | job `cancelled` | `DELETE /apply-jobs/{id}` | creator or admin; conditional update on `pending` | nothing | CFG-STATE-3, CFG-STATE-4 |
 | job `running` | job `pending` | the stale sweep | `fired_at` null and claimed (`claimed_at`) over 300 seconds ago | nothing | CFG-STATE-5 |
 | job `running` | job `pending` | the apply scheduler | a fire-time check was not answered, within the bound; conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-9 |
@@ -133,8 +135,9 @@ or `RUNNING`.
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`, `confirm_dry_run_apply`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_schedule_apply_job`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_promotes_dry_run_to_real_apply`, `test_confirm_leaves_source_dry_run_intact`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`, `test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
 - **CFG-STATE-2.** The scheduler claims a due job with an update guarded on
-  `status = 'pending'`; when it changes no row, another scheduler won and this one fires
-  nothing. After the claim's commit the job is read back (`db_refusal.read_committed`):
+  `status = 'pending'` and on the job's turn among the applies of its device
+  (CFG-SCHED-2); when it changes no row, another scheduler or a cancel won, or the turn
+  has not come, and this one fires nothing. After the claim's commit the job is read back (`db_refusal.read_committed`):
   a job another request's device delete took with it (ON DELETE CASCADE) since the
   claim is not fired, and no outcome is written, nothing raised (issue #1829). \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_due_jobs`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
@@ -220,8 +223,8 @@ or `RUNNING`.
   `check_unanswered_at` (this claim's time) and, the first time, `check_unanswered_since`
   (inventory migration 0027; both null for a job whose checks were always answered). It
   writes no `error` and no `fired_at`. Only the two checks before the call to execution
-  lead here, so a job put back has sent nothing, and the next claim is an ordinary one
-  (CFG-STATE-2). A job put back can be cancelled like any `pending` job; a cancel that
+  lead here, so this claim has sent nothing (an earlier claim the stale sweep took back
+  may have, CFG-STATE-7), and the next claim is an ordinary one (CFG-STATE-2). A job put back can be cancelled like any `pending` job; a cancel that
   arrives during a try finds it `running` and answers its 409 (CFG-STATE-4). When the
   update changes no row (the stale sweep re-queued the job, and perhaps another
   scheduler claimed it), the job is left as it is. \
@@ -1295,13 +1298,22 @@ re-checking at fire time that the job may still run.
 - **CFG-SCHED-2.** Each tick runs the stale sweep (CFG-STATE-5), then takes at most 10
   `pending` jobs whose time has come: first those never put back, oldest `scheduled_for`
   first, then those put back because a check was not answered (CFG-STATE-9), the one
-  tried longest ago first, so waiting jobs take turns and never hold up one that was not
-  tried yet (issue #2254). It lists them in a session that
+  tried longest ago first, so waiting jobs take turns and take only the places a tick has
+  left (issue #2254). The applies of one device go in the order they were due
+  (`scheduled_for`, and at the same instant by id ascending, as in CFG-JOB-8), whatever
+  their checks answer: a job is not claimed while an apply of the same device due before
+  it is `pending` or `running`, and it is not listed while that one is `running` or was
+  put back, so two whose checks are answered still fire in one tick. A job that is not
+  claimed stays as it is and is tried at a later tick. A dry run sends nothing to the
+  device, so it neither waits for its turn nor is waited for. The order covers the jobs
+  recorded at the claim: a schedule request whose own checks outlast its `scheduled_for`
+  can store a job after a later one was sent, and a claim the stale sweep took back can
+  still send its configuration (CFG-STATE-7). It lists them in a session that
   ends before any claim, and fires them one after another, each in a session of its
   own, so a job that raises (an aborted transaction, a dropped connection, row locks)
-  never fails or holds up the claim of the next (issue #1834). \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_list_due_job_ids`, `_due_jobs`, `_fire_jobs`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_the_listing_takes_untried_jobs_first_then_the_longest_waiting`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
+  never fails the claim of the next, or holds it up with a lock (issue #1834). \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`, `_list_due_job_ids`, `_due_jobs`, `_in_turn`, `fire_job`, `_fire_jobs`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_due_jobs_returns_only_pending_and_due`, `test_run_scheduler_loop_fires_due_jobs`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked`, `test_a_later_apply_first_tried_when_acl_is_back_waits_for_the_earlier`, `test_a_later_apply_whose_own_check_is_answered_waits_for_the_earlier`, `test_one_missed_answer_does_not_turn_two_applies_of_one_tick_around`, `test_two_applies_of_one_device_due_in_one_tick_both_fire_in_it`, `test_applies_that_wait_their_turn_leave_the_places_of_a_tick`, `test_a_dry_run_has_no_turn_to_wait_for_or_to_give`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_the_listing_takes_untried_jobs_first_then_the_longest_waiting`, `test_a_job_goes_unless_an_apply_of_its_device_due_earlier_is_not_finished`, `test_two_schedulers_send_the_applies_of_a_device_in_the_order_they_were_due`, `test_a_later_apply_waits_while_another_scheduler_checks_the_earlier`, `test_a_later_apply_waits_for_a_claim_the_sweep_took_back`, `test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_crash`, `test_applies_that_wait_their_turn_take_no_place_in_a_tick`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`)
 - **CFG-SCHED-3.** A tick that fails waits twice as long as the last, up to ten
   intervals or 300 seconds, whichever is larger; a good tick resets the wait. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`run_scheduler_loop`) \
@@ -1362,23 +1374,27 @@ re-checking at fire time that the job may still run.
 
 - **CFG-SCHED-11.** A job whose reservation (CFG-SCHED-5) or creator (CFG-SCHED-6) could
   not be checked stays scheduled and is tried again at later ticks (CFG-STATE-9, issue
-  #2254), for up to `APPLY_JOB_CHECK_RETRY_SECONDS` (600; 0 to 86400), measured from the
-  claim of its first unanswered try, not from `scheduled_for`, so a job first tried late
-  is kept as long. Each try makes every check of CFG-SCHED-4 anew, and its answer
+  #2254), until a try `APPLY_JOB_CHECK_RETRY_SECONDS` (600; 0 to 86400) or more after the
+  first unanswered one. The wait is measured from the claim of that first try, not from
+  `scheduled_for`, so a job first tried late is kept as long. It ends at a try, not at a
+  moment: with a slow peer, or more waiting jobs than a tick takes, the tries lie further
+  apart and a job is kept longer than the bound. A later apply of the same device waits
+  meanwhile (CFG-SCHED-2). Waiting for a turn is not a try: it marks nothing unanswered,
+  and the later job's own wait starts at its own first unanswered try. Each try makes every check of CFG-SCHED-4 anew, and its answer
   decides: a yes fires the job, a no skips it with the reason of CFG-SCHED-5 or
   CFG-SCHED-6, also at a try that comes after the bound. A try claimed that long after
   the first, still without an answer, ends the job `skipped` with
-  `could not check in time whether the reservation is active; nothing was applied` or
-  `could not check in time whether the creator is authorized for this device; nothing
-  was applied` (the check that was not answered at that try), with `fired_at` set. With
+  `could not check in time whether the reservation is active` or
+  `could not check in time whether the creator is authorized for this device` (the check that was not answered at that try), with `fired_at` set. With
   0 the first unanswered try ends it. A job that fired late keeps its `scheduled_for`
   beside its `fired_at`, and while it waits it reads `pending`. No dry run or
-  confirmation expires: a job fires the version it names whenever its checks pass. The
+  confirmation expires: a job fires the version it names whenever its turn comes and its
+  checks pass. The
   call to execution is never repeated: a transport error there ends the job `failed`
   (CFG-SCHED-9), since the call may have reached the device. A job `skipped` before this
   rule keeps its row as it is. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_put_back`, `fire_job`, `RESERVATION_UNCHECKED_ERROR`, `CREATOR_UNCHECKED_ERROR`); `services/inventory/app/config.py` (`Settings`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_the_reasons_are_fixed_and_say_what_was_established`, `test_a_job_whose_check_is_not_answered_waits_and_then_fires_once`, `test_a_no_after_the_wait_skips_the_job_with_the_reason_the_service_gave`, `test_a_check_not_answered_within_the_bound_ends_the_job_with_that_reason`, `test_a_yes_after_the_bound_still_fires_the_job`, `test_a_bound_of_zero_keeps_no_job`, `test_without_an_internal_token_nobody_is_asked_and_the_job_waits`, `test_an_apply_execution_did_not_answer_is_never_repeated`, `test_a_wait_outside_its_range_is_refused`, `test_a_wait_inside_its_range_is_taken`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_two_schedulers_end_a_job_kept_past_the_bound_once`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_the_reasons_are_fixed_and_say_what_was_established`, `test_a_job_whose_check_is_not_answered_waits_and_then_fires_once`, `test_a_no_after_the_wait_skips_the_job_with_the_reason_the_service_gave`, `test_a_check_not_answered_within_the_bound_ends_the_job_with_that_reason`, `test_a_yes_after_the_bound_still_fires_the_job`, `test_a_bound_of_zero_keeps_no_job`, `test_without_an_internal_token_nobody_is_asked_and_the_job_waits`, `test_an_apply_execution_did_not_answer_is_never_repeated`, `test_an_apply_behind_one_that_ends_at_its_bound_has_its_own_wait`, `test_a_wait_outside_its_range_is_refused`, `test_a_wait_inside_its_range_is_taken`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_two_schedulers_end_a_job_kept_past_the_bound_once`)
 
 **Out of scope.** A limit on how late a job may fire when the scheduler itself was not
 running: a due job is tried at the first tick at or after its time, however late that is.
@@ -2966,7 +2982,7 @@ The calls other services make to this area are section 7 and, for ai-orchestrato
 | `APPLY_SCHEDULER_ENABLED` (inventory) | `true` | Runs the apply scheduler in this process (CFG-SCHED-1) |
 | `APPLY_SCHEDULER_INTERVAL_SECONDS` (inventory) | `30` | Tick interval and the base of the failure backoff (CFG-SCHED-1, CFG-SCHED-3) |
 | `APPLY_JOB_MAX_HORIZON_DAYS` (inventory) | `30` | How far ahead a job may be scheduled (CFG-JOB-2) |
-| `APPLY_JOB_CHECK_RETRY_SECONDS` (inventory) | `600` | How long a due job whose fire-time check was not answered is kept and tried again (CFG-SCHED-11) |
+| `APPLY_JOB_CHECK_RETRY_SECONDS` (inventory) | `600` | How long after its first unanswered fire-time check a due job is still tried again when the next try is not answered either (CFG-SCHED-11) |
 | `EXECUTION_SERVICE_URL`, `ACL_SERVICE_URL`, `RESERVATIONS_SERVICE_URL` (inventory) | the compose service names | Upstreams of section 10 |
 | `INTERNAL_API_TOKEN` (both) | empty | Inventory: empty makes no internal-token call: a request fails closed (CFG-AUTH-4, CFG-JOB-4), and a due job is kept, then skipped (CFG-SCHED-5, CFG-SCHED-11). Execution: empty answers 500 on its internal routes (CFG-EXEC-6) |
 | `EXECUTION_TIMEOUT_SECONDS` (execution) | `30` | Timeout of every non-`status` driver call (CFG-SBX-5) |
