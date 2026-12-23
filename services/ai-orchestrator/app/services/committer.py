@@ -26,6 +26,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+from herd_common.upstream_body import NOT_JSON, WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES
 
 from app.config import settings
@@ -150,7 +151,8 @@ def _detail(resp: httpx.Response) -> str:
 
 
 # Issue #2197 (AI-COMMIT-21): what stands in for an upstream's text that holds an id
-# which is not one of the commit's own devices.
+# which is not one of the commit's own devices, and for a refused booking whose body
+# cannot be read.
 REASON_NOT_SHOWN_TEXT = "the reason cannot be shown here (HTTP {status})"
 
 # A UUID as text, with or without its hyphens.
@@ -748,14 +750,27 @@ def _unreachable_lines(edges: Any, roles: Mapping[str, str]) -> list[dict[str, A
 
 def _refused_edges(resp: httpx.Response) -> Any:
     """The `unreachable_edges` beside a 422's `detail`, whatever its shape; None for
-    any other answer."""
+    any other answer, a 422 whose body is not JSON among them. Raises
+    UpstreamBodyUnusable for a 422 whose body is nested too deep or is not an object."""
     if resp.status_code != 422:
         return None
     try:
-        body = resp.json()
-    except ValueError:
-        return None
-    return body.get("unreachable_edges") if isinstance(body, dict) else None
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable as exc:
+        if exc.reason == NOT_JSON:
+            return None
+        raise
+    return body.get("unreachable_edges")
+
+
+def _unreadable_refusal(reason: str, shown: str) -> CommitError:
+    """The 422 for a refused booking whose body, or whose `unreachable_edges`, cannot be
+    read (AI-COMMIT-11): the fixed text `shown`, logged with the status and `reason`, a
+    fixed code of `herd_common.upstream_body`, only."""
+    logger.warning(
+        "ai_commit_booking_refusal_unreadable", extra={"status_code": 422, "reason": reason}
+    )
+    return CommitError(422, f"Failed to create reservation: {shown}")
 
 
 async def _create_reservation(
@@ -777,7 +792,11 @@ async def _create_reservation(
         roles = _roles_by_device_id(req)
         # Issue #2197: a line whose cable went away after the commit's own check is
         # answered as that check answers one.
-        edges = _refused_edges(resp)
+        try:
+            edges = _refused_edges(resp)
+        except UpstreamBodyUnusable as exc:
+            shown = REASON_NOT_SHOWN_TEXT.format(status=resp.status_code)
+            raise _unreadable_refusal(exc.reason, shown) from exc
         lines = _unreachable_lines(edges, roles)
         if lines is not None:
             raise _unwireable(topology_id, lines)
@@ -785,7 +804,7 @@ async def _create_reservation(
         if gone:
             reason = f"{', '.join(gone)} not found in inventory"
         elif edges is not None:
-            reason = LINES_NOT_WIREABLE_TEXT
+            raise _unreadable_refusal(WRONG_FIELD, LINES_NOT_WIREABLE_TEXT)
         else:
             reason = _shown_text(_detail(resp), resp.status_code, roles)
         message = f"Failed to create reservation: {reason}"

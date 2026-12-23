@@ -1211,11 +1211,17 @@ route `POST /commit` (body `CommitRequest`); the flow in
   in it; each entry is rebuilt as the two roles and the reason, with an empty `edge_id`,
   since reservations names no line there. The reason is the `reason` cabling's
   validation gives a line, the field the commit's own check relays. Any other
-  `unreachable_edges` value but null is answered `Failed to create reservation: one or
-  more proposed connections cannot be wired with the current cabling`. Every `<detail>`
-  here is shown as AI-COMMIT-21 says. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_unreachable_lines`, `_refused_edges`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
+  `unreachable_edges` value but null, with no device missing as above, is answered
+  `Failed to create reservation: one or more proposed connections cannot be wired with
+  the current cabling`. A 422 whose body is nested too deep to read, or is JSON but not
+  an object, says nothing of its cause and is answered `Failed to create reservation: the
+  reason cannot be shown here (HTTP 422)`; a 422 whose body is not JSON keeps the text
+  relay. For an unreadable list or body one warning `ai_commit_booking_refusal_unreadable`
+  logs the status and a fixed reason code of `herd_common.upstream_body` (`wrong_field`
+  for the list, `too_deep` or `wrong_type` for the body), nothing of the body. Every
+  `<detail>` here is shown as AI-COMMIT-21 says. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_unreachable_lines`, `_refused_edges`, `_unreadable_refusal`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_answers_fixed_words_for_a_422_body_it_cannot_read`, `test_commit_keeps_the_text_relay_for_a_422_that_is_not_json`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
@@ -1289,7 +1295,9 @@ route `POST /commit` (body `CommitRequest`); the flow in
   where the reservation create or a push is refused, and a text holding any other UUID is
   replaced whole by `the reason cannot be shown here (HTTP <status>)`, logged as
   `ai_commit_upstream_text_withheld` with the status, the count, and the first five ids,
-  never the text. A text with no UUID is relayed as it came. Ids stay in the answer as
+  never the text. A text with no UUID is relayed as it came. A reservation create's 422
+  whose body is nested too deep to read, or is JSON but not an object, gives no text to
+  relay and is answered with the same fixed words (AI-COMMIT-11). Ids stay in the answer as
   data: `device_id` in a window conflict and in `config_results`, and the `edge_id` of
   AI-COMMIT-10. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_shown_text`, `_roles_by_device_id`, `REASON_NOT_SHOWN_TEXT`, `_create_topology`, `_update_topology_canvas`, `_validate_topology_wireable`, `_create_reservation`, `_apply_configs`) \

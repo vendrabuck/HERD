@@ -17,7 +17,10 @@ import respx
 from app import config as config_module
 from app.main import app
 from app.schemas.generate import COMMIT_MAX_DEVICES
+from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from httpx import ASGITransport, AsyncClient
+
+from tests._json_depth import deep_array, past_the_parser_here
 
 CABLING_URL = config_module.settings.cabling_service_url.rstrip("/")
 RESERVATIONS_URL = config_module.settings.reservations_service_url.rstrip("/")
@@ -377,13 +380,23 @@ async def _commit_against_reservations_answer(async_client, status, body, commit
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
-        mock.post(f"{RESERVATIONS_URL}/").respond(status, json=body)
+        answer = {"content": body} if isinstance(body, bytes) else {"json": body}
+        mock.post(f"{RESERVATIONS_URL}/").respond(status, **answer)
         rollback = mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
         headers = {"Authorization": f"Bearer {_user_token()}"}
         async with async_client as client:
             resp = await client.post("/commit", json=commit_body or _commit_body(), headers=headers)
     assert rollback.called
     return resp
+
+
+def _only_record(caplog, event):
+    """(the one record of `event`, its `extra` fields), with nothing beside the name in
+    its message."""
+    [record] = [r for r in caplog.records if r.msg == event]
+    assert not record.args
+    assert record.exc_info is None
+    return record, {k: v for k, v in vars(record).items() if k not in RESERVED_LOG_RECORD_ATTRS}
 
 
 async def test_commit_relays_a_window_conflict_as_its_structured_list(async_client):
@@ -675,12 +688,58 @@ _UNREADABLE_EDGES = {
 
 
 @pytest.mark.parametrize("case", sorted(_UNREADABLE_EDGES))
-async def test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read(async_client, case):
-    resp = await _commit_against_reservations_answer(
-        async_client, 422, {"detail": _UNREACHABLE, "unreachable_edges": _UNREADABLE_EDGES[case]}
-    )
+async def test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read(
+    async_client, caplog, case
+):
+    """One warning says so, with a fixed code and the status, nothing of the body."""
+    with caplog.at_level("WARNING"):
+        resp = await _commit_against_reservations_answer(
+            async_client,
+            422,
+            {"detail": _UNREACHABLE, "unreachable_edges": _UNREADABLE_EDGES[case]},
+        )
     assert resp.status_code == 422
     assert resp.json() == {"detail": _LINES_NOT_WIREABLE}
+    _record, extra = _only_record(caplog, "ai_commit_booking_refusal_unreadable")
+    assert extra == {"status_code": 422, "reason": "wrong_field"}
+
+
+def _too_deep_422() -> bytes:
+    deep = past_the_parser_here(deep_array)
+    return b'{"detail": "a sentence", "unreachable_edges": ' + deep + b"}"
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (_too_deep_422, "too_deep"),
+        (lambda: b'["a sentence"]', "wrong_type"),
+        (lambda: b'"a sentence"', "wrong_type"),
+        (lambda: b"null", "wrong_type"),
+    ],
+    ids=["nested too deep", "a list", "a string", "null"],
+)
+async def test_commit_answers_fixed_words_for_a_422_body_it_cannot_read(
+    async_client, caplog, body, reason
+):
+    """A body `read_json_body` cannot hand back as an object says nothing of its cause, so
+    neither does the answer: 422, fixed words, the topology deleted, one warning."""
+    with caplog.at_level("WARNING"):
+        resp = await _commit_against_reservations_answer(async_client, 422, body())
+    assert resp.status_code == 422
+    assert resp.json() == {
+        "detail": "Failed to create reservation: the reason cannot be shown here (HTTP 422)"
+    }
+    _record, extra = _only_record(caplog, "ai_commit_booking_refusal_unreadable")
+    assert extra == {"status_code": 422, "reason": reason}
+
+
+async def test_commit_keeps_the_text_relay_for_a_422_that_is_not_json(async_client, caplog):
+    with caplog.at_level("WARNING"):
+        resp = await _commit_against_reservations_answer(async_client, 422, b"busy")
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": "Failed to create reservation: busy"}
+    assert "ai_commit_booking_refusal_unreadable" not in caplog.text
 
 
 @pytest.mark.parametrize("status", [409, 422])
@@ -698,18 +757,22 @@ async def test_commit_takes_unreachable_edges_only_from_a_422(async_client, stat
 
 # --- No refusal shows an id (issue #2197, AI-COMMIT-21) -------------------------------
 
+SIX_IDS = [str(uuid.UUID(int=n)) for n in range(1, 7)]
 
+
+# `withheld` is the ids the log names, None for a text that is shown.
 @pytest.mark.parametrize(
-    ("status", "body", "shown"),
+    ("status", "detail", "shown", "withheld"),
     [
-        (422, {"detail": _UNREACHABLE}, None),
-        (422, {"detail": {"error": "topology_device_not_member", "device_ids": [LINE_ID]}}, None),
-        (422, {"detail": f"Device {FOREIGN_DEVICE} not found in inventory"}, None),
-        (422, {"detail": f"{DEVICE_A} and {LINE_ID}"}, None),
-        (409, {"detail": f"line {LINE_ID.replace('-', '').upper()}"}, None),
-        (422, {"detail": f"Device {DEVICE_B.upper()} is busy"}, "Device fw-b is busy"),
-        (422, {"detail": f"{DEVICE_B} then {DEVICE_A}"}, "fw-b then fw-a"),
-        (503, {"detail": "inventory is down"}, "inventory is down"),
+        (422, _UNREACHABLE, None, [LINE_ID]),
+        (422, {"error": "topology_device_not_member", "device_ids": [LINE_ID]}, None, [LINE_ID]),
+        (422, f"Device {FOREIGN_DEVICE} not found in inventory", None, [FOREIGN_DEVICE]),
+        (422, f"{DEVICE_A} and {LINE_ID}", None, [LINE_ID]),
+        (409, f"line {LINE_ID.replace('-', '').upper()}", None, [LINE_ID]),
+        (422, f"lines {', '.join(SIX_IDS)}", None, SIX_IDS),
+        (422, f"Device {DEVICE_B.upper()} is busy", "Device fw-b is busy", None),
+        (422, f"{DEVICE_B} then {DEVICE_A}", "fw-b then fw-a", None),
+        (503, "inventory is down", "inventory is down", None),
     ],
     ids=[
         "a line, with no list beside it",
@@ -717,19 +780,28 @@ async def test_commit_takes_unreachable_edges_only_from_a_422(async_client, stat
         "a device of someone else",
         "a device of the commit beside a line",
         "an id with no hyphens",
+        "six lines",
         "a device of the commit in upper case",
         "two devices of the commit",
         "no id at all",
     ],
 )
-async def test_a_refused_booking_never_shows_an_id(async_client, caplog, status, body, shown):
+async def test_a_refused_booking_never_shows_an_id(
+    async_client, caplog, status, detail, shown, withheld
+):
+    """A withheld text is logged with the status, the count, and the first five ids, and
+    is itself nowhere in the record."""
     with caplog.at_level("WARNING"):
-        resp = await _commit_against_reservations_answer(async_client, status, body)
+        resp = await _commit_against_reservations_answer(async_client, status, {"detail": detail})
     assert resp.status_code == status
     text = shown or f"the reason cannot be shown here (HTTP {status})"
     assert resp.json() == {"detail": f"Failed to create reservation: {text}"}
-    withheld = [r for r in caplog.records if r.message == "ai_commit_upstream_text_withheld"]
-    assert len(withheld) == (0 if shown else 1)
+    if withheld is None:
+        assert "ai_commit_upstream_text_withheld" not in caplog.text
+        return
+    record, extra = _only_record(caplog, "ai_commit_upstream_text_withheld")
+    assert extra == {"status_code": status, "ids": withheld[:5], "id_count": len(withheld)}
+    assert not [k for k, v in vars(record).items() if str(detail) in str(v)]
 
 
 @pytest.mark.parametrize("step", ["create", "save", "validate"])
