@@ -2480,8 +2480,8 @@ async def _apply_wiring_pairs(
     `claims` (issue #817) is the retry pass's per-row claim ledger, passed together
     with `retry_row_ids`: each retried row is claimed by a compare-and-swap on
     `claimed_until` immediately before its own driver call, and a row another channel
-    already holds is not driven at all. The reconcile path passes neither and claims
-    nothing; it drives the intended set, not a loaded FAILED row.
+    already holds is not driven at all. The reconcile path passes neither; it drives the
+    intended set, not a loaded FAILED row, and holds a pair's FAILED row through `parks`.
 
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED builds it settles (WIRE-STALE-1), keyed by (switch_id, canonical pair). Each
@@ -2490,7 +2490,14 @@ async def _apply_wiring_pairs(
     removals before it, or right before the failure write on a switch that cannot be
     driven or whose login failed), and a declined park drives and writes nothing for
     the pair. So the hold covers the row's own removal, however long the switches
-    ahead of it took.
+    ahead of it took. Its ledger also holds the FAILED row of each pair the reconcile
+    connects, at the same step (`hold_l1_build`, issue #2283): a pair whose row a retry
+    pass is driving at that moment is left to that pass, driven and written nothing for.
+
+    A release admitted by `pair_needs_release` is settled with no driver call when a newer
+    row of another reservation holds one of its ports (`settle_release_if_port_held`,
+    issue #2283), for the reconcile and the teardown. The retry channels made that check
+    on the rows they loaded, before this call.
 
     `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
     before this apply: at the start of each switch, before its reads, the holds of the
@@ -2524,9 +2531,11 @@ async def _apply_wiring_pairs(
     )
     from app.services.l1_assignment_service import (
         canonical_port_pair,
+        hold_l1_build,
         is_pair_active,
         pair_needs_release,
         record_l1_failed,
+        settle_release_if_port_held,
     )
     from app.services.wiring_claim import park_planned, switch_walk_budget
 
@@ -2536,13 +2545,30 @@ async def _apply_wiring_pairs(
     def _retry_id(switch_id: str, port_a: str, port_b: str) -> uuid.UUID | None:
         return retry_ids.get((switch_id, *canonical_port_pair(port_a, port_b)))
 
-    async def _may_remove(db, switch_id: str, port_a: str, port_b: str) -> bool:
-        return await park_planned(
+    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        # Issue #1823: a stale build the reconcile settles is parked and held here, at its
+        # own step, so its hold starts at its own removal.
+        if not await park_planned(
             parks,
             db,
             (switch_id, *canonical_port_pair(port_a, port_b)),
             holds=holds,
             model=L1ConnectionAssignment,
+        ):
+            return False
+        if not await pair_needs_release(db, res_uuid, uuid.UUID(switch_id), port_a, port_b):
+            # Nothing believed live for this pair (already released, never applied, or a
+            # FAILED row whose intended is ACTIVE): an idempotent no-op.
+            return False
+        # A retry pass (`claims`) settled its superseded rows before this apply, under
+        # their claim guard.
+        return claims is not None or not await settle_release_if_port_held(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b
+        )
+
+    async def _may_build(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        return parks is None or await hold_l1_build(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b, parks.holds
         )
 
     # Protected ports (BB-PROT-3): one read for every switch with a build, before any
@@ -2654,6 +2680,8 @@ async def _apply_wiring_pairs(
         if load_error is not None or driver_path is None:
             async with get_db_session() as db:
                 for port_a, port_b, phys in build_pairs:
+                    if not await _may_build(db, switch_id, port_a, port_b):
+                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2668,9 +2696,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _may_remove(db, switch_id, port_a, port_b):
-                        continue
-                    if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
+                    if await _release_is_due(db, switch_id, port_a, port_b):
                         await record_l1_failed(
                             db,
                             res_uuid,
@@ -2723,6 +2749,8 @@ async def _apply_wiring_pairs(
                 # would have applied on this switch is parked FAILED with the attempts,
                 # tagged with the direction it was going (issue #369).
                 for port_a, port_b, phys in build_pairs:
+                    if not await _may_build(db, switch_id, port_a, port_b):
+                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2737,9 +2765,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _may_remove(db, switch_id, port_a, port_b):
-                        continue
-                    if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
+                    if await _release_is_due(db, switch_id, port_a, port_b):
                         await record_l1_failed(
                             db,
                             res_uuid,
@@ -2758,14 +2784,7 @@ async def _apply_wiring_pairs(
             # Release-before-build. Disconnect the released pairs first so a moved
             # cable frees its port before the rebuild claims it.
             for port_a, port_b, phys in release_pairs:
-                # Issue #1823: a stale build the reconcile settles is parked and held
-                # here, at its own step, so its hold starts at its own removal.
-                if not await _may_remove(db, switch_id, port_a, port_b):
-                    continue
-                if not await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
-                    # Nothing believed live for this pair (already released, never
-                    # applied, or a FAILED row whose intended is ACTIVE): an
-                    # idempotent no-op, no driver call and no hardware touch.
+                if not await _release_is_due(db, switch_id, port_a, port_b):
                     continue
                 await _apply_one_port_action(
                     db,
@@ -2790,6 +2809,8 @@ async def _apply_wiring_pairs(
 
             # Build the built pairs.
             for port_a, port_b, phys in build_pairs:
+                if not await _may_build(db, switch_id, port_a, port_b):
+                    continue
                 if await is_pair_active(db, res_uuid, switch_uuid, port_a, port_b):
                     # Convergent replay: the pair is already ACTIVE for this
                     # reservation, so the build is a no-op success, not a driver call.
@@ -6136,6 +6157,15 @@ class WiringPassLockLost(Exception):
     naks the event and the wiring lag sweep counts the reservation failed."""
 
 
+class WiringPairHeld(TransientUpstreamError):
+    """A retry pass was driving an L1 pair the other way when a wiring_changed pass
+    reached it (`ParkHolds.opposed`, issue #2283): connecting one the fork no longer asks
+    for, or disconnecting one it asks for. The pass left the pair to it, so once that
+    drive ends the switch may not hold what the fork asks for. Raised after the pass did
+    everything else and before its stamp, so the event is applied again like one whose
+    upstream did not answer: nacked with the usual delays, then the lag sweep's."""
+
+
 class WiringPassSlot:
     """What `wiring_pass_slot` yields: `held`, whether this pass holds the slot, and
     `ensure_held`, the check a pass makes before each layer and before its stamp."""
@@ -6277,7 +6307,8 @@ async def handle_wiring_changed(
 
     The version is stamped after the pass even when it left FAILED rows (the version
     was processed). An UPSTREAM cabling/inventory failure raises TransientUpstreamError
-    and NAKs; a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
+    and NAKs, and so does WiringPairHeld, a pair a retry pass was driving the other way;
+    a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
 
     Right after the fork read, the protected ports of every device an intended wire
     names are read in one `get_protected_ports` call (BB-PROT-5), so the layers below
@@ -6400,7 +6431,16 @@ async def _apply_wiring_changed(
         # (ACTIVE UNION FAILED intended-ACTIVE) so stale failed builds are settled,
         # but builds keep diffing desired against ACTIVE rows ONLY. Widening the
         # build diff would make a failed-but-still-intended pair look "current" and
-        # stop being rebuilt by the reconcile, a regression.
+        # stop being rebuilt by the reconcile, a regression. The one exception (issue
+        # #2283) is such a pair whose attempts reached the retry cap: the fork asked for it
+        # already when it failed, so this version did not change it, and it waits for a
+        # manual retry as it does with the tick. A pinned reason is no part of that, since
+        # a re-save is its recovery.
+        past_cap = {
+            key
+            for key, row in failed_intended_active.items()
+            if row.attempts >= settings.wiring_retry_max_attempts
+        }
         release_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
         build_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
         for key in current.keys() - desired.keys():
@@ -6421,7 +6461,7 @@ async def _apply_wiring_changed(
             # retry channels, clearing the hold.
             l1_parks.plan(key, stale_row.id)
             release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
-        for key in desired.keys() - current.keys():
+        for key in desired.keys() - current.keys() - past_cap:
             switch_id, ca, cb = key
             build_by_switch.setdefault(switch_id, []).append(desired[key])
 
@@ -6456,6 +6496,11 @@ async def _apply_wiring_changed(
             get_db_session,
             holds=holds,
         )
+        if holds.opposed:
+            raise WiringPairHeld(
+                f"{len(holds.opposed)} L1 pair(s) of reservation {reservation_id} are being "
+                "driven the other way by a retry"
+            )
 
     # Advance the monotonic marker: the version was processed (Decision 4/6), even if
     # the pass left FAILED rows for the Decision 6 retry channel.

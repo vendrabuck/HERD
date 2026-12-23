@@ -824,10 +824,14 @@ async def supersede_release_if_reclaimed(
     superseding evidence lives in a DIFFERENT reservation's ACTIVE row, which only a
     cross-reservation, port-level query reaches. Returns True when the row was
     superseded (and now RELEASED), False when a driver disconnect is still warranted.
+
+    Only a row recorded no earlier than this one (`created_at`) is newer (issue #2283).
+    An older row on the port is the one whose cross-connect is gone: this pair was made
+    over it, so this pair is the one on the switch, and its disconnect is driven.
     """
     ca, cb = canonical_port_pair(row.port_a, row.port_b)
     result = await db.execute(
-        select(L1ConnectionAssignment.id).where(
+        select(L1ConnectionAssignment.created_at).where(
             L1ConnectionAssignment.switch_device_id == row.switch_device_id,
             L1ConnectionAssignment.reservation_id != row.reservation_id,
             L1ConnectionAssignment.status == "ACTIVE",
@@ -837,11 +841,95 @@ async def supersede_release_if_reclaimed(
             ),
         )
     )
-    if result.first() is None:
+    if all(_strictly_after(row.created_at, created_at) for created_at in result.scalars()):
         return False
     await release_l1_connection(
         db, row.reservation_id, row.switch_device_id, row.port_a, row.port_b
     )
+    return True
+
+
+async def settle_release_if_port_held(
+    db: AsyncSession,
+    reservation_id: uuid.UUID | str,
+    switch_device_id: uuid.UUID | str,
+    port_a: str,
+    port_b: str,
+) -> bool:
+    """`supersede_release_if_reclaimed` for a pass that names its removal by key, not by a
+    row it loaded: the terminal teardown and the wiring_changed reconcile (issue #2283).
+
+    Called right after `pair_needs_release` admitted the pair, on the row that gate judged
+    (the key's first live row in `KEY_ROW_ORDER`), which here is mostly an ACTIVE one. True
+    when a newer row of another reservation holds a port of the pair: the row is then
+    RELEASED and the caller drives nothing for it.
+    """
+    row = (
+        await db.execute(
+            select(L1ConnectionAssignment)
+            .where(
+                *_key_rows(
+                    _as_uuid(reservation_id),
+                    _as_uuid(switch_device_id),
+                    *canonical_port_pair(port_a, port_b),
+                )
+            )
+            .order_by(*KEY_ROW_ORDER)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row is not None and await supersede_release_if_reclaimed(db, row)
+
+
+async def hold_l1_build(
+    db: AsyncSession,
+    reservation_id: uuid.UUID | str,
+    switch_device_id: uuid.UUID | str,
+    port_a: str,
+    port_b: str,
+    holds: ParkHolds,
+) -> bool:
+    """Take a pair's FAILED row for the wiring_changed reconcile's own connect; True when
+    the reconcile may drive it (issue #2283).
+
+    The reconcile builds every intended pair that is not ACTIVE, so it meets rows a retry
+    channel may be driving at that moment. The row is read under its lock:
+
+      - no FAILED row: nothing a retry could hold, so True with nothing written;
+      - a FAILED row nobody holds: `claimed_until` is set to now plus one row's
+        `claim_budget()` and recorded in `holds`, so neither the retry tick's due select
+        nor a claim takes it while the reconcile connects it. Its direction, attempts, and
+        reason stay as they are: the connect's record writes them, and clears the stamp;
+      - a FAILED row under a live claim: False, nothing written. The holder drives it. When
+        it drives the pair's disconnect, the pair's key joins `holds.opposed`: the holder
+        undoes what the pass wants, so the pass may not count as done.
+    """
+    row = (
+        (
+            await db.execute(
+                _key_row_for_write(
+                    _as_uuid(reservation_id),
+                    _as_uuid(switch_device_id),
+                    *canonical_port_pair(port_a, port_b),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if row is None or row.status != "FAILED":
+        await db.commit()
+        return True
+    key = (str(row.switch_device_id), row.port_a, row.port_b)
+    stamp = park_hold_stamp(row.claimed_until, claim_budget())
+    if stamp is None:
+        if row.intended != "ACTIVE":
+            holds.opposed.add(key)
+        await db.commit()
+        return False
+    row.claimed_until = stamp
+    await db.commit()
+    holds.record(L1ConnectionAssignment, row.id, stamp, key)
     return True
 
 
@@ -1209,8 +1297,10 @@ async def park_stale_l1_build(
         (`claimed_until` now plus `hold_budget`, or one row's `claim_budget()` when
         none is given, `wiring_claim.park_hold_stamp`), so neither the retry tick's due
         select nor a claim takes it while the pass drives it; a row still intended
-        ACTIVE under a live claim (a retry pass's build claim) is parked with that
-        claim cleared and no hold, as before #1814;
+        ACTIVE under a live claim (a retry pass's build claim) is left as it is, its key
+        joins `hold.opposed`, and None is answered: the holder is connecting what the pass
+        wants gone, so the pass drives nothing for it and is applied again (issue #2283;
+        before, the claim was cleared and both drove the pair);
       - a FAILED row another writer moved into the release direction since the pass
         read it keeps its direction, attempts, and reason, and is held the same way
         when no pass holds it; under another pass's live claim it is left as it is and
@@ -1243,10 +1333,12 @@ async def park_stale_l1_build(
     budget = hold_budget if hold_budget is not None else claim_budget()
     stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
     key = (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b))
+    if hold is not None and stamp is None:
+        if row.intended == "ACTIVE":
+            hold.opposed.add(key)
+        await db.rollback()
+        return None
     if hold is not None and row.intended != "ACTIVE":
-        if stamp is None:
-            await db.rollback()
-            return None
         row.claimed_until = stamp
         await db.commit()
         hold.record(L1ConnectionAssignment, row.id, stamp, key)
@@ -1256,7 +1348,7 @@ async def park_stale_l1_build(
     row.last_error = reason
     row.claimed_until = stamp
     await db.commit()
-    if hold is not None and stamp is not None:
+    if hold is not None:
         hold.record(L1ConnectionAssignment, row.id, stamp, key)
     logger.warning(
         "Build intent gone for L1 assignment %s (switch %s pair (%s, %s), reservation %s); "
