@@ -259,14 +259,17 @@ async def _pending_join_elsewhere(
 
 
 async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: uuid.UUID) -> bool:
-    """Park the pending join `_pending_join_elsewhere` found as an owed removal, in the
-    caller's transaction (no commit); True when the row was still that pending join.
+    """Park a pending join as an owed removal, in the caller's transaction (no commit);
+    True when the row was still that pending join: the one `_pending_join_elsewhere` found,
+    or one beside an ACTIVE row of its port (`settle_pending_join_beside_an_active_row`,
+    whose allocation may be RELEASED).
 
     One compare-and-swap UPDATE: FAILED intended RELEASED on the allocation it names,
     attempts 0 (the release direction has not failed yet), JOIN_MOVED_PENDING_REMOVAL in
     place of any reason (a pinned one was a join's failure, not a removal's), its claim
-    cleared as every park of a build row clears it (WIRE-CLAIM-2). The caller commits it
-    with the insert of the join's own row, so no commit holds one without the other.
+    cleared as every park of a build row clears it (WIRE-CLAIM-2). A writer of a join
+    commits it with the insert of the join's own row, so no commit holds one without the
+    other.
 
     The retry drives the removal, so after a join that landed; by decision the save does
     not drive it before the join. A retry's add that was in flight on this allocation when
@@ -1716,10 +1719,13 @@ async def is_membership_active(
     switch_device_id: uuid.UUID | str,
     port: str,
 ) -> bool:
-    """True when this reservation already holds an ACTIVE membership for the port.
+    """True when this reservation already holds an ACTIVE membership for the port, on any
+    allocation.
 
     The idempotency gate for a join: a build whose (switch, port) is already ACTIVE for
-    this reservation is a convergent no-op, not a driver call. Mirrors is_pair_active.
+    this reservation is a convergent no-op, not a driver call. Mirrors is_pair_active. The
+    apply settles a retried row it gates out this way while the port's ACTIVE row is on
+    another allocation (`settle_pending_join_beside_an_active_row`, issue #2176).
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1732,6 +1738,122 @@ async def is_membership_active(
         )
     )
     return result.first() is not None
+
+
+def _is_pending_join_beside_an_active_row():
+    """SQL: the row is a pending join (FAILED intended ACTIVE) of a port that this
+    reservation is ACTIVE on through another allocation, so no pass drives its add (the
+    join gate, `is_membership_active`). An ACTIVE row on the pending join's own allocation
+    is the row itself, joined since it was read (one live row per key, WIRE-LEDGER-3)."""
+    from sqlalchemy.orm import aliased
+
+    active = aliased(L2PortAssignment)
+    return (
+        (L2PortAssignment.status == "FAILED")
+        & (L2PortAssignment.intended == "ACTIVE")
+        & (
+            select(active.id)
+            .where(
+                active.reservation_id == L2PortAssignment.reservation_id,
+                active.switch_device_id == L2PortAssignment.switch_device_id,
+                active.port == L2PortAssignment.port,
+                active.vlan_assignment_id != L2PortAssignment.vlan_assignment_id,
+                active.status == "ACTIVE",
+            )
+            .correlate(L2PortAssignment)
+            .exists()
+        )
+    )
+
+
+async def pending_joins_beside_an_active_row(
+    db: AsyncSession,
+    *,
+    reservation_id: uuid.UUID | str | None = None,
+    row_ids: list[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """The pending joins no pass will drive because their port is ACTIVE on another
+    allocation of the reservation (issue #2176), oldest first: those of one reservation (a
+    save), or those among the rows a retry pass loaded."""
+    stmt = select(L2PortAssignment.id).where(_is_pending_join_beside_an_active_row())
+    if reservation_id is not None:
+        stmt = stmt.where(L2PortAssignment.reservation_id == _as_uuid(reservation_id))
+    if row_ids is not None:
+        stmt = stmt.where(L2PortAssignment.id.in_(row_ids))
+    result = await db.execute(
+        stmt.order_by(L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def settle_pending_join_beside_an_active_row(
+    db: AsyncSession, row_id: uuid.UUID
+) -> uuid.UUID | None:
+    """Settle a pending join whose port is ACTIVE on another allocation of the reservation
+    (issue #2176, WIRE-L2-8), instead of leaving it for a drive that never comes. The
+    caller holds the row's lock in `db` (`wiring_claim.write_guard`, which refuses a row
+    another pass holds a live claim on). No driver call.
+
+    The row is judged as it stands under that lock; one that is no longer such a pending
+    join (joined, parked, or released since the caller read it, or whose port's ACTIVE row
+    has left) is left as it is. Otherwise, in this order:
+
+    - its allocation is the nil placeholder or no longer exists: there is no number to
+      remove, and the row is released;
+    - an ACTIVE membership on the port, of any reservation, holds its number
+      (`settle_removal_if_number_held`, the port's own ACTIVE row on another allocation of
+      the same number most often): the row is released with no removal;
+    - else its add may have landed on its number (a call that timed out, WIRE-CLAIM-9), so
+      it is parked as an owed removal on its own allocation (`_park_moved_join`), which
+      keeps that allocation until the release-direction retry has driven the removal.
+
+    Answers the allocation the row was released from by the second case, which the caller's
+    pass then checks for release (WIRE-VLAN-4), and None in every other case."""
+    from app.models.vlan_assignment import VlanAssignment
+
+    row = (
+        await db.execute(
+            select(L2PortAssignment)
+            .where(L2PortAssignment.id == row_id, _is_pending_join_beside_an_active_row())
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return None
+    allocation_id = row.vlan_assignment_id
+    number = (
+        await db.execute(select(VlanAssignment.vlan_id).where(VlanAssignment.id == allocation_id))
+    ).scalar_one_or_none()
+    if number is None:
+        await release_l2_membership(
+            db,
+            row.reservation_id,
+            row.switch_device_id,
+            row.port,
+            expected_vlan_assignment_id=allocation_id,
+            removal_driven=False,
+            row_id=row_id,
+        )
+        return None
+    if await settle_removal_if_number_held(db, row, number):
+        return allocation_id
+    if await _park_moved_join(db, row_id, allocation_id):
+        await db.commit()
+        logger.warning(
+            "Port %s of reservation %s on switch %s is ACTIVE on another allocation; its "
+            "pending join on allocation %s is parked FAILED intended RELEASED for the release "
+            "retry channel",
+            row.port,
+            row.reservation_id,
+            row.switch_device_id,
+            allocation_id,
+            extra={
+                "action": "l2_moved_join_parked",
+                "reservation_id": str(row.reservation_id),
+                "vlan_assignment_id": str(allocation_id),
+            },
+        )
+    return None
 
 
 async def membership_needs_remove(

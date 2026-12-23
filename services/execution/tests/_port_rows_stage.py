@@ -1,13 +1,17 @@
 """One reservation whose port holds live membership rows on two of its allocations, shared
 by test_l2_steps_act_on_every_row_of_a_port.py (SQLite) and
 test_l2_steps_act_on_every_row_of_a_port_live_pg.py (PostgreSQL 16), so both run the same
-sequences through the real reconcile, retry tick, teardown, and picker (WIRE-L2-2).
+sequences through the real reconcile, retry tick, teardown, and picker (WIRE-L2-2,
+WIRE-L2-8).
 
 `PortRowsStage` is `MovedJoinStage`: reservation A holds N0, the older allocation, whose
 member P2 on S2 stays wired in every save, and N1, in the component of S1. P1 on S1 is the
-port with a row on each. After one save without P1 whose removals succeed, P1 has no
-`ACTIVE` row, each row's own number was removed once, and a removal that failed is owed on
-its own row.
+port with a row on each. Two invariants:
+
+- after one save without P1 whose removals succeed, P1 has no `ACTIVE` row, each row's own
+  number was removed once, and a removal that failed is owed on its own row;
+- a pending join beside an `ACTIVE` row of P1 on the other allocation is settled by the
+  pass that meets it: owed from its own number, or released when P1 holds that number.
 """
 
 import uuid
@@ -15,10 +19,11 @@ from datetime import datetime, timedelta, timezone
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services.l2_membership_service import JOIN_MOVED_PENDING_REMOVAL
 from sqlalchemy import select
 
 from tests._held_allocation_stage import P1
-from tests._moved_join_stage import ACTIVE, OWED, MovedJoinStage
+from tests._moved_join_stage import ACTIVE, OWED, PENDING, MovedJoinStage
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 # Which of P1's two rows is the older one.
@@ -120,6 +125,134 @@ async def one_of_the_two_removals_fails(stage: PortRowsStage, order: str, failin
     assert await stage.state() == {}
 
 
+# --- issue #2176: a pending join beside an ACTIVE row is settled ---
+
+
+async def a_save_leaves_no_pending_join_beside_its_join(stage: PortRowsStage):
+    """No two writers here. P1 is a member of N1 and a save drops it, but the removal
+    fails: N1's row owes it. A cable joins the components, so the next save joins P1 on
+    N0, and finds S1's driver package broken: a pending join on N0 with a pinned reason,
+    beside the owed row. A save without P1 leaves both, the cable goes, and the package is
+    mended. The next save joins P1 on N1, on the row that owed, and settles the pending
+    join on N0, which no tick, manual retry, or later save would have driven."""
+    await stage.seed()
+    n1_row = await stage.seed_row(P1)
+    stage.refuse = {(stage.s1, "*")}
+    await stage.save(stage.far)
+    stage.join_components()
+    stage.broken = {stage.s1}
+    await stage.save(P1, stage.far)
+    pinned = {stage.n1: OWED, stage.n0: PENDING}
+    assert await stage.state() == pinned
+    await stage.save(stage.far)
+    assert await stage.state() == pinned
+    stage.joined = False
+    stage.refuse, stage.broken = set(), set()
+    stage.drives.clear()
+    await stage.save(P1, stage.far)
+    assert stage.port_calls() == [("add_to_vlan", stage.vlan)]
+    assert await stage.row(n1_row) == (*ACTIVE, stage.n1)
+    assert await stage.state() == {stage.n1: ACTIVE, stage.n0: OWED}
+    stage.drives.clear()
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", stage.older_vlan)]
+    assert await stage.state() == {stage.n1: ACTIVE}
+
+
+async def a_save_that_keeps_the_port_settles_its_pending_join(stage: PortRowsStage):
+    """The pending join is at the attempts cap, so no tick selects it. A save that changes
+    nothing settles it, with no membership call and the ACTIVE row as it was."""
+    n0_row, _n1_row = await stage.two_rows(ACTIVE, PENDING, "n0_first", attempts=1_000)
+    assert await stage.tick(P1, stage.far) == []
+    assert await stage.state() == {stage.n0: ACTIVE, stage.n1: PENDING}
+    before = await stage.columns(n0_row)
+    await stage.save(P1, stage.far)
+    assert stage.port_calls() == []
+    assert await stage.columns(n0_row) == before
+    await stage.check_owed_beside(ACTIVE)
+    await _the_tick_removes_the_settled_join(stage)
+
+
+async def _the_tick_removes_the_settled_join(stage: PortRowsStage):
+    """The owed removal of N1's number is driven once, N1 is released, and the tick after
+    it selects nothing and opens no switch session."""
+    stage.drives.clear()
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", stage.vlan)]
+    assert await stage.state() == {stage.n0: ACTIVE}
+    await stage.check(held=False)
+    opened = stage.sessions_opened
+    assert await stage.tick(P1, stage.far) == []
+    assert stage.sessions_opened == opened
+
+
+async def a_tick_settles_the_pending_join_it_selects(stage: PortRowsStage, switch: str):
+    """The tick that selects the pending join owes its removal in that tick, with no switch
+    session, whatever state the switch is in, and no later tick selects it as a join."""
+    n0_row, n1_row = await stage.two_rows(ACTIVE, PENDING, "n0_first", attempts=3)
+    if switch == "refuses_every_call":
+        stage.refuse = {(stage.s1, "*")}
+    elif switch == "package_broken":
+        stage.broken = {stage.s1}
+    before = await stage.columns(n0_row)
+    assert await stage.tick(P1, stage.far) == []
+    assert stage.sessions_opened == 0
+    await stage.check_owed_beside(ACTIVE)
+    assert await stage.last_error(n1_row) == JOIN_MOVED_PENDING_REMOVAL
+    assert (await stage.rows_of())[stage.n1].attempts == 0
+    assert await stage.columns(n0_row) == before
+    stage.refuse, stage.broken = set(), set()
+    await _the_tick_removes_the_settled_join(stage)
+
+
+async def two_pending_joins_and_one_tick(stage: PortRowsStage, order: str):
+    """Two pending joins and no ACTIVE row: one tick drives the older one's add; when it
+    lands, the same tick settles the other at the gate. The next tick removes that one."""
+    await stage.two_rows(PENDING, PENDING, order)
+    first, first_number, other, other_number = (
+        (stage.n0, stage.older_vlan, stage.n1, stage.vlan)
+        if order == "n0_first"
+        else (stage.n1, stage.vlan, stage.n0, stage.older_vlan)
+    )
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == [("add_to_vlan", first_number)]
+    assert await stage.state() == {first: ACTIVE, other: OWED}
+    stage.drives.clear()
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == [("remove_from_vlan", other_number)]
+    assert await stage.state() == {first: ACTIVE}
+
+
+async def two_pending_joins_of_which_a_tick_reads_one(stage: PortRowsStage):
+    """Another pass holds the second pending join while a tick lands the first one's add,
+    so this tick leaves it. The first tick after the hold ends settles it."""
+    until = datetime.now(timezone.utc) + timedelta(hours=1)
+    _n0_row, n1_row = await stage.two_rows(PENDING, PENDING, "n0_first", claimed_until=until)
+    await stage.tick(P1, stage.far)
+    assert await stage.state() == {stage.n0: ACTIVE, stage.n1: PENDING}
+    await stage.set_row(n1_row, claimed_until=None)
+    opened = stage.sessions_opened
+    assert await stage.tick(P1, stage.far) == []
+    assert stage.sessions_opened == opened
+    await stage.check_owed_beside(ACTIVE)
+    await _the_tick_removes_the_settled_join(stage)
+
+
+async def the_two_allocations_hold_one_number(stage: PortRowsStage, by: str):
+    """N0 and N1 hold the same number, so P1's ACTIVE row on N0 holds the pending join's
+    number: the row is released with no driver call and N1 with it, in the same pass."""
+    assert stage.vlan == stage.older_vlan
+    n0_row, n1_row = await stage.two_rows(ACTIVE, PENDING, "n0_first")
+    before = await stage.columns(n0_row)
+    await (stage.tick if by == "tick" else stage.save)(P1, stage.far)
+    assert stage.port_calls() == []
+    assert (await stage.row(n1_row))[0] == "RELEASED"
+    assert await stage.columns(n0_row) == before
+    assert await stage.n1_status() == "RELEASED"
+    # The number is still P1's through N0, so its definition stays on the switches.
+    assert [d for d in stage.drives if d[0] == "delete_vlan"] == []
+
+
 SEQUENCES = {
     **{
         f"both_removed_{order}": (lambda stage, o=order: one_save_removes_both(stage, o))
@@ -132,4 +265,17 @@ SEQUENCES = {
         for order in ORDERS
         for failing in ("n0", "n1")
     },
+    "a_save_joins_beside_a_pinned_one": a_save_leaves_no_pending_join_beside_its_join,
+    "a_save_that_keeps_the_port_settles": a_save_that_keeps_the_port_settles_its_pending_join,
+    **{
+        f"a_tick_settles_switch_{switch}": (
+            lambda stage, s=switch: a_tick_settles_the_pending_join_it_selects(stage, s)
+        )
+        for switch in ("answers", "refuses_every_call", "package_broken")
+    },
+    **{
+        f"two_pending_{order}": (lambda stage, o=order: two_pending_joins_and_one_tick(stage, o))
+        for order in ORDERS
+    },
+    "two_pending_one_held": two_pending_joins_of_which_a_tick_reads_one,
 }

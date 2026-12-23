@@ -42,6 +42,9 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
 - Every row of a port (WIRE-L2-2): a second ACTIVE row of a joined port, on another
   allocation of the reservation, is written in the database; one save without the port
   drives a removal from each number and leaves no row of the port ACTIVE.
+- A pending join beside an ACTIVE row (WIRE-L2-8): a pending join of a joined port, on
+  another allocation, is written in the database; the retry settles it without driving
+  its add, removes the port from its number, and that allocation is released.
 
 Requires a running stack with NATS reachable from the host; without either it skips or
 errors at connect time, which is expected. Live-gated at review.
@@ -1045,3 +1048,39 @@ async def test_l2_one_save_removes_a_port_from_both_of_its_allocations(
         ]
         assert sorted(map(_vlan_of, removals)) == sorted([joined["vlan"], second]), removals
         await _poll_allocation_released(allocation)
+
+
+# A fork save, a seeded row, and two retry polls: past the suite's 30 s default.
+@pytest.mark.timeout(180)
+async def test_l2_pending_join_beside_an_active_row_is_settled_by_the_retry(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """Port 1 is ACTIVE on one allocation and has a pending join on another (issue #2176,
+    WIRE-L2-8). The retry, manual or the background tick, settles the pending join and
+    never drives its add, a later one removes the port from its number, and the spare
+    allocation is released. The ACTIVE row is untouched throughout."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    async with _one_port_joined(admin_client, fresh_devices, l2_switch_template["id"]) as stage:
+        rid, switch_id, joined, save = stage
+        second = _another_number(joined["vlan"])
+        allocation, row = _seed_row_on_a_second_allocation(
+            rid, switch_id, "1", vlan=second, status="FAILED"
+        )
+        await _poll_retry_l2(admin_client, rid, "1", "released", failed_row_id=row)
+        rows = await _l2_rows(admin_client, rid, "1")
+        assert {r["id"]: r["status"] for r in rows} == {joined["id"]: "ACTIVE", row: "RELEASED"}
+        await _poll_allocation_released(allocation)
+
+        def of_the_second(runs: list[dict]) -> list[dict]:
+            return [r for r in runs if r["port_a"] == "1" and _vlan_of(r) == second]
+
+        assert len(of_the_second(await _runs(admin_client, rid, "remove_from_vlan"))) == 1
+        for status in ("SUCCESS", "FAILED"):
+            assert not of_the_second(await _runs(admin_client, rid, "add_to_vlan", status))
+        # The next full reconcile finds nothing left to settle.
+        await save(wired=True)
+        live = [r for r in await _l2_rows(admin_client, rid, "1") if r["status"] != "RELEASED"]
+        assert [(r["id"], r["status"]) for r in live] == [(joined["id"], "ACTIVE")], live
+        assert len(of_the_second(await _runs(admin_client, rid, "remove_from_vlan"))) == 1

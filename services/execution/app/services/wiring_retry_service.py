@@ -715,6 +715,12 @@ async def _reattempt_l2_rows(
     Outcomes are read back by id: ACTIVE is "reconnected", RELEASED is "released", else
     "still_failed"; each carries layer "l2" plus its switch/port/vlan.
 
+    A pending join whose port is ACTIVE on another allocation of its reservation (issue
+    #2176, WIRE-L2-8) is settled right after those, with no driver call and whatever the
+    fork intends: parked as an owed removal from its own number ("still_failed"; a later
+    pass drives the removal), or released when the port holds that number or the row has
+    none ("released"). It is not revalidated, re-resolved, or driven.
+
     A build-direction row whose stored allocation is the nil-UUID placeholder (a row the
     legacy device-set path parked when its allocation readback failed), points at a
     vlan_assignment that no longer exists, or (issue #1413) points at one that is not
@@ -785,7 +791,12 @@ async def _reattempt_l2_rows(
     propagates (503).
     """
     from app.models.vlan_assignment import VlanAssignment
-    from app.services.l2_membership_service import record_l2_failed, release_l2_membership
+    from app.services.l2_membership_service import (
+        pending_joins_beside_an_active_row,
+        record_l2_failed,
+        release_l2_membership,
+        settle_pending_join_beside_an_active_row,
+    )
     from app.services.nats_consumer import (
         WIRING_STALE_BUILD_REASON,
         _apply_l2_memberships,
@@ -837,6 +848,22 @@ async def _reattempt_l2_rows(
                 if row.vlan_assignment_id and row.vlan_assignment_id != _NIL:
                     superseded_va_ids.add(row.vlan_assignment_id)
 
+    # Issue #2176: a pending join whose port is ACTIVE on another allocation of its
+    # reservation is never driven (the join gate of _apply_l2_memberships), so the pass
+    # that loaded it settles it here, before any upstream read, allocation, or switch
+    # session, and the due select does not pick it as a join again. One another pass
+    # holds is left to that pass (claims.lost). It is this pass's business no more.
+    settled_ids: set[uuid.UUID] = set()
+    async with get_db_session() as db:
+        beside_active = await pending_joins_beside_an_active_row(db, row_ids=retry_ids)
+        for row_id in beside_active:
+            settled_ids.add(row_id)
+            async with write_guard(db, L2PortAssignment, row_id, claims) as writable:
+                if writable:
+                    freed = await settle_pending_join_beside_an_active_row(db, row_id)
+                    if freed is not None:
+                        superseded_va_ids.add(freed)
+
     def _has_no_vlan_number(row: L2PortAssignment) -> bool:
         # The nil placeholder or a vlan_assignment that no longer resolves: no number a
         # remove_from_vlan could name. A RELEASED allocation still has its number.
@@ -857,11 +884,11 @@ async def _reattempt_l2_rows(
     # and every build row of a reservation whose intent could not be verified.
     build_rows_by_res: dict[str, list[L2PortAssignment]] = {}
     for row in rows:
-        if row.id in superseded_ids or row.intended == "RELEASED":
+        if row.id in superseded_ids or row.id in settled_ids or row.intended == "RELEASED":
             continue
         build_rows_by_res.setdefault(str(row.reservation_id), []).append(row)
 
-    blocked_build_ids: set[uuid.UUID] = set()
+    blocked_build_ids: set[uuid.UUID] = set(settled_ids)
     for res_str, res_rows in build_rows_by_res.items():
         try:
             wires = await ctx.read_fork_intent(res_str)

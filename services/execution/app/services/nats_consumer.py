@@ -3814,7 +3814,9 @@ async def _apply_l2_memberships(
     `removes`/`adds` are dicts with switch_device_id, port, vlan_assignment_id, vlan_id.
     Per switch: login once, drive remove_from_vlan for each removed membership still
     believed live (membership_needs_remove gate), then add_to_vlan for each added
-    membership not already ACTIVE (is_membership_active gate), then logout. Every driver
+    membership not already ACTIVE (is_membership_active gate; a retried pending join it
+    gates out beside an ACTIVE row on another allocation is settled there, issue #2176),
+    then logout. Every driver
     call is result-gated through _run_driver_with_retry (Decision 3). A success flips the
     ledger (release_l2_membership on a leave, record_l2_membership_active on a join); an
     exhausted retry lands a FAILED row tagged with its direction (issue #369) and the pass
@@ -3893,10 +3895,13 @@ async def _apply_l2_memberships(
         membership_needs_remove,
         membership_owes_undo,
         record_l2_failed,
+        settle_pending_join_beside_an_active_row,
     )
-    from app.services.wiring_claim import park_planned, switch_walk_budget
+    from app.services.wiring_claim import park_planned, switch_walk_budget, write_guard
 
     res_uuid = uuid.UUID(reservation_id)
+    # The allocations of the pending joins the join gate below released (issue #2176).
+    settled_allocations: set[uuid.UUID] = set()
 
     def _retry_id(op: dict) -> uuid.UUID | None:
         # Issue #2125: the row this op was built from, never a lookup by (switch, port).
@@ -4174,6 +4179,19 @@ async def _apply_l2_memberships(
                 )
             for a in switch_adds:
                 if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
+                    # Issue #2176: a retried row whose port joined on another allocation
+                    # since the retry read it is settled here, not left to be selected
+                    # again; the row itself found ACTIVE is left as it is.
+                    if _retry_id(a) is not None:
+                        async with write_guard(
+                            db, L2PortAssignment, _retry_id(a), claims
+                        ) as writable:
+                            if writable:
+                                freed = await settle_pending_join_beside_an_active_row(
+                                    db, _retry_id(a)
+                                )
+                                if freed is not None:
+                                    settled_allocations.add(freed)
                     continue
                 await _apply_one_vlan_action(
                     db,
@@ -4233,7 +4251,7 @@ async def _apply_l2_memberships(
         )
     touched_allocations: set[uuid.UUID] = {
         uuid.UUID(str(r["vlan_assignment_id"])) for r in removes if _park_key(r) not in declined
-    }
+    } | settled_allocations
     await _release_orphaned_allocations(touched_allocations, get_db_session, ctx)
 
 
@@ -4505,6 +4523,25 @@ async def _apply_one_vlan_action(
         )
 
 
+async def _settle_pending_joins_beside_active_rows(reservation_id: str, get_db_session) -> None:
+    """The save's side of issue #2176 (WIRE-L2-8): settle every pending join of the
+    reservation whose port is ACTIVE on another allocation, whatever its attempts or its
+    reason, so also one no retry tick selects. A row under another pass's live claim is
+    left to that pass. No driver call: a removal it leaves owed is the retry's."""
+    from app.services.l2_membership_service import (
+        pending_joins_beside_an_active_row,
+        settle_pending_join_beside_an_active_row,
+    )
+    from app.services.wiring_claim import WiringRowClaims, write_guard
+
+    async with get_db_session() as db:
+        row_ids = await pending_joins_beside_an_active_row(db, reservation_id=reservation_id)
+        for row_id in row_ids:
+            async with write_guard(db, L2PortAssignment, row_id, WiringRowClaims()) as writable:
+                if writable:
+                    await settle_pending_join_beside_an_active_row(db, row_id)
+
+
 async def _reconcile_l2_memberships(
     reservation_id: str,
     intended_wires: list[dict],
@@ -4589,7 +4626,9 @@ async def _reconcile_l2_memberships(
         # The reservation-wide check (issue #1497): an allocation an earlier, raised
         # pass left with no member is released here too, delta or not. It runs BEFORE
         # the scope refresh and the define step below, which read only ACTIVE
-        # allocations, so a memberless allocation it releases is not defined first.
+        # allocations, so a memberless allocation it releases is not defined first. A
+        # pending join beside an ACTIVE row of its port is settled before it (issue #2176).
+        await _settle_pending_joins_beside_active_rows(reservation_id, get_db_session)
         await _release_reservation_orphaned_allocations(reservation_id, ctx, get_db_session)
         # No membership delta, but the DEFINITION scope may still have changed (issue
         # #442): a re-wire can reroute through a new trunk-transit switch while every
@@ -4731,6 +4770,9 @@ async def _reconcile_l2_memberships(
         define_allocation_ids=define_allocation_ids,
         parks=l2_parks,
     )
+    # Issue #2176: after the adds, which may have joined a port that has a pending join on
+    # another allocation, and before the check, which then sees what the settlement freed.
+    await _settle_pending_joins_beside_active_rows(reservation_id, get_db_session)
     # The reservation-wide check (issue #1497), after the per-pass one above.
     await _release_reservation_orphaned_allocations(reservation_id, ctx, get_db_session)
 
@@ -6690,7 +6732,6 @@ async def _teardown_ledger_rows(
             }
             for row in l2_rows
         ]
-        active_l2_ports = {(str(row.switch_device_id), row.port) for row in l2_rows}
         active_l2_keys = {
             (str(row.switch_device_id), row.port, row.vlan_assignment_id) for row in l2_rows
         }
@@ -6757,8 +6798,9 @@ async def _teardown_ledger_rows(
         # row is released with no driver call, whatever its reason. Other pinned-reason
         # rows are left as they are, and so is a row whose (switch, port, allocation)
         # also has an ACTIVE row (that row's removal drives the same VLAN). The direct
-        # release matches by (switch, port) only, so it is not made where any ACTIVE row
-        # holds the port. A row a retry pass holds a live claim on is left as it is, as
+        # release names the row and matches only a FAILED one, so an ACTIVE row of the
+        # port on another allocation does not keep it from being made (issue #2176). A row
+        # a retry pass holds a live claim on is left as it is, as
         # on L1 (write_guard with an empty claim ledger), and it does not itself bring
         # its allocation into the emptied-allocation check (an ACTIVE row, or a parked
         # FAILED row, of the reservation on the same allocation still does). Every row
@@ -6774,8 +6816,6 @@ async def _teardown_ledger_rows(
             if (*port_key, va_id) in active_l2_keys:
                 continue
             if not _resolvable(row):
-                if port_key in active_l2_ports:
-                    continue
                 async with (
                     get_db_session() as db,
                     write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
@@ -6790,6 +6830,7 @@ async def _teardown_ledger_rows(
                             row.port,
                             expected_vlan_assignment_id=row.vlan_assignment_id,
                             removal_driven=False,
+                            row_id=row.id,
                         )
                 continue
             if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):

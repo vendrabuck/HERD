@@ -839,8 +839,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   (WIRE-LEDGER-6): when that join fails, the pending join is the only record of the
   removal that was owed. It keeps the allocation until the port is joined (the
   allocation then has a member), or until the row, its intent gone, its reservation
-  ended, or its port's join recorded on another allocation of the reservation, is parked
-  as an owed removal (WIRE-STALE-2, WIRE-TEARDOWN-6, WIRE-RETRY-6, WIRE-LEDGER-3) and
+  ended, or its port joined on another allocation of the reservation, is parked
+  as an owed removal (WIRE-STALE-2, WIRE-TEARDOWN-6, WIRE-RETRY-6, WIRE-LEDGER-3, WIRE-L2-8) and
   that removal succeeds or is settled. The pass that settles the row (a removal of the
   reconcile, the teardown, or the retry, the retry's supersession, the admin re-drive)
   then releases the allocation at its tail, or a later reservation-wide check does.
@@ -1051,9 +1051,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   FAILED intended ACTIVE after that read, and then nothing drives it. The teardown's
   exceptions, each left FAILED intended ACTIVE: an L1 or L2 row with a pinned reason,
   an L1 or L2 row under another retry pass's live claim (a failed holder leaves it so),
-  an L1 or L2 row whose key (and, on L2, allocation) also has an ACTIVE row, an L2 row
-  with a nil or dangling allocation on a port that has an ACTIVE row, and an L3 pin the
-  teardown parked over which a retry holder's partial-failure write then lands
+  an L1 or L2 row whose key (and, on L2, allocation) also has an ACTIVE row, and an L3
+  pin the teardown parked over which a retry holder's partial-failure write then lands
   (section 13). A key-based build
   failure written after the freeze no longer makes that flip (WIRE-LEDGER-17), so what
   remains is a key-based failure write whose own statement read the reservation as not
@@ -1686,7 +1685,8 @@ goes, the port leaves it.
   allocation than its ACTIVE row's is settled in the same save too, after the ACTIVE
   rows' removals, under the rule for stale joins (WIRE-STALE-2). A save that names the
   port, whichever allocation its join would resolve, adds nothing and removes nothing for
-  a port that is ACTIVE, and changes neither of two ACTIVE rows (section 13). \
+  a port that is ACTIVE, and changes neither of two ACTIVE rows (section 13); a pending
+  join beside an ACTIVE row is settled by it (WIRE-L2-8). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`); `services/execution/app/services/l2_membership_service.py` (`active_memberships_for_reservation`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_joins_member_and_allocates_vlan`, `test_reconcile_move_a_port_moves_membership_same_vlan`); `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_save_that_keeps_the_port_changes_neither_of_its_active_rows`, `test_two_active_rows_of_one_number_are_each_removed`, `test_a_switch_that_cannot_be_driven_owes_both_removals_each_on_its_row`, `test_a_dropped_port_s_pending_join_is_settled_in_the_same_save`, `test_a_dropped_port_s_pending_join_with_no_number_is_released_undriven`, `test_a_dropped_port_s_pinned_pending_join_is_left_as_it_is`, `test_active_rows_are_read_oldest_first_whatever_order_they_were_written_in`); `tests/integration/test_l2_reconcile.py` (`test_l2_membership_provisions_then_releases_on_fork_save`, `test_l2_membership_moves_to_new_port_same_vlan`)
 - **WIRE-L2-3.** Per switch: one `login`, `remove_from_vlan` (`port`, `vlan_id`) for each
@@ -1743,10 +1743,44 @@ goes, the port leaves it.
   (`_allocation_first`), so a row owing the removal from N1 beside a pending join of
   the port on N2 is judged itself, not the join; with no row on that allocation it
   judges the key's first row as before. The add gate `is_membership_active` stays per
-  port by design (a port already joined on any allocation needs no add), and so does
+  port by design (a port already joined on any allocation needs no add; the pending join
+  it gates out is settled, WIRE-L2-8), and so does
   the apply's deferral of a port that owes a lost join's undo (`membership_owes_undo`). \
   Enforced in: `services/execution/app/services/l2_membership_service.py` (`ROW_STATUS_RANK`, `KEY_ROW_ORDER`, `_allocation_first`, `membership_needs_remove`, `_find_reusable_failed`, `record_l2_membership_active`, `record_l2_failed`, `release_l2_membership`) \
   Pinned by: `services/execution/tests/test_wiring_ledger_key_rows.py` (`test_the_release_gate_judges_the_first_row_in_the_key_order`, `test_a_release_failure_by_key_is_written_on_the_first_row_in_the_key_order`, `test_a_build_failure_by_key_changes_neither_row_of_a_key_with_an_active_row`, `test_a_build_over_two_failed_rows_flips_the_oldest_active`, `test_an_l2_release_by_key_releases_the_first_row_in_the_key_order`, `test_a_frozen_l2_join_that_cannot_park_re_reads_the_first_row_in_the_key_order`); `services/execution/tests/test_l2_owed_removal_keeps_its_row.py` (`test_a_retry_failure_lands_on_the_row_of_its_own_allocation`, `test_the_remove_gate_judges_the_row_on_the_removal_s_allocation`, `test_only_an_owed_undo_defers_the_port_s_join`, `test_the_wiring_status_lists_the_owed_removal_and_the_join_of_one_port`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_a_reconcile_dropping_a_port_beside_a_failed_leave_records_the_active_row`); `services/execution/tests/test_wiring_ledger_key_writes_live_pg.py` (`test_the_release_gate_and_a_release_failure_by_key_take_the_first_row`, `test_a_release_by_key_releases_the_first_row`, `test_a_build_over_two_failed_rows_flips_the_oldest`)
+- **WIRE-L2-8.** A pending join (`FAILED` intended `ACTIVE`) of a port that the reservation
+  is ACTIVE on through another allocation is never driven, since the add gate of WIRE-L2-7
+  skips it, so the pass that meets it settles it, with no driver call (#2176). Three steps
+  do: a retry pass (tick or manual) for each such row it loaded, before it reads the
+  fork's intent, resolves an allocation, or logs in to a switch, so it does so whatever
+  state the switch is in; the add gate of the shared apply, for a retried row whose port
+  joined on another allocation after that step (the other of two pending joins, once the
+  first one's add landed in the same pass); and every full L2 reconcile, for every such
+  row of the reservation whatever its attempts or reason, after its adds and before the
+  reservation-wide allocation check, or before that check in its early return. The
+  settlement (`settle_pending_join_beside_an_active_row`) runs inside `write_guard`
+  (WIRE-CLAIM-8; the reconcile hands it an empty claim ledger), so a row another pass
+  holds a live claim on is left to that pass, and it judges the row again under that lock:
+  one joined, parked, or released since, or whose port's ACTIVE row has left, is left as it
+  is. A row on the nil placeholder, or on an allocation that no longer exists, has no
+  number and is released. A row whose number an ACTIVE membership holds live on the port,
+  the port's own row on another allocation of the same number most often, is released with
+  no removal (`settle_removal_if_number_held`, the own-number rule of WIRE-LEDGER-16), and
+  the pass then checks its allocation for release (WIRE-VLAN-4). Any other row, one on a
+  `RELEASED` allocation included, is parked as an owed removal on its own allocation, since
+  its add may have landed there (a call that timed out, WIRE-CLAIM-9): the park of
+  WIRE-LEDGER-3 (`_park_moved_join`), with one WARNING line under its action
+  `l2_moved_join_parked`. A later retry pass drives that removal, or settles it by
+  WIRE-LEDGER-16, and the allocation is held until then (WIRE-VLAN-4). An ACTIVE row on the
+  pending join's own allocation is that row itself, joined since it was read
+  (WIRE-LEDGER-3), and nothing is written. So a pending join that a tick selects beside an
+  ACTIVE row is settled in that tick and is not selected as a join again. Of two pending
+  joins on two allocations with no ACTIVE row, a pass drives both adds in turn until one
+  lands, and settles the other then; one the pass did not load is settled by the next pass
+  that loads it, or by the next save. No index refuses the second row: the rule settles the
+  pair whichever writers left it. \
+  Enforced in: `services/execution/app/services/l2_membership_service.py` (`pending_joins_beside_an_active_row`, `settle_pending_join_beside_an_active_row`, `settle_removal_if_number_held`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l2_rows`); `services/execution/app/services/nats_consumer.py` (`_apply_l2_memberships`, `_settle_pending_joins_beside_active_rows`, `_reconcile_l2_memberships`) \
+  Pinned by: `services/execution/tests/test_l2_steps_act_on_every_row_of_a_port.py` (`test_each_row_of_a_port_is_settled_on_its_own_allocation`, `test_a_pending_join_whose_number_the_port_holds_is_released_with_its_allocation`, `test_a_join_that_lands_in_the_pass_settles_a_twin_of_one_number`, `test_a_pending_join_with_no_number_is_released_and_no_allocation_is_made`, `test_a_pending_join_on_a_released_allocation_owes_its_number`, `test_a_pending_join_another_pass_holds_is_left_to_it`, `test_the_manual_retry_settles_a_pending_join_at_the_cap`, `test_a_tick_that_cannot_read_the_forks_intent_settles_it_all_the_same`, `test_the_gate_writes_nothing_when_the_row_itself_was_joined`, `test_only_an_active_row_on_another_allocation_settles_a_pending_join`, `test_an_active_row_of_another_key_settles_no_pending_join`, `test_a_row_that_changed_after_the_pass_read_it_is_judged_as_it_stands`); `tests/integration/test_l2_reconcile.py` (`test_l2_pending_join_beside_an_active_row_is_settled_by_the_retry`)
 
 **Out of scope.** VLAN numbers and definitions are section 8.8.
 
@@ -2540,8 +2574,8 @@ WIRE-FREEZE-1.
   concurrent-insert race creates, is left as it is while the ACTIVE row's own
   `release_l1_connection` releases the ACTIVE row, the first in the WIRE-L1-8 order;
   L2: switch, port, and allocation, whose ACTIVE row's removal drives the same VLAN). An L2 row on another
-  allocation of an ACTIVE port is parked and removed, and the direct release of a nil
-  or dangling one is not made where any ACTIVE row holds the port. (c) A row another
+  allocation of an ACTIVE port is parked and removed, and one that is nil or dangling is
+  released directly, beside the ACTIVE row too (since #2176). (c) A row another
   retry pass holds a live claim on (`claimed_until` in the future): the park and the
   direct release run inside `write_guard` with an empty claim ledger, which locks the
   row only while it is unclaimed, so a claim taken after the teardown's read is
@@ -2953,8 +2987,8 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   run inside `write_guard`, which first selects the row `FOR UPDATE` under the same
   condition in the writer's transaction (one extra short select) and commits on exit,
   releasing the lock even when nothing was written: the stale-build parks, the L1 and
-  L2 supersession releases, the L2 nil-allocation release, and the L3 unapplied-pin
-  release. The record of a refused VLAN allocation (WIRE-RETRY-8), a failure write by row
+  L2 supersession releases, the settlement of a pending join beside an ACTIVE row
+  (WIRE-L2-8), the L2 nil-allocation release, and the L3 unapplied-pin release. The record of a refused VLAN allocation (WIRE-RETRY-8), a failure write by row
   id, runs inside `write_guard` too, to compare the row with what the pass read. A refused write changes nothing on the row (`status`, `intended`,
   `attempts`, `last_error`, and `claimed_until` stay as they were) and adds the row to
   the ledger's `lost`. The pass's read-back reports each row by its status first: an
@@ -3713,7 +3747,7 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   releases that row (`settle_undone_join` refuses it beside the tracked join), or
   settles it with no driver call when the port holds N's number live, and the `ACTIVE`
   row is left as it is. Once a row owes the removal, the number is held (WIRE-VLAN-2).
-  The 11 windows:
+  The ten windows:
   - Between the release of the allocation and the write that records the lost join's undo
     as owed, no row owes a removal from the number, so it is free to be assigned
     (WIRE-VLAN-2). From that write on, it is held until the removal succeeds or is
@@ -3809,37 +3843,6 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     are not found from the ledger: the old number is named by no row, so no pass removes
     the port from it. `docs/OPERATIONS.md` ("L2 memberships left by an earlier release")
     says what an operator checks on a switch after the upgrade.
-  - Two rows of one port in the join direction (a pending join beside an `ACTIVE` row;
-    two pending joins come to that once one of them is built), tracked as #2176, are not
-    settled by any pass while the reservation is live. The retry tick selects the
-    pending join, `FAILED` intended `ACTIVE`, on every tick while it is under the
-    attempts cap. On a switch that can be driven the apply logs in, skips the add
-    because the port is already `ACTIVE` (`is_membership_active`, checked before the
-    add's claim and driver call), and logs out: each tick records a login and a logout
-    run on the switch and no membership call, and the row's attempts do not grow (a
-    failure written before that gate, such as a failed `create_vlan` of its allocation
-    or a re-allocation that finds none, still adds to them). On a switch whose driver
-    fails to load or whose login fails, the apply writes that failure on every add of
-    the switch with no such gate, by the row's id: a failed login adds its attempts and
-    a transient load failure adds one, so a lasting failure takes the row to the
-    attempts cap, after which the tick no longer selects it; a broken driver package, or
-    a switch that is not found, has no template, or has its field data withheld, records
-    a pinned reason with no attempt, and the tick stops selecting it too. Either way the
-    row stays until the reservation ends. The terminal teardown then removes its port
-    from its allocation's number (after the own-number check, which may release it with
-    no driver call instead) when that allocation resolves and its reason is not pinned;
-    one with a pinned reason, or on a nil or unresolvable allocation (whose port holds
-    the `ACTIVE` row, so it is not released directly), is left as it is. While it stays
-    on a live reservation the reservation-wide check keeps every memberless allocation
-    of that reservation (WIRE-VLAN-4), and a removal such a pending join carries stays
-    recorded on it, undriven, until the row's intent is gone or the reservation ends. No writer
-    leaves that on purpose: a join-direction writer moves the pending join it takes onto
-    its allocation or parks it (WIRE-LEDGER-3), and a lost join's owed undo whose
-    removal succeeds beside a tracked join is released rather than turned into a pending
-    join (`settle_undone_join`, #2132). Two writers racing on one port that named two
-    allocations can still leave it, as before #2132, and so can a re-add that writes on
-    the port's owed row (a pending join when it fails, `ACTIVE` when it succeeds) while
-    the port has a pending join on another allocation.
   - A replica on code from before this change records a lost join with no undo, so
     during a rolling deploy its lost joins leave the port in the released number as
     before.
@@ -3952,6 +3955,13 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   one save without the port (WIRE-L2-2) or the end of the reservation removes it from both
   (the #1481 limit). Recorded in the docstrings of `_pending_join_elsewhere` and
   `_park_moved_join`.
+- A pending join of a port that is `ACTIVE` on another allocation is settled by the pass
+  that meets it (WIRE-L2-8), not refused when it is written: until a retry pass loads it or
+  a save's reconcile runs, both rows stand, and on a live reservation the reservation-wide
+  check keeps every memberless allocation meanwhile (WIRE-VLAN-4). One at the attempts cap
+  waits for a manual retry or a save, and one with a pinned reason for a save, since no tick
+  selects either (WIRE-RETRY-13, WIRE-RETRY-14); the end of the reservation settles the
+  first, and leaves the second as it leaves every pinned pending join (WIRE-TEARDOWN-6).
 - An empty fork answer (cabling 404) converges a reservation's wiring to nothing
   (WIRE-ORDER-6), while every other unreadable answer defers. Recorded in the docstring
   of `_fetch_fork_intended_wires` and in issue #460.
@@ -4017,10 +4027,9 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     (WIRE-LEDGER-17), which the teardown does not park anyway and its release gate
     admits, so what is left is a row with a pinned reason or written by row id, which
     no pass drives on a frozen reservation.
-  - Two defensive guards in the teardown are not pinned by a test: the claim guard around
-    the direct release of a nil or dangling L2 row, and the skip of a nil or dangling row
-    on a port with an ACTIVE row. A held nil row is not reachable through the retry tick,
-    which never claims a pinned-reason row.
+  - One defensive guard in the teardown is not pinned by a test: the claim guard around
+    the direct release of a nil or dangling L2 row. A held nil row is not reachable through
+    the retry tick, which never claims a pinned-reason row.
   - The teardown claims nothing on L3 (issue #1481), as before #1501: it parks and
     removes a pin a retry pass holds for a build (still intended `ACTIVE` at the park).
     The holder's success is re-recorded as a pending release (WIRE-LEDGER-4), and its
