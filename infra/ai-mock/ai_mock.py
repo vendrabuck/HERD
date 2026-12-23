@@ -51,9 +51,10 @@ The scripts, chosen from the request:
   answers with the `message` of the error result it got back, or says the call ran.
   `end-with-call <device uuid>` (issue #1929) answers END_WITH_CALL_ANSWER together
   with a get_device call, under the stop reason that ends a turn (`end_turn`, OpenAI
-  `stop`), not the one that asks for a tool round: the reply a model can send that
-  ends the tool loop while still holding a call; when the current turn already holds
-  a call, it answers that the call was dispatched. `path <source uuid> <target
+  `stop`), not the one that asks for a tool round. In the Anthropic form, the one the
+  stacks run, that reply ends the product's tool loop while still holding a call; in the
+  OpenAI form the product runs the call (AI-PROV-14, issue #1983). When the current turn
+  already holds a call, it answers that the call was dispatched. `path <source uuid> <target
   uuid>` (issue #2149) calls find_path, then answers with every path the result
   carries, `the devices are connected; path 1: <hop> to <hop> ...; path 2: ...`, each
   hop written as the result gives it: its `device_name`, else its

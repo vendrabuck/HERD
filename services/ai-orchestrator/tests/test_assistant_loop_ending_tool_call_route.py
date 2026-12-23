@@ -8,8 +8,8 @@ request whose history holds a tool call without its result or a result without i
 call. The real ToolDispatcher runs on a mock transport standing in for inventory.
 
 Every loop exit that can store a reply holding tool calls is driven: a reply that
-ends the loop with stop reason `end_turn`, `max_tokens`, or another non-tool reason
-(OpenAI's `stop`, `length`, `content_filter`), and the forced closing reply after
+ends the loop with stop reason `end_turn` (Anthropic only), `max_tokens`, or another
+non-tool reason (OpenAI's `length`, `content_filter`), and the forced closing reply after
 the iteration cap, with a non-tool stop reason and with `tool_use` (the closing call
 refuses tool use, AI-LOOP-3, but a model may still answer with calls). Each turn
 first dispatches one call, so the stored history holds a paired call the fix must
@@ -17,6 +17,11 @@ keep; then the loop-ending reply carries text and two calls. A second turn must
 replay: each call in the resent history answered by its result, in the provider's
 own wire format. A conversation stored before the fix, with an unanswered call
 already in a row, must replay too.
+
+An OpenAI-compatible reply holding calls under `finish_reason` `stop` does not end the
+loop: the provider answers it as `tool_use` (AI-PROV-14, issue #1983), so its calls are
+dispatched and stored with their results, which
+test_calls_an_openai_reply_holds_under_stop_are_dispatched drives.
 
 Every request either provider sends here, the closing call included, also defines
 every tool its history names (`undefined_tools`), and the closing call carries the
@@ -456,6 +461,13 @@ EXITS = {
     "iteration_cap": ("end_turn", 1),
     "iteration_cap_tool_use": ("tool_use", 1),
 }
+# An OpenAI-compatible reply holding calls has no `end_turn` (AI-PROV-14, issue #1983).
+WIRE_EXITS = [
+    (wire_name, exit_name)
+    for exit_name in sorted(EXITS)
+    for wire_name in sorted(WIRES)
+    if (wire_name, exit_name) != ("openai", "end_turn")
+]
 ROUTES = ["assistant", "assistant/stream"]
 
 
@@ -502,9 +514,8 @@ def _call_ids(wire_name: str, messages: list[dict]) -> list[str]:
     return [c["id"] for m in messages for c in m.get("tool_calls") or []]
 
 
-@pytest.mark.parametrize("wire_name", sorted(WIRES))
 @pytest.mark.parametrize("path", ROUTES)
-@pytest.mark.parametrize("exit_name", sorted(EXITS))
+@pytest.mark.parametrize(("wire_name", "exit_name"), WIRE_EXITS)
 async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     harness, monkeypatch, wire_name, path, exit_name
 ):
@@ -559,6 +570,37 @@ async def test_a_turn_ended_by_a_reply_holding_tool_calls_replays(
     assert _call_ids(wire_name, resent) == ["toolu_first"]
     assert len(wire.requests) == 3
     assert [undefined_tools(wire_name, r) for r in wire.requests] == [[], [], []]
+
+
+@pytest.mark.parametrize("path", ROUTES)
+async def test_calls_an_openai_reply_holds_under_stop_are_dispatched(harness, path):
+    """Issue #1983: text and two calls under `finish_reason` `stop`. Both calls run, are
+    stored with their results, and are resent paired; the reply after them is the
+    answer."""
+    wire = _OpenAIWire([(ANSWER, DANGLING, "end_turn"), (NEXT_ANSWER, [], "end_turn")])
+    provider = wire.provider()
+    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=provider, max_tokens=64)
+
+    status, body = await _post(path, uuid.uuid4(), {"question": "how is r1?"})
+
+    assert status == 200, body
+    assert (body["answer"], body["stop_reason"]) == (NEXT_ANSWER, "end_turn")
+    names = [name for _id, name, _input in DANGLING]
+    assert [c["name"] for c in body["tool_calls"]] == names
+    assert f"GET /devices/{DEVICE}" in harness
+    ids = [call_id for call_id, _name, _input in DANGLING]
+    stored = await _stored(body["conversation_id"])
+    assert [role for role, _ in stored] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+        MessageRole.ASSISTANT,
+    ]
+    assert [b["id"] for b in stored[1][1] if b["type"] == "tool_use"] == ids
+    assert [b["tool_use_id"] for b in stored[2][1]] == ids
+    assert len(wire.requests) == 2
+    assert openai_unpaired(wire.requests[1]["messages"]) == []
+    assert _call_ids("openai", wire.requests[1]["messages"]) == ids
 
 
 async def _store_conversation(user: uuid.UUID, rows) -> str:

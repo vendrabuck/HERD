@@ -243,7 +243,7 @@ def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
     usage = getattr(resp, "usage", None)
     return ProviderResponse(
         content=content,
-        stop_reason=_stop_reason_from_openai(getattr(choice, "finish_reason", None)),
+        stop_reason=_stop_reason_of_reply(getattr(choice, "finish_reason", None), content),
         usage=Usage(
             input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
             output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
@@ -263,6 +263,22 @@ _OPENAI_STOP_REASONS: dict[str | None, StopReason] = {
 
 def _stop_reason_from_openai(raw: str | None) -> StopReason:
     return _OPENAI_STOP_REASONS.get(raw, "other")
+
+
+def _stop_reason_of_reply(raw: str | None, content: list[ContentBlock]) -> StopReason:
+    """The stop reason of a reply holding `content` (AI-PROV-14, issue #1983).
+
+    An endpoint can answer a tool call under `finish_reason` `stop`: vLLM does for a
+    named tool choice. This provider reports such a finished reply as `tool_use` and
+    corrects nothing else; the Anthropic provider passes on the endpoint's own value (the
+    docstring of `app/services/llm_provider.py`). A reply cut at the token
+    cap keeps `max_tokens` whatever it holds, since its call may be cut as well, and a
+    reason this service does not know keeps `other`.
+    """
+    reason = _stop_reason_from_openai(raw)
+    if reason == "end_turn" and any(isinstance(b, ToolUseBlock) for b in content):
+        return "tool_use"
+    return reason
 
 
 def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[str, Any]:
