@@ -269,8 +269,9 @@ def _stop_reason_of_reply(raw: str | None, content: list[ContentBlock]) -> StopR
     """The stop reason of a reply holding `content` (AI-PROV-14, issue #1983).
 
     An endpoint can answer a tool call under `finish_reason` `stop`: vLLM does for a
-    named tool choice. The provider contract is that a finished reply holding a call
-    stops on `tool_use`, so exactly that case is corrected. A reply cut at the token
+    named tool choice. This provider reports such a finished reply as `tool_use` and
+    corrects nothing else; the Anthropic provider passes on the endpoint's own value (the
+    docstring of `app/services/llm_provider.py`). A reply cut at the token
     cap keeps `max_tokens` whatever it holds, since its call may be cut as well, and a
     reason this service does not know keeps `other`.
     """
