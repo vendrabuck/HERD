@@ -452,9 +452,9 @@ export function ReservationsPage() {
   useEffect(() => {
     latestRef.current = { search: debouncedSearch, status, purposeCategory, period };
   }, [debouncedSearch, status, purposeCategory, period]);
-  const persistFilters = (patch: Partial<ReservationFilterState>, whole = false) => {
+  const persistFilters = (patch: Partial<ReservationFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), whole);
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
   };
   // Any filter change returns to page one under a fresh period anchor.
   const restartView = () => {
@@ -504,7 +504,9 @@ export function ReservationsPage() {
     setUserCategory("");
     setUserPeriod("");
     restartView();
-    persistFilters({ ...EMPTY_RESERVATION_FILTER }, true);
+    // Every field is the person's choice, also over preferences not read yet.
+    latestRef.current = { ...EMPTY_RESERVATION_FILTER };
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), true);
   };
 
   const filters = reservationListFilters(

@@ -350,9 +350,9 @@ export function InventoryPage() {
   useEffect(() => {
     latestRef.current = { search: debouncedSearch, status, templateId, topologyType };
   }, [debouncedSearch, status, templateId, topologyType]);
-  const persistFilters = (patch: Partial<InventoryFilterState>, whole = false) => {
+  const persistFilters = (patch: Partial<InventoryFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), whole);
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
   };
   useRestartOnLatePreferences(
     JSON.stringify([limit, debouncedSearch, status, rawTemplate, topologyType]),
@@ -427,7 +427,9 @@ export function InventoryPage() {
     setUserTemplate("");
     setUserTopology("");
     setSkip(0);
-    persistFilters({ search: "", status: "", templateId: "", topologyType: "" }, true);
+    // Every field is the person's choice, also over preferences not read yet.
+    latestRef.current = { search: "", status: "", templateId: "", topologyType: "" };
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), true);
   };
   const showClear = filtersApplied || searchInput !== "";
   const listLoading = isLoading || (templatePending && !data);

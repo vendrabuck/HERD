@@ -205,9 +205,9 @@ export function TopologyPage() {
   useEffect(() => {
     latestRef.current = { search: appliedSearch, owner };
   }, [appliedSearch, owner]);
-  const persistFilters = (patch: Partial<TopologyFilterState>, whole = false) => {
+  const persistFilters = (patch: Partial<TopologyFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), whole);
+    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current));
   };
 
   useEffect(() => {
@@ -236,7 +236,9 @@ export function TopologyPage() {
     setDebouncedSearch("");
     setUserOwner("all");
     setSkip(0);
-    persistFilters({ search: "", owner: "all" }, true);
+    // Every field is the person's choice, also over preferences not read yet.
+    latestRef.current = { search: "", owner: "all" };
+    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), true);
   };
   const trimmedSearch = appliedSearch.trim();
   const filtersApplied = trimmedSearch !== "" || owner !== "all";
