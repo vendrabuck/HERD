@@ -42,6 +42,12 @@ from herd_common.l3_validation import (
 )
 from herd_common.outbox import event_dedupe_key
 from herd_common.retry import retry_with_backoff
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 from sqlalchemy import select
 
 from app.config import settings
@@ -593,7 +599,8 @@ async def _verify_reservation_event(
     `get_internal`) and, since issue #1215, on every other non-200 that is not
     a 404 (via `internal_record_found`): a 401 or 403 during an
     INTERNAL_API_TOKEN rotation, or a 422 for a malformed id, is no answer
-    about the reservation, so the message NAKs and retries (and is
+    about the reservation, and neither is a 200 whose body is not a JSON object
+    with a string `status` (issue #2032), so the message NAKs and retries (and is
     dead-lettered after the backoff schedule if the answer persists) instead
     of being acked and dropped unrun. Fail closed either way: an unanswered
     check never corroborates and never runs the handler.
@@ -618,8 +625,15 @@ async def _verify_reservation_event(
     )
     if not internal_record_found(resp, what="verify reservation event"):
         return ReservationEventVerification(False, None, "reservation not found")
-    reported_status = resp.json().get("status")
-    if reported_status is not None and rule(reported_status, event_data):
+    try:
+        reported_status = read_json_body(resp, expect=dict).get("status")
+        if not isinstance(reported_status, str):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        raise TransientUpstreamError(
+            f"verify reservation event: upstream answered with a malformed body ({exc.reason})"
+        ) from None
+    if rule(reported_status, event_data):
         return ReservationEventVerification(True, reported_status, "")
     return ReservationEventVerification(False, reported_status, "status does not corroborate event")
 
@@ -886,7 +900,17 @@ async def _create_dynamic_device(
     if resp.status_code >= 500:
         raise TransientUpstreamError(f"create dynamic device: upstream {resp.status_code}")
     if resp.status_code == 201:
-        return resp.json()
+        try:
+            device = read_json_body(resp, expect=dict)
+            if not is_uuid_text(device.get("id")):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
+            # The device exists: a redelivery sends the same request_id and inventory
+            # answers that row, so this is no refusal (DYN-CREATE-22, issue #2032).
+            raise TransientUpstreamError(
+                f"create dynamic device: upstream answered with a malformed body ({exc.reason})"
+            ) from None
+        return device
     logger.error(
         "Inventory rejected dynamic device create for template %s: %s",
         template_id,

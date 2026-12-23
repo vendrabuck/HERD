@@ -496,16 +496,18 @@ async def test_stub_memoizes_through_the_real_get_methods_and_remembers_no_failu
 async def test_stub_kind_without_a_table_runs_the_real_read_over_its_client():
     """A kind given no table is not stubbed: the real read runs, here the fork read
     over a client on a MockTransport, and is recorded like any other."""
+    ends = {"device_a_id": str(uuid.UUID(int=1)), "device_b_id": str(uuid.UUID(int=2))}
+    wire = {"layer": "L1", "id": "w", **ends, "port_a": "p1", "port_b": "p2"}
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/internal/forks/res-1"
-        return httpx.Response(200, json={"connections": [{"layer": "L1", "id": "w"}]})
+        return httpx.Response(200, json={"connections": [wire]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         stub = StubUpstreamReader(devices=always(None), client=client)
         intent = await stub.read_fork_intent("res-1")
     assert isinstance(intent, ForkIntent)
-    assert intent == [{"layer": "L1", "id": "w"}]
+    assert intent == [wire]
     assert stub.reads == [("fork_intent", "res-1")]
 
 

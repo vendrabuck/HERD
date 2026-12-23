@@ -16,6 +16,7 @@ from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_page_total,
+    is_uuid_text,
     read_json_body,
 )
 
@@ -65,7 +66,8 @@ SUMMARY_DEADLINE_SECONDS = 120.0
 
 class InventoryUnavailableError(Exception):
     """Inventory could not answer: a transport error, a non-2xx status, a body
-    that is not the expected JSON shape (issue #1035), or a summary read not
+    that is not the expected JSON shape (issues #1035, #2032: what `read_json_body`
+    refuses, and a field of the wrong type), or a summary read not
     finished within SUMMARY_DEADLINE_SECONDS (issue #2016, class TimeoutError).
 
     Carries only the failing operation, the exception class, and the HTTP
@@ -89,9 +91,36 @@ def _unavailable(operation: str, exc: Exception) -> InventoryUnavailableError:
             "operation": operation,
             "error_class": type(exc).__name__,
             "status_code": status_code,
+            "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
         },
     )
     return InventoryUnavailableError(operation, type(exc).__name__, status_code)
+
+
+def _items(resp: httpx.Response) -> list[dict[str, Any]]:
+    """The objects under `items` of an inventory list answer, each with a UUID `id`, or
+    `UpstreamBodyUnusable` (issue #2032). A missing `items` is unusable, not an empty
+    list: read as empty, it would tell the user no device can be had."""
+    items = read_json_body(resp, expect=dict).get("items")
+    if not isinstance(items, list) or not all(
+        isinstance(item, dict) and is_uuid_text(item.get("id")) for item in items
+    ):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return items
+
+
+def _template_items(resp: httpx.Response) -> list[dict[str, Any]]:
+    """`_items` of `GET /templates`, each also with a string `name` and a `vendor` and
+    `model` that are strings, null, or absent: they are what the prompt shows."""
+    items = _items(resp)
+    if not all(
+        isinstance(item.get("name"), str)
+        and isinstance(item.get("vendor"), str | None)
+        and isinstance(item.get("model"), str | None)
+        for item in items
+    ):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return items
 
 
 class InventorySummary:
@@ -173,7 +202,7 @@ async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
                 headers=headers,
             )
             t_resp.raise_for_status()
-            templates = t_resp.json().get("items", [])
+            templates = _template_items(t_resp)
 
             for tpl in templates:
                 tpl_id = tpl["id"]
@@ -200,15 +229,7 @@ async def fetch_inventory_summary(user_bearer_token: str) -> InventorySummary:
                     tpl.get("vendor") or "unknown",
                     tpl.get("model") or "unknown",
                 )
-    except (
-        httpx.HTTPError,
-        UpstreamBodyUnusable,
-        ValueError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        TimeoutError,
-    ) as exc:
+    except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         raise _unavailable("summary", exc) from exc
 
     return InventorySummary(template_counts, template_ids, template_identity)
@@ -244,8 +265,8 @@ async def fetch_available_devices(
                 headers=headers,
             )
             resp.raise_for_status()
-            return list(resp.json().get("items", []))
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            return _items(resp)
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
         raise _unavailable("candidates", exc) from exc
 
 
@@ -279,7 +300,8 @@ async def _free_devices_of_template(
     One `GET /devices` of up to WINDOW_SCAN_LIMIT `dut_only` devices with the caller's
     JWT, filtered by status (`offered_for_window`), then reservations' availability in
     chunks of AVAILABILITY_CHUNK; only devices answered free for the whole window are
-    kept. With `want`, stops asking once that many are found and returns that many.
+    kept. With `want`, stops asking once that many are found and returns that many. A
+    `status` that is neither a string nor null makes the list unusable (issue #2032).
     """
     base = settings.inventory_service_url.rstrip("/")
     resp = await client.get(
@@ -288,10 +310,10 @@ async def _free_devices_of_template(
         headers=headers,
     )
     resp.raise_for_status()
-    items = resp.json().get("items", [])
-    if not isinstance(items, list):
-        raise TypeError("devices items is not a list")
-    offered = [d for d in items if offered_for_window(d, start_now)]
+    listed = _items(resp)
+    if not all(isinstance(d.get("status"), str | None) for d in listed):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    offered = [d for d in listed if offered_for_window(d, start_now)]
     free: list[dict[str, Any]] = []
     for start in range(0, len(offered), AVAILABILITY_CHUNK):
         chunk = offered[start : start + AVAILABILITY_CHUNK]
@@ -333,7 +355,7 @@ async def fetch_inventory_summary_for_window(
                 headers=headers,
             )
             t_resp.raise_for_status()
-            templates = t_resp.json().get("items", [])
+            templates = _template_items(t_resp)
 
             for tpl in templates:
                 tpl_id = tpl["id"]
@@ -347,7 +369,7 @@ async def fetch_inventory_summary_for_window(
                     tpl.get("vendor") or "unknown",
                     tpl.get("model") or "unknown",
                 )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, TimeoutError) as exc:
+    except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         raise _unavailable("summary", exc) from exc
 
     return InventorySummary(template_counts, template_ids, template_identity, window=window)
@@ -376,7 +398,7 @@ async def fetch_free_devices(
             return await _free_devices_of_template(
                 client, headers, template_id, window, start_now, want=count
             )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
         raise _unavailable("candidates", exc) from exc
 
 

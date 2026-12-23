@@ -65,7 +65,7 @@ class _FakeResp:
         self.text = text
         self._raise_json = raise_json
 
-    def json(self):
+    def json(self, **_kwargs):
         if self._raise_json:
             raise ValueError("not json")
         return self._json_data
