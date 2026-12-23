@@ -1938,7 +1938,8 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     async function commitWithout(refusal: () => Response, drawnAs: Drawn) {
       const drawn = drawnAs !== "not";
       const node = forkNode("other-node", "d-other");
-      node.data.device.name = drawnAs === "by name" ? "leaf-other" : "";
+      if (drawnAs === "by name") node.data.device.name = "leaf-other";
+      else delete (node.data.device as { name?: string }).name;
       const batches: string[][] = [];
       const saves: unknown[] = [];
       server.use(
