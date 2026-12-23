@@ -355,6 +355,7 @@ async def _post_internal_execute(
         # arguments masked and reads them back from this version on a retry.
         "config_version_id": str(job.version_id),
         "run_id": str(run_id),
+        "start_by": (claimed_at + timedelta(seconds=START_WITHIN_SECONDS)).isoformat(),
     }
     try:
         resp = await client.post(url, json=body, headers=headers, timeout=execute_timeout())
@@ -739,8 +740,16 @@ async def fire_job(
             await db.commit()
             return
 
+    # A claim that no longer holds its job sends nothing (issue #2301): the sweep took it
+    # back while this scheduler was paused, and the job may be cancelled or sent since.
+    held = await db.scalar(
+        select(DeviceConfigApplyJob.id).where(*_held_by_this_claim(job_id, claimed_at))
+    )
     # The reads are done: hold no pooled connection while execution works.
     await db.commit()
+    if held is None:
+        logger.warning("apply job %s is no longer held by this claim; not sent", job_id)
+        return
     sent = _Sent(*await _post_internal_execute(client, job, version.config))
     if sent.status == _NOT_STARTED:
         await _requeue_not_started(db, job_id, claimed_at, sent.error)

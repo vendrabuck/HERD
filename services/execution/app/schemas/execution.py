@@ -8,6 +8,7 @@ from herd_common.device_config import withhold_legacy_refusal_text
 from herd_common.json_depth import answer_stored_object, refuse_too_deep
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     field_serializer,
     field_validator,
@@ -155,3 +156,6 @@ class InternalExecuteRequest(ManualExecuteRequest):
     # The id the run is written under, chosen by the caller, so that a caller whose
     # answer was lost can ask how the run ended (CFG-RUN-12). A new one when absent.
     run_id: uuid.UUID | None = None
+    # Past this moment the caller may no longer hold what it sends for (inventory's
+    # claim of an apply job), so the run is not started (CFG-EXEC-23).
+    start_by: AwareDatetime | None = None

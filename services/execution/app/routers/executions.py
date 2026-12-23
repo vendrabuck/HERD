@@ -602,6 +602,7 @@ async def internal_execute(
         config_version_id=body.config_version_id,
         initiator=RunInitiator.SCHEDULED_APPLY,
         run_id=body.run_id,
+        start_by=body.start_by,
     )
 
 

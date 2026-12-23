@@ -9,6 +9,7 @@ from functools import partial
 import httpx
 from fastapi import HTTPException
 from herd_common.config_redaction import redact_command_text, redact_config
+from herd_common.configure_runs import CONFIGURE_SENT_TOO_LATE_ERROR
 from herd_common.device_config import (
     ConfigValidationError,
     PublishedSchemaError,
@@ -811,6 +812,12 @@ async def _assert_ports_unprotected(
     raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
 
 
+CONFIGURE_SENT_TOO_LATE_DETAIL = {
+    "error": CONFIGURE_SENT_TOO_LATE_ERROR,
+    "message": "The configuration arrived after the time it had to start by, so it was not sent.",
+}
+
+
 async def run_driver_action(
     db: AsyncSession,
     device_data: dict,
@@ -827,11 +834,13 @@ async def run_driver_action(
     initiator: RunInitiator,
     retried_by: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
+    start_by: datetime | None = None,
 ) -> ExecutionRun:
     """Core execution logic: build context, load driver, run in sandbox, record result.
 
-    A real `configure` holds its device from here to its end, refused with 409 while
-    another one does (`configure_lease`, CFG-EXEC-22), before the run row is written.
+    A run past `start_by` is not started (409, CFG-EXEC-23), and a real `configure` holds
+    its device from here to its end, refused with 409 while another one does
+    (`configure_lease`, CFG-EXEC-22). Both are decided before the run row is written.
 
     `initiator` (required, no default) and `retried_by` are written on the run as
     `create_execution_run` takes them (CFG-RUN-10).
@@ -842,6 +851,8 @@ async def run_driver_action(
     _assert_action_permitted(device_data, action)
     device_id = uuid.UUID(device_data["id"])
     await _assert_ports_unprotected(device_id, action, port_a, port_b, method_kwargs)
+    if start_by is not None and datetime.now(timezone.utc) > start_by:
+        raise HTTPException(status_code=409, detail=CONFIGURE_SENT_TOO_LATE_DETAIL)
     run_id = run_id or uuid.uuid4()
     changes_device = action == "configure" and not dry_run
     driver_id = uuid.UUID(device_data["driver_id"])
