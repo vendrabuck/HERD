@@ -86,6 +86,7 @@ async def lab(monkeypatch, tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         client.sessions, client.driver, client.device_id = sessions, driver, str(uuid.uuid4())
         yield client
+    driver.go_on.set()  # a failed test leaves no worker thread waiting
     app.dependency_overrides.clear()
     await engine.dispose()
 
@@ -207,6 +208,25 @@ async def test_a_cancelled_request_keeps_the_device_while_its_driver_call_runs(l
     assert len(await _rows(lab, ConfigureLease)) == 1
     assert (await _send(lab)).status_code == 409
     lab.driver.go_on.set()
+
+
+async def test_a_cancelled_holder_releases_nothing(lab):
+    """The same outside a request, whose own cancel scope would cancel a release as well: a
+    cancellation leaves the lease by decision, not because the release was cut off."""
+    device_id, holding = uuid.UUID(lab.device_id), asyncio.Event()
+
+    async def hold():
+        async with lab.sessions() as db:
+            async with configure_lease.device_lease(db, device_id, uuid.uuid4()):
+                holding.set()
+                await asyncio.Event().wait()
+
+    task = asyncio.create_task(hold())
+    await holding.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(await _rows(lab, ConfigureLease)) == 1
 
 
 async def test_a_lease_nobody_released_ends_at_its_bound(lab):
