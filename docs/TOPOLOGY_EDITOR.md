@@ -8,7 +8,7 @@ The topology editor is the canvas where you build lab diagrams by dragging devic
 
 ## Opening the editor
 
-Navigation: **Topology** in the nav bar, then either pick an existing topology to edit or **New topology**. The canvas is a React Flow grid with a floating equipment palette and a top toolbar.
+Navigation: **Topology** in the nav bar, then either pick an existing topology to edit or **New Topology**. Everyone signed in can open every topology; only its creator or an admin can save changes to it, and the server refuses anyone else's Save. **Clone** on the list makes a copy that is yours. The canvas is a React Flow grid with a floating equipment palette and a top toolbar.
 
 ## The equipment palette
 
@@ -18,6 +18,7 @@ The palette lists every DUT (Management-connection device) you have visibility o
 
 - Already-reserved exclusive devices are shown by default. Toggle **Show reserved resources** off to hide them.
 - Filters: search, template dropdown, topology type dropdown.
+- Only an `AVAILABLE` device can be placed. The card of any other device cannot be dragged or added, and hovering it says why (`Not available: RESERVED`, for example), also when you plan for a later window in which it is free.
 - Search matches the device name (a case-insensitive substring match); it does not search field values.
 - Devices already on the canvas are hidden from the palette. Removing a node from the canvas restores it to the palette.
 
@@ -218,7 +219,7 @@ three points, each surfacing the same kind of problem list:
   has N problems" toast and the same badge/reason-line treatment, so you can fix the routes
   (or the switch's config) and try again. This gate validates the topology's PERSISTED
   canvas, not the editor's live draft: a routing edit made but never saved is invisible to
-  it. Opening the Reserve dialog (the "Reserve from this topology" flow, not a reservation's
+  it. Opening the Reserve dialog (**Reserve Topology**, not a reservation's
   live-edit fork) with unsaved edits that touched routing intent shows a one-time
   "Unsaved routing changes are not checked until you save" toast rather than blocking Reserve
   outright, since the gate itself is the real authority and you may prefer to fix the switch's
@@ -264,14 +265,23 @@ the other) show up there as a routing change even though the switch treats them 
 
 ## Saving
 
-A topology's name is set once, at creation, on the Topology list page (**New topology**);
-the editor itself never prompts for a name. Click **Save** in the editor toolbar and an
-optional change-description field appears; leave it blank or describe what changed, then
-confirm. Every save updates the existing topology.
+A topology's name is set once, at creation, on the Topology list page (**New Topology**);
+the editor itself never prompts for a name. Beside **Save** in the editor toolbar is an
+optional field, **Describe this change (optional)**: leave it blank or say what changed,
+then click **Save**. There is no confirmation step. Every save updates the existing
+topology.
 
 The canvas is persisted by the cabling service under `/cabling/topologies/{id}`; the payload includes node positions, edge layers, and the currently selected layer filter. When you reopen the topology, the canvas loads exactly as you left it.
 
 Save never replaces a canvas that was stored after yours was loaded (issue #1813). If the topology was saved from another tab, restored, renamed, or imported since the editor loaded it, Save stores nothing and a **Topology changed** dialog offers **Reload** (show the stored canvas and drop the changes on your screen), **Overwrite** (save your canvas in place of the stored one), or **Keep editing**. If you had opened an older version with **View** in the meantime, that view ends as the dialog opens, so the canvas behind it, and the one Overwrite saves, is yours.
+
+**Clear canvas** removes every device and connection from the canvas after one confirmation. Nothing is stored until you save.
+
+## Topology templates
+
+**Save as Template** in the toolbar stores the topology's saved canvas as a template under a name of its own, with each device replaced by a role named after the device's template. It takes the topology as last saved, so save first.
+
+The **Topology templates** link on the Topology list page opens the list of templates. **Use** makes a new topology: give it a name, pick a device for each role, and click **Create**. Everyone signed in can see and use every template; only its creator or an admin sees **Delete**, which leaves the topologies made from it alone.
 
 ## Version history
 
@@ -291,7 +301,7 @@ The History sidebar above is for standalone topologies. A reservation's topology
 When you open the editor bound to a reservation (from the reservation detail modal's **Edit topology** button, which navigates to `/topology/<id>?reservationId=<id>`), you are not editing the shared master topology. You are editing the reservation's **fork**: a private working copy created when the reservation activated. Your edits never touch the parent topology or its version history.
 
 - **Editing live reservation banner.** A blue banner marks the mode and shows the current device count and autosave status. Edits autosave as loose drafts ("Draft saved" / "Saving draft..."), so an in-progress change survives leaving and returning. Each time you open the editor it reads the stored draft first, and nothing can be edited or committed until that draft is on screen; if it cannot be read, the editor says so and offers Retry.
-- **Commit to reservation.** Committing reconciles the fork: release-before-build set arithmetic in one transaction, appending a new fork version. A result toast reports "Fork saved as vN" with released, built, and unchanged counts, expandable to the exact connections. A line drawn on chosen ports that no cable path joins is never wired on other ports (issue #531); the save still completes, and the toast lists each such line by device and port under "N lines not wired: no cable path on the chosen ports" and stays until dismissed (the save response's `constrained_edges_skipped`, issue #1007). Such a line also turns red on the canvas once a draft autosave reports it, and the live-edit bar counts it ("N lines failed the last draft check"), but it does not block the commit (issue #1066). The commit is blocked while any edge has no physical path, matching the server-side check. Since the 2026-09-04 fork endpoint-membership fix, every canvas node's device must be part of the reservation's device set before the fork save runs, so committing PATCHes any newly drawn device into the reservation FIRST and only then saves the fork; a device the PATCH could not add (or one lost to a race) still gets refused with 409, surfaced as a toast naming the offending device ids, rather than silently growing the reservation. A device you removed from the canvas is the opposite order: it is PATCHed out of the reservation's device set only AFTER the save succeeds, since that PATCH prunes wiring off the newly-saved intended set, not the draft.
+- **Commit to reservation.** Committing reconciles the fork: release-before-build set arithmetic in one transaction, appending a new fork version. A result toast reports "Fork saved as vN" with released, built, and unchanged counts, expandable to the exact connections. A line drawn on chosen ports that no cable path joins is never wired on other ports (issue #531); the save still completes, and the toast lists each such line by device and port under "N lines not wired: no cable path on the chosen ports" and stays until dismissed (the save response's `constrained_edges_skipped`, issue #1007). Such a line also turns red on the canvas once a draft autosave reports it, and the live-edit bar counts it ("N lines failed the last draft check"), but it does not block the commit (issue #1066). The commit is blocked while any edge has no physical path, matching the server-side check. Since the 2026-09-04 fork endpoint-membership fix, every canvas node's device must be part of the reservation's device set before the fork save runs, so committing PATCHes any newly drawn device into the reservation FIRST and only then saves the fork; a device the PATCH could not add (or one lost to a race) still gets refused with 409, surfaced as a toast naming the devices, rather than silently growing the reservation. A device you removed from the canvas is the opposite order: it is PATCHed out of the reservation's device set only AFTER the save succeeds, since that PATCH prunes wiring off the newly-saved intended set, not the draft.
 - **Port-conflict dialog.** A commit routes each line around the ports other active reservations hold. If every path for a line goes through a held port, a "Ports already claimed" dialog lists each blocking device and port, with the holding reservation named by its purpose, owner, and booked window when you may see it and "held by a reservation you cannot see" when not. Your drawing stays on the canvas; re-wire the conflicting ports and commit again.
 - **As-built (read-only).** After the reservation ends the fork is archived. The button becomes **View as-built** and the editor opens the fork read-only, showing the immutable as-built record of the last wiring the reservation was reconciled to.
 
@@ -301,14 +311,14 @@ Only the reservation owner or an admin can open the fork, and the fork is editab
 
 The fork's own History sidebar lists its versions the same way the standalone one does, but each row also offers:
 
-- **Preview.** Renders that version's canvas read-only on top of the live draft, with a purple "Previewing version N" banner and an **Exit preview** control. While it is up, editing, drawing wires, and Commit are all locked; exiting restores your draft exactly as you left it.
-- **Diff.** Pick a compare target for the row's version, either another version or "current draft", and click Compare. Added and removed devices and connections are listed in the panel and, for connections, color-highlighted on the canvas (green for added, red dashed for removed). Diff shares the same read-only lock as Preview while it is up.
+- **Preview.** Renders that version's canvas read-only on top of the live draft, with a purple "Previewing version N" banner and an **Exit preview** button. While it is up, editing, drawing wires, and Commit are all locked; exiting restores your draft exactly as you left it.
+- **Diff.** Pick a compare target for the row's version, either another version or "current draft", and click Compare. Added and removed devices and connections, and switches whose routing changed, are listed in the panel, and connections are color-highlighted on the canvas (green for added, red dashed for removed). **Exit diff** puts your draft back. Diff shares the same read-only lock as Preview while it is up.
 - Closing the sidebar, by its close button or by the toolbar's **History** button, also ends a Preview or Diff and puts your draft back, editable (issue #1908).
 - **Restore**, shown only while the reservation is `ACTIVE` (the same rule as the Wiring tab's Retry button). Restore is a canvas operation, never a reconcile: it copies that version's canvas onto the fork's draft and nothing is wired until you run Commit. Because restore does not itself append a version, the panel shows an amber "Draft restored from version N (unsaved)" chip until the next Commit; that Commit is what appends the new version carrying the "restored" marker. Restore is not available while a Commit is under way, and says so when you point at it. From the moment you confirm, the canvas is read-only and Commit and **Use AI** are not available until the restored canvas has loaded. If the server does not answer within 15 seconds, before the restore could be sent, or the browser is offline, the editor says that the version was not restored and your canvas is editable again. If the restore was sent and no usable answer came back, the version may already be your draft: the canvas stays read-only and is neither saved nor committed until you reload the page, open the editor again, or restore again.
 
 ## AI generation (optional)
 
-The toolbar includes a **Use AI** button once `GET /api/ai/status` answers; it works when the AI orchestrator is configured and is otherwise disabled, with the reason on hover. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
+The toolbar includes a **Use AI** button once `GET /api/ai/status` answers; it works when the AI orchestrator is configured and is otherwise greyed out, with the reason on hover. See [AI_GENERATE.md](AI_GENERATE.md) for the full flow (prompt entry, ghost-node preview, Accept / Modify / Reject, commit dialog that creates both the topology and a reservation).
 
 ## Keyboard and mouse reference
 
