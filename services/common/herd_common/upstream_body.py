@@ -172,8 +172,9 @@ def list_walk_pages() -> range:
     walk shifts the rows after it, so one can cross a page boundary unread, with no sign of
     it. A peer whose `total` is below the rows it holds, or whose page is empty (or short,
     where a short page ends the walk) before the end, or whose order changes between
-    requests (where repeats are dropped) gives a short list the same way. So "not in the list" is never leave to tear down or
-    release: at most it leaves the row to a later pass or to an idempotent write."""
+    requests (where repeats are dropped) gives a short list the same way. So "not in the
+    list" is never leave to tear down or release: at most it leaves the row to a later
+    pass or to an idempotent write."""
     return range(LIST_WALK_MAX_PAGES)
 
 
