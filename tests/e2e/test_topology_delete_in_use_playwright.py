@@ -182,6 +182,7 @@ def test_row_delete_shows_the_in_use_reason_and_keeps_the_topology(
     pw_page.get_by_role("button", name=f"Delete topology {used['name']}", exact=True).click()
     dialog = pw_page.locator("dialog[open]")
     expect(dialog).to_contain_text("Delete topology?")
+    expect(dialog).to_contain_text(f'the topology "{used["name"]}"')
     dialog.get_by_role("button", name="Delete", exact=True).click()
     _park_pointer(pw_page)
 

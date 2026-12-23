@@ -6,7 +6,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 /**
  * Issue #2252: the Topologies page never selects or deletes, in bulk, rows
- * that do not answer the filters applied. The real page, hooks, and API client
+ * that do not answer the filters shown, nor deletes one by its row's own
+ * Delete. The time before a typed search applies is in
+ * rowsDuringTypedSearch.test.tsx, for every list page. The real page, hooks, and API client
  * run against a list route that filters as cabling does and whose answers a
  * test can hold, fail, or change.
  */
@@ -129,6 +131,10 @@ const rowsBox = () => screen.getByRole("table").parentElement!;
 const selectionBar = () => screen.getByRole("status", { name: "Selection" });
 const deleteSelected = () => screen.queryByRole("button", { name: "Delete selected" });
 const dialog = () => screen.queryByRole("dialog", { name: "Delete Topologies" });
+/** The rows' own Delete buttons, and the dialog one opens. */
+const rowDeletes = () =>
+  within(screen.getByRole("table")).getAllByRole("button", { name: /^Delete topology/ });
+const rowDialog = () => screen.queryByRole("dialog", { name: "Delete topology?" });
 const typeSearch = (value: string) =>
   fireEvent.change(screen.getByLabelText("Search topologies"), { target: { value } });
 
@@ -144,12 +150,17 @@ function expectInert() {
   }
   expect(selectionBar()).toBeEmptyDOMElement();
   expect(deleteSelected()).not.toBeInTheDocument();
+  for (const each of rowDeletes()) {
+    expect(each).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(each);
+    expect(rowDialog()).not.toBeInTheDocument();
+  }
 }
 
 async function expectCurrent() {
   await waitFor(() => expect(rowsBox()).toHaveAttribute("aria-busy", "false"));
   expect(rowsBox()).not.toHaveClass("opacity-50");
-  for (const each of boxes()) expect(each).not.toHaveAttribute("aria-disabled");
+  for (const each of [...boxes(), ...rowDeletes()]) expect(each).not.toHaveAttribute("aria-disabled");
 }
 
 /** The window gets the focus back, which reads the shown view again. */
@@ -240,6 +251,62 @@ describe("rows that do not answer the filters applied (issue #2252)", () => {
       expect([...deleted].sort()).toEqual(answer.map((name) => `id-of-${name}`));
     },
   );
+
+  it("a selection of several rows does not carry a match into the view of a search", async () => {
+    const { deleted } = serve();
+    open();
+    await screen.findByRole("link", { name: "alpha" });
+    fireEvent.click(selectAll());
+    expect(selectionBar()).toHaveTextContent("3 selected");
+    typeSearch("target");
+    await waitFor(() => expect(rowLink("alpha")).not.toBeInTheDocument());
+    await expectCurrent();
+    expect(box("target")).not.toBeChecked();
+    expect(selectionBar()).toBeEmptyDOMElement();
+    expect(deleteSelected()).not.toBeInTheDocument();
+    expect(deleted).toEqual([]);
+  });
+
+  it("a change of the sort's direction alone clears the selection for good", async () => {
+    const { reads } = serve();
+    open();
+    await screen.findByRole("link", { name: "alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    await waitFor(() => expect(reads.at(-1)!.get("sort_dir")).toBe("asc"));
+    await expectCurrent();
+    fireEvent.click(selectAll());
+    expect(selectionBar()).toHaveTextContent("3 selected");
+
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    await waitFor(() => expect(reads.at(-1)!.get("sort_dir")).toBe("desc"));
+    expect(reads.at(-1)!.get("sort_by")).toBe("name");
+    // The same three rows answer, none of them selected.
+    await expectCurrent();
+    expect(boxes()).toHaveLength(4);
+    for (const each of boxes()) expect(each).not.toBeChecked();
+    expect(selectionBar()).toBeEmptyDOMElement();
+  });
+
+  it("while an answer is out a row's own Delete is inert, and its link and Clone are not", async () => {
+    const { reads, deleted, list } = serve();
+    open();
+    await screen.findByRole("link", { name: "alpha" });
+    list.hold();
+    typeSearch("target");
+    await waitFor(() => expect(reads.at(-1)!.get("search")).toBe("target"));
+    expectInert();
+    expect(rowLink("alpha")).not.toHaveAttribute("aria-disabled");
+    const clone = within(screen.getByRole("table")).getAllByRole("button", { name: "Clone" })[0];
+    expect(clone).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(clone);
+    expect(screen.getByLabelText("Name for the clone")).toHaveValue("alpha (copy)");
+
+    list.release();
+    await expectCurrent();
+    fireEvent.click(rowDeletes()[0]);
+    fireEvent.click(within(rowDialog()!).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleted).toEqual(["id-of-target"]));
+  });
 
   it("the automatic retry and a Retry keep the old rows inert, and a failed read leaves none", async () => {
     const { reads, deleted, list } = serve();
@@ -361,16 +428,16 @@ describe("the bulk delete confirmation (issue #2252)", () => {
     expect(dialog()).not.toHaveTextContent("alpha");
   });
 
-  it("closes when a typed search applies while it is open, and stays closed when the answer lands", async () => {
+  it("closes at the first keystroke of a search, and stays closed when the answer lands", async () => {
     const { reads, deleted, list } = await openWithAllSelected();
-    list.hold();
-    typeSearch("target");
-    // Within the 300 ms before the search applies the old rows are current.
     fireEvent.click(deleteSelected()!);
     expect(named()).toEqual(["alpha", "bravo", "target"]);
+    list.hold();
+    typeSearch("target");
+    expect(dialog()).not.toBeInTheDocument();
 
     await waitFor(() => expect(reads.at(-1)!.get("search")).toBe("target"));
-    await waitFor(() => expect(dialog()).not.toBeInTheDocument());
+    await waitFor(() => expect(rowsBox()).toHaveAttribute("aria-busy", "true"));
     expectInert();
     list.release();
     await expectCurrent();
@@ -425,5 +492,32 @@ describe("the bulk delete confirmation (issue #2252)", () => {
     fireEvent.click(again);
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Deleted 2 topologies"));
     expect([...deleted].sort()).toEqual(["id-of-alpha", "id-of-target"]);
+  });
+});
+
+describe("the confirmation of a row's own Delete (issue #2252)", () => {
+  async function openFor(row: Row) {
+    const served = serve([row, BRAVO]);
+    open();
+    await screen.findByRole("link", { name: "bravo" });
+    fireEvent.click(rowDeletes()[0]);
+    return served;
+  }
+
+  it("names the topology it deletes, in its own isolate, and shows no id", async () => {
+    const { deleted } = await openFor(topo("my\u202Elab"));
+    expect(rowDialog()).toHaveTextContent(
+      'This will permanently delete the topology "my\u202Elab" and its canvas data.',
+    );
+    expect(within(rowDialog()!).getByText("my\u202Elab").tagName).toBe("BDI");
+    expect(rowDialog()).not.toHaveTextContent("id-of");
+    fireEvent.click(within(rowDialog()!).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleted).toEqual(["id-of-my\u202Elab"]));
+  });
+
+  it("says Unnamed topology for a blank name, never the id", async () => {
+    await openFor(topo(" "));
+    expect(rowDialog()).toHaveTextContent("This will permanently delete Unnamed topology and its canvas data.");
+    expect(rowDialog()).not.toHaveTextContent("id-of");
   });
 });

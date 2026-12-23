@@ -384,7 +384,10 @@ export function InventoryPage() {
     // made just after mount; nightly run 33300868733,
     // test_inventory_pagination_next_advances_page), and a timer armed by a
     // late preference load let a filter change persist an empty search
-    // (issue #982).
+    // (issue #982). While typed text and applied search differ a timer always
+    // runs, since the rows are inert until it applies the text (rowsOnScreen):
+    // a saved search that loads after a text was typed and erased is such a
+    // difference.
     if (userSearch === null || userSearch === debouncedSearch) return;
     const timer = setTimeout(() => {
       setDebouncedUserSearch(userSearch);
@@ -392,11 +395,9 @@ export function InventoryPage() {
       persistFilters({ search: userSearch });
     }, 300);
     return () => clearTimeout(timer);
-    // debouncedSearch is intentionally excluded below: including it would
-    // re-run this effect (and re-arm the timer) every time the timer itself
-    // fires, since the timer's own setDebouncedUserSearch call changes it.
+    // persistFilters is excluded: it is a new function at every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userSearch, setSavedFilter]);
+  }, [userSearch, debouncedSearch, setSavedFilter]);
 
   const activeFilters: DeviceFilters = {};
   if (debouncedSearch) activeFilters.search = debouncedSearch;
@@ -408,8 +409,8 @@ export function InventoryPage() {
   const devicesQuery = usePaginatedDevices(filters, skip, limit, {
     enabled: !templatePending,
   });
-  // The rows on screen answer the filters applied, or the page says it is
-  // loading (issue #2226). While the saved template waits for its list no
+  // The rows on screen answer the filters shown, or none can be selected
+  // (issues #2226, #2252; rowsOnScreen). While the saved template waits for its list no
   // request goes out, so no row is shown, not even one already fetched. While a
   // request for new filters or another page is out, the rows are the previous
   // view's: they stay, dimmed, and none can be selected for a bulk delete.
@@ -452,15 +453,16 @@ export function InventoryPage() {
   const devices = data?.items;
   const total = data?.total ?? 0;
   // Only rows are dimmed: an empty previous view shows the loading sentence.
-  const rows = rowsOnScreen(devicesQuery, devices);
+  const rows = rowsOnScreen(devicesQuery, devices, { shown: searchInput, applied: debouncedSearch });
 
   // The bulk selection is tagged with the view it was made in (page, page
-  // size, applied search, and filters) and dropped under any other view; under
+  // size, search as typed and as applied, and filters) and dropped under any
+  // other view, so the first keystroke of a new search drops it; under
   // its own view it holds only the rows the list shows, so a row a bulk delete
   // took leaves it when the list is read again, while a refused row or one with
   // no usable answer stays selected (the Topologies and Reservations pages'
   // rule, issue #1782).
-  const viewKey = [skip, limit, debouncedSearch, status, templateId, topologyType].join("|");
+  const viewKey = [skip, limit, searchInput, debouncedSearch, status, templateId, topologyType].join("|");
   const [selection, setSelection] = useState<{ key: string; ids: ReadonlySet<string> }>({
     key: viewKey,
     ids: NO_SELECTION,
@@ -769,7 +771,7 @@ export function InventoryPage() {
                             viewer. An empty placeholder is the previous
                             filters' answer while the new one loads, so it
                             says nothing about the current filters yet. */}
-                        {rows.outdated ? (
+                        {rows.loading ? (
                           <span role="status" aria-live="polite">
                             Loading devices...
                           </span>

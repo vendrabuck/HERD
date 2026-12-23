@@ -55,6 +55,8 @@ import { isAdminRole } from "@/lib/roles";
 import { loadState, noItems } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { rowsOnScreen, type RowsOnScreen } from "@/lib/rowsOnScreen";
+import { usableName } from "@/lib/deviceLabels";
+import { UNNAMED_TOPOLOGY } from "@/lib/topologyNames";
 import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
 const TH_CLASS = "px-4 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wide";
@@ -101,23 +103,23 @@ function TopologyRow({
   onClone,
   canDelete,
   selected,
-  checkboxProps,
+  rows,
   onToggleSelected,
   failure,
-  hold,
+  listRead,
 }: {
   topology: TopologyListItem;
-  onDelete: (id: string) => void;
+  onDelete: (topology: TopologyListItem) => void;
   onClone: (topology: TopologyListItem) => void;
   canDelete: boolean;
   selected: boolean;
-  /** Makes the checkbox unavailable while the rows are the previous view's (`rowsOnScreen`). */
-  checkboxProps: RowsOnScreen<TopologyListItem>["checkboxProps"];
+  /** Makes the checkbox and Delete unavailable while the rows do not answer the filters shown. */
+  rows: RowsOnScreen<TopologyListItem>;
   onToggleSelected: () => void;
   /** Set after a bulk delete refused this row: the server's reason, or null when unknown. */
   failure: string | null | undefined;
   /** Holds Clone and Delete after a delete until the list read after it lands or fails (`useReadAfterAction`). */
-  hold: ReadAfterAction["hold"];
+  listRead: ReadAfterAction;
 }) {
   const navigate = useNavigate();
   const created = new Date(topology.created_at).toLocaleDateString();
@@ -133,7 +135,7 @@ function TopologyRow({
           type="checkbox"
           checked={selected}
           onChange={onToggleSelected}
-          {...checkboxProps}
+          {...rows.checkboxProps}
           aria-label={`Select topology ${topology.name}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -154,7 +156,7 @@ function TopologyRow({
       <td className="px-4 py-3 text-sm">
         <div className="flex gap-1 justify-end">
           <button
-            {...hold((e) => {
+            {...listRead.hold((e) => {
               e.stopPropagation();
               onClone(topology);
             })}
@@ -164,12 +166,12 @@ function TopologyRow({
           </button>
           {canDelete && (
             <button
-              {...hold((e) => {
+              {...rows.rowAction(listRead.waiting, (e) => {
                 e.stopPropagation();
-                onDelete(topology.id);
+                onDelete(topology);
               })}
               aria-label={`Delete topology ${topology.name}`}
-              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${rows.rowActionClass}`}
             >
               Delete
             </button>
@@ -180,11 +182,29 @@ function TopologyRow({
   );
 }
 
+/** A topology's name, operator text in its own <bdi> (issue #1854), or the fixed words for a blank one. */
+function TopologyName({ topology }: { topology: TopologyListItem }) {
+  const name = usableName(topology.name);
+  if (name === undefined) return <>{UNNAMED_TOPOLOGY}</>;
+  return <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(name)}</bdi>;
+}
+
+/** What the confirmation of a row's own Delete says: which topology goes. */
+function RowDeleteDescription({ topology }: { topology: TopologyListItem }) {
+  const name = <TopologyName topology={topology} />;
+  return (
+    <>
+      This will permanently delete{" "}
+      {usableName(topology.name) === undefined ? name : <>the topology &quot;{name}&quot;</>} and its
+      canvas data.
+    </>
+  );
+}
+
 /**
  * What the bulk confirmation says and the name of each topology it will
- * delete, one per line and scrolled past a few. Names are operator text, each
- * in its own <bdi> (issue #1854). Spans, since a dialog's description is a
- * paragraph.
+ * delete, one per line and scrolled past a few. Spans, since a dialog's
+ * description is a paragraph.
  */
 function BulkDeleteDescription({ partition }: { partition: TopologyPartition }) {
   return (
@@ -197,7 +217,7 @@ function BulkDeleteDescription({ partition }: { partition: TopologyPartition }) 
       >
         {partition.eligible.map((t) => (
           <span key={t.id} role="listitem" className="block">
-            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(t.name)}</bdi>
+            <TopologyName topology={t} />
           </span>
         ))}
       </span>
@@ -246,7 +266,10 @@ export function TopologyPage() {
 
   useEffect(() => {
     // Nothing to debounce until the user types something different from what
-    // is applied (the InventoryPage guard against a stray mount timer).
+    // is applied (the InventoryPage guard against a stray mount timer). While
+    // the two differ a timer runs, since the rows are inert until it applies
+    // the text (rowsOnScreen); a saved search that loads after a text was typed
+    // and erased makes them differ too.
     if (userSearch === null || userSearch === appliedSearch) return;
     const timer = setTimeout(() => {
       setDebouncedSearch(userSearch);
@@ -254,10 +277,9 @@ export function TopologyPage() {
       persistFilters({ search: userSearch });
     }, 300);
     return () => clearTimeout(timer);
-    // appliedSearch is excluded: the timer's own setDebouncedSearch changes it,
-    // which would re-arm the timer.
+    // persistFilters is excluded: it is a new function at every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userSearch, setSavedFilter]);
+  }, [userSearch, appliedSearch, setSavedFilter]);
 
   const changeOwner = (value: string) => {
     const next: TopologyOwnerFilter = value === "mine" ? "mine" : "all";
@@ -306,19 +328,22 @@ export function TopologyPage() {
   const listRead = useReadAfterAction(topologiesQuery, ["topologies"]);
   const topologies = data?.items;
   const total = data?.total ?? 0;
-  // The rows answer the filters applied, or they are the previous view's:
-  // dimmed, and never selected or deleted in bulk (issue #2252).
-  const rows = rowsOnScreen(topologiesQuery, topologies);
+  // The rows answer the filters shown, or none of them can be selected or
+  // deleted (issue #2252): not from the first keystroke of a new search, and
+  // not while the previous view's rows stand in, dimmed, for the new ones.
+  const rows = rowsOnScreen(topologiesQuery, topologies, { shown: searchInput, applied: appliedSearch });
   const state = rows.loadingInstead ? "loading" : loadState(topologiesQuery, noItems);
 
   // Multi-select. The selection (and any per-row failure reasons) is tagged
-  // with the view it was made in: page, applied search, owner filter, and sort.
+  // with the view it was made in: page, search (as typed and as applied), owner
+  // filter, and sort, so the first keystroke of a new search drops it.
   // Under any other view it is dropped during render, so it can never hold a
   // row the user cannot currently see (the ReservationsPage #843 pattern).
   // Under its own view a topology that a later answer no longer has leaves the
   // selection for good, so it never comes back selected.
   const viewKey = [
     skip,
+    searchInput,
     trimmedSearch,
     owner,
     explicitSort?.sortBy ?? "",
@@ -401,7 +426,11 @@ export function TopologyPage() {
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newName, setNewName] = useState("");
-  const [deleteId, setDeleteId] = useState<string | null>(null);
+  // The topology whose row's Delete was pressed: the dialog names it, so a list
+  // that moved under the pointer cannot change what is deleted unseen.
+  const [deleteTarget, setDeleteTarget] = useState<TopologyListItem | null>(null);
+  // As with the bulk confirmation, a change of view closes it.
+  if (deleteTarget && rows.outdated) setDeleteTarget(null);
   const [cloneSource, setCloneSource] = useState<TopologyListItem | null>(null);
   const [cloneName, setCloneName] = useState("");
 
@@ -421,16 +450,16 @@ export function TopologyPage() {
   };
 
   const handleDelete = async () => {
-    if (!deleteId) return;
+    if (!deleteTarget) return;
     try {
-      await deleteTopology.mutateAsync(deleteId);
+      await deleteTopology.mutateAsync(deleteTarget.id);
       listRead.succeeded();
     } catch {
       // onError has shown the failure. The confirmation closes after any
       // outcome, since a failure with no usable answer may have deleted the
       // topology and the list is read again (issue #1782).
     }
-    setDeleteId(null);
+    setDeleteTarget(null);
   };
 
   const handleCloneOpen = (topology: TopologyListItem) => {
@@ -549,7 +578,7 @@ export function TopologyPage() {
               aria-live="polite"
               className={state === "loading" ? "text-sm text-gray-400 text-center py-8" : "sr-only"}
             >
-              {(state === "loading" || rows.outdated) && "Loading topologies..."}
+              {(state === "loading" || rows.loading) && "Loading topologies..."}
             </p>
             {state === "error" && (
               <LoadError
@@ -623,14 +652,14 @@ export function TopologyPage() {
                       <TopologyRow
                         key={t.id}
                         topology={t}
-                        onDelete={setDeleteId}
+                        onDelete={setDeleteTarget}
                         onClone={handleCloneOpen}
                         canDelete={canDeleteTopologyAs(t, user)}
                         selected={selectedIds.has(t.id)}
-                        checkboxProps={rows.checkboxProps}
+                        rows={rows}
                         onToggleSelected={() => toggleRow(t.id)}
                         failure={failures.has(t.id) ? (failures.get(t.id) ?? null) : undefined}
-                        hold={listRead.hold}
+                        listRead={listRead}
                       />
                     ))}
                   </tbody>
@@ -721,13 +750,13 @@ export function TopologyPage() {
         </Modal>
 
         <ConfirmDialog
-          open={!!deleteId}
+          open={deleteTarget !== null}
           title="Delete topology?"
-          description="This will permanently delete this topology and its canvas data."
+          description={deleteTarget ? <RowDeleteDescription topology={deleteTarget} /> : ""}
           confirmLabel="Delete"
           destructive
           onConfirm={handleDelete}
-          onCancel={() => setDeleteId(null)}
+          onCancel={() => setDeleteTarget(null)}
         />
 
         <ConfirmDialog

@@ -309,6 +309,12 @@ def test_rows_that_do_not_answer_the_search_cannot_be_deleted(
         # The box keeps the focus: it is not `disabled`.
         expect(box).to_be_focused()
     expect(delete_selected).to_have_count(0)
+    # A row's own Delete is held the same way; the rows may move under the pointer.
+    row_delete = pw_page.get_by_role("button", name=f"Delete topology {prefix}-Alpha", exact=True)
+    expect(row_delete).to_have_attribute("aria-disabled", "true")
+    row_delete.click(force=True)
+    row_delete.press("Enter")
+    expect(pw_page.locator("dialog[open]")).to_have_count(0)
     assert len(held) == 1, [route.request.url for route in held]
 
     released = True
