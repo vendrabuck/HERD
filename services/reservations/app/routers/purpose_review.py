@@ -32,6 +32,7 @@ from app.services.purpose_service import (
     dismiss_purpose_suggestion,
     list_purpose_review_items,
 )
+from app.services.reservation_service import _end_read_transaction
 
 # The same structured marker classify_purpose_one uses to recognize the
 # orchestrator's flag-off refusal (app/tasks/expiration.py's
@@ -223,6 +224,8 @@ async def trigger_purpose_classify(
     if reservation.purpose_suggestion is not None:
         raise HTTPException(status_code=409, detail={"error": "already_suggested"})
 
+    # The classifier opens sessions of its own (issue #2013).
+    await _end_read_transaction(db)
     outcome = await classify_purpose_one(reservation_id)
     if outcome == "feature_off":
         raise HTTPException(status_code=503, detail=CLASSIFICATION_DISABLED_DETAIL)

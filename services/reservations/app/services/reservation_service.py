@@ -2734,6 +2734,31 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
         )
 
 
+async def _end_read_transaction(db: AsyncSession) -> None:
+    """Give a request's connection back to the pool before a step that takes one of
+    its own (issue #2013), so the request never waits for a second pooled connection
+    while its session holds the first idle in a transaction.
+
+    The caller has committed every write it owes and only read since (the refresh
+    after a commit opens a transaction again), so this commit writes nothing. It is a
+    commit and never a rollback: a rollback expires every row the session loaded,
+    whatever `expire_on_commit` says, and the answer would then need the database
+    again; a commit under `expire_on_commit=False` leaves the loaded rows as they are.
+
+    Raises no `Exception`: the writes are committed, so a connection lost since they
+    were must not skip a step the caller still owes or change its answer. The failure
+    is logged at WARNING with its class name.
+    """
+    try:
+        await db.commit()
+    except Exception as exc:
+        logger.warning(
+            "Could not end a request's read transaction before its next step (%s)",
+            type(exc).__name__,
+            extra={"action": "read_transaction_end_failed", "error_class": type(exc).__name__},
+        )
+
+
 async def _report_overlaps_after_exclusive_flip(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -2773,6 +2798,11 @@ async def _report_overlaps_after_exclusive_flip(
     its own on the writer's bind, never the writer's session: a failed statement
     cannot leave the writer's session unusable or expire the row it answers with, and
     the `async with` block closes that session, ending its transaction, on every exit.
+    That session takes a connection from the same pool, so before the devices are read
+    again the writer's own transaction, which its refresh after the commit opened, is
+    ended (`_end_read_transaction`) and its connection is back in the pool: a writer
+    holds one connection at a time (issue #2013). The caller must have no uncommitted
+    write on `db`.
 
     Why the writer that commits second is the one that sees the pair: two writers of
     one device serialize on its lock, so the second takes it after the first
@@ -2820,6 +2850,7 @@ async def _report_overlaps(
     asked = list(dict.fromkeys(d for _, shared in judged_shared for d in shared))
     if not asked:
         return
+    await _end_read_transaction(db)
     try:
         exclusive_now, unread = await read_exclusive(asked)
     except Exception:
@@ -3545,6 +3576,8 @@ async def create_reservation(
     #    reservation is still PENDING_PROVISION here; its fork is created by the
     #    provision-result callback when it activates.
     if reservation.status == ReservationStatus.ACTIVE:
+        # The fork create stores its outcome in sessions of its own (issue #2013).
+        await _end_read_transaction(db)
         await _create_reservation_fork_best_effort(
             reservation.id,
             reservation.topology_id,
@@ -3777,6 +3810,8 @@ async def apply_provision_result(
                 "reservation_id": str(reservation_id),
             },
         )
+        # The fork create stores its outcome in sessions of its own (issue #2013).
+        await _end_read_transaction(db)
         await _create_reservation_fork_best_effort(
             reservation.id,
             reservation.topology_id,
@@ -4904,6 +4939,8 @@ async def update_reservation(
     # prune 404s to a no-op) and are skipped outright; the ADD half deliberately
     # wires nothing until a fork save.
     if removed_ids and observed_status == ReservationStatus.ACTIVE:
+        # The prune stores its outcome in sessions of its own (issue #2013).
+        await _end_read_transaction(db)
         await _prune_removed_devices_from_fork_best_effort(reservation.id, removed_ids)
 
     logger.info(
