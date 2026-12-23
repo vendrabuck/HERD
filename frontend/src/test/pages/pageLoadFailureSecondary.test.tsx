@@ -374,7 +374,7 @@ const SPECS: SecondarySpec[] = [
       ok("/api/inventory/devices", page([DEVICE])),
       ok("/api/inventory/templates", page([])),
       ok("/api/cabling/connections", page([])),
-      ok("/api/inventory/devices/dev-1/device-groups", []),
+      ok("/api/inventory/device-groups/device/dev-1", []),
       flaky("/api/inventory/devices/dev-1/ports", [PORT], "inventory is restarting"),
     ],
     open: async () => {
@@ -391,7 +391,7 @@ const SPECS: SecondarySpec[] = [
       ok("/api/inventory/devices", page([DEVICE])),
       ok("/api/inventory/templates", page([])),
       ok("/api/inventory/devices/dev-1/ports", [PORT]),
-      ok("/api/inventory/devices/dev-1/device-groups", []),
+      ok("/api/inventory/device-groups/device/dev-1", []),
       flaky("/api/cabling/connections", page([]), "cabling is restarting"),
     ],
     open: async () => {
