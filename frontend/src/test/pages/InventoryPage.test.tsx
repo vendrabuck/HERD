@@ -111,7 +111,13 @@ function setAuthRole(role: string | null) {
 
 beforeEach(() => {
   setAuthRole("admin");
-  server.use(defaultDeviceNamesHandler());
+  server.use(
+    defaultDeviceNamesHandler(),
+    // An unserved template list is a failed one, which the Template filter reports (#2226).
+    http.get("/api/inventory/templates", () =>
+      HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 }),
+    ),
+  );
   patchPreferencesMock.mockReset();
   patchPreferencesMock.mockResolvedValue({
     user_id: "u",
@@ -484,20 +490,7 @@ describe("InventoryPage", () => {
     it("resolves a connected port to the other device's name and port, linked to that device", async () => {
       const otherDeviceId = "bbbbbbbb-1111-2222-3333-444444444444";
       server.use(
-        http.get("/api/inventory/devices", ({ request }) => {
-          const skip = new URL(request.url).searchParams.get("skip") ?? "0";
-          if (skip === "0") {
-            return HttpResponse.json({
-              items: [makeDevice()],
-              total: 1,
-              skip: 0,
-              limit: 50,
-            });
-          }
-          // The all-names walker's second page: include the other device so
-          // deviceNameMap resolves it.
-          return HttpResponse.json({ items: [], total: 1, skip: 1, limit: 500 });
-        }),
+        deviceListHandler(),
         http.get("/api/inventory/devices/:id/ports", () =>
           HttpResponse.json([
             {
@@ -528,6 +521,10 @@ describe("InventoryPage", () => {
                 created_at: "2026-01-01T00:00:00Z",
                 modified_by: null,
                 updated_at: null,
+                device_a_name: "fw-edge-01",
+                device_a_visible: true,
+                device_b_name: "core-sw",
+                device_b_visible: true,
               },
             ],
             total: 1,
@@ -540,9 +537,7 @@ describe("InventoryPage", () => {
       await waitFor(() =>
         expect(screen.getByText(/eth1/)).toBeInTheDocument(),
       );
-      // Falls back to the truncated id since the all-names walker in this
-      // test never actually serves the other device's name.
-      const link = screen.getByRole("link", { name: /eth1/ });
+      const link = screen.getByRole("link", { name: "core-sw, eth1" });
       expect(link).toHaveAttribute("href", `/inventory/${otherDeviceId}`);
     });
 

@@ -241,6 +241,10 @@ def _status_response(code: int, body_text: str) -> httpx.Response:
             "upstream service answered with a malformed body",
         ),
         (
+            {"response": _status_response(200, "[" * 100_000 + "]" * 100_000)},
+            "upstream service answered with a malformed body",
+        ),
+        (
             {"response": _status_response(200, '["secret-internal-path"]')},
             "upstream service answered with a malformed body",
         ),

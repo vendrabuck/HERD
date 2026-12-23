@@ -6,7 +6,6 @@ import {
   usePaginatedDevices,
   useCreateDevice,
   useBulkDeleteDevices,
-  useAllDeviceNames,
   deviceCabledCount,
   DEVICE_LISTS_KEY,
 } from "@/api/inventory";
@@ -16,6 +15,7 @@ import { fetchPorts, useCreatePort, usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { fetchTemplate, useTemplates } from "@/api/templates";
 import { useAuthStore } from "@/stores/authStore";
+import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { copyName } from "@/lib/copyName";
 import {
   copyOutcomeText,
@@ -41,6 +41,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import { FilterSelect, ListFilterLayout, ListFilterPanel } from "@/components/ui/ListFilterPanel";
+import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
@@ -50,7 +51,10 @@ import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { NO_DEVICES_ON_PAGE_TEXT, NO_FILTER_MATCH_TEXT } from "@/lib/deviceEmptyState";
 import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { templateLabel } from "@/lib/nameLabels";
+import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
 import { toastBulkOutcome } from "@/lib/removalOutcome";
@@ -61,7 +65,7 @@ import type { SectionDefinition } from "@/types/template.types";
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-function SelectAllCheckbox({ checked, indeterminate, onChange }: { checked: boolean; indeterminate: boolean; onChange: () => void }) {
+function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked: boolean; indeterminate: boolean; held: boolean; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.indeterminate = indeterminate;
@@ -72,6 +76,7 @@ function SelectAllCheckbox({ checked, indeterminate, onChange }: { checked: bool
       type="checkbox"
       checked={checked}
       onChange={onChange}
+      aria-disabled={held || undefined}
       aria-label="Select all devices on this page"
       className="rounded border-gray-300"
     />
@@ -104,9 +109,8 @@ function ChevronIcon({ expanded }: { expanded: boolean }) {
   );
 }
 
-function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
+function ExpandedPortsRow({ device, colSpan }: {
   device: Device;
-  deviceNameMap: Map<string, string> | undefined;
   colSpan: number;
 }) {
   const portsQuery = usePorts(device.id);
@@ -118,19 +122,7 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
   // port (issue #1320), so it fails the panel like a failed ports fetch.
   const connectionsState = loadState(connectionsQuery);
 
-  const connectionMap = useMemo(() => {
-    const map = new Map<string, { deviceId: string; deviceName: string; portName: string }>();
-    if (!connections) return map;
-    for (const conn of connections) {
-      const isA = conn.device_a_id === device.id;
-      const thisPort = isA ? conn.port_a : conn.port_b;
-      const otherDeviceId = isA ? conn.device_b_id : conn.device_a_id;
-      const otherPort = isA ? conn.port_b : conn.port_a;
-      const otherName = deviceNameMap?.get(otherDeviceId) ?? otherDeviceId.slice(0, 8) + "...";
-      map.set(thisPort, { deviceId: otherDeviceId, deviceName: otherName, portName: otherPort });
-    }
-    return map;
-  }, [connections, device.id, deviceNameMap]);
+  const farEnds = useMemo(() => cableFarEndsByPort(connections, device.id), [connections, device.id]);
 
   return (
     <tr className="bg-gray-50/50">
@@ -176,18 +168,13 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
                   </thead>
                   <tbody>
                     {ports.map((port) => {
-                      const conn = connectionMap.get(port.name);
+                      const ends = farEnds.get(port.name);
                       return (
                         <tr key={port.id} className="border-t border-gray-100">
                           <td className="py-1 pr-4 font-mono text-gray-900">{port.name}</td>
                           <td className="py-1 text-gray-600">
-                            {conn ? (
-                              <Link
-                                to={`/inventory/${conn.deviceId}`}
-                                className="text-blue-600 hover:text-blue-800 hover:underline"
-                              >
-                                {conn.deviceName}, {conn.portName}
-                              </Link>
+                            {ends ? (
+                              <CableFarEnds ends={ends} />
                             ) : (
                               <span className="text-gray-400">Not connected</span>
                             )}
@@ -206,7 +193,7 @@ function ExpandedPortsRow({ device, deviceNameMap, colSpan }: {
   );
 }
 
-function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
+function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selectable, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; selectable: boolean; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer" onClick={rowClick(onClick)}>
       <td className="w-10 px-2 py-2">
@@ -226,6 +213,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, showC
             type="checkbox"
             checked={selected}
             onChange={onToggle}
+            aria-disabled={!selectable || undefined}
             onClick={(e) => e.stopPropagation()}
             aria-label={`Select device ${device.name}`}
             className="rounded border-gray-300"
@@ -337,7 +325,7 @@ export function InventoryPage() {
   // Column filters: null means the user has not touched the control, so the
   // saved value shows; "" is an explicit All. Saved values are validated on read
   // (parseSavedInventoryFilter drops an unknown status or topology; a template id
-  // is checked against the loaded template list below), so a stale preference
+  // is checked against the template list below), so a stale preference
   // never reaches the API.
   const [userStatus, setUserStatus] = useState<DeviceStatus | "" | null>(null);
   const [userTemplate, setUserTemplate] = useState<string | null>(null);
@@ -347,12 +335,22 @@ export function InventoryPage() {
   const rawTemplate = userTemplate ?? stored.templateId;
 
   // Device templates only: vendor and model are template fields, so filtering by
-  // template covers them. The list is the server's first page of up to 500.
-  const { data: templates, isLoading: templatesLoading } = useTemplates("device");
-  const templateId = templates?.some((t) => t.id === rawTemplate) ? rawTemplate : "";
-  // Hold the device query while a saved template id awaits validation, so a
-  // stale id is never sent and a valid one does not flash an unfiltered page.
-  const templatePending = rawTemplate !== "" && templatesLoading;
+  // template covers them.
+  const templatesQuery = useTemplates("device");
+  const { data: templates } = templatesQuery;
+  // The id to send and the id to save are two values (issue #2226): only a list
+  // that was read can say a saved template is gone. The device query is held
+  // while the list loads, so a stale id is never sent and a valid one does not
+  // flash an unfiltered page; when the list fails, the devices show unfiltered
+  // under the error beside the filter.
+  const template = useCheckedFilter(
+    rawTemplate,
+    templatesQuery,
+    { has: (list, id) => list.some((t) => t.id === id), isValid: Array.isArray },
+    () => setSkip(0),
+  );
+  const templateId = template.applied;
+  const templatePending = template.pending;
 
   // The last value of every persisted field. Both the search debounce and the
   // filter handlers write the WHOLE object through persistFilters, so whichever
@@ -360,12 +358,12 @@ export function InventoryPage() {
   const latestRef = useRef<InventoryFilterState>({
     search: debouncedSearch,
     status,
-    templateId,
+    templateId: template.keep,
     topologyType,
   });
   useEffect(() => {
-    latestRef.current = { search: debouncedSearch, status, templateId, topologyType };
-  }, [debouncedSearch, status, templateId, topologyType]);
+    latestRef.current = { search: debouncedSearch, status, templateId: template.keep, topologyType };
+  }, [debouncedSearch, status, template.keep, topologyType]);
   const persistFilters = (patch: Partial<InventoryFilterState>) => {
     latestRef.current = { ...latestRef.current, ...patch };
     setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
@@ -407,7 +405,13 @@ export function InventoryPage() {
   const devicesQuery = usePaginatedDevices(filters, skip, limit, {
     enabled: !templatePending,
   });
-  const { data, isLoading } = devicesQuery;
+  // The rows on screen answer the filters applied, or the page says it is
+  // loading (issue #2226). While the saved template waits for its list no
+  // request goes out, so no row is shown, not even one already fetched. While a
+  // request for new filters or another page is out, the rows are the previous
+  // view's: they stay, dimmed, and none can be selected for a bulk delete.
+  const data = templatePending ? undefined : devicesQuery.data;
+  const rowsOutdated = devicesQuery.isPlaceholderData;
   // A bulk delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a device Delete Selected is held until
   // that read lands or fails, also across leaving the page and coming back
@@ -441,11 +445,12 @@ export function InventoryPage() {
     setSkip(0);
     persistFilters({ search: "", status: "", templateId: "", topologyType: "" });
   };
-  const showClear = filtersApplied || searchInput !== "";
-  const listLoading = isLoading || (templatePending && !data);
+  const showClear = filtersApplied || searchInput !== "" || template.keep !== "";
+  const listLoading = devicesQuery.isLoading || templatePending;
   const devices = data?.items;
   const total = data?.total ?? 0;
-  const { data: deviceNameMap } = useAllDeviceNames();
+  // Only rows are dimmed: an empty previous view shows the loading sentence.
+  const rowsDimmed = rowsOutdated && devices !== undefined && devices.length > 0;
 
   // The bulk selection is tagged with the view it was made in (page, page
   // size, applied search, and filters) and dropped under any other view; under
@@ -460,7 +465,9 @@ export function InventoryPage() {
   });
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
   const selected: ReadonlySet<string> = new Set(
-    (devices ?? []).filter((d) => selection.key === viewKey && selection.ids.has(d.id)).map((d) => d.id),
+    (rowsOutdated ? [] : (devices ?? []))
+      .filter((d) => selection.key === viewKey && selection.ids.has(d.id))
+      .map((d) => d.id),
   );
   const setSelected = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
@@ -482,7 +489,10 @@ export function InventoryPage() {
     }
   }
 
+  // Outdated rows ignore their checkboxes, which are aria-disabled rather than
+  // disabled so that one with the focus keeps it.
   const toggleOne = (id: string) => {
+    if (rowsOutdated) return;
     const next = new Set(selected);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -490,7 +500,7 @@ export function InventoryPage() {
   };
 
   const toggleAll = () => {
-    if (!devices) return;
+    if (!devices || rowsOutdated) return;
     const allSelected = devices.every((d) => selected.has(d.id));
     if (allSelected) {
       setSelected(NO_SELECTION);
@@ -656,14 +666,27 @@ export function InventoryPage() {
                     </option>
                   ))}
                 </FilterSelect>
-                <FilterSelect label="Template" value={templateId} onChange={changeTemplate}>
+                <FilterSelect label="Template" value={template.keep} onChange={changeTemplate}>
                   <option value="">All</option>
+                  {/* A saved template the list cannot name yet. Showing All in
+                      its place would leave no way to choose All. */}
+                  {template.keep !== templateId && (
+                    <option value={template.keep}>
+                      {templateLabel(template.keep, { data: templates, isError: template.listFailed }, isAdmin).text}
+                    </option>
+                  )}
                   {templates?.map((t) => (
                     <option key={t.id} value={t.id}>
                       {templateOptionLabel(t)}
                     </option>
                   ))}
                 </FilterSelect>
+                <FilterListError
+                  label="Template"
+                  what="templates"
+                  filter={template}
+                  list={templatesQuery}
+                />
                 <FilterSelect label="Topology" value={topologyType} onChange={changeTopology}>
                   <option value="">All</option>
                   {TOPOLOGY_TYPES.map((v) => (
@@ -695,12 +718,11 @@ export function InventoryPage() {
             )}
             <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
               <LoadErrorNotice what="devices" query={devicesQuery} className="m-4" />
-              {listLoading && (
-                <div role="status" aria-live="polite">
-                  <SkeletonRows rows={5} />
-                </div>
-              )}
-              {loadState(devicesQuery) === "error" && (
+              <div role="status" aria-live="polite">
+                {listLoading && <SkeletonRows rows={5} />}
+                {rowsDimmed && <span className="sr-only">Loading devices...</span>}
+              </div>
+              {!templatePending && loadState(devicesQuery) === "error" && (
                 <LoadError
                   what="devices"
                   error={devicesQuery.error}
@@ -709,8 +731,11 @@ export function InventoryPage() {
                   className="m-4"
                 />
               )}
-              {!isLoading && devices && (
-                <div className="overflow-x-auto">
+              {!listLoading && devices && (
+                <div
+                  aria-busy={rowsDimmed}
+                  className={`overflow-x-auto ${rowsDimmed ? "opacity-50" : ""}`}
+                >
                 {/* Vertical scroll lives on the outer page wrapper (h-full overflow-y-auto);
                     sticky header cells resolve against that scroll parent. */}
                 <table className="w-full min-w-[800px]">
@@ -722,6 +747,7 @@ export function InventoryPage() {
                           <SelectAllCheckbox
                             checked={devices.length > 0 && devices.every((d) => selected.has(d.id))}
                             indeterminate={selected.size > 0 && !devices.every((d) => selected.has(d.id))}
+                            held={rowsOutdated}
                             onChange={toggleAll}
                           />
                         </th>
@@ -782,11 +808,10 @@ export function InventoryPage() {
                         const expanded = expandedIds.has(device.id);
                         return (
                           <Fragment key={device.id}>
-                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
+                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} selectable={!rowsOutdated} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}
-                                deviceNameMap={deviceNameMap}
                                 colSpan={isAdmin ? 8 : 6}
                               />
                             )}

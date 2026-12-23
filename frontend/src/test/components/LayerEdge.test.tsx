@@ -10,6 +10,8 @@ vi.mock("@xyflow/react", () => ({
       data-testid="edge"
       data-stroke={String(style.stroke)}
       data-stroke-width={String(style.strokeWidth)}
+      data-dash={String(style.strokeDasharray)}
+      data-opacity={String(style.opacity)}
     />
   ),
   EdgeLabelRenderer: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -52,6 +54,12 @@ describe("LayerEdge", () => {
   it("uses a thicker stroke (3px) so cables read clearly on the canvas", () => {
     renderEdge({ layer: "L2" });
     expect(screen.getByTestId("edge").getAttribute("data-stroke-width")).toBe("3");
+  });
+
+  it.each(["isProposal", "isPreview"])("draws a line marked %s as a ghost: dashed and faded (issue #2228)", (mark) => {
+    renderEdge({ layer: "L1", [mark]: true });
+    expect(screen.getByTestId("edge")).toHaveAttribute("data-dash", "4 3");
+    expect(screen.getByTestId("edge")).toHaveAttribute("data-opacity", "0.6");
   });
 
   it("renders red on any layer when pathValid is false", () => {

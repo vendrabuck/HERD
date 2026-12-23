@@ -268,10 +268,12 @@ async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: u
     cleared as every park of a build row clears it (WIRE-CLAIM-2). The caller commits it
     with the insert of the join's own row, so no commit holds one without the other.
 
-    The retry drives the removal, so after a join that landed; by decision the save does
-    not drive it before the join. A retry's add that was in flight on this allocation when
-    the claim was cleared, and that then succeeds, flips the row ACTIVE here again (the
-    FAILED flip compares no direction, #1481)."""
+    The retry drives the removal, so after a join that landed; by decision the save does not
+    drive it before the join, and relies on the driver contract for that order
+    (docs/DRIVERS.md, "A removal touches only the VLAN it names", issue #2202). A retry's
+    add that was in flight on this allocation when the claim was cleared, and that then
+    succeeds, flips the row ACTIVE here again (the FAILED flip compares no direction,
+    #1481)."""
     result = await db.execute(
         update(L2PortAssignment)
         .where(
@@ -1792,7 +1794,10 @@ async def supersede_l2_release_if_reclaimed(
     others. On a device with one access VLAN per port (classic IOS), a newer add
     replaces the old number, and `no switchport access vlan <N>` resets the port's
     access VLAN to the default; whether such a device ignores or rejects a removal
-    naming a number the port is not in is not verified here. The seeded drivers in
+    naming a number the port is not in is not verified here. What a driver must do then
+    is in the driver contract (docs/DRIVERS.md, "A removal touches only the VLAN it
+    names", issue #2202); HERD cannot tell a driver that ignores it, so the rule below
+    does not assume it is kept. The seeded drivers in
     seedtools/drivers.py are record-only stubs that send IOS-like command strings
     (their add sends `switchport mode tagged`, not a real IOS mode), not a model of
     either device. So the rule depends on the row:
@@ -1802,24 +1807,25 @@ async def supersede_l2_release_if_reclaimed(
       another reservation's ACTIVE membership on the same (switch, port), in any
       number, supersedes it. On a one-access-VLAN device the holder's add already took
       the port out of this row's number, and re-firing remove_from_vlan could strip the
-      holder. On a per-number device the port can stay in this row's number; that
-      window predates issue #1413 and is listed under the spec's Open defects as an
-      owner decision. Issue #2132: such a row is also settled when an ACTIVE
-      membership on that (switch, port), of any reservation, this one included, sits on
-      an ACTIVE allocation holding the row's own number (port_holds_number_live): since
-      a failed leave keeps its row when the port joins again, the port's later join on
-      another allocation of the same number (a re-allocation of the same reservation
-      usually takes the same number, WIRE-VLAN-2) needs that number kept. This
-      reservation's ACTIVE membership in another number does not settle it, and the
-      removal is driven.
+      holder if the driver ignores the contract. On a per-number device the port can
+      stay in this row's number; that window predates issue #1413 and is listed under
+      the spec's Open defects as an owner decision. Issue #2132: such a row is also
+      settled when an ACTIVE membership on that (switch, port), of any reservation, this
+      one included, sits on an ACTIVE allocation holding the row's own number
+      (port_holds_number_live): since a failed leave keeps its row when the port joins
+      again, the port's later join on another allocation of the same number (a
+      re-allocation of the same reservation usually takes the same number, WIRE-VLAN-2)
+      needs that number kept. This reservation's ACTIVE membership in another number
+      does not settle it, and the removal is driven.
     - A row parked for an add known to have landed on the row's own number, after the
       add could no longer be recorded ACTIVE (FROZEN_JOIN_PENDING_REMOVAL, issue #461,
       and JOIN_UNDO_PENDING_REMOVAL, issue #1413): only an ACTIVE membership on that
       (switch, port), of any reservation, on an ACTIVE allocation holding the row's own
       number (port_holds_number_live) supersedes it. A holder in another number does
       not, and the removal of the row's number is driven; on a one-access-VLAN device
-      that removal may strip the holder. The two failure writers keep these reasons on
-      a failed removal, so the rule holds across retries.
+      whose driver ignores the contract that removal may strip the holder. The two
+      failure writers keep these reasons on a failed removal, so the rule holds across
+      retries.
 
     Which rule applies, and the row's number, are read from the row as it stands in
     `db` (the caller's write_guard holds its lock), not from `row`. A row of the second

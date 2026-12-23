@@ -659,6 +659,37 @@ async def test_without_a_successful_refresh_no_row_is_made_due(registry, clock, 
     assert registry.batches == []
 
 
+async def test_a_registry_answer_with_no_usable_row_puts_off_no_due_row(registry, clock):
+    """A 200 with rows of which none can be used is no registry (OPS-POLL-2): right after
+    a start, a due row stays due and inventory is asked nothing about it. Over a registry
+    that was read, a registered device is still polled, and a due row outside it takes
+    its own share."""
+    registry.device = httpx.Response(503)
+    usable, registry.intervals = registry.intervals, {OTHER_DEVICE: True}
+    waiting = await _row_at(clock.current)
+    registry.existing.add(waiting)
+
+    await _tick()
+
+    assert _as_utc((await _row(waiting)).next_poll_at) == clock.current
+    assert (registry.batches, registry.device_reads) == ([], [])
+
+    polled = await _row_at(clock.current)
+    registry.intervals = {**usable, polled: DAY_SECONDS}
+    await _tick()
+    clock.current += timedelta(seconds=DAY_SECONDS) + REFRESH
+    registry.device_reads.clear()
+    registry.batches.clear()
+    registry.intervals = {OTHER_DEVICE: True}
+
+    stats = await _tick()
+
+    assert stats["polls_fired"] == 1
+    assert registry.device_reads == [f"/devices/{polled}/internal"]
+    assert registry.batches == [[str(waiting)]]
+    assert _as_utc((await _row(waiting)).next_poll_at) == clock.current + REFRESH
+
+
 async def test_a_failure_to_make_rows_due_stops_neither_the_refresh_nor_the_tick(
     registry, clock, caplog
 ):

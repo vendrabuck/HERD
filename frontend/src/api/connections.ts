@@ -10,6 +10,7 @@ import type {
   PathfindBatchResponse,
   BulkConnectionResult,
   Connection,
+  ListedConnection,
   ConnectionCreate,
   ConnectionUpdate,
   SharingChain,
@@ -23,10 +24,10 @@ async function fetchPaginatedConnections(
   skip = 0,
   limit = 50,
   deviceId?: string,
-): Promise<PaginatedResponse<Connection>> {
+): Promise<PaginatedResponse<ListedConnection>> {
   const params: Record<string, string | number> = { skip, limit };
   if (deviceId) params.device_id = deviceId;
-  const resp = await apiClient.get<PaginatedResponse<Connection>>("/cabling/connections", { params });
+  const resp = await apiClient.get<PaginatedResponse<ListedConnection>>("/cabling/connections", { params });
   return resp.data;
 }
 

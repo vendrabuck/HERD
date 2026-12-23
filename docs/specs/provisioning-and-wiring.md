@@ -216,8 +216,9 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   settled (WIRE-LEDGER-16), and the allocation is kept until then (WIRE-VLAN-4). A
   pending join that never carried one, one with a pinned reason included, is parked the
   same way, and its removal is driven or settled too. When the port's join on the other
-  allocation landed, that removal is driven after it, so the one-access-VLAN limit of
-  section 13 applies to it as well. A pending join on a `RELEASED`
+  allocation landed, that removal is driven after it, so it relies on the driver
+  contract of WIRE-L2-3, and the limit of section 13 for a driver that ignores the
+  contract applies to it as well. A pending join on a `RELEASED`
   allocation, on the nil placeholder, or on an allocation that no longer exists is still
   moved onto the writer's allocation: it carries no owed removal, since an allocation is
   not released while a `FAILED` row names it (WIRE-VLAN-4), but for a row an earlier
@@ -491,9 +492,12 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   VLAN per port (classic IOS) a newer add replaces the old number, and `no switchport
   access vlan <N>` resets the port's access VLAN to the default; whether such a device
   ignores or rejects a removal naming a number the port is not in is not verified
-  here. The seeded drivers in `seedtools/drivers.py` are record-only stubs that send
-  IOS-like command strings (their add sends `switchport mode tagged`, not a real IOS
-  mode), a model of neither device. So an ordinary L2 release row (a failed leave, a
+  here. A driver for one must not depend on that: the contract of WIRE-L2-3 has it
+  leave a port in another number alone. HERD cannot tell a driver that ignores the
+  contract, so the rule below does not assume it. The seeded drivers in
+  `seedtools/drivers.py` are record-only stubs that send IOS-like command strings
+  (their add sends `switchport mode tagged`, not a real IOS mode), a model of neither
+  device. So an ordinary L2 release row (a failed leave, a
   parked stale or teardown build, or a pending join parked when its port joined on
   another allocation, WIRE-LEDGER-3) keeps the rule above, whatever number the holder is
   in: on a one-access-VLAN device the holder's add already took the port out of the
@@ -503,16 +507,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   number (`port_holds_number_live`): a failed leave keeps its row when the port joins
   again, and the join usually takes the same number (WIRE-VLAN-2), which a removal
   would take out of the port. This reservation's ACTIVE membership in another number
-  does not settle it, and the removal is driven, which on a one-access-VLAN device may
-  reset the port's access VLAN under that membership (section 13). A row parked for an add known
+  does not settle it, and the removal is driven, which on a one-access-VLAN device
+  whose driver ignores the contract may reset the port's access VLAN under that
+  membership (section 13). A row parked for an add known
   to have landed on the row's own number after it could no longer be recorded `ACTIVE`
   (`FROZEN_JOIN_PENDING_REMOVAL`, WIRE-LEDGER-4, and `JOIN_UNDO_PENDING_REMOVAL`,
   WIRE-VLAN-4) is settled that way only when an ACTIVE membership on that (switch,
   port), of any reservation, sits on an ACTIVE allocation holding the row's own number
   (`port_holds_number_live`); a holder in another number does not settle it, and the
-  removal of the row's number is driven (#1413), which on a one-access-VLAN device may
-  strip that holder. Both failure writers keep these two reasons on a failed removal
-  whose reason is retryable (by key and by row id), so the rule holds across retries;
+  removal of the row's number is driven (#1413), which on a one-access-VLAN device
+  whose driver ignores the contract may strip that holder. Both failure writers keep
+  these two reasons on a failed removal whose reason is retryable (by key and by row id), so the rule holds across retries;
   one WARNING line with the action `l2_landed_add_removal_failed` and no error text
   says the removal failed. A failure with a pinned non-retryable reason (a deleted
   switch, a broken driver package) replaces the reason as on any row, so the tick
@@ -775,7 +780,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   4094) when that is none of these numbers, else the lowest free one. The read, choice,
   and insert run under one transaction-scoped advisory lock (`herd-execution-vlan-allocation`);
   the partial-unique index on (fabric_id, vlan_id) stays as a backstop, and an insert
-  that trips it recomputes, at most five times, then raises `RuntimeError`. The same
+  that trips it recomputes, at most five times, then raises `VlanAllocationContended`, a
+  plain `RuntimeError` (a retry pass contains it, WIRE-RETRY-8). The same
   number may be used in two components that share no cable. Fabric lookups are
   memoized per pass, so one allocation costs one lookup per switch being allocated for
   plus one per distinct anchor switch of the other live allocations and of the
@@ -787,14 +793,15 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Enforced in: `services/execution/app/services/vlan_service.py` (`find_or_assign_allocation`, `_reachable_active`, `_owed_removal_allocations`, `allocation_reaches`, `allocation_anchor_switches`, `FabricResolver`, `_derive_vlan_id`, `_MAX_ASSIGN_RETRIES`, `_ALLOCATION_LOCK_KEY`); `services/execution/app/services/l2_membership_service.py` (`_owes_removal`); `services/execution/app/models/vlan_assignment.py` (`uq_vlan_active_per_fabric`) \
   Pinned by: `services/execution/tests/test_vlan_service.py` (`test_derive_vlan_id_range`, `test_assign_vlan_conflict_same_fabric`, `test_assign_vlan_loses_race_retries_onto_free_vlan`, `test_assign_vlan_race_with_own_redelivery_retry_finds_own_row`, `test_assign_vlan_same_id_different_fabric`, `test_cable_change_between_joins_keeps_numbers_distinct`, `test_cable_removed_split_components_may_reuse_number`, `test_defined_switch_counts_as_an_anchor`, `test_row_inserted_before_the_lock_is_seen_under_it`); `services/execution/tests/test_vlan_service_edges.py` (`test_assign_vlan_raises_on_persistent_contention`, `test_fabric_resolver_memoizes_and_does_not_cache_failures`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_cable_change_between_two_reservations_joins_keeps_numbers_distinct`); `tests/integration/test_vlan_assignment.py` (`test_vlan_ids_stay_distinct_across_a_cable_change_between_joins`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_number_another_reservation_owes_a_removal_on_is_not_the_preferred_pick`, `test_a_number_is_held_while_a_retry_has_claimed_the_row_owing_the_removal`, `test_a_held_number_is_not_the_lowest_free_pick_either`, `test_a_settled_row_or_a_pending_join_on_a_released_allocation_holds_nothing`, `test_the_reservation_s_own_owed_row_does_not_block_its_own_number`, `test_a_held_number_out_of_reach_does_not_block`, `test_reach_of_a_held_number_is_judged_on_the_current_graph`, `test_a_number_owed_on_a_switch_the_allocation_no_longer_lists_is_held`, `test_a_held_number_is_free_again_once_its_row_is_settled`, `test_an_owed_undo_holds_its_released_number_until_the_removal_succeeds`); `services/execution/tests/test_allocation_held_while_removal_owed_live_pg.py` (`test_a_failed_leave_keeps_the_number_from_another_reservation_until_it_is_settled`, `test_a_number_an_earlier_release_left_under_an_owed_row_is_not_assigned`, `test_the_release_and_a_failure_write_in_either_order_keep_the_invariant`, `test_a_failure_committed_while_the_release_waits_on_the_row_lock_keeps_the_allocation`, `test_a_failed_leave_uncommitted_while_the_release_runs_keeps_the_allocation`)
 - **WIRE-VLAN-3.** When every number in reach is in use, held numbers of WIRE-VLAN-2
-  included, allocation raises `PermanentEventError` (`No free VLAN IDs in fabric ...`)
-  and inserts nothing, so the event is dead-lettered on its first delivery
-  (WIRE-CONSUME-9); a free number is still found when every other one is in use, a
+  included, allocation raises `NoFreeVlanNumber`, a `PermanentEventError` (`No free VLAN
+  IDs in fabric ...`), and inserts nothing, so a fork save's event is dead-lettered on its
+  first delivery (WIRE-CONSUME-9), while a retry pass records the refusal on the pending
+  join and goes on (WIRE-RETRY-8); a free number is still found when every other one is in use, a
   held number that is also ACTIVE elsewhere counting once. A reservation holds one number
   per allocation it has there, normally one per component, however many of its ports a
   failed leave, a failed join, or its end with the switch unreachable leaves `FAILED`. \
   Enforced in: `services/execution/app/services/vlan_service.py` (`find_or_assign_allocation`) \
-  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_assign_vlan_raises_when_all_in_use`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_nearly_full_pool_still_assigns_its_last_free_number`, `test_a_pool_whose_last_free_number_is_held_refuses_with_a_permanent_error`, `test_each_ending_with_the_switch_down_holds_one_number`)
+  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_assign_vlan_raises_when_all_in_use`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_nearly_full_pool_still_assigns_its_last_free_number`, `test_a_pool_whose_last_free_number_is_held_refuses_with_a_permanent_error`, `test_each_ending_with_the_switch_down_holds_one_number`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_a_save_that_is_assigned_no_number_still_ends_its_event`, `test_only_a_full_component_is_a_permanent_event_error`)
 - **WIRE-VLAN-4.** Two checks release an allocation, both through one compare-and-swap.
   The per-pass check: after a membership pass (`_apply_l2_memberships`, shared by the
   reconcile, the teardown, and both retry channels), each allocation that a removal in
@@ -1355,13 +1362,14 @@ support.
 - **WIRE-GATE-3.** A transport error (a read still incomplete at the 20 second total
   deadline, `INTERNAL_READ_DEADLINE_SECONDS`, included; issue #1498) or any other
   answer from that check (a 5xx, and since #1215 a 401 or 403 during an
-  `INTERNAL_API_TOKEN` rotation, a 409, or a 422 for a malformed id) raises `TransientUpstreamError`, so the message is nacked and retried,
+  `INTERNAL_API_TOKEN` rotation, a 409, a 422 for a malformed id, or a 200 whose body is
+  not a JSON object with a string `status`, issue #2032) raises `TransientUpstreamError`, so the message is nacked and retried,
   and dead-lettered after the backoff schedule when the answer persists (fail closed:
   the handler never runs on it, and the event is never acked unrun). A cancellation
   from outside the read, an outer deadline that expires first included, propagates as
   itself and is never turned into `TransientUpstreamError`. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`); `services/execution/app/services/wiring/upstream.py` (`get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`, `internal_record_found`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`)
+  Pinned by: `services/execution/tests/test_nats_consumer_event_verification.py` (`test_5xx_raises_transient_upstream_error`, `test_transport_error_raises_transient_upstream_error`, `test_gate_transport_failure_naks_like_any_other_transient_error`, `test_verifier_raises_transient_on_every_status_but_200_and_404`, `test_gate_auth_error_naks_and_never_runs_or_drops_the_event`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_cancelled_event_whose_check_is_refused_naks_then_tears_down`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_get_internal_drip_is_cut_at_the_total_deadline`, `test_get_internal_under_the_deadline_returns_the_response`, `test_a_stalled_corroboration_read_naks_the_message`, `test_cancelling_an_internal_read_propagates_and_is_not_transient`, `test_an_outer_timeout_shorter_than_the_read_deadline_is_the_outer_one`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-GATE-4.** An event with no table entry, or with no `reservation_id`, makes no
   call and goes straight to its handler. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_verify_reservation_event`) \
@@ -1453,9 +1461,16 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
 - **WIRE-ORDER-6.** The fork is read from cabling on every apply. A 404 reads as an empty
   intended set, so the apply converges everything to released; any other non-200, a 5xx,
   or a transport error raises `TransientUpstreamError`, the message is nacked, and
-  nothing is stamped. \
-  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`)
+  nothing is stamped. So does a 200 whose body is not readable intent (issue #2032):
+  `read_json_body` refuses it, `connections` is not a list of objects, a `layer` is
+  neither a string nor null, an `L1` hop lacks a UUID device id or a string port at either
+  end, or `l3_routes` is neither null nor a list of objects with a UUID `device_id` and a
+  string `destination` and `interface`. An id spelled any way but the canonical one
+  (upper case, no dashes, braces) is not a UUID here (`is_uuid_text`), because the
+  reconcile compares ids as text. Nothing of such an answer is kept and no driver is
+  called. \
+  Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_fork_intended_wires`, `_fork_intent`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_fork_fetch_404_still_means_empty`, `test_fork_fetch_403_raises_transient`, `test_fork_fetch_422_raises_transient`, `test_upstream_error_on_fork_fetch_raises`, `test_fork_fetch_403_naks_heal_and_preserves_wiring`, `test_a_fork_answer_with_respelled_ids_naks_and_makes_no_driver_call`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`, `test_a_usable_fork_is_read_as_before`)
 - **WIRE-ORDER-7.** Only connections whose `layer` is `L1` or absent are used as hops;
   the fork's `l3_routes` are grouped by switch id, and a missing `l3_routes` key means no
   routing intent. \
@@ -1480,7 +1495,8 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   `INTERNAL_API_TOKEN` rotation, a 409, a 422, a 5xx), a 200 whose body is not a JSON
   object, and a transport failure raise `TransientUpstreamError` with the text
   `fetch device <id>: upstream <status>` (or `fetch template <id>: ...`,
-  `...: upstream answered with a malformed body`, `...: transport error: <message>`;
+  `...: upstream answered with a malformed body (<reason>)`, the reason being
+  `read_json_body`'s fixed code, `...: transport error: <message>`;
   a read still incomplete at its 20 second total deadline is a transport failure,
   `...: transport error: TimeoutError`, issue #1498),
   so the event is nacked and no row is pinned with `WIRING_UNRESOLVABLE_REASON`: a
@@ -1492,7 +1508,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   template for an allocation's `delete_vlan` is the other exception: it stops only that
   allocation's deletes and is not re-raised (WIRE-VLAN-12). \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_device`, `_fetch_template`, `_inventory_record_or_none`, `get_internal`, `INTERNAL_READ_DEADLINE_SECONDS`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`)
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_inventory_read_returns_the_body_on_200`, `test_inventory_read_returns_none_only_on_404`, `test_inventory_read_raises_transient_on_every_other_status`, `test_inventory_read_raises_transient_on_a_malformed_200_body`, `test_inventory_read_raises_transient_on_transport_error`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_teardown_inventory_auth_error_naks_and_never_pins`); `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_inventory_auth_error_on_switch_read_raises_and_pins_nothing`); `services/execution/tests/test_upstream_total_deadlines.py` (`test_switch_device_read_deadline_is_the_transient_error_not_absent`, `test_wiring_retry_with_a_stalled_switch_read_answers_503`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-ORDER-12.** Within one upstream reader (`UpstreamReader`) each device, each
   switch's latest config, and each template read through `get_template` is fetched at
   most once when the read answers (a 404 included). A reader lives for one reservation
@@ -1514,7 +1530,8 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   Pinned by: `tests/integration/test_device_set_patch_wiring.py` (`test_patch_add_wires_nothing_until_fork_save_and_remove_releases`)
 - **WIRE-ORDER-14.** A switch's latest-config lookup in inventory that answers 5xx or
   fails in transport raises `TransientUpstreamError` (nack), and since #1216 so does a
-  401 or 403 (an `INTERNAL_API_TOKEN` rotation). A 409, which inventory answers for a
+  401 or 403 (an `INTERNAL_API_TOKEN` rotation), and a 200 whose body is not a JSON
+  object with an object `config` (issue #2032). A 409, which inventory answers for a
   latest version stored nested deeper than 63 levels (`device-configuration.md`
   CFG-VER-3, #1842), raises `StoredConfigRefused`, an outcome of its own: not
   transient, since a retry gets the same answer until a new version is created, and
@@ -1535,7 +1552,7 @@ state transitions are WIRE-ORDER-1 and WIRE-FREEZE-1.
   there degrades one switch's routes and not a whole desired set (split from
   WIRE-ORDER-11 by #1203, which moved the device and template lookups to 404-only). \
   Enforced in: `services/execution/app/services/wiring/upstream.py` (`_fetch_latest_config`, `_raise_if_token_refused`, `StoredConfigRefused`); `services/execution/app/services/nats_consumer.py` (`_gate_l3_drive_routes`, `_reconcile_l3_adjacency`, `L3_SWITCH_UNCONFIGURED_REASON`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l3_rows`) \
-  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_fetch_latest_config_raises_stored_config_refused_on_409`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases`, `test_intent_gate_records_a_refused_stored_config_unconfigured`, `test_retry_tick_records_a_refused_stored_config_failed_never_releases`)
+  Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_fetch_latest_config_returns_json_on_200`, `test_fetch_latest_config_returns_none_on_404`, `test_fetch_latest_config_raises_on_5xx`, `test_fetch_latest_config_raises_stored_config_refused_on_409`, `test_sibling_read_raises_transient_on_a_token_refusal`, `test_sibling_read_keeps_reading_other_4xx_as_absent`); `services/execution/tests/test_nats_consumer_l3_reconcile.py` (`test_reconcile_records_a_refused_stored_config_failed_never_skips_or_releases`, `test_intent_gate_records_a_refused_stored_config_unconfigured`, `test_retry_tick_records_a_refused_stored_config_failed_never_releases`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 
 **Out of scope.** When reservations stages the event and the ledger that guarantees it
 (`reservations.md`, RES-EVENT-2, RES-EVENT-3); what the fork contains (`topology.md`).
@@ -1678,9 +1695,12 @@ goes, the port leaves it.
 - **WIRE-L2-3.** Per switch: one `login`, `remove_from_vlan` (`port`, `vlan_id`) for each
   removal still believed live, `add_to_vlan` (`port`, `vlan_id`, `tag` `tagged`) for each
   addition not already ACTIVE, then one `logout`. A member is believed live when its row
-  is ACTIVE or FAILED intended `RELEASED`. \
+  is ACTIVE or FAILED intended `RELEASED`. Every `remove_from_vlan` HERD drives relies on
+  the driver contract that it touches only the VLAN it names
+  ([DRIVERS.md](../DRIVERS.md), "A removal touches only the VLAN it names", #2202); HERD
+  does not check a driver against it (section 13). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_l2_memberships`, `_apply_one_vlan_action`); `services/execution/app/services/l2_membership_service.py` (`membership_needs_remove`, `is_membership_active`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call`, `test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call`); `services/execution/tests/test_l2_membership_service.py` (`test_membership_needs_remove_true_for_failed_release`, `test_membership_needs_remove_false_for_failed_build`)
+  Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_apply_l2_memberships_add_already_active_is_skipped_no_driver_call`, `test_apply_l2_memberships_remove_not_live_is_skipped_no_driver_call`); `services/execution/tests/test_l2_membership_service.py` (`test_membership_needs_remove_true_for_failed_release`, `test_membership_needs_remove_false_for_failed_build`); `tests/unit/test_layer2_driver_contract.py` (`test_srl_l2_removal_touches_only_the_vlan_it_names`)
 - **WIRE-L2-4.** A removal drives the VLAN number of the allocation its row points at,
   ACTIVE or already released. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_vlan_ids_for`) \
@@ -1760,13 +1780,13 @@ WIRE-VLAN-4.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_groups_switches_by_fabric`, `test_allocation_shares_one_vlan_within_a_fabric`); `tests/integration/test_vlan_assignment.py` (`test_vlan_ids_are_unique_within_same_fabric`)
 - **WIRE-VLAN-6.** The fabric lookup fails closed (#1003): any non-200 answer, a
-  transport error, or an unparseable body raises `TransientUpstreamError` with the text
+  transport error, or a body that is not a JSON object with a UUID `fabric_id` raises `TransientUpstreamError` with the text
   `cabling fabric lookup for device <id>: upstream <status>`, `...: transport error
-  <ExceptionClass>`, or `...: unparseable answer`. Nothing is allocated and no stand-in
+  <ExceptionClass>`, or `...: unparseable answer (<reason>)`. Nothing is allocated and no stand-in
   fabric is used: the reconcile nacks the event (WIRE-ORDER-11), the retry tick leaves
   the rows FAILED, and the manual retry answers 503. A failed lookup is not memoized. \
   Enforced in: `services/execution/app/services/vlan_service.py` (`fetch_fabric_id`, `FabricResolver`); `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`, `_refresh_allocation_scopes`) \
-  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_fetch_fabric_id_non_200_raises_transient`, `test_fetch_fabric_id_transport_error_raises_transient`, `test_fetch_fabric_id_unparseable_answer_raises_transient`); `services/execution/tests/test_vlan_service.py` (`test_outage_during_allocation_raises_and_allocates_nothing`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_fails_closed_when_fabric_lookup_fails`); `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_fabric_outage_fails_closed`)
+  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_fetch_fabric_id_non_200_raises_transient`, `test_fetch_fabric_id_transport_error_raises_transient`, `test_fetch_fabric_id_unparseable_answer_raises_transient`); `services/execution/tests/test_vlan_service.py` (`test_outage_during_allocation_raises_and_allocates_nothing`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_fails_closed_when_fabric_lookup_fails`); `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_fabric_outage_fails_closed`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-VLAN-7.** The definition scope is every `Layer 2 Switch` on any intended hop,
   trunks included; on every reconcile it replaces `switch_device_ids` on each of the
   reservation's ACTIVE allocations with the scope switches whose current fabric id
@@ -2634,8 +2654,30 @@ interface in section 8.15.
 - **WIRE-RETRY-8.** An L2 build row with a nil or unknown allocation, or (#1413) with an
   allocation that is not `ACTIVE` when the pass reads the rows' allocations, is
   re-allocated before it is driven, so `add_to_vlan` never names the number of an
-  allocation the pass read as not `ACTIVE`; when that fails again it is re-recorded by
-  row id with one more attempt and the no-allocation reason, and not driven. The read
+  allocation the pass read as not `ACTIVE`. When its component is assigned no number, the
+  refusal is that row's alone (#2190): the row is not driven, and it records by row id
+  one failure with one more attempt, its allocation and direction kept, and a fixed
+  reason, `no free VLAN number in the switch's cabling component` (WIRE-VLAN-3) or `VLAN
+  allocation lost to concurrent writers` (WIRE-VLAN-2, the insert refused five times).
+  Both reasons are retryable, because a number may be freed later: the tick tries the row
+  again below the attempts cap (`WIRING_RETRY_MAX_ATTEMPTS`). At the cap no tick drives it,
+  also when a number is freed later (WIRE-RETRY-13); a manual retry, or a save that keeps
+  the port, does. The end of the reservation settles it as any pending join
+  (WIRE-TEARDOWN-6). Everything else of the pass goes on,
+  in the tick and in the manual retry alike: the same reservation's removals and its joins
+  in other components, every other reservation's rows, and the release of the allocations
+  the pass emptied, those of superseded rows included (WIRE-RETRY-10). The row reads
+  back by its state like any other, `still_failed` unless another pass holds it or has
+  settled it since, and the manual retry answers 200. Each pass logs one warning per row
+  it was assigned no number for, with the action `wiring_retry_allocation_refused`,
+  `reservation_id`, and `switch_id`, whether or not it then records the refusal on the
+  row. The refusal is written only on the row the pass read: under the row's lock (`write_guard`,
+  WIRE-CLAIM-8) its attempts, reason, and allocation must still be those the pass loaded,
+  so of two passes refused at once one records it, and a save's or another pass's newer
+  outcome stays. The pass resolves allocations before it drives any removal, so a number
+  it frees is assigned by a later pass. A pass that gets neither an allocation nor a
+  refusal for the switch records the pinned no-allocation reason of WIRE-L2-6 with one
+  more attempt; no path of the resolver answers that today. The read
   is made in a session that closes before the driver call, so an allocation released
   after it is still driven with its number; the join's own guard then fails the row,
   and its add is undone in the same pass or its removal stays owed (WIRE-VLAN-4). A
@@ -2647,7 +2689,7 @@ interface in section 8.15.
   for the release channel like any row with an allocation; only a nil or unknown
   allocation is released directly with no driver call. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l2_rows`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_reresolves_and_joins_real_vlan`, `test_nil_allocation_build_retry_resolution_failure_makes_no_driver_call`, `test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_drive`, `test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_number`, `test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loaded`, `test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed`, `test_an_owed_removal_converges_remove_then_re_allocate_then_add`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_the_retry_of_a_failed_join_on_a_released_allocation_drives_a_fresh_one`, `test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates`)
+  Pinned by: `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_reresolves_and_joins_real_vlan`, `test_nil_allocation_build_retry_resolution_failure_makes_no_driver_call`, `test_a_failed_join_on_a_released_allocation_is_re_resolved_before_its_drive`, `test_a_stale_failed_join_on_a_released_allocation_is_removed_from_its_number`, `test_a_retry_join_that_loses_its_allocation_writes_only_the_row_it_loaded`, `test_a_lost_retry_join_is_undone_and_its_failed_undo_stays_owed`, `test_an_owed_removal_converges_remove_then_re_allocate_then_add`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_a_tick_records_the_refusal_and_drives_the_rest_of_the_batch`, `test_the_same_reservation_s_join_in_another_component_goes_on`, `test_one_refusal_is_recorded_on_the_rows_of_both_switches_of_the_component`, `test_every_refused_join_of_a_batch_is_recorded_once`, `test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_way`, `test_the_refusal_is_logged_with_its_reservation_and_switch`, `test_a_manual_retry_reports_the_refused_join_and_drives_the_removals`, `test_a_manual_retry_releases_a_superseded_row_s_allocation_past_a_refusal`, `test_the_manual_retry_route_answers_200_with_the_refused_row_still_failed`, `test_the_tick_stops_at_the_attempts_cap_and_a_manual_retry_goes_on`, `test_the_end_of_the_reservation_settles_a_refused_join`, `test_a_refused_row_another_pass_holds_is_left_to_it`, `test_a_save_that_wrote_the_row_after_the_refusal_is_not_overwritten`); `services/execution/tests/test_refused_join_leaves_the_batch_going_live_pg.py` (`test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twice`, `test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_the_retry_of_a_failed_join_on_a_released_allocation_drives_a_fresh_one`, `test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates`)
 - **WIRE-RETRY-9.** An L3 build row is driven with the fork's current routing intent for
   the switch when there is any, after the drive gate; a gate refusal re-records the row
   by row id with one more attempt and the reason, with no driver call; a gate transport
@@ -2710,8 +2752,9 @@ interface in section 8.15.
   and logs one warning with the action
   `wiring_retry_superseded_release_upstream_failed` and the class name only. Only
   TransientUpstreamError is caught this way, and only by the tick
-  (the manual channel is WIRE-RETRY-12); an exception these catches do not take drops
-  the layer (WIRE-RETRY-15). Before
+  (the manual channel is WIRE-RETRY-12); a refused VLAN allocation is contained on its own
+  row (WIRE-RETRY-8), and any other exception these catches do not take drops the layer
+  (WIRE-RETRY-15). Before
   #1204 the error escaped the layer and the tick left the layer's whole selection
   unchanged: twenty release rows on a switch whose inventory read failed hid a newer row
   on a healthy switch, every tick reporting `rows_due 20, rows_retried 0`. So while an
@@ -2731,10 +2774,11 @@ interface in section 8.15.
   release-direction or its reservation has no frozen wiring state row. \
   Enforced in: `services/execution/app/services/wiring_due.py` (`tick_would_drive`, `retryable_reason`, `frozen_build`); `services/execution/app/services/l1_assignment_service.py` (`due_failed_rows`); `services/execution/app/services/l2_membership_service.py` (`due_failed_l2_rows`); `services/execution/app/services/route_service.py` (`due_failed_route_rows`) \
   Pinned by: `services/execution/tests/test_wiring_due.py` (`test_due_query_returns_exactly_the_rows_the_tick_would_drive`, `test_due_query_follows_the_prefix_tuple`, `test_a_full_batch_of_stale_rows_does_not_hide_a_newer_retryable_row`, `test_one_tick_drives_the_retryable_row_behind_a_batch_of_stale_rows`, `test_release_row_of_a_frozen_reservation_is_selected_and_driven`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_due_query_returns_exactly_the_rows_the_tick_would_drive`, `test_due_query_follows_the_prefix_tuple`, `test_stale_rows_cannot_fill_the_batch`); `services/execution/tests/test_wiring_retry_service.py` (`test_tick_skips_frozen_reservation`, `test_tick_retries_frozen_release_and_skips_frozen_build`, `test_tick_skips_non_retryable_l2_and_l3_rows`, `test_tick_skips_frozen_l2_and_l3_build_rows`, `test_parked_post_freeze_build_converges_released_on_next_tick`)
-- **WIRE-RETRY-15.** An exception from one layer's retry is logged, its rows stay FAILED,
-  and the other layers still run. \
+- **WIRE-RETRY-15.** An exception from one layer's retry is logged, the rows it had not
+  settled stay FAILED, and the other layers still run. A failed upstream read
+  (WIRE-RETRY-13) and a refused VLAN allocation (WIRE-RETRY-8) never get that far. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`) \
-  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_l1_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l2_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l3_reattempt_exception_leaves_row_failed_and_does_not_raise`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_an_exception_other_than_transient_upstream_still_drops_the_layer`, `test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer`)
+  Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_l1_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l2_reattempt_exception_leaves_row_failed_and_does_not_raise`, `test_tick_l3_reattempt_exception_leaves_row_failed_and_does_not_raise`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_an_exception_other_than_transient_upstream_still_drops_the_layer`, `test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer`); `services/execution/tests/test_refused_join_leaves_the_batch_going.py` (`test_another_runtime_error_from_the_picker_still_drops_the_layer`)
 - **WIRE-RETRY-16.** The tick returns and logs (`wiring_retry_tick`, at its end) the
   totals `rows_due`, `rows_retried`, `reconnected`, `released`, `superseded`,
   `still_failed`, `in_progress`, `skipped_upstream` (WIRE-RETRY-13), the two skip counts
@@ -2914,7 +2958,8 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   condition in the writer's transaction (one extra short select) and commits on exit,
   releasing the lock even when nothing was written: the stale-build parks, the L1 and
   L2 supersession releases, the L2 nil-allocation release, and the L3 unapplied-pin
-  release. A refused write changes nothing on the row (`status`, `intended`,
+  release. The record of a refused VLAN allocation (WIRE-RETRY-8), a failure write by row
+  id, runs inside `write_guard` too, to compare the row with what the pass read. A refused write changes nothing on the row (`status`, `intended`,
   `attempts`, `last_error`, and `claimed_until` stay as they were) and adds the row to
   the ledger's `lost`. The pass's read-back reports each row by its status first: an
   ACTIVE row reads `reconnected` and a RELEASED row `released` (also when the write was
@@ -3628,6 +3673,16 @@ ticks at once), and the integration test
 end-to-end test applies: the Wiring tab renders two rows of one port as before. No load
 test applies: a write that finds a FAILED row of the port adds one read by primary key,
 and the load suite's paths write no L2 membership.
+A pending join that is assigned no VLAN number (WIRE-RETRY-8, issue #2190) has the unit and
+functional suite `test_refused_join_leaves_the_batch_going.py` and the live-Postgres suite
+`test_refused_join_leaves_the_batch_going_live_pg.py`, which share the staged batch of
+`services/execution/tests/_refused_join_stage.py`: a full component, the refused join, and
+removals, a join, and a superseded row of three reservations. The live suite adds two
+passes at once, a save between a tick's refusal and its record of it, and a failure
+committed while the record waits on the row lock, in a scratch schema seeded with another
+reservation's rows, asserted unchanged. No integration test fills a component (4,093
+allocations), no load test applies (the batch size does not change), and no browser test
+applies (the Wiring tab shows `last_error` as before).
 The in-line retry's attempt count (WIRE-DRIVER-2) is asserted through the real sandbox
 since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
 
@@ -3709,8 +3764,9 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     removal and either the two numbers are equal (a re-allocation of the same
     reservation usually takes the same number, since its preferred VLAN is derived
     from its id, WIRE-VLAN-2),
-    or the device keeps one access VLAN per port, where `no switchport access vlan <N1>`
-    may reset the port's access VLAN: the row then names a membership the device no
+    or the device keeps one access VLAN per port and its driver ignores the contract of
+    WIRE-L2-3, so that `no switchport access vlan <N1>` may reset the port's access VLAN:
+    the row then names a membership the device no
     longer has, and nothing drives an `ACTIVE` row again. Before #1413 such a row was
     released, which is wrong in the other orders.
   - On the retry path the owed removal is written by row id (WIRE-LEDGER-8): when the
@@ -3735,22 +3791,40 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
     the pass's allocation releases are not driven; the event is redelivered as for any
     other exception in it, and the retry tick logs the L2 batch as failed with its rows
     left as they are.
-  - The two device models of WIRE-LEDGER-16. An ordinary release row (a failed leave,
+  - The two device models of WIRE-LEDGER-16, and an uploaded driver that ignores the
+    contract of WIRE-L2-3. Since #2202 the driver contract requires that
+    `remove_from_vlan` touch only the VLAN it names, whichever model the switch follows
+    ([DRIVERS.md](../DRIVERS.md), "A removal touches only the VLAN it names"). In this
+    repository `drivers/srl_l2` is pinned to it through the shared checks of
+    `drivers/layer2_contract.py`, in `tests/unit/test_layer2_driver_contract.py`
+    (`test_srl_l2_removal_touches_only_the_vlan_it_names`) against an in-memory switch
+    and in `tests/nos_lab/test_srl_l2_driver_live.py`
+    (`test_a_removal_touches_only_the_vlan_it_names`) on the lab node; the two seeded
+    stubs contact no device, and only their recorded text is pinned to the safe shape
+    (`test_a_seeded_stub_records_the_read_before_the_change`); `drivers/mock_l2` keeps
+    no state, so it has no other membership to touch. HERD cannot enforce the contract on
+    an uploaded package: no upload or load check looks for it, and HERD does not know
+    which model a switch follows. So each effect below on a one-access-VLAN device needs
+    a driver that ignores the contract; with one that keeps it, a removal naming a
+    number the port is not in leaves the port where it is. The order of the passes and
+    the ledger are the same either way. An ordinary release row (a failed leave,
     a parked stale or teardown build) whose port another reservation holds `ACTIVE` in
     a different number is settled with no removal; on a per-number device such as the
     SR Linux driver the port then stays in the row's number with no row naming it. That
     predates #1413; applying the own-number rule to those rows too is an owner
-    decision, since on a one-access-VLAN device the removal it would drive could strip
-    the holder. Conversely, a row parked for a landed add is removed from its number
-    even when the holder is in another one: on a one-access-VLAN device that removal is
-    not needed, and `no switchport access vlan <N>` resets the port's access VLAN to the
-    default, so, unless such a device ignores or rejects a number the port is not in
-    (not verified here), it strips the holder. Since #2132 the same holds for an
+    decision, since on a one-access-VLAN device whose driver ignores the contract the
+    removal it would drive could strip the holder. Conversely, a row parked for a landed
+    add is removed from its number even when the holder is in another one: on a
+    one-access-VLAN device that removal is not needed, and with a driver that sends
+    `no switchport access vlan <N>` without reading the port's access VLAN first, it
+    strips the holder, unless the device ignores or rejects a number the port is not in
+    (not verified here). Since #2132 the same holds for an
     ordinary release row whose port joined again on another allocation of the same
     reservation in a different number: the join's row is `ACTIVE`, the row owing the
     removal of the old number keeps it, and the retry drives that removal after the
-    join, which on a one-access-VLAN device may reset the port's access VLAN under the
-    `ACTIVE` membership; the ledger then names a membership the device no longer has.
+    join, which on a one-access-VLAN device whose driver ignores the contract may reset
+    the port's access VLAN under the `ACTIVE` membership; the ledger then names a
+    membership the device no longer has, and no pass drives an `ACTIVE` row again.
     Before #2132 the row was moved onto the join's allocation and no removal was driven,
     which on a per-number device left the port in the old number with no row naming it.
     When the two numbers are equal the removal is not driven (WIRE-LEDGER-16).
@@ -3818,6 +3892,17 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   the rest of the batch is driven (WIRE-RETRY-13). Recorded in issue #1190, PR #1198,
   issue #1204, and the module docstrings of `wiring_due.py` and
   `wiring_retry_service.py`.
+- What still ends more than one row of an L2 pass (issue #2190 contained the refused VLAN
+  allocation of a retry, WIRE-RETRY-8):
+  - a fork save whose wiring needs a number in a component with none free ends its event
+    before the L2 pass drives anything (WIRE-VLAN-3), so that save's removals wait for
+    the next pass that applies the fork (a later save, or the lag sweep, WIRE-LAG-1), and
+    its L3 pass with them;
+  - an exception that is neither a refusal nor a failed upstream read (a database error,
+    a ledger write that lost every round, WIRE-LEDGER-3, an exception from a lost join's
+    undo) ends the tick's L2 batch, a manual retry (500), or a save's pass, at the row it
+    met. Rows already recorded keep their state; the allocations of rows the pass
+    settled as superseded are then not released by it.
 - The reservation-wide allocation check (WIRE-VLAN-4) runs at the end of a full L2
   reconcile or a terminal teardown that completes, and, on a frozen reservation, after
   each retry pass's apply of the reservation's rows (also one that raised
@@ -3873,12 +3958,12 @@ since #1495 (`test_wiring_driver_install_once.py`); its backoff delays are not.
   next join resolves the older one (WIRE-VLAN-1), and its pending join on the other is
   parked there as an owed removal (WIRE-LEDGER-3). The retry drives that removal, not
   the save, so after a join that landed, as for every owed removal beside a join (Open
-  defects, the two device models): on a one-access-VLAN device it may reset the port's
-  access VLAN under the `ACTIVE` membership when the two numbers differ; when they are
+  defects, the two device models): on a one-access-VLAN device whose driver ignores the
+  contract of WIRE-L2-3 it may reset the port's access VLAN under the `ACTIVE` membership when the two numbers differ; when they are
   equal it is settled with no driver call once the join is `ACTIVE`. The row does not
   record whether it owed a removal, so this holds as well for a pending join that owed
-  none, one whose add was never driven or whose reason is pinned included: on a
-  one-access-VLAN device its port's join can end `ACTIVE` on the older allocation with
+  none, one whose add was never driven or whose reason is pinned included: on such a
+  device with such a driver its port's join can end `ACTIVE` on the older allocation with
   the port's access VLAN reset, where moving the row, as before, drove no removal. By
   decision the order stays: the save does not drive the removal before the join. A
   pending join on a `RELEASED` allocation is moved with no removal. On code that keeps an
