@@ -11,7 +11,7 @@ The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base
 Shared behavior for every virtual user:
 
 - Logs in against `/api/auth/login` during `on_start`, stashes the access token, and attaches it as a Bearer header.
-- Provides `_auth_get`, `_auth_post`, `_auth_put`, `_auth_delete` helpers that inject the token and disable TLS verification (the stack uses a self-signed chain behind Traefik).
+- Provides `_auth_get`, `_auth_post`, `_auth_put`, `_auth_delete`, and `_auth_patch` helpers that inject the token and disable TLS verification (the stack uses a self-signed chain behind Traefik).
 - Marked `abstract = True`, so Locust does not spawn it directly.
 
 ### `ReservationUser` (weight 3)
@@ -47,12 +47,13 @@ Edits reservations as an admin (issue #2230): without it no request of the run c
 
 Simulates read-heavy inventory and topology-list browsing.
 
-- `on_start`: logs in as admin, caches all device IDs.
+- `on_start`: logs in as admin, caches the device IDs of the list's first page and the ids of the driver packages the default seed uploads.
 - Tasks:
   - `list_devices` (weight 5): `GET /api/inventory/devices`
   - `get_device_detail` (weight 4): `GET /api/inventory/devices/{id}`
   - `list_templates` (weight 2): `GET /api/inventory/templates`
-  - `list_topologies` (weight 4): `GET /api/cabling/topologies` (the Topologies page's default view)
+  - `download_driver` (weight 1): `GET /api/inventory/drivers/{id}/download` for one of those packages
+  - `list_topologies` (weight 4): `GET /api/cabling/topologies?limit=50` (the Topologies page's default view)
   - `search_topologies` (weight 1): `GET /api/cabling/topologies` with a random `search`, `owner`, `sort_by`, and `sort_dir` (issue #958)
 - Think time: 1 to 2 seconds.
 
@@ -105,7 +106,10 @@ Simulates a user polling and tuning notifications.
 - Tasks:
   - `unread_count` (weight 8): `GET /api/notifications/notifications/unread-count`
   - `list_notifications` (weight 3): `GET /api/notifications/notifications`
-  - `update_preferences` (weight 1): updates the user's notification preferences
+  - `update_preferences` (weight 1): `PUT /api/notifications/notifications/preferences`, turning the email channel on and off
+  - `update_profile` (weight 1): `GET /api/auth/me`, then `PATCH /api/auth/me/profile`, alternating between two names
+- `on_start` signs in as the regular user (`SEED_USER_EMAIL`) and notes the account's name; `on_stop` puts it back.
+- Think time: 1 to 3 seconds.
 
 ### `BulkConnectionAdmin` (weight 1)
 
@@ -191,7 +195,7 @@ Locust picks which class to spawn using the `weight` attribute. With the default
 - Seeded data so the user classes have devices and users to exercise. The repo ships the `seedtools` package, run via `make seed` (`python -m seedtools full`), which creates admin and regular users, templates, devices, switches, cabling, groups, and demo topologies. It resolves its login from `SEED_EMAIL`/`SEED_PASSWORD`, then `SUPERADMIN_EMAIL`/`SUPERADMIN_PASSWORD`, then a generic `admin@example.com` default.
 - `locust` installed; it ships as a dev dependency in the workspace, so `make install` (or `uv sync --all-extras`) pulls it in.
 
-The admin credentials default to `SEED_EMAIL=admin@example.com` / `SEED_PASSWORD=<your-admin-password>`; the regular user defaults to `SEED_USER_EMAIL=user1@herd.dev` / `SEED_USER_PASSWORD=<your-user-password>`. Override via environment to match your seed. If the regular user does not exist the `ACLChecker` class will emit 401s; either seed that account or unset the class by reducing its weight.
+The admin credentials default to `SEED_EMAIL=admin@example.com` / `SEED_PASSWORD=<your-admin-password>`; the regular user defaults to `SEED_USER_EMAIL=user1@herd.dev` / `SEED_USER_PASSWORD=<your-user-password>`. Override via environment to match your seed. Each admin value falls back to `SUPERADMIN_EMAIL` or `SUPERADMIN_PASSWORD` when its `SEED_*` variable is unset, and the locustfile loads the repo-root `.env` for any variable the environment lacks. If the regular user does not exist, `ACLChecker` and `NotificationUser` get 401s; either seed that account or take both classes out of the run by setting their weight to 0.
 
 ## Running
 
@@ -245,6 +249,8 @@ Set `HERD_BASE_URL` to point the Makefile targets at a different stack (with or 
 ```bash
 HERD_BASE_URL=https://localhost make test-load
 ```
+
+For an extra stack started with `make stack-up`, pass its two variables instead: `make test-load STACK=<project> STACK_PORT_BASE=<base>`. The run then takes the stack's own address, and its stats go to a directory named after the stack. A run whose `--host` belongs to one stack while another address in the environment (`NATS_URL_HOST`, `SELENIUM_HUB`) names a different one stops before a user starts and says which variables disagree (`tests/_stack_aim.py`).
 
 ## Reading the output
 
@@ -538,11 +544,11 @@ red, kept 30 days.
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | `HERD_BASE_URL` | Target stack URL (a trailing `/api` is dropped for locust's `--host`) | `https://<gateway host>/api` under make (see `HERD_GATEWAY_BIND`), `https://localhost` otherwise |
-| `SEED_EMAIL` | Admin login for `ReservationUser` and `InventoryBrowser` | `admin@example.com` |
-| `SEED_PASSWORD` | Admin password | `admin123!` |
-| `SEED_USER_EMAIL` | Regular user login for `ACLChecker` | `user1@herd.dev` |
+| `SEED_EMAIL` | Admin login of every class that signs in as an admin | `SUPERADMIN_EMAIL`, else `admin@example.com` |
+| `SEED_PASSWORD` | Admin password | `SUPERADMIN_PASSWORD`, else `admin123!` |
+| `SEED_USER_EMAIL` | Regular user login for `ACLChecker` and `NotificationUser` | `user1@herd.dev` |
 | `SEED_USER_PASSWORD` | Regular user password | `user1user1xx` |
-| `HERD_LOAD_RESULTS_DIR` | Where `make test-load` and the OIDC sign-in load leave their stats (an absolute path) | `$TMPDIR/herd-load-results` (`/tmp/herd-load-results` when `TMPDIR` is unset); the nightly sets `load-results` in its workspace |
+| `HERD_LOAD_RESULTS_DIR` | Where `make test-load` and the OIDC sign-in load leave their stats (an absolute path) | `$TMPDIR/herd-load-results` (`/tmp/herd-load-results` when `TMPDIR` is unset), with `-<project>` appended under `STACK=<project>`; the nightly sets `load-results` in its workspace |
 
 ## Extending the tests
 
@@ -561,19 +567,19 @@ To add a new scenario:
    to be judged a count well above that in every run. Until the first refresh it needs an entry in `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`
    ("Refreshing the data" above).
 
-Run a short smoke before committing:
+Run a short smoke of your class before committing, naming it on the command line:
 
 ```bash
-cd tests/load && uv run locust -f locustfile.py \
-  --host https://localhost --headless -u 3 -r 3 --run-time 5s
+cd tests/load && uv run locust -f locustfile.py <YourClass> \
+  --host https://localhost --headless -u 3 -r 3 --run-time 30s
 ```
 
-Every user class should appear in the "All users spawned" line and produce at least one request of each task.
+The class should appear in the "All users spawned" line, and each of its tasks in the stats table; raise the run time if a task with a low weight has not run yet. Without a class name a run this small shows none of the weighted classes: locust starts the four classes that are always exactly one user first, so a user of every class needs `-u 20`, as `make test-load` runs.
 
 ## Troubleshooting
 
 - **`locust: not found`.** `locust` is a dev dependency; run `make install` (or `uv sync --all-extras`), or invoke it via `uv run locust` rather than the bare binary.
 - **Every user 401s immediately.** Login failed; check `SEED_*` env vars match the actual seed and that `/api/auth/login` is reachable.
 - **`TypeError: string indices must be integers`.** A task is treating a paginated response as a list. Unwrap `.json()["items"]`.
-- **`ACLChecker` fails 401 while other classes pass.** The regular user (`SEED_USER_EMAIL`) is not seeded. Create it or reduce the class weight to 0.
+- **`ACLChecker` and `NotificationUser` fail 401 while other classes pass.** The regular user (`SEED_USER_EMAIL`) is not seeded. Create it or set the weight of both classes to 0.
 - **Self-signed TLS warnings.** Expected; the helpers pass `verify=False`. The one-time `InsecureRequestWarning` is harmless noise.
