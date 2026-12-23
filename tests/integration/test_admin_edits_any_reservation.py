@@ -19,11 +19,16 @@ that a regular user who does not own it still can make none of them.
   reservation naming a device the owner cannot see is refused (403) and not stored, and
   the owner's later Commit lands; a draft naming a device the owner can see is stored
   (RES-FORK-4).
+- `GET /reservations/{id}/owner-device-access` (RES-PATCH-16, issue #2169), which the page
+  marks devices from, answers an admin with the ids the owner sees and says of each
+  device what the PATCH then does: 200 for one in the answer, 403 for one outside it. It
+  tells the owner only that nothing is judged.
 - A plain admin adds to the seed superadmin's reservation a device in no device group:
-  the owner is an admin, so the add is not judged against device groups (RES-PATCH-7).
+  the owner is an admin, so the add is not judged against device groups (RES-PATCH-7),
+  and the access read says so.
 - A second regular user, made for the test, gets the 404 an unknown id gets on the edit,
-  the release, the cancel, the fork canvas, and the fork save of the same reservation,
-  and nothing changes.
+  the release, the cancel, the fork canvas, the fork save, and the owner's device access
+  of the same reservation, and nothing changes.
 
 Teardown contract (docs/specs/TESTING.md): the reservation is released or cancelled in a
 `finally` before the group scaffolding and then the device fixtures are torn down; no
@@ -353,6 +358,43 @@ async def test_an_admins_fork_draft_is_judged_for_the_owner(
         await user_client.delete(f"/reservations/{rid}")
 
 
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("who", ["superadmin", "admin"])
+async def test_the_owners_device_access_says_what_an_admins_add_gets(
+    who, admin_client, user_client, base_url, owner_devices
+):
+    """The answer the page marks from, against the save itself (issue #2169)."""
+    (v1, v2, _), hidden = owner_devices
+    reservation = await _book_as(user_client, v1)
+    rid = reservation["id"]
+    try:
+        own = await user_client.get(f"/reservations/{rid}/owner-device-access")
+        assert (own.status_code, own.json()) == (200, {"judged": False})
+
+        async with _acting_admin(who, admin_client, base_url) as acting:
+            answer = await acting.get(f"/reservations/{rid}/owner-device-access")
+            assert answer.status_code == 200, answer.text
+            body = answer.json()
+            assert body["judged"] is True
+            # Nothing an admin may not already read: inventory's own answer about the owner.
+            visible = await acting.get(
+                "/inventory/device-groups/visible-devices",
+                params={"user_id": reservation["user_id"]},
+            )
+            assert visible.status_code == 200, visible.text
+            assert body["device_ids"] == sorted(visible.json()["device_ids"])
+            assert v2 in body["device_ids"]
+            assert hidden not in body["device_ids"]
+
+            refused = await acting.patch(f"/reservations/{rid}", json={"device_ids": [v1, hidden]})
+            assert (refused.status_code, refused.json()) == (403, {"detail": OWNER_CANNOT_SEE})
+            added = await acting.patch(f"/reservations/{rid}", json={"device_ids": [v1, v2]})
+            assert added.status_code == 200, added.text
+        assert set((await _owner_read(user_client, rid))["device_ids"]) == {v1, v2}
+    finally:
+        await user_client.delete(f"/reservations/{rid}")
+
+
 @pytest.mark.timeout(60)
 async def test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outside_every_group(
     admin_client, base_url, fresh_devices
@@ -368,6 +410,8 @@ async def test_a_plain_admin_adds_to_the_superadmins_reservation_a_device_outsid
     try:
         async with _plain_admin(admin_client, base_url) as plain_admin:
             admin = await _me(plain_admin)
+            access = await plain_admin.get(f"/reservations/{rid}/owner-device-access")
+            assert (access.status_code, access.json()) == (200, {"judged": False})
             patched = await plain_admin.patch(
                 f"/reservations/{rid}", json={"device_ids": [booked["id"], added["id"]]}
             )
@@ -405,6 +449,7 @@ async def test_another_regular_user_can_change_nothing(
                 f"/reservations/{rid}/fork/save",
                 json={"canvas_data": _canvas(visible_fresh_device["id"])},
             ),
+            await other_user_client.get(f"/reservations/{rid}/owner-device-access"),
             await other_user_client.delete(f"/reservations/{rid}"),
         ]
         for resp in attempts:
