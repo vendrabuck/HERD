@@ -120,16 +120,18 @@ function diffRoutingChangedNodes(
  * diffing against nothing reports everything on the other side as added (or
  * removed), never throwing. Items of an AI proposal nobody accepted, which a canvas
  * stored before issue #2228 can hold, are on neither side: the editor neither loads
- * nor saves them.
+ * nor saves them. A marked device in `heldDeviceIds`, the reservation's device set, is
+ * ordinary, as the load opens it.
  */
 export function diffForkCanvases(
   before: CanvasData | null | undefined,
   after: CanvasData | null | undefined,
+  heldDeviceIds?: readonly string[],
 ): ForkCanvasDiff {
   if (!before && !after) return EMPTY_DIFF;
 
-  const { nodes: beforeNodes, edges: beforeEdges } = splitProposalItems(before);
-  const { nodes: afterNodes, edges: afterEdges } = splitProposalItems(after);
+  const { nodes: beforeNodes, edges: beforeEdges } = splitProposalItems(before, heldDeviceIds);
+  const { nodes: afterNodes, edges: afterEdges } = splitProposalItems(after, heldDeviceIds);
 
   const beforeNodeIds = new Set(beforeNodes.map((n) => n.id));
   const afterNodeIds = new Set(afterNodes.map((n) => n.id));

@@ -146,6 +146,23 @@ describe("hydrateAndLoadCanvas", () => {
     },
   );
 
+  it("loads a marked device the reservation holds as an ordinary one, with the line drawn to it (issue #2228)", async () => {
+    const node = (id: string, data = {}) => ({
+      id,
+      type: "deviceNode",
+      position: { x: 0, y: 0 },
+      data: { device: { id: `dev-${id}` }, ...data },
+    });
+    const drawn = { id: "drawn", source: "own", target: "ai", data: { layer: "L1" } };
+    const stored = { nodes: [node("own"), node("ai", { isProposal: true })], edges: [drawn] } as unknown as CanvasData;
+    hydrateCanvasNodesMock.mockImplementation((c: CanvasData) => Promise.resolve(c));
+    const loadCanvas = vi.fn();
+    await hydrateAndLoadCanvas(stored, loadCanvas, ["dev-own", "dev-ai"]);
+    expect(loadCanvas.mock.calls).toEqual([
+      [{ nodes: [node("own"), node("ai", { isProposal: false })], edges: [drawn] }],
+    ]);
+  });
+
   it("never throws even when hydration rejects", async () => {
     hydrateCanvasNodesMock.mockRejectedValue(new Error("network down"));
 

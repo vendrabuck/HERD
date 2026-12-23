@@ -30,14 +30,16 @@ import type { CanvasData } from "@/types/topology.types";
  * Items marked as an AI proposal's are left out first (`splitProposalItems`, issue
  * #2228), so inventory is not asked for their devices: a row stored before saves left
  * them out can hold some, nobody accepted them, and no stored canvas opens with an item
- * tagged PROPOSED and no bar to decide on it. A caller that opens the canvas for editing
- * says what was left out (lib/leftOutProposal.ts).
+ * tagged PROPOSED and no bar to decide on it. A reservation's canvas is loaded with
+ * `heldDeviceIds`, its device set, and a marked device in it opens as an ordinary one. A
+ * caller that opens the canvas for editing says what was left out (lib/leftOutProposal.ts).
  */
 export async function hydrateAndLoadCanvas(
   stored: CanvasData,
   loadCanvas: (data: CanvasData) => void,
+  heldDeviceIds?: readonly string[],
 ): Promise<void> {
-  const { nodes, edges } = splitProposalItems(stored);
+  const { nodes, edges } = splitProposalItems(stored, heldDeviceIds);
   const canvas: CanvasData = { ...stored, nodes, edges };
   try {
     const hydrated = await hydrateCanvasNodes(canvas);

@@ -50,13 +50,27 @@ export function stripTransientEdgeFields(edge: Edge<LayerEdgeData>): Edge<LayerE
   return stripServerEdgeProblem(rest);
 }
 
+// `isPreview` is what a version preview draws with (`previewCanvasOf`), and it is only
+// ever on screen: a stored item carrying it would open as a ghost with its lines
+// unchecked, and nothing would clear it. So the persist path and the load both drop it
+// (issue #2228). The list comes back as given when no item carries the mark.
+function withoutPreviewMark<T extends { data?: unknown }>(items: T[]): T[] {
+  const isMarked = ({ data }: T) => typeof data === "object" && data !== null && "isPreview" in data;
+  if (!items.some(isMarked)) return items;
+  return items.map((item) => {
+    if (!isMarked(item)) return item;
+    const { isPreview: _isPreview, ...data } = item.data as { isPreview?: unknown };
+    return { ...item, data };
+  });
+}
+
 // The canvas as a save would send it: the items of an AI proposal under review
 // and the lines touching them left out (nobody has accepted them,
 // `splitProposalItems`, issue #2228), dynamic placeholders and the lines
 // touching them left out (they are a reserve-time planning aid, never
-// persisted), React Flow's view fields dropped from every node, and every
-// device node narrowed to what a device node needs. `edges` must already be
-// stripped with `stripTransientEdgeFields`: the page strips them in a memo
+// persisted), React Flow's view fields dropped from every node, a preview's mark
+// dropped from every node and line, and every device node narrowed to what a
+// device node needs. `edges` must already be stripped with `stripTransientEdgeFields`: the page strips them in a memo
 // keyed on the edges alone (issue #517 review round 3 item 12.6), so a node
 // change does not strip every line again.
 export function persistableCanvasOf(
@@ -73,11 +87,12 @@ export function persistableCanvasOf(
     // lib/canvasNodes.ts) before it is ever sent to the server. The
     // runtime store keeps the full Device for display; only what gets
     // persisted here is narrowed.
-    nodes: persistableCanvasNodes(keptNodes.map(stripTransientNodeFields)),
-    edges:
+    nodes: persistableCanvasNodes(withoutPreviewMark(keptNodes.map(stripTransientNodeFields))),
+    edges: withoutPreviewMark(
       placeholderIds.size === 0
         ? edges
         : edges.filter((e) => !placeholderIds.has(e.source) && !placeholderIds.has(e.target)),
+    ),
     selectedEdgeLayer,
   };
 }
@@ -85,7 +100,8 @@ export function persistableCanvasOf(
 // A stored version as a preview shows it: every node and line marked `isPreview`, so
 // it draws as a ghost. Not `isProposal`: that mark means the AI proposal under review
 // and nothing else, so nothing that acts on a proposal's items (a save's filter,
-// Modify, Reject) can take a previewed version for one (issue #2228).
+// Modify, Reject) can take a previewed version for one (issue #2228). Applied to the
+// loaded canvas, since the load drops a stored mark (`withoutViewState`).
 export function previewCanvasOf(canvas: CanvasData): CanvasData {
   return {
     ...canvas,
@@ -96,13 +112,14 @@ export function previewCanvasOf(canvas: CanvasData): CanvasData {
 
 // A stored canvas without React Flow's view state on its nodes and lines (issue
 // #1655): a row saved before the persist path dropped it can still hold a
-// `selected: true`, which would open the node or line selected. Applied by the
-// load (`hydrateAndLoadCanvas`), never by the store's `loadCanvas`, so Exit
-// preview still puts back the selection it preserved.
+// `selected: true`, which would open the node or line selected. A stored preview mark
+// goes too: it is view state of the same kind. Applied by the load
+// (`hydrateAndLoadCanvas`), never by the store's `loadCanvas`, so Exit preview still
+// puts back the selection it preserved.
 export function withoutViewState(canvas: CanvasData): CanvasData {
   return {
     ...canvas,
-    nodes: (canvas.nodes ?? []).map(stripTransientNodeFields),
-    edges: (canvas.edges ?? []).map(stripTransientEdgeFields),
+    nodes: withoutPreviewMark((canvas.nodes ?? []).map(stripTransientNodeFields)),
+    edges: withoutPreviewMark((canvas.edges ?? []).map(stripTransientEdgeFields)),
   };
 }

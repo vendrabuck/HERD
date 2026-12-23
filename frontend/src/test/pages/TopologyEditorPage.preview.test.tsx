@@ -222,7 +222,7 @@ afterEach(() => {
 });
 
 describe("TopologyEditorPage parent-topology preview hydration (issue #627)", () => {
-  it("previews a version through hydrateAndLoadCanvas: the ghosted canvas goes in, the hydrated canvas lands in the store", async () => {
+  it("previews a version through hydrateAndLoadCanvas: the stored canvas goes in, the hydrated canvas lands in the store as a preview", async () => {
     server.use(...baseHandlers());
     await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
 
@@ -230,22 +230,17 @@ describe("TopologyEditorPage parent-topology preview hydration (issue #627)", ()
     await clickView("v1");
 
     await waitFor(() => expect(hydrateAndLoadCanvasMock).toHaveBeenCalledTimes(1));
-    const [ghosted] = hydrateAndLoadCanvasMock.mock.calls[0] as [CanvasData, unknown];
-    expect(ghosted.nodes.map((n) => n.id)).toEqual(["v1-node"]);
-    expect(
-      ghosted.nodes.every((n) => (n.data as { isPreview?: boolean }).isPreview === true),
-    ).toBe(true);
+    const [stored] = hydrateAndLoadCanvasMock.mock.calls[0] as [CanvasData, unknown];
+    expect(stored.nodes.map((n) => n.id)).toEqual(["v1-node"]);
 
     await waitFor(() =>
       expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("v1-node"),
     );
-    // The store holds the HYDRATED canvas (the mock's marker), not the raw
-    // ghosted one handlePreviewVersion built.
-    expect(
-      useTopologyStore
-        .getState()
-        .nodes.every((n) => (n.data as { __hydrated?: boolean }).__hydrated === true),
-    ).toBe(true);
+    // The store holds the HYDRATED canvas (the mock's marker), marked as a preview
+    // after the load, which drops a stored mark (issue #2228).
+    expect(useTopologyStore.getState().nodes.map((n) => n.data)).toEqual([
+      expect.objectContaining({ __hydrated: true, isPreview: true }),
+    ]);
     expect(screen.getByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
   });
 

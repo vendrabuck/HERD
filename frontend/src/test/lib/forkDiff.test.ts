@@ -419,6 +419,16 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     expect(canvasHasChanges(storedWithGhosts, modified)).toBe(true);
   });
 
+  it("a stored proposed device the reservation holds is the ordinary device on the other side (issue #2228)", () => {
+    const booked = node("p");
+    const drawn = edge("e9", "a", "p", "", "");
+    const before: CanvasData = { nodes: [...saved.nodes, withData(booked, { isProposal: true })], edges: [...saved.edges, drawn], selectedEdgeLayer: "L2" };
+    const after: CanvasData = { nodes: [...saved.nodes, booked], edges: [...saved.edges, drawn], selectedEdgeLayer: "L2" };
+    const held = [(booked.data as { device: { id: string } }).device.id];
+    expect(diffForkCanvases(before, after, held)).toEqual(diffForkCanvases(after, after));
+    expect(diffForkCanvases(before, after).addedNodes).toEqual([booked]);
+  });
+
   // What is not an edit: view state, what the load writes, what the editor
   // computes, and serialization.
   it.each<[string, CanvasData]>([

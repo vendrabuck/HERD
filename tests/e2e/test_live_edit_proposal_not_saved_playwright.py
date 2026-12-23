@@ -18,7 +18,14 @@ it picks, and reads that from the generate answer the page received.
 - Commit sends the fork save, and the reservation read back through the API holds
   device A alone, as does the stored fork canvas.
 
-It skips on a stack with no AI provider; the deciding stacks run the scripted mock.
+That test skips on a stack with no AI provider; the deciding stacks run the scripted
+mock.
+
+The second test needs no AI. It stores what a Save during a review could leave before
+the fix, a topology holding device A, device B marked as proposed, and a line drawn by
+hand between the two, and books both, so the line is wired. Live edit then shows B as an
+ordinary device, and a Commit with no edit leaves the reservation's devices, the draft's
+devices and line, and the wiring rows as they were (TOPO-UI-40).
 """
 
 from __future__ import annotations
@@ -30,7 +37,7 @@ from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_api, pw_login, pw_token
 from .editor_checks import pointer_target, wait_canvas_ready
-from .editor_lab import Cleanup, Lab, StackApi, device_node
+from .editor_lab import Cleanup, Lab, StackApi, device_node, line
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -159,6 +166,71 @@ def test_a_proposal_under_review_is_neither_in_the_draft_nor_in_a_commit(pw_page
         stored = pw_api(page, "GET", f"/reservations/{rid}/fork").json()["canvas_data"]
         assert _device_ids(stored) == [lab.a.id]
         assert _position(stored, NODE_A) == moved
+    finally:
+        try:
+            cleanup.close()
+        finally:
+            lab.teardown()
+
+
+def _wires(api: StackApi, rid: str) -> list[tuple]:
+    """The fork's wiring rows, by id, with their ends; a released wire has none."""
+    return sorted(
+        (c["id"], c["device_a_id"], c["port_a"], c["device_b_id"], c["port_b"])
+        for c in api.call("GET", f"/reservations/{rid}/fork").json()["connections"]
+    )
+
+
+def test_a_booked_device_stored_as_proposed_keeps_its_wire_through_a_commit(pw_page):
+    page = pw_page
+    pw_login(page)
+    token = pw_token(page)
+    assert token, "no access token in localStorage after the sign-in"
+    api = StackApi(token)
+    lab = Lab(api, "ghostwire")
+    cleanup = Cleanup(api)
+    try:
+        lab.build(cables=1)
+        marked = device_node("n-b", lab.b, 520, 340)
+        marked["data"]["isProposal"] = True
+        drawn = line(
+            "e-drawn",
+            (NODE_A, lab.a.ports[0], "right"),
+            ("n-b", lab.b.ports[0], "left"),
+            "L1",
+        )
+        topology_id = cleanup.topology(
+            lab.name("topo"),
+            {"nodes": [device_node(NODE_A, lab.a, 200, 340), marked], "edges": [drawn]},
+        )
+        booked = [lab.a.id, lab.b.id]
+        rid = cleanup.reservation(booked, topology_id, lab.name("res"))
+        assert lab.wait_active(rid) == "ACTIVE"
+        wires = _wires(api, rid)
+        assert len(wires) == 1, wires
+
+        page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}")
+        wait_canvas_ready(page)
+        commit = page.get_by_role("button", name="Commit to reservation", exact=True)
+        with page.expect_response(
+            lambda r: r.request.method == "PATCH" and r.url.endswith(f"/reservations/{rid}"),
+            timeout=WAIT_MS,
+        ) as settled:
+            commit.click(timeout=WAIT_MS)
+        # The PATCH is the Commit's last request: the fork save before it has answered.
+        assert _wires(api, rid) == wires
+        assert settled.value.status == 200, settled.value.text()
+        expect(commit).to_be_enabled(timeout=WAIT_MS)
+        reservation = api.call("GET", f"/reservations/{rid}").json()
+        assert sorted(reservation["device_ids"]) == sorted(booked)
+        stored = api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"]
+        assert _device_ids(stored) == booked
+        assert [edge["id"] for edge in stored["edges"]] == ["e-drawn"]
+        assert not any(node["data"].get("isProposal") for node in stored["nodes"])
+        # Nothing was left out, so nothing says so, and B is drawn as an ordinary device.
+        expect(page.get_by_text("Left off the canvas")).to_have_count(0)
+        expect(page.locator(".react-flow__node")).to_have_count(2)
+        expect(page.locator(".react-flow__node").get_by_text("PROPOSED")).to_have_count(0)
     finally:
         try:
             cleanup.close()

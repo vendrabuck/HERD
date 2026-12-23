@@ -326,6 +326,28 @@ export async function readAdminReservationsByIds(
   return found;
 }
 
+const reservationRead = (id: string, readMode: ReservationReadMode) => ({
+  queryKey: ["reservations", id],
+  queryFn: () => READ_BY_MODE[readMode](id),
+});
+
+/**
+ * The devices a reservation holds now, read again whatever `useReservation` has cached
+ * (a cached copy counts as fresh for 30 seconds and may miss a device added since); the
+ * answer refreshes that cache. For a decision that must not rest on an older set: which
+ * devices of a stored canvas are booked (issue #2228).
+ */
+export async function readReservationDeviceIds(
+  queryClient: QueryClient,
+  id: string,
+  readMode: ReservationReadMode = "owner",
+): Promise<string[]> {
+  const read = await queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 });
+  // An answer with no list of ids is no answer: read as "none held", it would drop them.
+  if (!isStringList(read?.device_ids)) throw new Error("The reservation answer could not be read");
+  return read.device_ids;
+}
+
 export function useReservation(
   id: string | null | undefined,
   options?: { pollWhileInFlight?: boolean; readMode?: ReservationReadMode },
@@ -333,8 +355,7 @@ export function useReservation(
   const queryClient = useQueryClient();
   const readMode = options?.readMode ?? "owner";
   const query = useQuery({
-    queryKey: ["reservations", id ?? ""],
-    queryFn: () => READ_BY_MODE[readMode](id!),
+    ...reservationRead(id ?? "", readMode),
     enabled: !!id,
     refetchInterval: options?.pollWhileInFlight
       ? pollWhileInFlight((reservation: Reservation) => reservationDetailInFlightSince(reservation))

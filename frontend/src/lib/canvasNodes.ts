@@ -71,22 +71,50 @@ export const isDeviceShapedNode = (node: Node<CanvasNodeData>) =>
 // item another leaves out. A version preview is marked `isPreview`, never `isProposal`,
 // so this leaves a preview whole. `nodes` and `edges` come back as they were given when
 // nothing is marked.
-export function splitProposalItems(canvas: Partial<CanvasData> | null | undefined): {
+//
+// `heldDeviceIds` is the device set of the reservation whose stored canvas is read. A
+// marked device in it is booked, so it comes back as an ordinary one, its mark cleared as
+// Modify clears it, with the unmarked lines on it: left out, the next Commit would release
+// its wires. A marked line goes even then, because cabling never wired one. `leftOutLines`
+// are the marked lines whose two ends stay.
+export function splitProposalItems(
+  canvas: Partial<CanvasData> | null | undefined,
+  heldDeviceIds: readonly string[] = [],
+): {
   nodes: Node<CanvasNodeData>[];
   edges: Edge<LayerEdgeData>[];
   leftOut: Node<CanvasNodeData>[];
+  leftOutLines: Edge<LayerEdgeData>[];
 } {
   const nodes = canvas?.nodes ?? [];
   const edges = canvas?.edges ?? [];
-  const leftOut = nodes.filter((n) => n.data?.isProposal);
+  if (!nodes.some((n) => n.data?.isProposal) && !edges.some((e) => e.data?.isProposal)) {
+    return { nodes, edges, leftOut: [], leftOutLines: [] };
+  }
+  const isHeld = (n: Node<CanvasNodeData>) =>
+    isDeviceShapedNode(n) && heldDeviceIds.includes((n.data as DeviceNodeData).device.id);
+  const leftOut = nodes.filter((n) => n.data?.isProposal && !isHeld(n));
   const leftOutIds = new Set(leftOut.map((n) => n.id));
-  const goes = (e: Edge<LayerEdgeData>) =>
-    !!e.data?.isProposal || leftOutIds.has(e.source) || leftOutIds.has(e.target);
+  const kept = nodes
+    .filter((n) => !leftOutIds.has(n.id))
+    .map((n) => (n.data?.isProposal ? { ...n, data: { ...n.data, isProposal: false } } : n));
+  const keptIds = new Set(kept.map((n) => n.id));
   return {
-    nodes: leftOut.length === 0 ? nodes : nodes.filter((n) => !leftOutIds.has(n.id)),
-    edges: edges.some(goes) ? edges.filter((e) => !goes(e)) : edges,
+    nodes: kept,
+    edges: edges.filter(
+      (e) => !e.data?.isProposal && !leftOutIds.has(e.source) && !leftOutIds.has(e.target),
+    ),
     leftOut,
+    leftOutLines: edges.filter(
+      (e) => e.data?.isProposal && keptIds.has(e.source) && keptIds.has(e.target),
+    ),
   };
+}
+
+// Whether a stored canvas holds a device marked as proposed, so that how it opens
+// depends on which devices the reservation holds.
+export function holdsProposedDevice(canvas: Partial<CanvasData> | null | undefined): boolean {
+  return (canvas?.nodes ?? []).some((n) => n.data?.isProposal && isDeviceShapedNode(n));
 }
 
 // The devices a canvas holds, each id once, in node order.

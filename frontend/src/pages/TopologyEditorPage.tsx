@@ -33,6 +33,7 @@ import {
   validateTopology,
 } from "@/api/topologies";
 import {
+  readReservationDeviceIds,
   useReservation,
   useUpdateReservation,
   useReservationFork,
@@ -73,6 +74,7 @@ import {
   isDeviceNode,
   canvasDeviceIds,
   collectCanvasDeviceIds,
+  holdsProposedDevice,
   canvasHasL3Intent,
   canvasNodeLabel,
 } from "@/lib/canvasNodes";
@@ -345,6 +347,19 @@ function TopologyEditorInner() {
   // because this reservation's owner cannot see them (RES-FORK-4, RES-PATCH-7).
   // Nothing is asked outside live edit, where there is no reservation.
   const ownerAccess = useOwnerDeviceAccess(liveReservation);
+  // The devices this reservation holds, read before one of its stored canvases goes on
+  // screen for editing (issue #2228): a device the canvas marks as proposed opens as an
+  // ordinary one when it is booked, and is left out when it is not, so a guess here would
+  // be saved. A canvas with no such device opens the same either way and asks nothing.
+  const readHeldDeviceIds = useCallback(
+    async (canvas: CanvasData | null | undefined): Promise<readonly string[]> =>
+      reservationId && holdsProposedDevice(canvas)
+        ? readReservationDeviceIds(queryClient, reservationId, reservationReadAs(editorUser) ?? undefined)
+        : [],
+    [reservationId, queryClient, editorUser],
+  );
+  // That read failed for the fork's canvas, which is then not opened at all.
+  const [heldReadFailure, setHeldReadFailure] = useState<{ error: unknown } | null>(null);
   const updateReservation = useUpdateReservation();
   const {
     data: fork,
@@ -508,6 +523,8 @@ function TopologyEditorInner() {
     currentCanvas: persistableCanvas,
     liveCanvas,
     loadCanvas: loadCanvasAndClearRouteProblems,
+    heldDeviceIds: liveReservation?.device_ids,
+    readHeldDeviceIds,
     flushAutosave,
   });
   const isHistoryViewActive = forkPreview.isActive;
@@ -999,7 +1016,7 @@ function TopologyEditorInner() {
   }, [clearTopology]);
   useEffect(() => {
     if (isLiveEdit) {
-      if (fork && !initializedRef.current) {
+      if (fork && !heldReadFailure && !initializedRef.current) {
         initializedRef.current = true;
         const token = ++canvasLoadRequestRef.current;
         const isCurrent = () => canvasLoadRequestRef.current === token;
@@ -1010,27 +1027,38 @@ function TopologyEditorInner() {
         setRouteProblems([]);
         setServerEdgeProblems(EMPTY_SERVER_EDGE_PROBLEMS);
         const persisted = fork.canvas_data;
-        const applyLoad =
+        const applyLoad = (held: readonly string[]) =>
           persisted && persisted.nodes
-            ? hydrateAndLoadCanvas(persisted, (canvas) => {
-                if (!isCurrent()) return;
-                loadCanvas(canvas);
-                toastLeftOutProposal(
-                  persisted,
-                  fork.status === "ARCHIVED" ? "as-built" : "reservation",
-                );
-              })
+            ? hydrateAndLoadCanvas(
+                persisted,
+                (canvas) => {
+                  if (!isCurrent()) return;
+                  loadCanvas(canvas);
+                  toastLeftOutProposal(
+                    persisted,
+                    fork.status === "ARCHIVED" ? "as-built" : "reservation",
+                    held,
+                  );
+                },
+                held,
+              )
             : Promise.resolve().then(() => {
                 if (isCurrent()) clearTopology();
               });
-        // Flip forkLoaded off the sync effect body (in a promise callback) so the
-        // autosave baseline is seeded only once the loaded canvas is in the store.
-        applyLoad.finally(() => {
-          if (!isCurrent()) return;
-          ownedTokenRef.current = token;
-          setForkLoaded(true);
-          setCanvasReady(true);
-        });
+        void readHeldDeviceIds(persisted).then(
+          (held) =>
+            // Flip forkLoaded off the sync effect body (in a promise callback) so the
+            // autosave baseline is seeded only once the loaded canvas is in the store.
+            applyLoad(held).finally(() => {
+              if (!isCurrent()) return;
+              ownedTokenRef.current = token;
+              setForkLoaded(true);
+              setCanvasReady(true);
+            }),
+          (error: unknown) => {
+            if (isCurrent()) setHeldReadFailure({ error });
+          },
+        );
       }
       return;
     }
@@ -1064,7 +1092,7 @@ function TopologyEditorInner() {
         });
       }
     }
-  }, [isLiveEdit, fork, topology, loadCanvas, clearTopology]);
+  }, [isLiveEdit, fork, topology, loadCanvas, clearTopology, readHeldDeviceIds, heldReadFailure]);
 
   // Debounced fork-draft autosave: PUTs the loose canvas a couple of seconds
   // after edits pause and flushes on unmount. Enabled only for an editable
@@ -2027,7 +2055,7 @@ function TopologyEditorInner() {
         // mirrors. Hydration is async, so guard the eventual loadCanvas (and
         // the previewVersion flip below) with the token: if this request has
         // since been superseded or exited, its result must be dropped.
-        await hydrateAndLoadCanvas(previewCanvasOf(canvas), (hydrated) => {
+        await hydrateAndLoadCanvas(canvas, (hydrated) => {
           if (previewRequestRef.current !== token) return;
           // The canvas Exit puts back: the one preserved by a preview already
           // on screen, else the live canvas as it is now, read from the store
@@ -2058,7 +2086,7 @@ function TopologyEditorInner() {
             // Round-2 review G2 (issue #34): a Preview swaps in a DIFFERENT
             // canvas than whatever the last L3 validation result was computed
             // against; that result must not survive onto this one.
-            loadCanvasAndClearRouteProblems(hydrated);
+            loadCanvasAndClearRouteProblems(previewCanvasOf(hydrated));
           });
         });
       } catch {
@@ -2361,6 +2389,29 @@ function TopologyEditorInner() {
         </div>
       );
     }
+  }
+
+  // The fork is read, but which of its devices are booked is not (readHeldDeviceIds), so
+  // its canvas is not shown: opened on a guess, it could be saved without one of them.
+  if (heldReadFailure) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 h-full p-4">
+        <LoadError
+          what="this reservation's devices"
+          error={heldReadFailure.error}
+          onRetry={() => {
+            initializedRef.current = false;
+            setHeldReadFailure(null);
+          }}
+        />
+        <button
+          onClick={() => navigate("/reservations")}
+          className="text-sm text-blue-600 hover:text-blue-800 px-2 py-1 rounded hover:bg-blue-50"
+        >
+          Back to reservations
+        </button>
+      </div>
+    );
   }
 
   // Closes the live edit's fork History panel, from its own close button or

@@ -172,12 +172,10 @@ describe("persistableCanvasOf: the canvas a Save sends (issue #1655)", () => {
     expect(sent.nodes.map((n) => n.id)).toEqual(["ai-1"]);
   });
 
-  it("keeps a previewed version whole: a preview is not a proposal (issue #2228)", () => {
+  it("keeps a previewed version whole and drops its mark: no canvas sent carries isPreview (issue #2228)", () => {
     const preview = previewCanvasOf({ nodes: [storeNode()], edges: [storeEdge()], selectedEdgeLayer: "L2" });
     const sent = persistableCanvasOf(preview.nodes, preview.edges, "L2");
-    expect(sent.nodes.map((n) => n.data)).toEqual([expect.objectContaining({ isPreview: true })]);
-    expect(sent.edges.map((e) => e.data)).toEqual([expect.objectContaining({ isPreview: true })]);
-    expect([...sent.nodes, ...sent.edges].some((item) => "isProposal" in item.data!)).toBe(false);
+    expect(sent).toStrictEqual(persistableCanvasOf([storeNode()], [storeEdge()], "L2"));
   });
 });
 
@@ -193,6 +191,11 @@ describe("withoutViewState: what the load drops from a stored canvas (issue #165
       edges: [storeEdge()],
       selectedEdgeLayer: "L3",
     });
+  });
+
+  it("drops a stored preview mark, so the item opens as an ordinary one (issue #2228)", () => {
+    const canvas = { nodes: [storeNode()], edges: [storeEdge()], selectedEdgeLayer: "L2" as const };
+    expect(withoutViewState(previewCanvasOf(canvas))).toStrictEqual(canvas);
   });
 
   it("reads a canvas with no node or line list as empty", () => {

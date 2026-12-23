@@ -231,6 +231,98 @@ describe("useForkVersionPreview", () => {
     expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([expect.stringContaining("Left off the canvas")]);
   });
 
+  // Issue #2228: device `ghost` is marked in version 1, and the reservation holds it.
+  describe("a version with a proposed device the reservation holds", () => {
+    const own = canvasWithNode("n1").nodes[0];
+    const ghost = canvasWithNode("ghost").nodes[0];
+    const drawn = { id: "e", source: "n1", target: "ghost", data: { layer: "L1" } } as CanvasData["edges"][number];
+    const ordinary: CanvasData = { nodes: [own, ghost], edges: [drawn], selectedEdgeLayer: "L1" };
+    const held = ["dev-n1", "dev-ghost"];
+
+    function renderWith(extra: Partial<Parameters<typeof useForkVersionPreview>[0]>) {
+      mockVersionDetail(V1, { ...ordinary, nodes: [own, { ...ghost, data: { ...ghost.data, isProposal: true } }] });
+      const restores = vi.fn();
+      server.use(
+        http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () => {
+          restores();
+          return HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id });
+        }),
+      );
+      const loadCanvas = vi.fn<(canvas: CanvasData) => void>();
+      const view = renderHook(
+        () =>
+          useForkVersionPreview({
+            reservationId: RES_ID,
+            currentCanvas: ordinary,
+            liveCanvas: ordinary,
+            loadCanvas,
+            flushAutosave: vi.fn(),
+            ...extra,
+          }),
+        { wrapper },
+      );
+      return { ...view, loadCanvas, restores };
+    }
+    const shown = (loadCanvas: ReturnType<typeof vi.fn>) => {
+      const canvas = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
+      return [canvas.nodes.map((n) => [n.id, !!n.data.isProposal]), canvas.edges.map((e) => e.id)];
+    };
+    const WHOLE = [[["n1", false], ["ghost", false]], ["e"]];
+
+    it("previews with it, as an ordinary device", async () => {
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: held });
+      act(() => result.current.startPreview(V1));
+      await waitFor(() => expect(loadCanvas).toHaveBeenCalled());
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+    });
+
+    it("compares as holding it, and shows it", async () => {
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: held });
+      act(() => result.current.startDiff(V1, { kind: "version", version: V1 }));
+      await waitFor(() => expect(loadCanvas).toHaveBeenCalled());
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+      act(() => result.current.exit());
+      act(() => result.current.startDiff(V1, { kind: "current" }));
+      await waitFor(() => expect(result.current.diffResult).not.toBeNull());
+      expect(result.current.diffResult!.addedNodes).toEqual([]);
+      expect(result.current.diffResult!.addedEdges).toEqual([]);
+    });
+
+    it("restores with it, by the set read for that restore, and says nothing", async () => {
+      const readHeldDeviceIds = vi.fn(() => Promise.resolve(held));
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: ["dev-n1"], readHeldDeviceIds });
+      await act(() => result.current.restoreVersion(V1));
+      expect(readHeldDeviceIds).toHaveBeenCalledTimes(1);
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("a restore is not sent when the set cannot be read", async () => {
+      const { result, loadCanvas, restores } = renderWith({
+        readHeldDeviceIds: () => Promise.reject(new Error("no answer")),
+      });
+      await act(() => result.current.restoreVersion(V1));
+      expect(restores).not.toHaveBeenCalled();
+      expect(loadCanvas).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledWith("Failed to restore version");
+    });
+
+    it("a restore whose canvas lands after the editor is gone says nothing", async () => {
+      let answer = () => {};
+      hydrateCanvasNodesMock.mockImplementationOnce(
+        (canvas) => new Promise((resolve) => (answer = () => resolve(canvas))),
+      );
+      const { result, unmount, loadCanvas } = renderWith({});
+      const restored = result.current.restoreVersion(V1);
+      await waitFor(() => expect(hydrateCanvasNodesMock).toHaveBeenCalled());
+      unmount();
+      answer();
+      await restored;
+      expect(loadCanvas).toHaveBeenCalledTimes(1);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+  });
+
   it("diff against 'current' computes the diff from the captured live draft", async () => {
     const live = canvasWithNode("n1", [
       {

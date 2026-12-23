@@ -41,8 +41,10 @@ vi.mock("@xyflow/react", async () => {
   };
 });
 
-// Inventory answers what the canvas holds; the ids it was asked for are kept.
+// Inventory answers what the canvas holds, once `inventoryAnswer` settles; the ids it
+// was asked for are kept.
 const hydratedDeviceIds = vi.hoisted(() => ({ current: [] as string[][] }));
+const inventoryAnswer = vi.hoisted(() => ({ current: Promise.resolve() as Promise<void> }));
 vi.mock("@/api/inventory", async () => {
   const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
   return {
@@ -51,7 +53,7 @@ vi.mock("@/api/inventory", async () => {
       hydratedDeviceIds.current.push(
         canvas.nodes.map((n) => (n.data as { device?: { id: string } }).device?.id ?? ""),
       );
-      return Promise.resolve(canvas);
+      return inventoryAnswer.current.then(() => canvas);
     },
   };
 });
@@ -131,6 +133,13 @@ const STORED_WITH_PROPOSAL = canvasOf(
   [line("e-ai", "n-ai", "n-ai-el", { isProposal: true }), line("e-drawn", "n-own", "n-ai")],
 );
 
+// What a Save during a review left before #2228, once booked: a device the person
+// placed, a proposed one, and the line they drew between the two, which is wired.
+const BOOKED_WITH_PROPOSAL = canvasOf(
+  [OWN, deviceNode("n-ai", "d-ai", { isProposal: true })],
+  [line("e-drawn", "n-own", "n-ai")],
+);
+
 interface Sent {
   drafts: CanvasData[];
   forkSaves: CanvasData[];
@@ -143,11 +152,16 @@ function serve({
   forkStatus = "ACTIVE",
   bookedIds = ["d-own"],
   draftAnswer = () => Promise.resolve(),
+  reservationAnswer = () => Promise.resolve(),
+  reachable = false,
 }: {
   stored?: CanvasData;
   forkStatus?: string;
   bookedIds?: string[];
   draftAnswer?: () => Promise<void>;
+  // Settles before each read of the reservation answers; a Response is the answer.
+  reservationAnswer?: () => Promise<Response | void>;
+  reachable?: boolean;
 } = {}): Sent {
   const sent: Sent = { drafts: [], forkSaves: [], patches: [], topologySaves: [] };
   const version = { id: "v-1", version_number: 1, restored_from_id: null, created_at: "2026-06-01T00:00:00Z" };
@@ -180,7 +194,7 @@ function serve({
     http.get("/api/inventory/templates", () => HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 })),
     http.post("/api/cabling/pathfind/batch", async ({ request }) => {
       const { pairs } = (await request.json()) as { pairs: unknown[] };
-      return HttpResponse.json({ results: pairs.map(() => ({ reachable: false, hop_count: null, paths: [] })) });
+      return HttpResponse.json({ results: pairs.map(() => ({ reachable, hop_count: reachable ? 1 : null, paths: [] })) });
     }),
     http.get(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(topology)),
     http.put(`/api/cabling/topologies/${TOPO_ID}`, async ({ request }) => {
@@ -200,10 +214,22 @@ function serve({
     http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>
       HttpResponse.json({ ...version, topology_id: TOPO_ID, name: "Ghost topology", canvas_data: versionCanvas }),
     ),
-    http.get(`/api/reservations/${RES_ID}`, () => HttpResponse.json(reservation)),
+    http.get(
+      `/api/reservations/${RES_ID}`,
+      async () => (await reservationAnswer()) ?? HttpResponse.json(reservation),
+    ),
+    // As RES-PATCH-8: a changed device set must hold every device the parent topology
+    // names, and here it names those booked.
     http.patch(`/api/reservations/${RES_ID}`, async ({ request }) => {
-      sent.patches.push((await request.json()) as { device_ids: string[] });
-      return HttpResponse.json(reservation);
+      const patch = (await request.json()) as { device_ids: string[] };
+      sent.patches.push(patch);
+      const missing = bookedIds.filter((id) => !patch.device_ids.includes(id));
+      return missing.length === 0
+        ? HttpResponse.json(reservation)
+        : HttpResponse.json(
+            { detail: { error: "topology_device_not_member", device_ids: missing } },
+            { status: 400 },
+          );
     }),
     http.get(`/api/reservations/${RES_ID}/fork`, () =>
       HttpResponse.json({
@@ -236,11 +262,22 @@ function serve({
   return sent;
 }
 
-async function open(path: "live" | "plain") {
+async function open(path: "live" | "plain", cachedDeviceIds?: string[]) {
+  const view = mount(path, cachedDeviceIds);
+  await waitForCanvasReady();
+  return view;
+}
+
+// `cachedDeviceIds`: the reservation was read a moment ago, with this device set, and
+// the page counts that copy as fresh, as the app does for 30 seconds.
+function mount(path: "live" | "plain", cachedDeviceIds?: string[]) {
   const client = createQueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: { queries: { retry: false, staleTime: 30_000 }, mutations: { retry: false } },
   });
-  const view = render(
+  if (cachedDeviceIds) {
+    client.setQueryData(["reservations", RES_ID], { id: RES_ID, status: "ACTIVE", device_ids: cachedDeviceIds });
+  }
+  return render(
     <QueryClientProvider client={client}>
       <MemoryDataRouter
         initialEntries={[`/topology/${TOPO_ID}${path === "live" ? `?reservationId=${RES_ID}` : ""}`]}
@@ -252,15 +289,14 @@ async function open(path: "live" | "plain") {
       </MemoryDataRouter>
     </QueryClientProvider>,
   );
-  await waitForCanvasReady();
-  return view;
 }
 
 const store = () => useTopologyStore.getState();
 const nodeOfDevice = (deviceId: string) =>
   store().nodes.find((n) => (n.data as { device?: { id: string } }).device?.id === deviceId);
 const idsOf = (canvas: CanvasData) => canvas.nodes.map((n) => n.id);
-const leftOutToasts = () => toastError.mock.calls.map(([m]) => toastText(m)).filter((t) => t.startsWith("Left off"));
+const leftOutToasts = (start = "Left off") =>
+  toastError.mock.calls.map(([m]) => toastText(m)).filter((t) => t.startsWith(start));
 const wait = (ms: number) => act(() => new Promise((resolve) => realSetTimeout(resolve, ms)));
 
 // Two devices, an element, and the lines between them.
@@ -298,6 +334,25 @@ function moveOwnNode() {
 const draftSent = (sent: Sent, count = 1) =>
   waitFor(() => expect(sent.drafts).toHaveLength(count), { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 });
 
+// A Commit, up to the answer to its last request, the device set PATCH.
+async function commitAndWait(sent: Sent) {
+  const commit = await screen.findByRole("button", { name: "Commit to reservation" });
+  await waitFor(() => expect(commit).toBeEnabled());
+  fireEvent.click(commit);
+  await waitFor(() => expect(sent.patches).toHaveLength(1));
+  await waitFor(() => expect(commit).toBeEnabled());
+}
+
+async function viewStoredVersion() {
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
+  const row = (await screen.findByText("first save")).closest("div.px-4") as HTMLElement;
+  fireEvent.click(within(row).getByRole("button", { name: "View" }));
+  await waitFor(() => expect(store().nodes.map((n) => n.id)).toEqual(["n-v1"]));
+}
+
+const previewMarks = (canvas: CanvasData) =>
+  [...canvas.nodes, ...canvas.edges].filter((item) => item.data && "isPreview" in item.data);
+
 function unloadAsks(): boolean {
   const event = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(event);
@@ -311,6 +366,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   hydratedDeviceIds.current = [];
+  inventoryAnswer.current = Promise.resolve();
   reserveProps.current = null;
   useAuthStore.setState({ isAuthenticated: true });
   useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
@@ -401,33 +457,138 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     expect([...draft.nodes, ...draft.edges].filter((item) => item.data?.isProposal)).toEqual([]);
   });
 
-  it.each([
-    ["the reservation does not hold", ["d-own"]],
-    ["an earlier Commit booked", ["d-own", "d-ai"]],
-  ])(
-    "a stored draft with a proposed device %s opens without it, says so, and Commit books and stores none of it",
-    async (_label, bookedIds) => {
-      const sent = serve({ stored: STORED_WITH_PROPOSAL, bookedIds });
-      await open("live");
-      expect(store().nodes.map((n) => n.id)).toEqual(["n-own"]);
-      expect(store().edges).toEqual([]);
-      expect(hydratedDeviceIds.current).toEqual([["d-own"]]);
-      expect(leftOutToasts()).toEqual([
-        "Left off the canvas, with every line on them: \u2068name-d-ai\u2069, \u2068lab net\u2069. " +
-          "They came from an AI proposal that was never accepted. " +
-          "Add back any you want to keep before the next Commit, which stores the canvas as shown.",
-      ]);
+  it("a stored draft with a proposed device the reservation does not hold opens without it, says so, and Commit books and stores none of it", async () => {
+    const sent = serve({ stored: STORED_WITH_PROPOSAL });
+    await open("live");
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own"]);
+    expect(store().edges).toEqual([]);
+    expect(hydratedDeviceIds.current).toEqual([["d-own"]]);
+    expect(leftOutToasts()).toEqual([
+      "Left off the canvas, with every line on them: \u2068name-d-ai\u2069, \u2068lab net\u2069. " +
+        "They were marked as part of an AI proposal that was never accepted. " +
+        "Add back any you want to keep before the next Commit, which stores the canvas as shown.",
+    ]);
 
-      const commit = await screen.findByRole("button", { name: "Commit to reservation" });
-      await waitFor(() => expect(commit).toBeEnabled());
-      expect(sent.drafts).toEqual([]);
-      fireEvent.click(commit);
-      await waitFor(() => expect(sent.patches).toHaveLength(1));
-      expect(sent.patches).toEqual([{ device_ids: ["d-own"] }]);
-      expect(sent.forkSaves.map(idsOf)).toEqual([["n-own"]]);
-      expect(sent.forkSaves[0].edges).toEqual([]);
-    },
-  );
+    const commit = await screen.findByRole("button", { name: "Commit to reservation" });
+    await waitFor(() => expect(commit).toBeEnabled());
+    expect(sent.drafts).toEqual([]);
+    fireEvent.click(commit);
+    await waitFor(() => expect(sent.patches).toHaveLength(1));
+    expect(sent.patches).toEqual([{ device_ids: ["d-own"] }]);
+    expect(sent.forkSaves.map(idsOf)).toEqual([["n-own"]]);
+    expect(sent.forkSaves[0].edges).toEqual([]);
+  });
+
+  it("a proposed device the reservation holds opens as an ordinary one with the line drawn to it, and a Commit changes nothing", async () => {
+    const sent = serve({ stored: BOOKED_WITH_PROPOSAL, bookedIds: ["d-own", "d-ai"], reachable: true });
+    await open("live");
+    await commitAndWait(sent);
+    expect(idsOf(sent.forkSaves[0])).toEqual(["n-own", "n-ai"]);
+    expect(sent.forkSaves[0].edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(sent.forkSaves[0].nodes.filter((n) => n.data.isProposal)).toEqual([]);
+    expect(sent.patches).toEqual([{ device_ids: ["d-own", "d-ai"] }]);
+    // Nothing was left out and nothing refused.
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  const BOTH = ["d-own", "d-ai"];
+
+  it("the canvas waits for the reservation's device set, however late it answers, and the next draft holds the booked device", async () => {
+    let answer = () => {};
+    const late = new Promise<void>((resolve) => (answer = resolve));
+    const sent = serve({ stored: BOOKED_WITH_PROPOSAL, bookedIds: BOTH, reservationAnswer: () => late });
+    mount("live");
+    await screen.findByText("Loading canvas...");
+    await wait(300);
+    // The fork has answered; its canvas is neither shown nor open to an edit.
+    expect(screen.getByRole("button", { name: "History" })).toBeDisabled();
+    expect(store().nodes).toEqual([]);
+    expect(hydratedDeviceIds.current).toEqual([]);
+    answer();
+    await waitForCanvasReady();
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]);
+    moveOwnNode();
+    await draftSent(sent);
+    expect(idsOf(sent.drafts[0])).toEqual(["n-own", "n-ai"]);
+    expect(sent.drafts[0].edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a cached reservation read before the device was booked does not decide", async () => {
+    serve({ stored: BOOKED_WITH_PROPOSAL, bookedIds: BOTH });
+    await open("live", ["d-own"]);
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a device set that cannot be read opens nothing and saves nothing until Retry reads it", async () => {
+    let fails = true;
+    const sent = serve({
+      stored: BOOKED_WITH_PROPOSAL,
+      bookedIds: BOTH,
+      reservationAnswer: async () => (fails ? HttpResponse.json({ detail: "down" }, { status: 503 }) : undefined),
+    });
+    mount("live");
+    await screen.findByText("Could not load this reservation's devices.", { exact: false });
+    expect(store().nodes).toEqual([]);
+    fails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading this reservation's devices" }));
+    await waitForCanvasReady();
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]);
+    expect(sent.drafts).toEqual([]);
+  });
+
+  it("a proposed line between two devices the reservation holds is left out and named, and the devices stay", async () => {
+    const stored = canvasOf(BOOKED_WITH_PROPOSAL.nodes, [
+      ...BOOKED_WITH_PROPOSAL.edges,
+      line("e-ai", "n-ai", "n-own", { isProposal: true }),
+    ]);
+    serve({ stored, bookedIds: BOTH });
+    await open("live");
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]);
+    expect(store().edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(leftOutToasts("Lines left off")).toEqual([
+      "Lines left off the canvas: \u2068name-d-ai\u2069 to \u2068name-d-own\u2069. " +
+        "They were marked as part of an AI proposal that was never accepted. " +
+        "Add back any you want to keep before the next Commit, which stores the canvas as shown.",
+    ]);
+  });
+
+  it("a Restore in live edit keeps a proposed device the reservation holds", async () => {
+    const sent = serve({ bookedIds: BOTH, reachable: true });
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork/versions/v-1`, () =>
+        HttpResponse.json({ id: "v-1", version_number: 1, fork_id: "fork-1", canvas_data: BOOKED_WITH_PROPOSAL }),
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/versions/v-1/restore`, () =>
+        HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: "v-1" }),
+      ),
+    );
+    await open("live");
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    const dialog = screen.getByText("Restore v1?").closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByText("Restore", { selector: "button" }));
+    await waitFor(() => expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]));
+    await commitAndWait(sent);
+    expect(sent.forkSaves[0].edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(sent.patches).toEqual([{ device_ids: BOTH }]);
+    expect(leftOutToasts()).toEqual([]);
+  });
+
+  it("a stored preview mark opens as an ordinary item", async () => {
+    const mark = { isPreview: true };
+    serve({
+      stored: canvasOf([deviceNode("n-own", "d-own", mark), deviceNode("n-2", "d-2", mark)], [line("e", "n-own", "n-2", mark)]),
+      bookedIds: ["d-own", "d-2"],
+    });
+    await open("live");
+    expect(previewMarks(store())).toEqual([]);
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-2"]);
+    // An ordinary line, so its path is checked, and with no path it blocks the Commit.
+    await waitFor(() => expect(store().edges[0].data?.pathValid).toBe(false));
+    expect(toastError).not.toHaveBeenCalled();
+  });
 
   it("an as-built record with proposed items opens without them and says so, with nothing to do", async () => {
     serve({ stored: STORED_WITH_PROPOSAL, forkStatus: "ARCHIVED" });
@@ -435,8 +596,16 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     expect(store().nodes.map((n) => n.id)).toEqual(["n-own"]);
     expect(leftOutToasts()).toEqual([
       "Left off the canvas, with every line on them: \u2068name-d-ai\u2069, \u2068lab net\u2069. " +
-        "They came from an AI proposal that was never accepted.",
+        "They were marked as part of an AI proposal that was never accepted.",
     ]);
+  });
+
+  it("an as-built record keeps a proposed device the reservation held, with the line drawn to it", async () => {
+    serve({ stored: BOOKED_WITH_PROPOSAL, forkStatus: "ARCHIVED", bookedIds: BOTH });
+    await open("live");
+    expect(store().nodes.map((n) => [n.id, n.data.isProposal])).toEqual([["n-own", undefined], ["n-ai", false]]);
+    expect(store().edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("a version preview opened and left during a review keeps the review, its bar, and the draft", async () => {
@@ -477,6 +646,29 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     await waitFor(() => expect(store().nodes.map((n) => n.id)).toEqual(["n-own"]));
     fireEvent.click(screen.getAllByRole("button", { name: /Exit diff/ })[0]);
     await waitFor(() => expect(store().nodes.filter((n) => n.data.isProposal)).toHaveLength(3));
+  });
+
+  // Between a Restore's answer and the inventory batch the previewed version is still on
+  // screen, and Commit is offered (what it stores then is an older question).
+  it("a Commit after a Restore from a preview, before inventory answers, stores no preview mark", async () => {
+    const sent = serve();
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/v-1/restore`, () =>
+        HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: "v-1" }),
+      ),
+    );
+    await open("live");
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() => expect(store().nodes[0]?.data).toMatchObject({ isPreview: true }));
+    inventoryAnswer.current = new Promise(() => {});
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    const dialog = screen.getByText("Restore v1?").closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByText("Restore", { selector: "button" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Commit to reservation" }));
+    await waitFor(() => expect(sent.forkSaves).toHaveLength(1));
+    expect(idsOf(sent.forkSaves[0])).toEqual(["n-v1"]);
+    expect(previewMarks(sent.forkSaves[0])).toEqual([]);
   });
 
   it("a proposal that arrives over a preview opened since ends the preview and lands on the live canvas", async () => {
@@ -541,8 +733,9 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     expect(store().nodes.map((n) => n.id)).toEqual(["n-own"]);
     expect(leftOutToasts()).toEqual([
       "Left off the canvas, with every line on them: \u2068name-d-ai\u2069, \u2068lab net\u2069. " +
-        "They came from an AI proposal that was never accepted. " +
-        "Add back any you want to keep, and save the topology before you reserve it.",
+        "They were marked as part of an AI proposal that was never accepted. " +
+        "Add back any you want to keep, and save the topology before you reserve it. " +
+        "If you cannot save it, clone it, then save and reserve the clone.",
     ]);
     expect(unloadAsks()).toBe(false);
     expect(screen.getByRole("button", { name: "Reserve Topology (1 device)" })).toBeEnabled();
@@ -600,6 +793,58 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     );
     expect(toastError).toHaveBeenCalledWith("AI picked 1 device(s) already on the canvas; proposal discarded");
     expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-dropped"]);
+  });
+
+  it("an Overwrite pressed after a preview landed stores no preview mark", async () => {
+    const sent = serve();
+    await open("plain");
+    let refuse = () => {};
+    const refused = new Promise<void>((resolve) => (refuse = resolve));
+    server.use(
+      http.put(
+        `/api/cabling/topologies/${TOPO_ID}`,
+        async () => {
+          await refused;
+          return HttpResponse.json(
+            { detail: { error: "topology_changed", message: "changed", current_revision: 7 } },
+            { status: 409 },
+          );
+        },
+        { once: true },
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await viewStoredVersion();
+    refuse();
+    const dialog = (await screen.findByText("Topology changed")).closest("dialog") as HTMLElement;
+    fireEvent.click(within(dialog).getByText("Overwrite", { selector: "button" }));
+    await waitFor(() => expect(sent.topologySaves).toHaveLength(1));
+    expect(idsOf(sent.topologySaves[0])).toEqual(["n-v1"]);
+    expect(previewMarks(sent.topologySaves[0])).toEqual([]);
+  });
+
+  it("a second copy of a proposed device is not placed", async () => {
+    serve();
+    await open("plain");
+    propose();
+    const before = store().nodes;
+    const add = browserProps.current?.onAddToCanvas as (r: unknown) => boolean;
+    const device = (id: string) => ({ kind: "device", device: (deviceNode("x", id).data as { device: unknown }).device });
+    let placed = true;
+    act(() => void (placed = add(device("d-p1"))));
+    expect(placed).toBe(false);
+    expect(store().nodes).toBe(before);
+    act(() => void (placed = add(device("d-other"))));
+    expect(placed).toBe(true);
+  });
+
+  it("each open replaces the message instead of stacking another", async () => {
+    serve({ stored: STORED_WITH_PROPOSAL });
+    const first = await open("plain");
+    first.unmount();
+    await open("plain");
+    expect(leftOutToasts()).toHaveLength(2);
+    expect(toastError.mock.calls.map(([, options]) => options.id)).toEqual(["left-out-proposal", "left-out-proposal"]);
   });
 
   it("a stored canvas with nothing proposed says nothing", async () => {

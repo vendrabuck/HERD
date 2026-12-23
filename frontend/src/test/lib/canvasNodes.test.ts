@@ -10,6 +10,7 @@ import {
   isDeviceShapedNode,
   persistableDevice,
   persistableCanvasNodes,
+  holdsProposedDevice,
   splitProposalItems,
 } from "@/lib/canvasNodes";
 import { selectRoutingPanelNode } from "@/lib/l3";
@@ -315,7 +316,39 @@ describe("splitProposalItems: THE rule for a proposal's items (issue #2228)", ()
   });
 
   it.each([null, undefined, {}])("reads %j as an empty canvas", (canvas) => {
-    expect(splitProposalItems(canvas)).toEqual({ nodes: [], edges: [], leftOut: [] });
+    expect(splitProposalItems(canvas)).toEqual({ nodes: [], edges: [], leftOut: [], leftOutLines: [] });
+  });
+
+  // The stored canvas of a reservation: what it holds is booked, however it got there.
+  it("a marked device the reservation holds stays, ordinary, with the unmarked lines on it; a marked line goes and is told apart", () => {
+    const own = deviceNode("a", "d-a");
+    const { type: _type, ...untyped } = deviceNode("u", "d-u", true);
+    const element = { id: "el", type: "networkElementNode", position: { x: 0, y: 0 }, data: { element: { id: "d-held" }, isProposal: true } } as never;
+    const split = splitProposalItems(
+      {
+        nodes: [own, deviceNode("held", "d-held", true), untyped as never, deviceNode("p", "d-p", true), element],
+        edges: [
+          line("drawn", "a", "held"),
+          line("marked", "held", "u", true),
+          line("to-p", "held", "p"),
+          line("marked-p", "a", "p", true),
+        ],
+      },
+      ["d-a", "d-held", "d-u"],
+    );
+    expect(split.nodes.map((n) => [n.id, n.data.isProposal])).toEqual([["a", undefined], ["held", false], ["u", false]]);
+    expect(split.nodes[1]).toMatchObject(deviceNode("held", "d-held"));
+    expect(split.edges.map((e) => e.id)).toEqual(["drawn"]);
+    expect(split.leftOut.map((n) => n.id)).toEqual(["p", "el"]);
+    expect(split.leftOutLines.map((e) => e.id)).toEqual(["marked"]);
+  });
+
+  it("holdsProposedDevice asks only about devices, whatever the node's type", () => {
+    const { type: _type, ...untyped } = deviceNode("u", "d-u", true);
+    const element = { id: "el", type: "networkElementNode", position: { x: 0, y: 0 }, data: { element: { id: "x" }, isProposal: true } } as never;
+    expect(holdsProposedDevice({ nodes: [untyped as never] })).toBe(true);
+    expect(holdsProposedDevice({ nodes: [deviceNode("a", "d-a"), element] })).toBe(false);
+    expect(holdsProposedDevice(null)).toBe(false);
   });
 
   it("canvasDeviceIds lists each device once, in node order, and no other node", () => {
