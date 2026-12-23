@@ -216,10 +216,11 @@ describe("live edit of another user's reservation (issue #2169)", () => {
     expect(toastError).toHaveBeenCalledTimes(1);
   });
 
-  it.each<[string, Answer, boolean]>([
+  const NO_ANSWER: [string, Answer, boolean][] = [
     ["the answer is loading", () => new Promise<Response>(() => {}), false],
     ["the read failed", () => HttpResponse.json({ detail: "no" }, { status: 503 }), true],
-  ])("while %s, takes every device and shows the line", async (_, access, failed) => {
+  ];
+  it.each(NO_ANSWER)("while %s, takes every device and shows the line", async (_, access, failed) => {
     await open(access);
     await waitFor(() => {
       const line = screen.getByTestId("owner-access-notice");
