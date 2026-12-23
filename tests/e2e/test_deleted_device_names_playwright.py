@@ -63,6 +63,11 @@ def _until(read, done, what: str, *, timeout: float = 60.0):
     return value
 
 
+def _report_card(page, title: str):
+    """The report page's card with this title: the block around its heading's row."""
+    return page.get_by_role("heading", name=title, exact=True).locator("xpath=../..")
+
+
 def _seed(admin, suffix: str, user_id: str, made: list[str]) -> str:
     """The dynamic template's id; every object made is appended to `made` as its path."""
 
@@ -195,9 +200,20 @@ def test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report(
         dialog = admin.locator("dialog[open]")
         expect(dialog.get_by_role("listitem").filter(has_text=name)).to_have_count(1)
 
-        # --- The admin's report: the purpose, activity, and by-device tables ---
+        # --- The admin's report: the by-device, activity, and purpose tables ---
         admin.goto(f"{HOST_BASE_URL}/reporting")
-        expect(admin.get_by_role("cell", name=re.compile("^" + re.escape(name)))).to_have_count(3)
+        cell = re.compile("^" + re.escape(name))
+        expect(_report_card(admin, "By Device").get_by_role("cell", name=cell)).to_have_count(1)
+        activity = admin.get_by_role("table", name="Activity by device", exact=True)
+        expect(activity.get_by_role("cell", name=cell)).to_have_count(1)
+        # The purpose table draws its top 10 rows by hours until "Show all" is clicked, and
+        # an instance that lived a second sorts below ten others on a stack with a history.
+        # The cards are drawn together, so the button is there by now if it ever will be.
+        purpose_mix = _report_card(admin, "Purpose Mix - By Device")
+        show_all = purpose_mix.get_by_role("button", name=re.compile("^Show all"))
+        if show_all.count():
+            show_all.click()
+        expect(purpose_mix.get_by_role("cell", name=cell)).to_have_count(1)
         expect(admin.locator("body")).not_to_contain_text(device_id[:8])
     finally:
         if path is not None:
