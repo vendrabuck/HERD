@@ -7,6 +7,8 @@ import type { PathHop } from "@/types/connection.types";
 
 interface Props {
   deviceIds: string[];
+  /** The names the reservation kept (`Reservation.device_names`). */
+  keptNames?: Readonly<Record<string, string>>;
 }
 
 // A hop the server redacted (issue #763: a transit device outside this
@@ -119,7 +121,7 @@ export const ROUTES_TAB_HEADING = "Possible routes between these devices";
 export const ROUTES_TAB_NOTE =
   "The shortest chains of lab cables between each pair of booked devices: one route for each sequence of devices passed through, shown on the ports of the first such chain found, at most 256 routes per pair. What HERD wired for this reservation, and on which ports, is on the Wiring tab.";
 
-export function ReservationRoutesTab({ deviceIds }: Props) {
+export function ReservationRoutesTab({ deviceIds, keptNames }: Props) {
   const pairs = useMemo(() => {
     const result: DevicePair[] = [];
     for (let i = 0; i < deviceIds.length; i++) {
@@ -146,7 +148,7 @@ export function ReservationRoutesTab({ deviceIds }: Props) {
     }
     return [...ids];
   }, [routeMap, deviceIds]);
-  const names = useDeviceNames(namedIds);
+  const names = useDeviceNames(namedIds, { kept: keptNames });
 
   if (deviceIds.length < 2) {
     return <p className="text-sm text-gray-400 text-center py-8">Routes require at least 2 devices.</p>;

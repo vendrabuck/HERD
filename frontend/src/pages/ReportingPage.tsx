@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import toast from "react-hot-toast";
 import {
   downloadUtilizationCsv,
@@ -22,6 +22,9 @@ import { SkeletonRows } from "@/components/ui/Skeleton";
 import { PurposeCategoryTag } from "@/components/reservations/PurposeCategoryTag";
 import { isUnclassifiedCategory, purposeCategoryLabel } from "@/lib/purposeCategories";
 import { csvSafeCell } from "@/lib/csvSafety";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { reservationDeviceLabel, usableName, type DeviceLabel } from "@/lib/deviceLabels";
+import { resolvedDeviceLabel } from "@/lib/nameLabels";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { errorDetail } from "@/lib/errors";
@@ -47,6 +50,9 @@ function escapeCsvCell(v: string | number): string {
   }
   return s;
 }
+
+/** The label of a device row, from its id and the name the server put on it. */
+type DeviceRowLabel = (id: string, serverName: string | undefined) => DeviceLabel;
 
 type RangePreset = "7d" | "30d" | "custom";
 
@@ -112,11 +118,10 @@ export function ReportingPage() {
     const ids = new Set<string>();
     for (const b of report.data?.by_device ?? []) ids.add(b.device_id);
     for (const r of report.data?.by_device_purpose ?? []) ids.add(r.device_id);
-    // The activity section names its devices itself; inventory's name fills in
-    // only for a device the server could not name (issue #1946).
-    for (const r of report.data?.activity?.by_device ?? []) {
-      if (!r.name && r.id) ids.add(r.id);
-    }
+    // The activity section counts reservations the sections above may leave out
+    // (issue #1946), and when the server could not reach inventory its names are
+    // the kept ones, so its devices are asked too.
+    for (const r of report.data?.activity?.by_device ?? []) if (r.id) ids.add(r.id);
     return Array.from(ids);
   }, [report.data]);
   const devices = useDevicesByIds(reportDeviceIds);
@@ -129,9 +134,20 @@ export function ReportingPage() {
     return map;
   }, [devices.data]);
 
-  // Purpose classification (issue #646 phase 1) reports users/devices by id
-  // only; resolve names from the report's own by_user bucket and the device
-  // index above rather than a second fetch.
+  // A device row's name (issue #2150, OPS-REPORT-25): inventory's, else the one the
+  // server put on the row, which for a device inventory no longer has is the name
+  // its reservations kept; else words. Never any part of its id.
+  const deviceLabel: DeviceRowLabel = (id, serverName) => {
+    const device = deviceIndex.get(id);
+    const name = usableName(device?.name) ?? usableName(serverName);
+    if (name !== undefined) return { text: name, named: true };
+    if (device) return reservationDeviceLabel({ kind: "unnamed" }, true);
+    if (devices.isError) return reservationDeviceLabel({ kind: "failed" }, true);
+    return reservationDeviceLabel({ kind: devices.data ? "withheld" : "pending" }, true);
+  };
+
+  // Purpose classification (issue #646 phase 1) reports users by id; their names
+  // come from the report's own by_user bucket.
   const userNameIndex = useMemo(() => {
     const map = new Map<string, string>();
     for (const u of report.data?.by_user ?? []) {
@@ -282,7 +298,13 @@ export function ReportingPage() {
                 entityHeader="Device"
                 rows={(report.data.by_device_purpose ?? []).map((r) => ({
                   key: `${r.device_id}:${r.purpose_category}`,
-                  entityLabel: deviceIndex.get(r.device_id)?.name ?? r.device_id.slice(0, 8),
+                  entityLabel: (
+                    <NameOrWords
+                      label={deviceLabel(r.device_id, r.device_name)}
+                      kind="Device"
+                      id={r.device_id}
+                    />
+                  ),
                   category: r.purpose_category,
                   hours: r.device_hours,
                   count: r.reservations,
@@ -303,7 +325,7 @@ export function ReportingPage() {
         {report.data?.activity && (
           <ActivityReportCard
             activity={report.data.activity}
-            deviceIndex={deviceIndex}
+            deviceLabel={deviceLabel}
             canDownload={canDownload}
             onDownload={() => handleServerCsv("activity")}
           />
@@ -375,7 +397,11 @@ export function ReportingPage() {
                       <tr key={d.device_id} className="hover:bg-gray-50">
                         <td className="px-4 py-2">
                           <div className="font-medium text-gray-900">
-                            {meta?.name ?? d.device_id.slice(0, 8)}
+                            <NameOrWords
+                              label={deviceLabel(d.device_id, d.device_name)}
+                              kind="Device"
+                              id={d.device_id}
+                            />
                           </div>
                           {meta && (
                             <div className="text-xs text-gray-500">{meta.template_name}</div>
@@ -504,12 +530,12 @@ export function ReportingPage() {
  */
 function ActivityReportCard({
   activity,
-  deviceIndex,
+  deviceLabel,
   canDownload,
   onDownload,
 }: {
   activity: ActivityReportSection;
-  deviceIndex: Map<string, { name: string; template_name: string }>;
+  deviceLabel: DeviceRowLabel;
   canDownload: boolean;
   onDownload: () => void;
 }) {
@@ -547,9 +573,15 @@ function ActivityReportCard({
                   {t.rows.map((row) => (
                     <tr key={row.id ?? "ungrouped"} className="hover:bg-gray-50">
                       <td className="px-4 py-2 font-medium text-gray-900">
-                        {row.name ||
-                          (t.isDevice && row.id ? deviceIndex.get(row.id)?.name : undefined) ||
-                          (row.id ? row.id.slice(0, 8) : "-")}
+                        {t.isDevice && row.id ? (
+                          <NameOrWords
+                            label={deviceLabel(row.id, row.name)}
+                            kind="Device"
+                            id={row.id}
+                          />
+                        ) : (
+                          row.name || (row.id ? row.id.slice(0, 8) : "-")
+                        )}
                       </td>
                       <td className="px-4 py-2 text-right tabular-nums">{row.active_device_hours}</td>
                       <td className="px-4 py-2 text-right tabular-nums">{row.reserved_device_hours}</td>
@@ -650,7 +682,11 @@ function FleetUtilizationCard({
                 {rows.map((d) => (
                   <tr key={d.device_id} className="hover:bg-gray-50">
                     <td className="px-4 py-2 font-medium text-gray-900">
-                      {d.name || d.device_id.slice(0, 8)}
+                      <NameOrWords
+                        label={resolvedDeviceLabel(d.name)}
+                        kind="Device"
+                        id={d.device_id}
+                      />
                     </td>
                     <td className="px-4 py-2 text-xs text-gray-500">{d.status}</td>
                     <td className="px-4 py-2 text-right">
@@ -1081,7 +1117,7 @@ function PurposeBarLegend({ showSuggested }: { showSuggested: boolean }) {
 
 interface PurposeMixRow {
   key: string;
-  entityLabel: string;
+  entityLabel: ReactNode;
   category: string;
   hours: number;
   count: number;

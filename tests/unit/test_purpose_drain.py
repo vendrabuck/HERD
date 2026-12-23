@@ -559,6 +559,45 @@ def test_every_page_of_the_list_is_read():
     assert stack.lists() == 4
 
 
+def _listing(answer) -> tuple[pd.Api, list[int]]:
+    """An `Api` whose reservation list is `answer(skip)`, and the skips it was asked."""
+    skips: list[int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        skips.append(int(request.url.params["skip"]))
+        assert len(skips) <= pd.MAX_PAGES, "the walk passed its page bound"
+        return httpx.Response(200, json=answer(skips[-1]))
+
+    client = httpx.Client(transport=httpx.MockTransport(handle), base_url="https://stack/api")
+    return pd.Api(client), skips
+
+
+FIRST_PAGE = [{"id": f"r{i}"} for i in range(pd.PAGE_SIZE)]
+
+
+@pytest.mark.parametrize("total", [True, False, -1, None, "500", 500.0, "absent"])
+def test_a_list_page_without_a_usable_total_fails_the_step(total):
+    """Issue #2021: `true` or a negative `total` on a full page used to end the walk, so
+    rows on later pages were never drained and the step reported a finished drain."""
+    body = {"items": FIRST_PAGE, "total": total}
+    if total == "absent":
+        del body["total"]
+    api, skips = _listing(lambda skip: body)
+    with pytest.raises(pd.StepFailed, match="^the reservation list answered no usable total$"):
+        pd.list_reservations(api, ["COMPLETED"])
+    assert skips == [0]
+
+
+def test_a_stack_that_repeats_its_first_page_fails_the_step():
+    """Repeats are dropped (a reservation that ends during the walk repeats a row) and
+    never counted, so a stack that ignores `skip` fails at the page bound instead of
+    ending with later pages unread."""
+    api, skips = _listing(lambda skip: {"items": FIRST_PAGE, "total": 2 * pd.PAGE_SIZE})
+    with pytest.raises(pd.StepFailed, match="did not end within 200 pages"):
+        pd.list_reservations(api, ["COMPLETED"])
+    assert len(skips) == pd.MAX_PAGES
+
+
 def test_a_row_listed_twice_is_classified_once():
     stack = FakeStack()
     rid = stack.add(1, "COMPLETED")

@@ -1567,9 +1567,16 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   page size (500) until every wanted user group is named or the list ends, so a user
   group on any page gets its name; only a user group auth no longer lists has a null
   name. A failure on any page answers the 503 of INV-GRP-11. The list ends at a page
-  shorter than 500, or once the groups read reach auth's `total` when that is a
+  shorter than 500, or once the distinct groups read reach auth's `total` when that is a
   non-negative JSON integer (not a boolean); any other `total` is ignored, so a
-  boolean or a negative number never ends the walk early (issue #1977). It asks for at
+  boolean or a negative number never ends the walk early (issue #1977). A group id the
+  walk has already read makes the page an unusable body (INV-GRP-11's 503, reason
+  `list_repeated`; issue #2021), so an auth that ignores `skip` and answers its first
+  page again never leaves a group of a later page unnamed. By decision a repeat fails
+  here rather than being dropped: auth lists oldest first (`created_at`, then `id`), so a
+  group whose create starts during the walk lands after the groups read and repeats
+  none; the one honest repeat left, a group whose create began before, and committed
+  after, creates already listed, costs that request its 503. It asks for at
   most 200 pages (100,000 groups; `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th
   page leaves a wanted user group unnamed, is full, and does not bring the groups read
   to such a `total`, it answers 503 `auth service group list did not end within 200
@@ -1584,7 +1591,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   `auth service did not answer the group list within 20 seconds when fetching group
   names`, never the names read so far. \
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_names`, `_walk_group_names`, `AUTH_GROUP_PAGE_SIZE`, `GROUP_NAME_WALK_DEADLINE_SECONDS`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_names_pages_until_every_wanted_id_is_named`, `test_fetch_user_group_names_stops_once_every_wanted_id_is_named`, `test_fetch_user_group_names_unknown_id_stops_at_end_of_list_with_no_name`, `test_fetch_user_group_names_second_page_failure_is_503`, `test_fetch_user_group_names_reads_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_stops_on_an_integer_total_it_has_reached`, `test_device_groups_route_names_a_late_group_past_a_total_that_is_not_a_count`, `test_fetch_user_group_names_list_not_ended_within_the_bound_is_503`, `test_fetch_user_group_names_list_that_ends_within_the_bound_is_answered`, `test_device_groups_route_answers_503_when_auth_group_list_never_ends`, `test_fetch_user_group_names_takes_its_bound_from_the_shared_constant`, `test_the_group_name_walk_deadline_is_twenty_seconds`, `test_fetch_user_group_names_slow_walk_stops_at_the_deadline_with_503`, `test_fetch_user_group_names_walk_under_the_deadline_is_unchanged`, `test_device_groups_route_answers_503_when_auth_group_walk_passes_the_deadline`, `test_an_auth_that_repeats_its_first_page_is_503_never_an_unnamed_group`, `test_one_group_repeated_on_the_last_page_is_503`, `test_an_honest_two_page_group_list_names_a_group_on_each_page`, `test_device_groups_route_answers_503_when_auth_repeats_its_first_page`); `tests/integration/test_device_group_visibility.py` (`test_device_groups_by_device_names_a_granted_user_group_from_auth`)
 - **INV-GRP-13.** For a non-admin, a hidden device answers the same 404 as an unknown
   one (INV-VIS-6). \
   Enforced in: `services/inventory/app/routers/device_groups.py` (`get_device_groups_for_device_endpoint`) \
