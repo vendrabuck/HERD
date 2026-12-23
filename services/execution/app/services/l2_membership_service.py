@@ -117,6 +117,22 @@ JOIN_MOVED_PENDING_REMOVAL = (
     "the port joins on another VLAN allocation; pending removal from this one"
 )
 
+# Issue #2176: a row that owes the removal of a join that landed on its own number, or may
+# have, of a port the reservation is joined on through another allocation: a retry's add
+# that landed after its row was parked (`record_l2_membership_active`), and a pending join
+# settled beside an ACTIVE row of its port (`settle_pending_join_beside_an_active_row`, or
+# the save that drops the port). Judged by its own number alone, as a row of a landed add
+# is (`_own_number_pending_removal`), and driven by the terminal teardown too. Outside the
+# non-retryable prefixes. A removal that fails with a pinned non-retryable reason is
+# recorded as that reason followed by "; " and this one (`_landed_join_failure`), so the
+# row keeps both: no tick selects it, and every rule of this reason still applies to it.
+# `owes_a_landed_join` and `_owes_landed_join` recognise either form.
+LANDED_JOIN_PENDING_REMOVAL = (
+    "the port's join on this VLAN allocation landed or may have landed; "
+    "pending removal from its number"
+)
+PINNED_LANDED_JOIN_ENDING = f"; {LANDED_JOIN_PENDING_REMOVAL}"
+
 
 # Issue #2009, the route_service.KEY_PIN_ORDER shape for L2: the one order the live rows
 # of one port (reservation, switch, port) are ranked in wherever a reader or a key-based
@@ -258,22 +274,31 @@ async def _pending_join_elsewhere(
     return result.scalar_one_or_none()
 
 
-async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: uuid.UUID) -> bool:
-    """Park the pending join `_pending_join_elsewhere` found as an owed removal, in the
-    caller's transaction (no commit); True when the row was still that pending join.
+async def _park_moved_join(
+    db: AsyncSession,
+    row_id: uuid.UUID,
+    allocation_id: uuid.UUID,
+    *,
+    reason: str = JOIN_MOVED_PENDING_REMOVAL,
+) -> bool:
+    """Park a pending join as an owed removal, in the caller's transaction (no commit);
+    True when the row was still that pending join: the one `_pending_join_elsewhere` found,
+    or one beside an ACTIVE row of its port (`settle_pending_join_beside_an_active_row`,
+    whose allocation may be RELEASED).
 
     One compare-and-swap UPDATE: FAILED intended RELEASED on the allocation it names,
-    attempts 0 (the release direction has not failed yet), JOIN_MOVED_PENDING_REMOVAL in
-    place of any reason (a pinned one was a join's failure, not a removal's), its claim
-    cleared as every park of a build row clears it (WIRE-CLAIM-2). The caller commits it
-    with the insert of the join's own row, so no commit holds one without the other.
+    attempts 0 (the release direction has not failed yet), `reason` in place of any reason
+    (a pinned one was a join's failure, not a removal's), its claim cleared as every park of
+    a build row clears it (WIRE-CLAIM-2). A writer of a join commits it with the insert of
+    the join's own row, so no commit holds one without the other.
 
     The retry drives the removal, so after a join that landed; by decision the save does not
     drive it before the join, and relies on the driver contract for that order
     (docs/DRIVERS.md, "A removal touches only the VLAN it names", issue #2202). A retry's
     add that was in flight on this allocation when the claim was cleared, and that then
-    succeeds, flips the row ACTIVE here again (the FAILED flip compares no direction,
-    #1481)."""
+    succeeds, leaves the row owing the removal its landed add needs, under
+    LANDED_JOIN_PENDING_REMOVAL (`record_l2_membership_active` compares the direction of
+    the retry's own row)."""
     result = await db.execute(
         update(L2PortAssignment)
         .where(
@@ -285,7 +310,7 @@ async def _park_moved_join(db: AsyncSession, row_id: uuid.UUID, allocation_id: u
         .values(
             intended="RELEASED",
             attempts=0,
-            last_error=JOIN_MOVED_PENDING_REMOVAL,
+            last_error=reason,
             claimed_until=None,
         )
         .execution_options(synchronize_session=False)
@@ -312,21 +337,55 @@ def _log_moved_join_parked(row: L2PortAssignment, parked_on: uuid.UUID) -> None:
     )
 
 
-# The reasons of a row parked for an add known to have landed on its own number.
+# The reasons of a row parked for an add known to have landed on its own number, after it
+# could no longer be recorded ACTIVE. No build failure is written over such a row.
 _LANDED_ADD_REASONS = (FROZEN_JOIN_PENDING_REMOVAL, JOIN_UNDO_PENDING_REMOVAL)
+
+# LANDED_JOIN_PENDING_REMOVAL is not one of them: on a live reservation a failed re-add on
+# the row's allocation is still recorded over it, as over an ordinary owed row, and the port
+# then has a pending join there, which the retry drives.
 
 
 def _landed_add_pending_removal(model=L2PortAssignment):
     """SQL: a release-direction row parked for an add known to have landed on the row's
     own number, after it could no longer be recorded ACTIVE: a join recorded on a
     frozen reservation (FROZEN_JOIN_PENDING_REMOVAL) or a lost join whose undo did not
-    succeed (JOIN_UNDO_PENDING_REMOVAL). supersede_l2_release_if_reclaimed judges such a
-    row by its own number only (issue #1413)."""
-    return (
-        (model.status == "FAILED")
-        & (model.intended == "RELEASED")
-        & func.coalesce(model.last_error, "").in_(_LANDED_ADD_REASONS)
-    )
+    succeed (JOIN_UNDO_PENDING_REMOVAL). The frozen park leaves such a row as it is
+    (issue #1413)."""
+    return _owes_removal(model) & func.coalesce(model.last_error, "").in_(_LANDED_ADD_REASONS)
+
+
+def owes_a_landed_join(last_error: str | None) -> bool:
+    """True when an owed row's reason is LANDED_JOIN_PENDING_REMOVAL, alone or after the
+    pinned reason of a removal that failed (issue #2176)."""
+    return (last_error or "").endswith(LANDED_JOIN_PENDING_REMOVAL)
+
+
+def _owes_landed_join(model=L2PortAssignment):
+    """SQL: a release-direction row whose reason `owes_a_landed_join` recognises. The last
+    characters are compared with `substr` and `=`, never LIKE, which ignores case on SQLite
+    (wiring_due); of a reason shorter than the constant this takes at most the whole text."""
+    reason = func.coalesce(model.last_error, "")
+    ending = func.substr(reason, func.length(reason) - len(LANDED_JOIN_PENDING_REMOVAL) + 1)
+    return _owes_removal(model) & (ending == LANDED_JOIN_PENDING_REMOVAL)
+
+
+def _landed_join_failure(last_error: str) -> str:
+    """The reason a row that owes a landed join's removal carries after a removal of it
+    failed with `last_error`: LANDED_JOIN_PENDING_REMOVAL alone when the failure is
+    retryable, so the tick selects the row, and otherwise the pinned reason followed by it."""
+    from app.services.wiring_retry_service import is_retryable_failure
+
+    if is_retryable_failure(last_error):
+        return LANDED_JOIN_PENDING_REMOVAL
+    return f"{last_error}{PINNED_LANDED_JOIN_ENDING}"
+
+
+def _own_number_pending_removal(model=L2PortAssignment):
+    """SQL: a release-direction row that supersede_l2_release_if_reclaimed judges by its own
+    number only: one parked for a landed add (issue #1413), or one that owes a landed join's
+    removal (issue #2176)."""
+    return _landed_add_pending_removal(model) | _owes_landed_join(model)
 
 
 async def membership_owes_undo(
@@ -582,8 +641,9 @@ async def record_l2_membership_active(
     the one raised. GeneratorExit, KeyboardInterrupt, and SystemExit from the undo are
     not caught and write nothing. The owed write runs after the undo, not before it, so
     a process that dies inside the undo writes nothing. `row_id` and `claims` are the
-    retry channel's, used only for that failure write (the row-identity
-    compare-and-swap of WIRE-LEDGER-8); the reconcile passes neither and the write is
+    retry channel's, used for that failure write (the row-identity
+    compare-and-swap of WIRE-LEDGER-8) and, `row_id` alone, for the FAILED flip's
+    direction, below; the reconcile passes neither and the write is
     the key-based upsert. The returned row is that failure write's. The existing-ACTIVE
     short-circuit and the frozen park above take no allocation lock: neither writes an
     ACTIVE row. The frozen-holder park of issue #479 reads the other reservations'
@@ -606,6 +666,22 @@ async def record_l2_membership_active(
     moved since) is a lost round, and so is a row still FAILED that names another
     allocation at the flip than the one read. A flip that finds its row ACTIVE or RELEASED
     answers that row as it stands (WIRE-LEDGER-2).
+
+    Given a retry's `row_id`, the FAILED flip takes that row only while it is still
+    intended ACTIVE, compared in the flip's own UPDATE. The pass claimed it as a pending
+    join, so intended RELEASED means another writer parked it while the add was on the
+    wire: a save that joined the port on another allocation (`_park_moved_join`) or that
+    dropped it (`park_stale_l2_build`). The add landed, so the removal the row owes is the
+    one now needed: the row goes on owing it, under LANDED_JOIN_PENDING_REMOVAL in place of
+    the park's reason or a failed removal's (one UPDATE that matches the row only while it
+    owes a removal on this allocation; JOIN_UNDO_PENDING_REMOVAL and
+    FROZEN_JOIN_PENDING_REMOVAL are kept), so it is not settled without that removal unless
+    the port holds its number live, and one line is logged with the action
+    `l2_join_left_parked_row`. Only the direction is compared, not the claim: a success
+    whose claim was cleared or taken over is still recorded on a row that intends the join
+    (WIRE-CLAIM-8). Any other row, and every row of a save (no `row_id`), is flipped
+    whatever its direction, since joining a port again on the allocation its owed row names
+    is what makes that row the join.
 
     The FAILED flip never takes a row that owes a lost join's undo
     (JOIN_UNDO_PENDING_REMOVAL): moving it to this join's allocation would leave the old
@@ -981,6 +1057,12 @@ async def _record_l2_membership_active_once(
         reusable = None
     if reusable is not None:
         reusable_id, read_allocation = reusable.id, reusable.vlan_assignment_id
+        # A retry's own row was a pending join when the pass claimed it: intended RELEASED
+        # now, another writer parked it while the add was on the wire, and the removal it
+        # owes is what the landed add needs. Any other row, and every row of a save, is
+        # flipped in either direction: joining the port again on the allocation its owed
+        # row names is what a re-add is (one live row per key).
+        still_a_join = [L2PortAssignment.intended == "ACTIVE"] if reusable_id == row_id else []
         try:
             result = await db.execute(
                 update(L2PortAssignment)
@@ -995,6 +1077,7 @@ async def _record_l2_membership_active_once(
                     _may_serve_allocation(vlan_uuid),
                     # Nor a row moved since it was read above.
                     L2PortAssignment.vlan_assignment_id.in_((vlan_uuid, read_allocation)),
+                    *still_a_join,
                 )
                 .values(
                     status="ACTIVE",
@@ -1034,6 +1117,34 @@ async def _record_l2_membership_active_once(
                 # lost with the session rolled back, as on every other lost round.
                 await db.rollback()
                 return _ROUND_LOST
+            if still_a_join and winner is not None and winner.status == "FAILED":
+                await db.execute(
+                    update(L2PortAssignment)
+                    .where(
+                        L2PortAssignment.id == reusable_id,
+                        L2PortAssignment.vlan_assignment_id == vlan_uuid,
+                        _owes_removal(),
+                        ~_landed_add_pending_removal(),
+                    )
+                    .values(last_error=LANDED_JOIN_PENDING_REMOVAL)
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                await db.refresh(winner)
+                logger.warning(
+                    "Join of reservation %s on switch %s port %s landed on allocation %s "
+                    "after its row was parked; the row goes on owing the removal",
+                    res_uuid,
+                    switch_uuid,
+                    port,
+                    vlan_uuid,
+                    extra={
+                        "action": "l2_join_left_parked_row",
+                        "reservation_id": str(res_uuid),
+                        "vlan_assignment_id": str(vlan_uuid),
+                    },
+                )
+                return winner
             logger.info(
                 "stale reattempt writer skipped for switch %s port %s, reservation %s: "
                 "row already flipped by a concurrent writer",
@@ -1209,16 +1320,18 @@ async def _record_l2_failed_for_row(
     }
     from app.services.wiring_retry_service import is_retryable_failure
 
-    if intended == "RELEASED" and is_retryable_failure(last_error):
-        # Issue #1413: a failed removal of a row parked for a landed add keeps its
-        # reason (JOIN_UNDO_PENDING_REMOVAL or FROZEN_JOIN_PENDING_REMOVAL), so the
-        # own-number supersession rule and the owed undo's settle still apply to it.
-        # A pinned non-retryable failure is recorded instead, as on any row, so the
-        # tick stops selecting a row it cannot drive.
-        values["last_error"] = case(
-            (_landed_add_pending_removal(), L2PortAssignment.last_error),
-            else_=literal(last_error),
-        )
+    if intended == "RELEASED":
+        # Issue #2176: a row that owes a landed join's removal goes on owing it whatever the
+        # failure; a pinned one is recorded before that reason (`_landed_join_failure`).
+        kept = [(_owes_landed_join(), literal(_landed_join_failure(last_error)))]
+        if is_retryable_failure(last_error):
+            # Issue #1413: a failed removal of a row parked for a landed add keeps its
+            # reason (JOIN_UNDO_PENDING_REMOVAL, FROZEN_JOIN_PENDING_REMOVAL), so the
+            # own-number supersession rule and the owed undo's settle still apply to it.
+            # A pinned non-retryable failure is recorded instead, as on any row, so the
+            # tick stops selecting a row it cannot drive.
+            kept.append((_landed_add_pending_removal(), L2PortAssignment.last_error))
+        values["last_error"] = case(*kept, else_=literal(last_error))
     if vlan_uuid is not None:
         # A row that names an ACTIVE allocation keeps it (WIRE-LEDGER-8): a retry moves a
         # row only off the released, unknown, or nil allocation it read it on, so such a
@@ -1303,10 +1416,11 @@ async def _record_l2_failed_for_row(
 
 
 def _log_landed_add_reason_kept(row: L2PortAssignment, last_error: str) -> None:
-    """One WARNING line when a failed removal kept a landed add's reason on the row
-    (issue #1413): the row carries the fixed reason, and this line says a removal of
+    """One WARNING line when a failed removal kept a landed join's reason on the row
+    (issues #1413 and #2176), alone or after a pinned one: this line says a removal of
     its number failed. The failure's own text is not logged here."""
-    if row.last_error not in _LANDED_ADD_REASONS or row.last_error == last_error:
+    kept = row.last_error in _LANDED_ADD_REASONS or owes_a_landed_join(row.last_error)
+    if not kept or row.last_error == last_error:
         return
     logger.warning(
         "Removal of the port of reservation %s on switch %s port %s from allocation %s "
@@ -1393,7 +1507,13 @@ async def record_l2_failed(
     (NON_RETRYABLE_REASON_PREFIXES) replaces it, as on any row, so the tick stops
     selecting the row. The key path reads the row FOR UPDATE, and its two returns that
     write nothing (an ACTIVE row under a build failure, and the parked row above)
-    commit, so the lock is not held past this call.
+    commit, so the lock is not held past this call. Issue #2176: a RELEASE failure keeps
+    LANDED_JOIN_PENDING_REMOVAL whatever its own reason: a pinned one is recorded followed
+    by it (`_landed_join_failure`), so the tick stops selecting the row and the rules of
+    that reason still apply; a later retryable one leaves it alone again. A BUILD failure by
+    key on that row's own allocation is written on it, as on an ordinary owed row, so a
+    failed re-add leaves a pending join; on a frozen reservation, where the row goes on
+    owing its removal, a retryable one leaves that reason alone on the row.
 
     Issue #2009: the key path takes the key's first live row in `KEY_ROW_ORDER` (the
     ACTIVE row, then the oldest), and only that row is locked (`LIMIT 1`). Issue #2008:
@@ -1516,12 +1636,10 @@ async def record_l2_failed(
                 await db.commit()
                 return row
             # Issue #1413: judged on the row as read, before the writes below.
-            landed_add = (
-                row.status == "FAILED"
-                and row.intended == "RELEASED"
-                and row.last_error in _LANDED_ADD_REASONS
-            )
-            if landed_add and intended == "ACTIVE":
+            owed = row.status == "FAILED" and row.intended == "RELEASED"
+            landed_add = owed and row.last_error in _LANDED_ADD_REASONS
+            landed_join = owed and owes_a_landed_join(row.last_error)
+            if intended == "ACTIVE" and landed_add:
                 # Issue #1413: a build failure never moves a row off the number an add is
                 # known to have landed on (a lost join's owed removal, or a frozen join);
                 # the row is left as it is.
@@ -1537,8 +1655,10 @@ async def record_l2_failed(
             # A failed removal of such a row keeps its reason, so the own-number rules still
             # apply to it, unless the failure is a pinned non-retryable one (a deleted
             # switch, a broken driver package): that reason is recorded, so the tick stops
-            # selecting a row it cannot drive.
-            keeps_reason = landed_add and is_retryable_failure(last_error)
+            # selecting a row it cannot drive. Issue #2176: on a row that owes a landed
+            # join's removal it is recorded before that row's reason, which stays.
+            release = intended == "RELEASED"
+            keeps_reason = release and landed_add and is_retryable_failure(last_error)
             frozen_parks = build_parks and (vlan_uuid or row.vlan_assignment_id) not in (None, _NIL)
             values: dict = {
                 "status": "FAILED",
@@ -1548,11 +1668,19 @@ async def record_l2_failed(
                 "claimed_until": None,
             }
             if frozen_parks:
-                # Issue #1501: decided in this UPDATE's own statement.
-                values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
-            # Issue #1413: keeps_reason above (the build-direction case returned there).
-            if not keeps_reason:
-                values["last_error"] = last_error
+                # Issue #1501: decided in this UPDATE's own statement. Issue #2176: so is the
+                # reason of a landed join, which the row goes on owing the removal of.
+                values |= frozen_build_failure_values(
+                    L2PortAssignment,
+                    values["attempts"],
+                    last_error=last_error,
+                    frozen_last_error=LANDED_JOIN_PENDING_REMOVAL if landed_join else None,
+                )
+            # Issues #1413 and #2176: the comment on keeps_reason above.
+            if release and landed_join:
+                values["last_error"] = _landed_join_failure(last_error)
+            elif not keeps_reason:
+                values.setdefault("last_error", last_error)
             if vlan_uuid is not None:
                 values["vlan_assignment_id"] = vlan_uuid
             # Issue #2008: one UPDATE matching the row's id and the status it was read in.
@@ -1588,7 +1716,7 @@ async def record_l2_failed(
                 ).scalar_one_or_none()
             await db.commit()
             await db.refresh(row)
-            if keeps_reason:
+            if release:
                 _log_landed_add_reason_kept(row, last_error)
             return row
 
@@ -1656,8 +1784,10 @@ async def park_stale_l2_build(
     pass's build claim) is parked with that claim cleared and no hold, as before #1814.
     Those passes also drive a FAILED row another writer moved into the release
     direction before this park, and the teardown a row that owes a lost join's removal
-    (JOIN_UNDO_PENDING_REMOVAL), so with `hold` such a row is held the same way, with
-    its direction, attempts, and reason kept; under another pass's live claim it is
+    (JOIN_UNDO_PENDING_REMOVAL) or a landed join's (LANDED_JOIN_PENDING_REMOVAL), so with
+    `hold` such a row is held the same way, with its direction, attempts, and reason kept,
+    but for the attempts of a row that owes a landed join's removal, which start at 0 as
+    those of a pending join parked here do; under another pass's live claim it is
     left as it is and None is answered (issue #1823), since that pass is driving the
     same removal. A row no longer FAILED is answered as it is after a commit that
     releases its lock (every caller): the reconcile removes an ACTIVE one (a retry
@@ -1691,6 +1821,8 @@ async def park_stale_l2_build(
             return None
         if stamp is not None:
             row.claimed_until = stamp
+            if owes_a_landed_join(row.last_error):
+                row.attempts = 0
             await db.commit()
             hold.record(L2PortAssignment, row.id, stamp, key)
         return row
@@ -1718,10 +1850,13 @@ async def is_membership_active(
     switch_device_id: uuid.UUID | str,
     port: str,
 ) -> bool:
-    """True when this reservation already holds an ACTIVE membership for the port.
+    """True when this reservation already holds an ACTIVE membership for the port, on any
+    allocation.
 
     The idempotency gate for a join: a build whose (switch, port) is already ACTIVE for
-    this reservation is a convergent no-op, not a driver call. Mirrors is_pair_active.
+    this reservation is a convergent no-op, not a driver call. Mirrors is_pair_active. The
+    apply settles a retried row it gates out this way while the port's ACTIVE row is on
+    another allocation (`settle_pending_join_beside_an_active_row`, issue #2176).
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -1734,6 +1869,123 @@ async def is_membership_active(
         )
     )
     return result.first() is not None
+
+
+def _is_pending_join_beside_an_active_row():
+    """SQL: the row is a pending join (FAILED intended ACTIVE) of a port that this
+    reservation is ACTIVE on through another allocation, so no pass drives its add (the
+    join gate, `is_membership_active`). An ACTIVE row on the pending join's own allocation
+    is the row itself, joined since it was read (one live row per key, WIRE-LEDGER-3)."""
+    from sqlalchemy.orm import aliased
+
+    active = aliased(L2PortAssignment)
+    return (
+        (L2PortAssignment.status == "FAILED")
+        & (L2PortAssignment.intended == "ACTIVE")
+        & (
+            select(active.id)
+            .where(
+                active.reservation_id == L2PortAssignment.reservation_id,
+                active.switch_device_id == L2PortAssignment.switch_device_id,
+                active.port == L2PortAssignment.port,
+                active.vlan_assignment_id != L2PortAssignment.vlan_assignment_id,
+                active.status == "ACTIVE",
+            )
+            .correlate(L2PortAssignment)
+            .exists()
+        )
+    )
+
+
+async def pending_joins_beside_an_active_row(
+    db: AsyncSession,
+    *,
+    reservation_id: uuid.UUID | str | None = None,
+    row_ids: list[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """The pending joins no pass will drive because their port is ACTIVE on another
+    allocation of the reservation (issue #2176), oldest first: those of one reservation (a
+    save), or those among the rows a retry pass loaded."""
+    stmt = select(L2PortAssignment.id).where(_is_pending_join_beside_an_active_row())
+    if reservation_id is not None:
+        stmt = stmt.where(L2PortAssignment.reservation_id == _as_uuid(reservation_id))
+    if row_ids is not None:
+        stmt = stmt.where(L2PortAssignment.id.in_(row_ids))
+    result = await db.execute(
+        stmt.order_by(L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def settle_pending_join_beside_an_active_row(
+    db: AsyncSession, row_id: uuid.UUID
+) -> uuid.UUID | None:
+    """Settle a pending join whose port is ACTIVE on another allocation of the reservation
+    (issue #2176, WIRE-L2-8), instead of leaving it for a drive that never comes. The
+    caller holds the row's lock in `db` (`wiring_claim.write_guard`, which refuses a row
+    another pass holds a live claim on). No driver call.
+
+    The row is judged as it stands under that lock; one that is no longer such a pending
+    join (joined, parked, or released since the caller read it, or whose port's ACTIVE row
+    has left) is left as it is. Otherwise, in this order:
+
+    - its allocation is the nil placeholder or no longer exists: there is no number to
+      remove, and the row is released;
+    - an ACTIVE membership on the port, of any reservation, holds its number
+      (`settle_removal_if_number_held`, the port's own ACTIVE row on another allocation of
+      the same number most often): the row is released with no removal;
+    - else its add may have landed on its number (a call that timed out, WIRE-CLAIM-9), so
+      it is parked as an owed removal on its own allocation (`_park_moved_join`), under
+      LANDED_JOIN_PENDING_REMOVAL, which keeps that allocation until the release-direction
+      retry or the terminal teardown has driven the removal.
+
+    Answers the allocation the row was released from by the second case, which the caller's
+    pass then checks for release (WIRE-VLAN-4), and None in every other case."""
+    from app.models.vlan_assignment import VlanAssignment
+
+    row = (
+        await db.execute(
+            select(L2PortAssignment)
+            .where(L2PortAssignment.id == row_id, _is_pending_join_beside_an_active_row())
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return None
+    allocation_id = row.vlan_assignment_id
+    number = (
+        await db.execute(select(VlanAssignment.vlan_id).where(VlanAssignment.id == allocation_id))
+    ).scalar_one_or_none()
+    if number is None:
+        await release_l2_membership(
+            db,
+            row.reservation_id,
+            row.switch_device_id,
+            row.port,
+            expected_vlan_assignment_id=allocation_id,
+            removal_driven=False,
+            row_id=row_id,
+        )
+        return None
+    if await settle_removal_if_number_held(db, row, number):
+        return allocation_id
+    if await _park_moved_join(db, row_id, allocation_id, reason=LANDED_JOIN_PENDING_REMOVAL):
+        await db.commit()
+        logger.warning(
+            "Port %s of reservation %s on switch %s is ACTIVE on another allocation; its "
+            "pending join on allocation %s is parked FAILED intended RELEASED for the release "
+            "retry channel",
+            row.port,
+            row.reservation_id,
+            row.switch_device_id,
+            allocation_id,
+            extra={
+                "action": "l2_moved_join_parked",
+                "reservation_id": str(row.reservation_id),
+                "vlan_assignment_id": str(allocation_id),
+            },
+        )
+    return None
 
 
 async def membership_needs_remove(
@@ -1819,13 +2071,16 @@ async def supersede_l2_release_if_reclaimed(
       does not settle it, and the removal is driven.
     - A row parked for an add known to have landed on the row's own number, after the
       add could no longer be recorded ACTIVE (FROZEN_JOIN_PENDING_REMOVAL, issue #461,
-      and JOIN_UNDO_PENDING_REMOVAL, issue #1413): only an ACTIVE membership on that
+      and JOIN_UNDO_PENDING_REMOVAL, issue #1413), and a row that owes the removal of a
+      join that landed or may have, of a port joined on another allocation
+      (LANDED_JOIN_PENDING_REMOVAL, issue #2176): only an ACTIVE membership on that
       (switch, port), of any reservation, on an ACTIVE allocation holding the row's own
       number (port_holds_number_live) supersedes it. A holder in another number does
       not, and the removal of the row's number is driven; on a one-access-VLAN device
       whose driver ignores the contract that removal may strip the holder. The two
       failure writers keep these reasons on a failed removal, so the rule holds across
-      retries.
+      retries; after a pinned non-retryable failure it holds for LANDED_JOIN_PENDING_REMOVAL
+      alone, which stays behind that failure's own reason (`_landed_join_failure`).
 
     Which rule applies, and the row's number, are read from the row as it stands in
     `db` (the caller's write_guard holds its lock), not from `row`. A row of the second
@@ -1841,7 +2096,7 @@ async def supersede_l2_release_if_reclaimed(
     own_number = (
         await db.execute(
             select(L2PortAssignment.vlan_assignment_id).where(
-                L2PortAssignment.id == row.id, _landed_add_pending_removal()
+                L2PortAssignment.id == row.id, _own_number_pending_removal()
             )
         )
     ).first()
@@ -1915,7 +2170,8 @@ async def settle_removal_if_number_held(
     Two callers, each holding the row's lock in `db` when it calls this. The terminal
     teardown (`_teardown_ledger_rows`) calls it inside the `write_guard` that locks the
     row, before the row's park, for each row it would park and remove: a row that owes
-    a lost join's removal (JOIN_UNDO_PENDING_REMOVAL) and a FAILED intended-ACTIVE row
+    a lost join's removal (JOIN_UNDO_PENDING_REMOVAL) or a landed join's
+    (LANDED_JOIN_PENDING_REMOVAL), and a FAILED intended-ACTIVE row
     with a resolvable allocation. The wiring_changed reconcile calls it through
     `park_stale_l2_build_unless_number_held`, at the stale row's own step in the apply,
     for a row it locked that is FAILED and under no live claim. `row` is the copy the
@@ -1993,12 +2249,13 @@ async def park_stale_l2_build_unless_number_held(
       exactly as when no membership holds the number, but no removal is driven. The
       release-direction retry later settles the parked row by WIRE-LEDGER-16 (another
       reservation's ACTIVE row on the port: released with no driver call). The build
-      in flight finds its failure write refused (the claim it wrote is gone). When
-      it records its success before the reservation-wide check that ends the reconcile,
-      or that check keeps the allocation it used (an ACTIVE member on it, or another
-      pending join of the reservation), its flip lands and records the row ACTIVE (the
-      #1481 limit); otherwise the flip loses to that check's release and its add is
-      undone, its live-holder check first. A row already
+      in flight finds its failure write refused (the claim it wrote is gone). Its
+      success finds the allocation it used released by the reservation-wide check that
+      ends the reconcile, and its add is undone, its live-holder check first; or it comes
+      before that check, or the check kept that allocation, and then the parked row is not
+      flipped (`record_l2_membership_active`). An add on the row's own allocation leaves
+      the row owing its removal; one on an allocation the retry resolved afresh records a
+      row of its own there, ACTIVE with its intent gone (the #1481 limit). A row already
       intended RELEASED (a release retry's claim) is left as it is, nothing written.
 
     Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`
@@ -2047,13 +2304,17 @@ async def active_memberships_for_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
 ) -> list[L2PortAssignment]:
-    """Return this reservation's ACTIVE membership rows (the applied L2 set)."""
+    """Return this reservation's ACTIVE membership rows (the applied L2 set), oldest first
+    (`created_at`, then `id`): the order the passes that remove them drive the calls in,
+    also for a port with a row on each of two allocations (issue #2203)."""
     res_uuid = _as_uuid(reservation_id)
     result = await db.execute(
-        select(L2PortAssignment).where(
+        select(L2PortAssignment)
+        .where(
             L2PortAssignment.reservation_id == res_uuid,
             L2PortAssignment.status == "ACTIVE",
         )
+        .order_by(L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
     )
     return list(result.scalars().all())
 
