@@ -37,7 +37,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_login, pw_token
-from .editor_checks import pointer_target, wait_canvas_ready
+from .editor_checks import wait_canvas_ready
 from .editor_lab import Cleanup, Lab, StackApi, device_node
 
 pytestmark = pytest.mark.timeout(240)
@@ -87,7 +87,11 @@ def _version_row(page, number: int):
 
 
 def _move_node(page, node_id: str, dx: int, dy: int) -> None:
-    x, y = pointer_target(page.locator(f'[data-id="{node_id}"]'))
+    """Drag the node where it stands. A read-only canvas gives its nodes no pointer events,
+    so there the same gesture moves nothing; elsewhere the caller waits for its draft PUT."""
+    box = page.locator(f'[data-id="{node_id}"]').bounding_box()
+    assert box is not None, f"{node_id} is not on screen"
+    x, y = box["x"] + box["width"] / 2, box["y"] + 12
     page.mouse.move(x, y)
     page.mouse.down()
     page.mouse.move(x + dx, y + dy, steps=8)
@@ -396,7 +400,8 @@ def test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draf
     page.unroute(restore_route)
 
     # The drag moves nothing on the held canvas, so no draft is owed: none is sent once the
-    # autosave's two seconds have passed, and none by the flush on leaving.
+    # autosave's two seconds have passed, and none by the flush on leaving. On a canvas not
+    # held it would send one.
     _move_node(page, "n-draft", 80, 60)
     page.wait_for_timeout(2500)
     only_the_restore = [w for w in writes if w.endswith("/restore")]
