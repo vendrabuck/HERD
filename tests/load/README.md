@@ -29,13 +29,14 @@ make test-load
 
 `make test-load` fails on a request error, and also (issue #1305) when a row of
 `p95_budgets.json` has a p95 over its budget or recorded no requests; a row with no
-budget passes with a `p95 no budget` line. It writes locust's `--csv` files
+budget passes with a `p95 no budget` line that says how many runs it still needs. It writes locust's `--csv` files
 (`load_stats.csv` and the rest) and the verdict `load_p95_budgets.txt` to
 `HERD_LOAD_RESULTS_DIR` (default `$TMPDIR/herd-load-results`) whether it passes or
 fails; the nightly uploads them as the `nightly-load-stats` artifact on every run.
 `p95_budgets.py` derives the table from every green main nightly that carries the
 artifact (a budget is 1.5 times the row's worst green p95, never under 250 ms,
-rounded up to the step to which locust records a time of that size); how, why, and how
+rounded up to the step to which locust records a time of that size, for a row that five
+stored runs recorded with at least 21 requests each); how, why, and how
 to refresh the data is in docs/LOAD_TESTING.md, "p95 latency budgets".
 
 ### Custom parameters
@@ -55,6 +56,7 @@ locust -f locustfile.py \
 | Class | Weight | Description |
 |-------|--------|-------------|
 | ReservationUser | 3 | Create, list, calendar query, availability of every listed device over a week (issue #1939), release reservations; one task books and releases three devices at once, so overlapping inventory status batches lock the same rows (issue #1351); one reads a reservation's activity through HERD (`/api/reservations/[id]/activity`, issue #1944) from the admin list it reads at start; one lists 500 reservations with their activity figures and one reads a year-long utilization report with its activity section (issue #1946) |
+| ReservationEditor | exactly 1 user | Books three devices, swaps one of them and moves the end time four times each (`/api/reservations/[id] [edit devices]` and `[edit end time]`, issue #2230), reading the list after each pair, and releases the booking on every way out; an edit refused because another user holds the device counts as `[edit refused]`, any other answer but 200 fails the run |
 | InventoryBrowser | 5 | List devices, get device detail, list templates, download one of the driver packages the default seed uploads (`SEEDED_DRIVER_NAMES`) |
 | ACLChecker | 2 | Single and batch permission checks |
 | LoginLimitProbe | exactly 1 user | After 15 s, floods wrong-password logins from this host until auth's per-source attempt limit answers 429; any answer but 401 or 429 fails the run |

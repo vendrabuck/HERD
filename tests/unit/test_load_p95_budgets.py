@@ -1,4 +1,4 @@
-"""The locust load test's per-endpoint p95 budgets (issues #1305 and #1739).
+"""The locust load test's per-endpoint p95 budgets (issues #1305, #1739, #2230).
 
 `tests/load/p95_budgets.py` reads locust stats, derives the budget table
 `tests/load/p95_budgets.json` from every green main nightly kept in its store, and
@@ -10,18 +10,28 @@ listener apply it when `make test-load` runs. These tests pin, without a stack:
 - the derivation rule: a budget is max(ceil(1.5 x the worst p95), 250 ms) rounded up
   to locust's recording step at that size, checked at its boundaries and for every
   worst value from 0 to 7000 ms, with the script's copy of locust's rounding compared
-  with locust's own function (in a subprocess); the request minimum;
-  a row missing from a run counting as 0 requests; any number of runs from five up,
-  and fewer refused; a slower green run raising a budget and a faster one leaving it;
+  with locust's own function (in a subprocess); the request minimum; any number of
+  runs from five up, and fewer refused; a slower green run raising a budget and a
+  faster one leaving it;
   a run that is not a green main nightly (red, cancelled, unfinished, another branch,
   another workflow) refused, never counted; the order of the runs and which of tied
   runs is the worst;
+- the rule for which runs judge a row (issue #2230), over every pattern of no, too few,
+  and enough requests in seven runs against a rule written apart from the module: a row
+  first recorded in a later run is budgeted from its fifth run on and reported with how
+  many it needs until then; a row that stops being recorded (in the newest run, in
+  several, or for a while) and one with a hole keep the budget, and a run without the
+  row fails; a run of 1 to 20 requests takes the row out; a row every run recorded gets
+  exactly what the rule before #2230 gave it, on the checked-in data too; the refresh
+  names each budget it drops, each run that missed a budgeted row, and each row that
+  waits;
 - that every budget of the checked-in table is that rule applied to the p95 values
   the table itself lists, that the table is exactly what the derivation gives from
   every run of the store (`tests/unit/fixtures/load_p95/`: the artifacts'
   `load_stats.csv` files and `runs.json`), that every stored run is green, records
-  its artifact, and still has the SHA-256 recorded at its fetch, that every stored
-  run passes the table, and that for every budgeted row a p95 of 1.5 times its worst
+  its artifact, and still has the SHA-256 recorded at its fetch, that no stored
+  run is over a budget of the table or lacks a budgeted row the table does not say it
+  lacks, and that for every budgeted row a p95 of 1.5 times its worst
   (as locust records it) passes and one recording step over the budget fails;
 - the store (what it writes it reads back byte for byte; a CSV edited after its fetch,
   a listed run without its CSV, a file the manifest does not list, or files without a
@@ -67,6 +77,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import importlib.util
+import itertools
 import json
 import os
 import shutil
@@ -156,7 +167,8 @@ def test_a_row_with_no_budget_passes_and_is_reported_on_its_own_line():
     assert not verdict.failed
     assert verdict.note_lines() == [
         "p95 no budget: POST /api/reservations/ [create several]: p95 5000 ms over 12 "
-        "requests; not in tests/load/p95_budgets.json, so not judged"
+        "requests; not judged: tests/load/p95_budgets.json holds 0 of the 5 green runs a "
+        "budget needs that recorded it with at least 21 requests, so it needs 5 more"
     ]
     assert verdict.summary().endswith("; 1 rows with no budget")
 
@@ -325,8 +337,8 @@ def _derive(per_run: list[dict[str, Row]], changes: dict[int, dict] | None = Non
     return pb.derive(pairs, "2026-12-09")
 
 
-def test_derive_budgets_rows_with_enough_requests_in_every_run_and_lists_the_rest():
-    many, few, partial = "GET /many", "GET /few", "GET /partial"
+def test_derive_budgets_rows_with_enough_requests_in_their_runs_and_lists_the_rest():
+    many, few, later, newest = "GET /many", "GET /few", "GET /later", "GET /newest"
     per_run = []
     for n in range(6):
         rows = {
@@ -334,7 +346,9 @@ def test_derive_budgets_rows_with_enough_requests_in_every_run_and_lists_the_res
             few: Row(pb.MIN_REQUESTS - 1 if n == 3 else 50, 10),
         }
         if n:
-            rows[partial] = Row(100, 10)
+            rows[later] = Row(100, 10 + n)
+        if n > 3:
+            rows[newest] = Row(100, 10)
         per_run.append(rows)
     table = _derive(per_run)
     assert table["budgets"] == {
@@ -344,12 +358,19 @@ def test_derive_budgets_rows_with_enough_requests_in_every_run_and_lists_the_res
             "worst_ms": 500,
             "worst_run": "1003",
             "budget_ms": 750,
-        }
+        },
+        later: {
+            "requests": [0, 100, 100, 100, 100, 100],
+            "p95_ms": [None, 11, 12, 13, 14, 15],
+            "worst_ms": 15,
+            "worst_run": "1005",
+            "budget_ms": 250,
+        },
     }
-    assert table["too_few_requests"] == {
-        few: {"requests": [50, 50, 50, 20, 50, 50]},
-        partial: {"requests": [0, 100, 100, 100, 100, 100]},
+    assert table["waiting_for_runs"] == {
+        newest: {"requests": [0, 0, 0, 0, 100, 100], "runs_needed": 3}
     }
+    assert table["too_few_requests"] == {few: {"requests": [50, 50, 50, 20, 50, 50]}}
     assert [run["id"] for run in table["runs"]] == [str(1000 + n) for n in range(6)]
     assert table["runs"][0] == {
         "id": "1000",
@@ -439,6 +460,227 @@ def test_the_worst_run_is_the_first_in_run_order_of_those_tied_at_the_worst():
         assert (entry["worst_ms"], entry["worst_run"]) == (90, "1001")
 
 
+# --- Which runs judge a row (issue #2230) -------------------------------------------
+
+ROW, STEADY = "PATCH /api/reservations/[id] [edit devices]", "GET /steady"
+
+
+def _rows(count: int, ms: int) -> dict[str, Row]:
+    """One run's rows: STEADY always, ROW unless `count` is 0."""
+    rows = {STEADY: Row(40, 10)}
+    if count:
+        rows[ROW] = Row(count, ms)
+    return rows
+
+
+def _place(table: dict, key: str) -> str | None:
+    """The one section of the table that holds the row, or None."""
+    found = [
+        section
+        for section in ("budgets", "waiting_for_runs", "too_few_requests")
+        if key in table[section]
+    ]
+    assert len(found) <= 1, (key, found)
+    return found[0] if found else None
+
+
+def _fails_without_the_row(table: dict) -> bool:
+    """Whether a run that recorded STEADY but not ROW fails against the table."""
+    verdict = pb.evaluate(table, {STEADY: Row(40, 10)})
+    assert verdict.over == []
+    return verdict.failed
+
+
+def test_a_row_first_recorded_in_a_later_run_is_judged_once_five_runs_recorded_it():
+    """INVARIANT 1. Fifteen runs without the row, then one more run at a time with it:
+    not in the table, waiting with the number still needed, then budgeted from the fifth
+    on, from its own runs' p95 alone."""
+    before = [_rows(0, 0)] * 15
+    for own in range(0, 8):
+        ms = [200 + 10 * n for n in range(own)]
+        table = _derive([*before, *(_rows(30, m) for m in ms)])
+        verdict = pb.evaluate(table, _rows(30, 9000))
+        if own == 0:
+            assert _place(table, ROW) is None
+        elif own < 5:
+            assert table["waiting_for_runs"][ROW] == {
+                "requests": [0] * 15 + [30] * own,
+                "runs_needed": 5 - own,
+            }
+        else:
+            assert table["budgets"][ROW] == {
+                "requests": [0] * 15 + [30] * own,
+                "p95_ms": [None] * 15 + ms,
+                "worst_ms": ms[-1],
+                "worst_run": str(1000 + 15 + own - 1),
+                "budget_ms": _reference_budget(ms[-1]),
+            }
+        assert verdict.failed is (own >= 5), own
+        if own < 5:
+            assert verdict.note_lines() == [
+                f"p95 no budget: {ROW}: p95 9000 ms over 30 requests; not judged: "
+                f"tests/load/p95_budgets.json holds {own} of the 5 green runs a budget needs "
+                f"that recorded it with at least 21 requests, so it needs {5 - own} more"
+            ]
+        else:
+            assert [entry[0] for entry in verdict.over] == [ROW]
+
+
+@pytest.mark.parametrize(
+    ("counts", "missed"),
+    [
+        ([30] * 5 + [0], ["1005"]),
+        ([30] * 5 + [0] * 4, ["1005", "1006", "1007", "1008"]),
+        ([30] * 5 + [0, 0, 30], ["1005", "1006"]),
+        ([0, 0] + [30] * 5 + [0], ["1007"]),
+        ([30, 30, 0, 30, 30, 30], ["1002"]),
+        ([0, 30, 30, 0, 0, 30, 30, 30], ["1003", "1004"]),
+        ([30, 0, 30, 0, 30, 0, 30, 0, 30, 0], ["1001", "1003", "1005", "1007", "1009"]),
+    ],
+    ids=[
+        "gone-in-the-newest-run",
+        "gone-for-several-runs",
+        "gone-then-back",
+        "added-later-then-gone",
+        "a-hole-in-the-middle",
+        "added-later-with-a-hole",
+        "every-other-run",
+    ],
+)
+def test_a_row_some_later_run_did_not_record_keeps_its_budget_and_a_run_without_it_fails(
+    counts, missed
+):
+    """INVARIANTS 2 and 3. A run without the row counts as 0 requests: it gives no p95,
+    is named, and never takes the budget away, so the next run without the row fails."""
+    table = _derive([_rows(count, 300 + n) for n, count in enumerate(counts)])
+    entry = table["budgets"][ROW]
+    assert entry["requests"] == counts
+    assert entry["p95_ms"] == [300 + n if count else None for n, count in enumerate(counts)]
+    assert entry["missed_runs"] == missed
+    assert entry["worst_ms"] == max(300 + n for n, count in enumerate(counts) if count)
+    assert _fails_without_the_row(table)
+    lines = pb.change_lines({ROW: 250, STEADY: 250}, table)
+    assert lines == [
+        f"  NOT RECORDED: {ROW}: run(s) {', '.join(missed)} did not record it after an "
+        "earlier run did; it keeps its budget, so a run without it fails"
+    ]
+
+
+def test_every_pattern_of_seven_runs_is_judged_by_the_rule():
+    """The whole space for seven runs, each with no, too few (20), or just enough (21)
+    requests of the row, against the rule written apart from the module."""
+    seen = {"budgets": 0, "waiting_for_runs": 0, "too_few_requests": 0, None: 0}
+    for counts in itertools.product((0, 20, 21), repeat=7):
+        table = _derive([_rows(count, 100 + n) for n, count in enumerate(counts)])
+        if not any(counts):
+            expected = None
+        elif 20 in counts:
+            expected = "too_few_requests"
+        elif counts.count(21) >= 5:
+            expected = "budgets"
+        else:
+            expected = "waiting_for_runs"
+        assert _place(table, ROW) == expected, counts
+        assert _fails_without_the_row(table) is (expected == "budgets"), counts
+        if expected == "waiting_for_runs":
+            assert table["waiting_for_runs"][ROW]["runs_needed"] == 5 - counts.count(21), counts
+        if expected == "budgets":
+            after_first = "".join(map(str, counts)).lstrip("0").count("0")
+            named = table["budgets"][ROW].get("missed_runs", [])
+            assert len(named) == after_first, counts
+        seen[expected] += 1
+    assert seen == {"budgets": 29, "waiting_for_runs": 98, "too_few_requests": 2059, None: 1}
+
+
+def test_a_row_recorded_with_no_requests_counts_as_not_recorded():
+    per_run = [_rows(0, 0)] + [_rows(30, 50)] * 5
+    given = [{**per_run[0], ROW: Row(0, 0)}, *per_run[1:]]
+    assert _derive(given) == _derive(per_run)
+
+
+def _rule_before_2230(runs) -> tuple[dict, dict]:
+    """The budgets and the rows without one by the rule before issue #2230, written apart
+    from the module: at least 21 requests in EVERY run, one that did not record the row
+    counting as 0."""
+    budgets, rest = {}, {}
+    for key in {key for _, rows in runs for key in rows}:
+        requests = [rows[key].requests if key in rows else 0 for _, rows in runs]
+        if min(requests) < 21:
+            rest[key] = {"requests": requests}
+            continue
+        p95 = [rows[key].p95_ms for _, rows in runs]
+        budgets[key] = {
+            "requests": requests,
+            "p95_ms": p95,
+            "worst_ms": max(p95),
+            "worst_run": runs[p95.index(max(p95))][0].id,
+            "budget_ms": _reference_budget(max(p95)),
+        }
+    return budgets, rest
+
+
+def test_a_row_every_run_recorded_keeps_exactly_the_budget_of_the_rule_before():
+    """INVARIANT 4, on the checked-in data: every budget of the rule before #2230 is in
+    the table unchanged, and a row that is budgeted now and was not is one some run did
+    not record."""
+    stored = [(run, rows) for run, rows, _ in pb.read_store(FIXTURES)]
+    before, rest = _rule_before_2230(stored)
+    table = json.loads(TABLE_PATH.read_text())
+    assert before
+    assert {key: table["budgets"].get(key) for key in before} == before
+    for key in set(table["budgets"]) - set(before):
+        assert 0 in rest[key]["requests"], key
+    assert {key: entry for key, entry in rest.items() if 0 not in entry["requests"]} == {
+        key: entry for key, entry in table["too_few_requests"].items() if 0 not in entry["requests"]
+    }
+
+
+def test_a_row_named_as_not_in_the_data_is_reported_as_needing_every_run():
+    """INVARIANT 6. No stored run recorded a row of NOT_IN_THE_DATA (the reservation
+    edits, availability, the activity reads, the yearly report, the names reads), so each
+    passes at any p95 and says it needs five runs."""
+    table = pb.load_table(TABLE_PATH)
+    recorded = {key for _, rows, _ in pb.read_store(FIXTURES) for key in rows}
+    assert not recorded & set(pb.NOT_IN_THE_DATA)
+    rows = {key: Row(50, 60_000) for key in pb.NOT_IN_THE_DATA}
+    verdict = pb.evaluate(table, rows)
+    assert verdict.over == []
+    assert [line.endswith(", so it needs 5 more") for line in verdict.note_lines()] == [True] * len(
+        rows
+    )
+
+
+def test_the_refresh_names_a_budget_it_drops_and_a_row_that_waits(tmp_path, capsys):
+    """KEY is budgeted from five runs, then two later runs record it too rarely: the
+    refresh says it lost its budget, how many runs took it, and the first of them."""
+    new = "GET /api/brand/new"
+
+    def text(count, **more):
+        rows = {STEADY: Row(40, 10), KEY: Row(count, 300), **more}
+        return _csv(rows)
+
+    first = FakeGh([_record(n) for n in range(5)], {str(1000 + n): text(30) for n in range(5)})
+    code, out, _ = _refresh(tmp_path, first)
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert set(json.loads(out.read_text())["budgets"]) == {STEADY, KEY}
+    assert "LOST" not in printed and "more runs needed" not in printed
+    live = {
+        "1005": text(30, **{new: Row(40, 9)}),
+        "1006": text(20, **{new: Row(40, 9)}),
+        "1007": text(7, **{new: Row(40, 9)}),
+    }
+    code, out, _ = _refresh(tmp_path, FakeGh([_record(n) for n in range(5, 8)], live))
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert set(json.loads(out.read_text())["budgets"]) == {STEADY}
+    assert (
+        f"  LOST ITS BUDGET of 450 ms: {KEY}: 2 of 8 runs recorded fewer than 21 requests of "
+        "it, the first run 1006 with 20\n"
+    ) in printed
+    assert f"  {new}: no budget yet, 2 more runs needed\n" in printed
+
+
 def test_every_budget_of_the_checked_in_table_is_the_rule_applied_to_its_own_data():
     table = json.loads(TABLE_PATH.read_text())
     ids = [run["id"] for run in table["runs"]]
@@ -447,16 +689,23 @@ def test_every_budget_of_the_checked_in_table_is_the_rule_applied_to_its_own_dat
     assert table["budgets"]
     for key, entry in table["budgets"].items():
         assert len(entry["p95_ms"]) == len(entry["requests"]) == len(ids), key
-        assert min(entry["requests"]) >= table["min_requests"], key
-        worst = max(entry["p95_ms"])
+        own = [count for count in entry["requests"] if count]
+        assert len(own) >= table["min_runs"] and min(own) >= table["min_requests"], key
+        assert [ms is None for ms in entry["p95_ms"]] == [not n for n in entry["requests"]], key
+        worst = max(ms for ms in entry["p95_ms"] if ms is not None)
         assert entry["worst_ms"] == worst, key
         assert entry["worst_run"] == ids[entry["p95_ms"].index(worst)], key
         assert entry["budget_ms"] >= 1.5 * worst, key
         assert entry["budget_ms"] == _reference_budget(worst), key
     for key, entry in table["too_few_requests"].items():
         assert len(entry["requests"]) == len(ids), key
-        assert min(entry["requests"]) < table["min_requests"], key
-    assert not set(table["budgets"]) & set(table["too_few_requests"])
+        assert 0 < min(n for n in entry["requests"] if n) < table["min_requests"], key
+    for key, entry in table["waiting_for_runs"].items():
+        own = [count for count in entry["requests"] if count]
+        assert len(entry["requests"]) == len(ids) and min(own) >= table["min_requests"], key
+        assert entry["runs_needed"] == table["min_runs"] - len(own) > 0, key
+    sections = [table[name] for name in ("budgets", "waiting_for_runs", "too_few_requests")]
+    assert len(set().union(*sections)) == sum(len(section) for section in sections)
 
 
 def test_the_checked_in_table_is_what_the_derivation_gives_from_every_stored_run():
@@ -517,17 +766,30 @@ def test_a_run_at_the_margin_times_the_worst_passes_every_budget_and_a_step_over
     assert (pb.recorded_ms(1185), pb.budget_ms([790])) == (1200, 1200)
 
 
-def test_the_checked_in_table_loads_and_every_stored_run_passes_it():
+def test_the_checked_in_table_loads_and_no_stored_run_is_over_a_budget_of_it():
+    """A stored run can fail the table only for a budgeted row it did not record, and
+    then the table's own list says 0 for that run."""
     table = pb.load_table(TABLE_PATH)
     assert "POST /api/auth/login" in table["budgets"]
-    for run, rows, _ in pb.read_store(FIXTURES):
+    for n, (run, rows, _) in enumerate(pb.read_store(FIXTURES)):
+        assert table["runs"][n]["id"] == run.id
         verdict = pb.evaluate(table, rows)
-        assert not verdict.failed, (run.id, verdict.failure_lines())
+        assert verdict.over == [], (run.id, verdict.failure_lines())
+        assert [key for key, _ in verdict.no_requests] == [
+            key for key, entry in sorted(table["budgets"].items()) if not entry["requests"][n]
+        ], run.id
 
 
 @pytest.mark.parametrize(
     "text",
-    ['{"budgets": {}}', '{"budgets": {"GET /x": {"budget_ms": "150"}}}', "[]", "not json"],
+    [
+        '{"budgets": {}}',
+        '{"budgets": {"GET /x": {"budget_ms": "150"}}}',
+        '{"budgets": {"GET /x": {"budget_ms": 150}}, "waiting_for_runs": []}',
+        '{"budgets": {"GET /x": {"budget_ms": 150}}, "too_few_requests": []}',
+        "[]",
+        "not json",
+    ],
 )
 def test_load_table_refuses_a_table_without_whole_ms_budgets(tmp_path, text):
     path = tmp_path / "t.json"
@@ -1930,7 +2192,7 @@ def test_an_unread_request_added_to_the_real_locustfile_is_caught_and_a_stale_en
     assert source.count(old) == 1
     added = source.replace(old, f'{old}\n        self._auth_get("/api/x", name=self.ROW)')
     problems = _unread_problems(added, UNREAD_REQUESTS)
-    assert len(problems) == 1 and " in ReservationUser." in problems[0], problems
+    assert len(problems) == 1 and " in HerdUser._read_reservation_list:" in problems[0], problems
     assert _unread_problems(source, {**UNREAD_REQUESTS, "HerdUser.on_start": "x"}) == [
         "HerdUser.on_start: in UNREAD_REQUESTS but holds no unread request"
     ]
@@ -1976,8 +2238,12 @@ def _sends(rows: set[tuple[str | None, str]], key: str) -> bool:
     return (method, name) in rows or (None, name) in rows
 
 
+def _rows_of(table: dict) -> set[str]:
+    return set(table["budgets"]) | set(table["waiting_for_runs"]) | set(table["too_few_requests"])
+
+
 def _sent_but_not_in_the_data(source: str, table: dict, not_in_data) -> list[str]:
-    known = set(table["budgets"]) | set(table["too_few_requests"]) | set(not_in_data)
+    known = _rows_of(table) | set(not_in_data)
     names = {key.split(" ", 1)[1] for key in known}
     missing = []
     for method, name in sorted(_sent_rows(source), key=lambda row: (row[1], row[0] or "")):
@@ -1991,7 +2257,7 @@ def _sent_but_not_in_the_data(source: str, table: dict, not_in_data) -> list[str
 
 def _in_the_data_but_not_sent(source: str, table: dict) -> list[str]:
     rows = _sent_rows(source)
-    keys = sorted(set(table["budgets"]) | set(table["too_few_requests"]))
+    keys = sorted(_rows_of(table))
     return [key for key in keys if not _sends(rows, key)]
 
 
@@ -2018,7 +2284,7 @@ def test_every_row_of_the_data_is_one_the_locustfile_sends():
 
 def _stale_not_in_the_data(source: str, table: dict, not_in_data) -> list[str]:
     rows = _sent_rows(source)
-    data = set(table["budgets"]) | set(table["too_few_requests"])
+    data = _rows_of(table)
     stale = []
     for key, reason in sorted(not_in_data.items()):
         if not str(reason).strip():
@@ -2059,11 +2325,10 @@ def test_a_new_request_in_the_real_locustfile_fails_until_it_is_in_the_data_or_n
     assert _sent_but_not_in_the_data(added, table, pb.NOT_IN_THE_DATA) == ["GET /api/brand/new"]
     named = {**pb.NOT_IN_THE_DATA, "GET /api/brand/new": "added before any nightly ran it"}
     assert _sent_but_not_in_the_data(added, table, named) == []
-    measured = {
-        **table,
-        "too_few_requests": {**table["too_few_requests"], "GET /api/brand/new": {}},
-    }
-    assert _sent_but_not_in_the_data(added, measured, pb.NOT_IN_THE_DATA) == []
+    for section in ("budgets", "waiting_for_runs", "too_few_requests"):
+        measured = {**table, section: {**table[section], "GET /api/brand/new": {}}}
+        assert _sent_but_not_in_the_data(added, measured, pb.NOT_IN_THE_DATA) == []
+        assert _in_the_data_but_not_sent(source, measured) == ["GET /api/brand/new"]
 
 
 @pytest.mark.parametrize(
@@ -2128,10 +2393,11 @@ def test_a_row_of_the_data_the_real_locustfile_stops_sending_is_caught(old, new,
 def test_a_stale_not_in_the_data_entry_is_caught_every_way():
     source, table = LOCUSTFILE.read_text(), _real_table()
     key = next(iter(pb.NOT_IN_THE_DATA))
-    measured = {**table, "too_few_requests": {**table["too_few_requests"], key: {}}}
-    assert _stale_not_in_the_data(source, measured, pb.NOT_IN_THE_DATA) == [
-        f"{key}: in the data now, remove it from NOT_IN_THE_DATA"
-    ]
+    for section in ("budgets", "waiting_for_runs", "too_few_requests"):
+        measured = {**table, section: {**table[section], key: {}}}
+        assert _stale_not_in_the_data(source, measured, pb.NOT_IN_THE_DATA) == [
+            f"{key}: in the data now, remove it from NOT_IN_THE_DATA"
+        ]
     gone = {"DELETE /api/never/sent": "a reason"}
     assert _stale_not_in_the_data(source, table, gone) == [
         "DELETE /api/never/sent: the locustfile no longer sends it"

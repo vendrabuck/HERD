@@ -4,7 +4,7 @@ HERD's load tests drive the HTTP API with [Locust](https://locust.io/), a Python
 
 ## What the tests do
 
-The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and eleven concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase):
+The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase):
 
 ### `HerdUser` (base)
 
@@ -28,7 +28,20 @@ Exercises the reservation flow as an admin.
   - `list_a_page_of_500_with_activity` (weight 1): `GET /api/reservations/?all=true&limit=500`, whose activity figures are one ledger read for the page (issue #1946; row `/api/reservations/ [all, 500]`, unbudgeted until the data are refreshed)
   - `read_a_year_of_utilization` (weight 1): `GET /api/reservations/reports/utilization` over the last 365 days, whose activity section is one ledger read for the window (issue #1946; row `/api/reservations/reports/utilization [year]`, unbudgeted until the data are refreshed)
   - `create_and_release` (weight 1): `POST /api/reservations/` then `PUT /api/reservations/{id}/release`
+  - `create_and_release_several` (weight 1): the same with three devices (row `/api/reservations/ [create several]`)
+- A task that books finishes when locust stops the user in the middle of it (`finish_when_stopped`), so its reservation is released.
 - Think time: 1 to 3 seconds between tasks.
+
+### `ReservationEditor` (exactly one user)
+
+Edits reservations as an admin (issue #2230): without it no request of the run changed one.
+
+- `on_start`: signs in and reads 500 devices once. It books from the free, exclusive, physical ones past the first hundred, since `ReservationUser` books from the list's first page; with fewer than four of those it takes them from the whole list. It never takes a `DeviceConfigUser`'s device, whose `on_stop` cancels a reservation that holds it.
+- Task: books three devices (row `/api/reservations/ [create several]`), makes four rounds of edits with 0.4 seconds after each, and releases the booking. A round is one swap of a device for another (`PATCH /api/reservations/{id}`, row `/api/reservations/[id] [edit devices]`), one move of the end time by a minute (row `/api/reservations/[id] [edit end time]`), and one `GET /api/reservations/`, the list the page reads again after a save. Every swap does the same work: the checks, the device locks, the commit, one hold and one release in inventory, and the fork's prune.
+- An edit must answer 200 with the reservation as edited. A refusal because another user holds the device is no failure and is recorded as `/api/reservations/[id] [edit refused]`, apart from the edits, since a refusal is quicker than an edit and would pull their p95 down. The route answers it in two ways: 409 `Time conflict: devices ...` for a booking in the window, and 400 `The following devices are not available: ...` for a device that is held now (RES-PATCH-9). Any other answer, another 409 or 400 included, is a recorded failure and the run exits 1.
+- It releases the booking on every way out: after an exception, and when locust stops the user in the middle, where it ends after the round it is in. A killed locust process cannot; such a booking ends by itself, 5 to 9 minutes after its create. `tests/unit/test_load_reservation_edits.py` runs each way out on real locust objects against a stub.
+- It is one user on one loop, not a task of `ReservationUser`, so that the number of edits is about the same in every run: 52 to 57 of each kind in the one-minute runs of issue #2230, where 21 are needed ("p95 latency budgets").
+- Think time: 1 to 2 seconds.
 
 ### `InventoryBrowser` (weight 5)
 
@@ -37,9 +50,9 @@ Simulates read-heavy inventory and topology-list browsing.
 - `on_start`: logs in as admin, caches all device IDs.
 - Tasks:
   - `list_devices` (weight 5): `GET /api/inventory/devices`
-  - `get_device_detail` (weight 3): `GET /api/inventory/devices/{id}`
+  - `get_device_detail` (weight 4): `GET /api/inventory/devices/{id}`
   - `list_templates` (weight 2): `GET /api/inventory/templates`
-  - `list_topologies` (weight 2): `GET /api/cabling/topologies` (the Topologies page's default view)
+  - `list_topologies` (weight 4): `GET /api/cabling/topologies` (the Topologies page's default view)
   - `search_topologies` (weight 1): `GET /api/cabling/topologies` with a random `search`, `owner`, `sort_by`, and `sort_dir` (issue #958)
 - Think time: 1 to 2 seconds.
 
@@ -49,7 +62,7 @@ Hits the permission-check endpoints as a non-admin user.
 
 - `on_start`: logs in with `SEED_USER_EMAIL` / `SEED_USER_PASSWORD`, pulls its own user id from `/api/auth/me`, then caches the first four device ids.
 - Tasks:
-  - `batch_check` (weight 3): `POST /api/acl/check/batch` for all cached devices
+  - `batch_check` (weight 7): `POST /api/acl/check/batch` for all cached devices
   - `read_device_names` (weight 2): `POST /api/inventory/devices/batch` for all cached devices, the one batch read a regular user's reservation screen sends for the names its device list lacks (issue #2141; row `/api/inventory/devices/batch [names a page lacks]`, unbudgeted until the data are refreshed)
   - `read_device_cables` (weight 2): `GET /api/cabling/connections?device_id=` for one cached device, what the device page, an expanded Inventory row, and a reservation's Inventory tab each send once: cabling resolves the regular user's visibility and reads the names at the cables' ends from inventory in one batch (issue #2154, TOPO-CONN-15; row `/api/cabling/connections [one device's cables]`, unbudgeted until the data are refreshed)
   - `single_check` (weight 2): `POST /api/acl/check` for one device
@@ -170,7 +183,7 @@ Shows a large-JSON route (OPS-VALID-10, issue #1484) taking a body over the defa
 
 ### Class weighting
 
-Locust picks which class to spawn using the `weight` attribute. With the defaults (`ReservationUser` 3, `InventoryBrowser` 5, `BulkExporter` 1, `RoutedTopologyValidator` 1, `NotificationUser` 2, `ACLChecker` 2, `BulkConnectionAdmin` 1, `DeviceConfigUser` 1; total 16), out of every 16 virtual users you get roughly 3 reservation users, 5 inventory browsers, 1 bulk exporter, 1 routed-topology validator, 2 notification users, 2 ACL checkers, 1 bulk-connection admin, and 1 device-config user. `LoginLimitProbe`, `OversizedBodySender`, and `LargeCanvasSaver` have no weight: each is always exactly one user. Increase `-u` to scale the eight weighted classes proportionally.
+Locust picks which class to spawn using the `weight` attribute. With the defaults (`ReservationUser` 3, `InventoryBrowser` 5, `BulkExporter` 1, `RoutedTopologyValidator` 1, `NotificationUser` 2, `ACLChecker` 2, `BulkConnectionAdmin` 1, `DeviceConfigUser` 1; total 16), out of every 16 virtual users you get roughly 3 reservation users, 5 inventory browsers, 1 bulk exporter, 1 routed-topology validator, 2 notification users, 2 ACL checkers, 1 bulk-connection admin, and 1 device-config user. `LoginLimitProbe`, `OversizedBodySender`, `LargeCanvasSaver`, and `ReservationEditor` have no weight: each is always exactly one user, so the default 20 users are those four and one round of the 16. Increase `-u` to scale the eight weighted classes proportionally.
 
 ## Prerequisites
 
@@ -257,8 +270,9 @@ percentile table prints and its CSV holds:
 - a budgeted row that recorded no requests fails the run with `p95 budget row
   recorded no requests: <row>`, so a renamed or dropped task cannot pass unnoticed;
 - a row the table does not know (a new task, such as one another pull request adds,
-  or a renamed request) passes, and is logged as `p95 no budget: <row>: p95 <N> ms
-  over <n> requests`; it is judged once the table is derived again with it in;
+  or a renamed request), or lists under `waiting_for_runs`, passes, and is logged as
+  `p95 no budget: <row>: p95 <N> ms over <n> requests; not judged: ...`, which says how
+  many of the five green runs it needs the table holds and how many are missing;
 - a row the table lists under `too_few_requests` passes and is only counted.
 
 The listener logs one summary line, `p95 budgets: <n> budgeted, <n> within, <n> over,
@@ -290,21 +304,52 @@ lets anyone compare while the artifact is live; `csv_sha256` is checked every ti
 the store is read, so a stored CSV edited after the fetch fails the unit tests.
 Neither proves that the fetch read the right file. The table lists every run it was
 derived from, with the time it was created and its commit, and every budgeted row's
-p95 in each run. For each row any stored run recorded:
+p95 in each run.
 
-- budget = max(ceil(1.5 x the worst of its p95 values), 250 ms), rounded up to a
-  whole ms and then up to the recording step locust uses at that size (below), when
-  the row has at least 21 requests in every run;
-- a row with fewer requests in any run, a run that did not record it counting as 0,
-  is not budgeted (`too_few_requests`). Locust's p95 of 20 requests or fewer is the
-  slowest single request (its percentile walks down from the top and stops at the
-  first request), so for such a row the "p95" is one request's time, not a
-  percentile. From 21 to 40 requests it is the second slowest, which is where four of
-  the eight budgeted rows sit in most runs, so the 21-request minimum is a floor on what the number means,
-  not a promise that it is a stable percentile.
+A row is judged from its own runs (the owner's decision of 2026-12-23, issue #2230): its
+runs are the stored runs that recorded at least one request of it, so the runs made
+before its request was written say nothing about it. For each row any stored run
+recorded, the first of these that holds:
+
+- a row with a run of 1 to 20 requests is not budgeted (`too_few_requests`). Locust's
+  p95 of 20 requests or fewer is the slowest single request (its percentile walks down
+  from the top and stops at the first request), so for such a row the "p95" is one
+  request's time, not a percentile. From 21 to 40 requests it is the second slowest,
+  which is where four of the eight budgeted rows sit in most runs, so the 21-request
+  minimum is a floor on what the number means, not a promise that it is a stable
+  percentile;
+- a row with fewer than five runs is not budgeted yet (`waiting_for_runs`, with
+  `runs_needed`);
+- any other row has the budget max(ceil(1.5 x the worst p95 of its runs), 250 ms),
+  rounded up to a whole ms and then up to the recording step locust uses at that size
+  (below).
 
 A budgeted row is judged in every run whatever its request count in that run; a row
-under `too_few_requests` or not in the table passes.
+under `waiting_for_runs` or `too_few_requests` or not in the table passes.
+
+A row that stops being recorded. A stored run later than a row's first one that did not
+record it counts as 0 requests for it. It gives the row no p95, and it does not take the
+budget away: the table keeps the budget, names such runs under `missed_runs`, and so
+every run without the row fails with `recorded no requests`, whether the row is gone from
+the newest run, from several, or came back meanwhile. A count of 0 and a count of 1 to 20
+are kept apart because they mean different things. 1 to 20 is chance: the task sends the
+row too rarely. A row with 21 or more in each of its runs has a count of 0 by chance
+about once in 10^9 runs (e^-21, taking its count as Poisson), so a 0 is a request that
+was renamed, dropped, or never ran.
+
+What the rule does not do:
+
+- One run of 1 to 20 requests takes a row out for good, a budgeted one too, since a
+  stored run counts for good. The refresh prints `LOST ITS BUDGET` with the first such
+  run and its count; nothing fails. So a budgeted row needs a count well above 21, not
+  just above it: the weights of `list_topologies`, `get_device_detail`, and `batch_check`
+  carry their rows, and `ReservationEditor`'s list reads carry `GET /api/reservations/`.
+- A row with no budget yet that stops being recorded fails no run. The unit tests see it
+  when the locustfile no longer sends it.
+- A nightly counts only once a refresh has stored it: until then a new row is reported as
+  needing all five runs, however many nightlies recorded it.
+- A row's first run is read from the store alone, so one whose earlier runs were never
+  stored (red, or their artifact expired) starts at the first stored one.
 
 Why 1.5 times the worst green run. A budget must fail on a regression and never on
 noise. The worst green p95 of a row is noise the stack has already been seen to make
@@ -333,7 +378,8 @@ The table is derived from at least five runs. One run is one draw of a noisy num
 if the green runs' p95 values of a row are exchangeable, the chance that the next
 green run is slower than the worst of n runs is 1 / (n + 1), so a table from one run
 is beaten by every other run half the time, and from five runs at most one time in
-six; the 1.5 margin covers how far past the worst such a run lands.
+six; the 1.5 margin covers how far past the worst such a run lands. The argument is about
+one row's values, so five is also the fewest runs of its own a row needs.
 
 The 250 ms floor is from issue #1305. The first table used 150 ms; judged against 40
 green nightly runs, some on branches, two rows came within 7 percent of it
@@ -437,7 +483,9 @@ a higher `LIST_LIMIT`. Each new run's `load_stats.csv` goes into the store as it
 and its record into `runs.json`; then the table is derived from every run in the
 store, old and new, and written to `tests/load/p95_budgets.json`, and the command
 names the new runs, says how many green runs it skipped for having no live artifact,
-and prints each budgeted row's worst p95 and budget. A refresh that fails (fewer than
+prints each budgeted row's worst p95 and budget, and then names each budget of the table
+before that the new one does not hold (`LOST ITS BUDGET`), each budgeted row a later run
+did not record (`NOT RECORDED`), and each row that still needs runs. A refresh that fails (fewer than
 five runs, an artifact without `load_stats.csv`, a store that does not match its
 manifest or a stored CSV whose SHA-256 is not the recorded one, a cut listing) writes
 nothing. Commit the table and the store together: `tests/unit/test_load_p95_budgets.py`
@@ -462,9 +510,9 @@ reason; it names the five `HerdUser._auth_*` wrappers (each caller's own call is
 read), `OversizedBodySender.send_oversized_body` (its rows are built from
 `OVERSIZED_BODY_ROUTES`), and the OIDC chain's `_expect` (its rows are not in the
 data). A pull request that adds a request names its row in `NOT_IN_THE_DATA`; the
-refresh after the nightlies ran it brings the row in, and the test then asks for the
-entry to be removed. Each newly budgeted row is a tightening: a row that passed
-unjudged before can now fail a run.
+first refresh after a nightly recorded it brings the row in, and the test then asks for the
+entry to be removed. The row is budgeted from the fifth stored run that recorded it. Each
+newly budgeted row is a tightening: a row that passed unjudged before can now fail a run.
 
 ## Where the stats are kept
 
@@ -507,8 +555,9 @@ To add a new scenario:
 6. Give a request whose path carries an id, or whose query parameters change from
    call to call, a fixed `name=` (`/api/inventory/devices/[id]`), so its stats row is
    the same in every run; `tests/unit/test_load_p95_budgets.py` fails on one that has
-   none. A new row runs unbudgeted (`p95 no budget`) until the data are refreshed, and
-   until then needs an entry in `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`
+   none. A new row runs unbudgeted (`p95 no budget`) until a refresh has stored five green
+   nightlies that recorded it, each with at least 21 requests, so give a row that is
+   to be judged a count well above that in every run. Until the first refresh it needs an entry in `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`
    ("Refreshing the data" above).
 
 Run a short smoke before committing:

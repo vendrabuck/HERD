@@ -1,7 +1,9 @@
 """Locust load test definitions for HERD.
 
-Eleven user classes, selected by default:
+Twelve user classes, selected by default:
 - ReservationUser: creates, lists, queries calendar, releases reservations
+- ReservationEditor: exactly one user that books three devices, edits the booking's
+  device set and end time several times, and releases it (issue #2230)
 - InventoryBrowser: browses devices, templates, and the topologies list, and
   downloads a driver package (issue #1416: downloads run on inventory's storage
   threads beside the device reads)
@@ -35,7 +37,7 @@ working, not as a failure: it records it under its own name, waits the
 `Retry-After`, and tries again, so the login figures under `/api/auth/login`
 stay those of real password checks.
 
-A twelfth, OidcLoginUser (ADR 0016 phase 5b), signs in through the OIDC test
+A thirteenth, OidcLoginUser (ADR 0016 phase 5b), signs in through the OIDC test
 provider; it is abstract unless HERD_LOAD_OIDC=1 and runs only in the
 Makefile's _gate-oidc-stack-tests phase, against a stack in OIDC mode (see its
 section at the end of this file).
@@ -50,6 +52,7 @@ path (polled by the bell on an interval, so the hottest read in the service) and
 the preferences read/write proxy that the /settings channel toggles drive.
 """
 
+import functools
 import json
 import logging
 import os
@@ -147,10 +150,35 @@ def _login_limited(resp) -> int | None:
     return wait
 
 
+def finish_when_stopped(body):
+    """Let a task that books something end by itself when locust stops its user.
+
+    Locust stops a user by raising GreenletExit wherever it waits, so a task stopped
+    between a create and its release, or while the create's answer is on its way, would
+    leave the reservation booked. This runs the task body in a greenlet of its own, which
+    the stop does not reach: `stopping` is set, the body runs to its end (a long one
+    looks at `stopping` and ends early), and only then does the user stop. What it does
+    not cover: a killed locust process, and a create whose 201 never arrived."""
+
+    @functools.wraps(body)
+    def run(self):
+        work = gevent.spawn(body, self)
+        try:
+            work.get()
+        except gevent.GreenletExit:
+            self.stopping = True
+            work.join()
+            raise
+
+    return run
+
+
 class HerdUser(HttpUser):
     """Base class with login-on-start and TLS bypass."""
 
     abstract = True
+    # Set by finish_when_stopped once locust stops this user.
+    stopping = False
 
     def _login(self, email: str, password: str) -> None:
         self.access_token = None
@@ -185,6 +213,9 @@ class HerdUser(HttpUser):
 
     def _auth_patch(self, path: str, **kwargs):
         return self.client.patch(path, headers=self.headers, verify=False, **kwargs)
+
+    def _read_reservation_list(self):
+        self._auth_get("/api/reservations/")
 
 
 class ReservationUser(HerdUser):
@@ -229,7 +260,7 @@ class ReservationUser(HerdUser):
 
     @task(3)
     def list_reservations(self):
-        self._auth_get("/api/reservations/")
+        self._read_reservation_list()
 
     @task(3)
     def read_topology_names_of_a_page(self):
@@ -314,6 +345,7 @@ class ReservationUser(HerdUser):
         )
 
     @task(1)
+    @finish_when_stopped
     def create_and_release(self):
         if not self._device_ids:
             return
@@ -357,6 +389,7 @@ class ReservationUser(HerdUser):
         )
 
     @task(1)
+    @finish_when_stopped
     def create_and_release_several(self):
         """Book and release three devices at once (issue #1351): the create's hold
         and the release are each one all-or-nothing inventory batch of three
@@ -397,6 +430,171 @@ class ReservationUser(HerdUser):
         )
 
 
+# An edit refused because its device is held is recorded under this name, apart from the
+# edits that were made: it answers before the write, so it is quicker than an edit.
+EDIT_REFUSED_NAME = "/api/reservations/[id] [edit refused]"
+
+# How `PATCH /api/reservations/{id}` starts its refusal of a device another booking
+# holds, by status: 409 for a booking in the window (RES-PATCH-4, RES-PATCH-9), 400 when
+# the device is not AVAILABLE now, which an ACTIVE reservation needs (RES-PATCH-9).
+_HELD_DEVICE_REFUSALS = {
+    409: "Time conflict: devices ",
+    400: "The following devices are not available: ",
+}
+
+
+def _refused_for_a_held_device(resp) -> bool:
+    start = _HELD_DEVICE_REFUSALS.get(resp.status_code)
+    if start is None:
+        return False
+    try:
+        detail = resp.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    return isinstance(detail, str) and detail.startswith(start)
+
+
+class ReservationEditor(HerdUser):
+    """One user that books, edits, and releases reservations (issue #2230).
+
+    Each task books three devices, makes EDIT_ROUNDS rounds of edits, and releases the
+    booking on every way out: an exception in an edit, and a stop in the middle of the
+    task (`finish_when_stopped`). A round is two edits and one list read:
+
+    - `[edit devices]` swaps one device for another, so every such edit does the same
+      work: the checks, the locks, the commit, one hold, one release in inventory, and
+      the fork's prune;
+    - `[edit end time]` moves the end one minute later;
+    - the reservations list, which the page reads again after a save.
+
+    The booking is ACTIVE from the start, so its edits hold and release real devices. An
+    edit must answer 200 with the reservation as edited. A refusal because another user
+    holds the device (`_refused_for_a_held_device`) is no failure and goes under
+    EDIT_REFUSED_NAME, so the two edit rows time only edits that were made; any other
+    answer is a failure. Few are refused: the other users book from the first page of
+    the device list, and this one takes its devices from past it when there are any.
+
+    It is always exactly one user, not a task of ReservationUser, because a row needs at
+    least 21 requests in every run (tests/load/p95_budgets.py): one user on one loop
+    makes about the same number of edits in each run, while a randomly picked task does
+    not."""
+
+    fixed_count = 1
+    wait_time = between(1, 2)
+
+    EDIT_ROUNDS = 4
+    ROUND_PAUSE_SECONDS = 0.4
+    OTHERS_BOOK_FROM_FIRST = 100
+
+    def on_start(self):
+        self._pool = []
+        self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
+        resp = self._auth_get("/api/inventory/devices", params={"limit": 500})
+        if resp.status_code != 200:
+            return
+        devices = resp.json()["items"]
+        self._pool = self._bookable(devices[self.OTHERS_BOOK_FROM_FIRST :])
+        if len(self._pool) < 4:
+            self._pool = self._bookable(devices)
+
+    @staticmethod
+    def _bookable(devices: list) -> list:
+        """The ids of the free exclusive physical devices, but not a DeviceConfigUser's:
+        its on_stop cancels a reservation that holds its device."""
+        return [
+            d["id"]
+            for d in devices
+            if d["status"] == "AVAILABLE"
+            and d.get("exclusive", True)
+            and d["topology_type"] == "PHYSICAL"
+            and not d["name"].startswith("load-cfg-")
+        ]
+
+    @task
+    @finish_when_stopped
+    def book_edit_and_release(self):
+        if len(self._pool) < 4:
+            return
+        held = random.sample(self._pool, 3)
+        now = datetime.now(timezone.utc)
+        end = now + timedelta(minutes=5)
+        with self._auth_post(
+            "/api/reservations/",
+            name="/api/reservations/ [create several]",
+            catch_response=True,
+            json={
+                "device_ids": held,
+                "purpose": f"load-test-{uuid.uuid4().hex[:8]}",
+                "start_time": now.isoformat(),
+                "end_time": end.isoformat(),
+            },
+        ) as resp:
+            # The same expected contention outcomes as ReservationUser's creates.
+            if resp.status_code in (201, 409, 422):
+                resp.success()
+            else:
+                resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+                return
+            if resp.status_code != 201:
+                return
+            res_id = resp.json()["id"]
+        try:
+            for _ in range(self.EDIT_ROUNDS):
+                if self.stopping:
+                    return
+                held = self._swap_a_device(res_id, held)
+                end = self._extend(res_id, end)
+                self._read_reservation_list()
+                gevent.sleep(self.ROUND_PAUSE_SECONDS)
+        finally:
+            self._auth_put(
+                f"/api/reservations/{res_id}/release",
+                name="/api/reservations/[id]/release",
+            )
+
+    def _swap_a_device(self, res_id: str, held: list) -> list:
+        """One edit of the device set; the devices the reservation then holds."""
+        added = random.choice([d for d in self._pool if d not in held])
+        wanted = [*held[1:], added]
+        with self._auth_patch(
+            f"/api/reservations/{res_id}",
+            name="/api/reservations/[id] [edit devices]",
+            catch_response=True,
+            json={"device_ids": wanted},
+        ) as resp:
+            made = self._judge_edit(resp, lambda row: set(row["device_ids"]) == set(wanted))
+        return wanted if made else held
+
+    def _extend(self, res_id: str, end: datetime) -> datetime:
+        """One edit to a later end time; the reservation's end after it."""
+        later = end + timedelta(minutes=1)
+        with self._auth_patch(
+            f"/api/reservations/{res_id}",
+            name="/api/reservations/[id] [edit end time]",
+            catch_response=True,
+            json={"end_time": later.isoformat()},
+        ) as resp:
+            made = self._judge_edit(
+                resp, lambda row: datetime.fromisoformat(row["end_time"]) == later
+            )
+        return later if made else end
+
+    @staticmethod
+    def _judge_edit(resp, shows_the_edit) -> bool:
+        """Record one edit's answer; whether the edit was made."""
+        if resp.status_code == 200:
+            if shows_the_edit(resp.json()):
+                resp.success()
+                return True
+            resp.failure("200, but the answer does not show the edit")
+        elif _refused_for_a_held_device(resp):
+            resp.request_meta["name"] = EDIT_REFUSED_NAME
+            resp.success()
+        else:
+            resp.failure(f"unexpected {resp.status_code}: {resp.text[:200]}")
+        return False
+
+
 # The driver packages the default seed uploads through the API (seedtools/cli.py),
 # so each one's archive is stored. A package another suite left listed may have
 # no archive (its download answers 500), so the download task picks only these.
@@ -417,6 +615,10 @@ class InventoryBrowser(HerdUser):
     weight = 5
     wait_time = between(1, 2)
 
+    # A budgeted row needs 21 requests in every run (tests/load/p95_budgets.py). The
+    # default 20 users hold five of these since ReservationEditor took a place (issue
+    # #2230), so the weights of get_device_detail and list_topologies carry their rows.
+
     def on_start(self):
         self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
         self._device_ids = []
@@ -434,7 +636,7 @@ class InventoryBrowser(HerdUser):
     def list_devices(self):
         self._auth_get("/api/inventory/devices")
 
-    @task(3)
+    @task(4)
     def get_device_detail(self):
         if self._device_ids:
             device_id = self._device_ids[0]
@@ -459,7 +661,7 @@ class InventoryBrowser(HerdUser):
                 name="/api/inventory/drivers/[id]/download",
             )
 
-    @task(2)
+    @task(4)
     def list_topologies(self):
         # The Topologies page is the landing page after login; its default view.
         self._auth_get("/api/cabling/topologies", params={"limit": 50})
@@ -719,7 +921,9 @@ class ACLChecker(HerdUser):
         if resp.status_code == 200:
             self._device_ids = [d["id"] for d in resp.json()["items"][:4]]
 
-    @task(3)
+    # Over half of this class's requests: its row is budgeted, and the tasks added beside
+    # it had brought it down to 16 requests in a nightly (issue #2230).
+    @task(7)
     def batch_check(self):
         if not self._user_id or not self._device_ids:
             return
