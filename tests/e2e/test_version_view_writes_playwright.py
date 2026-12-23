@@ -14,8 +14,14 @@ on screen to be read (issues #2241 and #2242; TOPO-UI-41, TOPO-UIFORK-14).
   Until it answers no Commit is offered, and no fork save, draft, or device change is
   sent; then a Commit sends the restored canvas.
 - A restore whose answer is lost: the stack stores it and the browser never hears of it.
-  The canvas from before it is neither committed nor sent as a draft, on leaving included,
-  so the restored draft is still stored, and a reload shows it.
+  The canvas from before it can be neither moved, committed, nor sent as a draft, on
+  leaving included. Back in the editor without a reload, the restored draft is on screen,
+  and the next edit is made to it (TOPO-UIFORK-15, TOPO-UIFORK-16).
+- The editor left after an autosaved edit and opened again without a reload shows that
+  edit, and the next one keeps it (TOPO-UIFORK-16).
+- Restore while a Commit is out (#2289): the Commit's device change is held in the browser.
+  Restore says why it is not available and opens no dialog; once the Commit has ended it
+  restores, and the restored draft is the stored one.
 
 Every step waits on its own request or answer, and every effect is read back through the
 API. The tests create what they need through the API (`editor_lab.py`) and take it down
@@ -31,7 +37,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_login, pw_token
-from .editor_checks import wait_canvas_ready
+from .editor_checks import pointer_target, wait_canvas_ready
 from .editor_lab import Cleanup, Lab, StackApi, device_node
 
 pytestmark = pytest.mark.timeout(240)
@@ -78,6 +84,33 @@ def _node_ids(canvas: dict) -> list[str]:
 
 def _version_row(page, number: int):
     return page.locator("aside div.px-4").filter(has=page.get_by_text(f"v{number}", exact=True))
+
+
+def _move_node(page, node_id: str, dx: int, dy: int) -> None:
+    x, y = pointer_target(page.locator(f'[data-id="{node_id}"]'))
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + dx, y + dy, steps=8)
+    page.mouse.up()
+
+
+def _is_draft_put(response) -> bool:
+    return response.request.method == "PUT" and response.url.endswith("/fork/canvas")
+
+
+def _positions(canvas: dict) -> dict:
+    return {node["id"]: node["position"] for node in canvas["nodes"]}
+
+
+def _leave_and_come_back(page) -> None:
+    """Cancel, then the browser's Back: the same page, never reloaded."""
+    page.evaluate("window.__sameDocument = true")
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    page.wait_for_url("**/reservations", timeout=WAIT_MS)
+    expect(page.locator(".react-flow")).to_have_count(0, timeout=WAIT_MS)
+    page.go_back()
+    wait_canvas_ready(page)
+    assert page.evaluate("window.__sameDocument === true"), "the page was reloaded"
 
 
 def _view_version_1(page) -> None:
@@ -353,7 +386,7 @@ def test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draf
     _version_row(page, old_version).get_by_role("button", name="Restore", exact=True).click()
     page.locator("dialog[open]").get_by_role("button", name="Restore", exact=True).click()
 
-    expect(page.get_by_text("The restored version may already be stored")).to_be_visible(
+    expect(page.get_by_text(f"v{old_version} may already be stored as the draft")).to_be_visible(
         timeout=WAIT_MS
     )
     assert answered == [200]
@@ -362,13 +395,132 @@ def test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draf
     expect(commit).to_be_disabled()
     page.unroute(restore_route)
 
-    # Leaving inside the app runs the editor's own flush of a draft it still owes.
-    page.get_by_role("button", name="Cancel", exact=True).click()
-    page.wait_for_url("**/reservations", timeout=WAIT_MS)
-    assert len(writes) == 1 and writes[0].endswith("/restore"), writes
+    # The drag moves nothing on the held canvas, so no draft is owed: none is sent once the
+    # autosave's two seconds have passed, and none by the flush on leaving.
+    _move_node(page, "n-draft", 80, 60)
+    page.wait_for_timeout(2500)
+    only_the_restore = [w for w in writes if w.endswith("/restore")]
+    assert len(only_the_restore) == 1 and writes == only_the_restore, writes
+    _leave_and_come_back(page)
+    assert writes == only_the_restore, writes
     assert stored_draft() == ["n-old"]
 
-    page.goto(editor)
+    expect(page.locator('[data-id="n-old"]')).to_be_visible(timeout=WAIT_MS)
+    expect(page.locator('[data-id="n-draft"]')).to_have_count(0)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    with page.expect_response(_is_draft_put, timeout=WAIT_MS) as put:
+        _move_node(page, "n-old", 80, 60)
+    assert put.value.status == 200, put.value.text()
+    assert stored_draft() == ["n-old"]
+
+
+def test_the_live_editor_opened_again_keeps_the_edit_stored_before(pw_page, lab, cleanup):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"),
+        {
+            "nodes": [device_node("n-a", lab.a, 0, 0), device_node("n-b", lab.b, 500, 0)],
+            "edges": [],
+        },
+    )
+    rid = cleanup.reservation([lab.a.id, lab.b.id], topology_id, lab.name("res"))
+    assert lab.wait_active(rid) == "ACTIVE"
+
+    def stored() -> dict:
+        return _positions(lab.api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"])
+
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}")
     wait_canvas_ready(page)
+    expect(page.get_by_role("button", name="Commit to reservation", exact=True)).to_be_enabled(
+        timeout=WAIT_MS
+    )
+    opened = stored()
+    with page.expect_response(_is_draft_put, timeout=WAIT_MS) as first:
+        _move_node(page, "n-a", 60, 120)
+    assert first.value.status == 200, first.value.text()
+    after_first = stored()
+    assert after_first["n-a"] != opened["n-a"], after_first
+
+    _leave_and_come_back(page)
+    with page.expect_response(_is_draft_put, timeout=WAIT_MS) as second:
+        _move_node(page, "n-b", 40, 100)
+    assert second.value.status == 200, second.value.text()
+    after_second = stored()
+    assert after_second["n-b"] != after_first["n-b"], after_second
+    assert after_second["n-a"] == after_first["n-a"], after_second
+
+
+def test_restore_waits_for_a_commit_that_is_out(pw_page, lab, cleanup):
+    page = pw_page
+    topology_id = cleanup.topology(
+        lab.name("topo"), {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}
+    )
+    rid = cleanup.reservation([lab.a.id], topology_id, lab.name("res"))
+    assert lab.wait_active(rid) == "ACTIVE"
+    old_version = lab.api.call(
+        "POST",
+        f"/reservations/{rid}/fork/save",
+        json={"canvas_data": {"nodes": [device_node("n-old", lab.a, 300, 300)], "edges": []}},
+    ).json()["version_number"]
+    # The draft holds a device the reservation does not: a Commit changes its devices first.
+    lab.api.call(
+        "PUT",
+        f"/reservations/{rid}/fork/canvas",
+        json={
+            "canvas_data": {
+                "nodes": [device_node("n-draft", lab.a, 0, 0), device_node("n-new", lab.b, 500, 0)],
+                "edges": [],
+            }
+        },
+    )
+    page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}")
+    wait_canvas_ready(page)
+    commit = page.get_by_role("button", name="Commit to reservation", exact=True)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    page.get_by_role("button", name="History", exact=True).click()
+    restore = _version_row(page, old_version).get_by_role("button", name="Restore", exact=True)
+
+    held: list = []
+    device_change = re.compile(rf".*/api/reservations/{rid}$")
+
+    def hold_the_device_change(route) -> None:
+        if route.request.method == "PATCH":
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route(device_change, hold_the_device_change)
+    try:
+        with page.expect_request(
+            lambda r: r.method == "PATCH" and device_change.match(r.url) is not None,
+            timeout=WAIT_MS,
+        ):
+            commit.click()
+        expect(restore).to_have_attribute("aria-disabled", "true")
+        expect(restore).to_have_accessible_description(
+            "Not available while a Commit is under way. Restore once it has ended."
+        )
+        restore.focus()
+        page.keyboard.press("Enter")
+        expect(restore).to_be_focused()
+        expect(page.locator("dialog[open]")).to_have_count(0)
+        with page.expect_response(
+            lambda r: r.request.method == "POST" and r.url.endswith(f"{rid}/fork/save"),
+            timeout=WAIT_MS,
+        ) as saved:
+            _release(held)
+        assert saved.value.status == 200, saved.value.text()
+        page.unroute(device_change)
+    finally:
+        _release(held)
+
+    # The button reads its own label again once the whole Commit has ended.
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    expect(restore).not_to_have_attribute("aria-disabled", "true")
+    restore.click()
+    page.locator("dialog[open]").get_by_role("button", name="Restore", exact=True).click()
     expect(page.locator('[data-id="n-old"]')).to_be_visible(timeout=WAIT_MS)
     expect(commit).to_be_enabled(timeout=WAIT_MS)
+    fork = lab.api.call("GET", f"/reservations/{rid}/fork").json()
+    assert _node_ids(fork["canvas_data"]) == ["n-old"], fork
+    assert fork["draft_restored_from_id"] is not None, fork
