@@ -391,9 +391,8 @@ ledger had not changed.
   recovery. The pass takes no claim through the retry channels' ledger, but it holds the row
   of a pair it connects, and it leaves a pair a retry pass is driving to that pass; when
   that drive goes the other way the version is not stamped and the event is applied again
-  (issue #1481 lists the windows this closes on L1; L2 and L3 are as they were). And neither
-  this pass nor the terminal teardown asks a switch to release a port that a newer row of
-  another reservation holds, the rule the retry channels had.
+  (issue #1481 lists the windows this closes on L1; L2 and L3 are as they were). Every L1
+  release goes through one check of the port's other rows (WIRE-LEDGER-16).
 - **The other half, in cabling.** The hops are paired by the line they serve, and a save
   used to leave the old line's id on the cables it kept. Cabling now answers each row under
   its line's present key (ADR 0006, amendment of the same date).
