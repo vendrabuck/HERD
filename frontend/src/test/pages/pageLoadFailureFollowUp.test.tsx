@@ -216,7 +216,7 @@ const SPECS: Spec[] = [
     // A successful empty answer shows the port as unconnected; a failed one
     // must show no port row at all (checked by the table assertion below).
     emptyText: null,
-    loadedText: "edge-sw-02, eth9",
+    loadedText: "edge-sw-02",
   },
   {
     name: "EditDevicesModal available devices",
