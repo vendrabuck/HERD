@@ -18,7 +18,7 @@ import pytest
 from app.config import settings
 from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
-from app.services.health_scheduler import TIER_IDLE, TIER_IN_USE
+from app.services.health_scheduler import CLAIM_WINDOW, TIER_IDLE, TIER_IN_USE
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
@@ -430,6 +430,59 @@ async def test_a_row_another_poller_has_meanwhile_is_left_to_it(
     stats = await poller.tick()
     assert (stats["polls_fired"], poller.starts) == (0, [])
     assert (await _next_polls())[device] == theirs
+
+
+@pytest.mark.parametrize("in_use_interval", [300, 600])
+async def test_a_claimed_idle_row_is_left_to_the_peer_whatever_the_in_use_interval(
+    inventory, poller, monkeypatch, in_use_interval
+):
+    """A claim ends five minutes after the peer's tick began, which is no more than such
+    an in-use interval from now. No booking writes a time on an idle row, so the row is
+    the peer's. The peer's registry read made it due (OPS-POLL-16), as its tick began a
+    moment before this one."""
+    monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", in_use_interval)
+    (device,) = await _add_rows([Clock.current], poll_tier=TIER_IDLE)
+    inventory.intervals[device] = DAY_SECONDS
+    peer = Poller(TestSessionLocal, poller.starts)
+    peer_now = Clock.current - timedelta(seconds=1)
+
+    async def _claimed(_asked):
+        async with TestSessionLocal() as db:
+            await peer.module._make_unregistered_rows_due(db, poller.registry, peer_now)
+            assert await peer.module._claim_row(db, device, peer_now)
+
+    inventory.before_answer = _claimed
+    stats = await poller.tick()
+
+    assert (stats["polls_fired"], poller.starts) == (0, [])
+    assert (await _next_polls())[device] == peer_now + CLAIM_WINDOW
+
+
+async def test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time(inventory, poller, monkeypatch):
+    """Giving a due time back never moves a row later. A peer whose tick began before the
+    row came due makes it due as of that tick (OPS-POLL-16), ahead of a registered row,
+    and with room for one poll the row keeps that place."""
+    monkeypatch.setattr(settings, "health_poll_batch_size", 1)
+    begin = Clock.current
+    registered_due = begin - timedelta(seconds=10)
+    (registered,) = await _add_rows([registered_due])
+    (device,) = await _add_rows([begin - timedelta(seconds=5)], poll_tier=TIER_IN_USE)
+    inventory.intervals.update({registered: DAY_SECONDS, device: DAY_SECONDS})
+    poller.module._registry[registered] = DAY_SECONDS
+    peer = Poller(TestSessionLocal, poller.starts)
+
+    async def _made_due(_asked):
+        async with TestSessionLocal() as db:
+            await peer.module._make_unregistered_rows_due(
+                db, poller.registry, begin - timedelta(seconds=20)
+            )
+        assert (await _next_polls())[device] == begin - timedelta(seconds=20)
+
+    inventory.before_answer = _made_due
+    await poller.tick()
+
+    assert [d for d, _, _ in poller.starts] == [device]
+    assert (await _next_polls())[registered] == registered_due
 
 
 class _FailsOnUpdate:

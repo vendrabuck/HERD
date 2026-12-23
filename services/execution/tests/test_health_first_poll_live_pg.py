@@ -89,6 +89,9 @@ class _World:
 
     def __init__(self, schema_name: str, inventory: FakeInventory):
         self.schema_name = schema_name
+        # The schema is this test's alone, so no other copy of the suite on the same
+        # server has a session of this name (pg_stat_activity shows them all).
+        self.ticker_name = f"herd_fp_ticker_{schema_name}"
         self.inventory = inventory
         self.engines: list = []
         self.sf = self.session_factory()
@@ -163,15 +166,15 @@ async def world(monkeypatch):
         await execution.dispose()
 
 
-async def _seen_waiting(world: _World, application_name: str, task: asyncio.Task) -> None:
-    """Return once the named writer waits on a lock; fail when it ends or never waits."""
+async def _seen_waiting(world: _World, task: asyncio.Task) -> None:
+    """Return once this test's ticker waits on a lock; fail when it ends or never waits."""
     async with asyncio.timeout(WAIT_SECONDS), world.sf() as s:
         while not await s.scalar(
             text(
                 "SELECT count(*) FROM pg_stat_activity "
                 "WHERE application_name = :name AND wait_event_type = 'Lock'"
             ),
-            {"name": application_name},
+            {"name": world.ticker_name},
         ):
             assert not task.done(), "the writer ended without waiting on the row lock"
             await s.rollback()
@@ -235,7 +238,7 @@ async def test_a_due_time_given_back_behind_a_booking_leaves_the_row_due(
     back: Postgres evaluates the guard again on the committed row, whose next poll is
     the time the tick put there, or one in-use interval from now."""
     monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", in_use_interval)
-    poller = world.poller("herd_fp_ticker")
+    poller = world.poller(world.ticker_name)
     await poller.tick()
     Clock.current += timedelta(seconds=30)
     (device,) = await world.add([Clock.current], interval=DAY_SECONDS)
@@ -251,7 +254,7 @@ async def test_a_due_time_given_back_behind_a_booking_leaves_the_row_due(
 
         world.inventory.before_answer = _book
         task = asyncio.create_task(poller.tick())
-        await _seen_waiting(world, "herd_fp_ticker", task)
+        await _seen_waiting(world, task)
         assert world.starts == []
         await booking.commit()
         await asyncio.wait_for(task, WAIT_SECONDS)
@@ -269,7 +272,7 @@ async def test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking(w
     one the tick gave back first. The tick holds no lock on that one any more, so the
     booking goes on; a tick that kept both in one transaction would be the other half of
     a deadlock."""
-    poller = world.poller("herd_fp_ticker")
+    poller = world.poller(world.ticker_name)
     await poller.tick()
     Clock.current += timedelta(seconds=30)
     due = [Clock.current - timedelta(seconds=n) for n in (3, 2, 1)]
@@ -289,7 +292,7 @@ async def test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking(w
 
         world.inventory.before_answer = _hold_the_last
         task = asyncio.create_task(poller.tick())
-        await _seen_waiting(world, "herd_fp_ticker", task)
+        await _seen_waiting(world, task)
         await booking.execute(_book(ids[0]))
         await booking.commit()
         await asyncio.wait_for(task, WAIT_SECONDS)
