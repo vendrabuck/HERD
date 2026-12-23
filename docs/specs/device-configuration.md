@@ -400,17 +400,24 @@ and `user_has_manage_or_owns_active_reservation` in
   reservation is enough, whatever the caller's device groups. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`create_config_version`, `restore_config_version`, `apply_config_version`); `services/inventory/app/routers/apply_jobs.py` (`schedule_apply_job`, `confirm_dry_run_apply`) \
   Pinned by: `services/inventory/tests/test_device_config_write_rules.py` (`test_write_routes_do_not_check_device_visibility`)
-- **CFG-AUTH-7.** The fire-time check of a scheduled job asks the same two questions
-  with no user token: acl `POST /internal/check` and reservations `GET /internal/active`,
-  both with the internal token and a 5 second timeout. It has three answers (issue
-  #2254), because the scheduler can ask again: yes when either service says yes,
-  whatever the other did; no only when both answered no; otherwise not known
-  (`AuthorityNotKnown`), when a service that did not say yes was not asked (no internal
-  token), was unreachable, answered another status than 200, or answered a body
-  CFG-AUTH-4 calls unusable. acl answers 503 when auth did not tell it the creator's groups
-  (IAM-ACL-12), so an outage of auth reads as not known too. \
-  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`, `test_any_other_answer_is_never_a_yes_and_is_logged_by_its_reason`)
+- **CFG-AUTH-7.** The fire-time check of a scheduled job is made with no user token: it
+  asks auth whether the creator's account is active, then the two questions of
+  CFG-AUTH-3, acl `POST /internal/check` and reservations `GET /internal/active`, each
+  with the internal token and a 5 second timeout. It has three answers (issue #2254),
+  because the scheduler can ask again.
+  - The account decides first. Auth's `GET /internal/users/{user_id}/groups` answers 200
+    with a list of groups, possibly empty, for an active account, and 404 for one that is
+    inactive or unknown (IAM-INTERNAL-5). A 404 is no, and acl and reservations are not
+    asked. No internal token, a transport error, any other status, or a body that is not
+    a list of objects with a UUID `id` is not known, and they are not asked either.
+  - For an active account the answer is yes when either service says yes, whatever the
+    other did; no only when both answered no; otherwise not known, when a service that
+    did not say yes was unreachable, answered another status than 200, or answered a body
+    CFG-AUTH-4 calls unusable.
+
+  Not known is raised as `AuthorityNotKnown`; an outage of auth is always that. \
+  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_account_is_active`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
+  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_is_yes_only_for_an_active_account`, `test_an_unusable_answer_about_the_account_is_logged_by_its_reason`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`, `test_any_other_answer_is_never_a_yes_and_is_logged_by_its_reason`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_an_account_that_is_not_active_has_no_authority_at_the_due_time`, `test_an_active_accounts_job_follows_its_grant_and_its_reservation`, `test_the_state_of_the_account_when_auth_answers_again_decides_a_kept_job`, `test_each_creators_own_account_decides_their_job`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_two_schedulers_keep_a_job_until_auth_says_whether_its_account_is_active`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_due_jobs_creator_check_is_not_known_on_an_unusable_account_answer`); `tests/integration/test_config_apply_flow.py` (`test_a_scheduled_apply_fires_only_for_an_active_account`)
 - **CFG-AUTH-8.** The write routes answer an unknown device with 404 `Device not found`
   and an unknown version, or one of another device, with 404 `Config version not found`.
   Create looks up the device, and apply and schedule the device and the version, before
@@ -1350,11 +1357,11 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_reservation_active`, `fire_job`, `RESERVATION_INACTIVE_ERROR`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_reservation_gate_hits_internal_url`, `test_reservation_gate_lets_no_job_through_when_token_missing`, `test_reservation_gate_lets_no_job_through_on_403`, `test_reservation_active_http_error_is_not_known`, `test_reservation_active_malformed_json_is_not_known`, `test_reservation_active_answer_not_an_object_is_not_known`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_a_no_at_the_first_tick_skips_the_job_at_once`, `test_a_reservation_that_does_not_exist_is_a_no`); `services/inventory/tests/test_peer_body_reads.py` (`test_scheduling_and_firing_fail_closed_on_an_unusable_status_body`)
 - **CFG-SCHED-6.** The creator check (CFG-AUTH-7) runs for every job, with or without a
-  reservation, and a no skips the job at once with `CREATOR_UNAUTHORIZED_ERROR`
-  (`creator no longer authorized for this device`); not known fires nothing, and
-  CFG-SCHED-11 decides (issue #2254). \
+  reservation, and a no, an account that is not active included, skips the job at once
+  with `CREATOR_UNAUTHORIZED_ERROR` (`creator no longer authorized for this device`); not
+  known fires nothing, and CFG-SCHED-11 decides (issue #2254). \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_creator_still_authorized`, `fire_job`, `CREATOR_UNAUTHORIZED_ERROR`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_puts_the_job_back_when_the_authority_check_is_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_a_no_at_the_first_tick_skips_the_job_at_once`, `test_a_yes_from_one_service_fires_the_job_while_the_other_is_out`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_due_jobs_creator_check_is_not_known_on_an_unusable_flag_answer`); `tests/integration/test_config_apply_flow.py` (`test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_puts_the_job_back_when_the_authority_check_is_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_a_no_at_the_first_tick_skips_the_job_at_once`, `test_a_yes_from_one_service_fires_the_job_while_the_other_is_out`, `test_an_account_that_is_not_active_has_no_authority_at_the_due_time`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_due_jobs_creator_check_is_not_known_on_an_unusable_flag_answer`); `tests/integration/test_config_apply_flow.py` (`test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time`, `test_a_scheduled_apply_fires_only_for_an_active_account`)
 - **CFG-SCHED-7.** A job whose version no longer exists fails with
   `config version no longer exists`. A job whose version stores a config nested
   deeper than 63 levels (CFG-VER-3) fails with the immediate apply's fixed text,
@@ -2970,6 +2977,7 @@ status.
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
 | inventory to acl | acl | `POST /check` with the caller's token, 5 s | explicit `manage` for a write | fail closed: counts as no grant, the reservation check still runs (CFG-AUTH-4) |
+| inventory to auth | auth | `GET /internal/users/{user_id}/groups` (`X-Internal-Token`, 5 s) | whether a scheduled job's creator has an active account, at fire time | not known: no fire; the job is kept and tried again (CFG-AUTH-7, CFG-SCHED-11) |
 | inventory to acl | acl | `POST /internal/check` (`X-Internal-Token`, 5 s) | fire-time `manage` | not known: no fire without a yes from reservations; the job is kept and tried again (CFG-AUTH-7, CFG-SCHED-11) |
 | inventory to reservations | reservations | `GET /internal/active?user_id&device_id` (`X-Internal-Token`, 5 s) | active-reservation ownership, at request and fire time | request: fail closed, counts as not owner (CFG-AUTH-4); fire: not known, the job is kept and tried again (CFG-AUTH-7, CFG-SCHED-11) |
 | inventory to reservations | reservations | `GET /internal/{id}` (`X-Internal-Token`, 5 s) | a schedule's and a fire's reservation status | schedule: 503 (CFG-JOB-4); fire: the job is kept and tried again (CFG-SCHED-5, CFG-SCHED-11) |
