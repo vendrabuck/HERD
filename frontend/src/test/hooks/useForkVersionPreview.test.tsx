@@ -9,7 +9,7 @@ const { toastSuccess, toastError } = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }));
-vi.mock("react-hot-toast", () => ({ default: { success: toastSuccess, error: toastError } }));
+vi.mock("react-hot-toast", () => ({ default: { success: toastSuccess, error: toastError, dismiss: vi.fn() } }));
 
 // Identity stub (same pattern as TopologyEditorForkMode.test.tsx): the real
 // hydrateCanvasNodes fetches devices from inventory, which these tests don't
@@ -87,6 +87,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas: vi.fn(),
           flushAutosave: vi.fn(),
         }),
@@ -96,7 +97,7 @@ describe("useForkVersionPreview", () => {
     expect(result.current.isActive).toBe(false);
   });
 
-  it("preview loads the fetched version's canvas, ghosted as a proposal, hydrated first", async () => {
+  it("preview loads the fetched version's canvas, ghosted as a preview, hydrated first", async () => {
     mockVersionDetail(V1, canvasWithNode("n1"));
     const loadCanvas = vi.fn();
     const { result } = renderHook(
@@ -104,6 +105,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -123,7 +125,8 @@ describe("useForkVersionPreview", () => {
 
     const loaded = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
     expect(loaded.nodes[0].id).toBe("n1");
-    expect((loaded.nodes[0].data as { isProposal?: boolean }).isProposal).toBe(true);
+    expect(loaded.nodes[0].data).toMatchObject({ isPreview: true });
+    expect(loaded.nodes[0].data).not.toHaveProperty("isProposal");
     expect(result.current.previewVersion).toEqual(V1);
   });
 
@@ -136,6 +139,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave,
         }),
@@ -157,6 +161,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: live,
+          liveCanvas: live,
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -171,6 +176,151 @@ describe("useForkVersionPreview", () => {
     await waitFor(() => expect(result.current.mode).toBe("idle"));
     expect(loadCanvas).toHaveBeenCalledWith(live);
     expect(result.current.previewVersion).toBeNull();
+  });
+
+  // Issue #2228: the canvas on screen holds a proposal's ghosts, the draft does not.
+  it("exit puts the canvas on screen back, and a diff against 'current' reads the draft of it", async () => {
+    mockVersionDetail(V1, canvasWithNode("n1"));
+    const draft = canvasWithNode("n1");
+    const live = { ...draft, nodes: [...draft.nodes, ...canvasWithNode("ghost").nodes] };
+    const loadCanvas = vi.fn();
+    const { result } = renderHook(
+      () =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: draft,
+          liveCanvas: live,
+          loadCanvas,
+          flushAutosave: vi.fn(),
+        }),
+      { wrapper },
+    );
+    result.current.startDiff(V1, { kind: "current" });
+    await waitFor(() => expect(result.current.diffResult).not.toBeNull());
+    expect(result.current.diffResult!.addedNodes).toEqual([]);
+    expect(result.current.diffResult!.removedNodes).toEqual([]);
+    await waitFor(() => expect(loadCanvas).toHaveBeenCalled());
+    loadCanvas.mockClear();
+    result.current.exit();
+    expect(loadCanvas.mock.calls).toEqual([[live]]);
+  });
+
+  it("a restored version that holds a proposal's items loads without them and says so (issue #2228)", async () => {
+    const kept = canvasWithNode("n1");
+    const ghost = canvasWithNode("ghost").nodes[0];
+    mockVersionDetail(V1, { ...kept, nodes: [...kept.nodes, { ...ghost, data: { ...ghost.data, isProposal: true } }] });
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () =>
+        HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id }),
+      ),
+    );
+    const loadCanvas = vi.fn();
+    const { result } = renderHook(
+      () =>
+        useForkVersionPreview({
+          reservationId: RES_ID,
+          currentCanvas: kept,
+          liveCanvas: kept,
+          loadCanvas,
+          flushAutosave: vi.fn(),
+        }),
+      { wrapper },
+    );
+    await result.current.restoreVersion(V1);
+    expect(loadCanvas.mock.calls.map(([c]) => (c as CanvasData).nodes.map((n) => n.id))).toEqual([["n1"]]);
+    expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([expect.stringContaining("Left off the canvas")]);
+  });
+
+  // Issue #2228: device `ghost` is marked in version 1, and the reservation holds it.
+  describe("a version with a proposed device the reservation holds", () => {
+    const own = canvasWithNode("n1").nodes[0];
+    const ghost = canvasWithNode("ghost").nodes[0];
+    const drawn = { id: "e", source: "n1", target: "ghost", data: { layer: "L1" } } as CanvasData["edges"][number];
+    const ordinary: CanvasData = { nodes: [own, ghost], edges: [drawn], selectedEdgeLayer: "L1" };
+    const held = ["dev-n1", "dev-ghost"];
+
+    function renderWith(extra: Partial<Parameters<typeof useForkVersionPreview>[0]>) {
+      mockVersionDetail(V1, { ...ordinary, nodes: [own, { ...ghost, data: { ...ghost.data, isProposal: true } }] });
+      const restores = vi.fn();
+      server.use(
+        http.post(`/api/reservations/${RES_ID}/fork/versions/${V1.id}/restore`, () => {
+          restores();
+          return HttpResponse.json({ id: "f1", valid: true, invalid_edges: [], draft_restored_from_id: V1.id });
+        }),
+      );
+      const loadCanvas = vi.fn<(canvas: CanvasData) => void>();
+      const view = renderHook(
+        () =>
+          useForkVersionPreview({
+            reservationId: RES_ID,
+            currentCanvas: ordinary,
+            liveCanvas: ordinary,
+            loadCanvas,
+            flushAutosave: vi.fn(),
+            ...extra,
+          }),
+        { wrapper },
+      );
+      return { ...view, loadCanvas, restores };
+    }
+    const shown = (loadCanvas: ReturnType<typeof vi.fn>) => {
+      const canvas = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
+      return [canvas.nodes.map((n) => [n.id, !!n.data.isProposal]), canvas.edges.map((e) => e.id)];
+    };
+    const WHOLE = [[["n1", false], ["ghost", false]], ["e"]];
+
+    it("previews with it, as an ordinary device", async () => {
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: held });
+      act(() => result.current.startPreview(V1));
+      await waitFor(() => expect(loadCanvas).toHaveBeenCalled());
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+    });
+
+    it("compares as holding it, and shows it", async () => {
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: held });
+      act(() => result.current.startDiff(V1, { kind: "version", version: V1 }));
+      await waitFor(() => expect(loadCanvas).toHaveBeenCalled());
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+      act(() => result.current.exit());
+      act(() => result.current.startDiff(V1, { kind: "current" }));
+      await waitFor(() => expect(result.current.diffResult).not.toBeNull());
+      expect(result.current.diffResult!.addedNodes).toEqual([]);
+      expect(result.current.diffResult!.addedEdges).toEqual([]);
+    });
+
+    it("restores with it, by the set read for that restore, and says nothing", async () => {
+      const readHeldDeviceIds = vi.fn(() => Promise.resolve(held));
+      const { result, loadCanvas } = renderWith({ heldDeviceIds: ["dev-n1"], readHeldDeviceIds });
+      await act(() => result.current.restoreVersion(V1));
+      expect(readHeldDeviceIds).toHaveBeenCalledTimes(1);
+      expect(shown(loadCanvas)).toEqual(WHOLE);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("a restore is not sent when the set cannot be read", async () => {
+      const { result, loadCanvas, restores } = renderWith({
+        readHeldDeviceIds: () => Promise.reject(new Error("no answer")),
+      });
+      await act(() => result.current.restoreVersion(V1));
+      expect(restores).not.toHaveBeenCalled();
+      expect(loadCanvas).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledWith("Failed to restore version");
+    });
+
+    it("a restore whose canvas lands after the editor is gone says nothing", async () => {
+      let answer = () => {};
+      hydrateCanvasNodesMock.mockImplementationOnce(
+        (canvas) => new Promise((resolve) => (answer = () => resolve(canvas))),
+      );
+      const { result, unmount, loadCanvas } = renderWith({});
+      const restored = result.current.restoreVersion(V1);
+      await waitFor(() => expect(hydrateCanvasNodesMock).toHaveBeenCalled());
+      unmount();
+      answer();
+      await restored;
+      expect(loadCanvas).toHaveBeenCalledTimes(1);
+      expect(toastError).not.toHaveBeenCalled();
+    });
   });
 
   it("diff against 'current' computes the diff from the captured live draft", async () => {
@@ -190,6 +340,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: live,
+          liveCanvas: live,
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -217,6 +368,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: live,
+          liveCanvas: live,
           loadCanvas: vi.fn(),
           flushAutosave: vi.fn(),
         }),
@@ -239,6 +391,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -275,6 +428,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -318,6 +472,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: live,
+          liveCanvas: live,
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -360,6 +515,7 @@ describe("useForkVersionPreview", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: live,
+          liveCanvas: live,
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -416,6 +572,7 @@ describe("useForkVersionPreview when the inventory batch never answers (issue #1
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -512,6 +669,7 @@ describe("useForkVersionPreview restore that fails", () => {
         useForkVersionPreview({
           reservationId: RES_ID,
           currentCanvas: canvasWithNode("current"),
+          liveCanvas: canvasWithNode("current"),
           loadCanvas,
           flushAutosave: vi.fn(),
         }),
@@ -633,6 +791,7 @@ describe("useForkVersionPreview restore that fails", () => {
           preview: useForkVersionPreview({
             reservationId: RES_ID,
             currentCanvas: canvasWithNode("current"),
+            liveCanvas: canvasWithNode("current"),
             loadCanvas: vi.fn(),
             flushAutosave: vi.fn(),
           }),
@@ -688,7 +847,7 @@ describe("useForkVersionPreview restore that fails", () => {
     expect(toastError).not.toHaveBeenCalled();
     expect(result.current.mode).toBe("idle");
     const loaded = loadCanvas.mock.calls[loadCanvas.mock.calls.length - 1][0] as CanvasData;
-    expect(loaded.nodes.map((n) => [n.id, (n.data as { isProposal?: boolean }).isProposal])).toEqual([["n1", undefined]]);
+    expect(loaded.nodes.map((n) => [n.id, (n.data as { isPreview?: boolean }).isPreview])).toEqual([["n1", undefined]]);
   });
 
   it("a version fetch that fails while another version is on preview shows one toast and keeps that preview", async () => {

@@ -1024,7 +1024,7 @@ describe("TopologyEditorPage on the real canvas: an inventory batch that never a
     }
     expect(await screen.findByRole("button", { name: /Exit preview \(v1\)/ })).toBeInTheDocument();
     await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
-    expect(storeNode("n-a").data).toMatchObject({ label: "old-a", isProposal: true });
+    expect(storeNode("n-a").data).toMatchObject({ label: "old-a", isPreview: true });
     expect(toastPlain).toHaveBeenCalledTimes(1);
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(restores).toBe(1);

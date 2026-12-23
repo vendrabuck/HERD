@@ -30,7 +30,14 @@ export interface DeviceNodeData extends Record<string, unknown> {
   device: Device;
   label: string;
   topologyType: TopologyType;
+  // This item belongs to the AI proposal under review, and to nothing else (issue
+  // #2228): Accept, Modify, or Reject decides on it, and until Modify clears the mark
+  // it is in no canvas and no device list the editor sends (`splitProposalItems`).
   isProposal?: boolean;
+  // This item belongs to a stored version shown read-only in place of the live
+  // canvas (`previewCanvasOf`). It draws as a ghost, with no PROPOSED tag, and Exit
+  // replaces it.
+  isPreview?: boolean;
   // Layer 3 routing intent (ADR 0014, issue #34 phase 2): present only on a
   // node whose device is a "Layer 3 Switch" and only once at least one route
   // has been added. Absent, not an empty `{routes: []}`, once the last route
@@ -80,7 +87,9 @@ export interface NetworkElementData {
 // filter). It carries no `device` field, same precedent as the placeholder.
 export interface NetworkElementNodeData extends Record<string, unknown> {
   element: NetworkElementData;
+  // As on DeviceNodeData.
   isProposal?: boolean;
+  isPreview?: boolean;
 }
 
 export type CanvasNodeData = DeviceNodeData | DynamicPlaceholderNodeData | NetworkElementNodeData;
@@ -94,7 +103,9 @@ export interface LayerEdgeData extends Record<string, unknown> {
   pathValid?: boolean | null;
   pathHopCount?: number;
   portsCabled?: boolean | null;
+  // As on DeviceNodeData.
   isProposal?: boolean;
+  isPreview?: boolean;
   // Set only on the read-only overlay canvas a fork version diff renders
   // (issue #622, lib/forkDiff.ts buildForkDiffOverlayCanvas): "added" for a
   // wire present in the compare side but not the base, "removed" for one
