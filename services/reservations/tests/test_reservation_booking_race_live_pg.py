@@ -1087,8 +1087,9 @@ async def test_a_result_that_loses_its_claim_holds_no_device_lock(scope):
 async def test_a_report_whose_lookup_fails_leaves_the_writers_session_usable(scope, caplog):
     """A create reads D shared, then exclusive again after its commit, and its report's
     ledger lookup fails with a real database error. The report runs in a session of
-    its own: the create answers its row, its own session still runs statements, and
-    the only transaction left open on its engine is the writer's own."""
+    its own: the create answers its row, its own session still runs statements, and no
+    transaction is left open on its engine, neither the report's nor the writer's,
+    which ended before the report (issue #2013)."""
     sc, b = scope, scope.base
     d, _, _ = sc.devices
     await sc.insert(sc.owners[1], [d], b, b + 2 * H)
@@ -1138,7 +1139,7 @@ async def test_a_report_whose_lookup_fails_leaves_the_writers_session_usable(sco
         await engine.dispose()
 
     assert reads == [[d], [d]]
-    assert open_transactions == 1
+    assert open_transactions == 0
     [failed] = [
         r
         for r in caplog.records
