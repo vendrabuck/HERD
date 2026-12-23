@@ -57,7 +57,7 @@ img{max-width:100%;}
   box-shadow:0 1px 0 rgba(255,255,255,.04);
 }
 .manualbar .wm{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:-.01em;color:#fff;}
-.manualbar .wm img{width:26px;height:26px;border-radius:7px;display:block;}
+.manualbar .wm img{width:26px;height:26px;display:block;}
 .manualbar .wm small{font-weight:500;font-size:12px;color:var(--chrome-fg-muted);letter-spacing:0;}
 .manualbar nav{display:flex;gap:2px;margin-left:8px;flex-wrap:wrap;}
 .manualbar nav a{

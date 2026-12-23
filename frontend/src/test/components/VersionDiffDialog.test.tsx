@@ -117,9 +117,11 @@ describe("VersionDiffDialog", () => {
     expect(screen.getAllByText("(0)")).toHaveLength(6);
   });
 
-  it("lists added-node ids and reveals the payload when a row is expanded", () => {
+  it("names an added node, never by its id, and reveals the payload when a row is expanded (issue #2152)", () => {
     const diff = emptyDiff();
-    diff.nodes_added = [{ id: "node-a", kind: "switch" }];
+    diff.nodes_added = [
+      { id: "node-a", kind: "switch", data: { device: { name: "core-1" } } },
+    ];
 
     mockUseVersionDiff.mockReturnValue({
       data: diff,
@@ -133,7 +135,7 @@ describe("VersionDiffDialog", () => {
     expect(screen.getByText("Nodes added")).toBeInTheDocument();
     expect(screen.getByText("(1)")).toBeInTheDocument();
 
-    const row = screen.getByRole("button", { name: /node-a/, hidden: true });
+    const row = screen.getByRole("button", { name: "+ core-1", hidden: true });
     // Payload is hidden until the row is clicked.
     expect(screen.queryByText(/"kind": "switch"/)).not.toBeInTheDocument();
 
@@ -146,8 +148,8 @@ describe("VersionDiffDialog", () => {
     diff.nodes_modified = [
       {
         id: "node-m",
-        before: { label: "old-name" },
-        after: { label: "new-name" },
+        before: { data: { label: "old-name" } },
+        after: { data: { label: "new-name" } },
       },
     ];
 
@@ -159,13 +161,31 @@ describe("VersionDiffDialog", () => {
 
     render(<VersionDiffDialog {...baseProps()} />);
 
-    const row = screen.getByRole("button", { name: /node-m/, hidden: true });
+    const row = screen.getByRole("button", { name: "+ new-name", hidden: true });
     fireEvent.click(row);
 
     expect(screen.getByText("before")).toBeInTheDocument();
     expect(screen.getByText("after")).toBeInTheDocument();
     expect(screen.getByText(/"label": "old-name"/)).toBeInTheDocument();
     expect(screen.getByText(/"label": "new-name"/)).toBeInTheDocument();
+  });
+
+  it("names a line by its layer and ports, and nameless nodes in words, never by id (issue #2152)", () => {
+    const diff = emptyDiff();
+    diff.nodes_removed = [{ id: "node-r", data: {} }];
+    diff.edges_added = [
+      { id: "edge-a", data: { layer: "L2", source_port_name: "eth1", target_port_name: "eth2" } },
+    ];
+    diff.edges_removed = [{ id: "edge-r", data: { layer: "L1" } }];
+    diff.edges_modified = [
+      { id: "edge-m", before: {}, after: { data: { layer: "L3", source_port_name: "ge0" } } },
+    ];
+    mockUseVersionDiff.mockReturnValue({ data: diff, isLoading: false, isError: false });
+    const { container } = render(<VersionDiffDialog {...baseProps()} />);
+    for (const name of ["+ Unnamed device", "+ L2: eth1 - eth2", "+ L1: unnamed ports", "+ L3: ge0"]) {
+      expect(screen.getByRole("button", { name, hidden: true })).toBeInTheDocument();
+    }
+    expect(container).not.toHaveTextContent(/node-r|edge-[arm]/);
   });
 
   it("falls back to the generic title when a version is missing", () => {

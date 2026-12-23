@@ -382,9 +382,9 @@ quote rides inside that quoting rather than in front of it.
 A topology import runs the existing `build_adjacency_graph` and validate path
 before any write, exactly as the interactive topology editor does. An edge whose
 two devices have no physical path through the cabling graph is rejected with a
-`topology validation failed` reason, and the topology is not created. A canvas
-node whose device name does not exist in the target instance's inventory is
-rejected with an `unresolved device names` reason.
+`topology validation failed` reason that names the two devices, and the topology
+is not created. A canvas node whose device name does not exist in the target
+instance's inventory is rejected with an `unresolved device names` reason.
 
 ## Device visibility on topology import
 
