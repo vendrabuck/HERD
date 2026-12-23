@@ -1,8 +1,17 @@
+import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
 from herd_common.column_text import ColumnText, refuse_nul_deep
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
+from pydantic_core import PydanticCustomError
 
 # The closed v1 element vocabulary (ADR 0012 "Canvas shape"), mirrored from
 # the frontend's NetworkElementType (frontend/src/types/topology.types.ts).
@@ -71,9 +80,27 @@ class GenerateResponse(BaseModel):
     window: GenerateWindow | None = None
 
 
+# The type of one entry of a reservation create's `device_ids` (`ReservationCreate` in
+# services/reservations/app/schemas/reservation.py), so a spelling is taken here exactly
+# when the booking takes it: Python's own `uuid.UUID(text)` reads more of them.
+# tests/unit/test_commit_booking_bounds_parity.py keeps the two types equal.
+BOOKED_DEVICE_ID: TypeAdapter[uuid.UUID] = TypeAdapter(uuid.UUID)
+
+
+def booked_device_id(value: str) -> str:
+    """`value` as written when the booking would take it as a device id, or the booking's
+    own refusal of it (issue #2223)."""
+    try:
+        BOOKED_DEVICE_ID.validate_python(value)
+    except ValidationError as exc:
+        [error] = exc.errors(include_input=False, include_url=False)
+        raise PydanticCustomError(error["type"], error["msg"]) from None
+    return value
+
+
 class CommitDevice(BaseModel):
     role: str
-    device_id: str
+    device_id: Annotated[str, AfterValidator(booked_device_id)]
     position: dict[str, float] | None = None
     # Forwarded to execution as a `configure` run's keyword arguments, which the
     # driver's transcript turns into lines in a text column: a NUL character in any
@@ -134,7 +161,9 @@ class CommitRequest(BaseModel):
         """Compare the instants, a time with no offset taken as UTC.
 
         Only the comparison makes the values aware: the times are forwarded to
-        reservations as written, and reservations converts them (RES-CREATE-20).
+        reservations as written, and reservations converts them (RES-CREATE-20). The
+        rest of what the booking asks of a window is `booking_window`'s, which
+        `commit_proposal` calls first.
         Comparing the raw values raised TypeError, a 500, for a naive time paired
         with an aware one.
         """
