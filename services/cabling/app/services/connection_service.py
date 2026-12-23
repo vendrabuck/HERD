@@ -8,7 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.connection import SHARING_SHARED, Connection
-from app.schemas.connection import ConnectionBulkReport, ConnectionBulkRowResult, ConnectionCreate
+from app.schemas.connection import (
+    ConnectionBulkReport,
+    ConnectionBulkRowResult,
+    ConnectionCreate,
+    ConnectionResponse,
+)
 from app.services.device_group_guard import DeviceNotFoundError, fetch_device_group_ids
 from app.services.link_sharing import (
     CHAIN_CHANGED_MESSAGE,
@@ -400,6 +405,25 @@ async def list_connections(
         query.order_by(Connection.created_at.desc(), Connection.id).offset(skip).limit(limit)
     )
     return list(result.scalars().all()), total
+
+
+def answered_connection(
+    conn: Connection, visible_device_ids: set[uuid.UUID] | None
+) -> ConnectionResponse:
+    """One connection as the signed-in caller reads it (TOPO-CONN-9).
+
+    `visible_device_ids` is what ``resolve_caller_visibility`` answered for the
+    caller: None for an admin or superadmin, who reads every field. Anyone else
+    reads every field but `notes`, which is null whether or not the connection has
+    any. The answer is a copy and the row itself is never changed, so answering it
+    writes nothing back. Every read a non-admin may call answers its rows through
+    this function; ``tests/test_connection_notes.py`` lists every route whose answer
+    declares `notes` and fails on one it does not know.
+    """
+    answer = ConnectionResponse.model_validate(conn)
+    if visible_device_ids is None:
+        return answer
+    return answer.model_copy(update={"notes": None})
 
 
 async def get_connection(db: AsyncSession, connection_id: uuid.UUID) -> Connection | None:

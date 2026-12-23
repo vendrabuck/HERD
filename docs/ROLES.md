@@ -131,6 +131,8 @@ list returns only connections with at least one end on a device the user can see
 same rule, answering a connection with no visible end with the same `404
 Connection not found` an unknown id gets (issue #1008). Admins are unfiltered. If
 the visibility lookup cannot be answered, both reads fail closed with a 503.
+Both reads answer a connection's `notes` to an admin or superadmin only; for anyone else
+the field is null. The connection's other stored fields are answered to both.
 The list also names the device at each end of the connections it returns and says
 whether the caller may read it (issue #2154). A device they may not read is named only
 when the connection's other end is a device under test they can see (a device whose
@@ -1912,6 +1914,9 @@ Each item carries `device_a_name` and `device_b_name` and `device_a_visible` and
 withheld (a device the caller may not read, unless the other end is a device under test
 they may read), could not be read, or belongs to a device that no longer exists. A failed name read never fails the
 list.
+
+`notes`, here and in `GET /api/cabling/connections/{id}`, is answered to an admin or
+superadmin; for any other caller it is null, whether or not the connection has notes.
 
 ### Find physical paths between devices
 

@@ -187,8 +187,8 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-CONN-15, TOPO-VIS-1 |
-| GET | `/connections/{id}` | any signed-in user | 200 | TOPO-CONN-9 |
+| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device, `notes` null | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-CONN-9, TOPO-CONN-15, TOPO-VIS-1 |
+| GET | `/connections/{id}` | any signed-in user; a non-admin reads `notes` as null | 200 | TOPO-CONN-9 |
 | POST | `/connections` | admin | 201 | TOPO-CONN-1 to TOPO-CONN-5, TOPO-BOUND-1 to TOPO-BOUND-3, TOPO-BOUND-6, TOPO-SHARE-1, TOPO-SHARE-8 |
 | POST | `/connections/bulk` | admin | 200 | TOPO-CONN-12, TOPO-CONN-13, TOPO-CONN-14, TOPO-BOUND-4, TOPO-BOUND-5, TOPO-SHARE-8 |
 | PATCH | `/connections/{id}` | admin | 200 | TOPO-SHARE-2 to TOPO-SHARE-7 |
@@ -307,13 +307,21 @@ run on.
   Enforced in: `services/cabling/app/services/connection_service.py` (`list_connections`) \
   Pinned by: `services/cabling/tests/test_connections.py` (`test_filter_connections_by_device_id`, `test_list_connections_pagination`); `services/cabling/tests/test_list_order_tiebreak.py` (`test_connections_list_breaks_created_at_ties_by_id`, `test_connections_device_filter_breaks_created_at_ties_by_id`); `services/cabling/tests/test_connection_list_order_live_pg.py` (`test_one_transaction_really_ties_created_at`, `test_page_walk_over_the_tie_returns_every_cable_once_in_id_order`); `tests/integration/test_connection_list_paging.py` (`test_bulk_created_cables_page_through_once_each_in_id_order`)
 - **TOPO-CONN-9.** `GET /connections/{id}` follows the list's visibility rule
-  (TOPO-CONN-7): an admin reads any row; a non-admin reads the full row when at least one
-  end is visible, and a row with no visible end answers the same 404 `Connection not
-  found` an unknown id gets (issue #1008). Visibility is resolved first, so an
-  unanswerable lookup is 503 `Could not verify device visibility; the connection was
-  not returned. Retry the request.` for every id. \
-  Enforced in: `services/cabling/app/routes/connections.py` (`get_connection_endpoint`); `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`) \
-  Pinned by: `services/cabling/tests/test_connections.py` (`test_user_can_get_connection`, `test_get_connection_not_found`, `test_user_get_connection_with_no_visible_end_is_404`, `test_user_get_connection_visibility_unavailable_is_503`, `test_admin_get_connection_never_calls_inventory`)
+  (TOPO-CONN-7): an admin reads any row; a non-admin reads a row when at least one end is
+  visible, and a row with no visible end answers the same 404 `Connection not found` an
+  unknown id gets (issue #1008). Visibility is resolved first, so an unanswerable lookup
+  is 503 `Could not verify device visibility; the connection was not returned. Retry the
+  request.` for every id. On this read and on the list, an admin or superadmin reads
+  every field of the row, and any other caller reads every field but `notes`, which is
+  null for them whether or not the connection has notes; `created_by` and `modified_by`
+  are answered to both. One function builds both answers from the visibility the caller
+  was resolved to, as a copy, so the stored row keeps its notes. Notes are written by the
+  two creates alone, which are admin only (section 5), and no route replaces them:
+  `PATCH /connections/{id}` takes the sharing and refuses any other field (TOPO-SHARE-7).
+  The answers of the single create and of that PATCH go to an admin and
+  carry the notes. \
+  Enforced in: `services/cabling/app/routes/connections.py` (`get_connection_endpoint`, `list_connections_endpoint`); `services/cabling/app/services/connection_service.py` (`answered_connection`); `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`) \
+  Pinned by: `services/cabling/tests/test_connections.py` (`test_user_can_get_connection`, `test_get_connection_not_found`, `test_user_get_connection_with_no_visible_end_is_404`, `test_user_get_connection_visibility_unavailable_is_503`, `test_admin_get_connection_never_calls_inventory`); `services/cabling/tests/test_connection_notes.py` (`test_every_answer_that_declares_notes_is_in_the_table`, `test_a_caller_who_is_not_an_admin_reads_null_notes`, `test_an_admin_reads_the_notes`, `test_a_page_answers_null_notes_on_every_row`, `test_the_answer_is_a_copy_and_the_row_keeps_its_notes`, `test_no_write_of_a_non_admin_reaches_the_stored_notes`); `tests/integration/test_connection_notes.py` (`test_a_regular_user_reads_a_cable_with_null_notes_and_an_admin_reads_them`)
 - **TOPO-CONN-10.** Deleting a connection is admin only; an unknown id is 404. \
   Enforced in: `services/cabling/app/routes/connections.py` (`delete_connection_endpoint`) \
   Pinned by: `services/cabling/tests/test_connections.py` (`test_delete_connection`, `test_user_cannot_delete`, `test_delete_connection_not_found`)
@@ -397,9 +405,9 @@ run on.
   Enforced in: `frontend/src/lib/cableFarEnds.ts` (`cableFarEndsByPort`, `farEndLabel`); `frontend/src/components/devices/CableFarEnds.tsx` (`CableFarEnds`); `frontend/src/components/devices/PortsSection.tsx` (`NO_CABLE_TEXT`); `frontend/src/api/inventory.ts` (`useUpdateDevice`, `useDeleteDevice`, `useBulkDeleteDevices`); `frontend/src/lib/nameLabels.ts` (`resolvedDeviceLabel`) \
   Pinned by: `frontend/src/test/components/cableFarEnds.test.tsx` (`a far end the viewer may read is a link to its page, named (far end on side %s)`, `one the viewer may not see is its name as plain text, with no link (far end on side %s)`, `a name of %j reads %s, with the cable's port, and never the id`, `a readable far end whose name could not be read keeps its link, under the words`, `a cable from a cabling service that answers no names reads Unknown device, with no link`, `two cables on one port both show`, `a cable between two ports of the device shows on both`, `forty cables cost one cable read and no name read`, `no port reads as not cabled while the cable read is out`, `no port reads as not cabled when the cable read fails, and the shared error shows`, `a port with no cable reads as not cabled once the cable read has answered`, `a failed refresh keeps the far ends and says so`); `frontend/src/test/api/inventory.test.tsx` (`%s has the cables read again, so no table keeps the old name`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page`, `test_a_shared_switch_does_not_name_the_hidden_devices_behind_it`, `test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **TOPO-CONNINT-1.** `GET /connections/internal` takes the same parameters as the
-  user-facing list and answers unfiltered. \
+  user-facing list and answers unfiltered, with every field of a row. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_internal`) \
-  Pinned by: `services/cabling/tests/test_connections.py` (`test_internal_list_connections_valid_token`, `test_internal_list_connections_invalid_token_403`, `test_internal_list_connections_missing_token`, `test_internal_list_connections_device_filter`)
+  Pinned by: `services/cabling/tests/test_connections.py` (`test_internal_list_connections_valid_token`, `test_internal_list_connections_invalid_token_403`, `test_internal_list_connections_missing_token`, `test_internal_list_connections_device_filter`); `services/cabling/tests/test_connection_notes.py` (`test_the_internal_list_needs_the_token_whoever_the_caller_is`)
 - **TOPO-CONNINT-2.** `GET /connections/internal/by-port` answers how many connections
   name one device port: a row counts when its A end is (`device_id`, `port_name`) or its
   B end is, by exact name, a loopback naming the port on both ends once.
@@ -532,7 +540,8 @@ status (section 8.15) and ai-orchestrator (`ai-features.md`) call them.
   for their own id with their own JWT (5 s); a transport error or a non-200 is a 503 with
   the route's own wording, and a missing `Authorization` header is a 500. On the
   connection list the same set, with the connection type of a row's visible end, also
-  decides which device names the row carries (TOPO-CONN-15). \
+  decides which device names the row carries (TOPO-CONN-15); on the list and on
+  `GET /connections/{id}`, no filter also means `notes` is answered (TOPO-CONN-9). \
   Enforced in: `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`, `fetch_visible_device_ids`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_validate_admin_never_calls_the_visibility_lookup`, `test_list_connections_admin_never_calls_the_visibility_lookup`); `services/cabling/tests/test_connections.py` (`test_non_admin_list_connections_missing_authorization_header`)
 
