@@ -1,12 +1,58 @@
 """Static pin: the local gates run the ci.yml checks they are meant to mirror.
 
 No stack, no Docker, no network: this parses the Makefile and
-`.github/workflows/ci.yml` only, reusing the recipe scanner of
+`.github/workflows/*.yml`, runs `make -n` for the backend suite targets (make prints
+their recipes and runs none), and runs the script of ci.yml's `backend` job under
+bash with made-up shard results. It reuses the recipe scanner of
 tests/unit/test_pg_live_gate_wiring.py (`recipe_commands`), so a name in a
 comment or an `echo`, a command whose failure is dropped, and a command behind an
 `exit` word are read the same way here as there.
 
-What it pins, each check read from ci.yml rather than restated:
+The backend shards (issue #1773). ci.yml's `backend` job, a required check, runs no
+suite: it `needs:` the shard jobs and passes when all of them passed. Pinned:
+
+- `backend` has no `name`, `strategy`, or `continue-on-error`, so its check keeps the
+  name `backend` and its own failure stands, and no other job of any workflow has the id
+  or the name `backend`. Its `if:` is exactly `always()`: GitHub skips a job whose needed
+  job failed, was cancelled, or was skipped unless its condition says otherwise, and a
+  skipped required check counts as passed. `needs:` names every job whose id starts with
+  `backend-`, and at least one.
+- Neither ci.yml's top level, nor `backend`, nor a shard sets `env:` or `defaults:`, and
+  no step of a shard that calls make has an `env:`. None of them has one today. A
+  variable there can keep a suite from running while its step passes (`MAKEFLAGS: n`
+  makes make print the commands and run none), and `defaults:` can swap the shell of
+  every step (`shell: 'true {0}'` runs nothing). An `env:` that is ever needed there is
+  first allowed here by its exact name, with the reason.
+- A shard's `actions/checkout` steps take no input but `fetch-depth`, `fetch-tags`,
+  `persist-credentials`, and `show-progress`, which change no checked-out file. Any
+  other (`ref`, `repository`, `path`, `sparse-checkout`) is refused: the shard could
+  test another commit, or part of this one.
+- `backend` has one step: a `run:` script with only `name`, `env`, and `run`, no
+  expression in the script, and an environment of plain words and
+  `${{ needs.<job>.result }}`. The script, run here with every combination of `success`,
+  `failure`, `cancelled`, `skipped`, and an empty result over the needed jobs, exits 0
+  for all `success` and non-zero for each other one.
+- A shard has no job-level `if:`, `strategy` (a matrix may make no job, or run a suite
+  twice), or `continue-on-error` on the job or any step (each would report a failed
+  shard as `success`), and sets its own whole-number `timeout-minutes`, as `backend`
+  does.
+- The suite steps, the steps outside docs-only mode that call make with a target named
+  `test`, `coverage`, `test-...` or `coverage-...`: each shard has exactly one, whose
+  condition is exactly the full-run condition, with only `name`, `if`, and `run`, and
+  whose script is one make call with one target, `COV_XML=1`, and no other option than
+  `-jN` and `-Otarget`.
+- What `make -n TARGET COV_XML=1` prints for the shards' targets, put together, is what
+  it prints for the target the release gate's `_gate-backend-coverage` runs
+  (`coverage-parallel`), command for command and each once: no suite is dropped, none
+  runs twice, and none runs with other arguments. Each command carries
+  `--durations=25`.
+- A shard one of whose commands writes an XML coverage report uploads `coverage-*.xml`
+  in one step after the suite step, under the condition `always() &&` the full-run
+  condition, with an artifact name no other step of ci.yml uses (a second upload under
+  one name fails).
+
+What it pins of the gates, each check read from ci.yml rather than restated (the
+backend ones from the shard jobs):
 
 - `master-quick` and `everything` run ci.yml's `uv lock --check` BEFORE any
   `uv sync`. Without `--locked`, `uv sync` rewrites a stale uv.lock in place, so
@@ -40,6 +86,24 @@ are refused), and no target on the path has a target-specific `SHELL`.
 
 Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
 
+- GitHub's evaluation is not modelled: what `always()`, a skipped job, and
+  `continue-on-error` do is taken from GitHub's documentation, and only the results a
+  `needs` entry can hold are tried. An `if:` that means the same in other words is
+  refused. The `backend` script runs here with this host's PATH and its step's own
+  `env:`, not with a runner's whole environment.
+- What a shard's other steps do before its suite step is not seen: a variable written to
+  `$GITHUB_ENV` (`MAKEFLAGS` too), a directory added through `$GITHUB_PATH`, a file
+  changed, another commit checked out by a git command or by another action. A `shell:`
+  on a step other than the suite step, an `env:` on a step that does not call make, and a
+  job key not named above (`runs-on`, `container`) are not read either.
+- The steps of `backend-guards` that run no suite (the lock check, lint, format,
+  herd-common's closure, the image check) can be skipped or have their failure dropped
+  (`|| true`) unseen (issue #2218).
+- A suite started in a shard other than through a make target of those names (a direct
+  `uv run pytest`, a script) is not seen, and neither is one in a job `backend` does
+  not need; a suite that runs only there is reported as dropped. Whether a shard's time
+  fits its `timeout-minutes` is not judged: docs/specs/DEVELOPMENT.md has the measured
+  times.
 - The image the check runs is not judged beyond being one word shared by the
   in-image runs: any word after `docker run --rm` is accepted as the image, so a
   check against the wrong image passes.
@@ -63,9 +127,16 @@ Limits (the scanner's own Limits in test_pg_live_gate_wiring.py apply too):
 
 from __future__ import annotations
 
+import itertools
+import os
+import re
+import subprocess
+from collections import Counter
+
 import pytest
 import yaml
 
+from .test_change_scope_wiring import DOCS_ONLY_RUN, FULL_RUN, has_conjunct
 from .test_pg_live_gate_wiring import (
     _ASSIGNMENT,
     _HARMLESS_MAKE_OPTION,
@@ -76,8 +147,10 @@ from .test_pg_live_gate_wiring import (
     recipe_commands,
     target_specific_shell_lines,
 )
+from .test_suite_bound_wiring import make_dry_run, printed_commands
 
-CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+CI_PATH = WORKFLOWS / "ci.yml"
 LOCK_SCRIPT = "scripts/check_image_matches_lock.py"
 _MAKE_WORDS = (("${MAKE}",), ("${SUBMAKE}",), ("make",))
 _MAX_DEPTH = 2
@@ -87,8 +160,10 @@ _MAX_DEPTH = 2
 
 
 def _ci_steps(job: str) -> list[dict]:
-    data = yaml.safe_load(CI_PATH.read_text())
-    return data["jobs"][job]["steps"]
+    """The steps of a job; of every shard `backend` needs, in order, for "backend"."""
+    jobs = yaml.safe_load(CI_PATH.read_text())["jobs"]
+    names = needed_jobs(jobs["backend"]) if job == "backend" else [job]
+    return [step for name in names for step in jobs[name]["steps"]]
 
 
 def shell_commands(run: str) -> list[ShellCommand]:
@@ -176,6 +251,221 @@ def ci_tz_run() -> tuple[str, ShellCommand]:
 
 def _allowed(words: tuple[str, ...]) -> frozenset[str]:
     return frozenset(words[i + 1] for i, w in enumerate(words[:-1]) if w == "--allow")
+
+
+# The backend shards (issue #1773).
+
+RESULTS = ("success", "failure", "cancelled", "skipped", "")
+_SUITE_TARGET = re.compile(r"(test|coverage)(-[A-Za-z0-9_-]+)?")
+_SHARD_MAKE_OPTION = re.compile(r"-j\d+|-Otarget")
+_RESULT_EXPRESSION = re.compile(r"\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}")
+_XML_REPORT = "--cov-report=xml:"
+# Keys that reach every step below them: a variable make or bash obeys, another shell.
+_REACHES_EVERY_STEP = ("env", "defaults")
+# actions/checkout's inputs that change no checked-out file.
+_CHECKOUT_INPUTS = {"fetch-depth", "fetch-tags", "persist-credentials", "show-progress"}
+
+
+def needed_jobs(job: dict) -> list[str]:
+    needs = job.get("needs") or []
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def _condition(value: object) -> str:
+    """An `if:` with its `${{ }}` wrapper and its spacing taken out."""
+    text = str(value).strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2]
+    return " ".join(text.split())
+
+
+def _has_timeout(job: dict) -> bool:
+    minutes = job.get("timeout-minutes")
+    return isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0
+
+
+def verdict(step: dict, results: dict[str, str]) -> int:
+    """The exit status of the `backend` job's script for these shard results, run the way
+    a runner runs a `run:` with no `shell:` (`bash -e`). A job that is not needed has an
+    empty result, as in GitHub's `needs` context."""
+    env = {
+        name: _RESULT_EXPRESSION.sub(lambda m: results.get(m[1], ""), str(value))
+        for name, value in (step.get("env") or {}).items()
+    }
+    env["PATH"] = os.environ["PATH"]
+    return subprocess.run(
+        ["bash", "-e", "-c", step["run"]], env=env, capture_output=True, timeout=30
+    ).returncode
+
+
+def _reaching_keys(where: str, holder: dict) -> list[str]:
+    return [
+        f"{where} sets {key}, which reaches every step below it: allow it in this guard by "
+        "exact name, with the reason, if it is needed"
+        for key in _REACHES_EVERY_STEP
+        if key in holder
+    ]
+
+
+def aggregate_problems(workflow: dict) -> list[str]:
+    """What is wrong with the `backend` job itself, and with ci.yml's top level."""
+    jobs = workflow["jobs"]
+    job = jobs.get("backend")
+    if job is None:
+        return ["ci.yml has no job backend"]
+    problems = _reaching_keys("ci.yml's top level", workflow) + _reaching_keys("backend", job)
+    problems += [
+        f"backend sets {key}" for key in ("name", "strategy", "continue-on-error") if key in job
+    ]
+    if _condition(job.get("if")) != "always()":
+        problems.append(f"backend's if: is {job.get('if')!r}, not always()")
+    if not _has_timeout(job):
+        problems.append("backend sets no timeout-minutes")
+    needs = needed_jobs(job)
+    if not needs:
+        return [*problems, "backend needs no shard"]
+    problems += [f"backend needs {n}, which is no job" for n in needs if n not in jobs]
+    problems += [
+        f"backend does not need {n}" for n in jobs if n.startswith("backend-") and n not in needs
+    ]
+    steps = job.get("steps") or []
+    if len(steps) != 1 or not {"run"} <= set(steps[0]) <= {"name", "env", "run"}:
+        return [*problems, "backend's one step is not a plain run: script"]
+    values = [str(v) for v in (steps[0].get("env") or {}).values()]
+    if "${{" in steps[0]["run"] or any("${{" in _RESULT_EXPRESSION.sub("", v) for v in values):
+        return [*problems, "backend reads an expression other than a needed job's result"]
+    for results in itertools.product(RESULTS, repeat=len(needs)):
+        passed = verdict(steps[0], dict(zip(needs, results))) == 0
+        if passed != all(r == "success" for r in results):
+            said = "passes" if passed else "fails"
+            problems.append(f"backend {said} for {dict(zip(needs, results))}")
+    return problems
+
+
+def _calls_make(step: dict) -> bool:
+    commands = shell_commands(str(step.get("run") or ""))
+    return any(c.words[:1] == ("make",) for c in commands)
+
+
+def _step_problems(name: str, step: dict) -> list[str]:
+    """What is wrong with any one step of a shard, in either mode."""
+    problems = []
+    if "continue-on-error" in step:
+        problems.append(f"{name} has a step with continue-on-error")
+    if "env" in step and _calls_make(step):
+        problems.append(
+            f"{name} has a step that calls make with an env: allow the variable in this "
+            "guard by exact name, with the reason, if it is needed"
+        )
+    if str(step.get("uses", "")).lower().startswith("actions/checkout@"):
+        problems += [
+            f"{name}'s checkout sets {key}, which may change what is checked out"
+            for key in step.get("with") or {}
+            if key not in _CHECKOUT_INPUTS
+        ]
+    return problems
+
+
+def suite_target(step: dict) -> tuple[str | None, list[str]]:
+    """(the make target of a suite step, what is wrong with the step); (None, []) for a
+    step that calls make with no suite target."""
+    commands = shell_commands(str(step.get("run") or ""))
+    calls = [c for c in commands if c.words[:1] == ("make",)]
+    targets = [w for c in calls for w in c.words[1:] if _SUITE_TARGET.fullmatch(w)]
+    if not targets:
+        return None, []
+    problems = []
+    if set(step) - {"name", "if", "run"} or _condition(step.get("if")) != FULL_RUN:
+        problems.append("is not a plain step under exactly the full-run condition")
+    words = [w for w in commands[0].words[1:] if not _SHARD_MAKE_OPTION.fullmatch(w)]
+    if (
+        len(commands) != 1
+        or commands[0].env
+        or not _counts(commands[0])
+        or sorted(words) != sorted([targets[0], "COV_XML=1"])
+    ):
+        problems.append("is not one make call of one target with COV_XML=1")
+    return targets[0], problems
+
+
+def suite_commands(target: str) -> list[str]:
+    """The suite commands `make -n TARGET COV_XML=1` prints from the real Makefile."""
+    return printed_commands(make_dry_run(target, "COV_XML=1", extra={}))
+
+
+def gate_suite_target(text: str) -> str:
+    """The one target the release gate's parallel backend phase gives its make."""
+    words = recipe_commands(text, "_gate-backend-coverage")[-1].words
+    after = words[words.index("${MAKE}") + 1 :]
+    (target,) = [w for w in after if not w.startswith("-") and not _ASSIGNMENT.match(w)]
+    return target
+
+
+def _upload_problems(name: str, steps: list[dict], suite_index: int) -> list[str]:
+    uploads = [
+        (i, s)
+        for i, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        and (s.get("with") or {}).get("path") == "coverage-*.xml"
+    ]
+    if len(uploads) != 1:
+        return [f"{name} writes coverage reports and has {len(uploads)} steps uploading them"]
+    index, step = uploads[0]
+    if index < suite_index or _condition(step.get("if")) != f"always() && {FULL_RUN}":
+        return [f"{name}'s coverage upload does not always follow its suites"]
+    return []
+
+
+def shard_problems(workflow: dict, commands_of=suite_commands, gate: str | None = None):
+    """What is wrong with the shard jobs, against the suites of the gate's target."""
+    jobs = workflow["jobs"]
+    problems, ran = [], Counter()
+    for name in needed_jobs(jobs.get("backend") or {}):
+        job = jobs.get(name) or {}
+        steps = job.get("steps") or []
+        problems += [
+            f"{name} sets {key}" for key in ("if", "strategy", "continue-on-error") if key in job
+        ]
+        problems += _reaching_keys(name, job)
+        problems += [problem for s in steps for problem in _step_problems(name, s)]
+        if not _has_timeout(job):
+            problems.append(f"{name} sets no timeout-minutes")
+        suites = []
+        for index, step in enumerate(steps):
+            if has_conjunct(step.get("if"), DOCS_ONLY_RUN):
+                continue
+            target, wrong = suite_target(step)
+            problems += [f"{name}'s suite step {w}" for w in wrong]
+            if target is not None:
+                suites.append((index, target))
+        if len(suites) != 1:
+            problems.append(f"{name} has {len(suites)} suite steps, not 1")
+        for index, target in suites:
+            commands = commands_of(target)
+            ran.update(commands)
+            if any(_XML_REPORT in c for c in commands):
+                problems += _upload_problems(name, steps, index)
+    wanted = Counter(commands_of(gate or gate_suite_target(MAKEFILE_PATH.read_text())))
+    problems += [f"no shard runs: {c}" for c in (wanted - ran)]
+    problems += [f"a shard runs beyond the gate's suites: {c}" for c in (ran - wanted)]
+    artifacts = Counter(
+        (s.get("with") or {}).get("name", "artifact")
+        for j in jobs.values()
+        for s in j.get("steps") or []
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    )
+    problems += [f"{n} steps upload the artifact {a}" for a, n in artifacts.items() if n > 1]
+    return problems
+
+
+def jobs_called_backend(workflows: dict[str, dict]) -> list[str]:
+    """Every job, of any workflow, whose check is named `backend`."""
+    return [
+        f"{file}: {job_id}"
+        for file, workflow in sorted(workflows.items())
+        for job_id, job in workflow["jobs"].items()
+        if job.get("name", job_id) == "backend"
+    ]
 
 
 # The Makefile.
@@ -338,6 +628,33 @@ def all_problems(text: str) -> list[str]:
 
 
 # The real tree.
+
+
+def _ci() -> dict:
+    return yaml.safe_load(CI_PATH.read_text())
+
+
+def test_the_backend_check_passes_only_when_every_shard_passed():
+    assert needed_jobs(_ci()["jobs"]["backend"]) == [
+        "backend-guards",
+        "backend-execution",
+        "backend-rest",
+    ]
+    assert aggregate_problems(_ci()) == []
+
+
+def test_only_one_job_of_any_workflow_is_the_backend_check():
+    workflows = {p.name: yaml.safe_load(p.read_text()) for p in sorted(WORKFLOWS.glob("*.y*ml"))}
+    assert {"ci.yml", "nightly.yml"} <= set(workflows)
+    assert jobs_called_backend(workflows) == ["ci.yml: backend"]
+
+
+def test_the_shards_run_the_gate_s_suites_each_once_with_the_same_commands():
+    assert gate_suite_target(MAKEFILE_PATH.read_text()) == "coverage-parallel"
+    assert shard_problems(_ci()) == []
+    commands = suite_commands("coverage-parallel")
+    assert len(commands) == 16
+    assert all(" --durations=25 " in f"{c} " for c in commands), commands
 
 
 def test_ci_still_has_every_check_this_guard_mirrors():
@@ -580,3 +897,320 @@ _IMAGE_CASE_PROBLEM = {
 def test_scan_names_the_in_image_refusal(case: str):
     problems = image_check_problems(FALSE_PASSES[case])
     assert any(_IMAGE_CASE_PROBLEM[case] in problem for problem in problems), (case, problems)
+
+
+# The shard scans on synthetic workflows: honest variants, then broken ones.
+
+_SUITES_OF = {
+    "coverage-parallel": ["root", f"exec {_XML_REPORT}e", f"rest {_XML_REPORT}r"],
+    "coverage-shard-guards": ["root"],
+    "test-root": ["root"],
+    "coverage-shard-execution": [f"exec {_XML_REPORT}e"],
+    "coverage-shard-rest": [f"rest {_XML_REPORT}r"],
+}
+
+
+def _upload(name: str) -> dict:
+    return {
+        "if": f"always() && {FULL_RUN}",
+        "uses": "actions/upload-artifact@abc",
+        "with": {"name": f"coverage-report-{name}", "path": "coverage-*.xml"},
+    }
+
+
+def _shard(name: str, *steps: dict) -> dict:
+    run = f"make -j4 coverage-shard-{name} COV_XML=1"
+    return {"timeout-minutes": 30, "steps": [{"name": "s", "if": FULL_RUN, "run": run}, *steps]}
+
+
+def _shards(edit=lambda jobs: None, **top) -> dict:
+    """A sound workflow with the real `backend` job, after `edit` changed its jobs, with
+    the keys `top` at its top level."""
+    jobs = {
+        "backend-guards": _shard("guards", {"if": DOCS_ONLY_RUN, "run": "make test-root"}),
+        "backend-execution": _shard("execution", _upload("execution")),
+        "backend-rest": _shard("rest", _upload("rest")),
+        "backend": _ci()["jobs"]["backend"],
+        "frontend": {"steps": [{"run": "make test-frontend"}]},
+    }
+    edit(jobs)
+    return {**top, "jobs": jobs}
+
+
+def _scan(workflow: dict) -> list[str]:
+    return [
+        *aggregate_problems(workflow),
+        *shard_problems(workflow, lambda t: _SUITES_OF.get(t, [t]), "coverage-parallel"),
+    ]
+
+
+_ALL_NEEDS = "${{ needs.backend-guards.result }} ${{ needs.backend-execution.result }} "
+_ALL_NEEDS += "${{needs.backend-rest.result}}"
+
+
+def _verdict(jobs: dict, run: str, **env: str) -> None:
+    jobs["backend"]["steps"] = [{"run": run, "env": env}]
+
+
+def _one_shard(jobs: dict) -> None:
+    del jobs["backend-guards"], jobs["backend-execution"]
+    jobs["backend"]["needs"] = "backend-rest"
+    jobs["backend-rest"]["steps"][0]["run"] = "make -Otarget -j2 coverage-parallel COV_XML=1"
+    _verdict(jobs, '[ "$R" = success ]', R="${{ needs.backend-rest.result }}")
+
+
+def _checkout(job: str, **inputs):
+    step = {"uses": "actions/checkout@abc", "with": inputs}
+    return lambda jobs: jobs[job]["steps"].insert(0, step)
+
+
+def _reorder(jobs: dict) -> None:
+    for name, job in jobs.items():
+        jobs[name] = dict(reversed(job.items()))
+
+
+HONEST_SHARDS = {
+    "as it is": lambda j: None,
+    "always() in an expression": lambda j: j["backend"].update({"if": "${{ always() }}"}),
+    "needs in another order": lambda j: j["backend"]["needs"].reverse(),
+    "another way to compare": lambda j: _verdict(
+        j, '[ "$ALL" = "success success success" ]', ALL=_ALL_NEEDS
+    ),
+    "one shard for everything": _one_shard,
+    "another timeout": lambda j: j["backend-rest"].update({"timeout-minutes": 50}),
+    "a step that runs no suite": lambda j: j["backend-guards"]["steps"].insert(
+        0, {"if": FULL_RUN, "run": "make check-herd-common-closure"}
+    ),
+    "keys in another order": _reorder,
+    "a checkout with inputs that change no file": _checkout(
+        "backend-rest", **{"persist-credentials": False, "fetch-depth": 2, "show-progress": False}
+    ),
+    "an env on a step that calls no make": lambda j: j["backend-rest"]["steps"].insert(
+        0, {"if": FULL_RUN, "run": "uv sync --all-extras", "env": {"UV_LINK_MODE": "copy"}}
+    ),
+    "an env and defaults on a job that is no shard": lambda j: j["frontend"].update(
+        env={"TZ": "UTC"}, defaults={"run": {"working-directory": "frontend"}}
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HONEST_SHARDS))
+def test_the_shard_scan_accepts_an_honest_layout(case: str):
+    assert _scan(_shards(HONEST_SHARDS[case])) == []
+
+
+def _set(job: str, **values):
+    return lambda jobs: jobs[job].update({k.replace("_", "-"): v for k, v in values.items()})
+
+
+def _suite_step(job: str, **values):
+    return lambda jobs: jobs[job]["steps"][0].update(
+        {k.replace("_", "-"): v for k, v in values.items()}
+    )
+
+
+_NOT_FAILURE = 'case "$ALL" in *failure*) exit 1;; esac'
+_NOT_PLAIN = "is not a plain step under exactly the full-run condition"
+_NOT_ONE_CALL = "is not one make call of one target with COV_XML=1"
+_DRY_RUN = {"MAKEFLAGS": "n"}
+_NO_SHELL = {"run": {"shell": "true {0}"}}
+
+BROKEN_SHARDS = {
+    "no backend job": (lambda j: j.pop("backend"), "ci.yml has no job backend"),
+    "backend without if": (lambda j: j["backend"].pop("if"), "if: is None, not always()"),
+    "backend if not cancelled": (_set("backend", **{"if": "!cancelled()"}), "not always()"),
+    "backend if with a conjunct": (
+        _set("backend", **{"if": "always() && github.event_name == 'push'"}),
+        "not always()",
+    ),
+    "backend renamed": (_set("backend", name="Backend"), "backend sets name"),
+    "backend in a matrix": (_set("backend", strategy={"matrix": {}}), "backend sets strategy"),
+    "backend failure ignored": (
+        _set("backend", continue_on_error=True),
+        "backend sets continue-on-error",
+    ),
+    "backend needs nothing": (_set("backend", needs=[]), "backend needs no shard"),
+    "backend needs no such job": (
+        lambda j: j["backend"]["needs"].append("backend-more"),
+        "backend needs backend-more, which is no job",
+    ),
+    "a shard not needed": (
+        lambda j: j["backend"]["needs"].remove("backend-rest"),
+        "backend does not need backend-rest",
+    ),
+    "a shard not needed, its suites": (
+        lambda j: j["backend"]["needs"].remove("backend-rest"),
+        "no shard runs: rest",
+    ),
+    "a new shard not needed": (
+        lambda j: j.update({"backend-more": _shard("more")}),
+        "backend does not need backend-more",
+    ),
+    "a needed shard the script does not read": (
+        lambda j: j["backend"]["steps"][0]["env"].pop("REST"),
+        "backend fails for",
+    ),
+    "a shard's result read twice": (
+        lambda j: j["backend"]["steps"][0]["env"].update(
+            REST=j["backend"]["steps"][0]["env"]["GUARDS"]
+        ),
+        "'backend-rest': 'failure'}",
+    ),
+    "only failure fails, skipped": (
+        lambda j: _verdict(j, _NOT_FAILURE, ALL=_ALL_NEEDS),
+        "'backend-rest': 'skipped'}",
+    ),
+    "only failure fails, cancelled": (
+        lambda j: _verdict(j, _NOT_FAILURE, ALL=_ALL_NEEDS),
+        "'backend-rest': 'cancelled'}",
+    ),
+    "the script always passes": (lambda j: _verdict(j, "true"), "backend passes for"),
+    "the script always fails": (lambda j: _verdict(j, "false"), "backend fails for"),
+    "the script holds an expression": (
+        lambda j: _verdict(j, "${{ contains(needs.*.result, 'failure') && 'false' || 'true' }}"),
+        "an expression other than",
+    ),
+    "the environment holds another expression": (
+        lambda j: _verdict(j, "exit $BAD", BAD="${{ contains(needs.*.result, 'failure') }}"),
+        "an expression other than",
+    ),
+    "the verdict step may fail": (
+        lambda j: j["backend"]["steps"][0].update({"continue-on-error": True}),
+        "not a plain run: script",
+    ),
+    "the verdict step has a condition": (
+        lambda j: j["backend"]["steps"][0].update({"if": "failure()"}),
+        "not a plain run: script",
+    ),
+    "a shard with a condition": (_set("backend-rest", **{"if": "x"}), "backend-rest sets if"),
+    "a shard in a matrix": (
+        _set("backend-rest", strategy={"matrix": {"x": []}}),
+        "backend-rest sets strategy",
+    ),
+    "a shard whose failure is ignored": (
+        _set("backend-rest", continue_on_error=True),
+        "backend-rest sets continue-on-error",
+    ),
+    "a step whose failure is ignored": (
+        lambda j: j["backend-guards"]["steps"].append({"run": "x", "continue-on-error": True}),
+        "backend-guards has a step with continue-on-error",
+    ),
+    "a shard without a timeout": (
+        lambda j: j["backend-rest"].pop("timeout-minutes"),
+        "backend-rest sets no timeout-minutes",
+    ),
+    "a shard without its suites": (
+        lambda j: j["backend-rest"]["steps"].pop(0),
+        "backend-rest has 0 suite steps, not 1",
+    ),
+    "a suite in two shards": (
+        _suite_step("backend-rest", run="make coverage-shard-execution COV_XML=1"),
+        "a shard runs beyond the gate's suites: exec",
+    ),
+    "a suite twice in one shard": (
+        lambda j: j["backend-guards"]["steps"].append({"if": FULL_RUN, "run": "make test-root"}),
+        "backend-guards has 2 suite steps, not 1",
+    ),
+    "a suite step that never runs": (
+        _suite_step("backend-rest", **{"if": f"{FULL_RUN} && false"}),
+        _NOT_PLAIN,
+    ),
+    "a suite step with an environment": (
+        _suite_step("backend-rest", env={"PYTEST_ADDOPTS": "-x"}),
+        _NOT_PLAIN,
+    ),
+    "a suite failure dropped": (
+        _suite_step("backend-rest", run="make coverage-shard-rest COV_XML=1 || true"),
+        _NOT_ONE_CALL,
+    ),
+    "a dry run": (
+        _suite_step("backend-rest", run="make -n coverage-shard-rest COV_XML=1"),
+        _NOT_ONE_CALL,
+    ),
+    "a suite failure kept going": (
+        _suite_step("backend-rest", run="make -i coverage-shard-rest COV_XML=1"),
+        _NOT_ONE_CALL,
+    ),
+    "no XML report": (_suite_step("backend-rest", run="make coverage-shard-rest"), _NOT_ONE_CALL),
+    "another variable": (
+        _suite_step("backend-rest", run="make coverage-shard-rest COV_XML=1 SERVICES=acl"),
+        _NOT_ONE_CALL,
+    ),
+    "no upload": (
+        lambda j: j["backend-rest"]["steps"].pop(1),
+        "backend-rest writes coverage reports and has 0 steps uploading them",
+    ),
+    "an upload before the suites": (
+        lambda j: j["backend-rest"]["steps"].reverse(),
+        "backend-rest's coverage upload does not always follow its suites",
+    ),
+    "an upload only when green": (
+        lambda j: j["backend-rest"]["steps"][1].update({"if": FULL_RUN}),
+        "backend-rest's coverage upload does not always follow its suites",
+    ),
+    "two uploads under one name": (
+        lambda j: j["backend-rest"]["steps"][1]["with"].update(name="coverage-report-execution"),
+        "2 steps upload the artifact coverage-report-execution",
+    ),
+    "an env on backend": (_set("backend", env={"BASH_ENV": "x"}), "backend sets env,"),
+    "defaults on backend": (_set("backend", defaults=_NO_SHELL), "backend sets defaults,"),
+    "an env on a shard": (_set("backend-rest", env=_DRY_RUN), "backend-rest sets env,"),
+    "defaults on a shard": (
+        _set("backend-rest", defaults=_NO_SHELL),
+        "backend-rest sets defaults,",
+    ),
+    "an env on the docs-only make step": (
+        lambda j: j["backend-guards"]["steps"][1].update(env=_DRY_RUN),
+        "backend-guards has a step that calls make with an env",
+    ),
+    "an env on a make step that runs no suite": (
+        lambda j: j["backend-guards"]["steps"].append(
+            {"if": FULL_RUN, "run": "make check-herd-common-closure", "env": _DRY_RUN}
+        ),
+        "backend-guards has a step that calls make with an env",
+    ),
+    "a checkout of another commit": (
+        _checkout("backend-rest", ref="main"),
+        "backend-rest's checkout sets ref,",
+    ),
+    "a checkout of another repository": (
+        _checkout("backend-guards", repository="someone/fork"),
+        "backend-guards's checkout sets repository,",
+    ),
+    "a checkout of some files": (
+        _checkout("backend-execution", **{"sparse-checkout": "services"}),
+        "backend-execution's checkout sets sparse-checkout,",
+    ),
+    "a checkout to another directory": (
+        _checkout("backend-rest", path="elsewhere"),
+        "backend-rest's checkout sets path,",
+    ),
+}
+
+# Broken keys at the workflow's top level, beside sound jobs.
+BROKEN_TOPS = {
+    "an env at the top": ({"env": _DRY_RUN}, "ci.yml's top level sets env,"),
+    "defaults at the top": ({"defaults": _NO_SHELL}, "ci.yml's top level sets defaults,"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BROKEN_SHARDS))
+def test_the_shard_scan_refuses_a_broken_layout(case: str):
+    edit, expected = BROKEN_SHARDS[case]
+    problems = _scan(_shards(edit))
+    assert any(expected in p for p in problems), (case, problems)
+
+
+@pytest.mark.parametrize("case", sorted(BROKEN_TOPS))
+def test_the_shard_scan_refuses_a_broken_top_level(case: str):
+    top, expected = BROKEN_TOPS[case]
+    problems = _scan(_shards(**top))
+    assert any(expected in p for p in problems), (case, problems)
+
+
+def test_the_job_name_scan_sees_an_id_and_a_name_in_any_workflow():
+    workflows = {
+        "a.yml": {"jobs": {"backend": {}, "x": {"name": "backend"}, "y": {}}},
+        "b.yml": {"jobs": {"backend": {"name": "other"}, "z": {"name": "backend"}}},
+    }
+    assert jobs_called_backend(workflows) == ["a.yml: backend", "a.yml: x", "b.yml: z"]

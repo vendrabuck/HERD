@@ -38,11 +38,11 @@ an untracked one does not), decoded as UTF-8 with surrogate escapes, so a name w
 spaces, newlines, or non-ASCII characters is judged as written. The guard never
 passes vacuously: it FAILS, and does not skip, when git is not on PATH, when the
 repository root is not the top level of a git work tree, or when `ls-files` lists no
-path. The `backend` CI job checks the repository out with `actions/checkout`, which
-makes a git work tree with a shallow history (`ls-files` reads only the index) when
-git is on the runner and an archive without `.git` otherwise, which this guard then
-refuses; it runs this file through `make coverage-parallel`, whose `test-root`
-prerequisite runs `tests/unit/`.
+path. The `backend-guards` CI job checks the repository out with `actions/checkout`,
+which makes a git work tree with a shallow history (`ls-files` reads only the index)
+when git is on the runner and an archive without `.git` otherwise, which this guard then
+refuses; it runs this file through `make coverage-shard-guards`, whose `test-root`
+prerequisite runs `tests/unit/` (a docs-only change runs `make test-root` itself).
 
 Limits:
 
