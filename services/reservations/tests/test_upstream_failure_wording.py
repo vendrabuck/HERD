@@ -91,6 +91,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._loop_steps import EXPIRATION_STEPS
+
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 SENTINEL = "upstream-text-sentinel-9c4e"
@@ -785,21 +787,13 @@ class _StopLoop(Exception):
 @pytest.mark.parametrize(
     ("loop", "step", "line"),
     [
-        ("expiration_loop", "_run_expiration_cycle", "Expiration cycle failed"),
-        ("expiration_loop", "_run_reminder_cycle", "Expiry reminder cycle failed"),
-        ("expiration_loop", "_run_fork_archive_reconcile", "Fork archive reconcile cycle failed"),
-        (
-            "expiration_loop",
-            "_run_pending_prune_reconcile",
-            "Pending fork-prune reconcile cycle failed",
-        ),
+        *(("expiration_loop", step, line) for step, line in EXPIRATION_STEPS.items()),
         (
             "purpose_classify_loop",
             "_run_purpose_classify_reconcile",
             "Purpose classify reconcile cycle failed",
         ),
     ],
-    ids=lambda value: value if value.startswith("_run") else None,
 )
 async def test_a_loop_cycle_that_raises_an_error_status_logs_only_its_label(
     monkeypatch, caplog, loop, step, line
@@ -807,22 +801,16 @@ async def test_a_loop_cycle_that_raises_an_error_status_logs_only_its_label(
     """A cycle that raises an error status out of the loop: the cycle line names the
     status and attaches no traceback; any other step is a no-op."""
 
-    async def noop():
+    async def noop(*_args):
         return None
 
     async def stop(_seconds):
         raise _StopLoop
 
-    async def fail():
+    async def fail(*_args):
         raise _status_error(502)
 
-    for name in (
-        "_run_expiration_cycle",
-        "_run_reminder_cycle",
-        "_run_fork_archive_reconcile",
-        "_run_pending_prune_reconcile",
-        "_run_purpose_classify_reconcile",
-    ):
+    for name in (*EXPIRATION_STEPS, "_run_purpose_classify_reconcile"):
         monkeypatch.setattr(expiration, name, fail if name == step else noop)
     monkeypatch.setattr(expiration.asyncio, "sleep", stop)
     caplog.set_level(logging.DEBUG)

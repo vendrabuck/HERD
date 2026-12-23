@@ -60,6 +60,9 @@ COLUMN_EXEMPTIONS = {
     "reservations.owner_name": (
         "the caller's username from the token, which auth holds to users.username varchar(100)"
     ),
+    "reservation_devices.device_name": (
+        "the device's name from inventory, held to the column by usable_device_name"
+    ),
     "outbox.subject": "a NATS subject the service names in its own code",
 }
 

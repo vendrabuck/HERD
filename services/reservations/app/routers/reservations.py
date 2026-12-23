@@ -395,7 +395,8 @@ async def get_calendar_reservations(
     the client wrote; a bound with no UTC equivalent is a 422 before any lookup.
 
     The only route that answers other users' reservations to a non-admin, so it
-    withholds each one's `wiring_refusal` (RES-FORK-21, `_withhold_wiring_refusal`).
+    withholds each one's `wiring_refusal` (RES-FORK-21) and `device_names`
+    (RES-VIEW-10), through `_withhold_from_other_users`.
     """
     range_start = _as_utc(range_start, "range_start")
     range_end = _as_utc(range_end, "range_end")
@@ -421,24 +422,26 @@ async def get_calendar_reservations(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    return _withhold_wiring_refusal(
+    return _withhold_from_other_users(
         [ReservationResponse.model_validate(r) for r in reservations],
         user_id,
         is_admin=role in ("admin", "superadmin"),
     )
 
 
-def _withhold_wiring_refusal(
+def _withhold_from_other_users(
     answers: list[ReservationResponse], caller_id: uuid.UUID, *, is_admin: bool
 ) -> list[ReservationResponse]:
-    """Null the `wiring_refusal` of every answer the caller does not own, unless the
-    caller is an admin (RES-FORK-21): the refusal is the owner's and an admin's, like
-    the fork itself (RES-FORK-4). Every other route that answers a reservation
-    answers only the owner or an admin."""
+    """Take out of every answer the caller does not own, unless the caller is an admin,
+    what only the owner and an admin may read: the `wiring_refusal` (RES-FORK-21), like
+    the fork itself (RES-FORK-4), and the stored `device_names` (RES-VIEW-10), which the
+    owner could read when they booked and this caller perhaps never could. Every other
+    route that answers a reservation answers only the owner or an admin."""
     if not is_admin:
         for answer in answers:
             if answer.user_id != caller_id:
                 answer.wiring_refusal = None
+                answer.device_names = {}
     return answers
 
 
@@ -672,9 +675,9 @@ async def get_utilization_report_csv(
         fleet_devices = await fetch_fleet_devices(auth_header)
         if fleet_devices is None:
             raise HTTPException(status_code=503, detail="Inventory service is unreachable")
-    elif section == "activity":
-        # The activity section names its devices from inventory and fails soft: an
-        # inventory that cannot answer leaves the device names empty (OPS-REPORT-14).
+    elif section in ("activity", "device", "device_purpose"):
+        # The sections with device rows name them from inventory and fail soft: when it
+        # cannot answer, a row takes the name the reservations kept (OPS-REPORT-14).
         device_names = device_names_from_fleet(await fetch_fleet_devices(auth_header))
     try:
         report = await build_utilization_report(

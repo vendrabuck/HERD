@@ -4,6 +4,7 @@ import io
 import logging
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta, timezone
 
 import httpx
@@ -303,9 +304,12 @@ async def build_utilization_report(
     reservations whose status is in `activity_status_filter` and counts activity
     (RES-ACTIVITY-1), every counting status when it is None; for each, the hours of
     its measured window at `now` (RES-ACTIVITY-7) that start in the report window,
-    from one grouped ledger read (`report_ledger`), summed per user and per device.
-    `device_names` names the device rows (an empty name for a device it lacks); the
+    from one grouped ledger read (`report_ledger`), summed per user and per device; the
     group rows are rolled up by the route (`rollup_activity_by_group`).
+
+    `device_names` is inventory's current name of each device it holds. Every device row
+    of every section takes that name, else the one the counted reservations kept for
+    the device (`_kept_device_names`), else an empty one (OPS-REPORT-25).
     """
     window_start = to_utc_instant(window_start)
     window_end = to_utc_instant(window_end)
@@ -348,6 +352,9 @@ async def build_utilization_report(
 
     result = await db.execute(stmt)
     reservations = result.scalars().all()
+    device_names = _kept_device_names(reservations) | {
+        device_id: name for device_id, name in (device_names or {}).items() if name.strip()
+    }
 
     # The activity section's inputs: the ledger start, then one grouped read of the
     # window's ledger rows (OPS-REPORT-19).
@@ -592,6 +599,7 @@ async def build_utilization_report(
                 hours=round(device_hours[did] + transit_device_hours.get(did, 0.0), 4),
                 transit_reservations=transit_device_count.get(did, 0),
                 transit_hours=round(transit_device_hours.get(did, 0.0), 4),
+                device_name=device_names.get(did, ""),
             )
             for did in set(device_hours) | set(transit_device_hours)
         ),
@@ -630,6 +638,7 @@ async def build_utilization_report(
                 purpose_category=category,
                 reservations=user_purpose_count[(uid, category)],
                 device_hours=round(user_purpose_hours[(uid, category)], 4),
+                owner_name=user_names.get(uid, ""),
             )
             for uid, category in user_purpose_count
         ),
@@ -652,6 +661,7 @@ async def build_utilization_report(
                 transit_device_hours=round(
                     transit_device_purpose_hours.get((did, category), 0.0), 4
                 ),
+                device_name=device_names.get(did, ""),
             )
             for did, category in set(device_purpose_count) | set(transit_device_purpose_count)
         ),
@@ -702,9 +712,19 @@ async def build_utilization_report(
             since=since,
             scope=ACTIVITY_SCOPE,
             by_user=_activity_rows(activity_users, activity_user_names),
-            by_device=_activity_rows(activity_devices, device_names or {}),
+            by_device=_activity_rows(activity_devices, device_names),
         ),
     )
+
+
+def _kept_device_names(reservations: Iterable[Reservation]) -> dict[uuid.UUID, str]:
+    """The name these reservations keep for each of their devices (RES-CREATE-24). A
+    device that joined two of them under two names has the later one."""
+    joined = sorted(
+        (m for r in reservations for m in r.devices if m.device_name),
+        key=lambda m: to_utc_instant(m.added_at),
+    )
+    return {m.device_id: m.device_name for m in joined}
 
 
 def _add_activity(
@@ -1181,8 +1201,9 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
     multiple purpose categories, so a per-user or per-device row cannot carry
     a single category value without losing information. "device" and
     "device_purpose" gained transit_reservations/transit_hours (transit_
-    device_hours on the latter) columns in phase 3 (ADR 0013); the existing
-    columns keep their original order.
+    device_hours on the latter) columns in phase 3 (ADR 0013), and both a
+    device_name, as "user_purpose" an owner_name, in issue #2150; each new column
+    is the last one, so the existing columns keep their positions.
     """
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -1204,6 +1225,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
                 "reservation_count",
                 "transit_reservations",
                 "transit_hours",
+                "device_name",
             ]
         )
         for b in report.by_device:
@@ -1214,6 +1236,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
                     b.reservation_count,
                     b.transit_reservations,
                     f"{b.transit_hours:.4f}",
+                    csv_safe_cell(b.device_name),
                 ]
             )
     elif section == "fleet":
@@ -1240,10 +1263,18 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
         for b in report.by_purpose:
             writer.writerow([b.purpose_category, b.reservations, f"{b.device_hours:.4f}"])
     elif section == "user_purpose":
-        writer.writerow(["user_id", "purpose_category", "reservations", "device_hours"])
+        writer.writerow(
+            ["user_id", "purpose_category", "reservations", "device_hours", "owner_name"]
+        )
         for b in report.by_user_purpose:
             writer.writerow(
-                [str(b.user_id), b.purpose_category, b.reservations, f"{b.device_hours:.4f}"]
+                [
+                    str(b.user_id),
+                    b.purpose_category,
+                    b.reservations,
+                    f"{b.device_hours:.4f}",
+                    csv_safe_cell(b.owner_name),
+                ]
             )
     elif section == "device_purpose":
         writer.writerow(
@@ -1254,6 +1285,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
                 "device_hours",
                 "transit_reservations",
                 "transit_device_hours",
+                "device_name",
             ]
         )
         for b in report.by_device_purpose:
@@ -1265,6 +1297,7 @@ def report_to_csv(report: UtilizationReport, section: str) -> str:
                     f"{b.device_hours:.4f}",
                     b.transit_reservations,
                     f"{b.transit_device_hours:.4f}",
+                    csv_safe_cell(b.device_name),
                 ]
             )
     elif section == "purpose_suggested":
