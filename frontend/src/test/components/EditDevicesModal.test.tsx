@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
@@ -26,6 +26,7 @@ beforeAll(() => {
 });
 
 import { server } from "../mocks/server";
+import { flushPending } from "../flushPending";
 import { tabTo } from "../rowNavigationHarness";
 import { EditDevicesModal } from "@/components/reservations/EditDevicesModal";
 import { useAuthStore } from "@/stores/authStore";
@@ -100,11 +101,14 @@ function renderModal(
     onClose: () => void;
     onUpdated: () => void;
     reservation: Reservation;
+    client: QueryClient;
   }> = {},
 ) {
-  const client = createQueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  const client =
+    overrides.client ??
+    createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
   const onClose = overrides.onClose ?? vi.fn();
   const onUpdated = overrides.onUpdated ?? vi.fn();
   const utils = render(
@@ -1329,7 +1333,8 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
 
 // Issue #2169: an admin adds to another user's reservation only devices its
 // owner can see (RES-PATCH-7). A candidate outside the server's answer is a
-// marked row; without an answer nothing is marked and one line says so.
+// marked row; without an answer nothing is marked, and one line says when the
+// read failed.
 describe("EditDevicesModal marks what the reservation's owner cannot see (issue #2169)", () => {
   const ACCESS = `/api/reservations/${RESERVATION.id}/owner-device-access`;
   const UNCHECKED = "Could not check which devices alice can see. The save checks it.";
@@ -1420,7 +1425,9 @@ describe("EditDevicesModal marks what the reservation's owner cannot see (issue 
     renderModal();
     await screen.findByText("switch-delta");
     await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(notice()).toBeNull());
+    // Nothing shows before the answer either: wait until it was taken in.
+    await flushPending();
+    expect(notice()).toBeNull();
     expect(addNames()).toHaveLength(3);
   });
 
@@ -1437,20 +1444,19 @@ describe("EditDevicesModal marks what the reservation's owner cannot see (issue 
     expect(asked).not.toHaveBeenCalled();
   });
 
-  it("while the answer loads, marks nothing and shows the line; then marks", async () => {
+  it("while the answer loads, marks nothing and says nothing; then marks", async () => {
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
-    setup(async () => {
+    const asked = setup(async () => {
       await held;
       return judged("d-3")();
     });
     renderModal();
     await screen.findByText("switch-delta");
-    expect(notice()?.textContent).toBe(UNCHECKED);
-    // Not announced as a failure: the read is still out.
-    expect(notice()).not.toHaveAttribute("role");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
+    expect(notice()).toBeNull();
     expect(addNames()).toHaveLength(3);
     // Added before the answer came: said in the selected list, and Save stays
     // enabled, since the server judges the save.
@@ -1489,6 +1495,45 @@ describe("EditDevicesModal marks what the reservation's owner cannot see (issue 
     await act(() => client.invalidateQueries({ queryKey: ["reservations"] }));
     await waitFor(() => expect(notice()?.textContent).toBe(UNCHECKED));
     expect(addNames()).toHaveLength(3);
+  });
+
+  // The app's client keeps an answer fresh for 30 s (`src/queryClient.ts`), so
+  // these two hold only through the read's own staleTime and gcTime.
+  const appLikeClient = () =>
+    createQueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+
+  it("does not keep the answer once the dialog closes: reopened, it asks again and marks nothing until told", async () => {
+    let reopened = false;
+    const asked = setup(() => (reopened ? new Promise<Response>(() => {}) : judged("d-3")()));
+    const client = appLikeClient();
+    const first = renderModal({ client });
+    await row("switch-delta");
+    // The detail dialog unmounts Edit Resources when it closes.
+    first.unmount();
+    await flushPending(0);
+    reopened = true;
+    renderModal({ client });
+    await screen.findByText("switch-delta");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+    expect(addNames()).toHaveLength(3);
+  });
+
+  it("asks again when the window regains focus, and marks by the new answer", async () => {
+    let granted = false;
+    setup(() => (granted ? judged("d-3", "d-4")() : judged("d-3")()));
+    renderModal({ client: appLikeClient() });
+    await row("switch-delta");
+    expect(addNames()).toEqual(["Add switch-gamma"]);
+    granted = true;
+    try {
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await waitFor(() => expect(addNames()).toEqual(["Add switch-gamma", "Add switch-delta"]));
+    } finally {
+      focusManager.setFocused(undefined);
+    }
   });
 
   it("uses the fixed words when the owner's name is blank, and never part of an id", async () => {

@@ -1856,13 +1856,14 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   answer. A marked card starts no drag and its title is
   `<owner_name> cannot see this device` (`The owner cannot see this device` for an empty
   or blank name, never any part of an id), before any `Not available: <status>`. Marking
-  hides no card. While the answer is loading, and after it failed, nothing is marked and
-  the line `Could not check which devices <owner_name> can see. The save checks it.`
-  stands above the list, as in Edit Resources (RES-PATCH-14). Outside live edit, for the
+  hides no card. While the answer is loading nothing is marked and nothing is said; after
+  the read failed nothing is marked and the line `Could not check which devices
+  <owner_name> can see. The save checks it.` stands above the list. The marks are as of
+  the last read, as in Edit Resources (RES-PATCH-14). Outside live edit, for the
   owner, and on a reservation that is not `ACTIVE` or `PENDING`, nothing is read, marked,
   or said. \
   Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerDeviceAccess`, `ownerCannotSeeText`); `frontend/src/hooks/useOwnerDeviceAccess.ts` (`useOwnerDeviceAccess`); `frontend/src/pages/TopologyEditorPage.tsx` (`ownerAccess`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`marks for an %s exactly the devices the owner cannot see and the reservation does not hold`, `marks nothing when the owner is an admin`, `%s asks nothing and marks nothing`); `frontend/src/test/components/EquipmentBrowser.test.tsx` (`marks exactly the devices outside the answer that are not on the reservation`, `starts no drag of a marked card, and says why on it`, `while the answer is %s, marks nothing and shows the line above the list`, `marks nothing and shows no line when nothing is judged, or outside live edit`, `excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`marks for an %s exactly the devices the owner cannot see and the reservation does not hold`, `marks nothing when the owner is an admin`, `%s asks nothing and marks nothing`); `frontend/src/test/components/EquipmentBrowser.test.tsx` (`marks exactly the devices outside the answer that are not on the reservation`, `starts no drag of a marked card, and says why on it`, `while the answer is %s, marks nothing, and shows the line only for a failure`, `marks nothing and shows no line when nothing is judged, or outside live edit`, `excludes devices already placed on the canvas`, `hides exclusive reserved devices when the show-reserved toggle is off`, `refuses to start a drag for an unavailable device card`, `renders dynamic templates in their own section as drag sources`, `drags a card with the application/herd-network-element MIME carrying element_type and a default label`)
 - **TOPO-UI-4.** Dropping a device already on the canvas adds nothing; a dynamic template
   adds one placeholder per template (a re-drop is a no-op, and none in live edit); a
   network element always adds a new node with a fresh element id. A drop places its node
@@ -1874,7 +1875,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   toast `<owner_name> cannot see this device`, so a drag begun before the answer came, or
   in another window, places nothing. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`, `placeCanvasItem`, `isPaletteLocked`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`refuses a drop of a marked device with the reason, and takes the others`, `while %s, takes every device and shows the line`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`refuses a drop of a marked device with the reason, and takes the others`, `while %s, takes every device, and shows the line only after a failure`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
 - **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder,
   when both ends are network elements, or when two devices differ in topology type; a
   device-to-element line opens the attach dialog instead of the wiring dialog. One
@@ -2630,10 +2631,12 @@ reservation's fork opens read-only.
   with the canvas (TOPO-UIFORK-2); the add's PATCH, sent by an admin on another user's
   reservation, adds only devices the owner can see (`reservations.md`, RES-PATCH-7), and
   the draft's autosave (`PUT /reservations/{id}/fork/canvas`) names only such devices
-  too (RES-FORK-4). The palette marks the devices those two would refuse and the canvas
-  takes none of them (TOPO-UI-3, TOPO-UI-4, issue #2169), so a refused draft holds a
-  device placed while the marks were not in hand, placed another way than from the
-  palette, or taken from the owner's view since. The debounce sends no second PUT for a draft the server refused with
+  too (RES-FORK-4). The palette marks the devices those two would refuse; a drop, an
+  "Add to canvas" press, and Modify on an AI proposal place none that is marked
+  (TOPO-UI-3, TOPO-UI-4, AI-UI-5, issue #2169). A refused draft therefore holds a device
+  placed while the marks were not in hand, one of an AI proposal still under review
+  (its ghosts are part of the draft), one a restored fork version brought back, or one
+  taken from the owner's view since the marks were read. The debounce sends no second PUT for a draft the server refused with
   403 (an edit sends the next one; leaving the editor or opening a history view sends an
   unsaved draft once, as it does any); while the canvas it refused is on screen the live-edit bar reads
   `Draft not saved: <the server's sentence>. Remove the devices the owner cannot see from the canvas to save the draft.`

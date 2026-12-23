@@ -1,5 +1,5 @@
 import type { Reservation } from "@/types/reservation.types";
-import { ownerLabel } from "@/lib/nameLabels";
+import { ownerLabel, resolvedDeviceLabel } from "@/lib/nameLabels";
 import { isolated } from "@/lib/operatorText";
 
 /**
@@ -7,9 +7,9 @@ import { isolated } from "@/lib/operatorText";
  * marks them (issue #2169, RES-PATCH-16). The server is the judge of every save
  * (RES-PATCH-7, RES-FORK-4) and answers here with the judge's own set, so a
  * device is marked only when that answer is in hand and leaves the device out:
- * while the answer is loading, and when it failed, nothing is marked and
- * `unchecked` puts one line above the list instead. The page is never stricter
- * than the save.
+ * while the answer is loading, and when it failed, nothing is marked, and
+ * `failed` puts one line above the list. The marks are as of the last read: a
+ * device the owner was given since stays marked until the next one.
  */
 
 /** The answer of `GET /reservations/{id}/owner-device-access`, once checked. */
@@ -20,18 +20,15 @@ export type OwnerDeviceAnswer =
 export interface OwnerDeviceAccess {
   /** The owner's name as the reservation holds it; empty or blank reads as "the owner". */
   ownerName: string;
-  /** An answer is wanted and not in hand: loading, or failed. */
-  unchecked: boolean;
   /** The read ended without a usable answer. */
   failed: boolean;
-  /** Whether the save would refuse adding this device because the owner cannot see it. */
+  /** Whether, by the last answer, the save would refuse adding this device because the owner cannot see it. */
   refuses: (deviceId: string) => boolean;
 }
 
 /** Nothing to mark and nothing to say: no answer is wanted. */
 export const NO_OWNER_JUDGEMENT: OwnerDeviceAccess = {
   ownerName: "",
-  unchecked: false,
   failed: false,
   refuses: () => false,
 };
@@ -51,7 +48,6 @@ export function ownerDeviceAccess(
   const usable = failed ? undefined : answer;
   return {
     ownerName: reservation.owner_name,
-    unchecked: usable === undefined,
     failed,
     refuses: (deviceId) =>
       usable !== undefined &&
@@ -70,4 +66,24 @@ export function ownerCannotSeeLabel(ownerName: string | null | undefined): strin
 export function ownerCannotSeeText(ownerName: string | null | undefined): string {
   const { text, named } = ownerLabel(ownerName, true);
   return `${named ? isolated(text) : text} cannot see this device`;
+}
+
+/**
+ * The toast for the devices of an AI proposal that Modify left out: each by its
+ * name, isolated, or the fixed words for a name that is blank or missing.
+ */
+export function ownerCannotSeeProposedText(
+  ownerName: string | null | undefined,
+  deviceNames: readonly (string | null | undefined)[],
+): string {
+  const owner = ownerLabel(ownerName, true);
+  const devices = deviceNames.map((name) => {
+    const { text, named } = resolvedDeviceLabel(name);
+    return named ? isolated(text) : text;
+  });
+  const what =
+    devices.length === 1
+      ? "this device, so it was not placed"
+      : "these devices, so they were not placed";
+  return `${owner.named ? isolated(owner.text) : owner.text} cannot see ${what}: ${devices.join(", ")}`;
 }

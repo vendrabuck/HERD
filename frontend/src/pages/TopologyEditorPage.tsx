@@ -63,7 +63,7 @@ import {
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
 import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
-import { ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
+import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
 import { useAIStatus } from "@/api/ai";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
@@ -1572,10 +1572,27 @@ function TopologyEditorInner() {
   const handleProposalModify = useCallback(() => {
     // Keep the ghost nodes/edges visible so the user can edit them manually.
     // Accepting them becomes an implicit part of saving the topology.
-    acceptProposalNodes();
+    // Issue #2169: the planner picks from every device this admin can see, so a
+    // device the palette marks is left out here, as a drop of it is refused.
+    // Accept is not judged: it books the admin's own reservation.
+    const proposed = nodes.filter((n) => n.data?.isProposal);
+    const refused = proposed.flatMap((n) => {
+      if (!isDeviceNode(n)) return [];
+      const { device } = n.data as DeviceNodeData;
+      return ownerAccess.refuses(device.id) ? [{ nodeId: n.id, name: device.name }] : [];
+    });
+    acceptProposalNodes(new Set(refused.map((r) => r.nodeId)));
     setPendingProposal(null);
-    toast("Proposal accepted for editing");
-  }, [acceptProposalNodes]);
+    if (refused.length > 0) {
+      toastErrorUntilDismissed(
+        ownerCannotSeeProposedText(ownerAccess.ownerName, refused.map((r) => r.name)),
+        { className: BREAK_ANYWHERE_CLASS },
+      );
+    }
+    if (refused.length === 0 || refused.length < proposed.length) {
+      toast("Proposal accepted for editing");
+    }
+  }, [acceptProposalNodes, nodes, ownerAccess]);
 
   const handleProposalReject = useCallback(() => {
     rejectProposalNodes();

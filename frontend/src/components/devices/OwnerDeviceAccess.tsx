@@ -5,7 +5,7 @@ import type { OwnerDeviceAccess } from "@/lib/ownerDeviceAccess";
 
 // What the page shows of the owner's device access (issue #2169,
 // `@/lib/ownerDeviceAccess`): the reason on a marked row, and the one line for
-// an answer that is not in hand.
+// a read that failed.
 
 function OwnerName({ ownerName, startsSentence = false }: { ownerName: string; startsSentence?: boolean }) {
   const { text, named } = ownerLabel(ownerName, startsSentence);
@@ -23,9 +23,9 @@ export function OwnerCannotSee({ ownerName }: { ownerName: string }) {
 }
 
 /**
- * The line above a device list whose marks could not be worked out, while the
- * answer loads and after it failed. Nothing is marked then, and the save is
- * still judged. Announced (`role="status"`) only once the read has failed.
+ * The line above a device list whose marks could not be worked out because the
+ * read failed. Nothing is marked then, and the save is still judged. While the
+ * answer loads nothing is marked either, and nothing is said.
  */
 export function OwnerAccessNotice({
   access,
@@ -34,11 +34,11 @@ export function OwnerAccessNotice({
   access: OwnerDeviceAccess;
   className?: string;
 }) {
-  if (!access.unchecked) return null;
+  if (!access.failed) return null;
   return (
     <p
       data-testid="owner-access-notice"
-      role={access.failed ? "status" : undefined}
+      role="status"
       className={cn("text-xs text-gray-600", className)}
     >
       Could not check which devices <OwnerName ownerName={access.ownerName} /> can

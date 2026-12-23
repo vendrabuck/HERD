@@ -816,13 +816,13 @@ describe("EquipmentBrowser marks what the reservation's owner cannot see (issue 
   it.each([
     ["loading", false],
     ["failed", true],
-  ])("while the answer is %s, marks nothing and shows the line above the list", async (_, failed) => {
+  ])("while the answer is %s, marks nothing, and shows the line only for a failure", async (_, failed) => {
     renderWithProviders(
       <EquipmentBrowser onAddToCanvas={() => true} ownerAccess={access(undefined, failed)} />,
     );
     expect(await button("fw-hidden")).not.toHaveAttribute("aria-disabled");
-    expect(screen.getByTestId("owner-access-notice").textContent).toBe(
-      "Could not check which devices alice can see. The save checks it.",
+    expect(screen.queryByTestId("owner-access-notice")?.textContent).toBe(
+      failed ? "Could not check which devices alice can see. The save checks it." : undefined,
     );
   });
 
