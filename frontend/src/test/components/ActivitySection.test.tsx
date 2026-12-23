@@ -1,5 +1,5 @@
 import { http, HttpResponse, type HttpHandler } from "msw";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -344,6 +344,27 @@ describe("devices the listing does not name (issue #2075)", () => {
       await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "vm-1"]));
     },
   );
+
+  it("the Inventory and Routes tabs name a deleted device by the kept name too (issue #2150)", async () => {
+    const pathfind = http.post("/api/cabling/pathfind/batch", () =>
+      HttpResponse.json({
+        results: [
+          {
+            source_device_id: DEV_A,
+            target_device_id: DEV_B,
+            reachable: true,
+            hop_count: 1,
+            paths: [[{ device_id: DEV_A, port_in: null, port_out: "eth1" }, { device_id: DEV_B, port_in: "eth0", port_out: null }]],
+          },
+        ],
+      }),
+    );
+    renderModal({ ...BASE, device_names: { [DEV_B]: "vm-1" } }, {}, [batch(none), pathfind]);
+    fireEvent.click(await screen.findByRole("button", { name: "Inventory" }));
+    expect(await screen.findByRole("button", { name: /^vm-1/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Routes" }));
+    expect(await screen.findAllByText("vm-1")).toHaveLength(2);
+  });
 
   it("says Unknown device, not Hidden device and never the id, when the batch read fails", async () => {
     setCaller(OWNER, "user");
