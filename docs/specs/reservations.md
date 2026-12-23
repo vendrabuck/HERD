@@ -40,7 +40,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
 | Reservation | One booking: owner, window `[start_time, end_time)`, status, purpose text, optional purpose category, optional parent topology | reservations | `reservations` table (`Reservation` in `services/reservations/app/models/reservation.py`) |
-| Device membership | One device booked by one reservation. `device_id` is a bare inventory id, no foreign key; `device_name` is the name the device had when it joined, null when not known (RES-CREATE-23) | reservations | `reservation_devices` (`ReservationDevice`, `device_name` from migration 0026) |
+| Device membership | One device booked by one reservation. `device_id` is a bare inventory id, no foreign key; `device_name` is the name the device had when it joined, null when not known (RES-CREATE-24) | reservations | `reservation_devices` (`ReservationDevice`, `device_name` from migration 0026) |
 | Dynamic request | One requested hypervisor-backed instance. Its `id` is the request id execution keys idempotent creation on; `template_id` is a bare inventory template id | reservations | `reservation_dynamic_requests` (`ReservationDynamicRequest`) |
 | Topology type | `PHYSICAL` or `CLOUD`, derived from the booked devices | reservations (copied from inventory) | `reservations.topology_type` |
 | Parent topology | The topology the booking was made from. `topology_id` is a bare cabling id, no foreign key | cabling | `reservations.topology_id` |
@@ -338,7 +338,7 @@ as confirmed under its lock (RES-PATCH-15).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-23, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
+| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-24, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-LIST-16, RES-PURPOSE-17, RES-ACTIVITY-11 |
 | GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-VIEW-10, RES-PURPOSE-17 |
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
@@ -550,29 +550,6 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   keeps the plain `Reservation created` toast. \
   Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`, `handleSubmit`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorInner`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessWithAction`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/lib/openReservation.ts` (`RESERVATION_CREATED_TEXT`, `OPEN_RESERVATION_LABEL`, `RESERVATION_CREATED_TOAST_ID`, `openReservationState`) \
   Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`starts with the AI dialogs' default window, one to five hours from now, when asked to prefill`, `starts empty without prefillWindow, as the Reservations page opens it`, `never overwrites a time the user entered, on a later render or a later clock`, `books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration with its action and Dismiss; the action closes it, then runs`, `Dismiss closes it without running the action`, `a second toast under the same id replaces the first instead of stacking, and offers the latest action`, `without an id, two toasts stack`)
-- **RES-CREATE-23.** A reservation keeps, with each device it holds, the name the device
-  had when it joined the reservation (`reservation_devices.device_name`, issue #2150), so
-  that the device still has a name after it is deleted, as execution deletes every
-  instance device when its reservation ends. The name is written in the transaction that
-  writes the membership, from the device record the writer already read, so no writer makes
-  a call for it, and it is one the reservation's owner could read then: a create stores
-  what the owner's own token read (RES-CREATE-9); a device edit stores the name of each
-  ADDED device, which the owner can see whoever edits (RES-PATCH-7); and the attach of
-  instance devices (RES-DYN-11), which reads as the system, stores a name only from a
-  record with a `request_id`, the one kind of device inventory shows its reservation's
-  owner through the reservation (INV-VIS-9). It is never
-  refreshed: a device that stays in the reservation keeps the name it joined with, whatever
-  it is renamed to. Only a missing name is filled in, by the owner's own edit of the device
-  set (not by an admin's, whose read says nothing of what the owner may still see) or by
-  RES-SWEEP-12. A device an edit removes takes its name with it. The name is stored as
-  inventory gave it, never trimmed; a name that is not a string, is empty or only white
-  space, holds a NUL, or is longer than 255 characters is not stored, nor is the id in its
-  place. The column is null, "not known", for such a name, for a device whose record could
-  not be read, and on a row written before migration 0026, which fills in nothing, or by a
-  replica of the release before it, whose own device edits leave the names of the devices
-  they keep in place. \
-  Enforced in: `services/reservations/app/models/reservation.py` (`ReservationDevice`, `Reservation`, `usable_device_name`, `DEVICE_NAME_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`create_reservation`, `update_reservation`, `apply_provision_result`, `_device_names`, `_judged_as_system`) \
-  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_only_a_name_the_column_takes_is_kept_and_as_given`, `test_create_stores_each_devices_name`, `test_an_edit_names_the_added_device_and_keeps_the_name_a_device_joined_with`, `test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name`, `test_the_attach_names_instance_devices_only`, `test_no_writer_goes_past_the_methods_that_take_the_names`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_upgrade_adds_one_nullable_column_every_existing_row_reads_null`, `test_a_replica_of_the_release_before_writes_the_upgraded_table`, `test_offline_sql_on_postgres_is_one_add_and_one_drop`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`)
 - **RES-CREATE-23.** A refused create (422) or edit (400) whose sentence names things by
   id answers the same ids as data beside `detail`, which keeps the sentence unchanged for
   machine readers (the shape of RES-CONFLICT-6; issue #2152): `missing_device_ids`, every
@@ -596,6 +573,29 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   proposal role (AI-COMMIT-11). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`RefusalNamingIds`, `_fetch_devices`, `_fetch_dynamic_templates`, `_validate_topology_connectivity`); `services/reservations/app/routers/reservations.py` (`_refusal_response`); `frontend/src/lib/reservationRefusal.ts` (`refusedByNameText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
   Pinned by: `services/reservations/tests/test_refusal_ids_beside.py` (`test_a_create_naming_devices_inventory_leaves_out_lists_them_beside_the_sentence`, `test_an_edit_naming_a_missing_device_lists_it_beside_the_sentence`, `test_a_dynamic_request_naming_a_missing_template_lists_it_beside_the_sentence`, `test_unreachable_edges_name_their_two_devices_beside_the_sentence`, `test_a_refusal_that_names_no_id_answers_its_sentence_alone`); `frontend/src/test/lib/reservationRefusal.test.ts` (`names a device that was not found, without saying whether it is deleted or hidden`, `names a template through its own lookup, else in words`, `names both ends of each line that cannot be wired, and bounds the list`, `is null for any other failure, so the caller shows the server's sentence`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`names a device the server did not find, not by the id in its sentence (issue #2152)`, `names a dynamic template the server did not find, from the list it was picked in (issue #2152)`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`names a device the server did not find, not by its id (issue #2152)`); `tests/integration/test_names_not_ids.py` (`test_a_create_naming_a_deleted_device_answers_its_id_beside_the_sentence`)
+- **RES-CREATE-24.** A reservation keeps, with each device it holds, the name the device
+  had when it joined the reservation (`reservation_devices.device_name`, issue #2150), so
+  that the device still has a name after it is deleted, as execution deletes every
+  instance device when its reservation ends. The name is written in the transaction that
+  writes the membership, from the device record the writer already read, so no writer makes
+  a call for it, and it is one the reservation's owner could read then: a create stores
+  what the owner's own token read (RES-CREATE-9); a device edit stores the name of each
+  ADDED device, which the owner can see whoever edits (RES-PATCH-7); and the attach of
+  instance devices (RES-DYN-11), which reads as the system, stores a name only from a
+  record with a `request_id`, the one kind of device inventory shows its reservation's
+  owner through the reservation (INV-VIS-9). It is never
+  refreshed: a device that stays in the reservation keeps the name it joined with, whatever
+  it is renamed to. Only a missing name is filled in, by the owner's own edit of the device
+  set (not by an admin's, whose read says nothing of what the owner may still see) or by
+  RES-SWEEP-12. A device an edit removes takes its name with it. The name is stored as
+  inventory gave it, never trimmed; a name that is not a string, is empty or only white
+  space, holds a NUL, or is longer than 255 characters is not stored, nor is the id in its
+  place. The column is null, "not known", for such a name, for a device whose record could
+  not be read, and on a row written before migration 0026, which fills in nothing, or by a
+  replica of the release before it, whose own device edits leave the names of the devices
+  they keep in place. \
+  Enforced in: `services/reservations/app/models/reservation.py` (`ReservationDevice`, `Reservation`, `usable_device_name`, `DEVICE_NAME_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`create_reservation`, `update_reservation`, `apply_provision_result`, `_device_names`, `_judged_as_system`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_only_a_name_the_column_takes_is_kept_and_as_given`, `test_create_stores_each_devices_name`, `test_an_edit_names_the_added_device_and_keeps_the_name_a_device_joined_with`, `test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name`, `test_the_attach_names_instance_devices_only`, `test_no_writer_goes_past_the_methods_that_take_the_names`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_upgrade_adds_one_nullable_column_every_existing_row_reads_null`, `test_a_replica_of_the_release_before_writes_the_upgraded_table`, `test_offline_sql_on_postgres_is_one_add_and_one_drop`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -1164,7 +1164,7 @@ pending-prune reconcile, and the names of instance devices that lack one.
   Enforced in: `services/reservations/app/main.py` (`lifespan`); `services/reservations/app/tasks/expiration.py` (`purpose_classify_loop`) \
   Pinned by: `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_purpose_classify_task_uses_its_own_interval_setting`); `services/reservations/tests/test_coverage_gaps.py` (`test_expiration_loop_no_longer_drives_purpose_classify_reconcile`)
 - **RES-SWEEP-12.** Each tick stores the name of nameless instance devices of live
-  reservations (RES-CREATE-23): it takes the next at most 50 (`DEVICE_NAME_FILL_BATCH`)
+  reservations (RES-CREATE-24): it takes the next at most 50 (`DEVICE_NAME_FILL_BATCH`)
   memberships without a name on `PENDING_PROVISION` and `ACTIVE` reservations with a
   dynamic request, in (`reservation_id`, `device_id`) order, going on where the last tick
   stopped and starting again after the last one, reads each device through inventory's
@@ -1678,7 +1678,7 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   within 10 seconds (`Cable peer names were not read in time`). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_cable_peer_names`, `DEVICE_NOT_IN_RESERVATION`); `services/reservations/app/services/reservation_service.py` (`_DEVICE_HOLDING_STATUSES`); `services/reservations/app/services/cable_peer_names.py` (`fetch_cable_peer_names`, `PEER_NAMES_DEADLINE_SECONDS`, `CONNECTIONS_PAGE_SIZE`, `INVENTORY_BATCH_MAX_IDS`); `services/common/herd_common/connection_types.py` (`connection_type_is_switch`, `SWITCH_CONNECTION_TYPES`); `services/reservations/app/schemas/reservation.py` (`CablePeerNamesResponse`, `CablePeerName`) \
   Pinned by: `services/reservations/tests/test_cable_peer_names.py` (`test_the_owner_reads_the_names_of_the_far_ends_and_nothing_else`, `test_every_status_is_classified`, `test_names_are_answered_only_while_the_reservation_holds_its_devices`, `test_in_a_status_with_no_names_the_404s_are_unchanged`, `test_only_a_far_end_that_is_a_switch_is_named`, `test_an_admin_reads_anyones`, `test_a_user_who_does_not_own_it_learns_nothing_and_nothing_is_asked`, `test_a_device_the_reservation_does_not_hold_is_404_and_nothing_is_asked`, `test_a_device_with_no_cables_names_nothing_and_asks_inventory_nothing`, `test_a_far_end_inventory_does_not_return_is_left_out_and_a_blank_name_is_kept`, `test_a_loopback_and_a_repeated_far_end_are_asked_once`, `test_every_page_of_cables_is_read_and_names_are_asked_in_batches`, `test_an_empty_page_ends_the_walk_whatever_the_total_says`, `test_an_unusable_answer_is_503_with_fixed_words`, `test_a_transport_failure_is_503_naming_the_service`, `test_no_internal_token_is_503_and_sends_nothing`, `test_reads_not_done_within_the_deadline_are_503`, `test_no_database_connection_is_held_during_the_reads`); `services/inventory/tests/test_switch_connection_types.py` (`test_every_connection_type_is_classified`, `test_each_connection_type_is_a_switch_exactly_when_classified_so`, `test_the_shared_set_is_exactly_the_switch_members`, `test_anything_else_is_not_a_switch`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`, `test_the_cable_peer_names_read_tells_anyone_else_nothing`)
-- **RES-VIEW-10.** Every reservation answer carries `device_names`, the names RES-CREATE-23
+- **RES-VIEW-10.** Every reservation answer carries `device_names`, the names RES-CREATE-24
   keeps, by device id: only once the reservation is `COMPLETED`, `CANCELLED`, or `FAILED`,
   and only for a device whose name is known; `{}` otherwise. Until it has ended inventory
   refuses to delete a device it holds (`inventory.md`), so its current name can be read and

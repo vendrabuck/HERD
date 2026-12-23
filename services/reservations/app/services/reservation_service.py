@@ -207,7 +207,7 @@ def _instance_request_ids(devices: Iterable[dict]) -> dict[str, uuid.UUID]:
 
 def _device_names(devices: Iterable[dict]) -> dict[uuid.UUID, str]:
     """The name each device record from inventory gives its device, for the memberships
-    to keep (RES-CREATE-23); a device with no usable name is left out."""
+    to keep (RES-CREATE-24); a device with no usable name is left out."""
     names = {uuid.UUID(str(d["id"])): usable_device_name(d.get("name")) for d in devices}
     return {device_id: name for device_id, name in names.items() if name is not None}
 
@@ -2907,7 +2907,7 @@ async def _judged_as_system(
     Only an instance device's name is answered. This read knows nothing of who may see
     a device, and an instance device is the one kind inventory shows to the owner of
     the live reservation that holds it, so its name may be kept on that reservation
-    (RES-CREATE-23)."""
+    (RES-CREATE-24)."""
     results = await _fetch_devices_best_effort(device_ids)
     exclusive: set[str] = set()
     unread = {str(d) for d in device_ids}
@@ -4883,7 +4883,7 @@ async def update_reservation(
         # device keeps the name it joined with; all flushed in the single commit below.
         # The names were read with the caller's token. An added device is one the owner
         # can see (RES-PATCH-7), but a kept one may be hidden from them by now, so only
-        # the owner's own edit names a kept device that has no name (RES-CREATE-23).
+        # the owner's own edit names a kept device that has no name (RES-CREATE-24).
         reservation.replace_devices(
             data.device_ids,
             _device_names(new_devices),

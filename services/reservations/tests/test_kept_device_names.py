@@ -1,6 +1,6 @@
 """The device names a reservation keeps (issue #2150).
 
-- RES-CREATE-23: every writer of a reservation's device set (create, the device edit, the
+- RES-CREATE-24: every writer of a reservation's device set (create, the device edit, the
   attach of instance devices) stores each device's name with its membership; a device
   that stays keeps the name it joined with. A scan of `app/` holds the writers to the two
   model methods that take the names.
@@ -184,7 +184,7 @@ def test_only_a_name_the_column_takes_is_kept_and_as_given(value, kept):
     assert usable_device_name(value) == kept
 
 
-# --- The writers (RES-CREATE-23) --------------------------------------------------
+# --- The writers (RES-CREATE-24) --------------------------------------------------
 
 
 @pytest.mark.parametrize("ahead", [timedelta(0), timedelta(days=1)], ids=["now", "scheduled"])

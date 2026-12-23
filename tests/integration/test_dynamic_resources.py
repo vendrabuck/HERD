@@ -1727,7 +1727,7 @@ async def _calendar_rows(client) -> dict[str, dict]:
 async def test_an_ended_reservation_names_its_torn_down_instance_device(
     admin_client, user_client, gated_dynamic, fresh_devices
 ):
-    """Issue #2150 (RES-CREATE-23, RES-VIEW-10, RES-CAL-3, OPS-REPORT-14): a regular
+    """Issue #2150 (RES-CREATE-24, RES-VIEW-10, RES-CAL-3, OPS-REPORT-14): a regular
     user books a physical device plus one instance; the reservation ends and execution
     deletes the instance device. The owner's reads and the admin's calendar and report
     still name it. The physical device, renamed meanwhile, keeps in the reservation the

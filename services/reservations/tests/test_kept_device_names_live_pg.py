@@ -1,4 +1,4 @@
-"""Postgres-live proof of the stored device names (issue #2150, RES-CREATE-23, RES-SWEEP-12).
+"""Postgres-live proof of the stored device names (issue #2150, RES-CREATE-24, RES-SWEEP-12).
 
 test_kept_device_names.py pins the rules on SQLite, which orders and compares a UUID as
 text, checks no column width, and shares one connection between sessions. On the real

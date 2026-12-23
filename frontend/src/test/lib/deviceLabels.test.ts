@@ -114,13 +114,14 @@ describe("reservationDeviceLabel", () => {
 
   // Issue #2150 (RES-VIEW-10): the name the reservation kept stands in only where
   // the reads have no name for the device to give.
-  it.each<[DeviceNameState, string]>([
+  const KEPT_CASES: [DeviceNameState, string][] = [
     [{ kind: "named", name: "fw-now" }, "fw-now"],
     [{ kind: "pending" }, LOADING_NAME_LABEL],
     [{ kind: "unnamed" }, UNNAMED_DEVICE_LABEL],
     [{ kind: "withheld" }, "fw-kept"],
     [{ kind: "failed" }, "fw-kept"],
-  ])("with a kept name, %j reads %s, for either role", (state, text) => {
+  ];
+  it.each(KEPT_CASES)("with a kept name, %j reads %s, for either role", (state, text) => {
     for (const isAdmin of [true, false]) {
       expect(reservationDeviceLabel(state, isAdmin, "fw-kept").text).toBe(text);
     }

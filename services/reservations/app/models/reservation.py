@@ -43,7 +43,7 @@ def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
 
 
 def usable_device_name(value: object) -> str | None:
-    """A device's name as a reservation keeps it (RES-CREATE-23), or None when
+    """A device's name as a reservation keeps it (RES-CREATE-24), or None when
     inventory gave none that can be kept: not a string, empty or only white space,
     longer than the column, or holding a NUL, which PostgreSQL refuses in a text
     column. Kept exactly as given, never trimmed."""
@@ -246,7 +246,7 @@ class Reservation(Base):
     # response serialization, NATS payloads, reporting, and the expiration task never
     # triggers a lazy load (MissingGreenlet). Device order is not preserved. The
     # service writes the set through `add_devices` and `replace_devices` only, which
-    # keep each device's name with it (RES-CREATE-23); assigning `device_ids`, as the
+    # keep each device's name with it (RES-CREATE-24); assigning `device_ids`, as the
     # tests do, stores memberships with no name.
     devices: Mapped[list["ReservationDevice"]] = relationship(
         "ReservationDevice",
@@ -272,7 +272,7 @@ class Reservation(Base):
 
     def add_devices(self, device_ids: Iterable[uuid.UUID], names: Mapping[uuid.UUID, str]) -> None:
         """Add each device the reservation does not hold yet, with its name from
-        `names`; a device `names` lacks joins with no name (RES-CREATE-23)."""
+        `names`; a device `names` lacks joins with no name (RES-CREATE-24)."""
         held = {member.device_id for member in self.devices}
         for device_id in device_ids:
             if device_id not in held:
@@ -290,7 +290,7 @@ class Reservation(Base):
     ) -> None:
         """Make `device_ids` the reservation's device set. A device that stays keeps
         its membership row, so the name it joined with; only one that has none takes
-        the name in `names`, and only when `name_kept` (RES-CREATE-23). A device that
+        the name in `names`, and only when `name_kept` (RES-CREATE-24). A device that
         leaves takes its row, and its name, with it."""
         wanted = list(device_ids)
         for member in [m for m in self.devices if m.device_id not in wanted]:
@@ -428,7 +428,7 @@ class ReservationDevice(Base):
     device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # The name the device had when it joined the reservation (issue #2150, migration
-    # 0026, RES-CREATE-23), a name the reservation's owner could read then; never
+    # 0026, RES-CREATE-24), a name the reservation's owner could read then; never
     # refreshed. NULL when it is not known: a row written before the column, or by a
     # replica that predates it, or for a device whose record could not be read.
     device_name: Mapped[str | None] = mapped_column(String(DEVICE_NAME_MAX_LENGTH), nullable=True)

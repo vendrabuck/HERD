@@ -1,4 +1,4 @@
-"""Migration 0026 (RES-CREATE-23): reservation_devices.device_name.
+"""Migration 0026 (RES-CREATE-24): reservation_devices.device_name.
 
 0026 adds the column nullable with no default (every existing row reads NULL, "name not
 known") and drops it on downgrade. The upgrade runs for real through Alembic's Operations

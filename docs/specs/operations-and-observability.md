@@ -2951,7 +2951,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `by_device` and `by_device_purpose`, `name` in the activity section's `by_device`. It is
   the name inventory's device list gives now, when the report read that list, whose names
   an admin may read; else the one the report's reservations kept (`reservations.md`,
-  RES-CREATE-23), the latest joined when they kept several; else empty. So a deleted
+  RES-CREATE-24), the latest joined when they kept several; else empty. So a deleted
   device, an instance device of an ended reservation above all, is named, a renamed one has
   its new name, and a report whose inventory read failed still names what was booked. A row
   is empty for a deleted device no counted reservation kept a name for, which includes one

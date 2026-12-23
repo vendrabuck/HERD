@@ -718,7 +718,7 @@ async def build_utilization_report(
 
 
 def _kept_device_names(reservations: Iterable[Reservation]) -> dict[uuid.UUID, str]:
-    """The name these reservations keep for each of their devices (RES-CREATE-23). A
+    """The name these reservations keep for each of their devices (RES-CREATE-24). A
     device that joined two of them under two names has the later one."""
     joined = sorted(
         (m for r in reservations for m in r.devices if m.device_name),

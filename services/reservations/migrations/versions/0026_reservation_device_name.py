@@ -3,7 +3,7 @@
 A reservation stored only the ids of its devices, so once a device was deleted nothing
 could name it again, and execution deletes every dynamic instance device when its
 reservation ends (issue #2150). Each membership now keeps the name the device had when
-it joined the reservation (RES-CREATE-23), written in the transaction that writes the
+it joined the reservation (RES-CREATE-24), written in the transaction that writes the
 membership.
 
 One nullable column add with no default, so no row is rewritten and the table's lock is
