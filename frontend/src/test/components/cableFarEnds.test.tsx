@@ -248,7 +248,7 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     );
     void client.invalidateQueries({ queryKey: ["connections"] });
     expect(
-      await screen.findByText(/Could not refresh this device's connections\./),
+      await screen.findByText("Could not refresh this device's connections.", { exact: false }),
     ).toBeInTheDocument();
     expect(td).toHaveTextContent("core-sw, p1");
   });
