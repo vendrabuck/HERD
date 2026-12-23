@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from herd_common.acl import user_has_manage_or_owns_active_reservation_internal
 from herd_common.device_config import connection_type_supports_configure
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -105,13 +106,18 @@ async def _reservation_active(client: httpx.AsyncClient, reservation_id: uuid.UU
     if resp.status_code != 200:
         return False
     try:
-        data = resp.json()
-    except ValueError:
+        is_active = read_json_body(resp, expect=dict).get("is_active")
+        if not isinstance(is_active, bool):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        # Unusable, so "do not fire" like any failure (issues #1096, #2032).
+        logger.warning(
+            "apply scheduler: the status read of reservation %s answered an unusable body (%s)",
+            reservation_id,
+            exc.reason,
+        )
         return False
-    if not isinstance(data, dict):
-        # Not an object: unusable, so "do not fire" like any failure (issue #1096).
-        return False
-    return bool(data.get("is_active"))
+    return is_active
 
 
 # Pinned (issue #704): tests and any future caller match on this exact

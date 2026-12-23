@@ -25,6 +25,12 @@ def device_id(template: str, index: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"herd-test/{template}/{index}"))
 
 
+def template_id(template: str) -> str:
+    """The template's UUID string: inventory's ids are UUIDs, and a read refuses any
+    other (issue #2032)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"herd-test/{template}"))
+
+
 @dataclass
 class WindowUpstream:
     # template name -> each device's status now, in inventory order
@@ -40,7 +46,7 @@ class WindowUpstream:
             {
                 "id": device_id(template, i),
                 "name": f"{template}-{i}",
-                "template_id": f"tpl-{template}",
+                "template_id": template_id(template),
                 "template_name": template,
                 "topology_type": "PHYSICAL",
                 "status": status,
@@ -66,12 +72,13 @@ class WindowUpstream:
         path = request.url.path
         if request.method == "GET" and path.endswith("/templates"):
             items = [
-                {"id": f"tpl-{name}", "name": name, "vendor": None, "model": None}
+                {"id": template_id(name), "name": name, "vendor": None, "model": None}
                 for name in self.templates
             ]
             return httpx.Response(200, json={"items": items, "total": len(items)})
         if request.method == "GET" and path.endswith("/devices"):
-            template = request.url.params["template_id"].removeprefix("tpl-")
+            asked = request.url.params["template_id"]
+            template = next(name for name in self.templates if template_id(name) == asked)
             limit = int(request.url.params["limit"])
             devices = self.devices(template)
             return httpx.Response(200, json={"items": devices[:limit], "total": len(devices)})
