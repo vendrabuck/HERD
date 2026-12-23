@@ -109,12 +109,13 @@ def _in_turn(ahead):
     """The job may go: it is a dry run, or no apply of its device due before it is still
     `ahead` (issue #2254, CFG-SCHED-2).
 
-    So a configuration is never sent after one of the same device that was due later. Two
-    jobs due at the same instant go by id, the tie rule of the job list (CFG-JOB-8). A dry
-    run sends nothing to the device (docs/DRIVERS.md, "Dry-run support"), so it neither
-    waits nor is waited for. That order is total, so the first unfinished apply of a
-    device never waits for another. A finished job never becomes unfinished again, so a
-    claim that finds none ahead stays right for every job recorded by then.
+    So the configurations of one device are sent in the order they were due (CFG-SCHED-2
+    names what this cannot order). Two jobs due at the same instant go by id, the tie
+    rule of the job list (CFG-JOB-8). A dry run sends nothing to the device
+    (docs/DRIVERS.md, "Dry-run support"), so it neither waits nor is waited for. That
+    order is total, so the first unfinished apply of a device never waits for another. A
+    finished job never becomes unfinished again, so a claim that finds none ahead stays
+    right for every job recorded by then.
     """
     return or_(
         DeviceConfigApplyJob.dry_run.is_(True),
@@ -635,8 +636,8 @@ async def _fire_jobs(
     rolls it back, before the crash is recorded and before the next job is
     touched. So one job's failure never fails another job's claim, and the crash
     write never waits on a lock that session held. (A job left `pending` or `running`
-    holds back the later applies of its own device: `_in_turn`.) The job id and the claim time
-    are fixed before anything that can raise.
+    holds back the later applies of its own device: `_in_turn`.) The job id and the
+    claim time are fixed before anything that can raise.
     """
     for job_id in job_ids:
         claimed_at = _utc_now()
