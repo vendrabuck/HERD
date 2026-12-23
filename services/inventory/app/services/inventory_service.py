@@ -4,13 +4,14 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
+from herd_common.connection_types import DUT_CONNECTION_TYPES
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.device import Device, DeviceStatus, TopologyType
-from app.models.driver_package import ConnectionType, DriverPackage
+from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.schemas.device import DEVICE_NAME_MAX_LENGTH, DeviceCreate, DeviceUpdate
 from app.services.db_refusal import UNIQUE_VIOLATION, read_committed, sqlstate_of
@@ -204,7 +205,7 @@ async def list_devices(
         dut_template_ids = (
             select(DeviceTemplate.id)
             .outerjoin(DriverPackage, DeviceTemplate.driver_id == DriverPackage.id)
-            .where(DriverPackage.connection_type == ConnectionType.MANAGEMENT.value)
+            .where(DriverPackage.connection_type.in_(DUT_CONNECTION_TYPES))
         )
         query = query.where(Device.template_id.in_(dut_template_ids))
     if search:

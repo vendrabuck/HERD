@@ -191,8 +191,18 @@ class Driver:
             "simulated": self.dry_run,
         }
 
+    def _read_access_vlan(self, port, vlan_id):
+        # No device to ask: the answer is always that the port is in the VLAN named.
+        self._record(
+            f"show interfaces {port} switchport | include Access Mode VLAN",
+            response=f"Access Mode VLAN: {vlan_id}",
+        )
+        return vlan_id
+
     def remove_from_vlan(self, port, vlan_id):
-        self._record(f"interface {port}; no switchport access vlan {vlan_id}")
+        # One access VLAN per port: reset it only when it is the VLAN named.
+        if self._read_access_vlan(port, vlan_id) == vlan_id:
+            self._record(f"interface {port}; no switchport access vlan {vlan_id}")
         return {
             "success": True,
             "port": port,
@@ -265,9 +275,19 @@ class Driver:
             "simulated": self.dry_run,
         }
 
+    def _read_access_vlan(self, port, vlan_id):
+        # No device to ask: the answer is always that the port is in the VLAN named.
+        self._record(
+            f"do show interfaces {port} switchport | include Access Mode VLAN",
+            response=f"Access Mode VLAN: {vlan_id}",
+        )
+        return vlan_id
+
     def remove_from_vlan(self, port, vlan_id):
-        self._record(f"interface {port}", response="(config-if)#")
-        self._record(f"no switchport access vlan {vlan_id}", response="(config-if)#")
+        # One access VLAN per port: reset it only when it is the VLAN named.
+        if self._read_access_vlan(port, vlan_id) == vlan_id:
+            self._record(f"interface {port}", response="(config-if)#")
+            self._record(f"no switchport access vlan {vlan_id}", response="(config-if)#")
         return {
             "success": True,
             "port": port,
