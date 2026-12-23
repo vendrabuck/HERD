@@ -109,8 +109,6 @@ const HONEST_CUTS: Record<string, string> = {
     "the reservation's own short id, not a device",
   "/src/components/reservations/AIAssistantTab.tsx: nextConversationId":
     "an assistant conversation's id, shown as such, not a device",
-  "/src/components/reservations/ReservationDetailModal.tsx: g.templateId":
-    "a dynamic template's id where its name is not known, outside issue #2141 (devices only)",
 };
 
 function rawReads(text: string): string[] {
@@ -238,11 +236,11 @@ describe("the scan itself", () => {
       "/src/components/reservations/X.tsx: g.templateId",
     ]);
     expect(
-      cutOffenders("/src/components/reservations/ReservationDetailModal.tsx", "g.templateId.slice(0, 8)"),
+      cutOffenders("/src/components/reservations/AIAssistantTab.tsx", "nextConversationId.slice(0, 8)"),
     ).toEqual([]);
     // A listed line passes only in its own file and only for its own receiver.
     expect(
-      cutOffenders("/src/components/reservations/ReservationDetailModal.tsx", "d.id.slice(0, 8)"),
-    ).toEqual(["/src/components/reservations/ReservationDetailModal.tsx: d.id"]);
+      cutOffenders("/src/components/reservations/AIAssistantTab.tsx", "d.id.slice(0, 8)"),
+    ).toEqual(["/src/components/reservations/AIAssistantTab.tsx: d.id"]);
   });
 });

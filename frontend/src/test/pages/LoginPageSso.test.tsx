@@ -837,7 +837,8 @@ describe("the Sign in with button (ADR 0016)", () => {
     const { client, page } = renderLogin();
     await settled(client, "success");
     expect(screen.getByRole("button", { name: "Sign in with <img src=x onerror=alert(1)>" })).toBeInTheDocument();
-    expect(page().querySelector("img")).toBeNull();
+    // The logo is the page's only image.
+    expect(page().querySelectorAll("img:not([src^='/herd.svg'])")).toHaveLength(0);
   });
 });
 

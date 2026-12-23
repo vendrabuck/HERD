@@ -19,6 +19,8 @@ import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { suggestionDistribution, suggestionTopCategory } from "@/lib/purposeClassify";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { userLabel, type NameLabel } from "@/lib/nameLabels";
 import { loadState } from "@/lib/loadState";
 import type { PurposeReviewItem } from "@/types/reservation.types";
 
@@ -39,11 +41,7 @@ export function PurposeReviewPage() {
   const { data } = reviewQuery;
   const { data: categoriesData } = usePurposeCategories();
   const categories = categoriesData?.categories ?? [];
-  const { data: users } = useAllUsers();
-  const userLabel = (id: string): string => {
-    const match = users?.find((u) => u.id === id);
-    return match ? match.username : id.slice(0, 8);
-  };
+  const usersQuery = useAllUsers();
 
   const accept = useAcceptPurposeSuggestion();
   const dismiss = useDismissPurposeSuggestion();
@@ -192,7 +190,7 @@ export function PurposeReviewPage() {
                       key={item.reservation_id}
                       item={item}
                       categories={categories}
-                      userLabel={userLabel(item.user_id)}
+                      owner={userLabel(item.user_id, usersQuery)}
                       onAccept={(category) => handleAccept(item.reservation_id, category)}
                       onDismiss={() => handleDismiss(item.reservation_id)}
                     />
@@ -215,13 +213,13 @@ const ACCEPT_UNAVAILABLE_REASON = "The suggested category is not shown";
 function PurposeReviewRow({
   item,
   categories,
-  userLabel,
+  owner,
   onAccept,
   onDismiss,
 }: {
   item: PurposeReviewItem;
   categories: string[];
-  userLabel: string;
+  owner: NameLabel;
   onAccept: (category: string | null) => void;
   onDismiss: () => void;
 }) {
@@ -244,7 +242,7 @@ function PurposeReviewRow({
         <div>
           <p className="text-sm text-gray-900">{item.purpose || "-"}</p>
           <p className="text-xs text-gray-500">
-            {userLabel} - {start} to {end} - {item.device_count} device
+            <NameOrWords label={owner} kind="User" id={item.user_id} /> - {start} to {end} - {item.device_count} device
             {item.device_count === 1 ? "" : "s"}
           </p>
         </div>

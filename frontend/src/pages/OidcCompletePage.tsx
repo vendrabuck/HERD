@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { adoptSignInTokens, exchangeOidcHandoff } from "@/api/auth";
+import { HerdMark } from "@/components/layout/HerdMark";
 import type { LoginRedirectState } from "@/lib/login";
 import { SSO_COMPLETE_PATH, SSO_EXCHANGE_FAILED_PATH, type OidcExchangeResult } from "@/lib/sso";
 import { tokenSubject } from "@/stores/authStore";
@@ -83,10 +84,8 @@ export function OidcCompletePage() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-50">
       <div className="w-full max-w-sm bg-white rounded-xl shadow-sm border border-gray-200 p-8 text-center">
-        <div className="mx-auto mb-4 w-12 h-12 rounded-lg bg-slate-800 flex items-center justify-center">
-          <span className="font-mono font-bold text-2xl text-sky-400" aria-hidden="true">
-            H
-          </span>
+        <div className="mb-4 flex justify-center">
+          <HerdMark />
         </div>
         <p role="status" className="text-sm text-gray-500">
           Signing in...

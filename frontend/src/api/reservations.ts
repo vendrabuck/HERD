@@ -245,6 +245,61 @@ export function useAdminReservationsByIds(ids: string[]) {
   return useQueries({ queries: ids.map(adminLookup) });
 }
 
+// The most ids one list read may name (the reservations service's
+// RESERVATION_LIST_MAX_IDS, RES-LIST-16).
+const RESERVATION_IDS_CHUNK = 100;
+
+/** What names a reservation: its purpose and its owner's name. */
+type ReservationNameParts = Pick<Reservation, "id" | "purpose" | "owner_name">;
+
+/**
+ * The reservations behind `ids`, for an admin to read by name (issue #2152):
+ * the admin list with the repeated `id` filter (RES-LIST-16), one read per 100
+ * distinct ids, never one per row. An id the answer leaves out has no
+ * reservation, so the map does not hold it. An answer of another shape, or one
+ * that holds an id that was not asked for (a service older than the filter),
+ * fails the read, so a misread never reads as "no such reservation".
+ */
+export async function fetchAdminReservationNames(
+  ids: readonly string[],
+): Promise<Map<string, ReservationNameParts>> {
+  const distinct = [...new Set(ids)];
+  const found = new Map<string, ReservationNameParts>();
+  for (let i = 0; i < distinct.length; i += RESERVATION_IDS_CHUNK) {
+    const chunk = distinct.slice(i, i + RESERVATION_IDS_CHUNK);
+    const params = new URLSearchParams({ all: "true", limit: String(chunk.length) });
+    for (const id of chunk) params.append("id", id);
+    const resp = await apiClient.get<{ items?: unknown }>("/reservations/", { params });
+    const items = resp.data?.items;
+    const asked = new Set(chunk);
+    if (
+      !isListOf(
+        items,
+        (r) =>
+          hasFields(r, {
+            id: (id) => typeof id === "string" && asked.has(id),
+            purpose: (purpose) => purpose === null || typeof purpose === "string",
+            owner_name: isString,
+          }),
+      )
+    ) {
+      throw new Error("The reservation names answer could not be read");
+    }
+    for (const r of items as ReservationNameParts[]) found.set(r.id, r);
+  }
+  return found;
+}
+
+/** `fetchAdminReservationNames` for a page of ids; asks nothing while `ids` is empty. */
+export function useAdminReservationNames(ids: readonly string[]) {
+  const key = [...new Set(ids)].sort();
+  return useQuery({
+    queryKey: ["reservations", "admin-names", key],
+    queryFn: () => fetchAdminReservationNames(key),
+    enabled: key.length > 0,
+  });
+}
+
 /**
  * The same lookup outside a component (a refusal that arrives after its
  * dialog closed): each reservation that could be read, by id; one that could

@@ -3,7 +3,6 @@ import {
   HIDDEN_DEVICE_LABEL,
   LOADING_NAME_LABEL,
   SWITCH_NAME_UNAVAILABLE_LABEL,
-  cableEndLabel,
   reservationDeviceLabel,
   wiringSwitchLabel,
 } from "@/lib/deviceLabels";
@@ -115,19 +114,5 @@ describe("reservationDeviceLabel", () => {
     expect(LOADING_NAME_LABEL).toBe("Loading name");
     expect(HIDDEN_DEVICE_LABEL).toBe("Hidden device");
     expect(UNKNOWN_DEVICE_LABEL).toBe("Unknown device");
-  });
-});
-
-// Issue #2154, TOPO-CONN-15: the name a cable carries for the device at its end.
-describe("cableEndLabel", () => {
-  it.each([
-    ["core-sw", { text: "core-sw", named: true }],
-    [" core sw ", { text: " core sw ", named: true }],
-    ["", { text: UNNAMED_DEVICE_LABEL, named: false }],
-    ["  ", { text: UNNAMED_DEVICE_LABEL, named: false }],
-    [null, { text: UNKNOWN_DEVICE_LABEL, named: false }],
-    [undefined, { text: UNKNOWN_DEVICE_LABEL, named: false }],
-  ])("labels %j", (name, label) => {
-    expect(cableEndLabel(name)).toEqual(label);
   });
 });

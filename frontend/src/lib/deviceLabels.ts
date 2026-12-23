@@ -97,15 +97,10 @@ export function wiringSwitchLabel(
 }
 
 /**
- * The label of the device at one end of a cable, from the name the cable list
- * answers with it (issue #2154, TOPO-CONN-15): the name as given; `Unnamed
- * device` when it is empty or only white space; `Unknown device` when the answer
- * holds none (the name could not be read, or there is no such device). Never any
- * part of the id.
+ * A failed wiring row's reason as a person reads it (issue #2152): the pinned
+ * reasons name the row's switch by its id (`L2 switch <id> not found`), which
+ * the row's heading already names, so the id is left out.
  */
-export function cableEndLabel(name: string | null | undefined): DeviceLabel {
-  if (name === null || name === undefined) return { text: UNKNOWN_DEVICE_LABEL, named: false };
-  return usableName(name) === undefined
-    ? { text: UNNAMED_DEVICE_LABEL, named: false }
-    : { text: name, named: true };
+export function wiringErrorText(lastError: string, switchId: string): string {
+  return lastError.split(` ${switchId}`).join("");
 }

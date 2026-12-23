@@ -368,7 +368,9 @@ in no group can be cabled to anything.
   Enforced in: `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
   Pinned by: `services/cabling/tests/test_service_unit.py` (`test_rejects_cross_group_connection`, `test_allows_shared_group_connection`, `test_allows_when_either_device_ungrouped`)
 - **TOPO-BOUND-2.** Membership is read from inventory with the caller's own JWT (5 s); a
-  404 for either device refuses the row with 422 `Device <id> does not exist`. The
+  404 for either device refuses the row with 422 `Device A does not exist` or `Device B
+  does not exist`, the end as the body and the create forms name it, never the device's
+  id (issue #2152; `Device A` when both are gone, since A is looked up first). The
   existence check runs only while the boundary is on. \
   Enforced in: `services/cabling/app/services/device_group_guard.py` (`fetch_device_group_ids`, `DeviceNotFoundError`); `services/cabling/app/services/connection_service.py` (`_enforce_device_group_boundary`) \
   Pinned by: `services/cabling/tests/test_service_unit.py` (`test_rejects_connection_when_device_does_not_exist`); `services/cabling/tests/test_route_handlers_direct.py` (`test_device_group_guard_404_raises_device_not_found`, `test_device_group_guard_returns_group_ids`)
@@ -721,6 +723,12 @@ TOPO-TVER-5 (section 4).
   2026-11-28: walk every page rather than add a Load older control). \
   Enforced in: `frontend/src/components/topology-editor/HistoryPanel.tsx` (`HistoryPanel`); `frontend/src/api/topologies.ts` (`useAllTopologyVersions`); `frontend/src/api/paging.ts` (`uniqueById`); `frontend/src/components/ui/LoadError.tsx` (`LoadErrorNotice`) \
   Pinned by: `frontend/src/test/components/HistoryPanel.test.tsx` (`a short history is one request and lists every version`, `201 versions, past the old 200 cap, list version 1 and version 201`, `501 versions, past one page, walk two pages and list the oldest and the newest`, `a version saved between two page reads is listed once, not twice`, `a failed second page shows the load error, never the first page alone`, `a failed refresh keeps the rows under a refresh notice, never the load error beside them`, `a restore through the editor's mutation walks the list again and shows the new version`, `View, Restore, and Compare reach the oldest version of a long history`)
+- **TOPO-VER-7.** The version diff names each added, removed, and modified node as
+  TOPO-UI-36 says and each line by its layer and ports (`unnamed ports` when it has
+  neither), a modified one as version `b` holds it, never by its id; opening a row shows
+  the stored entry as JSON, ids included (issue #2152). \
+  Enforced in: `frontend/src/components/topology-editor/VersionDiffDialog.tsx` (`VersionDiffDialog`); `frontend/src/components/topology-editor/diffLabels.tsx` (`edgeLabel`, `named`); `frontend/src/lib/canvasNodes.ts` (`canvasNodeLabel`) \
+  Pinned by: `frontend/src/test/components/VersionDiffDialog.test.tsx` (`names an added node, never by its id, and reveals the payload when a row is expanded (issue #2152)`, `names a line by its layer and ports, and nameless nodes in words, never by id (issue #2152)`)
 
 **Out of scope.** Fork versions are section 8.12.
 
@@ -1021,9 +1029,13 @@ editor's Routing panel (section 8.16).
   applies to it: save answers 422 (TOPO-FORK-14), validation reports `l3_malformed`
   with no inventory call, and fork create drops the switch's intent. The limit is one
   constant shared with execution's drive-time check (WIRE-L3-20), compared through one
-  function, so this check is exactly as strict as execution's. \
-  Enforced in: `services/cabling/app/services/l3_intent.py` (`walk_l3_nodes`, `_refuse_switches_over_the_route_limit`, `route_limit_message`); `services/common/herd_common/l3_route_limit.py` (`MAX_ROUTES_PER_SWITCH`, `route_limit_exceeded`) \
-  Pinned by: `services/cabling/tests/test_l3_intent.py` (`test_a_switch_at_the_route_limit_parses`, `test_a_switch_one_route_over_the_limit_is_malformed_with_the_exact_message`, `test_duplicates_do_not_count_against_the_route_limit`, `test_the_route_limit_counts_a_switch_merged_across_its_nodes`, `test_routes_two_nodes_of_one_switch_share_count_once_toward_the_limit`, `test_a_shape_malformed_node_after_an_over_limit_switch_keeps_canvas_order`, `test_the_tolerant_parser_drops_an_over_limit_switch_and_keeps_the_others`); `services/cabling/tests/test_l3_validation.py` (`test_a_switch_over_the_route_limit_reports_l3_malformed_naming_it`); `services/cabling/tests/test_fork_l3_routes.py` (`test_save_route_422_when_a_switch_is_over_the_route_limit`, `test_save_route_stores_a_switch_at_the_route_limit`)
+  function, so this check is exactly as strict as execution's. The message keeps the id
+  for machine readers; the editor puts the switch's name on the canvas in its place
+  (`routingSentence`, through the refusal's `node_id`) in the fork save toast and in the
+  Routing panel's reason line, `Unknown device` for a node no longer on the canvas (issue
+  #2152). \
+  Enforced in: `services/cabling/app/services/l3_intent.py` (`walk_l3_nodes`, `_refuse_switches_over_the_route_limit`, `route_limit_message`); `services/common/herd_common/l3_route_limit.py` (`MAX_ROUTES_PER_SWITCH`, `route_limit_exceeded`); `frontend/src/lib/l3.ts` (`routingSentence`) \
+  Pinned by: `frontend/src/test/lib/l3.test.ts` (`puts the switch's name where the route-limit sentence holds its id`, `leaves every other sentence as it is`); `frontend/src/test/components/RoutingPanel.test.tsx` (`names the switch in the route-limit detail, never by its id (issue #2152)`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a route-limit refusal names the switch as the canvas does, never by its id (issue #2152)`); `services/cabling/tests/test_l3_intent.py` (`test_a_switch_at_the_route_limit_parses`, `test_a_switch_one_route_over_the_limit_is_malformed_with_the_exact_message`, `test_duplicates_do_not_count_against_the_route_limit`, `test_the_route_limit_counts_a_switch_merged_across_its_nodes`, `test_routes_two_nodes_of_one_switch_share_count_once_toward_the_limit`, `test_a_shape_malformed_node_after_an_over_limit_switch_keeps_canvas_order`, `test_the_tolerant_parser_drops_an_over_limit_switch_and_keeps_the_others`); `services/cabling/tests/test_l3_validation.py` (`test_a_switch_over_the_route_limit_reports_l3_malformed_naming_it`); `services/cabling/tests/test_fork_l3_routes.py` (`test_save_route_422_when_a_switch_is_over_the_route_limit`, `test_save_route_stores_a_switch_at_the_route_limit`)
 
 **Out of scope.** Driving routes onto switches and drive-time re-validation are
 execution's (`provisioning-and-wiring.md`). Switch configuration versions are
@@ -1426,9 +1438,13 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_import_non_admin_hidden_device_matches_nonexistent_device_report`, `test_import_non_admin_hidden_l3_switch_via_smuggled_id_is_redacted`, `test_import_non_admin_non_dry_run_hidden_device_creates_nothing`, `test_import_non_admin_fails_closed_when_visibility_unavailable`, `test_import_admin_never_calls_the_visibility_lookup`, `test_import_csv_hidden_device_matches_json_report`)
 - **TOPO-BULK-12.** Each row is fully validated (both passes) before any write; an
   invalid row is rejected `topology validation failed: ` followed by
-  `<reason>(<edge_id>)` and `<node_id>[<index>] (<reason>)` entries. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_import_route_reasons_included_in_reject_message`)
+  `<reason>(<name> to <name>)` and `<name>[<index>] (<reason>)` entries, each node
+  named from the file, never by its id (issue #2152): its device's name, else its
+  label, else `unnamed device` or `unnamed element`, and `unknown device` for a node
+  the file does not hold. Lines of one row that share an id, or that have none when
+  more than one lacks it, are each `an unnamed line`. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_validation_reasons`, `_node_names`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_an_import_reason_names_lines_and_switches_and_never_an_id`, `test_import_route_reasons_included_in_reject_message`)
 - **TOPO-BULK-13.** A 503 raised while judging a row (`l3_config_unavailable`) stops the
   whole request with that 503; on a committing import rows already processed keep their
   committed writes, and on a dry run the rehearsal is rolled back as always. \
@@ -1810,10 +1826,12 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   handed to React Flow with an empty label (`withDrawableLabel`). The page names each
   node as the canvas draws it (`nodeDisplayName`): the accessible name of TOPO-UI-17,
   the names the attach and wiring dialogs show, the Routing panel's heading, and each
-  device's name in the fork save toast. The routing problems and the fork history name
-  a node by its stored `data.label`, then its device's name, each only when it is text,
-  then its id (`canvasNodeLabel`), and the fork history names a line by its stored
-  layer and port names, which cabling holds to text or null. A rename of an element
+  device's name in the fork save toast. The routing problems, the fork history, and the
+  version diff name a node by its stored `data.label`, then its device's name or its
+  element's label, each only when it is text and not blank, then in words, never by its
+  id (issue #2152): `Unnamed device`, `Unnamed element`, or `Unknown device` for a node
+  that is not on the canvas (`canvasNodeLabel`). The fork history and the version diff
+  name a line by its stored layer and port names, which cabling holds to text or null. A rename of an element
   writes the trimmed draft only when it is not empty and differs from the text of the
   stored label, keeps every other stored value of the node, its `data`, and its
   element, and over a stored `data` or `data.element` that is not an object writes an
@@ -2439,6 +2457,12 @@ creating them in one batch, or one pair at a time.
   issue #1799). \
   Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/connections.ts` (`useDeleteConnection`); `frontend/src/pages/admin/ConnectionsPage.tsx` (`listRead`) \
   Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
+- **TOPO-ADMINUI-8.** The connections table and the shareable chains name each device from
+  the admin's listing of every device: `Loading name` while it is out, `Unnamed device`
+  for a blank name, and `Unknown device` when it failed or does not hold the device,
+  never any part of the id, which in the table is the words' tooltip (issue #2152). \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/lib/nameLabels.ts` (`listedDeviceLabel`) \
+  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `shows the name the list holds`); `frontend/src/test/lib/nameLabels.test.ts` (`a device from an admin's whole listing`)
 
 **Out of scope.** Inventory's device and port pages.
 
@@ -2482,7 +2506,9 @@ reservation's fork opens read-only.
   included, never opens the dialog: it toasts its `message` when that is a non-blank string,
   else the plain detail or `Failed to save the reservation fork`, and the editor and
   the drawing stay as they were (issue #1406). A blank parser message toasts
-  `Routing intent malformed: no reason given`. \
+  `Routing intent malformed: no reason given`. The membership toast, `These devices are
+  not part of the reservation: <names>`, names each refused device as the saved canvas
+  draws it and one it does not hold as `Unknown device`, never by its id (issue #2152). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/api/reservations.ts` (`forkConflictDetail`, `forkDeviceNotMemberDetail`, `forkL3IntentInvalidDetail`, `forkL3IntentMalformedDetail`); `frontend/src/lib/errors.ts` (`hasFields`, `isListOf`, `isInvalidRoute`); `frontend/src/components/topology-editor/ForkConflictDialog.tsx` (`ForkConflictDialog`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `forkConflictDetail checks the holder fields (issue #2068)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
@@ -3216,7 +3242,7 @@ other error carries `detail` as a string or the object shown.
 | 409 | `Stored canvas cannot be read; save a new canvas to replace it, or delete it` (the topology GET and PUT add `current_revision` beside `detail`) | a route that reads a stored canvas without the shape | TOPO-SHAPE-6, TOPO-SHAPE-8 |
 | 409 | `The stored draft cannot be read and this fork holds wiring; restore a saved version, or rebuild the canvas, before saving a canvas with no nodes` | a fork save or canvas PUT of a canvas with no nodes over such a draft | TOPO-SHAPE-8 |
 | 422 | `Cannot connect a port to itself` | a connection from a port to itself; per row in bulk | TOPO-CONN-3 |
-| 422 | `Device <id> does not exist` | inventory answers 404 for a device being cabled; per row in bulk | TOPO-BOUND-2 |
+| 422 | `Device A does not exist`, `Device B does not exist` | inventory answers 404 for a device being cabled; per row in bulk | TOPO-BOUND-2 |
 | 422 | `Devices belong to different device groups and share none; cross-group cabling is disabled.` | cabling across disjoint device groups; per row in bulk | TOPO-BOUND-1 |
 | 422 | `missing assignment for role '<role>'` | instantiate without a device for a role | TOPO-TMPL-8 |
 | 422 | `Invalid JSON: <error>`, `JSON import must be a list of topologies or an object with an 'items' list`, `'items' must be a list` | an unparseable or misshapen JSON import | TOPO-BULK-7 |

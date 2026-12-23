@@ -39,6 +39,8 @@ import {
 } from "@/lib/purposeClassify";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { EDIT_TOPOLOGY_REFUSED_TEXT, shownWiringRefusal } from "@/lib/wiringRefusal";
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { templateLabel } from "@/lib/nameLabels";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
@@ -140,7 +142,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // Resolve dynamic-request template ids to names; fetch only when the
   // reservation actually carries dynamic requests (issue #473).
   const dynamicRequests = reservation?.dynamic_requests ?? [];
-  const { data: dynamicTemplates } = useTemplates("dynamic", {
+  const dynamicTemplatesQuery = useTemplates("dynamic", {
     enabled: dynamicRequests.length > 0,
   });
   // Lab purpose classification (issue #646 phase 1). `value` is the optimistic
@@ -180,8 +182,6 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   if (!reservation) return null;
 
   const deviceLabel = names.text;
-
-  const templateNames = new Map((dynamicTemplates ?? []).map((t) => [t.id, t.name]));
 
   const isOwner = user?.id === reservation.user_id;
   // The owner or an admin (`actsOnReservationAs`, issue #2164): the category
@@ -472,13 +472,17 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 <ul className="mt-1 space-y-0.5">
                   {groupDynamicRequests(dynamicRequests).map((g) => (
                     <li key={g.templateId} className="flex justify-between text-xs">
-                      {templateNames.has(g.templateId) ? (
-                        <span className="text-gray-700">{templateNames.get(g.templateId)}</span>
-                      ) : (
-                        <span className="text-gray-700 font-mono">
-                          {g.templateId.slice(0, 8)}
-                        </span>
-                      )}
+                      <span className="text-gray-700">
+                        <NameOrWords
+                          label={templateLabel(
+                            g.templateId,
+                            dynamicTemplatesQuery,
+                            isAdminRole(user?.role),
+                          )}
+                          kind="Template"
+                          id={g.templateId}
+                        />
+                      </span>
                       <span className="text-gray-500">x{g.count}</span>
                     </li>
                   ))}

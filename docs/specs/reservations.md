@@ -550,6 +550,29 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   keeps the plain `Reservation created` toast. \
   Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`, `handleSubmit`); `frontend/src/lib/localDateTimeInput.ts` (`defaultWindowInputs`); `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorInner`); `frontend/src/lib/toastUntilDismissed.ts` (`toastSuccessWithAction`); `frontend/src/components/ui/DismissibleToastText.tsx` (`DismissibleToastText`); `frontend/src/lib/openReservation.ts` (`RESERVATION_CREATED_TEXT`, `OPEN_RESERVATION_LABEL`, `RESERVATION_CREATED_TOAST_ID`, `openReservationState`) \
   Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`starts with the AI dialogs' default window, one to five hours from now, when asked to prefill`, `starts empty without prefillWindow, as the Reservations page opens it`, `never overwrites a time the user entered, on a later render or a later clock`, `books the prefilled window with no typing and hands the created reservation to onCreated instead of the plain toast`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`opens the reserve form with a filled window, and after Create offers Open reservation in a toast that stays`); `frontend/src/test/lib/toastUntilDismissed.test.tsx` (`stays past the default success duration with its action and Dismiss; the action closes it, then runs`, `Dismiss closes it without running the action`, `a second toast under the same id replaces the first instead of stacking, and offers the latest action`, `without an id, two toasts stack`)
+- **RES-CREATE-23.** A refused create (422) or edit (400) whose sentence names things by
+  id answers the same ids as data beside `detail`, which keeps the sentence unchanged for
+  machine readers (the shape of RES-CONFLICT-6; issue #2152): `missing_device_ids`, every
+  requested device the caller's batch read left out, for `Device <id> not found in
+  inventory` (which names the first); `missing_template_ids`, the one template, for
+  `Template <id> not found in inventory`; and `unreachable_edges`, a
+  `{source_device_id, target_device_id, reason}` for every edge (a device id is null when
+  cabling answered none), for RES-TOPO-3. Every device id is one the caller sent. A device
+  that is deleted and one the caller may not see are both only absent from the read, and
+  nothing in the answer tells them apart. In practice an admin or superadmin gets
+  `missing_device_ids`, for a deleted device: a non-admin who names a deleted or a hidden
+  one is refused before the batch read with the 403 of RES-CREATE-7 and RES-PATCH-7, which
+  names no device and carries no ids, and gets `missing_device_ids` only when the
+  visibility lookup could not be answered (RES-CREATE-8). `missing_template_ids` and
+  `unreachable_edges` do not depend on the role. Any other refusal keeps its plain body.
+  The create dialog, Edit devices, and the editor's device-set change write
+  their own toast from the ids (`refusedByNameText`): how many were not found, with
+  `It was deleted, or you cannot see it.`, or how many lines cannot be wired, then at most
+  5 lines of names and `and <n> more`, a device or template without a name reading
+  `Unknown device` or `Unknown template`, never an id. The AI commit names the devices by
+  proposal role (AI-COMMIT-11). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`RefusalNamingIds`, `_fetch_devices`, `_fetch_dynamic_templates`, `_validate_topology_connectivity`); `services/reservations/app/routers/reservations.py` (`_refusal_response`); `frontend/src/lib/reservationRefusal.ts` (`refusedByNameText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
+  Pinned by: `services/reservations/tests/test_refusal_ids_beside.py` (`test_a_create_naming_devices_inventory_leaves_out_lists_them_beside_the_sentence`, `test_an_edit_naming_a_missing_device_lists_it_beside_the_sentence`, `test_a_dynamic_request_naming_a_missing_template_lists_it_beside_the_sentence`, `test_unreachable_edges_name_their_two_devices_beside_the_sentence`, `test_a_refusal_that_names_no_id_answers_its_sentence_alone`); `frontend/src/test/lib/reservationRefusal.test.ts` (`names a device that was not found, without saying whether it is deleted or hidden`, `names a template through its own lookup, else in words`, `names both ends of each line that cannot be wired, and bounds the list`, `is null for any other failure, so the caller shows the server's sentence`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`names a device the server did not find, not by the id in its sentence (issue #2152)`, `names a dynamic template the server did not find, from the list it was picked in (issue #2152)`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`names a device the server did not find, not by its id (issue #2152)`); `tests/integration/test_names_not_ids.py` (`test_a_create_naming_a_deleted_device_answers_its_id_beside_the_sentence`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -799,8 +822,9 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   with a structured 422, checked before connectivity. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `TopologyDeviceNotMember`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_blocked_by_topology_device_not_member`); `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_membership_checked_before_connectivity`)
-- **RES-TOPO-3.** Unreachable edges with no route problem refuse the booking with a
-  plain-string 422 naming at most five edges. \
+- **RES-TOPO-3.** Unreachable edges with no route problem refuse the booking with a 422
+  whose `detail` is a string naming at most five edges, with every edge's two devices
+  beside it (RES-CREATE-23). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `_summarize`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_blocked_by_invalid_topology`); `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_invalid_edges_and_routes_combined_first_five`)
 - **RES-TOPO-4.** Any invalid routing intent refuses the booking with a structured 422
@@ -874,7 +898,7 @@ The transitions are RES-DYN-4 to RES-DYN-9 and RES-SWEEP-6 (section 4).
   holds 10 / t reads, all 50 at 200 milliseconds each. A check not finished by then is
   one that cannot be answered, the same 503, and nothing is written. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_dynamic_requests`, `_fetch_hypervisor_internal`, `HYPERVISOR_CHECKS_DEADLINE_SECONDS`) \
-  Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_disabled_hypervisor_refused_with_422_naming_it`, `test_enabled_hypervisor_books`, `test_each_distinct_hypervisor_is_read_once`, `test_missing_hypervisor_refused_with_422`, `test_unanswerable_hypervisor_check_fails_closed_with_503`, `test_hypervisor_check_without_an_internal_token_fails_closed`, `test_hidden_template_never_reaches_the_hypervisor_check`, `test_the_hypervisor_checks_deadline_is_ten_seconds`, `test_hypervisor_reads_past_their_deadline_fail_closed_with_503`, `test_hypervisor_reads_under_their_deadline_are_unchanged`, `test_a_create_whose_hypervisor_reads_pass_their_deadline_is_503_and_writes_nothing`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_dynamic_booking_answers_the_fixed_503_for_a_hypervisor_it_cannot_use`)
+  Pinned by: `services/reservations/tests/test_dynamic_gating.py` (`test_disabled_hypervisor_refused_with_422_naming_it`, `test_a_disabled_hypervisor_without_a_name_is_unnamed_never_its_id`, `test_enabled_hypervisor_books`, `test_each_distinct_hypervisor_is_read_once`, `test_missing_hypervisor_refused_with_422`, `test_unanswerable_hypervisor_check_fails_closed_with_503`, `test_hypervisor_check_without_an_internal_token_fails_closed`, `test_hidden_template_never_reaches_the_hypervisor_check`, `test_the_hypervisor_checks_deadline_is_ten_seconds`, `test_hypervisor_reads_past_their_deadline_fail_closed_with_503`, `test_hypervisor_reads_under_their_deadline_are_unchanged`, `test_a_create_whose_hypervisor_reads_pass_their_deadline_is_503_and_writes_nothing`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_dynamic_booking_answers_the_fixed_503_for_a_hypervisor_it_cannot_use`)
 
 **Out of scope.** Instance creation, the instance ledger, keyed destroy, and teardown on
 `reservation.failed` or cancel are execution's (`dynamic-resources.md`).
@@ -1438,7 +1462,8 @@ section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-L
   answer and a repeated id counts once. More than 100, or an id that is not a UUID, is
   422; no `id` is no filter. The page's admin lookup of one reservation reads through it
   (RES-VIEW-4, TOPO-UIFORK-11, and the reservations a Connections sharing refusal names,
-  `topology.md`; issue #2164). \
+  `topology.md`; issue #2164), and so does the Grants page's read of the reservations its
+  grants name (IAM-ACL-16, `identity-and-access.md`; issue #2152). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`, `RESERVATION_LIST_MAX_IDS`); `services/reservations/app/services/reservation_service.py` (`_apply_list_filters`, `ReservationListFilters`) \
   Pinned by: `services/reservations/tests/test_reservation_list_filters.py` (`test_id_filter_returns_only_that_row_for_an_admin_whoever_owns_it`, `test_id_filter_is_equality_never_a_prefix`, `test_id_filter_takes_repeated_ids_and_counts_a_repeat_once`, `test_many_rows_whose_purpose_holds_the_id_never_hide_the_row`, `test_id_filter_with_all_is_refused_for_a_regular_user`, `test_id_filter_never_shows_a_regular_user_another_users_row`, `test_id_filter_refuses_an_id_that_is_not_a_uuid`, `test_id_filter_takes_100_ids_and_refuses_101`, `test_id_filter_narrows_with_the_other_filters`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`)
 
@@ -1874,6 +1899,12 @@ routes in section 5; background work `purpose_classify_loop` every
   such a suggestion, so no test can seed one through the stack. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`answer_stored_suggestion`, `PurposeReviewItem`, `ReservationResponse`); `services/common/herd_common/json_depth.py` (`answer_stored_object`, `answerable_object`); `services/reservations/app/services/purpose_service.py` (`accept_purpose_suggestion`); `frontend/src/pages/admin/PurposeReviewPage.tsx` (`PurposeReviewRow`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/lib/purposeClassify.ts` (`suggestionDistribution`, `suggestionTopCategory`, `suggestionTopShare`) \
   Pinned by: `services/reservations/tests/test_purpose_suggestion_depth.py` (`test_the_review_list_answers_a_suggestion_stored_past_the_bound_beside_a_shallow_one`, `test_every_reservation_answer_reads_a_suggestion_stored_past_the_bound_withheld`, `test_a_suggestion_stored_at_the_bound_is_answered_whole_with_no_warning`, `test_a_reservation_with_no_suggestion_answers_the_flag_false`, `test_a_suggestion_with_two_keys_past_the_bound_is_answered_with_one_warning`, `test_an_answer_validated_once_more_keeps_the_flag_and_logs_nothing`, `test_accept_null_on_a_withheld_suggestion_takes_the_stored_top_category`, `test_accept_null_refuses_a_top_category_left_out_of_the_answer_and_writes_nothing`, `test_classify_now_on_a_withheld_suggestion_is_409_and_writes_nothing`); `services/reservations/tests/test_purpose_suggestion_reset_live_pg.py` (`test_a_suggestion_stored_2000_levels_deep_reads_withheld_beside_a_shallow_one`); `frontend/src/test/pages/PurposeReviewPage.test.tsx` (`an item answered with purpose_suggestion_withheld (RES-PURPOSE-17, #1904)`); `frontend/src/test/components/ReservationDetailModalPurposeCategory.test.tsx` (`marks a suggestion answered with keys withheld, showing only what the answer holds (RES-PURPOSE-17)`, `says the category is not shown when the withheld answer has none`, `shows no marker when the flag is false or missing`, `shows the top category's own share when the first entry is another category`, `shows no share when the top category is withheld but the distribution is kept`, `shows no share when the top category is absent from the distribution`, `says the category is not shown when the answer's top category is not a string`); `frontend/src/test/lib/purposeClassify.test.ts` (`suggestionTopCategory`, `suggestionDistribution`, `suggestionTopShare`)
+- **RES-PURPOSE-18.** The review page names each reservation's owner by username, from the
+  list of every account; `Loading name` while that list is out and `Unknown user` when it
+  failed or does not hold the account, never any part of the id, which is the words'
+  tooltip (issue #2152). \
+  Enforced in: `frontend/src/pages/admin/PurposeReviewPage.tsx` (`PurposeReviewPage`); `frontend/src/lib/nameLabels.ts` (`userLabel`); `frontend/src/components/ui/NameOrWords.tsx` (`NameOrWords`) \
+  Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `shows the name the list holds`); `frontend/src/test/lib/nameLabels.test.ts` (`names it, and says words for each state without a name`)
 
 **Out of scope.** The classifier, its prompt, and its feature gate are
 ai-orchestrator's (`ai-features.md`, [AI_PURPOSE_CLASSIFICATION.md](../AI_PURPOSE_CLASSIFICATION.md)).
@@ -3067,15 +3098,15 @@ sweep, and event delivery never return an error to a caller.
 | 422 | validation list | calendar without `range_start` or `range_end`; internal route without the token header | RES-CAL-1, RES-INTERNAL-1 |
 | 422 | validation list | provision-result callback whose `device_ids` is not a list of UUIDs; the row is unchanged | RES-DYN-7 |
 | 422 | `Unknown purpose_category; allowed: <list>` | an unknown category on create, purpose-category PATCH, accept, or the list filter | RES-PURPOSE-1, RES-PURPOSE-10, RES-LIST-7 |
-| 422 | `Device <id> not found in inventory` | create names a device that does not exist or that the caller cannot see | RES-CREATE-8, RES-CREATE-9 |
+| 422 | `Device <id> not found in inventory`, with `missing_device_ids` beside it (400 on a PATCH) | create or edit names a device that does not exist or that the caller cannot see | RES-CREATE-8, RES-CREATE-9, RES-CREATE-23 |
 | 422 | `All devices must share the same topology type. Found: ...` | create mixes physical and cloud devices | RES-CREATE-10 |
 | 422 | `The following devices are not available: <names>` | create that starts now names a device not available | RES-CREATE-11 |
 | 422 | `{"error": "topology_device_not_member", "device_ids": [...]}` | create leaves a canvas device unbooked | RES-TOPO-2 |
-| 422 | `Topology has unreachable edges in the cabling graph: <edge> (<reason>), ...` | create on a topology with unreachable edges and no route problem | RES-TOPO-3 |
+| 422 | `Topology has unreachable edges in the cabling graph: <edge> (<reason>), ...`, with `unreachable_edges` beside it | create on a topology with unreachable edges and no route problem | RES-TOPO-3 |
 | 422 | `Topology failed validation (no details reported)` | cabling answered `valid: false` with no details | RES-TOPO-3 |
 | 422 | `{"error": "topology_routing_intent_invalid", "invalid_routes": [...], "message": "..."}` | create on a topology with invalid routing intent | RES-TOPO-4 |
-| 422 | `Template <id> not found in inventory` | a dynamic request names an unknown template | RES-DYN-1 |
-| 422 | `The following templates are not dynamic templates: <ids>` | a dynamic request names a non-dynamic template | RES-DYN-1 |
+| 422 | `Template <id> not found in inventory`, with `missing_template_ids` beside it | a dynamic request names an unknown or hidden template | RES-DYN-1, RES-CREATE-23 |
+| 422 | `The following templates are not dynamic templates: <names>` | a dynamic request names a non-dynamic template | RES-DYN-1 |
 | 422 | `Hypervisor '<name>' is disabled; these dynamic templates cannot be booked until an admin enables it: <template names>` | a dynamic request names a template whose hypervisor is disabled | RES-DYN-10 |
 | 422 | `The hypervisor of these dynamic templates no longer exists: <template names>` | the hypervisor a dynamic template names is gone | RES-DYN-10 |
 | 422 | `Calendar window cannot exceed <N> days (requested ...)` | calendar window too wide | RES-CAL-2 |

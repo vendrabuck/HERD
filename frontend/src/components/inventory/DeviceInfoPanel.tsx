@@ -1,3 +1,5 @@
+import { NameOrWords } from "@/components/ui/NameOrWords";
+import { resolvedGroupLabel } from "@/lib/nameLabels";
 import { useDeviceGroupsForDevice } from "@/api/deviceGroups";
 import type { Device } from "@/types/device.types";
 import { DeviceHealthBadge } from "./DeviceHealthBadge";
@@ -77,7 +79,11 @@ export function DeviceInfoPanel({ device }: { device: Device }) {
                   <ul className="ml-3 mt-0.5 space-y-0.5">
                     {m.user_groups.map((ug) => (
                       <li key={ug.user_group_id} className="text-gray-600 text-xs">
-                        {ug.user_group_name || ug.user_group_id.slice(0, 8) + "..."}
+                        <NameOrWords
+                          label={resolvedGroupLabel(ug.user_group_name)}
+                          kind="Group"
+                          id={ug.user_group_id}
+                        />
                       </li>
                     ))}
                   </ul>

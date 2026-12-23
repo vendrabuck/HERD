@@ -14,6 +14,7 @@ import {
   routeProblemFields,
   type ResolvedRouteProblem,
   type RouteProblemField,
+  routingSentence,
 } from "@/lib/l3";
 import type { CanvasNodeData, DeviceNodeData, L3RouteIntent } from "@/types/topology.types";
 
@@ -107,7 +108,13 @@ function inputClass(fields: Set<RouteProblemField>, field: RouteProblemField): s
   return fields.has(field) ? INPUT_CLASS_INVALID : INPUT_CLASS;
 }
 
-function ReasonLine({ problem }: { problem: ResolvedRouteProblem }) {
+function ReasonLine({
+  problem,
+  deviceName,
+}: {
+  problem: ResolvedRouteProblem;
+  deviceName: string;
+}) {
   // Review fix F1: l3_duplicate_route is informational (cabling's
   // route_causes_invalid excludes it from `valid` and from the save-gate
   // refusal), so it renders amber with friendly text, never red/raw.
@@ -121,7 +128,7 @@ function ReasonLine({ problem }: { problem: ResolvedRouteProblem }) {
   return (
     <div className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[11px] text-red-700">
       {problem.reason}
-      {problem.detail ? `: ${problem.detail}` : ""}
+      {problem.detail ? `: ${routingSentence(problem.detail, deviceName)}` : ""}
     </div>
   );
 }
@@ -298,7 +305,7 @@ export function RoutingPanel({ node, problems }: RoutingPanelProps) {
       {switchLevel.length > 0 && (
         <div className="mb-2 space-y-1">
           {switchLevel.map((p, i) => (
-            <ReasonLine key={i} problem={p} />
+            <ReasonLine key={i} problem={p} deviceName={deviceName} />
           ))}
         </div>
       )}
@@ -395,7 +402,7 @@ export function RoutingPanel({ node, problems }: RoutingPanelProps) {
                     <tr>
                       <td colSpan={5} className="pb-1.5 space-y-1">
                         {rowReasons.map((p, i) => (
-                          <ReasonLine key={i} problem={p} />
+                          <ReasonLine key={i} problem={p} deviceName={deviceName} />
                         ))}
                       </td>
                     </tr>

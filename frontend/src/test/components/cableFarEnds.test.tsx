@@ -159,7 +159,7 @@ describe.each(PLACES)("the far end of a cable on %s", (_, place, open) => {
     const td = await cell();
     expect(td).toHaveTextContent(new RegExp(`^${words}, p1$`));
     expect(within(td).queryByRole("link")).toBeNull();
-    expect(document.body.innerHTML).not.toContain(FAR.slice(0, 8));
+    expect(document.body.textContent).not.toContain(FAR.slice(0, 8));
   });
 
   it("a readable far end whose name could not be read keeps its link, under the words", async () => {

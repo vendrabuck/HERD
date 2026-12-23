@@ -1,4 +1,4 @@
-import { cableEndLabel, type DeviceLabel } from "@/lib/deviceLabels";
+import { resolvedDeviceLabel, type NameLabel } from "@/lib/nameLabels";
 import type { ListedConnection } from "@/types/connection.types";
 
 /** The device and port at the other end of one of a device's cables. */
@@ -6,7 +6,7 @@ export interface CableFarEnd {
   connectionId: string;
   deviceId: string;
   portName: string;
-  label: DeviceLabel;
+  label: NameLabel;
   /** The viewer may read that device, so its page opens for them. */
   readable: boolean;
 }
@@ -30,7 +30,7 @@ export function cableFarEndsByPort(
         connectionId: c.id,
         deviceId: c.device_b_id,
         portName: c.port_b,
-        label: cableEndLabel(c.device_b_name),
+        label: resolvedDeviceLabel(c.device_b_name),
         readable: c.device_b_visible,
       });
     }
@@ -39,7 +39,7 @@ export function cableFarEndsByPort(
         connectionId: c.id,
         deviceId: c.device_a_id,
         portName: c.port_a,
-        label: cableEndLabel(c.device_a_name),
+        label: resolvedDeviceLabel(c.device_a_name),
         readable: c.device_a_visible,
       });
     }
