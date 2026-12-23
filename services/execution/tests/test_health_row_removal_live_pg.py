@@ -26,7 +26,8 @@ name of its own engine:
     lock: it passes over the locked row, takes the others, and takes that row at the next
     refresh, and a row a booking pulled closer meanwhile keeps the booking's schedule;
   - a tick never waits for a booking's row locks: it passes over the locked rows of both
-    kinds, fills each share with the next ones, and takes the others at a later tick;
+    kinds, fills each share with the next ones, and takes the others at a later tick, and
+    it holds no lock on the rows it asks inventory about;
   - two ticks at once ask about different rows outside the registry, a full share each;
   - a tick takes no row that a peer's tick took between its read and its locks;
   - two ticks, the refresh statement, and a booking at once over the same devices
@@ -433,9 +434,13 @@ async def test_a_row_a_booking_pulled_closer_during_the_refresh_keeps_that_sched
 
 
 async def _due_devices(ledger: _Ledger, count: int, *, registered: bool) -> list[uuid.UUID]:
-    """`count` due rows of devices that exist, oldest first, one second apart."""
+    """`count` due rows of devices that exist, one second apart, returned oldest first.
+
+    Inserted newest first, so a read that names no order does not give the due order.
+    """
     now = datetime.now(timezone.utc)
-    ids = [await ledger.add(next_poll_at=now - timedelta(seconds=60 - n)) for n in range(count)]
+    due = [now - timedelta(seconds=60 - n) for n in range(count)]
+    ids = [await ledger.add(next_poll_at=at) for at in reversed(due)][::-1]
     ledger.existing.update(ids)
     if registered:
         health_scheduler._registry.update(dict.fromkeys(ids, 60))
@@ -445,7 +450,23 @@ async def _due_devices(ledger: _Ledger, count: int, *, registered: bool) -> list
 async def test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares(ledger, monkeypatch):
     """The booking holds the oldest rows of each kind, more than one locking statement
     names. The tick finishes while those locks are held, with a full share of the next
-    rows of each kind; the locked rows keep their schedule and go in the ticks after."""
+    rows of each kind; the locked rows keep their schedule and go in the ticks after.
+    Inventory is asked once the tick's own locks are gone: its answer can take seconds,
+    and a booking of those devices must not wait for it."""
+    answer = health_scheduler.devices_absent_from_inventory
+
+    async def _absent_with_the_rows_free(device_ids):
+        async with ledger.sf() as s:
+            await s.execute(
+                select(DeviceHealthStatus.device_id)
+                .where(DeviceHealthStatus.device_id.in_(device_ids))
+                .with_for_update(nowait=True)
+            )
+        return await answer(device_ids)
+
+    monkeypatch.setattr(
+        health_scheduler, "devices_absent_from_inventory", _absent_with_the_rows_free
+    )
     monkeypatch.setattr(settings, "health_poll_batch_size", 2)
     monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 2)
     monkeypatch.setattr(health_scheduler, "DUE_ROWS_CHUNK", 2)

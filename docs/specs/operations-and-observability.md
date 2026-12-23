@@ -1807,14 +1807,25 @@ INV-POLL-3); the event in section 6.
   been read once since the service started, a tick takes no row outside it: the empty
   registry says nothing about a device, and pushing its row would put off a poll that is
   due. \
-  How late a poll starts: a row of a registered device with r rows of registered devices
-  due no later than it is taken at the latest in tick
-  floor(r / `HEALTH_POLL_BATCH_SIZE`) + 1 after it comes due, so in the first one while r
-  is below that size, however many rows of devices outside the registry exist. A tick follows the one before it by
+  How late a poll starts, once every poller's registry lists the device: a row of a
+  registered device with r rows of registered devices due no later than it is taken at
+  the latest in tick floor(r / `HEALTH_POLL_BATCH_SIZE`) + 1 after it comes due, so in
+  the first one while r is below that size, however many rows of devices outside the
+  registry exist. A tick follows the one before it by
   `HEALTH_POLL_SCHEDULER_TICK_SECONDS` plus that tick's own work, of which the rows
   outside the registry are at most one request (10 seconds at worst) and 500 removals,
   plus the updates of OPS-POLL-16 in a tick that refreshes the registry. A row whose lock
   another writer holds just then is left for the first tick that finds it free. \
+  A device's first poll, and with several pollers and an interval shorter than the
+  refresh period a poll soon after it, can start later than that (issue #2216). A poller
+  that last read the registry before a device got its poll interval takes the device's due
+  row for one outside the registry and pushes it one refresh period ahead, up to 500 such
+  rows in one tick. Such a row exists when another poller's newer read inserted it
+  (OPS-POLL-3), when a booking did (OPS-TIER-3), or when the device had a row before it
+  got its interval; so with one poller only the last two apply. The row is due again less
+  than two `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` after the device got its interval.
+  Every poller has read the registry again by then, and the bound above counts from
+  there; a poller whose reads fail can push the row again until one succeeds. \
   The other share keeps up with 500 rows for each tick of a refresh period, about 5000
   rows at the defaults. Past that each row waits its turn, so it is asked about less than
   once a refresh; polls do not wait. \
@@ -1881,7 +1892,8 @@ INV-POLL-3); the event in section 6.
 - **OPS-POLL-13.** Each tick logs `health_tick` with `rows_due` (every due row, whatever
   the tick takes), `rows_unregistered` (those of them whose device is not in the
   registry), `rows_claimed`, `polls_fired`, and `polls_deferred`, at INFO when anything
-  was due. \
+  was due. Until the registry has been read once since the service started,
+  `rows_unregistered` is every due row and no poll fires (OPS-POLL-4). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_due_ids`) \
   Pinned by: `services/execution/tests/test_health_scheduler_scale.py` (`test_tick_emits_structured_log`, `test_rows_due_counts_the_backlog_of_both_kinds_past_both_limits`)
 - **OPS-POLL-14.** A crashed poll is logged and does not stop the tick; its row becomes due
@@ -4170,7 +4182,11 @@ path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes ther
 
 ### Open defects
 
-None at present. (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14.)
+- Issue #2216, found in the review of #2189 (OPS-POLL-4): a poller whose registry is
+  older than a device's poll interval pushes the device's due row one refresh period
+  ahead, so the device's first poll, or one soon after it, starts late.
+
+(#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14.)
 
 ### Limits by decision
 
