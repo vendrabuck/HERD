@@ -505,7 +505,10 @@ Content-Type: application/json
 ```
 
 Resolves the user's group memberships via the auth service, then checks for a
-matching grant. Returns `{"allowed": true}` or `{"allowed": false}`.
+matching grant. Returns `{"allowed": true}` or `{"allowed": false}`. When the auth
+service does not answer, it returns 503 `Could not read the user's groups, so the
+permission was not checked. Retry the request.` instead of a `false` nobody
+established; the batch check and the resource list below do the same (issue #2254).
 
 These endpoints are self-service: a non-admin caller may only query its own
 `user_id`. A request whose `user_id` does not match the caller's token returns
@@ -559,8 +562,9 @@ Same evaluation and response shape as `POST /check`, for a caller with no user J
 forward (issue #704): inventory's apply-job scheduler re-checks a job creator's
 authority at fire time with only the creator's user_id. Group membership is resolved
 through auth's `GET /internal/users/{user_id}/groups` (below) instead of the
-forwarded-JWT `GET /groups/user/{id}`. Closed by default: a transport failure or
-non-200 from auth yields `allowed: false`. Internal-token only.
+forwarded-JWT `GET /groups/user/{id}`. An unknown or inactive account yields
+`allowed: false`; when auth does not answer, the route returns the 503 above, so the
+scheduler can tell "not authorized" from "not known" (issue #2254). Internal-token only.
 
 ### Reservation-owner widening for device-config writes
 
@@ -637,7 +641,12 @@ two grounds (explicit `manage` grant, or reservation-owner of an active reservat
 containing the device) via ACL's and reservations' internal-token routes, since the
 scheduler has no user JWT to re-forward. If the creator's authority has lapsed by fire
 time (grant revoked, reservation ended), the job resolves `skipped` with the error
-`creator no longer authorized for this device` rather than firing. This closes the gap
+`creator no longer authorized for this device` rather than firing. When the question
+cannot be answered at that moment (ACL, auth, or reservations is out), the job is not
+fired and not refused: it stays `pending` and is asked about again at later ticks, and
+ends `skipped` with `could not check in time whether the creator is authorized for this
+device` only after `APPLY_JOB_CHECK_RETRY_SECONDS` (600 seconds by
+default, issue #2254). This closes the gap
 where a job scheduled far in advance could still fire once its creator no longer
 qualifies. `scheduled_for` is also bounded (`apply_job_max_horizon_days`, default 30
 days) so a job cannot sit queued indefinitely before this re-check ever runs, and a

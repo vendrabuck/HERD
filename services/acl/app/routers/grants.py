@@ -24,7 +24,7 @@ from app.schemas.grant import (
     one_of_permissions,
     one_of_resource_types,
 )
-from app.services.auth_client import fetch_user_groups
+from app.services.auth_client import GroupsUnavailable, fetch_user_groups, groups_unavailable
 from app.services.grant_service import (
     batch_check,
     check_permission,
@@ -61,6 +61,16 @@ def _authorize_subject(payload: dict, target_user_id: uuid.UUID) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot query permissions for another user",
         )
+
+
+async def _groups_of(
+    user_id: uuid.UUID, credentials: HTTPAuthorizationCredentials
+) -> list[uuid.UUID]:
+    """The user's group ids, or the 503 when auth did not say (IAM-ACL-9)."""
+    try:
+        return await fetch_user_groups(settings.auth_service_url, user_id, credentials.credentials)
+    except GroupsUnavailable:
+        raise groups_unavailable() from None
 
 
 @router.post("/grants", response_model=GrantResponse, status_code=status.HTTP_201_CREATED)
@@ -168,9 +178,7 @@ async def check_permission_endpoint(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     _authorize_subject(payload, body.user_id)
-    group_ids = await fetch_user_groups(
-        settings.auth_service_url, body.user_id, credentials.credentials
-    )
+    group_ids = await _groups_of(body.user_id, credentials)
     allowed, grants = await check_permission(
         db, group_ids, body.resource_type, body.resource_id, body.permission
     )
@@ -185,9 +193,7 @@ async def batch_check_endpoint(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     _authorize_subject(payload, body.user_id)
-    group_ids = await fetch_user_groups(
-        settings.auth_service_url, body.user_id, credentials.credentials
-    )
+    group_ids = await _groups_of(body.user_id, credentials)
     results = await batch_check(
         db, group_ids, body.resource_type, body.resource_ids, body.permission
     )
@@ -206,6 +212,6 @@ async def get_resources_endpoint(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
 ):
     _authorize_subject(payload, user_id)
-    group_ids = await fetch_user_groups(settings.auth_service_url, user_id, credentials.credentials)
+    group_ids = await _groups_of(user_id, credentials)
     resource_ids = await get_accessible_resources(db, group_ids, resource_type, permission)
     return [ResourceRef(resource_type=resource_type, resource_id=rid) for rid in resource_ids]

@@ -222,6 +222,73 @@ async def test_scheduled_dry_run_fires_and_its_confirm_queues_a_real_apply(
         await admin_client.delete(f"/reservations/{reservation['id']}")
 
 
+@pytest.mark.parametrize("grant", ["kept", "deleted"])
+async def test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time(
+    admin_client, user_client, frr_device, grant
+):
+    """CFG-SCHED-6 and IAM-ACL-12 (issue #2254) against the real acl and auth services: a
+    user with no reservation schedules a dry run on a `manage` grant to their group. With
+    the grant still there at the due time the job fires; with it deleted meanwhile the
+    job is skipped at once with the reason that they are no longer authorized, not kept as
+    a question nobody answered."""
+    device_id = frr_device["id"]
+    me = await user_client.get("/auth/me")
+    assert me.status_code == 200, me.text
+    group = await admin_client.post(
+        "/auth/groups",
+        json={"name": f"int-apply-group-{uuid.uuid4().hex[:8]}", "description": "integration"},
+    )
+    assert group.status_code == 201, group.text
+    group_id = group.json()["id"]
+    grant_id: str | None = None
+    try:
+        added = await admin_client.post(
+            f"/auth/groups/{group_id}/members/bulk", json={"user_ids": [me.json()["id"]]}
+        )
+        assert added.status_code == 200, added.text
+        granted = await admin_client.post(
+            "/acl/grants",
+            json={
+                "group_id": group_id,
+                "resource_type": "device",
+                "resource_id": device_id,
+                "permission": "manage",
+            },
+        )
+        assert granted.status_code == 201, granted.text
+        grant_id = granted.json()["id"]
+        version = await admin_client.post(
+            f"/inventory/devices/{device_id}/config-versions",
+            json={"config": {"commands": COMMANDS}, "description": "int grant"},
+        )
+        assert version.status_code == 201, version.text
+        scheduled = await user_client.post(
+            f"/inventory/devices/{device_id}/config-versions/{version.json()['id']}/schedule",
+            json={
+                "scheduled_for": (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat(),
+                "dry_run": True,
+            },
+        )
+        assert scheduled.status_code == 201, scheduled.text
+        if grant == "deleted":
+            gone = await admin_client.delete(f"/acl/grants/{grant_id}")
+            assert gone.status_code == 204, gone.text
+            grant_id = None
+
+        # Read as the admin: the user is in none of the device's groups (CFG-AUTH-5).
+        job = await _wait_for_terminal(admin_client, scheduled.json()["id"], budget_seconds=18)
+        expected = {
+            "kept": ("success", None),
+            "deleted": ("skipped", "creator no longer authorized for this device"),
+        }[grant]
+        assert (job["status"], job["error"]) == expected, job
+        assert job["fired_at"] is not None
+    finally:
+        if grant_id is not None:
+            await admin_client.delete(f"/acl/grants/{grant_id}")
+        await admin_client.delete(f"/auth/groups/{group_id}")
+
+
 async def test_schedule_refuses_a_reservation_that_does_not_hold_the_device(
     admin_client, fresh_devices
 ):
