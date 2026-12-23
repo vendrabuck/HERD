@@ -35,11 +35,15 @@ Machine-token management lives in the auth service under `/api/auth/tokens`.
 
 Request fields:
 
-- `name` (string, required): a human label for the token.
-- `principal_id` (UUID, required): the user the token acts as.
+- `name` (string, required, 1 to 100 characters): a human label for the token.
+- `principal_id` (UUID, required): the user the token acts as. An id that names no
+  user returns `404` `Principal user not found`.
 - `role` (one of `user`, `admin`, `superadmin`, required): the role the token
-  grants. A token's role can never exceed the principal's own role; a request for
-  a higher role returns `400`.
+  grants. Neither the role nor the principal's own role may exceed the role of the
+  admin who asks: that returns `403` `Cannot mint a token whose role or principal
+  exceeds your own role`. A token's role can never exceed the principal's own role
+  either; such a request returns `400` `Token role cannot exceed the principal's
+  role`.
 - `expires_at` (ISO 8601 datetime, optional): when the token stops working. Omit
   for a non-expiring token. A value without an offset is read as UTC. It must be
   after the server's current time: a value at or before it returns `422` with the
@@ -95,8 +99,10 @@ ACCESS_JWT=$(curl -sS -X POST https://herd.example.com/api/auth/tokens/exchange 
 # { "access_token": "<jwt>", "token_type": "bearer", "expires_in": 1800 }
 ```
 
-The exchange mints a short-lived access JWT (`auth_source=api_token`) carrying the
-token's role, with no refresh token. `expires_in` is the JWT lifetime in seconds.
+The exchange mints a short-lived access JWT (`auth_source=api_token`) with no refresh
+token. It carries the token's role, or the principal's current role when that is now the
+lower of the two (for example after the principal was demoted). `expires_in` is the JWT
+lifetime in seconds: 1800 at the default `ACCESS_TOKEN_EXPIRE_MINUTES` of 30.
 Any failure (unknown, revoked, or expired token, or an inactive principal)
 returns the same generic `401`, so the response never reveals which condition
 failed.
@@ -156,55 +162,93 @@ character outside the Basic Multilingual Plane written as an escaped surrogate p
 (`\ud83d\udd11`) is one character and is accepted. Before issue #1459 such a body
 reached the facade's own call to reservations and was answered `500`.
 
-A `422` for a reason of the reservations service's own, on a request that has the
-documented shape, is not a validation list: it carries a string `detail`, relayed as
-reservations wrote it. An unknown `purpose_category` is answered `Unknown
-purpose_category; allowed: <list>`, which names the configured categories and not
-the value you sent (it quoted the value before issue #1459). Other such strings can
-name a resource, such as a device that is not available.
+A window that reservations refuses (see [the create call](#post-apiv1reservations)) is
+answered with a validation list too. Every other `422` for a reason of the reservations
+service's own, on a request that has the documented shape, is not a validation list. Its
+`detail` is a string, relayed as reservations wrote it, except for two refusals about the
+topology, whose `detail` is an object with an `error` key: `topology_device_not_member`
+(with `device_ids`, the topology's devices that are missing from the request) and
+`topology_routing_intent_invalid` (with `invalid_routes` and `message`). An unknown
+`purpose_category` is answered `Unknown purpose_category; allowed: <list>`, which names
+the configured categories and not the value you sent (it quoted the value before issue
+#1459). Other such strings can name a resource, such as a device that is not available.
+The facade relays the `detail` of an error and nothing beside it: the ids and free
+times that reservations answers next to some refusals (`conflicts` on a window conflict,
+`missing_device_ids`) are not part of a v1 answer.
 
 ### POST /api/v1/reservations
 
-Reserve one or more devices. Returns `201`.
+Reserve one or more devices. Returns `201`. A template for dynamic instances cannot be
+requested through v1.
 
 Request fields:
 
-- `device_ids` (list of UUID, required, 1 to 200 entries).
-- `start_time` (ISO 8601 datetime, required).
-- `end_time` (ISO 8601 datetime, required).
+- `device_ids` (list of UUID, required, 1 to 200 entries). A repeated id counts once.
+  All devices must share one topology type, physical or cloud.
+- `start_time` (ISO 8601 datetime, required). A value without an offset is read as UTC,
+  here and in `end_time`.
+- `end_time` (ISO 8601 datetime, required). It must be after `start_time`.
 - `purpose` (string, optional, up to 2000 characters).
-- `topology_id` (UUID, optional).
+- `topology_id` (UUID, optional). Every device on the topology's canvas must be in
+  `device_ids`.
 - `purpose_category` (string, optional): a lab purpose classification (issue
   #646 phase 1). Must be one of the server's configured categories, a list not
   currently enumerated by any `/api/v1` endpoint; an unrecognized value is
   rejected with `422` (`Unknown purpose_category; allowed: <list>`).
   Omit it, or pass `null`, to leave the reservation unclassified.
 
+The window has three bounds, each an operator setting of the reservations service (the
+defaults are given here; see [ENV_VARS.md](ENV_VARS.md)). A start more than 300 seconds
+in the past is refused (`RESERVATION_START_GRACE_SECONDS`), as is a start more than 365
+days ahead (`RESERVATION_MAX_START_AHEAD_SECONDS`, 0 for no bound) and a window longer
+than 30 days (`RESERVATION_MAX_DURATION_SECONDS`, 0 for no bound).
+
 Response (`V1ReservationResponse`): `id`, `status`, `device_ids`, `topology_id`,
 `start_time`, `end_time`, `created_at`, `purpose_category`. `status` is a plain
 string so the v1 contract does not couple to the internal status enum.
 `purpose_category` is `null` when the reservation is unclassified.
 
+The values of `status` today:
+
+- `PENDING`: scheduled. The window is held and HERD activates the reservation when it
+  starts. A booking that starts more than the start grace ahead begins here.
+- `PENDING_PROVISION`: HERD is setting the reservation up.
+- `ACTIVE`: the reservation has started and its devices are yours to use.
+- `COMPLETED`: it ended, at its end time or by an early release.
+- `CANCELLED`: it was cancelled.
+- `FAILED`: it could not be set up, or its window ended before it started. A create
+  whose setup fails is answered `503`, and the reservation then stands in your list as
+  `FAILED`.
+
+The last three are final.
+
 ### GET /api/v1/reservations
 
-List the caller's reservations. Query parameters `skip` (default 0) and `limit`
-(default 50, max 500). Returns `{ items, total, skip, limit }`.
+List the caller's own reservations, newest first by creation; a token with role admin or
+superadmin gets its own account's reservations too, not everyone's. Query parameters
+`skip` (default 0) and `limit` (default 50, max 500). Returns
+`{ items, total, skip, limit }`.
 
 ### GET /api/v1/reservations/{id}
 
-Fetch one reservation's current status. Ownership and visibility are enforced
-downstream.
+Fetch one of the caller's own reservations with its current status. Any other id is
+`404` `Reservation not found`, whatever the token's role.
 
 ### DELETE /api/v1/reservations/{id}
 
-Cancel a reservation. Returns `204`.
+Cancel a reservation. Returns `204`. A token with role admin or superadmin may cancel any
+user's reservation; a token with role user gets `404` for a reservation of another
+account. A reservation that has already ended is left as it is, and the answer is still
+`204`.
 
 ### PUT /api/v1/reservations/{id}/release
 
-Release a reservation early, freeing its devices before the scheduled end time.
-Returns the updated `V1ReservationResponse`. A token with role admin or superadmin may
-release any user's reservation, as an admin can in the web app; a token with role user
-may release only the reservations of the account it acts for. Reading one reservation
+Release an `ACTIVE` reservation early, freeing its devices before the scheduled end time.
+Returns the `V1ReservationResponse`, with `status` `COMPLETED`. A reservation in any other
+status is left as it is and answered `200` with the status it has, so read `status`
+rather than the code; cancel a reservation that has not started. A token with role admin
+or superadmin may release any user's reservation, as an admin can in the web app; a token
+with role user may release only the reservations of the account it acts for. Reading one reservation
 by id (`GET /api/v1/reservations/{id}`) stays owner only for every role.
 
 ### GET /api/v1/reservations/{id}/wiring-status
@@ -212,8 +256,8 @@ by id (`GET /api/v1/reservations/{id}`) stays owner only for every role.
 Read the reservation's layered per-connection wiring status: what HERD actually
 applied to the hardware for this reservation, row by row, across all three
 layers (ADR 0009). Read-only; allowed for any reservation status, so an ended
-reservation's response is its as-built record. Ownership and visibility are
-enforced downstream exactly as for the other endpoints.
+reservation's response is its as-built record. The owner may read it, and a token
+with role admin or superadmin may read any reservation's; anyone else gets `404`.
 
 Response:
 
@@ -228,10 +272,11 @@ Response:
   `layer`, `status` (`ACTIVE` applied, `RELEASED`
   removed, `FAILED` the driver call failed), `intended` (`ACTIVE` the row's
   last write was a build, `RELEASED` it was a release), `attempts`,
-  `last_error` (string or null), `retryable` (boolean: whether the failure is
-  a transient driver error; false means the recorded intent can no longer be
-  applied and recovery is a topology re-save), `created_at`, `released_at`.
-  Layer-specific fields:
+  `last_error` (string or null), `retryable` (boolean, read it on a `FAILED` row:
+  true when HERD can try the row again, false when the recorded intent can no
+  longer be applied and recovery is a topology re-save; it is false on every row
+  that is not `FAILED`), `created_at`, `released_at`.
+  Layer-specific fields, each null on a row of another layer:
   - `layer: "l1"` (switch cross-connect): `port_a`, `port_b`,
     `physical_connection_id` (UUID or null).
   - `layer: "l2"` (VLAN membership): `port`, `vlan_assignment_id`, `vlan`
@@ -249,17 +294,19 @@ through this API; retry is an interactive/operator action.
 BASE=https://herd.example.com/api/v1
 AUTH="Authorization: Bearer $ACCESS_JWT"
 
-# Reserve
+# Reserve, from now for eight hours (GNU date)
+START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+END=$(date -u -d '+8 hours' +%Y-%m-%dT%H:%M:%SZ)
 RID=$(curl -sS -X POST "$BASE/reservations" -H "$AUTH" \
   -H "Content-Type: application/json" \
-  -d '{
-        "device_ids": ["22222222-2222-2222-2222-222222222222"],
-        "start_time": "2026-07-01T09:00:00Z",
-        "end_time":   "2026-07-01T17:00:00Z",
-        "purpose":    "nightly regression run"
-      }' | jq -r .id)
+  -d "{
+        \"device_ids\": [\"22222222-2222-2222-2222-222222222222\"],
+        \"start_time\": \"$START\",
+        \"end_time\":   \"$END\",
+        \"purpose\":    \"nightly regression run\"
+      }" | jq -r .id)
 
-# Poll status until it is ACTIVE
+# Poll status until it is ACTIVE; stop on FAILED or CANCELLED
 curl -sS "$BASE/reservations/$RID" -H "$AUTH" | jq .status
 
 # Inspect the applied wiring, layer by layer
@@ -288,12 +335,12 @@ never sends `secret`; a receiver that needs a key of its own registers through t
 
 Request fields:
 
-- `target_url` (string, required): an `http://` or `https://` URL whose host
-  resolves to public addresses only (see Destination rule below).
+- `target_url` (string, required, up to 2048 characters): an `http://` or `https://`
+  URL whose host resolves to public addresses only (see Destination rule below).
 - `event_types` (list of string, required, at least one): the events to deliver.
-- `secret` (string, optional): the shared HMAC secret. If omitted, HERD generates
-  one and returns it in the creation response.
-- `description` (string, optional).
+- `secret` (string, optional, up to 512 characters): the shared HMAC secret. If
+  omitted, HERD generates one and returns it in the creation response.
+- `description` (string, optional, up to 1024 characters).
 
 The creation response includes the `secret` exactly once. No other `/api/v1`
 answer carries it, so capture it when you register. HERD keeps it encrypted in
@@ -390,6 +437,11 @@ A subscription may subscribe to any of:
 
 An unknown event type in `event_types` is rejected at registration.
 
+`reservation.created` is sent when a reservation becomes `ACTIVE`, not when it is
+booked: a scheduled reservation sends it at its start, and one cancelled before then
+sends `reservation.cancelled` alone. `reservation.completed` is sent for an early
+release and for the scheduled end alike.
+
 ### Delivery payload
 
 The body is the reservation lifecycle or device health event as JSON. Every
@@ -436,7 +488,7 @@ Example `device.health_transition` (issue #831):
   "event_id": "c9d8e7f6-5a4b-4c3d-9e2f-1a0b9c8d7e6f",
   "device_id": "22222222-2222-2222-2222-222222222222",
   "device_name": "switch-lab-01",
-  "old_status": "HEALTHY",
+  "old_status": "UNREACHABLE",
   "new_status": "UNREACHABLE",
   "transition_kind": "bad_news",
   "consecutive_failures": 3,
@@ -445,9 +497,23 @@ Example `device.health_transition` (issue #831):
 }
 ```
 
-Field sets vary by event. For example `reservation.updated` adds
-`added_device_ids` and `removed_device_ids`, and `reservation.expiring_soon`
-carries `reservation_id`, `user_id`, `device_ids`, and `end_time`. Every
+`transition_kind` says what a `device.health_transition` event means. `bad_news` is sent
+once, when the number of failed polls in a row reaches
+`HEALTH_POLL_MAX_CONSECUTIVE_FAILURES` (3 by default); `recovery` is sent when a poll
+succeeds after at least one failed poll, also when no `bad_news` was sent before it.
+`old_status` and `new_status` are the results of the last two polls (`HEALTHY`,
+`DEGRADED`, `UNREACHABLE`, or `UNKNOWN` before the first), so a `bad_news` event
+usually names a failing status in both: decide on `transition_kind`, not on a change
+between the two. `device_name` is the device's id when its name could not be read. The
+event is sent only while execution's `HEALTH_POLL_NOTIFY_ENABLED` is true, the default.
+
+Field sets vary by event. `reservation.cancelled` and `reservation.completed` have the
+fields of `reservation.failed`. `reservation.updated` carries `reservation_id`,
+`user_id`, `device_ids` (the set after the edit), `added_device_ids`,
+`removed_device_ids`, `end_time_changed`, and `end_time`, which is `null` unless the
+edit changed it; it has no `topology_id` or `topology_type`. `reservation.expiring_soon`
+carries `reservation_id`, `user_id`, `device_ids`, and `end_time`. In every event
+`user_id` is the reservation's owner, also when an admin made the change. Every
 `reservation.*` lifecycle event additionally carries `purpose_category` (issue
 #646 phase 1): the reservation's lab purpose classification at the moment the
 event was staged, or `null` when unclassified. There is no dedicated event for
@@ -508,7 +574,10 @@ def receive():
   once an event is `delivered` to a subscription, a redelivery of that event is
   skipped. Use the payload `event_id` as your own idempotency key too.
 - Retried with backoff. A timeout, connection error, or non-2xx response is
-  retried a bounded number of times with exponential backoff. Redirects are not
+  retried with exponential backoff, up to `WEBHOOK_DELIVERY_ATTEMPTS` attempts in all (4
+  by default), each bounded by `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` (10 by default). The
+  waits between attempts are 0.5, 1, and 2 seconds at the default, so a receiver that
+  is down for longer than that misses the event. Redirects are not
   followed: a `3xx` answer counts as a failed attempt, so register the final URL.
 - Dead-lettered on exhaustion. When the retries are exhausted, HERD records a
   ledger row with status `dead`. A failing endpoint never blocks delivery to
@@ -516,7 +585,6 @@ def receive():
 - Return 2xx promptly. Your endpoint should acknowledge quickly and do slow work
   asynchronously; a slow receiver is bounded by the delivery timeout and counts
   as a failed attempt.
-
 - Never unsigned. HERD reads the subscription's signing key before each delivery.
   When the key is gone (for example deleted from the secrets service), nothing is
   sent and the row is `failed` with `signing key not found`. When the key cannot be
@@ -525,7 +593,9 @@ def receive():
   delays; a retry skips every subscription that already received the event.
 
 Inspect what happened with `GET /api/v1/webhooks/{id}/deliveries` (admin), newest
-first. Each ledger row carries `event_id`, `event_type`, `status` (`delivered`,
+first. The query parameter `limit` sets how many rows are answered (default 100; a
+value outside 1 to 500 is taken as the nearer bound). Each ledger row carries `id`,
+`subscription_id`, `event_id`, `event_type`, `status` (`delivered`,
 `dead`, or `failed` when the destination was not allowed or the signing key could
 not be used), `attempts`, `response_status`, `last_error`, `created_at`, and
 `delivered_at`. `last_error` is one of `upstream answered HTTP <status>` (the
