@@ -443,7 +443,7 @@ async def test_apply_with_malformed_run_id_returns_200_and_persists_pointer():
             status_code = 200
 
             @staticmethod
-            def json():
+            def json(**kwargs):
                 return {"id": "not-a-uuid", "status": "SUCCESS"}
 
         class _FakeClient:

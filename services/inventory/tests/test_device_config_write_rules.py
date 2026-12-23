@@ -205,7 +205,7 @@ class _ExecutionAnswersSuccess:
             status_code = 200
             text = ""
 
-            def json(self):
+            def json(self, **kwargs):
                 return {"id": "22222222-2222-2222-2222-222222222222", "status": "SUCCESS"}
 
         return _Resp()
