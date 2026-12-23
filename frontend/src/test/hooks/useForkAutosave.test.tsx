@@ -240,6 +240,74 @@ describe("useForkAutosave", () => {
     });
   });
 
+  // Issue #2241: a restore replaces the stored draft while autosave is off.
+  describe("around a restore", () => {
+    const mount = () =>
+      renderHook(
+        (props: { canvas: CanvasData; enabled: boolean }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: props.enabled, delay: 2000 }),
+        { initialProps: { canvas: canvasWith("a"), enabled: true } },
+      );
+
+    it("flush settles only once every draft PUT is answered, a refused one included", async () => {
+      const { result, rerender } = mount();
+      let refuse!: (err: Error) => void;
+      putForkCanvasMock.mockReturnValueOnce(new Promise((_resolve, reject) => (refuse = reject)));
+      rerender({ canvas: canvasWith("edited"), enabled: true });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+
+      const settled = vi.fn();
+      // The debounce's PUT is the one out: the flush sends the same draft again, and
+      // waits for both.
+      void result.current.flush().then(settled);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).not.toHaveBeenCalled();
+      await act(async () => {
+        refuse(new Error("network"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(settled).toHaveBeenCalledTimes(1);
+    });
+
+    it("while disabled, a draft that failed is sent neither by flush nor on leaving", async () => {
+      const { result, rerender, unmount } = mount();
+      putForkCanvasMock.mockRejectedValueOnce(new Error("network"));
+      rerender({ canvas: canvasWith("edited"), enabled: true });
+      await act(async () => void (await result.current.flush()));
+      rerender({ canvas: canvasWith("edited"), enabled: false });
+      await act(async () => void (await result.current.flush()));
+      unmount();
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("enabled again with nothing restored, a draft that failed is sent again", async () => {
+      const { result, rerender } = mount();
+      putForkCanvasMock.mockRejectedValueOnce(new Error("network"));
+      rerender({ canvas: canvasWith("edited"), enabled: true });
+      await act(async () => void (await result.current.flush()));
+      rerender({ canvas: canvasWith("edited"), enabled: false });
+      rerender({ canvas: canvasWith("edited"), enabled: true });
+      expect(result.current.status).toBe("error");
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
+      expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("edited"));
+    });
+
+    it("after forgetBaseline the canvas shown when enabled again is the baseline, a late Commit's markClean aside", async () => {
+      const { result, rerender, unmount } = mount();
+      rerender({ canvas: canvasWith("a"), enabled: false });
+      result.current.forgetBaseline();
+      act(() => result.current.markClean());
+      rerender({ canvas: canvasWith("restored"), enabled: true });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(3000)));
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+      rerender({ canvas: canvasWith("edited"), enabled: true });
+      unmount();
+      expect(putForkCanvasMock.mock.calls).toEqual([[RES_ID, canvasWith("edited")]]);
+    });
+  });
+
   // Issue #1066: a draft PUT's answer (its invalid_edges) reaches the editor
   // only when it is the newest PUT's and the canvas on screen is still the
   // one it judged; never after unmount.

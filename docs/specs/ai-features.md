@@ -2588,7 +2588,8 @@ plain sentences.
 
 - **AI-UI-1.** The topology editor's Use AI button follows the status. Until the status
   answers, and when its request fails, there is no button. When it reports `enabled`, the
-  button opens the generate dialog (disabled only while the canvas loads). Otherwise the
+  button opens the generate dialog (disabled while the canvas loads, and held with its
+  reason while a restore holds a live edit's canvas, TOPO-UIFORK-6). Otherwise the
   button is shown disabled (`aria-disabled`, so it stays in the tab order, and with no
   click handler) with one reason as its hover text and its accessible description: for
   an admin or superadmin `AI is not set up. To turn it on, set AI_PROVIDER and AI_API_KEY
