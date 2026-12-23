@@ -280,14 +280,16 @@ actually in the state the caller wanted. Independent verification is what the
 live suites under `tests/nos_lab/` exist to do: a separate `docker exec` or a
 fresh connection outside the driver, never the driver's own session.
 
-One read is allowed, and it is not self-verification: a Layer 2 driver may read
-the switch BEFORE `create_vlan` changes anything, to answer `created` (whether
-the VLAN was already there, issue #1769). That read reports the state the call
-found, not the call's own result; reading back after the change to confirm it
+Two reads are allowed, and neither is self-verification. A Layer 2 driver may read
+a port's access VLAN BEFORE `remove_from_vlan` changes it, to leave alone a port
+that is in another VLAN ("A removal touches only the VLAN it names", issue #2202).
+And it may read the switch BEFORE `create_vlan` changes anything, to answer
+`created` (whether the VLAN was already there, issue #1769). Each read reports
+the state the call found, not the call's own result; reading back after the change to confirm it
 is still the self-verification this rule forbids. A driver whose device answers
-the change itself differently for "created" and "already there" needs no read.
-When the read fails or is ambiguous, leave `created` out: HERD then never
-deletes the VLAN.
+the change itself differently for "created" and "already there" needs no read
+for `created`. When that read fails or is ambiguous, leave `created` out: HERD
+then never deletes the VLAN.
 
 **Judge success by desired end state, not by whether the device complained.**
 Re-applying an already-configured route, re-creating an already-defined VLAN,
@@ -1032,7 +1034,14 @@ class Driver:
     def remove_from_vlan(self, port: str, vlan_id: int) -> dict:
         """Remove a switch port from a VLAN.
 
-        Called once per DUT port during deprovisioning.
+        Called once per DUT port during deprovisioning, and again by a retry when
+        an earlier removal failed, by which time the port may have joined another
+        VLAN.
+
+        MUST act only on the VLAN it names: the port's membership in any other
+        VLAN stays exactly as it was. MUST succeed, changing nothing, when the port
+        is not in that VLAN: in another one, in none, or already removed. See "A
+        removal touches only the VLAN it names" below (issue #2202).
 
         Args:
             port: switch port name
@@ -1120,6 +1129,65 @@ not driven. A manual `POST /api/execution/execute` or a run retry that names one
 `port_protected` before the driver is loaded; wiring still removes a membership it recorded
 itself. See `docs/ROLES.md` (Manually execute a driver action).
 
+### A removal touches only the VLAN it names
+
+For any port P and any VLAN number N, `remove_from_vlan(P, N)` (issue #2202):
+
+- changes nothing about P's membership in any VLAN other than N. After
+  `add_to_vlan(P, N0)` has succeeded, `remove_from_vlan(P, N1)` with a different number
+  N1 succeeds and leaves P in N0 exactly as it was;
+- succeeds when P is not in N, whether P is in another VLAN, in none, or was removed by
+  an earlier call. A second removal is a success like the first.
+
+HERD does make such calls. A removal the switch refused stays recorded as owed, and the
+retry drives it later. In between, the port can have joined another VLAN, and HERD has
+recorded that join as `ACTIVE`; no later pass drives an `ACTIVE` membership again, so a
+removal that takes the port out of its new VLAN is not repaired.
+
+**A switch model with one access VLAN per port** needs care, because its removal command
+can act on the port rather than on a VLAN. On classic Cisco IOS, for example, `no
+switchport access vlan` sets the port's access VLAN back to the default, and whether a
+given device ignores, rejects, or applies the command when it names another VLAN than the
+port's is for you to find out on that device. Do not depend on it: read the port's access
+VLAN first, and change it only when it is the number named.
+
+Unsafe, since it resets whatever VLAN the port is in:
+
+```python
+def remove_from_vlan(self, port, vlan_id):
+    return self._send([f"interface {port}", f"no switchport access vlan {vlan_id}"])
+```
+
+Safe:
+
+```python
+def remove_from_vlan(self, port, vlan_id):
+    current = self._read_access_vlan(port)  # an int, or None when the read failed
+    if current is None:
+        return {"success": False, "error": f"could not read the access VLAN of {port}"}
+    if current != vlan_id:
+        return {"success": True}  # not in the VLAN named: nothing to remove
+    return self._send([f"interface {port}", f"no switchport access vlan {vlan_id}"])
+```
+
+A failed read changes nothing and reports a failure: the driver does not know whether the
+port is in the VLAN, so it can neither remove it nor say that it is gone, and HERD keeps
+the removal owed. This read comes before the change and is not self-verification (see "Do
+not self-verify" above). The read and the change are two steps unless the device makes
+them one, so a change someone else makes to the port between them is not seen.
+
+A model that keeps one membership per VLAN number, such as SR Linux, needs no read: its
+removal names the membership to delete.
+
+**Run your driver through the checks.** `drivers/layer2_contract.py` holds them as plain
+functions, `REMOVAL_CHECKS`. Each takes a `Layer2Bench` (a function that makes a driver
+instance, and one that reads a port's memberships from whatever plays the switch, never
+through the driver) and raises `ContractViolation` when a removal touched another VLAN,
+left the port in the VLAN named, or did not succeed. `tests/unit/test_layer2_driver_contract.py`
+runs `drivers/srl_l2` through them against an in-memory switch, and
+`tests/nos_lab/test_srl_l2_driver_live.py` against the lab's SR Linux node. HERD does not
+run them on an uploaded package and cannot: it has no switch to try the driver on.
+
 ### VLAN ID derivation
 
 The execution service allocates a conflict-free VLAN ID per L2 fabric: the ID derived
@@ -1148,7 +1216,7 @@ to the driver.
 | logout | `{"success": bool}` |
 | create_vlan | `{"success": bool}`; on success also `"created": bool` when the driver can tell (see the class definition: only `true` lets HERD delete the VLAN at release) |
 | add_to_vlan | `{"success": bool}` |
-| remove_from_vlan | `{"success": bool}` |
+| remove_from_vlan | `{"success": bool}`; `true` with no change when the port is not in the VLAN named |
 | delete_vlan | `{"success": bool}` |
 | status | `{"reachable": bool}`; `False` marks the device `DEGRADED` on a health poll (see "The `status` contract") |
 
@@ -1176,7 +1244,8 @@ anyone writing the next real L2 driver against different gear:
   untagged`), then bind `<port>.<vlan_id>` into the network-instance (`add_to_vlan`).
   `remove_from_vlan` deletes the subinterface and the binding, but deliberately leaves
   `vlan-tagging` set on the port: that flag is not tied to any one vlan_id, and the port
-  may still carry other VLANs on other subinterfaces.
+  may still carry other VLANs on other subinterfaces. So a removal touches only the VLAN
+  it names, with no read first.
 - Every mutating command is issued as an ABSOLUTE path, `set /...` or `delete /...`,
   never a bare relative one. This is load-bearing: SR Linux's candidate-mode CLI keeps a
   "current context" that a prior command in the same session silently changes. A
@@ -2065,6 +2134,10 @@ class Driver:
 ```
 
 For a Management driver, every method other than `status` must return a dict shaped `{success: bool, output: dict | None, error: str | None}`. `status` follows the contract every connection type shares (see "The `status` contract" above): a top-level `reachable: bool`, with `success`, `output`, and `error` allowed beside it; `reachable: False` marks the device `DEGRADED` on a health poll. (Layer 1 and Layer 2 drivers follow their own return-value contracts: see the L1 and L2 return-value tables earlier in this document, where `status` returns `{reachable: bool}` and the action methods return `{success: bool}`.) A raised exception is caught by the sandbox and surfaced as `success: False` with a sanitized `error` (issue #840): only `driver raised <ExceptionClassName>`, never the raw exception text, since that text can carry hosts, paths, or credential-adjacent detail. A failure the driver itself RETURNS (rather than raises) keeps whatever message the driver put in `error`.
+
+A Layer 2 Switch driver has one more thing to prove before you upload it: that a removal
+touches only the VLAN it names (see the section of that name in the Layer 2 contract). Run
+it through the checks in `drivers/layer2_contract.py`; HERD cannot check this at upload.
 
 ### 3. Package it
 

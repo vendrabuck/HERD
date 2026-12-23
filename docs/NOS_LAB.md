@@ -437,7 +437,9 @@ make nos-detach
   untagged, verify the mac-vrf and the port binding independently via
   `sr_cli` (never through the driver's own session), prove `create_vlan`
   idempotency and `delete_vlan`-on-a-missing-VLAN, then remove and delete
-  and verify both are gone.
+  and verify both are gone. It also runs the removal checks any Layer 2
+  driver can be run through (`drivers/layer2_contract.py`, issue #2202):
+  a removal touches only the VLAN it names.
 
 ## Where these run
 
