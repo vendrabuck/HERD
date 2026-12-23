@@ -87,8 +87,8 @@ def _engine(schema: str, application_name: str = "herd_first_poll"):
 class _World:
     """A scratch schema holding other devices' health rows, and inventory."""
 
-    def __init__(self, schema: str, inventory: FakeInventory):
-        self.schema = schema
+    def __init__(self, schema_name: str, inventory: FakeInventory):
+        self.schema_name = schema_name
         self.inventory = inventory
         self.engines: list = []
         self.sf = self.session_factory()
@@ -96,7 +96,7 @@ class _World:
 
     def session_factory(self, application_name: str = "herd_first_poll"):
         """Sessions on an engine of their own, so a lock wait of theirs has a name."""
-        self.engines.append(_engine(self.schema, application_name))
+        self.engines.append(_engine(self.schema_name, application_name))
         return async_sessionmaker(self.engines[-1], expire_on_commit=False)
 
     def poller(self, application_name: str = "herd_first_poll") -> Poller:
