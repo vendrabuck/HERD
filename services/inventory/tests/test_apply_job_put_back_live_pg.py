@@ -780,15 +780,8 @@ async def test_a_later_apply_waits_for_one_whose_claim_raised_and_not_for_a_cras
     assert lab.executed == [earlier, later]
 
 
-async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab):
-    """A trigger refuses the earlier apply's own claim UPDATE, which aborts that
-    transaction. The crash write leaves the apply `pending`, so the later one is not sent
-    before it, and another device's job of the same batch is."""
-    earlier = await lab.job(due=timedelta(seconds=-50))
-    later = await lab.job(due=timedelta(seconds=-40))
-    await lab.add_device()
-    other = await lab.job()
-    lab.answer = True
+async def _refuse_every_claim_of(lab: _Lab, job_id: uuid.UUID) -> None:
+    """A trigger that makes the claim's own UPDATE of this job fail, and no other write."""
     async with lab.sf() as s:
         await s.execute(
             text(
@@ -799,11 +792,23 @@ async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab)
         await s.execute(
             text(
                 "CREATE TRIGGER refuse BEFORE UPDATE ON device_config_apply_jobs "
-                f"FOR EACH ROW WHEN (OLD.id = '{earlier}' AND NEW.status = 'running') "
+                f"FOR EACH ROW WHEN (OLD.id = '{job_id}' AND NEW.status = 'running') "
                 "EXECUTE FUNCTION refuse()"
             )
         )
         await s.commit()
+
+
+async def test_a_later_apply_waits_for_one_whose_claim_the_database_refused(lab):
+    """A trigger refuses the earlier apply's own claim UPDATE, which aborts that
+    transaction. The crash write leaves the apply `pending`, so the later one is not sent
+    before it, and another device's job of the same batch is."""
+    earlier = await lab.job(due=timedelta(seconds=-50))
+    later = await lab.job(due=timedelta(seconds=-40))
+    await lab.add_device()
+    other = await lab.job()
+    lab.answer = True
+    await _refuse_every_claim_of(lab, earlier)
 
     await apply_scheduler._fire_jobs(lab.sf, [earlier, later, other], client=None)
     waits = [await lab.row(job_id) for job_id in (earlier, later)]
@@ -855,4 +860,23 @@ async def test_applies_behind_an_untried_one_are_listed_after_another_devices_jo
     assert due == [queue[0], other, *queue[1:9]]
     await apply_scheduler._fire_jobs(lab.sf, due, client=None)
     assert lab.executed == [other]
+    assert [(await lab.row(job_id)).status for job_id in queue] == ["pending"] * 10
+
+
+async def test_applies_behind_a_refused_claim_are_listed_after_a_waiting_job(lab):
+    """The database refuses every claim of the first of ten applies of one device, so it
+    stays untried and the nine behind it can never go. Another device's job, put back once,
+    has a place in the next tick and is sent."""
+    queue = [await lab.job(due=timedelta(seconds=n - 60)) for n in range(10)]
+    await _refuse_every_claim_of(lab, queue[0])
+    await lab.add_device()
+    waiting = await lab.job()
+    await apply_scheduler._fire_jobs(lab.sf, [waiting], client=None)
+    assert (await lab.row(waiting)).check_unanswered_at is not None
+
+    lab.answer = True
+    due = await apply_scheduler._list_due_job_ids(lab.sf, datetime.now(timezone.utc))
+    assert due == [queue[0], waiting, *queue[1:9]]
+    await apply_scheduler._fire_jobs(lab.sf, due, client=None)
+    assert lab.executed == [waiting]
     assert [(await lab.row(job_id)).status for job_id in queue] == ["pending"] * 10

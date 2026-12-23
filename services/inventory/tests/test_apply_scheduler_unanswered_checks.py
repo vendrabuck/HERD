@@ -142,10 +142,12 @@ class Lab:
             self.job_of_version[str(version.id)] = job.id
             return job.id
 
-    async def two_applies(self, *, apart: int, first_due: datetime = START, **later) -> tuple:
+    async def two_applies(
+        self, *, apart: int, first_due: datetime = START, first_created_by=None, **later
+    ) -> tuple:
         """Two versions of one device, the second due `apart` seconds after the first."""
         device_id = uuid.uuid4()
-        first = await self.job(device_id=device_id, due=first_due)
+        first = await self.job(device_id=device_id, due=first_due, created_by=first_created_by)
         due = first_due + timedelta(seconds=apart)
         second = await self.job(device_id=device_id, due=due, version_number=2, **later)
         return first, second
@@ -492,6 +494,58 @@ async def test_applies_behind_an_untried_one_leave_a_place_to_another_device(lab
     await lab.ticks(1)
     assert lab.sent == [(0, other)]
     assert [(await lab.outcome(job_id))[0] for job_id in queue] == ["pending"] * 10
+
+
+@pytest.mark.asyncio
+async def test_applies_behind_one_whose_claim_always_raises_leave_a_place_to_a_waiting_job(
+    lab, monkeypatch
+):
+    """The first of ten applies of one device can never be claimed, so it stays untried and
+    the nine behind it can never go. Another device's job, put back once, is tried at the
+    next tick all the same."""
+    lab.acl, lab.owner = _down, False
+    waiting = await lab.job()
+    await lab.ticks(1)
+    assert lab.sent == []
+    device_id = uuid.uuid4()
+    queue = [
+        await lab.job(
+            device_id=device_id, due=START - timedelta(seconds=60 - n), version_number=n + 1
+        )
+        for n in range(10)
+    ]
+    real = apply_scheduler.fire_job
+
+    async def fire(db, job, client, *, claimed_at):
+        if job.id == queue[0]:
+            raise RuntimeError("the claim failed")
+        await real(db, job, client, claimed_at=claimed_at)
+
+    monkeypatch.setattr(apply_scheduler, "fire_job", fire)
+    lab.acl = True
+    await lab.ticks(2)
+    assert lab.sent == [(30, waiting)]
+    assert [(await lab.outcome(job_id))[0] for job_id in queue] == ["pending"] * 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("others,second_at", [(8, 30), (9, 60)])
+async def test_the_second_apply_of_a_device_slips_a_tick_when_jobs_in_turn_fill_it(
+    lab, others, second_at
+):
+    """The cost of listing the jobs behind an earlier apply last: with nine waiting jobs of
+    other devices the tick has no place for the second apply, which goes at the next."""
+    owner = uuid.uuid4()
+    lab.acl = _down
+    lab.owner = lambda request: _json({"owns_active": request.url.params["user_id"] == str(owner)})
+    for _ in range(others):
+        await lab.job()
+    await lab.ticks(1)
+    first, second = await lab.two_applies(
+        apart=15, first_due=START, first_created_by=owner, created_by=owner
+    )
+    await lab.ticks(2)
+    assert lab.sent == [(30, first), (second_at, second)]
 
 
 @pytest.mark.asyncio
