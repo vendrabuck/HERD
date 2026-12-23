@@ -1592,6 +1592,12 @@ section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-L
   grants name (IAM-ACL-16, `identity-and-access.md`; issue #2152). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`get_my_reservations`, `RESERVATION_LIST_MAX_IDS`); `services/reservations/app/services/reservation_service.py` (`_apply_list_filters`, `ReservationListFilters`) \
   Pinned by: `services/reservations/tests/test_reservation_list_filters.py` (`test_id_filter_returns_only_that_row_for_an_admin_whoever_owns_it`, `test_id_filter_is_equality_never_a_prefix`, `test_id_filter_takes_repeated_ids_and_counts_a_repeat_once`, `test_many_rows_whose_purpose_holds_the_id_never_hide_the_row`, `test_id_filter_with_all_is_refused_for_a_regular_user`, `test_id_filter_never_shows_a_regular_user_another_users_row`, `test_id_filter_refuses_an_id_that_is_not_a_uuid`, `test_id_filter_takes_100_ids_and_refuses_101`, `test_id_filter_narrows_with_the_other_filters`); `tests/integration/test_admin_edits_any_reservation.py` (`test_an_admin_edits_a_regular_users_active_reservation`)
+- **RES-LIST-17.** A filter or sort changed before the saved preferences are read is
+  held, not sent, whether their read is still out or has failed, and is saved merged over
+  the stored values once a read succeeds; stored filters that arrive then apply from the
+  first page and under a fresh period anchor (RES-LIST-10; OPS-PREF-12, issue #2253). \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`); `frontend/src/pages/ReservationsPage.tsx` (`ReservationsPage`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `stored filters that arrive late apply from the first page`, `a late read takes a fresh period anchor for a saved period`)
 
 **Out of scope.** The `/api/v1` facade forwards only `skip` and `limit` by decision
 (`integration.md`).
