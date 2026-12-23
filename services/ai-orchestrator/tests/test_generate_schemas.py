@@ -6,6 +6,7 @@ route or DB involved.
 
 import pytest
 from app.schemas.generate import (
+    COMMIT_MAX_DEVICES,
     CommitDevice,
     CommitElement,
     CommitRequest,
@@ -114,3 +115,35 @@ def test_commit_request_topology_name_is_held_to_cablings_bound():
     assert error["loc"] == ("topology_name",)
     assert error["type"] == "string_too_long"
     assert error["msg"] == "String should have at most 100 characters"
+
+
+# --- The device bound of a commit (issue #2041) ---
+
+
+def _commit_of(count: int, *, same_device: bool = False) -> dict:
+    return {
+        "topology_name": "t",
+        "start_time": "2030-01-01T00:00:00Z",
+        "end_time": "2030-01-01T01:00:00Z",
+        "devices": [
+            {
+                "role": f"d{i}",
+                "device_id": f"00000000-0000-0000-0000-{0 if same_device else i:012d}",
+            }
+            for i in range(count)
+        ],
+    }
+
+
+def test_a_commit_takes_as_many_devices_as_one_reservation():
+    req = CommitRequest.model_validate(_commit_of(COMMIT_MAX_DEVICES))
+    assert len(req.devices) == COMMIT_MAX_DEVICES == 200
+
+
+@pytest.mark.parametrize("same_device", [False, True], ids=["distinct", "one device repeated"])
+def test_a_commit_of_one_device_more_is_refused_at_devices(same_device):
+    """Counted as sent, as reservations counts `device_ids` before it drops repeats."""
+    with pytest.raises(ValidationError) as exc:
+        CommitRequest.model_validate(_commit_of(COMMIT_MAX_DEVICES + 1, same_device=same_device))
+    [error] = exc.value.errors()
+    assert (error["type"], error["loc"]) == ("too_long", ("devices",))

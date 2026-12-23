@@ -313,6 +313,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix shell-,$(DB_SERVICES)) \
 	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
 	test-root test-restarter test-ai-mock recursion-census coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
+	coverage-shard-guards coverage-shard-execution coverage-shard-rest \
 	install frontend-install frontend-dev manual-index manual-screenshots manual-screenshots-check lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos seed-manual \
 	ldap-up ldap-down ldap-status ldap-logs ldap-reset _gate-ldap-tests \
 	oidc-up oidc-down oidc-status _gate-oidc-tests \
@@ -415,7 +416,7 @@ audit:  ## Audit Python and frontend deps for known vulnerabilities
 # master is the full "one command validates everything" pipeline and brings up
 # an ephemeral stack for integration + e2e before tearing it back down.
 #
-# `uv lock --check` runs BEFORE `uv sync`, as in ci.yml's backend job: without
+# `uv lock --check` runs BEFORE `uv sync`, as in ci.yml's backend-guards job: without
 # --locked, `uv sync` rewrites a stale uv.lock in place, so the drift CI fails
 # on would otherwise be repaired silently in the working tree and the gate would
 # go green. tests/unit/test_gate_ci_parity_wiring.py pins the order.
@@ -1292,7 +1293,7 @@ $(addprefix migrate-,$(DB_SERVICES)):
 # nats and crypto extras included) and nothing of any service, nor the root dev
 # group. tests/unit/test_herd_common_declared_deps.py reads the declarations as
 # text; this runs them. --frozen installs from uv.lock without rewriting it, so it
-# cannot drift from the lock. ci.yml's backend job runs the
+# cannot drift from the lock. ci.yml's backend-guards job runs the
 # same target, and master-quick and everything call it after linting.
 check-herd-common-closure:  ## Import every herd_common module with only herd-common's declared dependencies (no service packages)
 	uv run --frozen --isolated --no-default-groups --package herd-common --extra nats --extra crypto python -c "import importlib, pkgutil, herd_common; [importlib.import_module(m.name) for m in pkgutil.walk_packages(herd_common.__path__, 'herd_common.')]"
@@ -1304,11 +1305,11 @@ check-herd-common-closure:  ## Import every herd_common module with only herd-co
 # the per-service loops never reach them; both `test` and `coverage` depend on
 # this target so they cannot be silently skipped locally or in CI.
 test-root:  ## Run the repo-root unit tests (tests/unit, no stack needed)
-	$(SUITE_BOUND)uv run pytest tests/unit/ -v
+	$(SUITE_BOUND)uv run pytest tests/unit/ -v --durations=25
 
 # The restarter (infra/restarter/, issue #1326) is not a service under services/,
 # so the per-service loops never reach its suite either: test depends on this
-# target, and coverage and coverage-parallel (CI's backend job) on
+# target, and coverage and coverage-parallel (whose suites CI runs in shards) on
 # coverage-restarter below, as they do on test-root.
 test-restarter:  ## Run the restarter's suite (infra/restarter/tests, no stack needed)
 	$(SUITE_BOUND)uv run pytest infra/restarter/tests/ -v
@@ -2191,6 +2192,8 @@ _gate-pg-live-tests:
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_owed_removal_survives_a_moved_join_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_refused_join_leaves_the_batch_going_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_health_row_removal_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
@@ -2510,20 +2513,24 @@ _gate-oidc-stack-tests:
 #
 # Set COV_XML=1 to additionally emit a coverage-<svc>.xml report at the repo
 # root for each service (used by CI as both the test gate and artifact source).
+#
+# Every suite these targets run, test-root included, passes --durations=25, so each log
+# ends with the 25 slowest test phases of the suite (issue #1773).
 
 coverage: test-root coverage-restarter coverage-ai-mock  ## Run every backend suite under coverage (COV_XML=1 emits xml)
 	@$(SUITE_LOOP) 'for svc in $(SERVICES); do \
 		pkg=app; [ "$$svc" = "common" ] && pkg=herd_common; \
 		echo ">>> coverage $$svc ($$pkg)"; \
 		xml=; [ -n "$$COV_XML" ] && xml="--cov-report=xml:$(subst ','\'',$(CURDIR))/coverage-$$svc.xml"; \
-		(cd services/$$svc && $(subst ','\'',$(call suite_bound,coverage-$$svc))uv run pytest tests/ -v --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
+		(cd services/$$svc && $(subst ','\'',$(call suite_bound,coverage-$$svc))uv run pytest tests/ -v --durations=25 --cov=$$pkg --cov-report=term $$xml) || exit $$?; \
 	done'
 
 # Parallel-friendly aggregator: each service is its own make target, so
 # `make -j4 coverage-parallel COV_XML=1` runs four suites at once (each suite
-# runs in its own service dir, so .coverage data files never collide). CI uses
-# this; `coverage` keeps the sequential loop for readable local output.
-coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))  ## coverage, parallel-safe via make -j (CI)
+# runs in its own service dir, so .coverage data files never collide). The release
+# gate runs it, and CI runs the same suites in three shards (coverage-shard-*, below);
+# `coverage` keeps the sequential loop for readable local output.
+coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix coverage-,$(SERVICES))  ## coverage, parallel-safe via make -j (the release gate)
 
 # Per-service coverage. Default emits an html report for local browsing;
 # COV_XML=1 swaps it for the xml report CI uploads (coverage-<svc>.xml at the
@@ -2532,7 +2539,7 @@ coverage-parallel: test-root coverage-restarter coverage-ai-mock $(addprefix cov
 # `coverage` loop runs for that service (the release gate sets it).
 COV_HTML ?= 1
 $(addprefix coverage-,$(SERVICES)):
-	cd services/$(@:coverage-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v \
+	cd services/$(@:coverage-%=%) && $(SUITE_BOUND)uv run pytest tests/ -v --durations=25 \
 		--cov=$(call cov_pkg,$(@:coverage-%=%)) --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-$(@:coverage-%=%).xml,$(if $(filter 0,$(COV_HTML)),,--cov-report=html))
 
@@ -2540,12 +2547,12 @@ $(addprefix coverage-,$(SERVICES)):
 # runs a service: html by default, coverage-restarter.xml at the repo root with
 # COV_XML=1 (CI's coverage artifact picks it up with the others).
 coverage-restarter:  ## Run the restarter's suite under coverage (COV_XML=1 emits xml)
-	cd infra/restarter && $(SUITE_BOUND)uv run pytest tests/ -v --cov=restarter --cov-report=term \
+	cd infra/restarter && $(SUITE_BOUND)uv run pytest tests/ -v --durations=25 --cov=restarter --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-restarter.xml,--cov-report=html)
 
 # The AI mock's suite under coverage of its one module, the same way.
 coverage-ai-mock:  ## Run the AI mock's suite under coverage (COV_XML=1 emits xml)
-	cd infra/ai-mock && $(SUITE_BOUND)uv run pytest tests/ -v --cov=ai_mock --cov-report=term \
+	cd infra/ai-mock && $(SUITE_BOUND)uv run pytest tests/ -v --durations=25 --cov=ai_mock --cov-report=term \
 		$(if $(COV_XML),--cov-report=xml:$(CURDIR)/coverage-ai-mock.xml,--cov-report=html)
 
 # The release gate's backend phase: the suites `coverage` runs one after another,
@@ -2620,6 +2627,21 @@ _gate-backend-coverage:
 	@case '$(GATE_SUITE_SECONDS)' in ''|0*|*[!0-9]*) echo "_gate-backend-coverage: GATE_SUITE_SECONDS is '$(GATE_SUITE_SECONDS)'; it must be a whole number of seconds above 0 with no leading zero (default 1800). No suite was started." >&2; exit 2;; esac
 	exec python3 -I $(CURDIR)/scripts/run_bounded.py --grace 60 --name $@ -- \
 		$(MAKE) -j$(GATE_JOBS) -Otarget coverage-parallel COV_HTML=0 SUITE_SECONDS=$(GATE_SUITE_SECONDS)
+
+# CI's backend shards (issue #1773): the suites of coverage-parallel split over three
+# jobs of .github/workflows/ci.yml, one target each, run with COV_XML=1. The `backend`
+# check passes only when all three jobs passed. The rest is computed, so a service added
+# to SERVICES lands in it and no suite can be left out; to move a suite, name it in one
+# of the first two lists. The measured suite times the split rests on are in
+# docs/specs/DEVELOPMENT.md ("The backend shards"), and
+# tests/unit/test_gate_ci_parity_wiring.py pins that the three together print exactly
+# the commands coverage-parallel prints, each once.
+SHARD_GUARDS := test-root
+SHARD_EXECUTION := coverage-execution
+SHARD_REST = $(filter-out $(SHARD_GUARDS) $(SHARD_EXECUTION),$(SUITE_PARALLEL_TARGETS))
+coverage-shard-guards: $(SHARD_GUARDS)  ## CI shard: the repo-root unit tests
+coverage-shard-execution: $(SHARD_EXECUTION)  ## CI shard: the execution suite under coverage
+coverage-shard-rest: $(SHARD_REST)  ## CI shard: every other backend suite under coverage
 
 coverage-frontend:  ## Run the frontend suite under coverage
 	cd frontend && npx vitest run --coverage

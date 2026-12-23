@@ -1,0 +1,1 @@
+- Fixed: The OpenAI-compatible provider reports a reply that holds a tool call under `finish_reason` `stop` as `tool_use`, as vLLM answers a named tool choice. The reservation assistant now runs a call that arrives this way instead of dropping it and ending the turn. A reply cut at the token cap keeps `max_tokens`, and an unknown reason keeps `other` (#1983).

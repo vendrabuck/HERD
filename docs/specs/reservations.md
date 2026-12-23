@@ -570,8 +570,8 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   their own toast from the ids (`refusedByNameText`): how many were not found, with
   `It was deleted, or you cannot see it.`, or how many lines cannot be wired, then at most
   5 lines of names and `and <n> more`, a device or template without a name reading
-  `Unknown device` or `Unknown template`, never an id. The AI commit names the devices by
-  proposal role (AI-COMMIT-11). \
+  `Unknown device` or `Unknown template`, never an id. The AI commit names the devices,
+  and the two ends of each line, by proposal role (AI-COMMIT-11). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`RefusalNamingIds`, `_fetch_devices`, `_fetch_dynamic_templates`, `_validate_topology_connectivity`); `services/reservations/app/routers/reservations.py` (`_refusal_response`); `frontend/src/lib/reservationRefusal.ts` (`refusedByNameText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
   Pinned by: `services/reservations/tests/test_refusal_ids_beside.py` (`test_a_create_naming_devices_inventory_leaves_out_lists_them_beside_the_sentence`, `test_an_edit_naming_a_missing_device_lists_it_beside_the_sentence`, `test_a_dynamic_request_naming_a_missing_template_lists_it_beside_the_sentence`, `test_unreachable_edges_name_their_two_devices_beside_the_sentence`, `test_a_refusal_that_names_no_id_answers_its_sentence_alone`); `frontend/src/test/lib/reservationRefusal.test.ts` (`names a device that was not found, without saying whether it is deleted or hidden`, `names a template through its own lookup, else in words`, `names both ends of each line that cannot be wired, and bounds the list`, `is null for any other failure, so the caller shows the server's sentence`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`names a device the server did not find, not by the id in its sentence (issue #2152)`, `names a dynamic template the server did not find, from the list it was picked in (issue #2152)`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`names a device the server did not find, not by its id (issue #2152)`); `tests/integration/test_names_not_ids.py` (`test_a_create_naming_a_deleted_device_answers_its_id_beside_the_sentence`)
 - **RES-CREATE-24.** A reservation keeps, with each device it holds, the name the device
@@ -671,8 +671,8 @@ check ahead of a booking (section 8.18).
   `{"detail": "<sentence>", "conflicts": [...]}`. `detail` is the sentence of section 9,
   a string, unchanged, naming the refused devices in the order the request listed them,
   because the frontend's `detailText` and the v1 facade (`integration.md`) read it as
-  text and still read only it, and the AI commit relays it as its `message`
-  (AI-COMMIT-11). `conflicts` holds one
+  text and still read only it, and the AI commit relays it as its `message`, with the
+  proposal roles in place of the ids (AI-COMMIT-11, AI-COMMIT-21). `conflicts` holds one
   `{device_id, free_at, free_at_is_lower_bound, busy}` per refused device in the same
   order: `busy` its runs as `{start_time, end_time}`, `free_at` the end of the last run
   (not the first, when a gap splits the window), and `free_at_is_lower_bound` as
