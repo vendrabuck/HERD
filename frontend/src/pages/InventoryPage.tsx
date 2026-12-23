@@ -527,6 +527,8 @@ export function InventoryPage() {
   // second confirm never sends the same deletes again (issue #1782).
   const bulkDeletingRef = useRef(false);
   const handleBulkDelete = async () => {
+    // A closed dialog's Confirm is still in the page: it sends nothing.
+    if (!showDeleteConfirm) return;
     setShowDeleteConfirm(false);
     if (bulkDeletingRef.current) return;
     bulkDeletingRef.current = true;

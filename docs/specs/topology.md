@@ -1701,7 +1701,8 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   the focus keeps it, and Delete selected is not offered. While the request is out the
   previous view's rows are also dimmed and `aria-busy`, under a `Loading topologies...`
   status only a screen reader gets; before it is sent they look as before. A text erased
-  before it applies makes the same rows live again, with nothing selected. An empty
+  before it applies makes the same rows live again, with nothing selected; when a saved
+  search has arrived meanwhile, only once the empty text applies (INV-LIST-8). An empty
   previous view shows `Loading topologies...` instead of saying that nothing matches, once
   the request is out. A failed read shows `Could not load topologies.` with Retry, and no
   row. A row's link and Clone stay live throughout. A background read of the same view (a
@@ -1773,9 +1774,11 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   the filters, sort, and page applied, still has every one of them; otherwise it sends
   nothing and the dialog stays, naming what is left, to be confirmed again. The
   confirmation of a row's own Delete names the topology whose Delete was pressed, and
-  closes when the view changes. Both show `Unnamed topology` for a blank name. \
-  Enforced in: `frontend/src/lib/topologyBulk.ts` (`bulkDeleteDescription`, `allStillListed`); `frontend/src/pages/TopologyPage.tsx` (`BulkDeleteDescription`, `RowDeleteDescription`, `TopologyName`, `runBulkDelete`) \
-  Pinned by: `frontend/src/test/pages/TopologyPageRowsAnswerFilters.test.tsx` (`names each topology it will delete, not the skipped ones, and shows no id`, `closes at the first keystroke of a search, and stays closed when the answer lands`, `counts and names again when a read of the list drops a topology it named, and closes when none is left`, `Confirm sends nothing for an answer that already lost a named topology, and asks again without it`, `names the topology it deletes, in its own isolate, and shows no id`, `says Unnamed topology for a blank name, never the id`); `frontend/src/test/lib/topologyBulk.test.ts` (`is true only when the current answer has every topology to delete`, `no current answer has none of them`); `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`the confirmation counts what will be deleted and what is skipped, and Keep aborts`)
+  closes when the view changes or a read of the list no longer has that topology.
+  Confirm of either acts only while its dialog is open, and both show `Unnamed topology`
+  for a blank name. \
+  Enforced in: `frontend/src/lib/topologyBulk.ts` (`bulkDeleteDescription`, `allStillListed`); `frontend/src/pages/TopologyPage.tsx` (`BulkDeleteDescription`, `RowDeleteDescription`, `TopologyName`, `runBulkDelete`, `handleDelete`) \
+  Pinned by: `frontend/src/test/pages/TopologyPageRowsAnswerFilters.test.tsx` (`names each topology it will delete, not the skipped ones, and shows no id`, `closes at the first keystroke of a search, and stays closed when the answer lands`, `counts and names again when a read of the list drops a topology it named, and closes when none is left`, `Confirm sends nothing for an answer that already lost a named topology, and asks again without it`, `names the topology it deletes, in its own isolate, and shows no id`, `says Unnamed topology for a blank name, never the id`, `closes for good when a read of the list no longer has its topology, and only then`, `a delete answered after a read closed its dialog leaves another row's dialog open`); `frontend/src/test/pages/rowsDuringTypedSearch.test.tsx` (`Confirm of the closed bulk confirmation sends nothing, and of the open one acts`, `its Confirm sends nothing once %s closed it`); `frontend/src/test/lib/topologyBulk.test.ts` (`is true only when the current answer has every topology to delete`, `no current answer has none of them`); `frontend/src/test/pages/TopologyPageListControls.test.tsx` (`the confirmation counts what will be deleted and what is skipped, and Keep aborts`)
 
 **Out of scope.** The shared left filter panel component is
 `frontend/src/components/ui/ListFilterPanel.tsx`, specified with the other list pages.

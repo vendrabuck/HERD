@@ -515,6 +515,62 @@ describe("the confirmation of a row's own Delete (issue #2252)", () => {
     await waitFor(() => expect(deleted).toEqual(["id-of-my\u202Elab"]));
   });
 
+  it("closes for good when a read of the list no longer has its topology, and only then", async () => {
+    const { deleted, list } = serve();
+    open();
+    await screen.findByRole("link", { name: "alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "Delete topology alpha" }));
+
+    // A read that drops another topology leaves it open.
+    list.items = [ALPHA, BRAVO];
+    returnToWindow();
+    await waitFor(() => expect(rowLink("target")).not.toBeInTheDocument());
+    expect(rowDialog()).toBeInTheDocument();
+
+    list.items = [BRAVO];
+    returnToWindow();
+    await waitFor(() => expect(rowLink("alpha")).not.toBeInTheDocument());
+    expect(rowDialog()).not.toBeInTheDocument();
+
+    list.items = [ALPHA, BRAVO];
+    returnToWindow();
+    await screen.findByRole("link", { name: "alpha" });
+    expect(rowDialog()).not.toBeInTheDocument();
+    expect(deleted).toEqual([]);
+  });
+
+  it("a delete answered after a read closed its dialog leaves another row's dialog open", async () => {
+    const { deleted, list } = serve();
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    server.use(
+      http.delete("/api/cabling/topologies/:id", async ({ params }) => {
+        deleted.push(String(params.id));
+        await answered;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+    const client = open();
+    await screen.findByRole("link", { name: "alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "Delete topology alpha" }));
+    fireEvent.click(within(rowDialog()!).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(deleted).toEqual(["id-of-alpha"]));
+
+    // The server took it, and a read says so before the delete's own answer.
+    list.items = [BRAVO, TARGET];
+    returnToWindow();
+    await waitFor(() => expect(rowDialog()).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Delete topology bravo" }));
+    expect(rowDialog()).toHaveTextContent('"bravo"');
+
+    await act(async () => {
+      answer();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+    });
+    expect(rowDialog()).toHaveTextContent('"bravo"');
+    expect(deleted).toEqual(["id-of-alpha"]);
+  });
+
   it("says Unnamed topology for a blank name, never the id", async () => {
     await openFor(topo(" "));
     expect(rowDialog()).toHaveTextContent("This will permanently delete Unnamed topology and its canvas data.");

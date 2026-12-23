@@ -353,6 +353,8 @@ function ReservationRow({
           cancelLabel="Keep reservation"
           destructive
           onConfirm={() => {
+            // A closed dialog's Confirm is still in the page: it sends nothing.
+            if (!confirmCancelOpen) return;
             setConfirmCancelOpen(false);
             void locks.send(reservation.id, () => cancel.mutateAsync(reservation.id));
           }}

@@ -207,7 +207,9 @@ async function openPage(page: ListPage) {
     </QueryClientProvider>,
   );
   await waitFor(() => expect(boxes()).toHaveLength(NAMES.length + 1));
-  return served;
+  /** How many actions the page has started, counted before any request is out. */
+  const actions = () => client.getMutationCache().getAll().length;
+  return { ...served, actions };
 }
 
 /** From here a timer fires only when a test advances the clock, so no pace of the host decides. */
@@ -328,6 +330,27 @@ describe.each(PAGES)("$name: a typed search that has no rows yet (issue #2252)",
     },
   );
 
+  it("Confirm of the closed bulk confirmation sends nothing, and of the open one acts", async () => {
+    const { writes, actions } = await openPage(page);
+    fireEvent.click(selectAll(page));
+    fireEvent.click(bulk(page)!);
+    const [keep, confirm] = within(dialog(page.dialogTitle)!).getAllByRole("button");
+    fireEvent.click(keep);
+    expect(dialog(page.dialogTitle)).not.toBeInTheDocument();
+    // The selection stands, so only the closed dialog keeps Confirm from acting.
+    expect(selectAll(page)).toBeChecked();
+    // The dialog waits for what its Confirm returned, so let that settle.
+    await act(async () => void fireEvent.click(confirm));
+    expect(actions()).toBe(0);
+    expect(writes).toEqual([]);
+
+    fireEvent.click(bulk(page)!);
+    fireEvent.click(confirm);
+    expect(actions()).toBe(1);
+    const all = NAMES.map((name) => page.write(page.row(name).id));
+    await waitFor(() => expect([...writes].sort()).toEqual(all));
+  });
+
   it("a text erased before it applies makes the same rows live again, with nothing selected", async () => {
     const { reads, writes } = await openPage(page);
     const readsBefore = reads.length;
@@ -363,6 +386,8 @@ describe.each(PAGES)("$name: a typed search that has no rows yet (issue #2252)",
     // The empty text applies in its turn, and its rows are live.
     await waitFor(() => expect(selectAll(page)).not.toHaveAttribute("aria-disabled"));
     expect(boxes()).toHaveLength(NAMES.length + 1);
+    // It is saved over the saved search too.
+    expect(usePreferencesStore.getState().savedFilters[page.prefKey]).toMatchObject({ search: "" });
     fireEvent.click(selectAll(page));
     expect(bulk(page)).toBeInTheDocument();
   });
@@ -404,6 +429,18 @@ describe.each(ROW_ACTIONS.filter((action) => action.dialogTitle !== null))(
       expect(dialog(dialogTitle!)).not.toBeInTheDocument();
       type(page, "");
       expect(dialog(dialogTitle!)).not.toBeInTheDocument();
+      expect(writes).toEqual([]);
+    });
+
+    it.each(["Keep", "a keystroke"])("its Confirm sends nothing once %s closed it", async (how) => {
+      const { writes, actions } = await openPage(page);
+      fireEvent.click(table().getByRole("button", { name: label("alpha") }));
+      const [keep, confirm] = within(dialog(dialogTitle!)!).getAllByRole("button");
+      if (how === "Keep") fireEvent.click(keep);
+      else type(page, "target");
+      expect(dialog(dialogTitle!)).not.toBeInTheDocument();
+      fireEvent.click(confirm);
+      expect(actions()).toBe(0);
       expect(writes).toEqual([]);
     });
   },

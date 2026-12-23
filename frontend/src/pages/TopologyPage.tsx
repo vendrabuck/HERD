@@ -396,6 +396,8 @@ export function TopologyPage() {
   if (confirmBulk && noneEligible) setConfirmBulk(false);
 
   const runBulkDelete = async () => {
+    // A closed dialog's Confirm is still in the page: it sends nothing.
+    if (!confirmBulk) return;
     // The answer the page holds now, which it may not have drawn yet. When a
     // topology the dialog names has left it, nothing is sent: the next render
     // counts and names what is left, to be confirmed again.
@@ -429,8 +431,9 @@ export function TopologyPage() {
   // The topology whose row's Delete was pressed: the dialog names it, so a list
   // that moved under the pointer cannot change what is deleted unseen.
   const [deleteTarget, setDeleteTarget] = useState<TopologyListItem | null>(null);
-  // As with the bulk confirmation, a change of view closes it.
-  if (deleteTarget && rows.outdated) setDeleteTarget(null);
+  // As with the bulk confirmation, a change of view closes it, and so does a
+  // read of the list that no longer has the topology.
+  if (deleteTarget && !rows.actionable.some((t) => t.id === deleteTarget.id)) setDeleteTarget(null);
   const [cloneSource, setCloneSource] = useState<TopologyListItem | null>(null);
   const [cloneName, setCloneName] = useState("");
 
@@ -459,7 +462,8 @@ export function TopologyPage() {
       // outcome, since a failure with no usable answer may have deleted the
       // topology and the list is read again (issue #1782).
     }
-    setDeleteTarget(null);
+    // A read may have closed it already, and another row's may be open by now.
+    setDeleteTarget((target) => (target?.id === deleteTarget.id ? null : target));
   };
 
   const handleCloneOpen = (topology: TopologyListItem) => {
