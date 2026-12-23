@@ -2,11 +2,10 @@
 
 test_commit.py covers the happy path and the CommitError rollbacks through the
 ASGI route. This module pins the remaining error branches by calling the
-committer helpers directly with hand-built httpx stubs: the _detail body
-parser, the canvas edge-skip on a dangling role, the rollback-delete that
-swallows its own failure, the per-device apply branches (request exception and
-malformed JSON), and the unexpected-non-CommitError rollback in
-commit_proposal.
+committer helpers directly with hand-built httpx stubs: the canvas edge-skip on
+a dangling role, the rollback-delete that swallows its own failure, the
+per-device apply branches (request exception and malformed JSON), and the
+unexpected-non-CommitError rollback in commit_proposal.
 """
 
 import uuid
@@ -23,7 +22,6 @@ from app.services.committer import (
     _apply_configs,
     _build_canvas_data,
     _delete_topology,
-    _detail,
     _fetch_device_ports,
 )
 
@@ -49,52 +47,6 @@ def _req(**overrides) -> CommitRequest:
     )
     base.update(overrides)
     return CommitRequest(**base)
-
-
-# --- _detail: response-body parsing (lines 45-51) ---
-
-
-def test_detail_non_json_body_falls_back_to_text():
-    resp = httpx.Response(500, text="raw server error")
-    assert _detail(resp) == "raw server error"
-
-
-def test_detail_empty_non_json_body_falls_back_to_status():
-    resp = httpx.Response(503, content=b"")
-    # No text and not JSON: the f-string fallback wins.
-    assert _detail(resp) == "HTTP 503"
-
-
-def test_detail_dict_body_uses_detail_key():
-    resp = httpx.Response(409, json={"detail": "conflict here"})
-    assert _detail(resp) == "conflict here"
-
-
-def test_detail_reads_a_window_conflict_409_as_its_sentence():
-    """Issue #1939: reservations' window-conflict 409 carries `conflicts` beside its
-    string `detail`; the commit's message still reads the sentence alone."""
-    sentence = f"Time conflict: devices ['{DEVICE_A}'] already reserved in the requested window"
-    resp = httpx.Response(
-        409,
-        json={
-            "detail": sentence,
-            "conflicts": [
-                {
-                    "device_id": DEVICE_A,
-                    "free_at": "2030-01-07T12:00:00Z",
-                    "busy": [
-                        {"start_time": "2030-01-07T10:00:00Z", "end_time": "2030-01-07T12:00:00Z"}
-                    ],
-                }
-            ],
-        },
-    )
-    assert _detail(resp) == sentence
-
-
-def test_detail_non_dict_json_body_stringifies():
-    resp = httpx.Response(400, json=["a", "b"])
-    assert _detail(resp) == "['a', 'b']"
 
 
 # --- _build_canvas_data: dangling edge role is skipped (line 88) ---
@@ -480,7 +432,7 @@ async def test_apply_configs_records_request_exception_as_failed():
 
 
 async def test_apply_configs_handles_non_json_success_body():
-    """A 200 with a non-JSON body defaults run_status to FAILED (payload={}).
+    """A 200 with a non-JSON body is `failed`, saying it could not be confirmed.
 
     Issue #870, mirroring issue #720's rule on inventory's apply scheduler: a
     response with no status is never a success, so a malformed or status-less
@@ -501,10 +453,9 @@ async def test_apply_configs_handles_non_json_success_body():
                 client, {"Authorization": "Bearer t"}, req, "user-1", RESERVATION_ID
             )
     assert len(results) == 1
-    # payload={} so status defaults to FAILED (fail closed), run_id None.
     assert results[0].status == "failed"
     assert results[0].run_id is None
-    assert results[0].error is None
+    assert results[0].error == committer.PUSH_ANSWER_UNREADABLE_TEXT
 
 
 async def test_apply_configs_non_success_status_marks_failed():
@@ -536,7 +487,7 @@ async def test_apply_configs_non_success_status_marks_failed():
 async def test_apply_configs_driver_cannot_configure_reports_plain_message():
     """A 409 driver_cannot_configure from execution (issue #870: a Layer 3
     Switch's contract has no configure) is reported with the structured
-    detail's `message`, not _detail's stringified-whole-dict fallback, and is
+    detail's `message`, not the whole object, and is
     NOT counted as applied (status stays "failed")."""
     req = _req(
         devices=[
@@ -605,9 +556,7 @@ async def test_apply_configs_device_has_no_driver_reports_plain_message():
 
 async def test_apply_configs_other_409_falls_back_to_generic_detail():
     """A 409 that is NOT one of execution's #870 structured shapes (e.g. a
-    plain string detail from some other guard) keeps the existing generic
-    _detail(resp) rendering; only the two known error codes get the
-    plain-words treatment."""
+    plain string detail from some other guard) is shown as its sentence."""
     req = _req(
         devices=[
             CommitDevice(
@@ -630,20 +579,16 @@ async def test_apply_configs_other_409_falls_back_to_generic_detail():
 # --- commit_proposal: unexpected non-CommitError triggers rollback (244-246) ---
 
 
-async def test_commit_unexpected_error_rolls_back_and_wraps_502(monkeypatch):
-    """If a step raises something other than CommitError (e.g. a KeyError on a
-    malformed upstream body), commit_proposal deletes the topology and re-raises
-    as a 502 CommitError, never leaking the raw exception as a 500.
+async def test_commit_unexpected_error_rolls_back_and_wraps_502():
+    """If a step raises something other than CommitError (here the transport error of the
+    canvas save), commit_proposal deletes the topology and re-raises as a 502 CommitError,
+    never leaking the raw exception as a 500.
     """
     with respx.mock(assert_all_called=True) as mock:
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
-        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
-        mock.post(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}/validate").respond(
-            200, json={"valid": True, "invalid_edges": []}
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").mock(
+            side_effect=httpx.ConnectError("cabling:8000 refused")
         )
-        # Reservation responds 201 but with NO "id" key: _create_reservation does
-        # resp.json()["id"], raising KeyError, which is the non-CommitError branch.
-        mock.post(f"{RESERVATIONS_URL}/").respond(201, json={})
         rollback = mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
 
         with pytest.raises(CommitError) as exc:
@@ -651,7 +596,7 @@ async def test_commit_unexpected_error_rolls_back_and_wraps_502(monkeypatch):
 
     assert exc.value.status_code == 502
     # Issue #1036: the class only, never the exception's text.
-    assert exc.value.message == "Unexpected upstream failure (KeyError)"
+    assert exc.value.message == "Unexpected upstream failure (ConnectError)"
     assert rollback.called
 
 

@@ -13,7 +13,10 @@ written for one the booking or the configuration push would refuse for what it s
   5. POST /reservations/ for the proposal's devices, tagged with topology_id.
 
 If step 3, 4, or 5 fails, the topology is deleted to roll back so the user
-does not end up with a dangling empty topology. All upstream calls use the
+does not end up with a dangling empty topology. Once reservations has booked,
+nothing is rolled back, whatever its answer or a configuration push's holds.
+Every answer is read through `read_json_body` (issue #2220), and a refusal's text
+reaches a person only through `_shown_reason` (issue #2224). All upstream calls use the
 caller's JWT so existing RBAC and device-visibility rules apply.
 """
 
@@ -27,11 +30,18 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from herd_common.upstream_body import NOT_JSON, WRONG_FIELD, UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    NOT_JSON,
+    WRONG_FIELD,
+    WRONG_TYPE,
+    UpstreamBodyUnusable,
+    read_json_body,
+)
 from herd_common.validation_errors import LARGE_JSON_BODY_BYTES
 
 from app.config import settings
 from app.schemas.generate import (
+    CommitDevice,
     CommitRequest,
     CommitResponse,
     DeviceConfigResult,
@@ -41,6 +51,7 @@ from app.services.config_validator import (
     ConfigValidationError,
     validate_device_config,
 )
+from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded, refusal_sentence
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +87,13 @@ PUSH_DEADLINE_IN_FLIGHT_TEXT = (
 )
 PUSH_DEADLINE_NOT_REACHED_TEXT = (
     "not attempted: the commit's {deadline}s configuration limit passed first"
+)
+
+# Issue #2220: the text of a push execution answered with a success status and a body that
+# cannot be read. The driver call has ended by then, so the device may be configured.
+PUSH_ANSWER_UNREADABLE_TEXT = (
+    "not confirmed: execution's answer could not be read, and the configure may have been "
+    "applied; check the device"
 )
 
 # The httpx errors that mean the push request never reached execution, so no
@@ -142,19 +160,8 @@ class CommitError(Exception):
         self.message = message
 
 
-def _detail(resp: httpx.Response) -> str:
-    try:
-        body = resp.json()
-    except ValueError:
-        return resp.text or f"HTTP {resp.status_code}"
-    if isinstance(body, dict):
-        return str(body.get("detail", body))
-    return str(body)
-
-
-# Issue #2197 (AI-COMMIT-21): what stands in for an upstream's text that holds an id
-# which is not one of the commit's own devices, and for a refused booking whose body
-# cannot be read.
+# Issues #2197 and #2224 (AI-COMMIT-21): what stands in for a refusal's text that holds an
+# id which is not one of the commit's own devices, and for a refusal with no sentence.
 REASON_NOT_SHOWN_TEXT = "the reason cannot be shown here (HTTP {status})"
 
 # A UUID as text, with or without its hyphens.
@@ -193,21 +200,50 @@ def _shown_text(text: str, status_code: int, roles: Mapping[str, str] | None = N
     return REASON_NOT_SHOWN_TEXT.format(status=status_code)
 
 
-def _structured_detail(resp: httpx.Response) -> dict[str, Any] | None:
-    """Return an HTTP error response's `detail` object, or None.
+def _unreadable_refusal(status_code: int, reason: str) -> None:
+    """Log a refusal, or a part of one, that could not be read: its status and `reason`, a
+    fixed code of `herd_common.upstream_body`, and nothing of the body."""
+    logger.warning(
+        "ai_commit_refusal_unreadable", extra={"status_code": status_code, "reason": reason}
+    )
 
-    None covers a non-JSON body, a bare-string `detail` (the common FastAPI
-    HTTPException shape), or no `detail` key at all. Used to read a plain-words
-    `message` out of a structured 409 (issue #870) instead of `_detail`'s
-    stringified-whole-dict fallback.
-    """
+
+def _refusal_body(resp: httpx.Response) -> dict[str, Any] | None:
+    """The JSON object another service refused with, or None, logged, when the body is not
+    one."""
     try:
-        body = resp.json()
-    except ValueError:
+        return read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable as exc:
+        _unreadable_refusal(resp.status_code, exc.reason)
         return None
-    if isinstance(body, dict) and isinstance(body.get("detail"), dict):
-        return body["detail"]
-    return None
+
+
+def _shown_reason(
+    body: dict[str, Any] | None, status_code: int, roles: Mapping[str, str] | None = None
+) -> str:
+    """The reason of a refusal as a person may read it (AI-COMMIT-21): the sentence of its
+    `detail` (`refusal_sentence`), by role (`_shown_text`), then cut to its limit; else
+    REASON_NOT_SHOWN_TEXT, logged here for a `detail` with no sentence and by
+    `_refusal_body` for a body it could not read (None)."""
+    sentence = refusal_sentence(body.get("detail")) if body is not None else None
+    if sentence is None:
+        if body is not None:
+            _unreadable_refusal(status_code, WRONG_FIELD)
+        return REASON_NOT_SHOWN_TEXT.format(status=status_code)
+    text, limit = sentence
+    return bounded(_shown_text(text, status_code, roles), limit)
+
+
+def _refused(
+    what: str,
+    resp: httpx.Response,
+    body: dict[str, Any] | None,
+    roles: Mapping[str, str] | None = None,
+) -> CommitError:
+    """The refusal of one step, relayed with its status as `<what>: <reason>`. A status that
+    is neither a success nor an error (a redirect, which no service answers) is a 502."""
+    status_code = resp.status_code if resp.is_error else 502
+    return CommitError(status_code, f"{what}: {_shown_reason(body, resp.status_code, roles)}")
 
 
 # Issue #2140: the `error` of the structured 409 the commit answers when the
@@ -234,7 +270,7 @@ def _as_uuid(value: str) -> uuid.UUID | None:
         return None
 
 
-def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[str, Any]] | None:
+def _window_conflicts(body: dict[str, Any], device_ids: set[str]) -> list[dict[str, Any]] | None:
     """Return reservations' window-conflict list, rebuilt field by field, or None.
 
     Reservations' window-conflict 409 (RES-CONFLICT-6) carries `conflicts` beside
@@ -249,11 +285,7 @@ def _window_conflicts(resp: httpx.Response, device_ids: set[str]) -> list[dict[s
     keeps the plain text relay (AI-COMMIT-11).
     """
     own = {parsed for parsed in map(_as_uuid, device_ids) if parsed is not None}
-    try:
-        body = resp.json()
-    except ValueError:
-        return None
-    if not isinstance(body, dict) or not isinstance(body.get("detail"), str):
+    if not isinstance(body.get("detail"), str):
         return None
     conflicts = body.get("conflicts")
     if not isinstance(conflicts, list) or not conflicts:
@@ -302,7 +334,23 @@ _PORT_NAME_RUNS = re.compile(r"(\d+)")
 
 
 def _natural_port_key(name: str) -> tuple[Any, ...]:
-    return tuple(int(part) if part.isdigit() else part for part in _PORT_NAME_RUNS.split(name))
+    # `isdecimal`, what `\d` matches: `isdigit` is also true of a superscript, which `int`
+    # refuses.
+    return tuple(int(part) if part.isdecimal() else part for part in _PORT_NAME_RUNS.split(name))
+
+
+def _ports_answered(resp: httpx.Response) -> list[dict[str, Any]]:
+    """Inventory's port list, each port with the `id` and `name` the canvas needs, or
+    UpstreamBodyUnusable."""
+    ports = read_json_body(resp, expect=list)
+    for port in ports:
+        if not (
+            isinstance(port, dict)
+            and isinstance(port.get("id"), str)
+            and isinstance(port.get("name"), str)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    return ports
 
 
 async def _fetch_device_ports(
@@ -324,7 +372,8 @@ async def _fetch_device_ports(
     same thing: silently treating it as portless would drop a user-approved
     element attachment on a mere blip (issue #717), so it raises
     CommitError(503) instead, failing the whole commit closed before any
-    topology is created. So does a read still in flight at `deadline`, the loop
+    topology is created. So does a 200 whose list cannot be read (issue #2220), and a
+    read still in flight at `deadline`, the loop
     time `_build_canvas_data` set for every port read of the commit (issue #2016):
     the timeout's TimeoutError takes the transport failure's path.
     """
@@ -359,9 +408,19 @@ async def _fetch_device_ports(
         )
         return []
     try:
-        ports = resp.json()
-    except ValueError:
-        return []
+        ports = _ports_answered(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "ai_commit_device_ports_fetch_failed",
+            extra={
+                "device_id": device_id,
+                "status_code": resp.status_code,
+                "reason": exc.reason,
+            },
+        )
+        raise CommitError(
+            503, f"Failed to fetch ports for {device_role}: inventory's answer could not be read"
+        ) from exc
     return sorted(ports, key=lambda p: _natural_port_key(p["name"]))
 
 
@@ -531,13 +590,44 @@ async def _build_canvas_data(
     return {"nodes": nodes, "edges": edges, "selectedEdgeLayer": "L2"}
 
 
+# Issue #2220: a create that went through, answered with a body its id cannot be read from.
+# The topology has no id here, so it cannot be deleted, and the text says it may be left.
+TOPOLOGY_ANSWER_UNREADABLE_TEXT = (
+    "Failed to create topology: cabling's answer could not be read. Nothing was booked; an "
+    "empty topology with this name may be left in your topologies."
+)
+
+# The same for the booking (AI-COMMIT-11). The reservation exists and holds its topology, so
+# neither is touched, and with no id there is no push to make for it.
+BOOKED_ANSWER_UNREADABLE_TEXT = (
+    "The reservation was booked, but reservations' answer could not be read. The "
+    "reservation and its topology were kept; look for them on the Reservations page before "
+    "you commit again."
+)
+NO_CONFIG_APPLIED_TEXT = " No device configuration was applied."
+
+
+def _answered_id(resp: httpx.Response) -> str:
+    """The `id` of what a create made, a UUID as text, or UpstreamBodyUnusable."""
+    created = read_json_body(resp, expect=dict).get("id")
+    if not isinstance(created, str) or _as_uuid(created) is None:
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return created
+
+
 async def _create_topology(client: httpx.AsyncClient, headers: dict[str, str], name: str) -> str:
     url = f"{settings.cabling_service_url.rstrip('/')}/topologies"
     resp = await client.post(url, json={"name": name}, headers=headers)
-    if resp.status_code >= 400:
-        reason = _shown_text(_detail(resp), resp.status_code)
-        raise CommitError(resp.status_code, f"Failed to create topology: {reason}")
-    return resp.json()["id"]
+    if not resp.is_success:
+        raise _refused("Failed to create topology", resp, _refusal_body(resp))
+    try:
+        return _answered_id(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "ai_commit_topology_answer_unreadable",
+            extra={"status_code": resp.status_code, "reason": exc.reason},
+        )
+        raise CommitError(502, TOPOLOGY_ANSWER_UNREADABLE_TEXT) from exc
 
 
 async def _update_topology_canvas(
@@ -552,9 +642,8 @@ async def _update_topology_canvas(
     # while no canvas is stored there, and refuses with 428 (raised as a CommitError
     # like any other refusal) once one is.
     resp = await client.put(url, json={"canvas_data": canvas_data}, headers=headers)
-    if resp.status_code >= 400:
-        reason = _shown_text(_detail(resp), resp.status_code)
-        raise CommitError(resp.status_code, f"Failed to save canvas: {reason}")
+    if not resp.is_success:
+        raise _refused("Failed to save canvas", resp, _refusal_body(resp))
 
 
 def _unwireable(topology_id: str, invalid_edges: list[dict[str, Any]]) -> CommitError:
@@ -576,6 +665,45 @@ def _unwireable(topology_id: str, invalid_edges: list[dict[str, Any]]) -> Commit
             ),
         },
     )
+
+
+# What a 200 of the wireability check lacked, by the reason it could not be used; any other
+# reason reads `response body could not be read`.
+VALIDATE_UNREADABLE_TEXTS = {
+    NOT_JSON: "response body was not JSON",
+    WRONG_TYPE: "response had no boolean 'valid' field",
+}
+
+
+def _invalid_lines(edges: Any, roles: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Cabling's `invalid_edges` as the commit answers them, by proposal role, or
+    UpstreamBodyUnusable when an entry is not one: `edge_id` and `reason` are text, the
+    reason with no id in it, and each device id is text or absent."""
+    if not isinstance(edges, list):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    lines = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        edge_id, reason = edge.get("edge_id"), edge.get("reason")
+        ends = [edge.get("source_device_id"), edge.get("target_device_id")]
+        if (
+            not isinstance(edge_id, str)
+            or not isinstance(reason, str)
+            or _UUID_TEXT.search(reason)
+            or not all(end is None or isinstance(end, str) for end in ends)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        source_role, target_role = (roles.get(end or "", "unknown") for end in ends)
+        lines.append(
+            {
+                "edge_id": edge_id,
+                "source_role": source_role,
+                "target_role": target_role,
+                "reason": reason,
+            }
+        )
+    return lines
 
 
 async def _validate_topology_wireable(
@@ -601,8 +729,9 @@ async def _validate_topology_wireable(
     of a race between the two calls, and `_create_reservation` answers it with
     the same detail (issue #2197).
 
-    A transport failure, a 5xx, a 200 whose body is not valid JSON, or a 200
-    whose body has no boolean `valid` key all mean cabling could not actually
+    A transport failure, a 5xx, or a 200 that cannot be read (its body is not JSON
+    or nested too deep, has no boolean `valid`, or has `valid: false` with lines
+    not in cabling's shape; issue #2220) all mean cabling could not actually
     answer the question, which is not the same as a clean pass: every one of
     those fails closed with a 503 (the same rule `_fetch_device_ports`
     follows for issue #717, and the same rule `_fetch_fork_intended_wires`
@@ -632,43 +761,27 @@ async def _validate_topology_wireable(
         # Not expected against a topology this same request just created with
         # the same JWT (creator-or-admin is always satisfied), but fail
         # closed on an unexpected 4xx rather than silently proceeding.
-        reason = _shown_text(_detail(resp), resp.status_code)
-        raise CommitError(resp.status_code, f"Failed to validate topology: {reason}")
+        raise _refused("Failed to validate topology", resp, _refusal_body(resp))
 
     try:
-        result = resp.json()
-    except ValueError:
-        # A 200 with an unparseable body means cabling could not actually
-        # answer the question either, same as a transport failure or a 5xx:
-        # fail closed rather than reading silence as a pass.
-        logger.warning("ai_commit_validate_unparseable_body", extra={"topology_id": topology_id})
-        raise CommitError(
-            503, "Failed to validate topology wireability: response body was not JSON"
+        result = read_json_body(resp, expect=dict)
+        if not isinstance(result.get("valid"), bool):
+            raise UpstreamBodyUnusable(WRONG_TYPE)
+        if result["valid"]:
+            return
+        invalid_edges = _invalid_lines(result.get("invalid_edges"), role_by_device_id)
+    except UpstreamBodyUnusable as exc:
+        # Cabling did not answer the question, which is not a pass: only an explicit
+        # `valid: true` proceeds.
+        logger.warning(
+            "ai_commit_validate_unreadable",
+            extra={"topology_id": topology_id, "reason": exc.reason},
         )
-    if not isinstance(result, dict) or not isinstance(result.get("valid"), bool):
-        # No boolean `valid` key at all is likewise an unanswerable question,
-        # not an implicit pass: only an explicit `valid: true` proceeds.
-        logger.warning("ai_commit_validate_missing_valid_key", extra={"topology_id": topology_id})
         raise CommitError(
-            503, "Failed to validate topology wireability: response had no boolean 'valid' field"
-        )
-    if result["valid"]:
-        return
-
-    def _role(device_id: str | None) -> str:
-        if not device_id:
-            return "unknown"
-        return role_by_device_id.get(device_id, "unknown")
-
-    invalid_edges = [
-        {
-            "edge_id": edge.get("edge_id"),
-            "source_role": _role(edge.get("source_device_id")),
-            "target_role": _role(edge.get("target_device_id")),
-            "reason": edge.get("reason"),
-        }
-        for edge in result.get("invalid_edges", [])
-    ]
+            503,
+            "Failed to validate topology wireability: "
+            + VALIDATE_UNREADABLE_TEXTS.get(exc.reason, "response body could not be read"),
+        ) from exc
     raise _unwireable(topology_id, invalid_edges)
 
 
@@ -692,15 +805,11 @@ async def _delete_topology(
         )
 
 
-def _roles_not_found(resp: httpx.Response, req: CommitRequest) -> list[str]:
+def _roles_not_found(body: dict[str, Any], req: CommitRequest) -> list[str]:
     """The proposal roles of the devices a refused reservation says inventory did not
     find (`missing_device_ids` beside its `detail`, issue #2152), so the dialog names
     them as it proposed them; empty for any other answer."""
-    try:
-        body = resp.json()
-    except ValueError:
-        return []
-    missing = body.get("missing_device_ids") if isinstance(body, dict) else None
+    missing = body.get("missing_device_ids")
     if not isinstance(missing, list):
         return []
     # Reservations answers each id in its canonical form, whatever form was sent.
@@ -750,29 +859,44 @@ def _unreachable_lines(edges: Any, roles: Mapping[str, str]) -> list[dict[str, A
     return lines
 
 
-def _refused_edges(resp: httpx.Response) -> Any:
-    """The `unreachable_edges` beside a 422's `detail`, whatever its shape; None for
-    any other answer, a 422 whose body is not JSON among them. Raises
-    UpstreamBodyUnusable for a 422 whose body is nested too deep or is not an object."""
-    if resp.status_code != 422:
-        return None
-    try:
-        body = read_json_body(resp, expect=dict)
-    except UpstreamBodyUnusable as exc:
-        if exc.reason == NOT_JSON:
-            return None
-        raise
-    return body.get("unreachable_edges")
-
-
-def _unreadable_refusal(reason: str, shown: str) -> CommitError:
-    """The 422 for a refused booking whose body, or whose `unreachable_edges`, cannot be
-    read (AI-COMMIT-11): the fixed text `shown`, logged with the status and `reason`, a
-    fixed code of `herd_common.upstream_body`, only."""
-    logger.warning(
-        "ai_commit_booking_refusal_unreadable", extra={"status_code": 422, "reason": reason}
+def _booking_refusal(resp: httpx.Response, req: CommitRequest, topology_id: str) -> CommitError:
+    """What the commit answers for a reservation create that was refused (AI-COMMIT-11)."""
+    what = "Failed to create reservation"
+    status_code = resp.status_code
+    body = _refusal_body(resp)
+    roles = _roles_by_device_id(req)
+    # Issue #2197: a line whose cable went away after the commit's own check is answered as
+    # that check answers one.
+    fields = body or {}
+    edges = fields.get("unreachable_edges") if status_code == 422 else None
+    lines = _unreachable_lines(edges, roles)
+    if lines is not None:
+        return _unwireable(topology_id, lines)
+    gone = _roles_not_found(fields, req)
+    if gone:
+        return CommitError(status_code, f"{what}: {', '.join(gone)} not found in inventory")
+    if edges is not None:
+        _unreadable_refusal(status_code, WRONG_FIELD)
+        return CommitError(status_code, f"{what}: {LINES_NOT_WIREABLE_TEXT}")
+    refused = _refused(what, resp, body, roles)
+    # Issue #2140: a device lost to another booking is relayed with its structured list, so
+    # the dialog can name each device it proposed; the sentence stays in `message`, by role,
+    # for a reader of text.
+    conflicts = (
+        _window_conflicts(fields, {d.device_id for d in req.devices})
+        if status_code == 409
+        else None
     )
-    return CommitError(422, f"Failed to create reservation: {shown}")
+    if conflicts is None:
+        return refused
+    return CommitError(
+        409,
+        {
+            "error": RESERVATION_WINDOW_CONFLICT_ERROR,
+            "message": refused.message,
+            "conflicts": conflicts,
+        },
+    )
 
 
 async def _create_reservation(
@@ -780,7 +904,10 @@ async def _create_reservation(
     headers: dict[str, str],
     req: CommitRequest,
     topology_id: str,
-) -> str:
+) -> httpx.Response:
+    """Book the reservation: reservations' answer to a create it took, or CommitError for
+    one it refused. The caller reads the answer (`_booked_id`) outside the rollback, since
+    the reservation then exists."""
     url = f"{settings.reservations_service_url.rstrip('/')}/"
     body = {
         "device_ids": [d.device_id for d in req.devices],
@@ -790,45 +917,66 @@ async def _create_reservation(
         "end_time": req.end_time.isoformat(),
     }
     resp = await client.post(url, json=body, headers=headers)
-    if resp.status_code >= 400:
-        roles = _roles_by_device_id(req)
-        # Issue #2197: a line whose cable went away after the commit's own check is
-        # answered as that check answers one.
-        try:
-            edges = _refused_edges(resp)
-        except UpstreamBodyUnusable as exc:
-            shown = REASON_NOT_SHOWN_TEXT.format(status=resp.status_code)
-            raise _unreadable_refusal(exc.reason, shown) from exc
-        lines = _unreachable_lines(edges, roles)
-        if lines is not None:
-            raise _unwireable(topology_id, lines)
-        gone = _roles_not_found(resp, req)
-        if gone:
-            reason = f"{', '.join(gone)} not found in inventory"
-        elif edges is not None:
-            raise _unreadable_refusal(WRONG_FIELD, LINES_NOT_WIREABLE_TEXT)
-        else:
-            reason = _shown_text(_detail(resp), resp.status_code, roles)
-        message = f"Failed to create reservation: {reason}"
-        # Issue #2140: a device lost to another booking is relayed with its
-        # structured list, so the dialog can name each device it proposed; the
-        # sentence stays in `message`, by role, for a reader of text.
-        conflicts = (
-            _window_conflicts(resp, {d.device_id for d in req.devices})
-            if resp.status_code == 409
-            else None
+    if not resp.is_success:
+        raise _booking_refusal(resp, req, topology_id)
+    return resp
+
+
+def _booked_id(resp: httpx.Response, topology_id: str, applies_configs: bool) -> str:
+    """The id of the reservation a create booked, or the 502 that says it stands."""
+    try:
+        return _answered_id(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "ai_commit_booking_answer_unreadable",
+            extra={
+                "topology_id": topology_id,
+                "status_code": resp.status_code,
+                "reason": exc.reason,
+            },
         )
-        if conflicts is not None:
-            raise CommitError(
-                409,
-                {
-                    "error": RESERVATION_WINDOW_CONFLICT_ERROR,
-                    "message": message,
-                    "conflicts": conflicts,
-                },
-            )
-        raise CommitError(resp.status_code, message)
-    return resp.json()["id"]
+        unapplied = NO_CONFIG_APPLIED_TEXT if applies_configs else ""
+        raise CommitError(502, BOOKED_ANSWER_UNREADABLE_TEXT + unapplied) from exc
+
+
+def _push_result(
+    device: CommitDevice, resp: httpx.Response, roles: Mapping[str, str]
+) -> DeviceConfigResult:
+    """The result of a push execution answered with a success status (AI-COMMIT-17): the
+    run's own `status`, `error`, and `id`, or `failed` with PUSH_ANSWER_UNREADABLE_TEXT."""
+    try:
+        run = read_json_body(resp, expect=dict)
+        run_status, error, run_id = run.get("status"), run.get("error"), run.get("id")
+        if (
+            not isinstance(run_status, str)
+            or not isinstance(error, str | None)
+            or not isinstance(run_id, str | None)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "ai_commit_config_push_answer_unreadable",
+            extra={
+                "device_id": device.device_id,
+                "status_code": resp.status_code,
+                "reason": exc.reason,
+            },
+        )
+        return DeviceConfigResult(
+            role=device.role,
+            device_id=device.device_id,
+            status="failed",
+            error=PUSH_ANSWER_UNREADABLE_TEXT,
+        )
+    if error is not None:
+        error = bounded(_shown_text(error, resp.status_code, roles), SENTENCE_MAX_LENGTH)
+    return DeviceConfigResult(
+        role=device.role,
+        device_id=device.device_id,
+        status="success" if run_status.upper() == "SUCCESS" else "failed",
+        error=error,
+        run_id=run_id,
+    )
 
 
 async def _apply_configs(
@@ -928,21 +1076,7 @@ async def _apply_configs(
             )
             continue
         if resp.status_code >= 400:
-            error_text = _detail(resp)
-            # A 409 driver_cannot_configure/device_has_no_driver (issue #870:
-            # execution now refuses a configure the driver's contract cannot
-            # run, before this endpoint bypassed that gate entirely) carries a
-            # structured detail whose `message` is plain words for the
-            # operator; the generic _detail(resp) above stringifies the whole
-            # dict instead, which reads as a stack-trace-shaped blob.
-            if resp.status_code == 409:
-                structured = _structured_detail(resp)
-                if structured and structured.get("error") in (
-                    "driver_cannot_configure",
-                    "device_has_no_driver",
-                ):
-                    error_text = structured.get("message") or error_text
-            error_text = _shown_text(str(error_text), resp.status_code, roles)
+            error_text = _shown_reason(_refusal_body(resp), resp.status_code, roles)
             results.append(
                 DeviceConfigResult(
                     role=device.role,
@@ -952,23 +1086,7 @@ async def _apply_configs(
                 )
             )
             continue
-        try:
-            payload = resp.json()
-        except ValueError:
-            payload = {}
-        # Safe default (issue #720's rule, applied here per issue #870): a
-        # response with no status is never a success, so a device never gets
-        # counted as applied on a malformed or status-less payload.
-        run_status = str(payload.get("status", "FAILED")).upper()
-        results.append(
-            DeviceConfigResult(
-                role=device.role,
-                device_id=device.device_id,
-                status="success" if run_status == "SUCCESS" else "failed",
-                error=payload.get("error"),
-                run_id=payload.get("id"),
-            )
-        )
+        results.append(_push_result(device, resp, roles))
     if not_attempted:
         # Ids and a count only (AI-LOG-6): which devices the deadline left
         # unconfigured, since the toast gives counts and the results are not kept.
@@ -1034,9 +1152,9 @@ async def commit_proposal(
             # before spending a reservation create call, and before the user
             # sees reservations' generic string-detail 422.
             await _validate_topology_wireable(client, headers, topology_id, role_by_device_id)
-            reservation_id = await _create_reservation(client, headers, req, topology_id)
+            booked = await _create_reservation(client, headers, req, topology_id)
         except CommitError:
-            # Canvas save, wireability validate, or reservation create failed:
+            # Canvas save, wireability validate, or reservation create was refused:
             # delete the empty topology so the user does not end up with a
             # dangling stub. This rollback is best-effort and swallows errors
             # so a delete failure does not mask the root cause.
@@ -1046,6 +1164,9 @@ async def commit_proposal(
             await _delete_topology(client, headers, topology_id)
             logger.exception("ai_commit_unexpected_failure")
             raise CommitError(502, f"Unexpected upstream failure ({type(e).__name__})") from e
+
+        # The reservation exists from here on: nothing below deletes its topology.
+        reservation_id = _booked_id(booked, topology_id, req.apply_configs)
 
         config_results: list[DeviceConfigResult] = []
         if req.apply_configs:

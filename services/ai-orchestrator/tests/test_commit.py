@@ -474,7 +474,6 @@ async def test_commit_matches_a_device_spelled_another_way_as_the_same_uuid(
         ("no conflicts list", {"detail": _SENTENCE}),
         ("an empty conflicts list", {"detail": _SENTENCE, "conflicts": []}),
         ("a conflicts value that is not a list", {"detail": _SENTENCE, "conflicts": {}}),
-        ("a detail that is not text", {"detail": ["x"], "conflicts": [_conflict_entry()]}),
         ("an entry that is not an object", {"detail": _SENTENCE, "conflicts": ["x"]}),
         (
             "a device this commit did not propose",
@@ -534,6 +533,16 @@ async def test_commit_keeps_the_text_relay_for_a_409_it_cannot_read(async_client
     assert resp.json()["detail"] == f"Failed to create reservation: {shown}", case
 
 
+async def test_commit_reads_a_conflicts_list_only_beside_a_sentence(async_client):
+    resp = await _commit_against_reservations_answer(
+        async_client, 409, {"detail": ["x"], "conflicts": [_conflict_entry()]}
+    )
+    assert resp.status_code == 409
+    assert resp.json() == {
+        "detail": "Failed to create reservation: the reason cannot be shown here (HTTP 409)"
+    }
+
+
 async def test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list(async_client):
     resp = await _commit_against_reservations_answer(
         async_client, 422, {"detail": _SENTENCE, "conflicts": [_conflict_entry()]}
@@ -569,20 +578,6 @@ async def test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read(async_
         async_client, 422, {"detail": "a sentence", "missing_device_ids": missing}
     )
     assert resp.json() == {"detail": "Failed to create reservation: a sentence"}
-
-
-async def test_commit_keeps_the_text_relay_for_a_409_that_is_not_json(async_client):
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
-        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
-        _mock_valid_validate(mock)
-        mock.post(f"{RESERVATIONS_URL}/").respond(409, text="busy")
-        mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
-        headers = {"Authorization": f"Bearer {_user_token()}"}
-        async with async_client as client:
-            resp = await client.post("/commit", json=_commit_body(), headers=headers)
-    assert resp.status_code == 409
-    assert resp.json()["detail"] == "Failed to create reservation: busy"
 
 
 # --- Lines reservations finds unwireable after the commit's own check (issue #2197) ---
@@ -676,7 +671,7 @@ async def test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read(
         )
     assert resp.status_code == 422
     assert resp.json() == {"detail": _LINES_NOT_WIREABLE}
-    _record, extra = _only_record(caplog, "ai_commit_booking_refusal_unreadable")
+    _record, extra = _only_record(caplog, "ai_commit_refusal_unreadable")
     assert extra == {"status_code": 422, "reason": "wrong_field"}
 
 
@@ -692,8 +687,9 @@ def _too_deep_422() -> bytes:
         (lambda: b'["a sentence"]', "wrong_type"),
         (lambda: b'"a sentence"', "wrong_type"),
         (lambda: b"null", "wrong_type"),
+        (lambda: b"busy", "not_json"),
     ],
-    ids=["nested too deep", "a list", "a string", "null"],
+    ids=["nested too deep", "a list", "a string", "null", "not JSON"],
 )
 async def test_commit_answers_fixed_words_for_a_422_body_it_cannot_read(
     async_client, caplog, body, reason
@@ -706,16 +702,8 @@ async def test_commit_answers_fixed_words_for_a_422_body_it_cannot_read(
     assert resp.json() == {
         "detail": "Failed to create reservation: the reason cannot be shown here (HTTP 422)"
     }
-    _record, extra = _only_record(caplog, "ai_commit_booking_refusal_unreadable")
+    _record, extra = _only_record(caplog, "ai_commit_refusal_unreadable")
     assert extra == {"status_code": 422, "reason": reason}
-
-
-async def test_commit_keeps_the_text_relay_for_a_422_that_is_not_json(async_client, caplog):
-    with caplog.at_level("WARNING"):
-        resp = await _commit_against_reservations_answer(async_client, 422, b"busy")
-    assert resp.status_code == 422
-    assert resp.json() == {"detail": "Failed to create reservation: busy"}
-    assert "ai_commit_booking_refusal_unreadable" not in caplog.text
 
 
 @pytest.mark.parametrize("status", [409, 422])
@@ -741,7 +729,7 @@ SIX_IDS = [str(uuid.UUID(int=n)) for n in range(1, 7)]
     ("status", "detail", "shown", "withheld"),
     [
         (422, _UNREACHABLE, None, [LINE_ID]),
-        (422, {"error": "topology_device_not_member", "device_ids": [LINE_ID]}, None, [LINE_ID]),
+        (422, {"error": "busy", "message": f"line {LINE_ID} is busy"}, None, [LINE_ID]),
         (422, f"Device {FOREIGN_DEVICE} not found in inventory", None, [FOREIGN_DEVICE]),
         (422, f"{DEVICE_A} and {LINE_ID}", None, [LINE_ID]),
         (409, f"line {LINE_ID.replace('-', '').upper()}", None, [LINE_ID]),
@@ -752,7 +740,7 @@ SIX_IDS = [str(uuid.UUID(int=n)) for n in range(1, 7)]
     ],
     ids=[
         "a line, with no list beside it",
-        "a structured detail",
+        "a structured message",
         "a device of someone else",
         "a device of the commit beside a line",
         "an id with no hyphens",
