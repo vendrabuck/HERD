@@ -6,6 +6,7 @@ rollback on canvas save failure, and rollback on reservation failure.
 """
 
 import json
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -353,9 +354,11 @@ async def test_commit_rolls_back_topology_when_reservation_fails(async_client):
 # Reservations' window-conflict 409 names devices by id in its sentence and
 # carries the structured `conflicts` beside it (RES-CONFLICT-6). The commit
 # relays the list, rebuilt field by field, so the dialog names each device it
-# proposed; the sentence stays in `message`.
+# proposed; the sentence stays in `message`, with the proposal role in place of a
+# device's id (issue #2197).
 
 _SENTENCE = f"Time conflict: devices ['{DEVICE_B}'] already reserved in the requested window"
+_SENTENCE_BY_ROLE = _SENTENCE.replace(DEVICE_B, "fw-b")
 
 
 def _conflict_entry(**overrides):
@@ -398,7 +401,7 @@ async def test_commit_relays_a_window_conflict_as_its_structured_list(async_clie
     assert resp.json() == {
         "detail": {
             "error": "reservation_window_conflict",
-            "message": f"Failed to create reservation: {_SENTENCE}",
+            "message": f"Failed to create reservation: {_SENTENCE_BY_ROLE}",
             "conflicts": [_conflict_entry()],
         }
     }
@@ -454,7 +457,8 @@ async def test_commit_matches_a_device_spelled_another_way_as_the_same_uuid(
 
 async def test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid(async_client):
     """Only a UUID is compared: a commit device and a refused entry with the same
-    text that is not a UUID keep the plain text relay."""
+    text that is not a UUID keep the plain text relay, whose sentence here holds the id
+    of no device of the commit, so it is not shown (issue #2197)."""
     with respx.mock(assert_all_called=True) as mock:
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
@@ -470,7 +474,9 @@ async def test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid(as
         async with async_client as client:
             resp = await client.post("/commit", json=body, headers=headers)
     assert resp.status_code == 409
-    assert resp.json()["detail"] == f"Failed to create reservation: {_SENTENCE}"
+    assert resp.json()["detail"] == (
+        "Failed to create reservation: the reason cannot be shown here (HTTP 409)"
+    )
 
 
 @pytest.mark.parametrize(
@@ -535,7 +541,8 @@ async def test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid(as
 async def test_commit_keeps_the_text_relay_for_a_409_it_cannot_read(async_client, case, body):
     resp = await _commit_against_reservations_answer(async_client, 409, body)
     assert resp.status_code == 409, case
-    assert resp.json()["detail"] == f"Failed to create reservation: {body['detail']}", case
+    shown = str(body["detail"]).replace(DEVICE_B, "fw-b")
+    assert resp.json()["detail"] == f"Failed to create reservation: {shown}", case
 
 
 async def test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list(async_client):
@@ -543,7 +550,7 @@ async def test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_l
         async_client, 422, {"detail": _SENTENCE, "conflicts": [_conflict_entry()]}
     )
     assert resp.status_code == 422
-    assert resp.json()["detail"] == f"Failed to create reservation: {_SENTENCE}"
+    assert resp.json()["detail"] == f"Failed to create reservation: {_SENTENCE_BY_ROLE}"
 
 
 async def test_commit_names_a_device_reservations_did_not_find_by_its_role(async_client):
@@ -587,6 +594,198 @@ async def test_commit_keeps_the_text_relay_for_a_409_that_is_not_json(async_clie
             resp = await client.post("/commit", json=_commit_body(), headers=headers)
     assert resp.status_code == 409
     assert resp.json()["detail"] == "Failed to create reservation: busy"
+
+
+# --- Lines reservations finds unwireable after the commit's own check (issue #2197) ---
+#
+# Cabling can change between the commit's wiring check and its booking. Reservations
+# then refuses with a sentence that names the lines by id, and `unreachable_edges`
+# beside it names each line's two devices (RES-CREATE-23).
+
+LINE_ID = "0b9f7d52-8f2e-4c53-9a53-2f8f0f6f7a11"
+FOREIGN_DEVICE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+_UNREACHABLE = f"Topology has unreachable edges in the cabling graph: {LINE_ID} (no_path)"
+_LINES_NOT_WIREABLE = (
+    "Failed to create reservation: one or more proposed connections cannot be wired with "
+    "the current cabling"
+)
+_ANY_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}", re.IGNORECASE)
+
+
+def _unreachable_edge(**overrides):
+    return {
+        "source_device_id": DEVICE_A,
+        "target_device_id": DEVICE_B,
+        "reason": "no_path",
+        **overrides,
+    }
+
+
+async def test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does(async_client):
+    """The answer is the commit's own `topology_unwireable` detail, by role, rebuilt from
+    the three fields; the topology is deleted (`_commit_against_reservations_answer`)."""
+    resp = await _commit_against_reservations_answer(
+        async_client,
+        422,
+        {
+            "detail": _UNREACHABLE,
+            "unreachable_edges": [
+                _unreachable_edge(edge_id=LINE_ID, owner_name="mallory"),
+                _unreachable_edge(
+                    source_device_id=DEVICE_B.upper(),
+                    target_device_id=DEVICE_A,
+                    reason="no_port_path",
+                ),
+            ],
+        },
+    )
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == {
+        "error": "topology_unwireable",
+        "invalid_edges": [
+            {"edge_id": "", "source_role": "fw-a", "target_role": "fw-b", "reason": "no_path"},
+            {"edge_id": "", "source_role": "fw-b", "target_role": "fw-a", "reason": "no_port_path"},
+        ],
+        "message": (
+            "2 proposed connections cannot be wired with the current cabling; see "
+            "invalid_edges for which ones and why."
+        ),
+    }
+    assert not _ANY_ID.search(resp.text)
+    assert "mallory" not in resp.text
+
+
+_UNREADABLE_EDGES = {
+    "an empty list": [],
+    "not a list": {},
+    "an entry that is not an object": ["x"],
+    "a device this commit did not propose": [_unreachable_edge(target_device_id=FOREIGN_DEVICE)],
+    "no source device": [_unreachable_edge(source_device_id=None)],
+    "no target device": [_unreachable_edge(target_device_id=None)],
+    "a device id that is not a UUID": [_unreachable_edge(source_device_id="fw-a")],
+    "no reason": [_unreachable_edge(reason=None)],
+    "a blank reason": [_unreachable_edge(reason="")],
+    "a reason that is not text": [_unreachable_edge(reason=["no_path"])],
+    "a reason that holds an id": [_unreachable_edge(reason=f"{LINE_ID} is gone")],
+    "one good entry beside one bad": [
+        _unreachable_edge(),
+        _unreachable_edge(source_device_id=FOREIGN_DEVICE),
+    ],
+}
+
+
+@pytest.mark.parametrize("case", sorted(_UNREADABLE_EDGES))
+async def test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read(async_client, case):
+    resp = await _commit_against_reservations_answer(
+        async_client, 422, {"detail": _UNREACHABLE, "unreachable_edges": _UNREADABLE_EDGES[case]}
+    )
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": _LINES_NOT_WIREABLE}
+
+
+@pytest.mark.parametrize("status", [409, 422])
+async def test_commit_takes_unreachable_edges_only_from_a_422(async_client, status):
+    resp = await _commit_against_reservations_answer(
+        async_client, status, {"detail": "a sentence", "unreachable_edges": [_unreachable_edge()]}
+    )
+    assert resp.status_code == status
+    detail = resp.json()["detail"]
+    if status == 422:
+        assert detail["error"] == "topology_unwireable"
+    else:
+        assert detail == "Failed to create reservation: a sentence"
+
+
+# --- No refusal shows an id (issue #2197, AI-COMMIT-21) -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "shown"),
+    [
+        (422, {"detail": _UNREACHABLE}, None),
+        (422, {"detail": {"error": "topology_device_not_member", "device_ids": [LINE_ID]}}, None),
+        (422, {"detail": f"Device {FOREIGN_DEVICE} not found in inventory"}, None),
+        (422, {"detail": f"{DEVICE_A} and {LINE_ID}"}, None),
+        (409, {"detail": f"line {LINE_ID.replace('-', '').upper()}"}, None),
+        (422, {"detail": f"Device {DEVICE_B.upper()} is busy"}, "Device fw-b is busy"),
+        (422, {"detail": f"{DEVICE_B} then {DEVICE_A}"}, "fw-b then fw-a"),
+        (503, {"detail": "inventory is down"}, "inventory is down"),
+    ],
+    ids=[
+        "a line, with no list beside it",
+        "a structured detail",
+        "a device of someone else",
+        "a device of the commit beside a line",
+        "an id with no hyphens",
+        "a device of the commit in upper case",
+        "two devices of the commit",
+        "no id at all",
+    ],
+)
+async def test_a_refused_booking_never_shows_an_id(async_client, caplog, status, body, shown):
+    with caplog.at_level("WARNING"):
+        resp = await _commit_against_reservations_answer(async_client, status, body)
+    assert resp.status_code == status
+    text = shown or f"the reason cannot be shown here (HTTP {status})"
+    assert resp.json() == {"detail": f"Failed to create reservation: {text}"}
+    withheld = [r for r in caplog.records if r.message == "ai_commit_upstream_text_withheld"]
+    assert len(withheld) == (0 if shown else 1)
+
+
+@pytest.mark.parametrize("step", ["create", "save", "validate"])
+async def test_a_refused_topology_step_never_shows_an_id(async_client, step):
+    refusal = httpx.Response(409, json={"detail": f"topology {TOPOLOGY_ID} is locked"})
+    with respx.mock(assert_all_called=False) as mock:
+        create = mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        save = mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        validate = _mock_valid_validate(mock)
+        rollback = mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
+        {"create": create, "save": save, "validate": validate}[step].mock(return_value=refusal)
+        async with async_client as client:
+            resp = await client.post(
+                "/commit",
+                json=_commit_body(),
+                headers={"Authorization": f"Bearer {_user_token()}"},
+            )
+        assert rollback.called is (step != "create")
+    prefix = {
+        "create": "Failed to create topology",
+        "save": "Failed to save canvas",
+        "validate": "Failed to validate topology",
+    }[step]
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": f"{prefix}: the reason cannot be shown here (HTTP 409)"}
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "error"),
+    [
+        (404, f"Device {DEVICE_A} not found", "Device fw-a not found"),
+        (
+            409,
+            {"error": "device_has_no_driver", "message": f"Device {DEVICE_A} has no driver"},
+            "Device fw-a has no driver",
+        ),
+        (404, f"Template {LINE_ID} not found", "the reason cannot be shown here (HTTP 404)"),
+    ],
+    ids=["its device", "a structured message", "a template"],
+)
+async def test_a_refused_config_push_never_shows_an_id(async_client, status, detail, error):
+    body = _commit_body(apply_configs=True)
+    body["devices"][0].update(config={"vlan": 10}, connection_type="Management")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        _mock_valid_validate(mock)
+        mock.post(f"{RESERVATIONS_URL}/").respond(201, json={"id": RESERVATION_ID})
+        mock.post(f"{EXECUTION_URL}/execute").respond(status, json={"detail": detail})
+        async with async_client as client:
+            resp = await client.post(
+                "/commit", json=body, headers={"Authorization": f"Bearer {_user_token()}"}
+            )
+    assert resp.status_code == 200, resp.text
+    result = resp.json()["config_results"][0]
+    assert (result["status"], result["error"]) == ("failed", error)
 
 
 # --- Commit-time wireability fail-fast (diagnosis option 3) --------------
@@ -650,6 +849,29 @@ async def test_commit_rejects_unwireable_topology_with_structured_detail(async_c
     ]
     assert "2" in detail["message"]
     assert rollback.called
+
+
+async def test_commit_names_an_unwireable_line_of_a_device_sent_in_upper_case(async_client):
+    """Cabling answers a device's canonical id, whatever form the commit sent."""
+    body = _commit_body()
+    body["devices"][0]["device_id"] = DEVICE_A.upper()
+    edge = {
+        "edge_id": "e1",
+        "source_device_id": DEVICE_A,
+        "target_device_id": DEVICE_B,
+        "reason": "no_path",
+    }
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
+        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
+        mock.post(VALIDATE_URL).respond(200, json={"valid": False, "invalid_edges": [edge]})
+        mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
+        async with async_client as client:
+            resp = await client.post(
+                "/commit", json=body, headers={"Authorization": f"Bearer {_user_token()}"}
+            )
+    [line] = resp.json()["detail"]["invalid_edges"]
+    assert (line["source_role"], line["target_role"]) == ("fw-a", "fw-b")
 
 
 async def test_commit_validate_5xx_fails_closed_with_503(async_client):

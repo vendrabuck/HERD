@@ -70,7 +70,7 @@ to `reservations.md`.
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
-| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-20 |
+| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-21 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-9, AI-TOOL-1 to AI-TOOL-17, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-17, AI-WRITE-1 to AI-WRITE-4 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
@@ -1177,9 +1177,11 @@ route `POST /commit` (body `CommitRequest`); the flow in
 - **AI-COMMIT-10.** `valid: false` answers 422
   `{"error": "topology_unwireable", "invalid_edges": [{edge_id, source_role, target_role, reason}], "message"}`,
   naming devices by proposal role (an id outside the proposal and a missing one are
-  `unknown`). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_validate_topology_wireable`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_unwireable_topology_with_structured_detail`)
+  `unknown`); a device is matched by its canonical id, whatever form the commit sent.
+  `edge_id` and `reason` are cabling's. Lines that reservations finds after this check
+  passed are answered with the same detail (AI-COMMIT-11). \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_validate_topology_wireable`, `_unwireable`, `_roles_by_device_id`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_names_an_unwireable_line_of_a_device_sent_in_upper_case`)
 - **AI-COMMIT-11.** When the canvas save, the check, or the reservation create fails, the
   new topology is deleted and the failure re-raised; a refused reservation is relayed with
   reservations' status as `Failed to create reservation: <detail>`. A window-conflict 409
@@ -1194,9 +1196,19 @@ route `POST /commit` (body `CommitRequest`); the flow in
   any other 409 keeps the text relay (issue #2140). A refusal with `missing_device_ids`
   beside its `detail` (RES-CREATE-23) that names devices of the commit is relayed as
   `Failed to create reservation: <roles> not found in inventory`, their proposal roles in
-  the commit's order, never their ids (issue #2152). \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
+  the commit's order, never their ids (issue #2152). A 422 with `unreachable_edges`
+  beside its `detail` (RES-CREATE-23; cabling changed after the commit's own check) is
+  answered as the 422 `topology_unwireable` of AI-COMMIT-10 (issue #2197) when the list
+  is non-empty and every entry has two string device ids that each name one of the
+  commit's own devices, compared as UUIDs, and a non-empty string `reason` with no UUID
+  in it; each entry is rebuilt as the two roles and the reason, with an empty `edge_id`,
+  since reservations names no line there. The reason is the `reason` cabling's
+  validation gives a line, the field the commit's own check relays. Any other
+  `unreachable_edges` value but null is answered `Failed to create reservation: one or
+  more proposed connections cannot be wired with the current cabling`. Every `<detail>`
+  here is shown as AI-COMMIT-21 says. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_unreachable_lines`, `_refused_edges`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_keeps_the_text_relay_for_a_409_that_is_not_json`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** Any other exception in those three steps also deletes the topology and
   answers 502 `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
@@ -1231,7 +1243,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   (<ExceptionClass>); the configure may still be running or may have finished` and no
   run id, since execution may have received the request and its run record holds the
   outcome. A 4xx or 5xx records `failed` with the detail, except that a 409
-  `driver_cannot_configure` or `device_has_no_driver` records its structured `message`. \
+  `driver_cannot_configure` or `device_has_no_driver` records its structured `message`;
+  either is shown as AI-COMMIT-21 says. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `configure_push_timeout`, `CONFIGURE_PUSH_MARGIN_SECONDS`, `PUSH_NOT_SENT_ERRORS`, `PUSH_NO_ANSWER_TEXT`, `_structured_detail`); `services/ai-orchestrator/app/config.py` (`Settings`); `docker-compose.yml` (`EXECUTION_TIMEOUT_SECONDS`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_records_failure_without_rollback`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_apply_configs_non_success_status_marks_failed`, `test_apply_configs_driver_cannot_configure_reports_plain_message`, `test_apply_configs_device_has_no_driver_reports_plain_message`, `test_apply_configs_other_409_falls_back_to_generic_detail`); `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_margin_is_thirty_seconds_and_the_deadline_three_hundred`, `test_the_push_waits_executions_configure_bound_plus_the_margin`, `test_each_push_is_sent_with_the_configure_timeout`, `test_a_configure_answered_after_fifteen_seconds_scaled_is_its_real_outcome`, `test_a_configure_past_the_push_timeout_is_unknown_never_failed`, `test_a_push_that_may_have_reached_execution_is_unknown`, `test_a_push_that_never_reached_execution_is_failed`); `tests/unit/test_execution_timeout_parity.py` (`test_both_services_default_the_configure_bound_alike`, `test_both_services_read_the_same_variable_with_the_same_compose_default`); `tests/integration/test_execution_configure_gate.py` (`test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate`)
 - **AI-COMMIT-17.** A 2xx push counts as `success` only when its body's `status` is
@@ -1262,6 +1275,18 @@ route `POST /commit` (body `CommitRequest`); the flow in
   cut off at the deadline); the value is used as set. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_pushes_end_together_at_the_deadline`, `test_the_deadline_texts_name_the_default_in_whole_seconds`, `test_pushes_inside_the_deadline_are_unchanged`, `test_commit_answers_each_devices_known_outcome_within_the_deadline`, `test_the_devices_the_deadline_left_unattempted_are_logged_by_id_and_count`, `test_nothing_is_logged_as_unattempted_when_every_push_was_tried`); `services/ai-orchestrator/tests/test_config.py` (`test_a_commit_deadline_below_one_push_is_warned_of_once`, `test_the_commit_floor_follows_the_execution_timeout`)
+- **AI-COMMIT-21.** The text the commit relays from another service's 4xx or 5xx (the
+  topology create, save, and validate, the reservation create, a configuration push)
+  never holds an id (issue #2197): each UUID in it, with or without hyphens and in either
+  case, that names a device of the commit is replaced by that device's proposal role
+  where the reservation create or a push is refused, and a text holding any other UUID is
+  replaced whole by `the reason cannot be shown here (HTTP <status>)`, logged as
+  `ai_commit_upstream_text_withheld` with the status, the count, and the first five ids,
+  never the text. A text with no UUID is relayed as it came. Ids stay in the answer as
+  data: `device_id` in a window conflict and in `config_results`, and the `edge_id` of
+  AI-COMMIT-10. \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_shown_text`, `_roles_by_device_id`, `REASON_NOT_SHOWN_TEXT`, `_create_topology`, `_update_topology_canvas`, `_validate_topology_wireable`, `_create_reservation`, `_apply_configs`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_a_refused_booking_never_shows_an_id`, `test_a_refused_topology_step_never_shows_an_id`, `test_a_refused_config_push_never_shows_an_id`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`)
 
 **Out of scope.** The reservation's own create rules, including the second topology
 validation reservations runs (`reservations.md`, RES-TOPO-3). The configure gate's rule
@@ -2717,7 +2742,7 @@ stream opens are `error` frames, listed at the end.
 | 404 | `Recipe draft not found` | refine or read of an unknown draft | AI-RECIPE-10 |
 | 409 | `No device templates with available devices that you can see. ...` (with a window, the second sentence starts `Try another window`) | generate with nothing available | AI-GEN-4 |
 | 409 | `Inventory shifted: ...` or `Inventory shifted during generation: ...` | candidates vanished between summary and resolution | AI-RESOLVE-2 |
-| relayed 4xx | `Failed to create topology: <detail>`, `Failed to save canvas: <detail>`, `Failed to validate topology: <detail>`, `Failed to create reservation: <detail>` | cabling or reservations refused a commit step | AI-COMMIT-8, AI-COMMIT-9, AI-COMMIT-11 |
+| relayed 4xx | `Failed to create topology: <detail>`, `Failed to save canvas: <detail>`, `Failed to validate topology: <detail>`, `Failed to create reservation: <detail>` | cabling or reservations refused a commit step | AI-COMMIT-8, AI-COMMIT-9, AI-COMMIT-11, AI-COMMIT-21 |
 | 409 | `{"error": "reservation_window_conflict", "message": "Failed to create reservation: <detail>", "conflicts": [...]}` | reservations refused the create with a window conflict whose list is in shape | AI-COMMIT-11 |
 | 422 | validation list | a body or form outside its schema (prompt, a window time that is not a date and time, commit body, question, purpose bounds) | AI-GEN-1, AI-COMMIT-2, AI-CONV-11, AI-PURPOSE-4 |
 | 422 | `start_time and end_time must be given together`, `end_time must be after start_time`, or `<field> must fall between ... once converted to UTC` | a generate window with one time, an empty window, or a time with no UTC equivalent | AI-GEN-1 |
@@ -2726,7 +2751,7 @@ stream opens are `error` frames, listed at the end.
 | 422 | the config validator's message, prefixed with the role | a commit device config that fails validation | AI-COMMIT-3 |
 | 422 | `{"error": "topology_unconnectable", "pairs": [...], "message": "..."}` | no wireable device choice after repairs | AI-RESOLVE-14 |
 | 422 | `{"error": "topology_mixed_types", "groups": [...], "message": "..."}` | resolved devices of more than one topology type after repairs | AI-GEN-15 |
-| 422 | `{"error": "topology_unwireable", "invalid_edges": [...], "message": "..."}` | cabling's validate answered `valid: false` at commit | AI-COMMIT-10 |
+| 422 | `{"error": "topology_unwireable", "invalid_edges": [...], "message": "..."}` | cabling's validate answered `valid: false` at commit, or reservations refused the create with `unreachable_edges` in shape | AI-COMMIT-10, AI-COMMIT-11 |
 | 429 | `{"limit", "used", "remaining": 0, "reset_at"}` | daily quota reached | AI-QUOTA-2, AI-CONV-12, AI-RECIPE-4, AI-PURPOSE-3 |
 | 502 | `AI returned no usable response`, `AI call failed`, `AI returned a response that did not match the expected schema` | generation model failure | AI-GEN-7, AI-GEN-8, AI-GEN-9, AI-GEN-17 |
 | 502 | `AI referenced unknown templates: ...`, `AI proposed more devices than are available: ...`, `AI returned duplicate role names: ...`, `Edge references unknown role: ...`, `AI proposed a self-loop edge ...`, `AI proposed an element_to_element edge ...`, `AI proposed a duplicate edge ...` | a proposal mistake left after the last repair | AI-GEN-10, AI-GEN-11 |
