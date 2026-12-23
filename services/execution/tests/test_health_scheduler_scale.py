@@ -275,9 +275,11 @@ async def test_concurrent_ticks_claim_each_row_exactly_once(monkeypatch):
     both_read = asyncio.Barrier(2)
     real_due_rows = health_scheduler._due_rows
 
-    async def _due_rows_then_wait(db, now, limit=None):
-        rows = await real_due_rows(db, now, limit)
-        await asyncio.wait_for(both_read.wait(), timeout=5)
+    async def _due_rows_then_wait(db, now, device_ids, limit):
+        rows = await real_due_rows(db, now, device_ids, limit)
+        if device_ids:
+            assert len(rows) == 3
+            await asyncio.wait_for(both_read.wait(), timeout=5)
         return rows
 
     monkeypatch.setattr(health_scheduler, "_due_rows", _due_rows_then_wait)
@@ -607,6 +609,7 @@ async def test_tick_emits_structured_log(monkeypatch, caplog):
     assert len(ticks) == 1
     record = ticks[0]
     assert record.rows_due == 2
+    assert record.rows_unregistered == 0
     assert record.rows_claimed == 2
     assert record.polls_fired == 2
     # k=1 (default): the second poll had to wait behind the semaphore.
@@ -707,43 +710,28 @@ async def test_reservation_event_redelivery_is_idempotent(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rows_due_skips_count_when_batch_not_full(monkeypatch):
-    """A partial batch means the LIMIT did not bind, so len(due) is already
-    the exact total and the O(backlog) COUNT query is skipped entirely."""
-    monkeypatch.setattr(health_scheduler.settings, "health_poll_batch_size", 5)
-    now = datetime.now(timezone.utc)
-    for _ in range(2):
-        await _seed_row(next_poll_at=now - timedelta(seconds=10))
-
-    calls = {"n": 0}
-    real_count = health_scheduler._due_count
-
-    async def counting(db, ts):
-        calls["n"] += 1
-        return await real_count(db, ts)
-
-    monkeypatch.setattr(health_scheduler, "_due_count", counting)
-    monkeypatch.setattr(health_scheduler, "fire_poll", AsyncMock())
-    stats = await run_tick(TestSessionLocal, client=None)
-
-    assert stats["rows_due"] == 2
-    assert calls["n"] == 0
-
-
-@pytest.mark.asyncio
-async def test_rows_due_counts_backlog_when_batch_full(monkeypatch):
-    """A full batch may hide backlog, so the unbounded COUNT runs and
-    rows_due reports the true total, not the batch size."""
+async def test_rows_due_counts_the_backlog_of_both_kinds_past_both_limits(monkeypatch, caplog):
+    """rows_due is every due row and rows_unregistered those outside the registry,
+    neither cut to what the tick takes, so the polls a tick left waiting are
+    rows_due - rows_unregistered - polls_fired. A row not due counts in neither."""
     monkeypatch.setattr(health_scheduler.settings, "health_poll_batch_size", 2)
+    monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 1)
+    monkeypatch.setattr(
+        health_scheduler, "devices_absent_from_inventory", AsyncMock(return_value=set())
+    )
     now = datetime.now(timezone.utc)
-    for _ in range(3):
-        await _seed_row(next_poll_at=now - timedelta(seconds=10))
+    for interval in (60, 60, 60, None, None):
+        await _seed_row(next_poll_at=now - timedelta(seconds=10), registry_interval=interval)
+    for interval in (60, None):
+        await _seed_row(next_poll_at=now + timedelta(hours=1), registry_interval=interval)
 
     monkeypatch.setattr(health_scheduler, "fire_poll", AsyncMock())
-    stats = await run_tick(TestSessionLocal, client=None)
+    with caplog.at_level(logging.INFO, logger="app.services.health_scheduler"):
+        stats = await run_tick(TestSessionLocal, client=None)
 
-    assert stats["rows_due"] == 3
-    assert stats["polls_fired"] == 2
+    assert (stats["rows_due"], stats["rows_unregistered"], stats["polls_fired"]) == (5, 2, 2)
+    (record,) = [r for r in caplog.records if r.getMessage() == "health_tick"]
+    assert (record.rows_due, record.rows_unregistered, record.polls_fired) == (5, 2, 2)
 
 
 def test_concurrency_over_thread_pool_warns(monkeypatch, caplog):
