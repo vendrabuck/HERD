@@ -3,8 +3,8 @@
 Every Engine API request that test sends is a row of REQUESTS, so the stack-free
 tests/unit/test_socket_proxy_requests.py can judge each row against the proxy's
 command in `docker-compose.yml`, with the same `admits()` the repo-root guard uses, and
-fail in the backend job, before any stack boots, when a row expects an answer the proxy
-cannot give.
+fail in CI's backend-guards job, which boots no stack, when a row expects an answer the
+proxy cannot give.
 
 A row's `path` is what the proxy matches: the request path, without its query, which
 the proxy does not check. `{v}` stands for the daemon's API version and `{id}` for the

@@ -280,7 +280,7 @@ nightly say nothing about them.
   unless `HERD_TEST_LDAP_REQUIRED` is set or a directory answers at
   `HERD_TEST_LDAP_HOST`/`HERD_TEST_LDAP_PORT`. It runs only through `make
   test-auth-ldap`, which `make master` and `make everything` call through
-  `_gate-ldap-tests`. ci.yml's backend job has no directory, so it skips there, and
+  `_gate-ldap-tests`. ci.yml's backend shards have no directory, so it skips there, and
   nightly.yml and ci.yml's integration job boot the directory (`make ldap-up`) but
   neither runs this suite. Target:
   a `make test-auth-ldap` step in `.github/workflows/nightly.yml` after the
@@ -290,7 +290,7 @@ nightly say nothing about them.
   `HERD_TEST_OIDC_REQUIRED` is set or a provider answers at
   `HERD_TEST_OIDC_HOST`/`HERD_TEST_OIDC_PORT`. It runs only through `make
   test-auth-oidc`, which `make master` and `make everything` call through
-  `_gate-oidc-tests`. ci.yml's backend job has no provider, so it skips there, and
+  `_gate-oidc-tests`. ci.yml's backend shards have no provider, so it skips there, and
   nightly.yml boots the provider (`make oidc-up`, for the OIDC-mode stack phase of
   ADR 0016 phase 5b) and ci.yml's integration job boots it too, but neither runs
   this suite. Target: a `make test-auth-oidc` step

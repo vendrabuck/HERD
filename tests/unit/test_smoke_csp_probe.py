@@ -6,8 +6,8 @@ Content Security Policy refusal as `CSP violation: <text>` unless the line holds
 recorded event's blocked URI (then it is that event's own line); no KNOWN_CONSOLE_ERRORS
 entry excuses either. It reads the policy every page must be served with from
 `infra/traefik/dynamic.yml`. All of that is plain Python, so it is pinned here, where
-`backend` runs it; that Chromium fires the events and logs the lines this classifies is
-proven in `tests/e2e/test_smoke_checks_playwright.py`.
+CI's `backend-guards` job runs it; that Chromium fires the events and logs the lines this
+classifies is proven in `tests/e2e/test_smoke_checks_playwright.py`.
 
 It also reads `tests/e2e/test_smoke_playwright.py` as Python source (`ast`, nothing is
 imported or run) and fails unless the module binds `POLICY = gateway_policy()` exactly
