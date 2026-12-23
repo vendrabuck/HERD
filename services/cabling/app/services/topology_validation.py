@@ -15,6 +15,8 @@ composable passes plus one orchestrator:
   The loose canvas PUT and fork restore (``routes/forks.py``) call
   ``validate_canvas_edges`` alone, since their contract is "the draft stores
   regardless": they must never make an inventory call or 503 on an unsaved draft.
+- ``validate_fork_wiring``: the edge pass over a fork's saved canvas, for the device
+  set a reservation is about to hold.
 
 ``touched_devices`` for the L3 pass (R2 review fix) is derived from
 ``resolve_canvas_wiring(canvas).specs`` (both endpoints of every resolved hop, port
@@ -311,8 +313,47 @@ async def run_full_topology_validation(
     )
 
 
+async def validate_fork_wiring(
+    canvas: dict | None,
+    wired_edge_ids: set[str],
+    member_device_ids: set[uuid.UUID],
+    db: AsyncSession,
+) -> TopologyValidationResponse:
+    """Judge a fork's saved canvas for a reservation about to hold
+    ``member_device_ids`` (issue #2240, TOPO-FORK-26).
+
+    The answer is the edge pass over what the fork would still wire: the canvas
+    without the devices outside ``member_device_ids`` and the lines that end on them,
+    and of the lines left only those in ``wired_edge_ids``, the ones the fork holds
+    wiring for. A save accepts a line it cannot wire and builds nothing for it
+    (TOPO-FORK-18), so such a line is no reason to refuse a device. No inventory call.
+    """
+    canvas = canvas or {}
+    outside = {
+        node_id
+        for node_id, device_id in node_to_device_map(canvas).items()
+        if device_id not in member_device_ids
+    }
+    kept = {
+        "nodes": [n for n in canvas.get("nodes") or [] if n.get("id") not in outside],
+        "edges": [
+            e
+            for e in canvas.get("edges") or []
+            if str(e.get("id")) in wired_edge_ids
+            and not outside & {e.get("source"), e.get("target")}
+        ],
+    }
+    edge_validation = await validate_canvas_edges(kept, db)
+    return TopologyValidationResponse(
+        valid=not edge_validation.invalid_edges,
+        invalid_edges=edge_validation.invalid_edges,
+        device_ids=edge_validation.device_ids,
+    )
+
+
 __all__ = [
     "EdgeValidation",
     "run_full_topology_validation",
     "validate_canvas_edges",
+    "validate_fork_wiring",
 ]

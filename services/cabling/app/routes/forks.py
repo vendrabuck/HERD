@@ -55,10 +55,12 @@ from app.schemas.fork import (
     ForkRestoreResponse,
     ForkSaveRequest,
     ForkSaveResponse,
+    ForkValidateRequest,
     ForkVersionDetailResponse,
     ForkVersionSummary,
     SkippedConstrainedEdgeResponse,
 )
+from app.schemas.topology import TopologyValidationResponse
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import (
     readable_canvas_or_none,
@@ -83,7 +85,7 @@ from app.services.fork_save_service import (
 )
 from app.services.fork_service import create_fork
 from app.services.l3_intent import merge_candidates_by_device, walk_l3_nodes
-from app.services.topology_validation import validate_canvas_edges
+from app.services.topology_validation import validate_canvas_edges, validate_fork_wiring
 from app.services.visible_devices import resolve_caller_visibility
 
 router = APIRouter(prefix="/internal/forks", tags=["forks"])
@@ -948,6 +950,41 @@ async def save_fork_internal(
             )
             for skipped in result.constrained_edges_skipped
         ],
+    )
+
+
+@router.post("/{reservation_id}/validate", response_model=TopologyValidationResponse)
+async def validate_fork_internal(
+    reservation_id: uuid.UUID,
+    body: ForkValidateRequest,
+    x_internal_token: str = Header(..., alias="X-Internal-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Judge the fork's saved wiring for the device set its reservation is about to hold
+    (issue #2240, TOPO-FORK-26).
+
+    Reservations asks this on a device-set PATCH of an ACTIVE reservation, where the
+    fork and not the parent topology decides the wiring. 404 when the reservation has no
+    fork, which is how the caller learns that the parent still decides; 409 when the
+    latest saved canvas does not have the shape. Read-only, whatever the fork's status:
+    the canvas is the latest version's, the one the wiring rows were reconciled to,
+    never the draft. See ``validate_fork_wiring`` for what is judged.
+    """
+    _check_internal_token(x_internal_token)
+    fork = await _load_fork(db, reservation_id)
+    latest = await _latest_fork_version(db, fork)
+    canvas = None
+    if latest is not None:
+        canvas = await require_readable_canvas(
+            latest.canvas_data, kind="fork_version", row_id=latest.id
+        )
+    edge_keys = await db.execute(
+        select(ForkConnection.edge_key).where(
+            ForkConnection.fork_id == fork.id, ForkConnection.edge_key.is_not(None)
+        )
+    )
+    return await validate_fork_wiring(
+        canvas, {str(key) for key in edge_keys.scalars()}, set(body.member_device_ids), db
     )
 
 

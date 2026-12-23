@@ -251,6 +251,16 @@ class ForkSaveResponse(BaseModel):
     constrained_edges_skipped: list[SkippedConstrainedEdgeResponse] = []
 
 
+class ForkValidateRequest(BaseModel):
+    """Body for POST /internal/forks/{reservation_id}/validate (issue #2240).
+
+    ``member_device_ids`` is the device set the reservation would hold after the edit
+    being judged. Required, as on create and save. Reservations is the only caller.
+    """
+
+    member_device_ids: UUIDStrList
+
+
 class ForkPruneRequest(BaseModel):
     """Body for POST /internal/forks/{reservation_id}/prune-devices (issue #459).
 

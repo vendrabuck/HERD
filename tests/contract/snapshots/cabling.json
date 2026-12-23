@@ -81,6 +81,10 @@
       "/internal/forks/{reservation_id}/save"
     ],
     [
+      "POST",
+      "/internal/forks/{reservation_id}/validate"
+    ],
+    [
       "GET",
       "/internal/forks/{reservation_id}/versions/{version_id}"
     ],
@@ -587,6 +591,15 @@
         "released",
         "unchanged_count",
         "version_number"
+      ],
+      "type": "object"
+    },
+    "ForkValidateRequest": {
+      "properties": {
+        "member_device_ids": "array"
+      },
+      "required": [
+        "member_device_ids"
       ],
       "type": "object"
     },
