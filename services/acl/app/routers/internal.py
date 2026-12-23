@@ -19,7 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.schemas.grant import CheckRequest, CheckResponse
-from app.services.auth_client import fetch_user_groups_internal
+from app.services.auth_client import (
+    GroupsUnavailable,
+    fetch_user_groups_internal,
+    groups_unavailable,
+)
 from app.services.grant_service import check_permission
 
 logger = logging.getLogger(__name__)
@@ -45,15 +49,17 @@ async def check_permission_internal(
 ) -> CheckResponse:
     """Same shape and evaluation as POST /check, token-guarded instead of JWT-guarded.
 
-    Closed by default: fetch_user_groups_internal returns an empty group
-    list on any transport failure or non-200 response from auth, and
-    check_permission already treats an empty group list as "no grant
-    possible" (returns False, []) rather than raising, so an unreachable
-    auth service yields allowed=False here without special-casing.
+    `allowed` is false only when that is known: the user's groups hold no such grant, or
+    auth answered that the account is unknown or inactive. When auth did not answer, the
+    route answers 503 (issue #2254), so the caller does not record "not authorized" for
+    a question nobody answered.
     """
-    group_ids = await fetch_user_groups_internal(
-        settings.auth_service_url, body.user_id, settings.internal_api_token
-    )
+    try:
+        group_ids = await fetch_user_groups_internal(
+            settings.auth_service_url, body.user_id, settings.internal_api_token
+        )
+    except GroupsUnavailable:
+        raise groups_unavailable() from None
     allowed, grants = await check_permission(
         db, group_ids, body.resource_type, body.resource_id, body.permission
     )
