@@ -6,9 +6,8 @@ capabilities) and [FEATURES.md](../FEATURES.md) (what ships today): this file is
 quality of what already exists, the non-functional work, and the refactors worth doing
 before the codebase grows further. Nothing here is a new feature.
 
-Each item names a file and, where one exists, its open issue, which holds the full
-description. Bugs are not listed here; they are in the issue queue under the `bug` label.
-Items are ordered within each section by impact.
+Each item names a file, an open issue that holds the full description, or both. Bugs are
+not listed here; they are in the issue queue under the `bug` label. Items are ordered within each section by impact.
 
 Last substantive review: 2026-07-02 (four read-only audit passes: security, integration
 correctness, performance, source-vs-symptom). Each item was checked against the code and
@@ -75,7 +74,8 @@ These are not bugs; they are shape improvements that reduce the cost of the next
   shared pieces are in `services/common/herd_common/jetstream.py`
   (`run_durable_consumer`); execution still runs a loop of its own.
 - **Consolidate the config-schema resolution path.** Driver-published schema or registry
-  fallback is resolved in inventory (`_validate_config_for_device`), in execution before a
+  fallback is resolved in inventory (`services/inventory/app/routers/device_configs.py`,
+  `_validate_config_for_device`), in execution before a
   `configure` call, and by the AI assistant's schema tool. A single `herd_common` resolver
   would keep the three from diverging.
 - **Standard static gates ([#1304](https://github.com/vendrabuck/HERD/issues/1304)).** ruff

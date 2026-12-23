@@ -122,12 +122,11 @@ Measured frontend coverage at the v0.9.2 release gate is 97.66% lines (96.37% st
 Measured backend line coverage at the same gate is 96.9% over the 13 backend suites, with every service at 91.6% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
 That gate passed 45,718 tests in the backend phase (the 13 suites, the repo-root suite, the restarter, and the AI mock), 469 cross-service integration tests, and 466 browser tests on the seeded stack.
 
-The files below 85% lines in that gate's per-file report, with what is not run:
+The files below 85% lines in that gate's per-file report that are still below it on
+2026-12-23, with what is not run:
 
 - [LOW] `frontend/src/components/ui/FloatingPanel.tsx` (40.6%, no suite of its own):
   dragging the panel by its title bar, and Collapse.
-- [LOW] `frontend/src/components/topology-editor/VersionDiffDialog.tsx` (63.6%, has a
-  suite): the removed-node, removed-edge, and modified-edge rows.
 - [LOW] `frontend/src/components/devices/PortsSection.tsx` (74.5%, has a suite): the bulk
   port create.
 - [LOW] `frontend/src/components/topology-editor/RestoreConfirmDialog.tsx` (77.8%, has a
@@ -137,6 +136,11 @@ The files below 85% lines in that gate's per-file report, with what is not run:
   has a suite of its own; the pages that mount them exercise them.
 - [LOW] `frontend/src/lib/topLevelNavigation.ts` (0%): one line, replaced in tests because
   jsdom does not implement navigation.
+
+Above 85% lines and still with a gap:
+
+- [LOW] `frontend/src/pages/ReservationCalendarPage.tsx` (93.1%, has a suite): the month
+  view, Prev, and the status filter's checkboxes. No browser test uses them either.
 
 A file with no test importing it shows 0% rather than being left out of the report, since
 the vitest coverage config includes every source file (PR #658).
@@ -174,9 +178,10 @@ the whole suite (docs/specs/TESTING.md). Remaining UI gaps:
   to a device with no `HERD_ip`; the live push is `docs/MANUAL_TESTING.md` M1), the
   review's Cancel dry-run button, and a refused confirm (both pinned by
   `frontend/src/test/components/AIApplyConfirmModal.test.tsx`).
-- [MEDIUM] Editing a device on its page. `tests/e2e/test_device_untyped_field_values_playwright.py`
-  opens the page's edit form for fields whose stored value has the wrong type; no browser
-  test changes an ordinary device's name or fields and reads the change back.
+- [LOW] Editing a device on its page, remainder. `tests/e2e/test_device_untyped_field_values_playwright.py`
+  changes a text field through the page's edit form, saves it, and reads the device back, on
+  a device that also holds a value its template no longer defines. No browser test changes a
+  device's name, topology type, or status there.
 
 ## Load tests
 

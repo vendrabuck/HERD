@@ -154,10 +154,10 @@ one per area; all ten areas are written.
   the Connections page (`/admin/connections`), by drawing lines between two devices'
   ports and creating up to 200 at once, or one pair at a time. Pathfinding, validation,
   and wiring all run on these records. While `ENFORCE_DEVICE_GROUP_BOUNDARIES` is on
-  (the default), two devices whose device groups share none cannot be cabled together.
-  The device page and the Inventory list show what each port is cabled to; a regular
-  user reads the name of the device at the far end of their own device's cable, also
-  when they cannot open that device (issue #2154).
+  (the default), two devices that are both in device groups and share none cannot be
+  cabled together. The device page and the Inventory list show what each port is cabled
+  to; for a device under test they can see, a regular user reads the name of the device
+  at the far end of its cable, also when they cannot open that device (issue #2154).
 - **Topologies list** (Shipped): search by name, an All or Mine owner filter, sorting by
   name, owner, created, and updated, and clone, delete, and bulk delete. The search, the
   filter, and the sort are saved per user.
@@ -354,7 +354,7 @@ one per area; all ten areas are written.
   the per-layer wiring ledgers (ADR 0009).
 - **Live editing** (Shipped): the owner or an admin can modify the device list, the end
   time, and the purpose of a pending or active reservation. When an admin edits a regular
-  user's reservation, each device that user cannot see is marked and not offered
+  user's reservation, each device that user cannot see is marked and cannot be added
   (issue #2169). An edit commits only if the reservation's status
   did not change while it ran (409 otherwise, issue #994), a new end time is held to
   the same maximum duration as a new booking (issue #995), and a device added to a
@@ -382,7 +382,8 @@ one per area; all ten areas are written.
   Phase 2 adds AI suggestion on top: the create modal calls the AI orchestrator
   for a live preview once enough purpose text or a topology is present, and
   prefills the still-untouched category select with the top result and its
-  percentage; a background reconciler in the reservations expiration sweep
+  percentage; a background loop of its own in the reservations service
+  (`PURPOSE_CLASSIFY_INTERVAL_SECONDS`, 60 by default)
   classifies every reservation again at completion, cancellation, or failure,
   storing the result as a suggestion rather than writing it directly. A
   category an owner sets by hand is confirmed as is; an AI suggestion waits on
@@ -435,8 +436,9 @@ one per area; all ten areas are written.
   request always books through `PENDING_PROVISION` and activates only once the
   execution service reports every requested instance materialized, so `ACTIVE` keeps
   meaning "usable". Execution runs the recipe's `login`/`create_instance`/`logout` in
-  the sandbox, materializes a successful create as a real inventory device (visible to
-  topology, health polling, ACLs, and the AI tools like any other device), and records
+  the sandbox, materializes a successful create as a real inventory device that the
+  reservation holds (a regular user's device list and the editor's palette leave it out,
+  since they show devices under test only), and records
   the outcome in an instance ledger; a recipe must derive its hypervisor-side resource
   name deterministically from the per-instance request id so a NATS redelivery
   converges on the same instance instead of duplicating it. Completion, cancellation,
