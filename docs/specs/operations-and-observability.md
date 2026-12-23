@@ -2589,8 +2589,8 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts`, specified with the pages that use it
-(`inventory.md`, `topology.md`, `reservations.md`).
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12 and OPS-PREF-13), its use
+specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
 
@@ -2686,8 +2686,34 @@ are stored on the server, so they follow the user between browsers.
   (`GET /preferences` or the internal read) leaves it as it was. \
   Enforced in: `services/user-profile/app/models/preferences.py` (`UserPreferences`) \
   Pinned by: `services/user-profile/tests/test_preferences_row.py` (`test_a_row_created_with_only_its_user_id_holds_three_empty_objects`, `test_the_table_refuses_a_row_whose_object_is_sql_null`, `test_the_create_stamps_updated_at`, `test_a_write_that_changes_the_row_sets_updated_at_to_its_time`, `test_a_read_leaves_updated_at_as_it_was`)
+- **OPS-PREF-12.** The browser saves nothing over preferences it never read (issue
+  #2253). "Not read" is a state of its own, apart from "read, and nothing stored": it
+  holds while no read has succeeded since the sign-in, so while the first read is out,
+  after a read that failed, and after an answer that lacks any of the three objects
+  (OPS-PREF-1). In that state the pages work with their defaults and every change shows
+  at once, but none is sent. The first read that succeeds sends one PATCH with all of
+  them: a page's filter object, which a PATCH replaces whole (OPS-PREF-3), is the stored
+  one with only the fields the user changed put over it, or the user's alone after Clear
+  filters, which chooses every field; a page size or a sort is one value under its own
+  key and wins over the stored one. The page that is open takes the stored value of
+  every control the user has not changed, and goes back to its first page when that
+  changes what its list shows. Changes not yet sent are lost on a reload and on a
+  sign-out; an answer that arrives after the sign-out it was asked before is ignored. \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergePreLoadFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`)
+- **OPS-PREF-13.** After a failed read the browser reads the preferences again on each
+  change of page and on each return to the window, one read at a time and never on a
+  timer, until one succeeds; it then reads them no more in that sign-in, so a later
+  failure cannot replace the values held. From the first failure to the first success one
+  strip under the header, on every page, says `Could not load your saved list settings.`
+  with the reason, `Lists open with the default filters, sorting, and rows per page.
+  Changes you make now are kept for this visit and saved once your settings load.`, and
+  Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
+  tried again on a page change is not announced. \
+  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a return to the window reads again, until a read succeeds`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
 
-**Out of scope.** Which keys each page stores and the browser's debounce and load merge
+**Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
 
 ### 8.14 Reporting and analytics

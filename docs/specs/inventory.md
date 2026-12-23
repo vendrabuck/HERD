@@ -1177,8 +1177,9 @@ filter pages through the device templates instead of stopping at the first 500
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`falls back to All for a stale saved status, topology, or template and never sends them`, `a stale saved template is dropped from the next write while other fields persist`)
 - **INV-LIST-9.** A saved search applies at once, never through the debounce; typing is
   debounced 300 ms before it is applied and saved. A filter change made before the
-  preferences finish loading is held until they arrive and then saved merged over the
-  loaded filter, so it never saves an empty search over the saved one (issue #985). \
+  preferences are read, whether their read is still out or has failed, is held until a
+  read succeeds and then saved merged over the stored filter, so it never saves an empty
+  search over the saved one (OPS-PREF-12; issues #985 and #2253). \
   Enforced in: `frontend/src/pages/InventoryPage.tsx` (`InventoryPage`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`) \
   Pinned by: `frontend/src/test/pages/InventoryPage.test.tsx` (`a filter change made before the preferences load keeps the saved search (issue #985)`, `a saved search that loads after mount applies at once and survives a filter change`, `typing after the load still debounces, then applies and persists the typed value`, `debounces user input into the query and persists it as a saved filter`)
 - **INV-LIST-10.** Clear filters resets the search and every filter, the request, and
