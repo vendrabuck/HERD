@@ -437,7 +437,9 @@ make nos-detach
   untagged, verify the mac-vrf and the port binding independently via
   `sr_cli` (never through the driver's own session), prove `create_vlan`
   idempotency and `delete_vlan`-on-a-missing-VLAN, then remove and delete
-  and verify both are gone.
+  and verify both are gone. It also runs the removal checks any Layer 2
+  driver can be run through (`drivers/layer2_contract.py`, issue #2202):
+  a removal touches only the VLAN it names.
 
 ## Where these run
 
@@ -452,8 +454,8 @@ cannot drift:
   hard-required (`HERD_TEST_NOS_REQUIRED=1`), uploads the lab logs, the FRR
   node's process list, its zebra and staticd logs, and the host's kernel log
   as the `nos-dialect-logs` artifact if anything fails, and stops the lab again.
-  The job is advisory: the branch-protection ruleset requires only `backend`
-  and `frontend`, so a red run reports without blocking a merge. Run locally
+  The job is advisory: the branch-protection ruleset requires only `backend`,
+  `frontend`, and `integration`, so a red run reports without blocking a merge. Run locally
   with `make nos-test-dialect`, which boots the lab if it is not already up
   and tears down only what it started.
 - Feature tier, `make nos-test-feature` (`NOS_FEATURE_TESTS`): the two
