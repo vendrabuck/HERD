@@ -131,6 +131,10 @@ list returns only connections with at least one end on a device the user can see
 same rule, answering a connection with no visible end with the same `404
 Connection not found` an unknown id gets (issue #1008). Admins are unfiltered. If
 the visibility lookup cannot be answered, both reads fail closed with a 503.
+The list also names the device at each end of the connections it returns and says
+whether the caller may read it, so a user reads the name, and nothing else, of a device
+cabled to one they can see (issue #2154). Their device visibility does not change, and a
+device they hold no visible cable to is never named.
 
 ### Superadmin
 
@@ -1895,6 +1899,10 @@ If the device-visibility lookup cannot be answered, a non-admin's request fails 
 with a 503 rather than falling back to an unfiltered list; admins never trigger this
 lookup at all.
 
+Each item carries `device_a_name` and `device_b_name` (null when the name could not be
+read) and `device_a_visible` and `device_b_visible`, whether the caller may read that
+device. A failed name read never fails the list.
+
 ### Find physical paths between devices
 
 ```
@@ -2093,7 +2101,6 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/{id}/fork/versions/{vid}` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/fork/versions/{vid}/restore` | POST | owner only, ACTIVE only | owner or admin, ACTIVE only | owner or admin, ACTIVE only |
 | `/api/reservations/{id}/wiring-status` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
-| `/api/reservations/{id}/devices/{device_id}/cable-peer-names` | GET | owner only; names only while PENDING_PROVISION or ACTIVE | owner or admin; names only while PENDING_PROVISION or ACTIVE | owner or admin; names only while PENDING_PROVISION or ACTIVE |
 | `/api/reservations/{id}/wiring/retry` | POST | owner only, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION |
 | `/api/reservations/internal/{id}/provision-result` | POST | internal | internal | internal |
 | `/api/reservations/purpose-categories` | GET | yes | yes | yes |
@@ -2225,16 +2232,6 @@ answers do.
 device-hours through HERD to the owner or any admin, the fork routes' rule; anyone else
 gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
 the calendar carries the figures.
-`GET /api/reservations/{id}/devices/{device_id}/cable-peer-names` (issue #2141,
-RES-VIEW-9) answers the owner or any admin the NAMES of the switches at the far ends of
-one of the reservation's devices' cables, among the far ends the caller's own connections
-read shows them by id, and only while the reservation holds its devices
-(PENDING_PROVISION or ACTIVE); in any other status it answers no names. A far end that is
-not a switch (a DUT, a hypervisor, a device with no driver) is never named by it. A
-regular owner so reads the name of a switch they may not otherwise read, and nothing
-else about it, the decision #2139 made for the Wiring tab; their device visibility does
-not change. Anyone else, and a device the reservation does not hold, gets a 404 in every
-status.
 A reservation's `wiring_refusal` (why an `ACTIVE` reservation has no wiring, RES-FORK-21)
 is answered with the reservation to whoever that route answers. Its owner reads it on
 the detail (`GET /{reservation_id}` answers no one else, not even an admin) and on

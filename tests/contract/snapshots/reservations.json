@@ -106,10 +106,6 @@
     ],
     [
       "GET",
-      "/{reservation_id}/devices/{device_id}/cable-peer-names"
-    ],
-    [
-      "GET",
       "/{reservation_id}/fork"
     ],
     [
@@ -248,30 +244,6 @@
         "end_time",
         "reservation_ids",
         "start_time"
-      ],
-      "type": "object"
-    },
-    "CablePeerName": {
-      "properties": {
-        "device_id": "string",
-        "name": "string"
-      },
-      "required": [
-        "device_id",
-        "name"
-      ],
-      "type": "object"
-    },
-    "CablePeerNamesResponse": {
-      "properties": {
-        "device_id": "string",
-        "peers": "array",
-        "reservation_id": "string"
-      },
-      "required": [
-        "device_id",
-        "peers",
-        "reservation_id"
       ],
       "type": "object"
     },

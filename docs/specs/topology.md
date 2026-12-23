@@ -181,7 +181,7 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-VIS-1 |
+| GET | `/connections` | any signed-in user; a non-admin sees only rows touching a visible device | 200 | TOPO-CONN-6, TOPO-CONN-7, TOPO-CONN-8, TOPO-CONN-15, TOPO-VIS-1 |
 | GET | `/connections/{id}` | any signed-in user | 200 | TOPO-CONN-9 |
 | POST | `/connections` | admin | 201 | TOPO-CONN-1 to TOPO-CONN-5, TOPO-BOUND-1 to TOPO-BOUND-3, TOPO-BOUND-6, TOPO-SHARE-1, TOPO-SHARE-8 |
 | POST | `/connections/bulk` | admin | 200 | TOPO-CONN-12, TOPO-CONN-13, TOPO-CONN-14, TOPO-BOUND-4, TOPO-BOUND-5, TOPO-SHARE-8 |
@@ -283,7 +283,7 @@ run on.
 - **TOPO-CONN-5.** `created_by` is the JWT `username` claim, or `unknown` when absent. \
   Enforced in: `services/cabling/app/routes/connections.py` (`create_connection_endpoint`, `create_connections_bulk_endpoint`) \
   Pinned by: `services/cabling/tests/test_connections.py` (`test_create_connection`)
-- **TOPO-CONN-6.** The list is unfiltered for an admin, with no inventory call. For a
+- **TOPO-CONN-6.** The list is unfiltered for an admin, with no visibility lookup. For a
   non-admin it holds only connections with at least one endpoint in the caller's visible
   device set, applied in SQL so `total` is the filtered count; an empty visible set
   answers an empty page without a query. \
@@ -330,6 +330,39 @@ run on.
   accepted row commits nothing. \
   Enforced in: `services/cabling/app/services/connection_service.py` (`create_connections_bulk`) \
   Pinned by: `services/cabling/tests/test_connections_bulk.py` (`test_bulk_single_commit_not_per_row`, `test_bulk_all_rejected_no_commit`)
+- **TOPO-CONN-15.** Each cable `GET /connections` answers carries, for both ends, the
+  device's name (`device_a_name`, `device_b_name`) and whether the caller may read that
+  device (`device_a_visible`, `device_b_visible`: always true for an admin, else whether
+  it is in the visible set that filtered the list). By decision (issue #2154): a regular
+  user reads the name of the device cabled to a device of theirs, and nothing else about
+  one they may not read. Only the ends of the rows already chosen for the page
+  (TOPO-CONN-6, TOPO-CONN-8) are named, so no id a caller sends is ever named by itself:
+  a `device_id` with no cable the caller may see answers an empty page and asks for no
+  name, and a deleted cable takes its names with it. The names come from inventory's
+  `POST /internal/devices/batch` with the internal token, each distinct device once, at
+  most 500 ids a request, so a page costs one request, or two past 500 devices; only `id`
+  and `name` are read. A name is answered exactly as inventory holds it, white space
+  included. The name read fails open, for the name only: a missing internal token, a
+  transport error, a status other than 200, a body that cannot be read, or more than 4
+  seconds for the whole page leaves the names not yet read null, logs
+  `cable_device_names_unavailable` with a class name or fixed reason, and answers every
+  cable as before; a device inventory does not return is null too. No pooled database
+  connection is held during it. `GET /connections/{id}`, the writes, and
+  `GET /connections/internal` carry no names. \
+  Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_endpoint`); `services/cabling/app/services/device_types.py` (`fetch_device_names`, `DEVICE_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/cabling/app/schemas/connection.py` (`ListedConnectionResponse`) \
+  Pinned by: `services/cabling/tests/test_connection_end_names.py` (`test_a_regular_user_reads_the_far_ends_name_and_nothing_else_about_it`, `test_a_far_end_the_caller_may_read_is_marked_visible`, `test_no_request_names_a_device_the_caller_has_no_cable_to`, `test_a_name_goes_with_its_cable`, `test_a_caller_who_loses_the_device_loses_the_name`, `test_an_admin_reads_every_name_with_no_visibility_lookup`, `test_a_device_inventory_does_not_return_is_null_and_a_blank_name_is_kept`, `test_a_failed_name_read_costs_the_name_and_never_the_cable`, `test_no_internal_token_costs_the_name_only`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_forty_cables_cost_one_name_read`, `test_more_ends_than_a_batch_takes_are_named_in_two_and_one_failing_keeps_the_other`, `test_no_database_connection_is_held_during_the_name_read`, `test_the_internal_list_and_the_single_read_carry_no_names`); `tests/integration/test_device_names_for_regular_users.py` (`test_the_cable_list_names_a_switch_only_to_a_user_cabled_to_it_now`)
+- **TOPO-CONN-16.** The device page's Ports table, the Inventory list's expanded row, and
+  a reservation's Inventory tab say what a port is connected to from that list alone,
+  through one helper and one component: `<device>, <port>`, the name a link to the
+  device's page when the caller may read it and plain text when they may not. A null name
+  reads `Unknown device` and one that is empty or only white space `Unnamed device`, in
+  gray, with the id in the words' tooltip only; the cable's port is still shown, and a
+  device the caller may read keeps its link. No part of an id is ever the text. A port
+  with two cables shows both, and a cable between two ports of the device shows on both.
+  Each table sends one connections read per 500 cables of the device and no read for
+  names. \
+  Enforced in: `frontend/src/lib/cableFarEnds.ts` (`cableFarEndsByPort`); `frontend/src/components/devices/CableFarEnds.tsx` (`CableFarEnds`); `frontend/src/lib/nameLabels.ts` (`resolvedDeviceLabel`) \
+  Pinned by: `frontend/src/test/components/cableFarEnds.test.tsx` (`a far end the viewer may read is a link to its page, named (far end on side %s)`, `one the viewer may not see is its name as plain text, with no link (far end on side %s)`, `a name of %j reads %s, with the cable's port, and never the id`, `a readable far end whose name could not be read keeps its link, under the words`, `two cables on one port both show`, `a cable between two ports of the device shows on both`, `forty cables cost one cable read and no name read`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_the_far_end_of_a_cable_by_name_on_the_inventory_list_and_device_page`, `test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **TOPO-CONNINT-1.** `GET /connections/internal` takes the same parameters as the
   user-facing list and answers unfiltered. \
   Enforced in: `services/cabling/app/routes/connections.py` (`list_connections_internal`) \
@@ -461,8 +494,8 @@ status (section 8.15) and ai-orchestrator (`ai-features.md`) call them.
   Enforced in: `services/cabling/app/routes/pathfind.py` (`_VISIBILITY_UNAVAILABLE`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_pathfind_non_admin_fails_closed_when_visibility_unavailable`, `test_batch_non_admin_fails_closed_when_visibility_unavailable`)
 - **TOPO-VIS-1.** One helper decides visibility for the connection list, validate,
-  pathfind, and import: an admin or superadmin gets no filter and causes no inventory
-  call; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
+  pathfind, and import: an admin or superadmin gets no filter and causes no visibility
+  lookup; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
   for their own id with their own JWT (5 s); a transport error or a non-200 is a 503 with
   the route's own wording, and a missing `Authorization` header is a 500. \
   Enforced in: `services/cabling/app/services/visible_devices.py` (`resolve_caller_visibility`, `fetch_visible_device_ids`) \
@@ -3280,6 +3313,7 @@ Calls into this area are in section 7. Cabling publishes no event.
 | Out | inventory | `POST /devices/resolve-by-name` (internal token, 10 s) | import name resolution | Fail closed: 503 for the whole import (TOPO-BULK-9) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call) | device type for the routing pass | Fail closed: 503 `l3_config_unavailable` (TOPO-L3-11) |
 | Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 4 s per call) | latest switch config for the routing pass | A 404 means unconfigured; anything else fails closed with 503 (TOPO-L3-7, TOPO-L3-11) |
+| Out | inventory | `POST /internal/devices/batch` (internal token, 500 ids a call, 4 s in all) | the names of the devices at the ends of the cables `GET /connections` answers | Fail open: the names are null, the cables are answered (TOPO-CONN-15) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call, 500 ids a call) | device types for the sharing chain and for path choice where two pairs meet | Fail closed: 503 (TOPO-SHARE-4, TOPO-PCHOICE-4) |
 | Out | execution | `POST /internal/wiring/unreleased-ports` (internal token, 4 s per call, 40 ports a call) | wiring rows not released on a chain about to be shared (ADR 0019 contract) | Fail closed: 503, nothing changed (TOPO-SHARE-4) |
 | Out | reservations | `GET /internal/by-topology/{topology_id}` (internal token, 5 s) | edit lock on PUT, version restore, and import | Fail open: treated as no reservation (TOPO-EDIT-6) |

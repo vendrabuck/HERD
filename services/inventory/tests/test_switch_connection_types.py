@@ -1,8 +1,7 @@
 """The shared switch set matches inventory's own connection types (issue #2141).
 
 `herd_common.connection_types` names the connection types that are switches for a
-service that reads `connection_type` from inventory's internal batch answer
-(reservations' cable peer names, RES-VIEW-9). The set is defined from inventory's
+service that reads `connection_type` from inventory's internal batch answer. The set is defined from inventory's
 `ConnectionType`, so this test classifies EVERY member by hand: a new member fails here
 until it is placed on one side, and the shared set cannot drift from the enum.
 """
