@@ -45,6 +45,10 @@ from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.driver_loader import DriverPackageError
+from app.services.l2_membership_service import (
+    LANDED_JOIN_PENDING_REMOVAL,
+    PINNED_LANDED_JOIN_ENDING,
+)
 from app.services.nats_consumer import (
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_PACKAGE_UNLOADABLE_PREFIX,
@@ -607,7 +611,7 @@ def _reasons(layer):
     own = _OWN[layer]
     other_layer = {"l1": "l2", "l2": "l3", "l3": "l1"}[layer]
     label = {"l1": "switch", "l2": "L2 switch", "l3": "L3 switch"}[layer]
-    return [
+    reasons = [
         (PACKAGE_PIN, True),
         (f"{WIRING_PACKAGE_UNLOADABLE_PREFIX}BadZipFile", True),
         (f"{WIRING_PACKAGE_UNLOADABLE_PREFIX}OSError", True),
@@ -629,6 +633,12 @@ def _reasons(layer):
         ("", False),
         (None, False),
     ]
+    if layer == "l2":
+        # The reason of a row that owes a landed join's removal (issue #2176): judged by the
+        # pinned reason before it, and alone it is the tick's work.
+        reasons += [(f"{r}{PINNED_LANDED_JOIN_ENDING}", known) for r, known in reasons if r]
+        reasons.append((LANDED_JOIN_PENDING_REMOVAL, False))
+    return reasons
 
 
 _SPACE = [

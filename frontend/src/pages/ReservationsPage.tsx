@@ -68,9 +68,9 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState } from "@/lib/loadState";
+import { rowsOnScreen, type RowsOnScreen } from "@/lib/rowsOnScreen";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { useCheckedFilter } from "@/hooks/useCheckedFilter";
-import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import type {
@@ -203,14 +203,15 @@ function ReservationRow({
   reservation,
   topologyName,
   selected,
-  selectable,
+  rows,
   onToggleSelected,
   onClick,
 }: {
   reservation: Reservation;
   topologyName: TopologyNameText | null;
   selected: boolean;
-  selectable: boolean;
+  /** Makes the checkbox, Cancel, and Release unavailable while the rows do not answer the filters shown. */
+  rows: RowsOnScreen<Reservation>;
   onToggleSelected: () => void;
   onClick: () => void;
 }) {
@@ -225,6 +226,8 @@ function ReservationRow({
   const mayRelease = canReleaseAs(reservation, user);
   const mayCancel = canCancelAs(reservation, user);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  // A change of view closes the confirmation (as on TopologyPage, issue #2252).
+  if (confirmCancelOpen && rows.outdated) setConfirmCancelOpen(false);
   const shortId = reservation.id.slice(0, 8);
   const confirmPurpose = shortPurpose(reservation.purpose);
 
@@ -242,7 +245,7 @@ function ReservationRow({
           checked={selected}
           onChange={onToggleSelected}
           disabled={locked}
-          aria-disabled={!selectable || undefined}
+          {...rows.checkboxProps}
           aria-label={`Select reservation ${shortId}`}
           className="h-4 w-4 rounded border-gray-300"
         />
@@ -310,20 +313,20 @@ function ReservationRow({
           </button>
           {mayCancel && (
             <button
-              {...holdControl(locked, () => setConfirmCancelOpen(true))}
+              {...rows.rowAction(locked, () => setConfirmCancelOpen(true))}
               aria-label={`Cancel reservation ${shortId}`}
-              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${HELD_CONTROL_CLASS}`}
+              className={`text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50 ${rows.rowActionClass}`}
             >
               Cancel
             </button>
           )}
           {mayRelease && (
             <button
-              {...holdControl(locked, () => {
+              {...rows.rowAction(locked, () => {
                 void locks.send(reservation.id, () => release.mutateAsync(reservation.id));
               })}
               aria-label={`Release reservation ${shortId}`}
-              className={`text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 ${HELD_CONTROL_CLASS}`}
+              className={`text-xs text-green-600 hover:text-green-800 px-2 py-1 rounded hover:bg-green-50 ${rows.rowActionClass}`}
             >
               Release
             </button>
@@ -351,6 +354,8 @@ function ReservationRow({
           cancelLabel="Keep reservation"
           destructive
           onConfirm={() => {
+            // A closed dialog's Confirm is still in the page: it sends nothing.
+            if (!confirmCancelOpen) return;
             setConfirmCancelOpen(false);
             void locks.send(reservation.id, () => cancel.mutateAsync(reservation.id));
           }}
@@ -487,7 +492,8 @@ export function ReservationsPage() {
   };
   useEffect(() => {
     // Only typing arms the timer, and only when the text differs from what is
-    // applied, so no stray timer can reset a page change (see InventoryPage).
+    // applied, so no stray timer can reset a page change; while the two differ
+    // a timer always runs (see InventoryPage).
     if (userSearch === null || userSearch === debouncedSearch) return;
     const timer = setTimeout(() => {
       setDebouncedUserSearch(userSearch);
@@ -495,9 +501,9 @@ export function ReservationsPage() {
       persistFilters({ search: userSearch });
     }, 300);
     return () => clearTimeout(timer);
-    // debouncedSearch is excluded on purpose, as in InventoryPage.
+    // persistFilters is excluded: it is a new function at every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userSearch, setSavedFilter]);
+  }, [userSearch, debouncedSearch, setSavedFilter]);
 
   const changeStatus = (value: string) => {
     const next = RESERVATION_STATUSES.find((v) => v === value) ?? "";
@@ -556,11 +562,12 @@ export function ReservationsPage() {
     { enabled: !categoryPending },
   );
   // As on InventoryPage (issue #2226): no row while the saved category waits
-  // for its list, and none selectable while the rows are the previous view's.
+  // for its list, and none selectable, cancelled, or released while the rows do
+  // not answer the filters shown (issue #2252; rowsOnScreen).
   const data = categoryPending ? undefined : reservationsQuery.data;
-  const rowsOutdated = reservationsQuery.isPlaceholderData;
   const { data: deviceNames } = useAllDeviceNames();
   const reservations = data?.items;
+  const rows = rowsOnScreen(reservationsQuery, reservations, { shown: searchInput, applied: debouncedSearch });
   const total = data?.total ?? 0;
   // Issue #2140: the names of this page's topologies, in one read.
   const pageTopologyIds = useMemo(
@@ -575,14 +582,15 @@ export function ReservationsPage() {
   const listLoading =
     reservationsQuery.isLoading ||
     categoryPending ||
-    (rowsOutdated && reservations !== undefined && reservations.length === 0);
+    rows.loadingInstead;
 
   // Multi-select (issue #843). The selection is tagged with the view it was
-  // made in (page, sort, the all-reservations toggle, and every filter with its
-  // period anchor, issue #959) and is dropped under any other view, so it can
+  // made in (page, sort, the all-reservations toggle, the search as typed, and
+  // every filter applied with its period anchor, issue #959) and is dropped
+  // under any other view, the first keystroke of a new search included, so it can
   // never hold a row the user cannot see, even when the view changes from a
   // late-loading preference rather than a click.
-  const viewKey = JSON.stringify([skip, allReservations, sort ?? null, filters]);
+  const viewKey = JSON.stringify([skip, allReservations, sort ?? null, searchInput, filters]);
   const [selection, setSelection] = useState<{ key: string; ids: ReadonlySet<string> }>({
     key: viewKey,
     ids: NO_SELECTION,
@@ -601,27 +609,27 @@ export function ReservationsPage() {
   // the server took is never sent again from the old row.
 
   const selectedIds = selection.key === viewKey ? selection.ids : NO_SELECTION;
-  const selectedRows = (rowsOutdated ? [] : (reservations ?? [])).filter((r) => selectedIds.has(r.id));
+  const selectedRows = rows.actionable.filter((r) => selectedIds.has(r.id));
   const pageCount = reservations?.length ?? 0;
   const allSelected = pageCount > 0 && selectedRows.length === pageCount;
   const setSelectedIds = (ids: ReadonlySet<string>) => setSelection({ key: viewKey, ids });
 
   // Outdated rows ignore their checkboxes (see InventoryPage).
-  const toggleRow = (id: string) => {
-    if (rowsOutdated) return;
-    const next = new Set(selectedIds);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelectedIds(next);
-  };
-  const toggleAll = () => {
-    if (rowsOutdated) return;
-    setSelectedIds(
-      allSelected
-        ? NO_SELECTION
-        : new Set((reservations ?? []).filter((r) => !locks.isLocked(r.id)).map((r) => r.id)),
+  const toggleRow = (id: string) =>
+    rows.whenCurrent(() => {
+      const next = new Set(selectedIds);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setSelectedIds(next);
+    });
+  const toggleAll = () =>
+    rows.whenCurrent(() =>
+      setSelectedIds(
+        allSelected
+          ? NO_SELECTION
+          : new Set((reservations ?? []).filter((r) => !locks.isLocked(r.id)).map((r) => r.id)),
+      ),
     );
-  };
 
   const partitions = {
     cancel: partitionSelection("cancel", selectedRows, user, locks.isLocked),
@@ -787,7 +795,7 @@ export function ReservationsPage() {
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
           <LoadErrorNotice what="reservations" query={reservationsQuery} className="m-4" />
           <div role="status" aria-live="polite">
-            {(listLoading || rowsOutdated) && (
+            {(listLoading || rows.loading) && (
               <p className={listLoading ? "text-sm text-gray-400 text-center py-8" : "sr-only"}>
                 Loading reservations...
               </p>
@@ -819,10 +827,7 @@ export function ReservationsPage() {
             )
           )}
           {reservations && reservations.length > 0 && (
-            <div
-              aria-busy={rowsOutdated}
-              className={`overflow-x-auto ${rowsOutdated ? "opacity-50" : ""}`}
-            >
+            <div {...rows.boxProps}>
             <table className="w-full min-w-[1020px] lg:min-w-0">
               <thead>
                 <tr className="border-b border-gray-200">
@@ -834,7 +839,7 @@ export function ReservationsPage() {
                         if (el) el.indeterminate = selectedRows.length > 0 && !allSelected;
                       }}
                       onChange={toggleAll}
-                      aria-disabled={rowsOutdated || undefined}
+                      {...rows.checkboxProps}
                       aria-label="Select all reservations on this page"
                       className="h-4 w-4 rounded border-gray-300"
                     />
@@ -883,7 +888,7 @@ export function ReservationsPage() {
                     reservation={res}
                     topologyName={topologyNameText(res.topology_id, topologyNames)}
                     selected={selectedIds.has(res.id)}
-                    selectable={!rowsOutdated}
+                    rows={rows}
                     onToggleSelected={() => toggleRow(res.id)}
                     onClick={() => setSelectedReservation(res)}
                   />
