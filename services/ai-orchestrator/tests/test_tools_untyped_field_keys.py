@@ -25,7 +25,6 @@ RESERVATION_ID = uuid.uuid4()
 # Fixed ids no sentinel below can spell: a random id's hex digits can (#1921).
 DEVICE = uuid.UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
 TEMPLATE = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
-ROW_ID = "00000000-0000-4000-8000-000000000000"
 
 SECTIONS = [
     {
@@ -72,7 +71,7 @@ def _dispatcher(
     if template_type is not None:
         template["template_type"] = template_type
     row = {
-        "id": ROW_ID,
+        "id": str(DEVICE),
         "name": "r",
         "template_id": template_id,
         "field_data": STORED if stored is None else stored,
