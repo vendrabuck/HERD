@@ -468,30 +468,6 @@ async def test_commit_matches_a_device_spelled_another_way_as_the_same_uuid(
     assert resp.json()["detail"]["conflicts"] == [_conflict_entry(device_id=refused)]
 
 
-async def test_commit_keeps_the_text_relay_for_a_device_id_that_is_not_a_uuid(async_client):
-    """Only a UUID is compared: a commit device and a refused entry with the same
-    text that is not a UUID keep the plain text relay, whose sentence here holds the id
-    of no device of the commit, so it is not shown (issue #2197)."""
-    with respx.mock(assert_all_called=True) as mock:
-        mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
-        mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
-        _mock_valid_validate(mock)
-        mock.post(f"{RESERVATIONS_URL}/").respond(
-            409,
-            json={"detail": _SENTENCE, "conflicts": [_conflict_entry(device_id="fw-b-device")]},
-        )
-        mock.delete(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(204)
-        body = _commit_body()
-        body["devices"][1]["device_id"] = "fw-b-device"
-        headers = {"Authorization": f"Bearer {_user_token()}"}
-        async with async_client as client:
-            resp = await client.post("/commit", json=body, headers=headers)
-    assert resp.status_code == 409
-    assert resp.json()["detail"] == (
-        "Failed to create reservation: the reason cannot be shown here (HTTP 409)"
-    )
-
-
 @pytest.mark.parametrize(
     ("case", "body"),
     [

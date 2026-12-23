@@ -1,14 +1,19 @@
 """Unit tests for herd_common.reservation_window (issue #1948).
 
 The one implementation of a new reservation's window bounds, which reservations'
-create and ai-orchestrator's generate window check both call: each bound on both
-sides, 0 disabling the ahead bound and the duration cap, and the exact sentences.
+create and ai-orchestrator's window check both call: the UTC instant of a time, each bound
+on both sides, 0 disabling the ahead bound and the duration cap, and the exact sentences.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from herd_common.reservation_window import check_duration, check_start_bounds, start_ahead_text
+from herd_common.reservation_window import (
+    check_duration,
+    check_start_bounds,
+    start_ahead_text,
+    window_instant,
+)
 
 NOW = datetime(2030, 3, 1, 9, 0, tzinfo=UTC)
 US = timedelta(microseconds=1)
@@ -71,3 +76,35 @@ def test_the_duration_cap_passes_at_the_cap_and_refuses_one_microsecond_more():
 
 def test_a_duration_cap_of_zero_bounds_nothing():
     check_duration(NOW, NOW + timedelta(days=100000), max_duration_seconds=0)
+
+
+def test_a_time_is_the_utc_instant_it_names_whatever_its_form():
+    plus_five = timezone(timedelta(hours=5))
+    for value in (NOW, NOW.replace(tzinfo=None), NOW.astimezone(plus_five)):
+        instant = window_instant(value, "start_time")
+        assert (instant, instant.tzinfo) == (NOW, UTC)
+
+
+@pytest.mark.parametrize(
+    ("last", "past"),
+    [
+        (
+            datetime(1, 1, 1, 5, tzinfo=timezone(timedelta(hours=5))),
+            datetime(1, 1, 1, 4, 59, 59, 999999, tzinfo=timezone(timedelta(hours=5))),
+        ),
+        (
+            datetime(9999, 12, 31, 22, 59, 59, 999999, tzinfo=timezone(timedelta(hours=-1))),
+            datetime(9999, 12, 31, 23, tzinfo=timezone(timedelta(hours=-1))),
+        ),
+    ],
+    ids=["year 1", "year 9999"],
+)
+def test_a_time_with_no_utc_equivalent_is_refused_naming_its_field(last, past):
+    window_instant(last, "end_time")
+    with pytest.raises(ValueError) as refused:
+        window_instant(past, "end_time")
+    assert str(refused.value) == (
+        "end_time must fall between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999999Z "
+        "once converted to UTC"
+    )
+    assert refused.value.__cause__ is None

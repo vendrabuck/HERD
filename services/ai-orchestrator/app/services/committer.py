@@ -1,6 +1,7 @@
 """Commits an accepted AI proposal to cabling + reservations.
 
-The flow:
+The request itself is judged first (its window and its configurations), so nothing is
+written for one the booking or the configuration push would refuse for what it says. Then:
   1. Build canvas_data from the proposal (device and network-element nodes,
      plus edges; a device-to-element edge needs a GET to inventory to pick
      the device-side port, issue #632).
@@ -22,7 +23,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -35,6 +36,7 @@ from app.schemas.generate import (
     CommitResponse,
     DeviceConfigResult,
 )
+from app.services.booking_window import booking_window
 from app.services.config_validator import (
     ConfigValidationError,
     validate_device_config,
@@ -989,6 +991,9 @@ async def commit_proposal(
 ) -> CommitResponse:
     """Commit an AI proposal: create topology + reservation, optionally run configs.
 
+    Judges the window as the reservation create will (issue #2223), before the first call
+    to another service. Reservations stays the judge: a start that passes here and is past
+    the grace by the time the booking is made is refused there, and rolled back.
     Validates every device config upfront so the request fails fast with a 422
     before we write to any upstream service. This is the guardrail between
     LLM-proposed kwargs and driver method_kwargs. If topology creation succeeds
@@ -997,6 +1002,11 @@ async def commit_proposal(
     with a dangling empty topology. All upstream calls carry the user's JWT so
     existing RBAC rules apply (device visibility, admin-only config apply, etc.).
     """
+    try:
+        booking_window(req.start_time, req.end_time, datetime.now(timezone.utc))
+    except ValueError as exc:
+        raise CommitError(422, str(exc)) from None
+
     # Validate every device's config up-front so the request fails fast with
     # a clear 422 before we write to cabling or reservations. This is the
     # guardrail between LLM-proposed kwargs and driver method_kwargs.
