@@ -245,7 +245,7 @@ describe("a write held back for later is sent only for the account that made it"
       } else {
         draft.rerender({ canvas: canvas("edited") });
         await changeAccount(way);
-        if (by === "flush") act(() => draft.result.current.flush());
+        if (by === "flush") act(() => void draft.result.current.flush());
         else draft.unmount();
         await tick(30);
       }

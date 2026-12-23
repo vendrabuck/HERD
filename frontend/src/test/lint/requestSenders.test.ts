@@ -55,6 +55,7 @@ const AXIOS_IMPORTERS: readonly string[] = [
   "/src/api/topologies.ts",
   "/src/components/reservations/ReservationInventoryTab.tsx",
   "/src/components/topology-editor/AIDialog.tsx",
+  "/src/hooks/useForkVersionPreview.ts",
   "/src/lib/errors.ts",
   "/src/pages/DevicePage.tsx",
   "/src/pages/TemplateEditorPage.tsx",

@@ -7,7 +7,7 @@ import {
   keepPreviousData,
   type QueryClient,
 } from "@tanstack/react-query";
-import { CanceledError, isAxiosError } from "axios";
+import { isAxiosError } from "axios";
 import toast from "react-hot-toast";
 import type {
   AvailabilityRequest,
@@ -44,7 +44,8 @@ import type { CanvasData } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { OwnerDeviceAnswer } from "@/lib/ownerDeviceAccess";
 import type { ReservationReadMode } from "@/lib/reservationStatus";
-import apiClient, { withClientTimeout } from "./client";
+import { genId } from "@/lib/id";
+import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import {
@@ -598,11 +599,7 @@ export async function fetchAvailability(
             return resp.data.devices;
           }),
         ),
-        new Promise<never>((_, reject) => {
-          const fail = () => reject(new CanceledError());
-          if (bound.aborted) fail();
-          else bound.addEventListener("abort", fail, { once: true });
-        }),
+        rejectOnAbort(bound),
       ]),
     signal,
   );
@@ -834,14 +831,45 @@ async function fetchReservationFork(reservationId: string): Promise<ReservationF
   return resp.data;
 }
 
+// The writes of each reservation's fork this tab has sent, or is about to send, and has
+// no answer to yet. They outlive the editor that made them: a draft flushed on leaving, a
+// Commit or a Restore still under way.
+const forkWritesOut = new Map<string, Set<Promise<unknown>>>();
+
+/** Counts `write` as under way for the fork until it settles; returns it as given. */
+export function trackForkWrite<T>(reservationId: string, write: Promise<T>): Promise<T> {
+  const out = forkWritesOut.get(reservationId) ?? new Set();
+  forkWritesOut.set(reservationId, out.add(write));
+  const settled = () => {
+    out.delete(write);
+  };
+  write.then(settled, settled);
+  return write;
+}
+
+/**
+ * Forget every write under way: the signed-in account changed (`resetOnSignOut`), so
+ * the answers that would settle them are dropped (IAM-UI-2).
+ */
+export function releaseForkWrites(): void {
+  forkWritesOut.clear();
+}
+
+/** Settles, and never rejects, once every write under way at the call has settled. */
+function forkWritesSettled(reservationId: string): Promise<unknown> {
+  return Promise.allSettled(forkWritesOut.get(reservationId) ?? []);
+}
+
 // Loose-draft store: no version, no reconcile. Used by the debounced autosave.
 export async function putForkCanvas(
   reservationId: string,
   canvasData: CanvasData,
 ): Promise<ForkCanvasDraftResult> {
-  const resp = await apiClient.put<ForkCanvasDraftResult>(
-    `/reservations/${reservationId}/fork/canvas`,
-    { canvas_data: canvasData },
+  const resp = await trackForkWrite(
+    reservationId,
+    apiClient.put<ForkCanvasDraftResult>(`/reservations/${reservationId}/fork/canvas`, {
+      canvas_data: canvasData,
+    }),
   );
   return resp.data;
 }
@@ -890,6 +918,35 @@ export function useReservationFork(
   return query;
 }
 
+/**
+ * The fork as the live editor opens it: read by this mount of the page, and never a copy
+ * from before it (TOPO-UIFORK-16). A draft PUT and a Commit name no revision, so an edit
+ * of an older copy would be stored over the draft with no refusal.
+ *
+ * The query is this mount's own, so neither a cached answer nor a read that an earlier
+ * visit left under way can stand in for it. The first read waits for that visit's writes,
+ * for at most `FORK_RESTORE_TIMEOUT_MS`, and fails when they have not settled by then: it
+ * could answer with the draft from before them. The key sits under `forkKey`, so what
+ * makes the fork stale reaches it.
+ */
+export function useReservationForkToEdit(reservationId: string | null) {
+  const [mount] = useState(genId);
+  const [earlierWrites] = useState(() => forkWritesSettled(reservationId ?? ""));
+  return useQuery({
+    queryKey: [...forkKey(reservationId ?? ""), "editor", mount],
+    queryFn: async () => {
+      await forTheAccountSignedIn(() =>
+        withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+          Promise.race([earlierWrites, rejectOnAbort(bound)]),
+        ),
+      );
+      return fetchReservationFork(reservationId!);
+    },
+    enabled: !!reservationId,
+    gcTime: 0,
+  });
+}
+
 export function useSaveReservationFork() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -931,12 +988,28 @@ export async function fetchForkVersion(
   return resp.data;
 }
 
+/**
+ * The client-side limit on each of a fork restore's two waits: what it waits for
+ * before it is sent (`useForkVersionPreview`), and its own answer. The editor is
+ * read-only meanwhile, so neither may go on without end (TOPO-UIFORK-6).
+ */
+export const FORK_RESTORE_TIMEOUT_MS = 15000;
+
+// A restore with no answer within the bound fails as one that got no answer. The
+// request is aborted then, so one still waiting on a token refresh is never sent.
 export async function restoreForkVersion(
   reservationId: string,
   versionId: string,
 ): Promise<ForkVersionRestoreResult> {
-  const resp = await apiClient.post<ForkVersionRestoreResult>(
-    `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
+  const resp = await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+    Promise.race([
+      apiClient.post<ForkVersionRestoreResult>(
+        `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
+        undefined,
+        { signal: bound },
+      ),
+      rejectOnAbort(bound),
+    ]),
   );
   return resp.data;
 }
@@ -962,6 +1035,9 @@ export function useRestoreForkVersion(reservationId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (versionId: string) => restoreForkVersion(reservationId, versionId),
+    // Never paused for the network: a paused restore would hold the editor past the
+    // bound and go out later, unasked. The caller sends none while offline.
+    networkMode: "always",
     onSuccess: () => {
       // The fork's draft canvas_data AND draft_restored_from_id changed
       // server-side (no new version yet: that lands on the next Save); refresh

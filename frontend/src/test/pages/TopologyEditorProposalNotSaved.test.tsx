@@ -713,9 +713,7 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     await waitFor(() => expect(store().nodes.filter((n) => n.data.isProposal)).toHaveLength(3));
   });
 
-  // Between a Restore's answer and the inventory batch the previewed version is still on
-  // screen, and Commit is offered (what it stores then is an older question).
-  it("a Commit after a Restore from a preview, before inventory answers, stores no preview mark", async () => {
+  it("a Commit after a Restore from a preview stores no preview mark", async () => {
     const sent = serve();
     server.use(
       http.post(`/api/reservations/${RES_ID}/fork/versions/v-1/restore`, () =>
@@ -726,7 +724,6 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     fireEvent.click(screen.getByRole("button", { name: "History" }));
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     await waitFor(() => expect(store().nodes[0]?.data).toMatchObject({ isPreview: true }));
-    inventoryAnswer.current = new Promise(() => {});
     fireEvent.click(screen.getByRole("button", { name: "Restore" }));
     const dialog = screen.getByText("Restore v1?").closest("dialog") as HTMLElement;
     fireEvent.click(within(dialog).getByText("Restore", { selector: "button" }));
@@ -885,7 +882,8 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     const dialog = (await screen.findByText("Topology changed")).closest("dialog") as HTMLElement;
     fireEvent.click(within(dialog).getByText("Overwrite", { selector: "button" }));
     await waitFor(() => expect(sent.topologySaves).toHaveLength(1));
-    expect(idsOf(sent.topologySaves[0])).toEqual(["n-v1"]);
+    // The person's canvas, not the version (issue #2241).
+    expect(idsOf(sent.topologySaves[0])).toEqual(["n-own"]);
     expect(previewMarks(sent.topologySaves[0])).toEqual([]);
   });
 

@@ -1,6 +1,6 @@
-import axios, { type AxiosError, type InternalAxiosRequestConfig } from "axios";
+import axios, { CanceledError, type AxiosError, type InternalAxiosRequestConfig } from "axios";
 import { readStoredTokens, useAuthStore, type StoredTokens } from "@/stores/authStore";
-import { dropped, isSignedInAs, sameAccount } from "@/lib/signedInAccount";
+import { dropped, forTheAccountSignedIn, isSignedInAs, sameAccount } from "@/lib/signedInAccount";
 import { rejectUnreadableAnswer } from "./answerGuard";
 import { sendBodiesAsBuilt } from "./sendAsBuilt";
 
@@ -117,6 +117,24 @@ export async function withClientTimeout<T>(
     clearTimeout(timer);
     outer?.removeEventListener("abort", forward);
   }
+}
+
+/**
+ * A promise that rejects, with the CanceledError an aborted axios request rejects
+ * with, once `signal` fires. Raced with work under `withClientTimeout` that the
+ * signal does not reach (a wait on the token refresh after a 401, a wait on
+ * requests sent earlier), so that wait ends at the bound too. The bound passes
+ * its failure on only while the account signed in at the call still is (IAM-UI-19).
+ */
+export function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return forTheAccountSignedIn(
+    () =>
+      new Promise<never>((_, reject) => {
+        const fail = () => reject(new CanceledError());
+        if (signal.aborted) fail();
+        else signal.addEventListener("abort", fail, { once: true });
+      }),
+  );
 }
 
 function webLocks(): LockManager | null {

@@ -34,7 +34,15 @@ export interface ForkAutosaveController {
   // cleanup only CANCELS a pending PUT when `enabled` flips false, it never
   // sends one, so an edit made just before entering a history view would
   // otherwise sit unsaved until the next real edit re-arms the timer.
-  flush: () => void;
+  // Settles once every draft PUT this hook sent has been answered, taken or
+  // not, and never rejects: a restore waits for it, so no draft can reach the
+  // server after the restore and replace what it restored (issue #2241).
+  flush: () => Promise<void>;
+  // The stored draft was replaced by something other than this canvas (a
+  // restore, issue #2241): nothing of the canvas held so far is owed to the
+  // server any more, and the canvas shown when autosave is next enabled is the
+  // baseline.
+  forgetBaseline: () => void;
 }
 
 // What the editor writes onto a line by itself after every load, never from a
@@ -84,6 +92,11 @@ function canvasSignature(canvas: CanvasData): string {
  * after the last edit, and flushes any unsaved draft on unmount (navigate-away).
  * The freshly loaded canvas is seeded as the baseline the first time autosave is
  * enabled, so loading a fork never counts as an edit.
+ *
+ * `canvas` is the person's own draft, never a version or diff a history view has put
+ * on screen (TOPO-UIFORK-14): the page passes the draft kept for Exit meanwhile.
+ * While `enabled` is false nothing is sent, on leaving included, and the baseline is
+ * kept, so an edit whose PUT failed is still owed once autosave is enabled again.
  *
  * A draft is an edit of the account signed in when the editor opened, and is
  * sent only while that account is signed in (IAM-UI-19): one still unsent when
@@ -144,11 +157,12 @@ export function useForkAutosave(params: {
   // Sends one draft PUT and settles it: the baseline and status on success,
   // the validation callback under the rules above. Shared by the debounce and
   // flush(); the unmount flush stays fire-and-forget.
+  const inFlightRef = useRef(new Set<Promise<void>>());
   const putDraft = useCallback((target: { id: string; signature: string; canvas: CanvasData }) => {
     if (!isSignedInAs(editedAs)) return;
     const seq = ++putSeqRef.current;
     setStatus("saving");
-    putForkCanvas(target.id, target.canvas)
+    const settled: Promise<void> = putForkCanvas(target.id, target.canvas)
       .then((result) => {
         lastSavedRef.current = target.signature;
         setStatus("saved");
@@ -168,20 +182,21 @@ export function useForkAutosave(params: {
             ? { signature: target.signature, text: errorDetail(err, DRAFT_REFUSED_FALLBACK) }
             : null,
         );
+      })
+      .finally(() => {
+        inFlightRef.current.delete(settled);
       });
+    inFlightRef.current.add(settled);
   }, [editedAs]);
 
-  // Seed the baseline when autosave becomes enabled, and clear it when disabled
-  // (read-only, or leaving live-edit) so a later re-enable re-seeds cleanly.
+  // Seed the baseline when autosave is enabled and holds none: the first time, and
+  // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
   const enabledRef = useRef(false);
   useEffect(() => {
-    if (enabled && !enabledRef.current) {
-      enabledRef.current = true;
+    enabledRef.current = enabled;
+    if (enabled && lastSavedRef.current === null) {
       lastSavedRef.current = signature;
       setStatus("idle");
-    } else if (!enabled && enabledRef.current) {
-      enabledRef.current = false;
-      lastSavedRef.current = null;
     }
   }, [enabled, signature]);
 
@@ -221,7 +236,7 @@ export function useForkAutosave(params: {
     return () => {
       if (!isSignedInAs(editedAs)) return;
       const target = latestRef.current;
-      if (!target.id) return;
+      if (!target.id || !enabledRef.current) return;
       if (lastSavedRef.current === null) return;
       if (target.signature === lastSavedRef.current) return;
       void putForkCanvas(target.id, target.canvas).catch(() => undefined);
@@ -230,6 +245,7 @@ export function useForkAutosave(params: {
   }, [editedAs]);
 
   const markClean = () => {
+    if (!enabledRef.current) return;
     lastSavedRef.current = latestRef.current.signature;
     setStatus("saved");
   };
@@ -240,14 +256,22 @@ export function useForkAutosave(params: {
       timeoutRef.current = null;
     }
     const target = latestRef.current;
-    if (!target.id) return;
-    if (lastSavedRef.current === null) return; // baseline not seeded; nothing to flush
-    if (target.signature === lastSavedRef.current) return; // no unsaved change
-
-    putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
+    if (
+      target.id &&
+      enabledRef.current &&
+      lastSavedRef.current !== null && // no baseline seeded: nothing to flush
+      target.signature !== lastSavedRef.current
+    ) {
+      putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
+    }
+    return Promise.all(inFlightRef.current).then(() => undefined);
   }, [putDraft]);
+
+  const forgetBaseline = useCallback(() => {
+    lastSavedRef.current = null;
+  }, []);
 
   const refusal = refused !== null && refused.signature === signature ? refused.text : null;
 
-  return { status, refusal, markClean, flush };
+  return { status, refusal, markClean, flush, forgetBaseline };
 }

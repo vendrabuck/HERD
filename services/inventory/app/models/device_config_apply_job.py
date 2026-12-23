@@ -48,3 +48,13 @@ class DeviceConfigApplyJob(Base):
     # late is not re-queued while its claimer is still firing it. Null for a job
     # never claimed, and for one claimed before this column existed.
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Set while a check the scheduler makes before firing could not be answered (issue
+    # #2254): the claim time of the first such try, from which the bound is measured
+    # (APPLY_JOB_CHECK_RETRY_SECONDS), and of the latest, by which waiting jobs take
+    # turns. Null for a job whose checks were always answered; kept once it finished.
+    check_unanswered_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    check_unanswered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
