@@ -1307,7 +1307,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   warning `ai_commit_config_push_answer_unreadable` logs the device id, the status, and the
   reason code. The commit answers 200 with the reservation's id all the same (issue #2220). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_push_result`, `PUSH_ANSWER_UNREADABLE_TEXT`) \
-  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_handles_non_json_success_body`, `test_apply_configs_non_success_status_marks_failed`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_push_answer_it_cannot_read_is_reported_as_not_confirmed`); `services/ai-orchestrator/tests/test_commit_refusal_text.py` (`test_the_error_of_a_failed_run_is_shown_by_the_same_rule`)
+  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_handles_non_json_success_body`, `test_apply_configs_non_success_status_marks_failed`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_push_answer_it_cannot_read_is_reported_as_not_confirmed`, `test_a_push_answer_with_a_status_and_no_run_id_is_its_outcome`); `services/ai-orchestrator/tests/test_commit_refusal_text.py` (`test_the_error_of_a_failed_run_is_shown_by_the_same_rule`)
 - **AI-COMMIT-18.** Commit makes no model call and is not gated on provider configuration
   or the token quota. \
   Enforced in: `services/ai-orchestrator/app/routes/commit.py` (`commit`) \

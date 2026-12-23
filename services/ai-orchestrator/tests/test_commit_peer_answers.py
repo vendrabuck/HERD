@@ -278,6 +278,13 @@ async def test_a_push_answer_it_cannot_read_is_reported_as_not_confirmed(caplog,
     }
 
 
+@pytest.mark.parametrize("run", [{"status": "SUCCESS"}, {"status": "SUCCESS", "id": None}])
+async def test_a_push_answer_with_a_status_and_no_run_id_is_its_outcome(run):
+    resp, called = await commit({"push": (200, run)})
+    pushed = _the_booking_stands(resp, called)
+    assert (pushed["status"], pushed["run_id"], pushed["error"]) == ("success", None, None)
+
+
 @pytest.mark.parametrize("case", sorted(AN_OBJECT_IS_NEEDED))
 @pytest.mark.parametrize("status", [404, 409, 500])
 async def test_a_refused_push_it_cannot_read_is_a_failed_result(caplog, status, case):
