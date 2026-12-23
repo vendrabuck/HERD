@@ -41,6 +41,9 @@ export const UNKNOWN_RESERVATION_LABEL = "Unknown reservation";
 /** A reservation with neither a purpose nor an owner's name. */
 export const UNNAMED_RESERVATION_LABEL = "Unnamed reservation";
 
+/** A reservation's owner whose name is blank, where a sentence starts with them. */
+export const NAMELESS_OWNER_LABEL = "The owner";
+
 /** The text that stands for a thing, and whether it is the thing's name. */
 export type NameLabel = DeviceLabel;
 
@@ -131,6 +134,19 @@ export function userLabel(id: string, users: Users): NameLabel {
     missing: UNKNOWN_USER_LABEL,
     failed: UNKNOWN_USER_LABEL,
   });
+}
+
+/**
+ * A reservation's owner inside a sentence, from the name the reservation holds
+ * (issue #2169): the name, or the fixed words, in lower case unless the
+ * sentence starts with them. The sentence places it (a `<bdi>` in JSX,
+ * `isolated` in a string), not `NameOrWords`, whose tooltip carries an id.
+ */
+export function ownerLabel(ownerName: string | null | undefined, startsSentence: boolean): NameLabel {
+  const name = usableName(ownerName);
+  if (name !== undefined) return { text: name, named: true };
+  const words = startsSentence ? NAMELESS_OWNER_LABEL : NAMELESS_OWNER_LABEL.toLowerCase();
+  return { text: words, named: false };
 }
 
 /** The account an API token acts as. */

@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
@@ -26,8 +26,10 @@ beforeAll(() => {
 });
 
 import { server } from "../mocks/server";
+import { flushPending } from "../flushPending";
 import { tabTo } from "../rowNavigationHarness";
 import { EditDevicesModal } from "@/components/reservations/EditDevicesModal";
+import { useAuthStore } from "@/stores/authStore";
 import type { Reservation } from "@/types/reservation.types";
 
 const RESERVATION: Reservation = {
@@ -99,11 +101,14 @@ function renderModal(
     onClose: () => void;
     onUpdated: () => void;
     reservation: Reservation;
+    client: QueryClient;
   }> = {},
 ) {
-  const client = createQueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  const client =
+    overrides.client ??
+    createQueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
   const onClose = overrides.onClose ?? vi.fn();
   const onUpdated = overrides.onUpdated ?? vi.fn();
   const utils = render(
@@ -1323,5 +1328,258 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     expect(await screen.findByRole("button", { name: "Add switch-delta" })).toBeInTheDocument();
     expect(bodies.at(-1)!.start_time).toBe(start);
     expect(screen.queryByText("Busy")).not.toBeInTheDocument();
+  });
+});
+
+// Issue #2169: an admin adds to another user's reservation only devices its
+// owner can see (RES-PATCH-7). A candidate outside the server's answer is a
+// marked row; without an answer nothing is marked, and one line says when the
+// read failed.
+describe("EditDevicesModal marks what the reservation's owner cannot see (issue #2169)", () => {
+  const ACCESS = `/api/reservations/${RESERVATION.id}/owner-device-access`;
+  const UNCHECKED = "Could not check which devices alice can see. The save checks it.";
+  const CANDIDATES = [
+    makeDevice("d-3", "switch-gamma", "Cisco 9300"),
+    makeDevice("d-4", "switch-delta", "Cisco 9300"),
+    makeDevice("d-5", "switch-eps", "Cisco 9300"),
+  ];
+  const FUTURE: Reservation = {
+    ...RESERVATION,
+    status: "PENDING",
+    start_time: "2099-01-01T00:00:00Z",
+    end_time: "2099-01-08T00:00:00Z",
+  };
+
+  function signIn(id: string, role: string) {
+    useAuthStore.setState({ user: { id, role, username: id, email: `${id}@example.com` } as never });
+  }
+
+  /** The candidates, a server total past the page, every device free, and the access answer. */
+  function setup(access: () => Response | Promise<Response>, items = CANDIDATES) {
+    const asked = vi.fn();
+    server.use(
+      http.get("/api/inventory/devices", ({ request }) =>
+        new URL(request.url).searchParams.get("limit") === "500"
+          ? HttpResponse.json({ items: NAME_MAP, total: NAME_MAP.length, skip: 0, limit: 500 })
+          : HttpResponse.json({ items, total: 60, skip: 0, limit: 50 }),
+      ),
+      http.get(ACCESS, () => {
+        asked();
+        return access();
+      }),
+    );
+    return asked;
+  }
+  const judged = (...ids: string[]) => () => HttpResponse.json({ judged: true, device_ids: ids });
+  const addNames = () =>
+    screen.getAllByRole("button", { name: /^Add / }).map((b) => b.getAttribute("aria-label"));
+  const notice = () => screen.queryByTestId("owner-access-notice");
+  const row = (device: string, reason = "alice cannot see this device") =>
+    screen.findByRole("button", { name: `${device}: ${reason}` });
+
+  beforeEach(() => signIn("admin-1", "admin"));
+  afterEach(() => useAuthStore.setState({ user: null }));
+
+  it.each(["admin", "superadmin"])("for an %s, marks exactly the candidates outside the answer", async (role) => {
+    signIn("admin-1", role);
+    setup(judged("d-3", "d-5"));
+    renderModal();
+    const marked = await row("switch-delta");
+    expect(marked.tagName).not.toBe("BUTTON");
+    expect(marked).toHaveAttribute("aria-disabled", "true");
+    expect(marked).toHaveAttribute("tabindex", "-1");
+    expect(marked).toHaveAccessibleDescription("Cisco 9300");
+    expect(marked).toHaveTextContent("alice cannot see this device");
+    expect(addNames()).toEqual(["Add switch-gamma", "Add switch-eps"]);
+    expect(notice()).toBeNull();
+    // Clicking the row adds nothing.
+    fireEvent.click(within(marked).getByText("switch-delta"));
+    expect(screen.getByText("Selected Devices (2)")).toBeInTheDocument();
+  });
+
+  it("leaves the count of further matches as the server gave it", async () => {
+    setup(judged());
+    renderModal();
+    await row("switch-gamma");
+    expect(screen.queryByRole("button", { name: /^Add / })).toBeNull();
+    expect(screen.getByText(/^Matching devices not listed: 57\./)).toBeInTheDocument();
+    expect(screen.queryByText("No available devices found")).toBeNull();
+  });
+
+  it("never marks a device already on the reservation, taken off the list and offered again", async () => {
+    setup(judged("d-3"), [makeDevice("d-1", "router-alpha", "tpl"), ...CANDIDATES]);
+    renderModal();
+    await row("switch-delta");
+    expect(screen.queryByText(/router-alpha: /)).toBeNull();
+    fireEvent.click(
+      within((await screen.findByText("router-alpha")).closest("div.flex") as HTMLElement).getByRole(
+        "button",
+        { name: "Remove" },
+      ),
+    );
+    expect(addNames()).toEqual(["Add router-alpha", "Add switch-gamma"]);
+  });
+
+  it("marks nothing and says nothing when nothing is judged (an admin owner)", async () => {
+    const asked = setup(() => HttpResponse.json({ judged: false }));
+    renderModal();
+    await screen.findByText("switch-delta");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
+    // Nothing shows before the answer either: wait until it was taken in.
+    await flushPending();
+    expect(notice()).toBeNull();
+    expect(addNames()).toHaveLength(3);
+  });
+
+  it.each([
+    ["the owner", "user-1", "user"],
+    ["an admin on their own reservation", "user-1", "admin"],
+  ])("asks nothing for %s", async (_, id, role) => {
+    signIn(id, role);
+    const asked = setup(judged());
+    renderModal();
+    await screen.findByText("switch-delta");
+    expect(addNames()).toHaveLength(3);
+    expect(notice()).toBeNull();
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  it("while the answer loads, marks nothing and says nothing; then marks", async () => {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const asked = setup(async () => {
+      await held;
+      return judged("d-3")();
+    });
+    renderModal();
+    await screen.findByText("switch-delta");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
+    expect(notice()).toBeNull();
+    expect(addNames()).toHaveLength(3);
+    // Added before the answer came: said in the selected list, and Save stays
+    // enabled, since the server judges the save.
+    fireEvent.click(screen.getByRole("button", { name: "Add switch-delta" }));
+    release();
+    await row("switch-eps");
+    expect(notice()).toBeNull();
+    expect(addNames()).toEqual(["Add switch-gamma"]);
+    expect(screen.getAllByText(/cannot see this device$/)).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Save Changes" })).toBeEnabled();
+  });
+
+  it.each([
+    ["a 503", () => HttpResponse.json({ detail: "Could not verify" }, { status: 503 })],
+    ["a 404", () => HttpResponse.json({ detail: "Reservation not found" }, { status: 404 })],
+    ["no answer", () => HttpResponse.error()],
+    ["a body with no ids", () => HttpResponse.json({ judged: true })],
+    ["ids that are not text", () => HttpResponse.json({ judged: true, device_ids: ["d-3", 4] })],
+    ["a judged that is not a boolean", () => HttpResponse.json({ judged: "no", device_ids: [] })],
+    ["an empty body", () => HttpResponse.json(null)],
+  ])("after %s, marks nothing and shows the line", async (_, access) => {
+    setup(access);
+    renderModal();
+    await screen.findByText("switch-delta");
+    await waitFor(() => expect(notice()).toHaveAttribute("role", "status"));
+    expect(notice()?.textContent).toBe(UNCHECKED);
+    expect(addNames()).toHaveLength(3);
+  });
+
+  it("drops its marks when a later read of the answer fails", async () => {
+    let fails = false;
+    setup(() => (fails ? HttpResponse.json({}, { status: 503 }) : judged("d-3")()));
+    const { client } = renderModal();
+    await row("switch-delta");
+    fails = true;
+    await act(() => client.invalidateQueries({ queryKey: ["reservations"] }));
+    await waitFor(() => expect(notice()?.textContent).toBe(UNCHECKED));
+    expect(addNames()).toHaveLength(3);
+  });
+
+  // The app's client keeps an answer fresh for 30 s (`src/queryClient.ts`), so
+  // these two hold only through the read's own staleTime and gcTime.
+  const appLikeClient = () =>
+    createQueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+
+  it("does not keep the answer once the dialog closes: reopened, it asks again and marks nothing until told", async () => {
+    let reopened = false;
+    const asked = setup(() => (reopened ? new Promise<Response>(() => {}) : judged("d-3")()));
+    const client = appLikeClient();
+    const first = renderModal({ client });
+    await row("switch-delta");
+    // The detail dialog unmounts Edit Resources when it closes.
+    first.unmount();
+    await flushPending(0);
+    reopened = true;
+    renderModal({ client });
+    await screen.findByText("switch-delta");
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
+    expect(addNames()).toHaveLength(3);
+  });
+
+  it("asks again when the window regains focus, and marks by the new answer", async () => {
+    let granted = false;
+    setup(() => (granted ? judged("d-3", "d-4")() : judged("d-3")()));
+    renderModal({ client: appLikeClient() });
+    await row("switch-delta");
+    expect(addNames()).toEqual(["Add switch-gamma"]);
+    granted = true;
+    try {
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await waitFor(() => expect(addNames()).toEqual(["Add switch-gamma", "Add switch-delta"]));
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it("uses the fixed words when the owner's name is blank, and never part of an id", async () => {
+    setup(judged("d-3"));
+    renderModal({ reservation: { ...RESERVATION, owner_name: "  " } });
+    const marked = await row("switch-delta", "The owner cannot see this device");
+    expect(marked).toHaveTextContent("The owner cannot see this device");
+    expect(marked.outerHTML).not.toContain("user-1");
+  });
+
+  it("writes the fixed words in the line too", async () => {
+    setup(() => HttpResponse.json({}, { status: 503 }));
+    renderModal({ reservation: { ...RESERVATION, owner_name: "" } });
+    await waitFor(() =>
+      expect(notice()?.textContent).toBe(
+        "Could not check which devices the owner can see. The save checks it.",
+      ),
+    );
+  });
+
+  it("gives the owner's reason, not the busy one, for a device that is both", async () => {
+    setup(judged("d-3"));
+    server.use(
+      http.post("/api/reservations/availability", async ({ request }) => {
+        const body = (await request.json()) as {
+          device_ids: string[];
+          start_time: string;
+          end_time: string;
+        };
+        return HttpResponse.json({
+          start_time: body.start_time,
+          end_time: body.end_time,
+          devices: body.device_ids.map((id) => ({
+            device_id: id,
+            exclusive: true,
+            free: false,
+            free_at: null,
+            free_at_is_lower_bound: false,
+            busy: [{ start_time: body.start_time, end_time: body.end_time }],
+          })),
+        });
+      }),
+    );
+    renderModal({ reservation: FUTURE });
+    // switch-gamma, which the owner sees, is busy; the other two are not theirs.
+    expect(await row("switch-gamma", "busy in this window")).toHaveTextContent("Busy");
+    expect(await row("switch-delta")).not.toHaveTextContent("Busy");
   });
 });
