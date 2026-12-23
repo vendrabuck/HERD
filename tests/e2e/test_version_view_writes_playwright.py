@@ -222,12 +222,19 @@ def test_a_restore_offers_no_commit_until_its_canvas_is_loaded(pw_page, lab, cle
     topology_id = cleanup.topology(
         lab.name("topo"), {"nodes": [device_node("n-draft", lab.a, 0, 0)], "edges": []}
     )
-    rid = cleanup.reservation([lab.a.id], topology_id, lab.name("res"))
+    # The version holds two devices and every other canvas here one, so the inventory read
+    # of the version's canvas is told apart from any other by its body.
+    old_canvas = {
+        "nodes": [device_node("n-old", lab.a, 300, 300), device_node("n-old-b", lab.b, 600, 300)],
+        "edges": [],
+    }
+    booked = {lab.a.id, lab.b.id}
+    rid = cleanup.reservation(sorted(booked), topology_id, lab.name("res"))
     assert lab.wait_active(rid) == "ACTIVE"
     committed = lab.api.call(
         "POST",
         f"/reservations/{rid}/fork/save",
-        json={"canvas_data": {"nodes": [device_node("n-old", lab.a, 300, 300)], "edges": []}},
+        json={"canvas_data": old_canvas},
     ).json()
     old_version = committed["version_number"]
     lab.api.call(
@@ -252,12 +259,25 @@ def test_a_restore_offers_no_commit_until_its_canvas_is_loaded(pw_page, lab, cle
     row.get_by_role("button", name="Preview", exact=True).click()
     expect(page.locator('[data-id="n-old"]')).to_be_visible(timeout=WAIT_MS)
 
+    def reads_the_version(request) -> bool:
+        return (
+            BATCH_ROUTE.match(request.url) is not None
+            and set(request.post_data_json["device_ids"]) == booked
+        )
+
     held: list = []
-    # A lambda, not `held.append`: Playwright sets an attribute on the handler.
-    page.route(BATCH_ROUTE, lambda route: held.append(route))
+
+    def hold_the_version_read(route) -> None:
+        if reads_the_version(route.request):
+            held.append(route)
+        else:
+            route.continue_()
+
+    # The preview's own read of the version has answered: its canvas is on screen.
+    page.route(BATCH_ROUTE, hold_the_version_read)
     try:
         row.get_by_role("button", name="Restore", exact=True).click()
-        with page.expect_request(BATCH_ROUTE, timeout=WAIT_MS):
+        with page.expect_request(reads_the_version, timeout=WAIT_MS):
             page.locator("dialog[open]").get_by_role("button", name="Restore", exact=True).click()
         # The restore is stored, and its canvas is still loading.
         expect(commit).to_have_count(0)
@@ -275,9 +295,9 @@ def test_a_restore_offers_no_commit_until_its_canvas_is_loaded(pw_page, lab, cle
     ) as saved:
         commit.click()
     assert saved.value.status == 200, saved.value.text()
-    assert _node_ids(saved.value.request.post_data_json["canvas_data"]) == ["n-old"]
+    assert _node_ids(saved.value.request.post_data_json["canvas_data"]) == ["n-old", "n-old-b"]
     # The button reads its own label again once the whole commit has ended.
     expect(commit).to_be_enabled(timeout=WAIT_MS)
     stored = lab.api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"]
-    assert _node_ids(stored) == ["n-old"], stored
-    assert lab.api.call("GET", f"/reservations/{rid}").json()["device_ids"] == [lab.a.id]
+    assert _node_ids(stored) == ["n-old", "n-old-b"], stored
+    assert set(lab.api.call("GET", f"/reservations/{rid}").json()["device_ids"]) == booked
