@@ -3424,6 +3424,8 @@ async def _resolve_add_allocations(
     add_switch_ports: set[tuple[str, str]],
     get_db_session,
     resolver=None,
+    *,
+    refused: dict[str, str] | None = None,
 ) -> dict[str, tuple[uuid.UUID, int]]:
     """Resolve (vlan_assignment_id, vlan_id) per switch for the components gaining a member.
 
@@ -3443,8 +3445,18 @@ async def _resolve_add_allocations(
     Fail closed (issue #1003): a fabric lookup that cannot be answered raises
     TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows
     FAILED, and answers 503 on the manual retry. Nothing is allocated.
+
+    A component that is assigned no number (vlan_service.ALLOCATION_REFUSALS) raises too
+    when `refused` is None, the reconcile: its event is dead-lettered (WIRE-VLAN-3) or
+    redelivered. The retry passes a dict (issue #2190): each switch of such a component
+    is added to it with the refusal's fixed row reason and is absent from the answer, and
+    the reservation's other components are still resolved.
     """
-    from app.services.vlan_service import FabricResolver, find_or_assign_allocation
+    from app.services.vlan_service import (
+        ALLOCATION_REFUSALS,
+        FabricResolver,
+        find_or_assign_allocation,
+    )
 
     resolver = resolver if resolver is not None else FabricResolver()
     switch_ids = sorted({sid for sid, _port in add_switch_ports})
@@ -3459,11 +3471,16 @@ async def _resolve_add_allocations(
     fabric_alloc: dict[uuid.UUID, tuple[uuid.UUID, int]] = {}
     async with get_db_session() as db:
         for fid, sids in fabric_switches.items():
-            fabric_alloc[fid] = await find_or_assign_allocation(
-                db, reservation_id, fid, sids, resolver
-            )
+            try:
+                fabric_alloc[fid] = await find_or_assign_allocation(
+                    db, reservation_id, fid, sids, resolver
+                )
+            except ALLOCATION_REFUSALS as exc:
+                if refused is None:
+                    raise
+                refused.update(dict.fromkeys(sids, exc.row_reason))
 
-    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items()}
+    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items() if fid in fabric_alloc}
 
 
 async def _vlan_ids_for(
