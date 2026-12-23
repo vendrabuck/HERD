@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
 import apiClient, { freshAccessToken } from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
 import { detailText } from "@/lib/errors";
 import type {
   AICommitRequest,
@@ -58,9 +59,12 @@ export function useAICommit() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: commitProposal,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["topologies"] });
-      queryClient.invalidateQueries({ queryKey: ["reservations"] });
+    // After a failure too (issue #2220): a commit that ends in an error may have
+    // booked a reservation or left a topology, and its message sends the person to
+    // the Reservations page.
+    onSettled: () => {
+      readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });
 }

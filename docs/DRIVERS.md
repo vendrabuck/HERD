@@ -1708,12 +1708,18 @@ What a published schema may be (CFG-SCHEMA-16). A schema past any of these bound
 not stored when your driver is loaded (one WARNING naming the driver and the bound),
 the package validation report leaves it out of its schema section with the bound's
 text as the error, and a schema past one is never used to judge a config: the
-registry judges instead.
+registry judges instead. A load reads the schema of an archive once: a refusal is kept
+with the cached driver for as long as its SHA256 stays the same, across restarts and,
+unless a release says otherwise, HERD upgrades. When a later HERD release accepts a
+schema this one refused, replace the driver's file with an archive whose SHA256 differs
+(`PUT /api/inventory/drivers/{id}/file`; the same files packed again are enough if the
+SHA256 changed, the same archive sent again is not), and the driver's next load reads
+its schema again.
 
 | Bound | Limit |
 |---|---|
 | JSON text, as `json.dumps` writes it | at most 65,536 bytes |
-| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true` or `false` written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`), and every list written as a member of one of those six (a list of property names under `dependencies`, for example) | at most 200 |
+| JSON objects, anywhere in the schema (data in `enum`, `const`, `default`, `examples` included), together with every `true`, `false`, or list written where a subschema goes (under `not`, `items`, `additionalProperties` and the other keywords taking one subschema, in `allOf`, `anyOf`, `oneOf`, `prefixItems`, and as a member of `$defs`, `definitions`, `properties`, `patternProperties`, `dependentSchemas`, `dependencies`, such as a list of property names under `dependencies`); a `true`, `false`, or list inside data counts as a value only, whatever its key is named | at most 200 |
 | JSON values in all, data included | at most 2,000 |
 | Items of every array, data included, except the value of an `enum` keyword | at most 256 |
 | Items of an `enum` keyword's value, in your schema itself or in a subschema under `properties`, `items`, `$defs`, `anyOf` and the other subschema keywords (an `enum` key inside a `const`, `default`, `examples`, or `dependencies` value, a property named `enum`, and a list inside an `enum` item keep the bound above) | within the 2,000 JSON values |
