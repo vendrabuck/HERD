@@ -53,6 +53,7 @@ import { SkeletonRows } from "@/components/ui/Skeleton";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { FilterListError } from "@/components/ui/FilterListError";
 import { loadState, noEntries } from "@/lib/loadState";
+import { rowsOnScreen, type RowsOnScreen } from "@/lib/rowsOnScreen";
 import { templateLabel } from "@/lib/nameLabels";
 import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -66,7 +67,9 @@ import type { SectionDefinition } from "@/types/template.types";
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
-function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked: boolean; indeterminate: boolean; held: boolean; onChange: () => void }) {
+type CheckboxProps = RowsOnScreen<Device>["checkboxProps"];
+
+function SelectAllCheckbox({ checked, indeterminate, checkboxProps, onChange }: { checked: boolean; indeterminate: boolean; checkboxProps: CheckboxProps; onChange: () => void }) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (ref.current) ref.current.indeterminate = indeterminate;
@@ -77,7 +80,7 @@ function SelectAllCheckbox({ checked, indeterminate, held, onChange }: { checked
       type="checkbox"
       checked={checked}
       onChange={onChange}
-      aria-disabled={held || undefined}
+      {...checkboxProps}
       aria-label="Select all devices on this page"
       className="rounded border-gray-300"
     />
@@ -194,7 +197,7 @@ function ExpandedPortsRow({ device, colSpan }: {
   );
 }
 
-function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selectable, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; selectable: boolean; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
+function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, checkboxProps, showCheckbox, expanded, onToggleExpand }: { device: Device; isAdmin: boolean; onCopy: (device: Device) => void; onClick: () => void; selected: boolean; onToggle: () => void; checkboxProps: CheckboxProps; showCheckbox: boolean; expanded: boolean; onToggleExpand: () => void }) {
   return (
     <tr className="border-b border-gray-100 hover:bg-gray-50 cursor-pointer" onClick={rowClick(onClick)}>
       <td className="w-10 px-2 py-2">
@@ -214,7 +217,7 @@ function DeviceRow({ device, isAdmin, onCopy, onClick, selected, onToggle, selec
             type="checkbox"
             checked={selected}
             onChange={onToggle}
-            aria-disabled={!selectable || undefined}
+            {...checkboxProps}
             onClick={(e) => e.stopPropagation()}
             aria-label={`Select device ${device.name}`}
             className="rounded border-gray-300"
@@ -386,7 +389,10 @@ export function InventoryPage() {
     // made just after mount; nightly run 33300868733,
     // test_inventory_pagination_next_advances_page), and a timer armed by a
     // late preference load let a filter change persist an empty search
-    // (issue #982).
+    // (issue #982). While typed text and applied search differ a timer always
+    // runs, since the rows are inert until it applies the text (rowsOnScreen):
+    // a saved search that loads after a text was typed and erased is such a
+    // difference.
     if (userSearch === null || userSearch === debouncedSearch) return;
     const timer = setTimeout(() => {
       setDebouncedUserSearch(userSearch);
@@ -394,11 +400,9 @@ export function InventoryPage() {
       persistFilters({ search: userSearch });
     }, 300);
     return () => clearTimeout(timer);
-    // debouncedSearch is intentionally excluded below: including it would
-    // re-run this effect (and re-arm the timer) every time the timer itself
-    // fires, since the timer's own setDebouncedUserSearch call changes it.
+    // persistFilters is excluded: it is a new function at every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userSearch, setSavedFilter]);
+  }, [userSearch, debouncedSearch, setSavedFilter]);
 
   const activeFilters: DeviceFilters = {};
   if (debouncedSearch) activeFilters.search = debouncedSearch;
@@ -410,13 +414,12 @@ export function InventoryPage() {
   const devicesQuery = usePaginatedDevices(filters, skip, limit, {
     enabled: !templatePending,
   });
-  // The rows on screen answer the filters applied, or the page says it is
-  // loading (issue #2226). While the saved template waits for its list no
+  // The rows on screen answer the filters shown, or none can be selected
+  // (issues #2226, #2252; rowsOnScreen). While the saved template waits for its list no
   // request goes out, so no row is shown, not even one already fetched. While a
   // request for new filters or another page is out, the rows are the previous
   // view's: they stay, dimmed, and none can be selected for a bulk delete.
   const data = templatePending ? undefined : devicesQuery.data;
-  const rowsOutdated = devicesQuery.isPlaceholderData;
   // A bulk delete reads the list again without waiting for that read (issue
   // #1799), so after one that deleted a device Delete Selected is held until
   // that read lands or fails, also across leaving the page and coming back
@@ -457,22 +460,23 @@ export function InventoryPage() {
   const devices = data?.items;
   const total = data?.total ?? 0;
   // Only rows are dimmed: an empty previous view shows the loading sentence.
-  const rowsDimmed = rowsOutdated && devices !== undefined && devices.length > 0;
+  const rows = rowsOnScreen(devicesQuery, devices, { shown: searchInput, applied: debouncedSearch });
 
   // The bulk selection is tagged with the view it was made in (page, page
-  // size, applied search, and filters) and dropped under any other view; under
+  // size, search as typed and as applied, and filters) and dropped under any
+  // other view, so the first keystroke of a new search drops it; under
   // its own view it holds only the rows the list shows, so a row a bulk delete
   // took leaves it when the list is read again, while a refused row or one with
   // no usable answer stays selected (the Topologies and Reservations pages'
   // rule, issue #1782).
-  const viewKey = [skip, limit, debouncedSearch, status, templateId, topologyType].join("|");
+  const viewKey = [skip, limit, searchInput, debouncedSearch, status, templateId, topologyType].join("|");
   const [selection, setSelection] = useState<{ key: string; ids: ReadonlySet<string> }>({
     key: viewKey,
     ids: NO_SELECTION,
   });
   if (selection.key !== viewKey) setSelection({ key: viewKey, ids: NO_SELECTION });
   const selected: ReadonlySet<string> = new Set(
-    (rowsOutdated ? [] : (devices ?? []))
+    rows.actionable
       .filter((d) => selection.key === viewKey && selection.ids.has(d.id))
       .map((d) => d.id),
   );
@@ -498,23 +502,24 @@ export function InventoryPage() {
 
   // Outdated rows ignore their checkboxes, which are aria-disabled rather than
   // disabled so that one with the focus keeps it.
-  const toggleOne = (id: string) => {
-    if (rowsOutdated) return;
-    const next = new Set(selected);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelected(next);
-  };
+  const toggleOne = (id: string) =>
+    rows.whenCurrent(() => {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      setSelected(next);
+    });
 
-  const toggleAll = () => {
-    if (!devices || rowsOutdated) return;
-    const allSelected = devices.every((d) => selected.has(d.id));
-    if (allSelected) {
-      setSelected(NO_SELECTION);
-    } else {
-      setSelected(new Set(devices.map((d) => d.id)));
-    }
-  };
+  const toggleAll = () =>
+    rows.whenCurrent(() => {
+      if (!devices) return;
+      const allSelected = devices.every((d) => selected.has(d.id));
+      if (allSelected) {
+        setSelected(NO_SELECTION);
+      } else {
+        setSelected(new Set(devices.map((d) => d.id)));
+      }
+    });
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -529,6 +534,8 @@ export function InventoryPage() {
   // second confirm never sends the same deletes again (issue #1782).
   const bulkDeletingRef = useRef(false);
   const handleBulkDelete = async () => {
+    // A closed dialog's Confirm is still in the page: it sends nothing.
+    if (!showDeleteConfirm) return;
     setShowDeleteConfirm(false);
     if (bulkDeletingRef.current) return;
     bulkDeletingRef.current = true;
@@ -727,7 +734,7 @@ export function InventoryPage() {
               <LoadErrorNotice what="devices" query={devicesQuery} className="m-4" />
               <div role="status" aria-live="polite">
                 {listLoading && <SkeletonRows rows={5} />}
-                {rowsDimmed && <span className="sr-only">Loading devices...</span>}
+                {rows.dimmed && <span className="sr-only">Loading devices...</span>}
               </div>
               {!templatePending && loadState(devicesQuery) === "error" && (
                 <LoadError
@@ -739,10 +746,7 @@ export function InventoryPage() {
                 />
               )}
               {!listLoading && devices && (
-                <div
-                  aria-busy={rowsDimmed}
-                  className={`overflow-x-auto ${rowsDimmed ? "opacity-50" : ""}`}
-                >
+                <div {...rows.boxProps}>
                 {/* Vertical scroll lives on the outer page wrapper (h-full overflow-y-auto);
                     sticky header cells resolve against that scroll parent. */}
                 <table className="w-full min-w-[800px]">
@@ -754,7 +758,7 @@ export function InventoryPage() {
                           <SelectAllCheckbox
                             checked={devices.length > 0 && devices.every((d) => selected.has(d.id))}
                             indeterminate={selected.size > 0 && !devices.every((d) => selected.has(d.id))}
-                            held={rowsOutdated}
+                            checkboxProps={rows.checkboxProps}
                             onChange={toggleAll}
                           />
                         </th>
@@ -776,7 +780,7 @@ export function InventoryPage() {
                             viewer. An empty placeholder is the previous
                             filters' answer while the new one loads, so it
                             says nothing about the current filters yet. */}
-                        {devicesQuery.isPlaceholderData ? (
+                        {rows.loading ? (
                           <span role="status" aria-live="polite">
                             Loading devices...
                           </span>
@@ -815,7 +819,7 @@ export function InventoryPage() {
                         const expanded = expandedIds.has(device.id);
                         return (
                           <Fragment key={device.id}>
-                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} selectable={!rowsOutdated} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
+                            <DeviceRow device={device} isAdmin={isAdmin} onCopy={handleCopy} onClick={() => navigate(`/inventory/${device.id}`)} selected={selected.has(device.id)} onToggle={() => toggleOne(device.id)} checkboxProps={rows.checkboxProps} showCheckbox={isAdmin} expanded={expanded} onToggleExpand={() => toggleExpand(device.id)} />
                             {expanded && (
                               <ExpandedPortsRow
                                 device={device}

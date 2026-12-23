@@ -93,7 +93,11 @@ class Inventory:
             self.batches.append(asked)
             answer = self.batch
             if answer is None:
-                return httpx.Response(200, json=[_entry(d) for d in asked if self._has(d)])
+                intervals = self.intervals or {}
+                return httpx.Response(
+                    200,
+                    json=[_entry(d, intervals.get(uuid.UUID(d))) for d in asked if self._has(d)],
+                )
         elif request.url.path == "/devices/health-config":
             if self.intervals is None:
                 return httpx.Response(503, json={"detail": BODY_TEXT})
@@ -120,12 +124,13 @@ class Inventory:
         return uuid.UUID(device_id) in self.existing
 
 
-def _entry(device_id) -> dict:
+def _entry(device_id, interval: int | None = None) -> dict:
     return {
         "id": str(device_id),
         "name": "sw1",
         "connection_type": "Management Port Only",
         "status": "AVAILABLE",
+        "resolved_poll_interval_seconds": interval,
     }
 
 

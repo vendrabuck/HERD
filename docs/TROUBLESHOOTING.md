@@ -952,12 +952,17 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   same table. Re-publishing the reservation's terminal
   event does not recover these rows either: the teardown pass reads `ACTIVE` rows and
   `FAILED` rows intended `ACTIVE` (on L1 and L2 only those with a retryable reason, since
-  issue #1501), never a `FAILED` row intended `RELEASED` (`_teardown_from_ledgers`). Read the row with
+  issue #1501), and of the `FAILED` rows intended `RELEASED` only an L2 row whose reason is,
+  or ends with, `pending removal from its number` (`_teardown_from_ledgers`). Read the
+  row with
   `GET /api/reservations/{id}/wiring-status` (any status, owner or admin), which lists each
   row's switch, and its ports for L1 and L2. For a reason such as a missing template or `driver load failed:
   DriverPackageError` the switch is still in inventory: check on the switch whether the
   row's ports are still cross-connected (L1), still in the VLAN (L2), or whether its routes
-  are still installed (L3), and remove them by hand. A reason that ends in `switch <id>
+  are still installed (L3), and remove them by hand. On an L2 row the
+  reason can be followed by a semicolon and `the port's join on this VLAN allocation landed
+  or may have landed; pending removal from its number` (`docs/OPERATIONS.md`): read the part
+  before it. A reason that ends in `switch <id>
   not found` and does not contain `template for` means inventory answered 404 for the
   switch: it is gone from inventory. A reason that contains `template for` (it ends in
   `template for switch <id> not found`, or `template for L2 switch` or `L3 switch`)

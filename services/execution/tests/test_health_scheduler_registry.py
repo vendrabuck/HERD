@@ -28,6 +28,7 @@ import pytest
 from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
 from app.services import health_scheduler
+from app.services.device_absence import DevicesAnswer
 from app.services.health_scheduler import (
     _fetch_registry,
     _refresh_registry_if_due,
@@ -336,7 +337,7 @@ async def test_loop_pushes_forward_device_dropped_from_registry(monkeypatch):
     fire = AsyncMock()
     monkeypatch.setattr(health_scheduler, "fire_poll", fire)
     monkeypatch.setattr(
-        health_scheduler, "devices_absent_from_inventory", AsyncMock(return_value=set())
+        health_scheduler, "ask_inventory_about", AsyncMock(return_value=DevicesAnswer())
     )
 
     async def _sleep_then_cancel(_seconds):

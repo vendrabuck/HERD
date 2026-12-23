@@ -20,6 +20,7 @@ import pytest
 from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
 from app.services import health_scheduler
+from app.services.device_absence import DevicesAnswer
 from app.services.health_scheduler import (
     TIER_IDLE,
     TIER_IN_USE,
@@ -301,13 +302,19 @@ async def test_run_tick_skips_device_dropped_from_registry(monkeypatch):
 
     stub = AsyncMock()
     monkeypatch.setattr(health_scheduler, "fire_poll", stub)
-    # Inventory calls no device absent: the removal is test_health_row_removal.py's.
-    absent = AsyncMock(return_value=set())
-    monkeypatch.setattr(health_scheduler, "devices_absent_from_inventory", absent)
+    # The device exists and has no interval: the removal is test_health_row_removal.py's,
+    # the interval test_health_first_poll.py's.
+    asked = []
+
+    async def _no_interval(device_ids):
+        asked.append(list(device_ids))
+        return DevicesAnswer(intervals={device_id: None})
+
+    monkeypatch.setattr(health_scheduler, "ask_inventory_about", _no_interval)
     stats = await run_tick(TestSessionLocal, client=None)
 
     stub.assert_not_awaited()
-    absent.assert_awaited_once_with([device_id])
+    assert asked == [[device_id]]
     assert stats["polls_fired"] == 0
     row = await _get_row(device_id)
     # Pushed out by roughly the registry refresh interval so it does not
@@ -717,7 +724,7 @@ async def test_rows_due_counts_the_backlog_of_both_kinds_past_both_limits(monkey
     monkeypatch.setattr(health_scheduler.settings, "health_poll_batch_size", 2)
     monkeypatch.setattr(health_scheduler, "UNREGISTERED_ROWS_PER_TICK", 1)
     monkeypatch.setattr(
-        health_scheduler, "devices_absent_from_inventory", AsyncMock(return_value=set())
+        health_scheduler, "ask_inventory_about", AsyncMock(return_value=DevicesAnswer())
     )
     now = datetime.now(timezone.utc)
     for interval in (60, 60, 60, None, None):
