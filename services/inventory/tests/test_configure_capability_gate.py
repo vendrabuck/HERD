@@ -312,7 +312,7 @@ async def test_apply_management_driver_still_succeeds(client):
     class FakeResponse:
         status_code = 200
 
-        def json(self, **kwargs):
+        def json(self, **_kwargs):
             return {"id": "55555555-5555-5555-5555-555555555555", "status": "SUCCESS"}
 
         @property
@@ -387,7 +387,7 @@ async def test_apply_no_driver_resolvable_pins_todays_behavior(client):
     class FakeResponse:
         status_code = 200
 
-        def json(self, **kwargs):
+        def json(self, **_kwargs):
             return {"id": "66666666-6666-6666-6666-666666666666", "status": "SUCCESS"}
 
         @property

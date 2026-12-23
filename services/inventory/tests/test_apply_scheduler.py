@@ -72,7 +72,7 @@ class FakeResponse:
         self._body = body or {}
         self.text = ""
 
-    def json(self, **kwargs):
+    def json(self, **_kwargs):
         return self._body
 
 
@@ -729,7 +729,7 @@ class _MalformedJSONResponse:
         self.status_code = status_code
         self.text = "<<not json>>"
 
-    def json(self, **kwargs):
+    def json(self, **_kwargs):
         raise ValueError("no json here")
 
 
@@ -769,7 +769,7 @@ async def test_reservation_active_answer_not_an_object_returns_false(monkeypatch
     class _Resp:
         status_code = 200
 
-        def json(self, **kwargs):
+        def json(self, **_kwargs):
             return body
 
     class _Client:

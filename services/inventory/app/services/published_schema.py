@@ -27,6 +27,7 @@ import time
 
 import httpx
 from herd_common.device_config import published_schema_text
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 from app.models.device import Device
@@ -89,15 +90,15 @@ async def _fetch_published_schema(driver: DriverPackage) -> dict | None:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, params=params, headers=headers)
         if resp.status_code == 200:
-            body = resp.json()
-            # A body that is not an object is malformed: use the registry
-            # (fail open, issue #1096) instead of raising AttributeError.
-            if (
-                isinstance(body, dict)
-                and body.get("has_schema")
-                and isinstance(body.get("schema"), dict)
-            ):
-                schema = body["schema"]
+            # An unusable body means the registry (fail open, issues #1096, #2032).
+            body = read_json_body(resp, expect=dict)
+            has_schema = body.get("has_schema")
+            if not isinstance(has_schema, bool):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            if has_schema:
+                schema = body.get("schema")
+                if not isinstance(schema, dict):
+                    raise UpstreamBodyUnusable(WRONG_FIELD)
                 _, problem = published_schema_text(schema)
                 if problem is not None:
                     logger.warning(
@@ -113,12 +114,12 @@ async def _fetch_published_schema(driver: DriverPackage) -> dict | None:
                 resp.status_code,
                 driver.id,
             )
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
         # Fail-open: a transient execution outage must not block config authoring.
         logger.warning(
             "could not resolve published schema for driver %s (%s); using registry",
             driver.id,
-            exc,
+            exc.reason if isinstance(exc, UpstreamBodyUnusable) else type(exc).__name__,
         )
         schema = None
 

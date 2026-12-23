@@ -23,6 +23,7 @@ from herd_common.upstream_body import (
     WRONG_TYPE,
     UpstreamBodyUnusable,
     is_page_total,
+    is_uuid_text,
     list_walk_pages,
     read_json_body,
     read_relayed_body,
@@ -254,3 +255,28 @@ def test_a_relayed_body_takes_any_json_type_unless_told_which():
     with pytest.raises(UpstreamBodyUnusable) as caught:
         read_relayed_body(_response(b"[]"), expect=dict)
     assert caught.value.reason == WRONG_TYPE
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("11111111-1111-1111-1111-111111111111", True),
+        ("abcdef00-0000-4000-8000-00000000000a", True),
+        ("ABCDEF00-0000-4000-8000-00000000000A", False),
+        ("abcdef0000004000800000000000000a", False),
+        ("11111111111111111111111111111111", False),
+        ("{abcdef00-0000-4000-8000-00000000000a}", False),
+        ("urn:uuid:abcdef00-0000-4000-8000-00000000000a", False),
+        ("abcdef-000000-4000-8000-00000000000a", False),
+        (" abcdef00-0000-4000-8000-00000000000a", False),
+        ("abcdef00-0000-4000-8000-00000000000a\n", False),
+        (int("1" * 32), False),
+        ("not-a-uuid", False),
+        ("", False),
+        (None, False),
+        (True, False),
+        (["11111111-1111-1111-1111-111111111111"], False),
+    ],
+)
+def test_an_id_field_is_a_uuid_string_in_the_canonical_form(value, expected):
+    assert is_uuid_text(value) is expected

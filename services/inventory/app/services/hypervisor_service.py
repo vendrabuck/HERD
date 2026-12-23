@@ -78,7 +78,10 @@ async def validate_secret_exists(secret_id: uuid.UUID) -> None:
                 timeout=10.0,
             )
     except httpx.HTTPError as exc:
-        logger.error("secrets service unreachable while validating a secret reference: %s", exc)
+        logger.error(
+            "secrets service unreachable while validating a secret reference: %s",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=503, detail="secrets service unreachable while validating secret"
         ) from exc

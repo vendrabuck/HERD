@@ -355,13 +355,16 @@ and `user_has_manage_or_owns_active_reservation` in
   Enforced in: `services/inventory/app/services/manage_guard.py` (`_user_can_manage_device`); `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation`, `_explicit_acl_manage`, `_owns_active_reservation`) \
   Pinned by: `services/inventory/tests/test_device_configs_rbac.py` (`test_non_admin_create_version_denied_without_acl_grant`, `test_non_admin_create_version_succeeds_with_acl_grant`, `test_non_admin_restore_denied_without_acl_grant`, `test_non_admin_schedule_denied_without_acl_grant`, `test_non_admin_schedule_succeeds_with_acl_grant`); `services/inventory/tests/test_apply_jobs_reservation_owner.py` (`test_reservation_owner_can_schedule_without_explicit_grant`, `test_reservation_owner_can_create_config_version`, `test_non_owner_without_grant_still_rejected`); `services/inventory/tests/test_confirm_dry_run.py` (`test_confirm_non_admin_without_grant_rejected`, `test_confirm_non_admin_owner_allowed`); `services/common/tests/test_acl.py` (`test_explicit_grant_returns_true`, `test_no_explicit_grant_falls_through_to_reservation_check`, `test_no_grant_no_reservation_returns_false`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_without_manage_answers_403_with_its_detail`)
 - **CFG-AUTH-4.** The check fails closed. With no bearer token, or when acl is
-  unreachable, answers non-200, or answers non-JSON, the grant counts as absent and the
-  reservation check still runs; that check answers no when no internal token is
-  configured or reservations is unreachable, non-200, or non-JSON. A 200 whose JSON body
-  is not an object (a list, string, number, or null) is an unusable answer and counts as
-  no on every leg, the internal-token grant check included. \
+  unreachable, answers non-200, or answers a body that cannot be used, the grant counts as
+  absent and the reservation check still runs; that check answers no when no internal token
+  is configured or reservations is unreachable, non-200, or answers such a body. On every
+  leg, the internal-token grant check included, the body goes through `read_json_body` and
+  the flag is taken only when it is a JSON boolean: a body that is not JSON, is nested past
+  the decoder's recursion limit, or is not an object, and an `allowed` or `owns_active`
+  that is missing or of another type, count as no and are logged by the fixed reason
+  (`acl_answer_unusable`, issue #2032). \
   Enforced in: `services/common/herd_common/acl.py` (`user_has_grant`, `_owns_active_reservation`, `_explicit_acl_manage_internal`, `_json_flag`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_no_bearer_token_skips_acl_check_and_tries_reservations`, `test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`, `test_no_internal_token_skips_reservation_lookup`, `test_acl_answer_not_an_object_is_no_grant`, `test_reservations_answer_not_an_object_is_not_owner`, `test_manage_internal_answer_not_an_object_is_false`)
+  Pinned by: `services/common/tests/test_acl.py` (`test_no_bearer_token_skips_acl_check_and_tries_reservations`, `test_acl_service_unreachable_still_tries_reservations`, `test_acl_5xx_falls_through_to_reservations`, `test_malformed_acl_response_falls_through_to_reservations`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`, `test_no_internal_token_skips_reservation_lookup`, `test_acl_answer_not_an_object_is_no_grant`, `test_reservations_answer_not_an_object_is_not_owner`, `test_manage_internal_answer_not_an_object_is_false`, `test_a_json_boolean_is_the_answer`, `test_any_other_answer_counts_as_no_and_is_logged_by_its_reason`); `services/inventory/tests/test_peer_body_reads.py` (`test_every_config_write_answers_its_403_on_an_unusable_flag_answer`, `test_a_json_boolean_decides_each_grant_check`)
 - **CFG-AUTH-5.** The version list, detail, and diff, the device's apply-job list, and the
   apply-job read are gated by device visibility, not by `manage`: a non-admin outside the
   device's groups gets the same 404 as an unknown id (`Device not found`, or
@@ -521,10 +524,12 @@ internal route of section 7.
 - **CFG-VER-13.** The restore guard fails closed with 503: a transport error is
   `reservations service unreachable while checking active reservations`, a non-200
   `reservations service returned an error while checking active reservations`, and a
-  body that is not a JSON list of objects
+  body that `read_json_body` refuses (nested past the decoder's recursion limit included)
+  or that is not a JSON list of objects with a UUID `id` and a string `status` each
+  (issue #2032)
   `reservations service returned an unparseable body while checking active reservations`. \
   Enforced in: `services/inventory/app/services/reservation_guard.py` (`find_blocking_reservations_for_device`) \
-  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_reservation_upstream_unreachable_503`, `test_find_blocking_reservations_transport_error_raises_503`, `test_find_blocking_reservations_non_200_raises_503`, `test_find_blocking_reservations_unparseable_body_raises_503`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_answers_503_naming_how_reservations_failed`)
+  Pinned by: `services/inventory/tests/test_device_config_restore_reservation_guard.py` (`test_restore_blocked_by_reservation_upstream_unreachable_503`, `test_find_blocking_reservations_transport_error_raises_503`, `test_find_blocking_reservations_non_200_raises_503`, `test_find_blocking_reservations_unparseable_body_raises_503`); `services/inventory/tests/test_refusal_wording.py` (`test_restore_answers_503_naming_how_reservations_failed`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_device_delete_and_a_restore_answer_503_on_an_unusable_reservations_body`)
 - **CFG-VER-14.** The internal latest-version read answers the device's highest
   version number with its config, which is not necessarily the applied one; an unknown
   device is 404 `Device not found` and a device with no versions 404
@@ -681,10 +686,10 @@ both services.
 - **CFG-SCHEMA-7.** Inventory reads a driver's published schema from execution's
   internal config-schema route (CFG-SCHEMA-10) with the driver's SHA256, file name, and
   connection type and a 10 second timeout, and fails open: a transport error, a non-200,
-  a non-JSON body, a JSON body that is not an object, `has_schema` false, or a
+  a body `read_json_body` refuses, `has_schema` false or not a boolean, or a
   non-object `schema` all mean no published schema, and the registry applies. \
   Enforced in: `services/inventory/app/services/published_schema.py` (`_fetch_published_schema`, `published_schema_for_device`) \
-  Pinned by: `services/inventory/tests/test_published_schema.py` (`test_valid_200_parses_and_returns_schema`, `test_200_malformed_body_falls_back_to_none`, `test_200_has_schema_false_falls_back_to_none`, `test_non_200_falls_back_to_none_with_warning`, `test_transport_error_falls_back_to_none`, `test_published_schema_for_device_returns_none_when_no_driver`, `test_200_body_not_an_object_falls_back_to_none`); `services/inventory/tests/test_device_configs.py` (`test_create_falls_back_to_registry_when_no_published_schema`, `test_create_fails_open_to_registry_when_execution_unreachable`)
+  Pinned by: `services/inventory/tests/test_published_schema.py` (`test_valid_200_parses_and_returns_schema`, `test_200_malformed_body_falls_back_to_none`, `test_200_has_schema_false_falls_back_to_none`, `test_non_200_falls_back_to_none_with_warning`, `test_transport_error_falls_back_to_none`, `test_published_schema_for_device_returns_none_when_no_driver`, `test_200_body_not_an_object_falls_back_to_none`); `services/inventory/tests/test_device_configs.py` (`test_create_falls_back_to_registry_when_no_published_schema`, `test_create_fails_open_to_registry_when_execution_unreachable`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_unusable_schema_answer_falls_back_to_the_registry`)
 - **CFG-SCHEMA-8.** Inventory keeps each answer in process for 30 seconds, keyed by
   driver id and SHA256, so replacing a driver's file never serves the old schema. It
   keeps at most 256 answers: each store first drops the expired ones, then the oldest
@@ -1043,14 +1048,14 @@ versions to the device immediately and sees whether the push worked.
   Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`, `_refuse_too_deep_config`); `services/inventory/app/services/apply_outcome.py` (`unreachable_error`, `refusal_error`) \
   Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_execution_transport_error`, `test_apply_handles_non_json_error_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_reports_execution_403_by_status_only`); `services/inventory/tests/test_apply_outcome_errors.py` (`test_unreachable_error_is_the_class_name_only`, `test_unreachable_error_names_each_transport_class`, `test_refusal_error_carries_status_and_structured_message_only`, `test_refusal_error_non_json_body_is_status_only_and_logged`, `test_an_answer_that_cannot_be_rendered_again_gives_no_text`); `services/inventory/tests/test_field_data_depth.py` (`test_an_immediate_apply_of_a_version_stored_past_the_bound_is_the_fixed_409`)
 - **CFG-APPLY-3.** Both apply paths judge a 2xx answer by one rule: only a JSON object
-  whose run `status` is `SUCCESS` (any case) is a success. A missing or null status is
+  whose run `status` is `SUCCESS` (any case) is a success. A missing status, or one that is not a string, is
   `failed` with `execution returned non-success status`, and a body that cannot be read
   (as in CFG-APPLY-2), or JSON that is not an object, is `failed` with `execution returned malformed JSON`. For
   the immediate apply `status` is otherwise the run's status in lower case and `error`
   the run's (`execution returned non-success status` when it has none); a scheduled job
   records the same verdict as `success` or `failed` (CFG-SCHED-9). \
   Enforced in: `services/inventory/app/services/apply_outcome.py` (`judge_success_answer`, `ApplyOutcome`, `MALFORMED_ANSWER_ERROR`, `NON_SUCCESS_ERROR`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`) \
-  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_non_json_success_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_immediate_apply_without_a_success_status_is_failed`, `test_immediate_apply_relays_a_timeout_run_status`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`)
+  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_apply_handles_non_json_success_body`); `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_immediate_apply_without_a_success_status_is_failed`, `test_immediate_apply_relays_a_timeout_run_status`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_apply_answer_that_cannot_be_read_is_a_failure`, `test_an_apply_status_that_is_not_a_string_is_never_a_success`)
 - **CFG-APPLY-4.** When the answer names a run, the version's `last_apply_run_id` is set
   (null when the id is not a UUID) and, only when the status is `success`, the device's
   current config pointer moves to the version; both are committed before the answer. \
@@ -1157,13 +1162,13 @@ apply-job routes of sections 5 and 7.
   (`reservation_id must reference an active reservation you own that includes this device`)
   for a non-admin and `RESERVATION_MISMATCH_ADMIN_ERROR`
   (`reservation_id must reference an active reservation that includes this device`) for an
-  admin. No internal token, a transport error, any other status, a body that is not JSON,
-  a status body that is not an object, or a by-device body that is not a list of objects
+  admin. No internal token, a transport error, any other status, a body `read_json_body`
+  refuses, a status body that is not an object with a boolean `is_active`, or a by-device body that is not a list of objects
   with string `id` and `user_id` is 503 `RESERVATION_UNAVAILABLE_ERROR`
   (`Could not verify the reservation; nothing was scheduled. Retry the request.`); the
   reason goes to the log only. Nothing is written on any refusal. \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`_validate_reservation_for_job`, `_reservation_unavailable`, `RESERVATION_MISMATCH_ERROR`, `RESERVATION_MISMATCH_ADMIN_ERROR`, `RESERVATION_UNAVAILABLE_ERROR`) \
-  Pinned by: `services/inventory/tests/test_apply_jobs_reservation_scope.py` (`test_reservation_id_valid_and_owned_schedules_successfully`, `test_foreign_reservation_id_returns_422_and_writes_no_row`, `test_reservation_id_inactive_returns_422_and_writes_no_row`, `test_reservation_id_validation_fails_closed_when_unreachable`, `test_reservation_id_answer_not_an_object_fails_closed_503`, `test_reservation_check_without_an_internal_token_fails_closed`, `test_schedule_without_a_reservation_asks_nothing`); `tests/integration/test_config_apply_flow.py` (`test_scheduled_dry_run_fires_and_its_confirm_queues_a_real_apply`, `test_schedule_refuses_a_reservation_that_does_not_hold_the_device`)
+  Pinned by: `services/inventory/tests/test_apply_jobs_reservation_scope.py` (`test_reservation_id_valid_and_owned_schedules_successfully`, `test_foreign_reservation_id_returns_422_and_writes_no_row`, `test_reservation_id_inactive_returns_422_and_writes_no_row`, `test_reservation_id_validation_fails_closed_when_unreachable`, `test_reservation_id_answer_not_an_object_fails_closed_503`, `test_reservation_check_without_an_internal_token_fails_closed`, `test_schedule_without_a_reservation_asks_nothing`); `tests/integration/test_config_apply_flow.py` (`test_scheduled_dry_run_fires_and_its_confirm_queues_a_real_apply`, `test_schedule_refuses_a_reservation_that_does_not_hold_the_device`); `services/inventory/tests/test_peer_body_reads.py` (`test_scheduling_and_firing_fail_closed_on_an_unusable_status_body`, `test_scheduling_fails_closed_on_an_unusable_by_device_body`)
 - **CFG-JOB-5.** The named reservation itself must hold the device and, for a non-admin,
   belong to the caller (its `user_id` in the by-device list); an admin is exempt from
   ownership only, not from activeness or the device. A non-admin who owns one active
@@ -1278,14 +1283,15 @@ re-checking at fire time that the job may still run.
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_proceeds_when_reservation_active`, `test_fire_job_skips_when_reservation_active_but_creator_unauthorized`)
 - **CFG-SCHED-5.** The reservation check reads reservations `GET /internal/{id}` with the
   internal token and 5 seconds and fires only on 200 with `is_active` true; no token, a
-  transport error, another status, non-JSON, or JSON that is not an object skips the job with
+  transport error, another status, a body `read_json_body` refuses, or an `is_active` that is
+  not a JSON boolean skips the job with
   `reservation not currently active`. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_reservation_active`, `fire_job`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_reservation_gate_hits_internal_url`, `test_reservation_gate_closed_default_when_token_missing`, `test_reservation_gate_closed_default_on_403`, `test_reservation_active_http_error_returns_false`, `test_reservation_active_malformed_json_returns_false`, `test_reservation_active_answer_not_an_object_returns_false`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skipped_when_reservation_not_active`, `test_reservation_gate_hits_internal_url`, `test_reservation_gate_closed_default_when_token_missing`, `test_reservation_gate_closed_default_on_403`, `test_reservation_active_http_error_returns_false`, `test_reservation_active_malformed_json_returns_false`, `test_reservation_active_answer_not_an_object_returns_false`); `services/inventory/tests/test_peer_body_reads.py` (`test_scheduling_and_firing_fail_closed_on_an_unusable_status_body`)
 - **CFG-SCHED-6.** The creator check (CFG-AUTH-7) runs for every job, with or without a
   reservation, and a no skips the job with `CREATOR_UNAUTHORIZED_ERROR`. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_creator_still_authorized`, `fire_job`, `CREATOR_UNAUTHORIZED_ERROR`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_skips_when_authority_check_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_skips_when_creator_no_longer_authorized`, `test_fire_job_skips_when_authority_check_unreachable`, `test_fire_job_positive_control_authorized_creator_fires`); `services/inventory/tests/test_peer_body_reads.py` (`test_a_due_jobs_creator_check_says_no_on_an_unusable_flag_answer`)
 - **CFG-SCHED-7.** A job whose version no longer exists fails with
   `config version no longer exists`. A job whose version stores a config nested
   deeper than 63 levels (CFG-VER-3) fails with the immediate apply's fixed text,
@@ -1338,11 +1344,10 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   only `configure` (403 `Admin access required` otherwise) and only with an explicit
   `manage` grant on the device, asked of acl `POST /check` with the caller's own token
   and 5 seconds through the shared closed-by-default reader (CFG-AUTH-4); no token, a
-  transport error, a non-200, non-JSON, a JSON body that is not an object (a list,
-  string, number, or null), or no grant is 403
+  transport error, a non-200, a body without a JSON boolean `allowed`, or no grant is 403
   `Admin access or device manage grant required`. Owning a reservation does not count. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`, `_user_has_acl_manage`); `services/common/herd_common/acl.py` (`user_has_grant`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_execute_non_admin_status_action_forbidden`, `test_execute_non_admin_configure_without_grant_forbidden`, `test_execute_non_admin_configure_with_grant_succeeds`, `test_execute_non_admin_configure_acl_answer_not_an_object_forbidden`); `services/execution/tests/test_router_direct.py` (`test_acl_manage_false_without_authorization`, `test_acl_manage_false_on_httpx_error`, `test_acl_manage_false_on_non_200`, `test_acl_manage_false_on_malformed_json`, `test_acl_manage_true_when_allowed`, `test_acl_manage_false_when_not_allowed`, `test_acl_manage_false_when_answer_not_an_object`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_execute_non_admin_status_action_forbidden`, `test_execute_non_admin_configure_without_grant_forbidden`, `test_execute_non_admin_configure_with_grant_succeeds`, `test_execute_non_admin_configure_acl_answer_not_an_object_forbidden`); `services/execution/tests/test_router_direct.py` (`test_acl_manage_false_without_authorization`, `test_acl_manage_false_on_httpx_error`, `test_acl_manage_false_on_non_200`, `test_acl_manage_false_on_malformed_json`, `test_acl_manage_true_when_allowed`, `test_acl_manage_false_when_not_allowed`, `test_acl_manage_false_when_answer_not_an_object`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_flag_answer_is_no_grant_for_a_manual_configure`, `test_a_json_boolean_decides_the_manual_configure_grant`)
 - **CFG-EXEC-2.** On `POST /execute` the run is attributed to the token's `sub`; the
   body's required `user_id` is ignored. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`) \
@@ -1357,7 +1362,7 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   A reservation that is not listed, or a non-admin's reservation owned by someone else,
   is 422 `reservation_id must reference a reservation you own that includes this device`
   (an admin's: `reservation_id must reference a reservation that includes this device`);
-  no internal token, a transport error, a non-200, a body that is not JSON, or a body that
+  no internal token, a transport error, a non-200, a body `read_json_body` refuses, or a body that
   is not a list of objects with string `id` and `user_id` is 503
   `Could not verify the reservation; nothing was run. Retry the request.` An omitted
   `reservation_id` asks nothing. `POST /execute/internal` does not check it (its caller is
@@ -1365,16 +1370,17 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   `config_version_id` are used as sent; the `config_version_id` is only recorded (a retry
   checks it, CFG-RUN-7). \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`, `_assert_execute_reservation`) \
-  Pinned by: `services/execution/tests/test_manual_execute_reservation_scope.py` (`test_owner_runs_configure_under_their_own_reservation`, `test_non_admin_cannot_tag_a_run_with_another_users_reservation`, `test_non_admin_cannot_tag_a_run_with_a_reservation_without_the_device`, `test_admin_may_tag_a_run_with_another_users_reservation_holding_the_device`, `test_admin_cannot_tag_a_run_with_a_reservation_without_the_device`, `test_execute_without_a_reservation_asks_nothing`, `test_reservation_check_fails_closed`, `test_reservation_check_without_an_internal_token_fails_closed`, `test_non_admin_without_a_grant_is_refused_before_the_reservation_check`, `test_internal_execute_reservation_is_not_checked`, `test_execute_uses_ports_arguments_and_dry_run_as_sent`); `tests/integration/test_execution_device_scope.py` (`test_execute_refuses_a_reservation_that_does_not_hold_the_device`, `test_execute_accepts_the_callers_reservation_holding_the_device`)
+  Pinned by: `services/execution/tests/test_manual_execute_reservation_scope.py` (`test_owner_runs_configure_under_their_own_reservation`, `test_non_admin_cannot_tag_a_run_with_another_users_reservation`, `test_non_admin_cannot_tag_a_run_with_a_reservation_without_the_device`, `test_admin_may_tag_a_run_with_another_users_reservation_holding_the_device`, `test_admin_cannot_tag_a_run_with_a_reservation_without_the_device`, `test_execute_without_a_reservation_asks_nothing`, `test_reservation_check_fails_closed`, `test_reservation_check_without_an_internal_token_fails_closed`, `test_non_admin_without_a_grant_is_refused_before_the_reservation_check`, `test_internal_execute_reservation_is_not_checked`, `test_execute_uses_ports_arguments_and_dry_run_as_sent`); `tests/integration/test_execution_device_scope.py` (`test_execute_refuses_a_reservation_that_does_not_hold_the_device`, `test_execute_accepts_the_callers_reservation_holding_the_device`); `services/execution/tests/test_peer_body_reads.py` (`test_the_execute_reservation_check_fails_closed`)
 - **CFG-EXEC-4.** The device and its template are read through inventory's internal
   routes with the internal token and 10 seconds; a 404 is 404 `Device <id> not found` or
   `Template <id> not found`, and any other failure is 503 `Failed to fetch device: <reason>`
   (or template), where the reason is HERD-authored: `upstream service answered HTTP <status>`,
   `upstream service unreachable (<ClassName>)`, `upstream service answered with a malformed body`
-  (a body that is not JSON or not a JSON object), or the exception's class name. The
+  (a body that is not JSON, is nested past the decoder's recursion limit, or is not a
+  JSON object), or the exception's class name. The
   exception text goes to the log message only. \
   Enforced in: `services/execution/app/services/execution_service.py` (`fetch_device`, `fetch_template`, `_fetch_inventory_internal`, `_inventory_failure_text`) \
-  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_returns_payload`, `test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`)
+  Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_returns_payload`, `test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_peer_body_reads.py` (`test_the_on_demand_reads_answer_503_malformed`)
 - **CFG-EXEC-5.** Once the gate (CFG-GATE-4) passes, a call answers 201 with the run
   whatever its outcome; only a refused `configure` input (CFG-EXEC-10) changes the HTTP
   status. \
@@ -1686,12 +1692,12 @@ reservation can list the runs tagged with it.
   after the ownership check of CFG-RUN-1. The filter is part of the query, so `total`
   and paging count only those runs; a wiring consumer's run on a switch outside the
   caller's visibility (WIRE-DRIVER-5), or a recipe run filed under a hypervisor id,
-  is not listed. No token, a transport error, a non-200, a body that is not JSON, or a
-  body that is not `{"device_ids": [<str>, ...]}` is 503
+  is not listed. No token, a transport error, a non-200, a body `read_json_body`
+  refuses, or a body that is not `{"device_ids": [<UUID string>, ...]}` is 503
   `Could not verify device visibility; nothing was returned. Retry the request.` with
   no rows. An admin's list is not filtered and asks nothing. \
   Enforced in: `services/execution/app/routers/executions.py` (`_authorize_runs_list`, `list_runs`); `services/execution/app/services/device_visibility.py` (`fetch_visible_device_ids`, `resolve_caller_visibility`); `services/execution/app/services/execution_service.py` (`list_execution_runs`) \
-  Pinned by: `services/execution/tests/test_run_reads_device_visibility.py` (`test_owner_run_list_holds_only_visible_devices`, `test_owner_run_list_empty_when_no_device_is_visible`, `test_owner_run_list_device_filter_on_hidden_device_is_empty`, `test_owner_run_list_fails_closed_when_visibility_unanswerable`, `test_owner_run_list_ownership_is_still_the_first_gate`, `test_admin_run_list_is_unfiltered_and_asks_nothing`, `test_fetch_visible_device_ids_without_a_token_is_unanswerable`, `test_resolve_caller_visibility_is_none_for_admins`)
+  Pinned by: `services/execution/tests/test_run_reads_device_visibility.py` (`test_owner_run_list_holds_only_visible_devices`, `test_owner_run_list_empty_when_no_device_is_visible`, `test_owner_run_list_device_filter_on_hidden_device_is_empty`, `test_owner_run_list_fails_closed_when_visibility_unanswerable`, `test_owner_run_list_ownership_is_still_the_first_gate`, `test_admin_run_list_is_unfiltered_and_asks_nothing`, `test_fetch_visible_device_ids_without_a_token_is_unanswerable`, `test_resolve_caller_visibility_is_none_for_admins`); `services/execution/tests/test_peer_body_reads.py` (`test_the_visibility_read_fails_closed`)
 - **CFG-RUN-4.** `GET /runs/{id}` is for admins (403
   `Admin or superadmin role required`); an unknown run is 404 `Execution run not found`. \
   Enforced in: `services/execution/app/routers/executions.py` (`get_run`) \
@@ -1731,7 +1737,7 @@ reservation can list the runs tagged with it.
   call. A run whose arguments needed no masking, or one written before masking (no
   `method_kwargs_redacted`), is retried with its stored arguments. \
   Enforced in: `services/execution/app/routers/executions.py` (`retry_run`, `_recover_masked_kwargs`) \
-  Pinned by: `services/execution/tests/test_run_arguments_storage.py` (`test_retry_reads_a_masked_configuration_back_from_its_config_version`, `test_retry_of_a_masked_run_without_a_config_version_is_refused`, `test_retry_refuses_a_version_that_does_not_match_the_run`, `test_retry_fails_closed_when_the_config_version_cannot_be_read`, `test_retry_of_an_unmasked_run_reuses_its_stored_arguments`)
+  Pinned by: `services/execution/tests/test_run_arguments_storage.py` (`test_retry_reads_a_masked_configuration_back_from_its_config_version`, `test_retry_of_a_masked_run_without_a_config_version_is_refused`, `test_retry_refuses_a_version_that_does_not_match_the_run`, `test_retry_fails_closed_when_the_config_version_cannot_be_read`, `test_retry_of_an_unmasked_run_reuses_its_stored_arguments`); `services/execution/tests/test_peer_body_reads.py` (`test_the_retrys_config_read_fails_closed`)
 - **CFG-RUN-8.** Every run execution answers (the list, the detail, an execute, a
   retry) shows a configure refusal stored before issue #1457, whose message could quote
   the refused configuration, as its prefix followed by

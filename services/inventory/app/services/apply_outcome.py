@@ -5,10 +5,10 @@ scheduled apply (`apply_scheduler.fire_job`) push the same thing to the same
 execution endpoint family, so they must agree on two questions:
 
 1. Did the apply succeed? Only a 2xx answer whose JSON body is an object carrying a
-   run `status` of `SUCCESS` (any case) is a success. A missing or null status, a
-   body `read_json_body` cannot use (not JSON, nested past the decoder's limit, text no
-   response can render again, not an object) is a failure, never a success by default
-   (the scheduler's issue #720 rule, now the only rule).
+   run `status` of `SUCCESS` (any case) is a success. A status that is missing or
+   not a string, or a body `read_json_body` refuses (not JSON, nested past the
+   decoder's limit, text no response can render again, not an object), is a failure,
+   never a success by default (the scheduler's issue #720 rule, now the only rule).
 2. Which version does the device have applied? `devices.current_config_version_id`
    moves to the version on every successful apply that pushed for real, whichever
    path pushed it; a dry run pushes nothing and leaves the pointer alone
@@ -27,7 +27,7 @@ import uuid
 from dataclasses import dataclass
 
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import UpstreamBodyUnusable, is_uuid_text, read_json_body
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,25 +97,21 @@ class ApplyOutcome:
 
 
 def _parse_run_id(value: object) -> uuid.UUID | None:
-    if not value:
-        return None
-    try:
-        return uuid.UUID(str(value))
-    except (ValueError, TypeError):
-        return None
+    return uuid.UUID(value) if is_uuid_text(value) else None
 
 
 def judge_success_answer(resp) -> ApplyOutcome:
     """Judge a 2xx answer from execution `POST /execute` or `/execute/internal`."""
     try:
         data = read_json_body(resp, expect=dict)
-    except UpstreamBodyUnusable:
+    except UpstreamBodyUnusable as exc:
+        logger.warning("config apply: execution answered an unusable body (%s)", exc.reason)
         return ApplyOutcome(False, "failed", None, MALFORMED_ANSWER_ERROR)
     run_id = _parse_run_id(data.get("id"))
     raw_status = data.get("status")
-    if raw_status is None:
+    if not isinstance(raw_status, str):
         return ApplyOutcome(False, "failed", run_id, NON_SUCCESS_ERROR)
-    run_status = str(raw_status).lower()
+    run_status = raw_status.lower()
     if run_status == "success":
         return ApplyOutcome(True, "success", run_id, None)
     error = data.get("error")
@@ -165,10 +161,9 @@ def refusal_error(resp) -> str:
         str(raw)[:_LOGGED_BODY_LIMIT],
     )
     try:
-        data = read_json_body(resp, expect=dict)
+        detail = read_json_body(resp, expect=dict).get("detail")
     except UpstreamBodyUnusable:
         return text
-    detail = data.get("detail")
     if isinstance(detail, dict):
         message = detail.get("message")
         if isinstance(message, str) and message:
