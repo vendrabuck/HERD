@@ -1,0 +1,1 @@
+- Fixed: `POST /api/ai/commit` takes at most 200 devices, the most one reservation takes, and refuses more with a 422 at `devices` before it calls any other service. Such a commit used to write a topology, learn the bound from the reservation it could not create, and delete the topology again (#2041).

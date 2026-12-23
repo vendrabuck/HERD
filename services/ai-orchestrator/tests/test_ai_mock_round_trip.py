@@ -844,8 +844,39 @@ def _history(first: list[Message], segments) -> list[Message]:
     return history
 
 
+async def _end_with_call_turn(ai, first, dispatcher, streaming):
+    if not streaming:
+        return await ai.answer_reservation_question_with_tools(
+            messages=first, dispatcher=dispatcher
+        )
+    events = [
+        e
+        async for e in ai.answer_reservation_question_streaming(
+            messages=first, dispatcher=dispatcher
+        )
+    ]
+    assert isinstance(events[-1], AssistantDone)
+    return events[-1].result
+
+
+@pytest.mark.parametrize("provider", ["openai_compat"], indirect=True)
 @pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
-async def test_stack_twin_a_reply_ending_the_turn_with_a_call_replays(ai, provider, streaming):
+async def test_a_call_the_mock_sends_under_stop_is_dispatched_on_openai_compat(ai, streaming):
+    """The end-with-call reply in the OpenAI-compatible form, a call under
+    `finish_reason` `stop`, is a tool turn (AI-PROV-14, issue #1983), so the call runs;
+    the script's own words for that are the answer. The mock stacks run the Anthropic
+    form, where the reply ends the turn (the next test)."""
+    dispatcher = _Dispatcher()
+    first = _seed_question(f"herd-ai-mock:end-with-call {DEVICE}")
+    result = await _end_with_call_turn(ai, first, dispatcher, streaming)
+    assert dispatcher.calls == [("get_device", {"device_id": DEVICE})]
+    assert result.answer.endswith("the get_device call of end-with-call was dispatched")
+    assert (result.iteration, result.stop_reason) == (2, "end_turn")
+
+
+@pytest.mark.parametrize("provider", ["anthropic"], indirect=True)
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+async def test_stack_twin_a_reply_ending_the_turn_with_a_call_replays(ai, streaming):
     """tests/integration/test_ai_assistant_tools.py::
     test_a_reply_ending_the_turn_with_a_call_replays_on_the_mock: the end-with-call
     reply holds a get_device call under the stop reason that ends a turn; the loop
@@ -854,19 +885,7 @@ async def test_stack_twin_a_reply_ending_the_turn_with_a_call_replays(ai, provid
     been kept."""
     dispatcher = _Dispatcher()
     first = _seed_question(f"herd-ai-mock:end-with-call {DEVICE}")
-    if streaming:
-        events = [
-            e
-            async for e in ai.answer_reservation_question_streaming(
-                messages=first, dispatcher=dispatcher
-            )
-        ]
-        assert isinstance(events[-1], AssistantDone)
-        result = events[-1].result
-    else:
-        result = await ai.answer_reservation_question_with_tools(
-            messages=first, dispatcher=dispatcher
-        )
+    result = await _end_with_call_turn(ai, first, dispatcher, streaming)
     assert dispatcher.calls == []
     assert result.answer == ai_mock.END_WITH_CALL_ANSWER
     assert result.iteration == 1

@@ -109,13 +109,19 @@ def _aware(dt: datetime) -> datetime:
 # of the topology the commit creates, so a name accepted here is one cabling accepts.
 TOPOLOGY_NAME_MAX_LENGTH = 100
 
+# Mirrors the most `device_ids` a reservation create takes (`ReservationCreate` in
+# services/reservations/app/schemas/reservation.py), counted as sent, a repeated device
+# included, so a commit too large to book is refused before anything is written (issue
+# #2041). tests/unit/test_commit_booking_bounds_parity.py keeps the two equal.
+COMMIT_MAX_DEVICES = 200
+
 
 class CommitRequest(BaseModel):
     topology_name: ColumnText = Field(..., min_length=1, max_length=TOPOLOGY_NAME_MAX_LENGTH)
     purpose: ColumnText | None = Field(default=None, max_length=500)
     start_time: datetime
     end_time: datetime
-    devices: list[CommitDevice]
+    devices: list[CommitDevice] = Field(max_length=COMMIT_MAX_DEVICES)
     edges: list[CommitEdge] = Field(default_factory=list)
     # Additive and optional (D1): existing device-only commit requests still
     # validate unchanged.
