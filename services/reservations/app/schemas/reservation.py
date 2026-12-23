@@ -895,6 +895,15 @@ class ReservationActivity(BaseModel):
     scope: str
 
 
+class OwnerDeviceAccessResponse(BaseModel):
+    """`GET /{id}/owner-device-access` (issue #2169, RES-PATCH-16): whether a device the
+    caller adds to this reservation is judged for its owner (RES-PATCH-7), and against
+    which device ids. `judged` false is answered alone, with no `device_ids`."""
+
+    judged: bool
+    device_ids: list[str] | None = None
+
+
 class CablePeerName(BaseModel):
     """A switch at the far end of one of a reservation device's cables, by id and name
     only."""

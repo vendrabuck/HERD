@@ -158,6 +158,14 @@ export interface ReservationActivitySummary {
   scope: string;
 }
 
+// GET /reservations/{id}/owner-device-access (issue #2169, RES-PATCH-16): the
+// device ids an admin's add to this reservation is judged against. `judged`
+// false comes alone, with no `device_ids`.
+export interface OwnerDeviceAccessResponse {
+  judged: boolean;
+  device_ids?: string[] | null;
+}
+
 // GET /reservations/{id}/devices/{device_id}/cable-peer-names (issue #2141,
 // RES-VIEW-9): the far ends of one reservation device's cables, by name only.
 export interface CablePeerName {

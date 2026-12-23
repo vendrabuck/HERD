@@ -137,6 +137,10 @@
       "/{reservation_id}/long-running"
     ],
     [
+      "GET",
+      "/{reservation_id}/owner-device-access"
+    ],
+    [
       "PATCH",
       "/{reservation_id}/purpose-category"
     ],
@@ -480,6 +484,16 @@
         "note": "anyOf"
       },
       "required": [],
+      "type": "object"
+    },
+    "OwnerDeviceAccessResponse": {
+      "properties": {
+        "device_ids": "anyOf",
+        "judged": "boolean"
+      },
+      "required": [
+        "judged"
+      ],
       "type": "object"
     },
     "OwnsActiveResponse": {
