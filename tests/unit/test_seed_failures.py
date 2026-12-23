@@ -1330,18 +1330,16 @@ def test_the_seeds_listing_bound_is_the_services_page_bound():
 
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("kind", LISTING_WALKS)
-@pytest.mark.parametrize(
-    "case", ["ignores-skip-huge-total", "honest-total-one-page-over-the-bound"]
-)
+@pytest.mark.parametrize("case", ["never-ends-huge-total", "honest-total-one-page-over-the-bound"])
 def test_a_listing_not_ended_within_the_bound_stops_the_seed(kind, case):
-    """Issue #1991: a listing that has not ended after 200 pages (the stack ignores
-    `skip`, or its `total` is past what 200 pages hold) gets exactly 200 requests and
+    """Issue #1991: a listing that has not ended after 200 pages (the stack answers new
+    rows for ever, or its `total` is past what 200 pages hold) gets exactly 200 requests and
     raises SeedRequestError with the fixed line, so the run exits 1 with its failure
     line; it never builds on the rows read. With the bound removed, request 201
     raises _ListingHardStop and the test fails at once."""
     page = _page_of(kind)
-    if case == "ignores-skip-huge-total":
-        client, seen = _listing_client(_same_full_page, 10**9)
+    if case == "never-ends-huge-total":
+        client, seen = _listing_client(_honest_rows(10**9), 10**9)
     else:
         held = SEED_LISTING_BOUND * page + 1
         client, seen = _listing_client(_honest_rows(held), held)
@@ -1379,6 +1377,175 @@ def test_a_short_page_ends_a_listing_whose_total_claims_more(kind):
     client, seen = _listing_client(_honest_rows(page + 1), 10**9)
     assert _walk_users(kind, client) == [{"id": f"u{i}"} for i in range(page + 1)]
     assert len(seen) == 2
+
+
+# -- issue #2021: a listing walk counts distinct rows and checks its total --------------
+
+NOTIFICATIONS = f"{API_ROOT}/notifications/notifications"
+
+
+def _walk_notifications(client: httpx.Client) -> list[dict]:
+    return manual._all_notifications(client)
+
+
+EVERY_WALK = {
+    "fetch_all_items": (lambda c: _walk_users("fetch_all_items", c), "/auth/users"),
+    "_all_accounts": (users._all_accounts, "/auth/users"),
+    "_all_notifications": (_walk_notifications, "/notifications/notifications"),
+}
+_PAGES = {"_all_notifications": manual.NOTIFICATION_PAGE}
+
+
+def _size(kind: str) -> int:
+    return _PAGES.get(kind) or _page_of(kind)
+
+
+def _raw_listing_client(answer) -> tuple[httpx.Client, list[int]]:
+    """A client answering the listing's n-th request (from 0), asked at offset `start`,
+    with `answer(n, start, limit)`: a dict as JSON, bytes as they are. Records the
+    offsets; request SEED_LISTING_BOUND + 1 raises _ListingHardStop."""
+    starts: list[int] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        starts.append(int(params["skip"] if "skip" in params else params["offset"]))
+        if len(starts) > SEED_LISTING_BOUND:
+            raise _ListingHardStop(f"request {len(starts)} for the listing")
+        body = answer(len(starts) - 1, starts[-1], int(params["limit"]))
+        if isinstance(body, bytes):
+            return httpx.Response(200, content=body)
+        return httpx.Response(200, json=body)
+
+    return httpx.Client(transport=httpx.MockTransport(handle)), starts
+
+
+_ABSENT = object()
+UNUSABLE_SEED_TOTALS = {
+    "true": True,
+    "false": False,
+    "minus-one": -1,
+    "null": None,
+    "string": "500",
+    "with-a-fraction": 6.0,
+    "absent": _ABSENT,
+}
+
+
+@pytest.mark.parametrize("kind", EVERY_WALK)
+@pytest.mark.parametrize("total", UNUSABLE_SEED_TOTALS.values(), ids=UNUSABLE_SEED_TOTALS.keys())
+def test_a_listing_page_without_a_usable_total_stops_the_seed(kind, total):
+    """A full page whose `total` is a boolean or negative used to end the walk with that
+    page as the whole listing, and an absent, null, or string one raised a KeyError or a
+    TypeError outside the seed's failure line. Each now fails naming the route."""
+    walk, route = EVERY_WALK[kind]
+
+    def answer(page: int, start: int, limit: int) -> dict:
+        body: dict = {"items": _honest_rows(2 * limit)(page, start, limit)}
+        if total is not _ABSENT:
+            body["total"] = total
+        return body
+
+    client, starts = _raw_listing_client(answer)
+    with pytest.raises(SeedRequestError) as raised:
+        walk(client)
+    assert str(raised.value) == (
+        f"GET {API_ROOT}{route} answered 200: the listing page has no usable total"
+    )
+    assert starts == [0]
+
+
+UNREADABLE_LISTING_PAGES = {
+    "not-json": b"<html>listing-marker</html>",
+    "too-deep": b"[" * 100_000 + b"]" * 100_000,
+    "a-list": b"[]",
+    "no-items": b'{"total": 1}',
+    "items-not-a-list": b'{"items": {"id": "u1"}, "total": 1}',
+    "row-not-an-object": b'{"items": ["listing-marker"], "total": 1}',
+    "row-without-an-id": b'{"items": [{"name": "listing-marker"}], "total": 1}',
+    "row-id-not-a-string": b'{"items": [{"id": ["listing-marker"]}], "total": 1}',
+}
+
+
+@pytest.mark.parametrize("kind", EVERY_WALK)
+@pytest.mark.parametrize(
+    "body", UNREADABLE_LISTING_PAGES.values(), ids=UNREADABLE_LISTING_PAGES.keys()
+)
+def test_a_listing_page_that_cannot_be_read_stops_the_seed(kind, body):
+    walk, route = EVERY_WALK[kind]
+    client, _starts = _raw_listing_client(lambda page, start, limit: body)
+    with pytest.raises(SeedRequestError) as raised:
+        walk(client)
+    assert str(raised.value) == (
+        f"GET {API_ROOT}{route} answered 200: the listing page could not be read"
+    )
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("kind", EVERY_WALK)
+def test_a_stack_that_repeats_its_first_page_stops_the_seed(kind):
+    """A stack that ignores the offset and answers page 1 again, with a `total` of two
+    pages, used to end the walk with page 1 twice and page 2 never read. The accounts
+    walk (oldest first, so a repeat is never honest) fails on the second page; the two
+    that may meet a newest-first listing drop repeats, never reach `total`, and fail at
+    the page bound."""
+    walk, route = EVERY_WALK[kind]
+    size = _size(kind)
+    client, starts = _raw_listing_client(
+        lambda page, start, limit: {"items": _same_full_page(page, start, limit), "total": 2 * size}
+    )
+    with pytest.raises(SeedRequestError) as raised:
+        walk(client)
+    if kind == "_all_accounts":
+        assert starts == [0, size]
+        reason = "the listing repeated a row"
+    else:
+        assert len(starts) == SEED_LISTING_BOUND
+        reason = "the listing did not end within 200 pages"
+    assert str(raised.value) == f"GET {API_ROOT}{route} answered 200: {reason}"
+
+
+@pytest.mark.parametrize("kind", EVERY_WALK)
+def test_an_honest_two_page_listing_is_read_whole(kind):
+    """The control: an integer `total` ends the walk after the page that reaches it."""
+    walk, _route = EVERY_WALK[kind]
+    size = _size(kind)
+    client, starts = _raw_listing_client(
+        lambda page, start, limit: {
+            "items": _honest_rows(2 * size)(page, start, limit),
+            "total": 2 * size,
+        }
+    )
+    assert walk(client) == [{"id": f"u{i}"} for i in range(2 * size)]
+    assert starts == [0, size]
+
+
+@pytest.mark.parametrize("kind", ["fetch_all_items", "_all_notifications"])
+def test_a_row_created_during_a_newest_first_walk_is_dropped_not_doubled(kind):
+    """Why those two drop a repeat: on a newest-first listing a row created after page 1
+    was read pushes that page's last row onto page 2 again, an honest answer. Every row
+    held when the walk began is read once."""
+    walk, _route = EVERY_WALK[kind]
+    size = _size(kind)
+    held = [{"id": f"u{i}"} for i in range(2 * size)]
+
+    def answer(page: int, start: int, limit: int) -> dict:
+        now = held if page == 0 else [{"id": "new"}, *held]
+        return {"items": now[start : start + limit], "total": len(now)}
+
+    client, starts = _raw_listing_client(answer)
+    assert walk(client) == held
+    assert starts == [0, size, 2 * size]
+
+
+def test_the_seeds_total_test_is_the_services_total_test():
+    """The seed's copy of `is_page_total` answers every kind of JSON value as the
+    services' does (the seed does not import herd_common)."""
+    from herd_common.upstream_body import is_page_total
+
+    values = [True, False, None, -1, -(10**30), 0, 1, 500, 10**30, 0.0, 1.0, -1.5]
+    values += [float("inf"), float("nan"), "500", "", [], [500], {}, {"total": 1}]
+    assert [seed_client.is_page_total(v) for v in values] == [is_page_total(v) for v in values]
+    assert [v for v in values if seed_client.is_page_total(v)] == [0, 1, 500, 10**30]
 
 
 MEMBERSHIP_WRITES = [

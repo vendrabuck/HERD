@@ -44,6 +44,7 @@ from app.services.driver_loader import (
     extract_driver_package,
     load_driver,
 )
+from app.services.driver_structure import MISSING_DRIVER_PY, driver_structure_errors
 from app.services.package_validator import validate_package
 from herd_common.bounded_tar import DRIVER_PACKAGE_CEILINGS, MAX_TAR_READ_BYTES
 from httpx import ASGITransport, AsyncClient
@@ -417,8 +418,37 @@ def test_a_large_honest_package_extracts_unchanged(tmp_path):
 _DRIVERS = Path(__file__).parents[3] / "drivers"
 
 
+def _driver_packages(root: Path) -> list[str]:
+    """The driver packages directly under ``root``: the folders that hold a driver.py, as
+    ``driver_structure_errors`` asks. Any other entry is not one (issue #2266): importing
+    drivers/layer2_contract.py leaves a ``__pycache__`` folder beside the packages."""
+    return sorted(path.parent.name for path in root.glob("*/driver.py"))
+
+
+def test_a_listing_of_drivers_takes_only_driver_packages(tmp_path):
+    (tmp_path / "real_l1").mkdir()
+    (tmp_path / "real_l1" / "driver.py").write_bytes(VALID_L1_DRIVER)
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "layer2_contract.cpython-312.pyc").write_bytes(b"\0")
+    (tmp_path / ".cache").mkdir()
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "layer2_contract.py").write_text("VALUE = 1\n")
+    (tmp_path / "driver.py").write_bytes(VALID_L1_DRIVER)
+    (tmp_path / "README.txt").write_text("not a package\n")
+
+    assert _driver_packages(tmp_path) == ["real_l1"]
+    assert "mock_l1" in _driver_packages(_DRIVERS)
+    # The product's own check draws the same line, entry by entry, in both folders.
+    for root in (tmp_path, _DRIVERS):
+        assert _driver_packages(root) == sorted(
+            entry.name
+            for entry in root.iterdir()
+            if driver_structure_errors(entry, "Layer 1 Switch") != [MISSING_DRIVER_PY]
+        )
+
+
 @pytest.mark.parametrize("tar_format", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT], ids=["pax", "gnu"])
-@pytest.mark.parametrize("package", sorted(p.name for p in _DRIVERS.iterdir() if p.is_dir()))
+@pytest.mark.parametrize("package", _driver_packages(_DRIVERS))
 def test_every_checked_in_driver_package_extracts_byte_for_byte(tmp_path, package, tar_format):
     source = _DRIVERS / package
     files = {

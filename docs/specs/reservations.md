@@ -40,7 +40,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
 | Reservation | One booking: owner, window `[start_time, end_time)`, status, purpose text, optional purpose category, optional parent topology | reservations | `reservations` table (`Reservation` in `services/reservations/app/models/reservation.py`) |
-| Device membership | One device booked by one reservation. `device_id` is a bare inventory id, no foreign key | reservations | `reservation_devices` (`ReservationDevice`) |
+| Device membership | One device booked by one reservation. `device_id` is a bare inventory id, no foreign key; `device_name` is the name the device had when it joined, null when not known (RES-CREATE-24) | reservations | `reservation_devices` (`ReservationDevice`, `device_name` from migration 0026) |
 | Dynamic request | One requested hypervisor-backed instance. Its `id` is the request id execution keys idempotent creation on; `template_id` is a bare inventory template id | reservations | `reservation_dynamic_requests` (`ReservationDynamicRequest`) |
 | Topology type | `PHYSICAL` or `CLOUD`, derived from the booked devices | reservations (copied from inventory) | `reservations.topology_type` |
 | Parent topology | The topology the booking was made from. `topology_id` is a bare cabling id, no foreign key | cabling | `reservations.topology_id` |
@@ -338,12 +338,12 @@ as confirmed under its lock (RES-PATCH-15).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
+| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-24, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-LIST-16, RES-PURPOSE-17, RES-ACTIVITY-11 |
-| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-PURPOSE-17 |
+| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-VIEW-10, RES-PURPOSE-17 |
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
-| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-PURPOSE-17 |
+| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-VIEW-10, RES-PURPOSE-17 |
 | PATCH | `/{id}` | owner, or any admin | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
 | GET | `/{id}/owner-device-access` | owner, or any admin; the owner's visible device ids only to an admin on another user's reservation | 200 | RES-PATCH-16 |
 | DELETE | `/{id}` | owner, or any admin | 204 | RES-CANCEL-1 to RES-CANCEL-5 |
@@ -574,6 +574,29 @@ The status a new booking starts in is RES-CREATE-12 to RES-CREATE-16 (section 4)
   and the two ends of each line, by proposal role (AI-COMMIT-11). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`RefusalNamingIds`, `_fetch_devices`, `_fetch_dynamic_templates`, `_validate_topology_connectivity`); `services/reservations/app/routers/reservations.py` (`_refusal_response`); `frontend/src/lib/reservationRefusal.ts` (`refusedByNameText`); `frontend/src/lib/windowConflictToast.ts` (`toastReservationSaveFailure`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
   Pinned by: `services/reservations/tests/test_refusal_ids_beside.py` (`test_a_create_naming_devices_inventory_leaves_out_lists_them_beside_the_sentence`, `test_an_edit_naming_a_missing_device_lists_it_beside_the_sentence`, `test_a_dynamic_request_naming_a_missing_template_lists_it_beside_the_sentence`, `test_unreachable_edges_name_their_two_devices_beside_the_sentence`, `test_a_refusal_that_names_no_id_answers_its_sentence_alone`); `frontend/src/test/lib/reservationRefusal.test.ts` (`names a device that was not found, without saying whether it is deleted or hidden`, `names a template through its own lookup, else in words`, `names both ends of each line that cannot be wired, and bounds the list`, `is null for any other failure, so the caller shows the server's sentence`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`names a device the server did not find, not by the id in its sentence (issue #2152)`, `names a dynamic template the server did not find, from the list it was picked in (issue #2152)`); `frontend/src/test/components/EditDevicesModal.test.tsx` (`names a device the server did not find, not by its id (issue #2152)`); `tests/integration/test_names_not_ids.py` (`test_a_create_naming_a_deleted_device_answers_its_id_beside_the_sentence`)
+- **RES-CREATE-24.** A reservation keeps, with each device it holds, the name the device
+  had when it joined the reservation (`reservation_devices.device_name`, issue #2150), so
+  that the device still has a name after it is deleted, as execution deletes every
+  instance device when its reservation ends. The name is written in the transaction that
+  writes the membership, from the device record the writer already read, so no writer makes
+  a call for it, and it is one the reservation's owner could read then: a create stores
+  what the owner's own token read (RES-CREATE-9); a device edit stores the name of each
+  ADDED device, which the owner can see whoever edits (RES-PATCH-7); and the attach of
+  instance devices (RES-DYN-11), which reads as the system, stores a name only from a
+  record with a `request_id`, the one kind of device inventory shows its reservation's
+  owner through the reservation (INV-VIS-9). It is never
+  refreshed: a device that stays in the reservation keeps the name it joined with, whatever
+  it is renamed to. Only a missing name is filled in, by the owner's own edit of the device
+  set (not by an admin's, whose read says nothing of what the owner may still see) or by
+  RES-SWEEP-12. A device an edit removes takes its name with it. The name is stored as
+  inventory gave it, never trimmed; a name that is not a string, is empty or only white
+  space, holds a NUL, or is longer than 255 characters is not stored, nor is the id in its
+  place. The column is null, "not known", for such a name, for a device whose record could
+  not be read, and on a row written before migration 0026, which fills in nothing, or by a
+  replica of the release before it, whose own device edits leave the names of the devices
+  they keep in place. \
+  Enforced in: `services/reservations/app/models/reservation.py` (`ReservationDevice`, `Reservation`, `usable_device_name`, `DEVICE_NAME_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`create_reservation`, `update_reservation`, `apply_provision_result`, `_device_names`, `_judged_as_system`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_only_a_name_the_column_takes_is_kept_and_as_given`, `test_create_stores_each_devices_name`, `test_an_edit_names_the_added_device_and_keeps_the_name_a_device_joined_with`, `test_only_the_owners_own_edit_names_a_kept_device_that_has_no_name`, `test_an_admins_edit_stores_no_name_the_owner_could_not_read`, `test_the_attach_names_instance_devices_only`, `test_the_scan_sees_a_write_past_the_two_methods`, `test_the_scan_passes_a_read_and_a_write_through_the_methods`, `test_no_writer_goes_past_the_methods_that_take_the_names`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_upgrade_adds_one_nullable_column_every_existing_row_reads_null`, `test_a_replica_of_the_release_before_writes_the_upgraded_table`, `test_offline_sql_on_postgres_is_one_add_and_one_drop`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`)
 
 **Out of scope.** The AI-generated "commit a proposal" flow that creates a topology and
 then a reservation lives in ai-orchestrator (`ai-features.md`). The create modal's live
@@ -1142,8 +1165,8 @@ pending-prune rules are in section 8.12, the purpose reconciler rules in section
 One expiration tick runs, in order: the expiration cycle (claim due `PENDING` rows, fail
 elapsed `PENDING` rows, auto-complete, both provisioning backstops, commit, release
 completed rows' devices, activate claimed rows, release timed-out rows' devices), the
-reminder cycle, the fork reconcile (archive, wiring heal, missing-fork backstop), and the
-pending-prune reconcile.
+reminder cycle, the fork reconcile (archive, wiring heal, missing-fork backstop), the
+pending-prune reconcile, and the names of instance devices that lack one.
 
 **Rules.**
 
@@ -1157,16 +1180,33 @@ pending-prune reconcile.
   transaction; 0 disables reminders. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_reminder_cycle`) \
   Pinned by: `services/reservations/tests/test_expiry_reminder.py` (`test_reminder_not_repeated_across_ticks`, `test_reminder_stamp_and_event_commit_together`, `test_lead_window_zero_disables_reminder`)
-- **RES-SWEEP-10.** Every tick runs four steps, each once: `_run_expiration_cycle`,
-  `_run_reminder_cycle`, `_run_fork_archive_reconcile`, `_run_pending_prune_reconcile`.
+- **RES-SWEEP-10.** Every tick runs five steps, each once: `_run_expiration_cycle`,
+  `_run_reminder_cycle`, `_run_fork_archive_reconcile`, `_run_pending_prune_reconcile`,
+  `name_live_instance_devices`.
   A failure in one step is logged at ERROR and does not stop the loop or skip any
   other step. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`expiration_loop`) \
-  Pinned by: `services/reservations/tests/test_coverage_gaps.py` (`test_expiration_loop_awaits_exactly_the_four_named_steps_and_the_sleep`, `test_expiration_loop_runs_every_step_and_a_failing_step_skips_none`)
+  Pinned by: `services/reservations/tests/test_coverage_gaps.py` (`test_expiration_loop_awaits_exactly_the_five_named_steps_and_the_sleep`, `test_expiration_loop_runs_every_step_and_a_failing_step_skips_none`)
 - **RES-SWEEP-11.** Purpose classification runs on its own task and interval, never
   inside the expiration loop. \
   Enforced in: `services/reservations/app/main.py` (`lifespan`); `services/reservations/app/tasks/expiration.py` (`purpose_classify_loop`) \
   Pinned by: `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_purpose_classify_task_uses_its_own_interval_setting`); `services/reservations/tests/test_coverage_gaps.py` (`test_expiration_loop_no_longer_drives_purpose_classify_reconcile`)
+- **RES-SWEEP-12.** Each tick stores the name of nameless instance devices of live
+  reservations (RES-CREATE-24): it takes the next at most 50 (`DEVICE_NAME_FILL_BATCH`)
+  memberships without a name on `PENDING_PROVISION` and `ACTIVE` reservations with a
+  dynamic request, in (`reservation_id`, `device_id`) order, going on where the last tick
+  stopped and starting again after the last one, reads each device through inventory's
+  internal per-device route, and stores the name of each that is an instance device. Any
+  other device of such a reservation stays nameless, since nothing here says its owner may
+  still see it. The write touches only a membership still without a name and leaves the
+  reservation's `updated_at` where it is; with no nameless membership inventory is asked
+  nothing. So a reservation that was live at the upgrade, or was written meanwhile by a
+  replica of the release before, or whose instance device could not be read at the attach,
+  has the name before its instance is torn down, as long as one pass reaches it first.
+  A shutdown that cancels the loop during the read ends it there, and no name of that
+  batch is stored. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`name_live_instance_devices`, `DEVICE_NAME_FILL_BATCH`); `services/reservations/app/tasks/expiration.py` (`expiration_loop`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_sweep_names_a_nameless_instance_device_of_a_live_reservation`, `test_the_sweep_asks_nothing_when_no_instance_booking_lacks_a_name`, `test_devices_that_cannot_be_named_never_hold_the_batch`, `test_the_sweep_never_writes_over_a_name_stored_meanwhile`, `test_a_cancel_during_the_sweeps_read_ends_the_loop_and_stores_no_name`); `services/reservations/tests/test_kept_device_names_live_pg.py` (`test_the_sweep_reaches_every_nameless_instance_device_once`)
 
 **Out of scope.** What execution does with the events.
 
@@ -1640,7 +1680,8 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   tell them apart) and `Unknown device` for an admin, whose reads hold every device that
   exists; `Unknown device` when the reads failed. No read returns more to a non-admin
   than before: the batch read answers only devices the caller may already read one by
-  one. \
+  one. On a reservation that has ended the name it kept stands in for `Hidden device` and
+  `Unknown device` (RES-VIEW-10). \
   Enforced in: `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`, `LOADING_NAME_LABEL`, `HIDDEN_DEVICE_LABEL`, `DeviceNameState`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/components/reservations/ActivitySection.tsx` (`ActivitySection`) \
   Pinned by: `frontend/src/test/hooks/useDeviceNames.test.tsx` (`names from the listing and asks the batch read once for exactly the ids it lacks`, `asks nothing when the listing names every id`, `does not ask again on a new render, a new array, or another order of the same ids`, `waits for the listing before asking the batch read, and is pending meanwhile`, `is pending while the batch read is out, and failed once it fails`, `asks the batch read for every id when the listing fails`, `labels an id the batch read answered without, for a %s, %s`, `takes a given map in place of the listing, and reads no listing`, `asks nothing and is not settled while disabled`, `treats a name of only white space as none, and asks the batch read for it`, `a %s reads Unnamed device for a device the batch read returns with a name of only white space, never Hidden device`, `never answers any part of an id as text, in any state`); `frontend/src/test/lib/deviceLabels.test.ts` (`says Hidden device to a non-admin and Unknown device to an admin for an id the batch read answered without`, `says Loading name while a read is out (admin %s)`, `says Unknown device when no name could be had (admin %s)`, `says Unnamed device for a device returned with no name (admin %s)`, `the words are fixed`); `frontend/src/test/components/ActivitySection.test.tsx` (`names a device the batch read returns, for its owner who is a %s, in both places`, `says Hidden device to a regular user for an id the batch read answered without`, `says Hidden device to a regular user on someone else's reservation (the calendar's dialog) when the batch read leaves the device out`, `says Unknown device to an admin for an id the batch read answered without (one that no longer exists)`, `says Unknown device, not Hidden device and never the id, when the batch read fails`, `says Loading name, never the id, while the batch read is out`, `sends no batch request when the listing names every device`); `services/inventory/tests/test_dynamic_visibility.py` (`test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`, `test_owner_sees_the_instance_device_their_live_reservation_holds`)
 - **RES-VIEW-6.** Another page opens one reservation's detail dialog on the Reservations
@@ -1680,7 +1721,9 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   list alone, by one rule for every viewer and in every status (`topology.md`,
   TOPO-CONN-15 and TOPO-CONN-16, issue #2154): a device the viewer may not see is named
   when the row's device is a device under test and reads `Hidden device` when it is
-  anything else, such as a switch or a dynamic instance. \
+  anything else, such as a switch or a dynamic instance. On a reservation that has ended
+  the name it kept stands in for `Hidden device` and `Unknown device` in the Routes tab's
+  labels and an Inventory row's title, never in the `Connected To` column (RES-VIEW-10). \
   Enforced in: `frontend/src/components/reservations/ReservationRoutesTab.tsx` (`ReservationRoutesTab`, `hopLabel`); `frontend/src/components/reservations/ReservationInventoryTab.tsx` (`ReservationInventoryTab`, `rowNameState`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`ReservationDetailModal`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
   Pinned by: `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names the instance device and the granted switch from one batch read, for the ids the listing lacks only`, `says Unknown device to an admin for an id the batch read answered without`, `says Loading name while the batch read is out and Unknown device when it fails, never the id`, `keeps Hidden device for a hop the server redacted, and asks nothing for it`, `renders a reachable route card with device names and hop count`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a %s's row whose device read answers %d reads %s, never the id`, `a row says Loading name while its device read is out`, `a row whose device read answers a name of only white space reads Unnamed device`); `frontend/src/test/lint/reservationDeviceNames.test.ts` (`no file but the shared source and the listed ones calls a raw name read`, `no reservation screen cuts a device's id`, `every honest cut still matches its line, so the list never outlives its reason`); `tests/integration/test_device_names_for_regular_users.py` (`test_a_regular_users_reads_name_the_granted_switch_and_the_one_they_may_not_see`); `tests/e2e/test_device_names_regular_user_playwright.py` (`test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_tabs`)
 - **RES-VIEW-9.** Withdrawn (issue #2154): it described a route of this service that
@@ -1688,6 +1731,29 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   exists. The cable list, `GET /api/cabling/connections`, names the far ends of a device
   under test's cables, and of any other device's only those the caller may read
   (`topology.md`, TOPO-CONN-15).
+- **RES-VIEW-10.** Every reservation answer carries `device_names`, the names RES-CREATE-24
+  keeps, by device id: only once the reservation is `COMPLETED`, `CANCELLED`, or `FAILED`,
+  and only for a device whose name is known; `{}` otherwise. Until it has ended inventory
+  refuses to delete a device it holds (`inventory.md`), so its current name can be read and
+  no other is needed. Only the reservation's owner and admins are answered it: every route
+  but the calendar answers no one else, and the calendar empties it on another user's row
+  for a non-admin, who gets that row only while every device of it is visible to them, so
+  can read each name it has now (RES-CAL-3; a row with a deleted device they do not get at
+  all). The screens show a kept name where `useDeviceNames` (RES-VIEW-5), or a row's own
+  read on the Inventory tab (RES-VIEW-8), has none to give: the read answered without the
+  device, or failed. A name a read answers always wins, so a renamed device that exists
+  reads by its new name to anyone who may read it. To the owner a kept name stands in both
+  for a device that was deleted and for one they may no longer see. Inventory never tells a
+  non-admin which of the two it is (INV-VIS-6), so neither does the screen, and in both the
+  name is one they could read when the device joined. For a device that still exists but is
+  now hidden from them this departs from item 3 of issue #2150, by the project owner's
+  decision of 2026-12-22, because they read that name when they booked, a name given to the
+  device after it was hidden never reaches them, and inventory answers a regular user the
+  same for a hidden device and a deleted one. `Hidden device` and `Unknown device` stay
+  where no name was kept, and `Hidden device` for a device hidden from the owner of a
+  reservation that has not ended. \
+  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `ENDED_STATUSES`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`); `services/reservations/app/routers/reservations.py` (`_withhold_from_other_users`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_names_are_answered_only_once_the_reservation_has_ended`, `test_another_regular_user_is_answered_no_kept_name`); `frontend/src/test/lib/deviceLabels.test.ts` (`with a kept name, %j reads %s, for either role`, `a kept name of only white space is none`); `frontend/src/test/hooks/useDeviceNames.test.tsx` (`labels a device by its kept name only where the reads have none, and never as a read name (issue #2150)`); `frontend/src/test/components/ActivitySection.test.tsx` (`names a deleted device, in both places, by the name the reservation kept, to its owner who is a %s (issue #2150)`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a row whose device read answers %d reads %s when the reservation kept the name vm-1 (issue #2150)`, `a kept name never names the far end of a cable that the viewer may not read (issues #2150, #2154)`); `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names a deleted device by the name the reservation kept (issue #2150)`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`); `tests/e2e/test_deleted_device_names_playwright.py` (`test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
@@ -1762,7 +1828,10 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   past the bound, `Hidden device` or `Unknown device` once answered without it,
   `Unknown device` after a failure), in gray, with the same words as its tooltip, never
   any part of the id, so a failed or forbidden device read never hides a booking. A
-  deleted device, which no read names (an admin's past rows), reads `Unknown device`.
+  deleted device, which no read names (an admin's past rows), reads by the name its
+  reservations kept (RES-VIEW-10), a name like any other in the sort, and, when they kept
+  different ones, by that of the reservation created last; `Unknown device` when none was
+  kept.
   The wait is held per calendar request: a new window or status filter shows the
   loading line while the calendar loads, then waits for its own rows' names, so its rows
   are drawn once too. Once a request's timeline is drawn, no refetch takes it away or
@@ -1772,7 +1841,7 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   empty range says `No reservations in this range` without waiting for the names, and a
   calendar that cannot be loaded shows its error (RES-CAL-3) without waiting either. \
   Enforced in: `frontend/src/pages/ReservationCalendarPage.tsx` (`ReservationCalendarPage`, `CALENDAR_NAMES_WAIT_MS`, `DeviceRowLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
-  Pinned by: `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`draws nothing but the loading line until the device list answers, then the rows once, in name order`, `when the device list fails, the batch read names every row, and the rows are drawn once in name order`, `fails open: when both reads fail, the rows are drawn with words, never an id, in id order`, `draws the rows with Loading name when the names have not settled within the bound`, `never blanks a drawn timeline while either list refetches, a failed device list included`, `a device the listing does not hold is named through the batch read, and the rows wait for it`, `a %s's row for a device the batch read answered without reads %s, after the named rows`, `a new window waits for its own rows' names, so its rows are drawn once too`, `an empty range says so at once: only rows wait for the names`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`)
+  Pinned by: `frontend/src/test/pages/ReservationCalendarPage.test.tsx` (`draws nothing but the loading line until the device list answers, then the rows once, in name order`, `when the device list fails, the batch read names every row, and the rows are drawn once in name order`, `fails open: when both reads fail, the rows are drawn with words, never an id, in id order`, `draws the rows with Loading name when the names have not settled within the bound`, `never blanks a drawn timeline while either list refetches, a failed device list included`, `a device the listing does not hold is named through the batch read, and the rows wait for it`, `a %s's row for a device the batch read answered without reads %s, after the named rows`, `a deleted device's row is named, and sorted, by the name its latest booking kept (issue #2150)`, `a new window waits for its own rows' names, so its rows are drawn once too`, `an empty range says so at once: only rows wait for the names`); `tests/e2e/test_reservations.py` (`test_calendar_overlapping_blocks_are_each_visible_and_clickable`)
 
 **Out of scope.** Utilization reports (`GET /reports/utilization` and its CSV) live in
 this service but belong to `operations-and-observability.md`.
@@ -2072,15 +2141,22 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   unavailable`; a transport failure is 503. An error body that does not parse (not JSON,
   not UTF-8, nested deeper than the decoder's recursion limit, or holding `NaN`,
   `Infinity`, or a string or key with a lone surrogate, which no response can render
-  again) has no JSON detail: a 4xx keeps its status and answers `Cabling request
-  failed`, never the body's text, and a 5xx is `Cabling service is unavailable`. A 2xx whose body does not parse in the same sense is 503 `Cabling
+  again), or that nests deeper than `JSON_OBJECT_MAX_DEPTH` (63) levels, itself being
+  level 1, has no JSON detail: a 4xx keeps its status and answers `Cabling request
+  failed`, never the body's text, and a 5xx is `Cabling service is unavailable`. A 2xx
+  whose body does not parse in the same sense, or nests deeper than
+  `FORK_ANSWER_MAX_DEPTH` (65) levels, is 503 `Cabling
   service is unavailable`, except on save, where cabling most likely committed: 503
   `Cabling answered the save, but its answer could not be read; reload the fork to see
   whether the save was applied`, and the sweep's wiring heal (RES-FORK-13) stages the
-  version. A 2xx that parses to any other JSON value is relayed unchanged, and a 204 or
-  an empty 2xx relays as null (issue #1577). \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`_relay_cabling_fork_response`, `_relay_success_body`, `_cabling_detail`, `FORK_SAVE_ANSWER_UNREADABLE`, `CABLING_REQUEST_FAILED`) \
-  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`, `test_get_fork_cabling_5xx_with_structured_json_relays_detail`, `test_get_fork_cabling_5xx_with_non_json_body_keeps_generic_message`, `test_get_fork_cabling_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_a_cabling_5xx_without_a_json_body_is_503_cabling_service_is_unavailable`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_a_deep_cabling_error_body_is_relayed_like_any_body_that_does_not_parse`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`)
+  version. The depth is bounded because a relayed 2xx has no response model, so
+  FastAPI's encoder walks it in Python frames, and a value the decoder still reads can
+  be too deep for it (a 500 before issue #2033). The bound of a 2xx is 65, not the shared 63:
+  a fork and a version answer hold the canvas one level down, and cabling accepts and
+  answers a canvas of 64 levels (TOPO-SHAPE-2). Any other JSON value of a 2xx is
+  relayed unchanged, and a 204 or an empty 2xx relays as null (issue #1577). \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_relay_cabling_fork_response`, `_relay_success_body`, `_cabling_detail`, `FORK_ANSWER_MAX_DEPTH`, `FORK_SAVE_ANSWER_UNREADABLE`, `CABLING_REQUEST_FAILED`); `services/common/herd_common/upstream_body.py` (`read_relayed_body`) \
+  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`, `test_get_fork_cabling_5xx_with_structured_json_relays_detail`, `test_get_fork_cabling_5xx_with_non_json_body_keeps_generic_message`, `test_get_fork_cabling_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_a_cabling_5xx_without_a_json_body_is_503_cabling_service_is_unavailable`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_a_deep_cabling_error_body_is_relayed_like_any_body_that_does_not_parse`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`, `test_an_upstream_2xx_at_its_depth_bound_is_relayed_unchanged`, `test_an_upstream_2xx_past_its_depth_bound_is_503_with_fixed_wording`, `test_an_error_detail_is_relayed_at_the_bound_and_fixed_wording_past_it`); `services/common/tests/test_upstream_body.py` (`test_a_relayed_body_is_returned_at_its_bound_and_too_deep_one_level_past`); `tests/unit/test_fork_relay_depth.py` (`test_the_fork_relay_bound_is_the_canvas_bound_plus_its_envelope`)
 - **RES-FORK-11.** Every transition into `COMPLETED`, `CANCELLED`, or `FAILED` except
   the create-path flip failure and the elapsed-window failure asks cabling to archive the
   fork, three attempts, after the commit; failure is logged and never undoes the
@@ -2118,22 +2194,32 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_sweep_creates_missing_fork_and_stages_initial_wiring`); `services/reservations/tests/test_fork_backstop_giveup.py` (`test_backs_off_after_cap`, `test_the_backstop_bound_is_five_one_try_creates_of_ten_seconds`, `test_a_tick_asks_at_most_the_batch_once_each_and_every_row_in_turn`, `test_rows_cabling_keeps_refusing_never_starve_a_new_row`, `test_a_hung_cabling_holds_a_tick_for_at_most_the_batch_times_the_deadline`); `services/reservations/tests/test_wiring_refusal.py` (`test_the_sweep_asks_again_every_tick_for_a_port_claim_and_wires_once_freed`, `test_a_stored_value_never_shown_as_a_refusal_is_cleared_without_telling`)
 - **RES-FORK-15.** When cabling's active-fork listing fails, the whole fork reconcile
   (archive, heal, backstop) is skipped for that tick, a 200 whose body does not parse
-  or is not the declared shape included: an object whose `forks`, when present, is a
+  or is not the declared shape included: an object whose `forks` is a
   list of objects each with a UUID string `reservation_id` and an integer
   `latest_fork_version`, and whose `total`, when present, is a non-negative JSON integer
-  (not a boolean; issue #1977). A wrong field is refused before it is converted, so its
+  (not a boolean; issue #1977). A page with no `forks` key, on the first request or a
+  later one, is such a failure and not an empty page (issue #2021): cabling always sends
+  the key, and `"forks": []` is how an honest empty page reads. A wrong field is refused before it is converted, so its
   text never reaches the failure's log line (issue #1577). The listing is paged by 200
-  and ends on a short or empty page, or once the next `skip` reaches `total`; with no
-  `total` only the short page ends it. It asks for at most 200 pages (40,000 forks;
+  and ends on a short or empty page, or once the distinct forks read reach `total`; with
+  no `total` only the short page ends it. It asks for at most 200 pages (40,000 forks;
   `LIST_WALK_MAX_PAGES`, issue #1991): when the 200th page is full and there is no
   `total` or it is above 40,000, the listing has failed (reason `list_unended`), so a cabling that
-  ignores `skip` or never ends the list costs 200 requests and the tick's reconcile is
-  skipped, never run on the forks read. A listing not finished within 60 seconds
+  never ends the list costs 200 requests and the tick's reconcile is
+  skipped, never run on the forks read. A `reservation_id` the walk has already read is a
+  failed listing too (reason `list_repeated`, issue #2021), so a cabling that ignores
+  `skip` and answers its first page again fails at the second request instead of
+  reaching `total` with the later forks never read. By decision a repeat fails here
+  rather than being dropped: cabling lists oldest first (`created_at`, then `id`), so a
+  fork whose create starts during the walk lands after the forks read and repeats none. One
+  honest repeat is left, a fork whose create began before, and committed after, creates
+  already listed; it costs that tick's reconcile, which the next tick runs, where a
+  wrong set would drive the archive and the heal. A listing not finished within 60 seconds
   (`ACTIVE_FORK_LISTING_DEADLINE_SECONDS`, equal to the default
   `EXPIRATION_INTERVAL_SECONDS`) is cancelled and has failed too (a
   `TimeoutError`), so the sweep's other steps wait on it no longer. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_fork_archive_reconcile`, `ACTIVE_FORK_LISTING_DEADLINE_SECONDS`); `services/reservations/app/services/reservation_service.py` (`_fetch_active_forks`, `_usable_active_fork_entry`); `services/common/herd_common/upstream_body.py` (`is_page_total`, `list_walk_pages`, `LIST_WALK_MAX_PAGES`) \
-  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`, `test_a_listing_that_does_not_end_within_the_bound_is_unusable`, `test_a_listing_that_ends_within_the_bound_is_returned_whole`, `test_a_total_of_the_wrong_type_is_refused_on_the_first_page`, `test_the_walk_takes_its_bound_from_the_shared_constant`); `services/reservations/tests/test_fork_listing_bound.py` (`test_an_endless_listing_skips_the_tick_reconcile_after_the_bound`, `test_a_listing_past_its_deadline_skips_the_tick_reconcile`, `test_a_listing_inside_its_deadline_is_read`, `test_the_sweep_tick_runs_its_next_step_after_an_endless_listing`, `test_the_listing_deadline_is_60_seconds`); `services/common/tests/test_upstream_body.py` (`test_the_page_bound_is_200_pages`, `test_the_walk_reads_the_bound_when_it_starts`)
+  Pinned by: `services/reservations/tests/test_fork_archive_reconcile.py` (`test_reconcile_survives_fetch_failure`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_an_active_fork_listing_it_cannot_use_skips_the_tick_reconcile`, `test_an_honest_active_fork_listing_is_read`); `services/reservations/tests/test_fetch_active_forks.py` (`test_an_absent_total_pages_until_a_short_page`, `test_a_full_page_with_a_total_that_is_not_a_count_is_refused`, `test_a_total_of_zero_or_the_count_ends_the_walk_after_a_full_page`, `test_a_listing_that_does_not_end_within_the_bound_is_unusable`, `test_a_listing_that_ends_within_the_bound_is_returned_whole`, `test_a_total_of_the_wrong_type_is_refused_on_the_first_page`, `test_the_walk_takes_its_bound_from_the_shared_constant`, `test_a_cabling_that_repeats_its_first_page_is_unusable`, `test_one_repeated_fork_on_a_short_last_page_is_unusable`, `test_an_honest_two_page_listing_is_returned_whole`, `test_a_page_without_a_forks_list_is_unusable_and_an_empty_one_ends_the_walk`); `services/reservations/tests/test_fork_listing_bound.py` (`test_a_page_without_the_forks_key_does_nothing_this_tick_and_the_next_tick_runs`, `test_a_listing_that_repeats_its_first_page_skips_the_tick_reconcile`, `test_an_endless_listing_skips_the_tick_reconcile_after_the_bound`, `test_a_listing_past_its_deadline_skips_the_tick_reconcile`, `test_a_listing_inside_its_deadline_is_read`, `test_the_sweep_tick_runs_its_next_step_after_an_endless_listing`, `test_the_listing_deadline_is_60_seconds`); `services/common/tests/test_upstream_body.py` (`test_the_page_bound_is_200_pages`, `test_the_walk_reads_the_bound_when_it_starts`)
 - **RES-FORK-16.** The removed-device prune stages cabling's `released` delta; a 404
   keeps the marker only while a fork can still appear (ACTIVE with a topology), a 409
   (archived) clears it, and a 5xx or transport error keeps it. So does a 2xx whose
@@ -2207,14 +2293,15 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-18.** Wiring status is readable in any status; wiring retry is refused with
   409 on `PENDING` and `PENDING_PROVISION`; execution's 4xx keeps its status and
   relays its unwrapped JSON detail, and its 5xx or absence is 503. A 4xx whose body
-  does not parse (in the sense below) keeps its status and answers `Execution request
-  failed`, never the body's text. A 2xx whose body does not parse (not JSON, not UTF-8, nested deeper
-  than the decoder's recursion limit, or holding `NaN`, `Infinity`, or a string or key
-  with a lone surrogate) is 503 `Execution service is unavailable`; a 2xx that parses
-  to any other JSON value is relayed unchanged, and a 204 or an empty 2xx relays as
-  null (issue #1577). \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_wiring_status`, `retry_reservation_wiring`, `_relay_execution_response`, `_relay_success_body`, `EXECUTION_REQUEST_FAILED`) \
-  Pinned by: `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_allowed_for_completed_reservation`, `test_retry_pre_provision_409_pinned_wording`, `test_retry_execution_frozen_409_passthrough`, `test_retry_execution_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`)
+  cannot be relayed (in the sense below) keeps its status and answers `Execution request
+  failed`, never the body's text. A 2xx whose body cannot be relayed (not JSON, not
+  UTF-8, nested deeper than `JSON_OBJECT_MAX_DEPTH`, 63 levels, itself being level 1,
+  or holding `NaN`, `Infinity`, or a string or key with a lone surrogate) is 503
+  `Execution service is unavailable`; any other JSON value of a 2xx is relayed
+  unchanged, and a 204 or an empty 2xx relays as null (issues #1577 and #2033).
+  Execution's own answers nest three levels. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`get_reservation_wiring_status`, `retry_reservation_wiring`, `_relay_execution_response`, `_relay_success_body`, `_cabling_detail`, `EXECUTION_REQUEST_FAILED`); `services/common/herd_common/upstream_body.py` (`read_relayed_body`) \
+  Pinned by: `services/reservations/tests/test_wiring_proxy_endpoints.py` (`test_status_allowed_for_completed_reservation`, `test_retry_pre_provision_409_pinned_wording`, `test_retry_execution_frozen_409_passthrough`, `test_retry_execution_unreachable_maps_to_503`); `services/reservations/tests/test_fork_and_wiring_routes.py` (`test_an_upstream_4xx_is_relayed_with_its_status_and_unwrapped_detail`, `test_an_upstream_5xx_is_503`, `test_an_upstream_transport_error_is_503_failed_to_contact`, `test_an_upstream_2xx_that_does_not_parse_is_503_with_fixed_wording`, `test_an_upstream_2xx_of_another_json_type_relays_unchanged`, `test_an_upstream_204_or_empty_2xx_relays_as_null`, `test_an_upstream_4xx_that_is_not_json_answers_fixed_wording`, `test_an_upstream_2xx_at_its_depth_bound_is_relayed_unchanged`, `test_an_upstream_2xx_past_its_depth_bound_is_503_with_fixed_wording`, `test_an_error_detail_is_relayed_at_the_bound_and_fixed_wording_past_it`)
 - **RES-FORK-19.** The detail modal offers Edit topology (an `ACTIVE` reservation) and
   View as-built (an ended one) to the owner and to an admin or superadmin whoever owns
   the reservation, as the API serves them (RES-FORK-4, issue #2164), and only when the
@@ -2255,8 +2342,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   answers it as null on every reservation the caller does not own, and every other
   route that answers a reservation answers only its owner or an admin. The v1 facade
   does not carry it. \
-  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `wiring_refusal_answer`, `WIRING_REFUSAL_MAX_PORTS`, `WIRING_REFUSAL_PORT_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`_wiring_refusal_record`, `_claimed_ports`, `_record_wiring_refusal`, `_create_reservation_fork_best_effort`, `_lazy_create_reservation_fork`); `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`); `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_withhold_wiring_refusal`); `services/reservations/app/schemas/reservation.py` (`WiringRefusal`, `ReservationResponse`); `services/reservations/migrations/versions/0025_wiring_refusal.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_port_claim_records_each_port_once_canonical_and_sorted_and_never_the_holder`, `test_a_membership_refusal_records_device_not_in_reservation`, `test_every_other_refusal_or_malformed_answer_is_other_and_final`, `test_the_record_keeps_at_most_the_bound_and_counts_the_rest`, `test_activation_records_each_reason_on_its_row_alone`, `test_an_identical_refusal_writes_nothing_and_logs_at_info`, `test_a_changed_refusal_is_written_and_warned_again`, `test_the_sweep_clears_a_stored_refusal_once_cabling_lists_a_fork`, `test_the_sweep_leaves_a_listed_row_with_no_refusal_unwritten`, `test_a_fork_created_at_activation_clears_the_stored_refusal_alone`, `test_only_an_active_row_is_written`, `test_no_refusal_and_a_cleared_refusal_are_sql_null_never_json_null`, `test_a_database_failure_while_recording_is_logged_and_swallowed`, `test_a_database_failure_while_clearing_never_breaks_activation_or_the_sweep`, `test_the_answer_names_only_ports_on_the_reservations_own_devices_and_counts_the_rest`, `test_the_answer_is_null_unless_active`, `test_the_answer_says_retrying_only_for_a_port_claim_the_sweep_can_retry`, `test_a_stored_value_of_another_shape_never_breaks_the_answer`, `test_the_owner_reads_the_refusal_on_the_detail_and_the_list`, `test_the_calendar_shows_a_refusal_to_its_owner_and_an_admin_and_to_no_other_user`, `test_an_ended_reservation_shows_no_refusal`, `test_every_route_that_answers_a_reservation_is_known`, `test_a_refused_lazy_create_records_the_refusal_and_still_answers_503`, `test_a_lazy_create_cabling_accepts_clears_the_refusal`, `test_a_lazy_create_whose_record_fails_still_answers_503`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`, `test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`); `services/reservations/tests/test_wiring_refusal_migration.py` (`test_upgrade_adds_two_nullable_columns_every_existing_row_reads_as_sql_null`, `test_downgrade_drops_both_columns_and_keeps_the_rows_then_upgrades_again`, `test_offline_sql_on_postgres_is_two_adds_and_two_drops`, `test_the_migration_adds_the_columns_the_model_declares`, `test_reservations_chain_is_linear_and_0025_revises_0024`)
+  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `wiring_refusal_answer`, `WIRING_REFUSAL_MAX_PORTS`, `WIRING_REFUSAL_PORT_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`_wiring_refusal_record`, `_claimed_ports`, `_record_wiring_refusal`, `_create_reservation_fork_best_effort`, `_lazy_create_reservation_fork`); `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`); `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_withhold_from_other_users`); `services/reservations/app/schemas/reservation.py` (`WiringRefusal`, `ReservationResponse`); `services/reservations/migrations/versions/0025_wiring_refusal.py` (`upgrade`) \
+  Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_port_claim_records_each_port_once_canonical_and_sorted_and_never_the_holder`, `test_a_membership_refusal_records_device_not_in_reservation`, `test_every_other_refusal_or_malformed_answer_is_other_and_final`, `test_the_record_keeps_at_most_the_bound_and_counts_the_rest`, `test_activation_records_each_reason_on_its_row_alone`, `test_an_identical_refusal_writes_nothing_and_logs_at_info`, `test_a_changed_refusal_is_written_and_warned_again`, `test_the_sweep_clears_a_stored_refusal_once_cabling_lists_a_fork`, `test_the_sweep_leaves_a_listed_row_with_no_refusal_unwritten`, `test_a_fork_created_at_activation_clears_the_stored_refusal_alone`, `test_only_an_active_row_is_written`, `test_no_refusal_and_a_cleared_refusal_are_sql_null_never_json_null`, `test_a_database_failure_while_recording_is_logged_and_swallowed`, `test_a_database_failure_while_clearing_never_breaks_activation_or_the_sweep`, `test_the_answer_names_only_ports_on_the_reservations_own_devices_and_counts_the_rest`, `test_the_answer_is_null_unless_active`, `test_the_answer_says_retrying_only_for_a_port_claim_the_sweep_can_retry`, `test_a_stored_value_of_another_shape_never_breaks_the_answer`, `test_the_owner_reads_the_refusal_on_the_detail_and_the_list`, `test_the_calendar_shows_a_refusal_to_its_owner_and_an_admin_and_to_no_other_user`, `test_an_ended_reservation_shows_no_refusal`, `test_every_route_that_answers_a_reservation_is_known`, `test_a_refused_lazy_create_records_the_refusal_and_still_answers_503`, `test_a_lazy_create_cabling_accepts_clears_the_refusal`, `test_a_lazy_create_whose_record_fails_still_answers_503`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`, `test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`); `services/reservations/tests/test_wiring_refusal_migration.py` (`test_upgrade_adds_two_nullable_columns_every_existing_row_reads_as_sql_null`, `test_downgrade_drops_both_columns_and_keeps_the_rows_then_upgrades_again`, `test_offline_sql_on_postgres_is_two_adds_and_two_drops`, `test_the_migration_adds_the_columns_the_model_declares`, `test_0025_revises_0024`)
 - **RES-FORK-22.** The user interface tells the user why an `ACTIVE` reservation has no
   wiring when its answer carries a `wiring_refusal` (RES-FORK-21): the detail modal and
   its Wiring tab show a notice built from it, never from cabling's text. The Wiring tab
@@ -3170,9 +3257,9 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
-| 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse (the latter is always the fixed wording) | RES-FORK-10 |
-| 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse | RES-FORK-10 |
-| 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse | RES-FORK-18 |
+| 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
+| 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
+| 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse or nests past 63 levels | RES-FORK-18 |
 | 503 | `Cabling fork-create returned <status>` | a lazy fork create was refused or failed | RES-FORK-5, RES-UPSTREAM-1 |
 | 503 | `Failed to contact cabling service: <class>` or the execution equivalent | the upstream of a fork or wiring route is unreachable | RES-FORK-10, RES-FORK-18, RES-UPSTREAM-1 |
 | 503 | `internal_api_token not configured; cannot reach cabling forks`, or `...; cannot reach execution` | a fork or wiring route while reservations has no internal token | RES-UPSTREAM-1 |
@@ -3206,11 +3293,11 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: logged, terminal status stands; a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). PATCH: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
-| Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-10) |
+| Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
 | Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read keeps the marker (RES-FORK-16) |
-| Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
-| Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse 503, any parsed 2xx relayed (RES-FORK-18) |
+| Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a repeated fork, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
+| Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 63 levels 503, any other 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
 | In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |

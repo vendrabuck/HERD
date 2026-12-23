@@ -730,6 +730,30 @@ async def test_a_slow_fleet_walk_is_a_null_fleet_and_a_503_fleet_csv(
 
 
 @pytest.mark.asyncio
+async def test_an_inventory_that_repeats_its_first_page_is_a_null_fleet_and_a_503_fleet_csv(
+    network, make_client
+):
+    """OPS-REPORT-10, OPS-REPORT-11, and OPS-REPORT-14 (issue #2021): inventory ignores
+    `skip` and answers one full page, with a `total` of two pages, for every request. The
+    JSON report used to list that page's devices twice and count 1,000; it answers 200
+    with `fleet` null, and the fleet CSV its 503."""
+    devices = [
+        {"id": str(uuid.uuid4()), "name": f"dev-{i}", "status": "AVAILABLE"} for i in range(500)
+    ]
+    network.get(url__startswith=f"{settings.inventory_service_url}/devices").mock(
+        return_value=httpx.Response(200, json={"items": devices, "total": 1000})
+    )
+    async with make_client(ADMIN) as client:
+        report = await _get(client, "json", None)
+        fleet_csv = await _get(client, "csv", None, section="fleet", include_transit=False)
+
+    assert report.status_code == 200, report.text
+    assert report.json()["fleet"] is None
+    assert fleet_csv.status_code == 503
+    assert fleet_csv.json() == {"detail": "Inventory service is unreachable"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_a_slow_user_group_lookup_leaves_every_user_ungrouped(
     network, make_client, monkeypatch

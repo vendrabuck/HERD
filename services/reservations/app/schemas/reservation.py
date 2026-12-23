@@ -555,8 +555,13 @@ class ReservationResponse(BaseModel):
     # Cabling's last refusal of the fork create, the reason the reservation has no
     # wiring (RES-FORK-21): read from the row's `wiring_refusal` property, null unless
     # ACTIVE. The owner's and an admin's alone: a route that answers another user's
-    # reservation sets it to null (the calendar, `_withhold_wiring_refusal`).
+    # reservation sets it to null (the calendar, `_withhold_from_other_users`).
     wiring_refusal: WiringRefusal | None = None
+    # The name each device had when it joined the reservation, by device id (issue
+    # #2150, RES-VIEW-10): filled only once the reservation has ended, since a device it
+    # held may be deleted by then, and only for a device whose name is known. The
+    # owner's and an admin's alone, as `wiring_refusal` is.
+    device_names: dict[uuid.UUID, str] = {}
 
     model_config = {"from_attributes": True}
 
@@ -691,6 +696,9 @@ class DeviceBucket(BaseModel):
     hours: float
     transit_reservations: int = 0
     transit_hours: float = 0.0
+    # Inventory's current name, else the one the reservations kept (OPS-REPORT-25);
+    # empty when neither is known.
+    device_name: str = ""
 
 
 class TopologyTypeBucket(BaseModel):
@@ -732,6 +740,7 @@ class UserPurposeBucket(BaseModel):
     purpose_category: str
     reservations: int
     device_hours: float
+    owner_name: str = ""
 
 
 class DevicePurposeBucket(BaseModel):
@@ -753,6 +762,8 @@ class DevicePurposeBucket(BaseModel):
     device_hours: float
     transit_reservations: int = 0
     transit_device_hours: float = 0.0
+    # As DeviceBucket.device_name.
+    device_name: str = ""
 
 
 class FleetDeviceBucket(BaseModel):

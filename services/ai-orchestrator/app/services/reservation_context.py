@@ -33,6 +33,9 @@ HTTP_TIMEOUT_SECONDS = 15.0
 # #2178), so it has its own short bound and fails open: a slow cabling costs the name.
 TOPOLOGY_NAME_TIMEOUT_SECONDS = 5.0
 UNNAMED_TOPOLOGY_DESCRIPTION = "a topology HERD could not name"
+# The seed's status of a device inventory no longer answers the caller (issue #2150).
+# Inventory never tells a deleted device from a hidden one, so neither does this.
+GONE_DEVICE_STATUS = "deleted, or no longer visible to the user"
 
 _SEED_RESERVATION_FIELDS = (
     "id",
@@ -228,7 +231,16 @@ async def _gather_seed_inner(token: str, reservation_id: uuid.UUID) -> Reservati
                 raise result
         topology_entry, *device_raws = results
         reservation.update(topology_entry)
-        devices = [_whitelist(dr, _SEED_DEVICE_FIELDS) for dr in device_raws if dr is not None]
+        kept_names = reservation_raw.get("device_names")
+        kept_names = kept_names if isinstance(kept_names, dict) else {}
+        devices = []
+        for did, device in zip(device_ids, device_raws):
+            if device is not None:
+                devices.append(_whitelist(device, _SEED_DEVICE_FIELDS))
+            elif name := kept_names.get(str(did)):
+                # An ended reservation keeps its devices' names for its owner, the one
+                # caller this read answers (RES-VIEW-10).
+                devices.append({"id": did, "name": name, "status": GONE_DEVICE_STATUS})
 
     return ReservationSeed(reservation=reservation, devices=devices)
 
