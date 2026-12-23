@@ -47,3 +47,4 @@ Every pytest configuration in the repository turns a warning into a failure. The
 ## Issues
 
 Use the bug or feature template when you open an issue. A bug report is most useful with the version the sign-in page shows (or `make version` in your checkout), the exact steps, and the exact error text.
+
