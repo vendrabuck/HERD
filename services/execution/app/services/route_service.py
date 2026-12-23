@@ -224,13 +224,16 @@ async def get_route_assignments(
     The deprovision path reads first and releases only AFTER driver execution:
     unlike VLANs there is no re-derive fallback, so flipping status before the
     driver ran would strand routes if a transient upstream error NAKed the
-    event mid-way (the redelivery would find nothing ACTIVE and no-op).
+    event mid-way (the redelivery would find nothing ACTIVE and no-op). A pin the session
+    loaded before is read anew: a retry's provision may have recorded other routes since.
     """
     result = await db.execute(
-        select(RouteAssignment).where(
+        select(RouteAssignment)
+        .where(
             RouteAssignment.reservation_id == uuid.UUID(reservation_id),
             RouteAssignment.status == "ACTIVE",
         )
+        .execution_options(populate_existing=True)
     )
     return list(result.scalars().all())
 

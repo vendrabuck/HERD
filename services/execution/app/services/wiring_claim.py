@@ -57,10 +57,11 @@ Shape, and why it is this shape:
     pass that planned a release can no longer claim a row whose intent became ACTIVE
     again on a reservation that is not frozen. What it does not close: the two windows
     issue #1481 tracks, in which the direction still matches (a retry pass that
-    validated intent before a save and connects after the carried-delta apply passed
-    over the row without parking it, and a retry planned from older content that
-    drives it over a newer failed attempt). A refused row is retried by a later pass in
-    the direction it then intends, with one exception, as on main: a FAILED
+    validated intent before a save and connects after an apply passed over the row
+    without parking it, which a save's L1 apply no longer does since issue #2283, and a
+    retry planned from older content that drives it over a newer failed attempt).
+    A refused row is retried by a later pass in the direction it then intends, with
+    one exception, as on main: a FAILED
     intended-ACTIVE row on a frozen reservation is driven by no retry (the tick leaves
     it out as a frozen build, the manual retry reports it `frozen`). On a frozen
     reservation an admitted release drives the content the pass PLANNED: for L1 (one
@@ -363,10 +364,11 @@ def park_hold_stamp(
     the stamp as every such write does (WIRE-CLAIM-2).
 
     A row another pass holds a live claim on (`current` after `now`) answers None.
-    The parks then clear that claim on a row still intended ACTIVE (a retry pass's
-    build claim, as every park did before #1814; the teardown's L1 and L2 parks never
-    meet one, since they run inside `write_guard` with an empty ledger), and leave a
-    row already intended RELEASED as it is (another pass is driving that removal).
+    The L2 and L3 parks then clear that claim on a row still intended ACTIVE (a retry
+    pass's build claim, as every park did before #1814; the teardown's L1 and L2 parks
+    never meet one, since they run inside `write_guard` with an empty ledger), and leave a
+    row already intended RELEASED as it is (another pass is driving that removal). The L1
+    park leaves both as they are (issue #2283).
 
     The pass that wrote a hold also clears it when it ends, whether it returned or
     raised (`ParkHolds`), so a hold outlives its pass only when the process died first.
@@ -417,12 +419,19 @@ class ParkHolds:
     pass wrote; a row whose renewal matches nothing is no longer this pass's, is
     dropped from `held`, and its key joins `lost`, which the apply reads at the row's
     own step (`is_lost`) to drive and write nothing for it.
+
+    On L1 the wiring_changed reconcile holds the FAILED rows it connects the same way
+    (`l1_assignment_service.hold_l1_build`, issue #2283). `opposed` is the L1 pairs it left
+    to a retry pass that was driving them the other way: connecting a pair the fork no
+    longer asks for, or disconnecting one it asks for. The reconcile stamps no version
+    while there is one (`nats_consumer.WiringPairHeld`).
     """
 
     def __init__(self) -> None:
         self.held: list[tuple[type, uuid.UUID, datetime]] = []
         self.keys: dict[tuple[type, uuid.UUID], tuple] = {}
         self.lost: set[tuple[type, tuple]] = set()
+        self.opposed: set[tuple] = set()
 
     def record(self, model, row_id: uuid.UUID, stamp: datetime, key: tuple | None = None) -> None:
         """Remember a hold a park of this pass committed on `row_id`, with the row's
@@ -584,14 +593,14 @@ class RemovalParks:
 
     `park` answers the row the apply then removes, or None when the row must not be
     removed by this pass: it is gone or RELEASED, or it is already intended RELEASED
-    under another pass's live claim (L1 and L2), or FAILED and no longer intended
-    ACTIVE (L3). A row answered None is added to `declined`, and the apply drives
-    nothing and writes nothing for it. A row that has become ACTIVE since the
-    reconcile read it (a retry that read the intent before the save built it
-    meanwhile) is answered as it is, not parked and not held, and the apply removes it
-    through its ordinary release gate, as before #1823: no retry channel selects or
-    claims an ACTIVE row (both require FAILED), so it needs no hold. `park` is called
-    once per planned key.
+    under another pass's live claim (L1 and L2), or still intended ACTIVE under one (L1,
+    `ParkHolds.opposed`), or FAILED and no longer intended ACTIVE (L3). A row answered None
+    is added to `declined`, and the apply drives nothing and writes nothing for it. A row
+    that has become ACTIVE since the reconcile read it (a retry that read the intent
+    before the save built it meanwhile) is answered as it is, not parked and not held, and
+    the apply removes it through its ordinary release gate, as before #1823: no retry
+    channel selects or claims an ACTIVE row (both require FAILED), so it needs no hold.
+    `park` is called once per planned key.
     """
 
     def __init__(self, park, reason: str, holds: ParkHolds) -> None:
@@ -769,12 +778,14 @@ class WiringRowClaims:
     intends, except a FAILED intended-ACTIVE row on a frozen reservation, which no
     retry drives (as on main).
 
-    The ordinary consumer path never constructs one of these and never claims, so a
-    reconcile can still write a row a retry pass holds (its key-based failure write
-    clears `claimed_until`, and so does its stale park of a row still intended ACTIVE
-    under a retry pass's build claim; a stale park of a row another pass holds in the
-    release direction writes nothing, issue #1823); see `claim_write_clauses` for
-    exactly what is and is not covered.
+    The ordinary consumer path never constructs one of these and never claims, so on L2
+    and L3 a reconcile can still write a row a retry pass holds (its key-based failure
+    write clears `claimed_until`, and so does its stale park of a row still intended
+    ACTIVE under a retry pass's build claim; a stale park of a row another pass holds in
+    the release direction writes nothing, issue #1823). On L1 it drives and records no
+    pair a retry pass holds (issue #2283: `hold_l1_build`, `park_stale_l1_build`), but for
+    a refused protected port, whose failure write drives nothing. See
+    `claim_write_clauses` for exactly what is and is not covered.
     """
 
     def __init__(self, budget: timedelta | None = None) -> None:

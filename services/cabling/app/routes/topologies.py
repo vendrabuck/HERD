@@ -434,8 +434,9 @@ async def validate_topology_internal(
 
     ``l3=0`` (R11 review fix, ADR 0014 phase 1, issue #34) skips the L3 routing
     -intent pass entirely: no ``resolve_canvas_wiring`` call, no inventory call,
-    ``invalid_routes`` empty. Reservations' ACTIVE device-set PATCH path (the
-    issue #701 membership check) passes this, since a device-set edit judges only
+    ``invalid_routes`` empty. Reservations' device-set PATCH of a reservation with no
+    fork yet, a PENDING one or an ACTIVE one whose fork is still to be made
+    (RES-PATCH-8), passes this, since a device-set edit judges only
     physical connectivity for the revised membership; the topology's routing
     intent was already judged at create time.
     """

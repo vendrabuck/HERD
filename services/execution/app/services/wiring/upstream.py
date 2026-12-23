@@ -529,6 +529,11 @@ async def fetch_protected_ports(device_ids, client=None) -> dict[str, frozenset[
     return result
 
 
+# Cabling's 404 detail on a fork route of a reservation with no fork
+# (`services/cabling/app/routes/forks.py`, `_load_fork`), the one answer read as "no wires".
+CABLING_NO_FORK_DETAIL = "Fork not found"
+
+
 class ForkIntent(list):
     """A fork's intended L1 wiring, exactly as before (ADR 0014 phase 3, issue #34,
     addendum X1: "a small frozen dataclass ForkIntent(wires, l3_routes) or a
@@ -557,6 +562,11 @@ class ForkIntent(list):
 def _fork_intent(body: dict, *, what: str) -> ForkIntent:
     """The ForkIntent of cabling's fork answer, or TransientUpstreamError (issue #2032).
 
+    `wires_keyed_by_line` must be true: each wire's `edge_key` is then the key of the line
+    it serves (TOPO-FORK-27), which is what the hops are paired by. A cabling from before
+    issue #2283 does not send it and answers stored keys, under which a line's hops may not
+    pair; what the ledger holds for that line would then be released.
+
     `connections` must be a list of objects; each one's `layer` a string, null, or
     absent; each L1 one's `device_a_id` and `device_b_id` a UUID and its `port_a` and
     `port_b` a string. `l3_routes` must be null, absent, or a list of objects with a UUID
@@ -564,6 +574,8 @@ def _fork_intent(body: dict, *, what: str) -> ForkIntent:
     readable intent: a hop or a route left out for its shape would be released from live
     wiring, so nothing is kept of such an answer.
     """
+    if body.get("wires_keyed_by_line") is not True:
+        raise TransientUpstreamError(f"{what}: cabling does not key the wires by line")
     connections, raw_routes = body.get("connections"), body.get("l3_routes")
     if not isinstance(connections, list) or not all(_usable_hop(c) for c in connections):
         raise TransientUpstreamError(_malformed(what, WRONG_FIELD))
@@ -595,52 +607,59 @@ def _usable_route(row: object) -> bool:
     )
 
 
+def _says_no_fork(resp) -> bool:
+    """Whether cabling answered that the reservation has no fork: its own 404, by its
+    detail. Any other 404 says nothing about the fork."""
+    if resp.status_code != 404:
+        return False
+    try:
+        return read_json_body(resp, expect=dict).get("detail") == CABLING_NO_FORK_DETAIL
+    except UpstreamBodyUnusable:
+        return False
+
+
 async def _fetch_fork_intended_wires(reservation_id: str, client=None) -> ForkIntent:
     """Fetch a reservation fork's full intended L1 wiring, plus its resolved L3
     routing intent, from cabling (ADR 0007; L3 intent added ADR 0014 phase 3,
     issue #34).
 
-    The desired set for the gap/heal full-reconcile path (Decision 4): cabling's
-    internal fork GET returns every fork_connections row, the intended wiring as the
-    human reviewed and saved it. Raises TransientUpstreamError on a 5xx or transport
-    error so the message NAKs (an UPSTREAM failure, Decision 7); a 404 (no fork yet)
-    returns an empty ForkIntent so the reconcile converges the applied set to empty.
-    Any OTHER non-200 (a 403 during an INTERNAL_API_TOKEN rotation is the realistic
-    case) also raises TransientUpstreamError (issue #460): this is the DESIRED set
-    the L1/L2/L3 full reconciles converge live wiring toward, so misreading an auth
-    or shape error as "empty" would tear down a live reservation's entire wiring and
-    then stamp the version so nothing re-applies it. Unreadable intent must defer
-    convergence (ADR 0007), never destroy state. For the same reason a 200 whose body is
-    not the shape `_fork_intent` requires raises it (issue #2032). The switch device and
-    template reads (_fetch_device, _fetch_template) follow the same 404-only rule since issue #1203,
-    because their None pins every pair on the switch; the other sibling _fetch_*
-    helpers above (_fetch_latest_config, _fetch_hypervisor, _fetch_secret_value)
-    keep the non-200-means-absent reading, which only degrades one connection, except
-    that since issue #1216 a 401 or 403 (a token rotation) raises there too, and
-    since issue #1842 the latest-config read's 409 raises StoredConfigRefused; do
-    not "symmetrize" those with this branch. Only L1 rows are
-    returned in the wires list; phase 1 wiring is L1 by construction, and a stray
-    non-L1 row is ignored. The ``l3_routes`` field is additive on cabling's payload
-    (ADR 0014 phase 1): a cabling image that predates it, or a response with no such
-    key, means no intent for every switch, not an error.
+    The desired set of every wiring pass (Decision 4 as amended): cabling's internal fork
+    GET returns every fork_connections row, the intended wiring as the human reviewed and
+    saved it. All three layers release what it does not hold, so only an answer that
+    positively says what the fork holds is read as intent. That is a 200 with the shape
+    `_fork_intent` requires, or cabling's own "no fork" (`_says_no_fork`), which returns an
+    empty ForkIntent, so the reconcile converges the applied set to empty. Everything else
+    raises TransientUpstreamError, so the message NAKs and nothing is driven or stamped
+    (Decision 7): a 5xx or transport error, a 403 during an INTERNAL_API_TOKEN rotation or
+    any other non-200 (issue #460), a 404 that is not cabling's own (a missing route, a
+    gateway's page, issue #2283), and a 200 whose body is not the required shape (issue
+    #2032). Unreadable intent must defer convergence (ADR 0007), never destroy state.
+
+    The switch device and template reads (_fetch_device, _fetch_template) read only a 404
+    as absent since issue #1203, because their None pins every pair on the switch; the
+    other sibling _fetch_* helpers above (_fetch_latest_config, _fetch_hypervisor,
+    _fetch_secret_value) keep the non-200-means-absent reading, which only degrades one
+    connection, except that since issue #1216 a 401 or 403 (a token rotation) raises there
+    too, and since issue #1842 the latest-config read's 409 raises StoredConfigRefused; do
+    not "symmetrize" those with this read. Only L1 rows are returned in the wires list;
+    phase 1 wiring is L1 by construction, and a stray non-L1 row is ignored. The
+    ``l3_routes`` field is additive on cabling's payload (ADR 0014 phase 1): a response
+    with no such key means no intent for every switch, not an error.
     """
     url = f"{settings.cabling_service_url}/internal/forks/{reservation_id}"
     async with _client_ctx(client) as c:
+        what = f"fetch fork wiring for reservation {reservation_id}"
         resp = await get_internal(
             c,
             url,
-            what=f"fetch fork wiring for reservation {reservation_id}",
+            what=what,
             headers={"X-Internal-Token": settings.internal_api_token},
             timeout=10.0,
         )
-        if resp.status_code == 404:
+        if _says_no_fork(resp):
             return ForkIntent([])
         if resp.status_code != 200:
-            raise TransientUpstreamError(
-                f"fetch fork wiring for reservation {reservation_id}: "
-                f"unexpected status {resp.status_code}"
-            )
-        what = f"fetch fork wiring for reservation {reservation_id}"
+            raise TransientUpstreamError(f"{what}: unexpected status {resp.status_code}")
         return _fork_intent(_object_body(resp, what=what), what=what)
 
 
