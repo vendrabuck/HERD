@@ -1063,6 +1063,33 @@ describe("EditDevicesModal availability over the reservation's window (issue #19
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("a removal the topology refuses names the device and the reason (issue #2240)", async () => {
+    server.use(
+      devices(),
+      availability({}),
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          { detail: { error: "topology_device_not_member", device_ids: ["d-1"] } },
+          { status: 400 },
+        ),
+      ),
+    );
+    const { onClose } = renderModal({ reservation: FUTURE });
+    await screen.findByText("router-alpha");
+    fireEvent.click(await screen.findByRole("button", { name: "Add switch-gamma" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Remove" })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "Update refused: the topology draws 1 device this reservation would not hold\n" +
+          "\u2068router-alpha\u2069\n" +
+          "Keep it on the reservation, or take it off the topology first.",
+        { className: "[overflow-wrap:anywhere]" },
+      ),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("an older server's plain 409 still shows its sentence", async () => {
     const sentence = "Time conflict: devices ['d-3'] already reserved in the requested window";
     server.use(

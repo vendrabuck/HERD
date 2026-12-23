@@ -1,6 +1,12 @@
 import { UNKNOWN_DEVICE_LABEL, UNKNOWN_TEMPLATE_LABEL } from "@/lib/canvasValues";
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
-import { hasFields, isListOf, isString, type DeviceNameLookup } from "@/lib/errors";
+import {
+  hasFields,
+  isListOf,
+  isString,
+  structuredDetail,
+  type DeviceNameLookup,
+} from "@/lib/errors";
 import { isolated } from "@/lib/operatorText";
 
 /**
@@ -41,6 +47,11 @@ function refusedIds(err: unknown): RefusedIds | null {
   return null;
 }
 
+/** Whether a refusal names lines that cannot be wired (`unreachable_edges`). */
+export function refusesUnwireableLines(err: unknown): boolean {
+  return refusedIds(err)?.unreachable_edges !== undefined;
+}
+
 /** How many refused lines a toast lists before "and N more". */
 export const REFUSED_LINE_LIMIT = 5;
 
@@ -51,6 +62,12 @@ function listed(heading: string, lines: string[]): string {
     ...lines.slice(0, REFUSED_LINE_LIMIT),
     ...(rest > 0 ? [`and ${rest} more`] : []),
   ].join("\n");
+}
+
+/** A device's name, isolated, or the words for one the lookup cannot name. */
+export function deviceText(id: string | null, nameOf: DeviceNameLookup): string {
+  const name = id === null ? undefined : nameOf(id);
+  return name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
 }
 
 /**
@@ -69,10 +86,7 @@ export function refusedByNameText(
 ): string | null {
   const ids = refusedIds(err);
   if (ids === null) return null;
-  const device = (id: string | null) => {
-    const name = id === null ? undefined : deviceNameOf(id);
-    return name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
-  };
+  const device = (id: string | null) => deviceText(id, deviceNameOf);
   const notFound = (count: number, noun: string) =>
     count === 1
       ? `${refused}: 1 ${noun} was not found. It was deleted, or you cannot see it.`
@@ -99,4 +113,30 @@ export function refusedByNameText(
         `${device(edge.source_device_id)} to ${device(edge.target_device_id)}: ${invalidEdgeReasonText(edge.reason)}`,
     ),
   );
+}
+
+/**
+ * The toast text of an edit (400) refused because the topology that judges it draws a
+ * device the reservation would not hold (`topology_device_not_member`, RES-PATCH-8), or
+ * null for any other failure. That is a reservation whose wiring is still to be copied
+ * from the topology: a pending one, or an active one with no fork yet (issue #2240).
+ */
+export function topologyKeepsDeviceText(err: unknown, nameOf: DeviceNameLookup): string | null {
+  const refusal = structuredDetail<{ device_ids: string[] }>(
+    err,
+    400,
+    (d) =>
+      d.error === "topology_device_not_member" &&
+      isListOf(d.device_ids, isString) &&
+      d.device_ids.length > 0,
+  );
+  if (refusal === null) return null;
+  const one = refusal.device_ids.length === 1;
+  const heading = `Update refused: the topology draws ${
+    one ? "1 device" : `${refusal.device_ids.length} devices`
+  } this reservation would not hold`;
+  const nextStep = one
+    ? "Keep it on the reservation, or take it off the topology first."
+    : "Keep them on the reservation, or take them off the topology first.";
+  return `${listed(heading, refusal.device_ids.map((id) => deviceText(id, nameOf)))}\n${nextStep}`;
 }

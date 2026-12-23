@@ -54,6 +54,12 @@ import {
   topologyChangedDetail,
 } from "@/lib/errors";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import {
+  COMMIT_WITHOUT_NEW_DEVICES_TEXT,
+  NO_DEVICE_COMMIT_TEXT,
+  dismissDeviceSetAfterSave,
+  toastDeviceSetAfterSave,
+} from "@/lib/deviceSetAfterSave";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import {
   RELOAD_FAILED_FALLBACK,
@@ -63,6 +69,7 @@ import {
   sameJson,
 } from "@/lib/topologySaveConflict";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
 import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
 import { usePathfindPairs, type DevicePair } from "@/api/connections";
@@ -1130,6 +1137,18 @@ function TopologyEditorInner() {
     () => canvasDeviceIds(persistableCanvas.nodes),
     [persistableCanvas.nodes],
   );
+  // The devices the reservation holds and the canvas no longer draws, and their names,
+  // for a Commit whose removal is refused (issue #2240): from the fork as it was read,
+  // and one batch read for any it no longer draws, as after a first refused Commit.
+  const forkDeviceNames = useMemo(
+    () => new Map(Object.entries(forkSaveDeviceLabels({}, fork?.canvas_data?.nodes))),
+    [fork?.canvas_data?.nodes],
+  );
+  const takenOffIds = useMemo(
+    () => (forkLoaded ? (liveReservation?.device_ids ?? []) : []).filter((d) => !allDeviceIds.includes(d)),
+    [forkLoaded, liveReservation, allDeviceIds],
+  );
+  const takenOffNames = useDeviceNames(takenOffIds, { names: forkDeviceNames });
   // Every device drawn, a proposal's included, for the palette and the check that
   // no device is placed twice. Never sent.
   const drawnDeviceIds = useMemo(() => canvasDeviceIds(nodes), [nodes]);
@@ -1851,6 +1870,12 @@ function TopologyEditorInner() {
     const removedDeviceIds = currentDeviceIds.filter(
       (deviceId) => !allDeviceIds.includes(deviceId),
     );
+    // The set the reservation ends with is the canvas's, and an empty one is refused
+    // (RES-PATCH-6): said before the save, so the canvas is not stored without it.
+    if (allDeviceIds.length === 0) {
+      toast.error(NO_DEVICE_COMMIT_TEXT);
+      return;
+    }
     // Each device of this canvas as the canvas draws it: a refusal that names
     // devices by id is written with these (issues #1939, #2152).
     const canvasLabels = new Map(
@@ -1858,6 +1883,10 @@ function TopologyEditorInner() {
         .filter(isDeviceNode)
         .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
     );
+    // A device the canvas no longer draws is named by what the page read of it.
+    const nameOf = (deviceId: string) =>
+      canvasLabels.get(deviceId) ?? takenOffNames.nameOf(deviceId);
+    dismissDeviceSetAfterSave();
     setIsCommitting(true);
     try {
       if (addedDeviceIds.length > 0) {
@@ -1877,7 +1906,8 @@ function TopologyEditorInner() {
           toastReservationSaveFailure(
             err,
             "Failed to update the reservation's device set",
-            (deviceId) => canvasLabels.get(deviceId),
+            nameOf,
+            COMMIT_WITHOUT_NEW_DEVICES_TEXT,
           );
           return;
         }
@@ -2001,17 +2031,16 @@ function TopologyEditorInner() {
       // device now that the save is durable. Skipped when the pre-save add
       // above already left the set at exactly allDeviceIds (no removal
       // pending), so a pure addition does not PATCH twice. A failure here
-      // must not be reported as a failed save, it gets its own message.
+      // must not be reported as a failed save, it gets its own message: the
+      // devices still on the reservation, why, and what to do (issue #2240).
       if (removedDeviceIds.length > 0 || addedDeviceIds.length === 0) {
         try {
           await updateReservation.mutateAsync({
             id: reservationId,
             data: { device_ids: allDeviceIds },
           });
-        } catch {
-          toast.error(
-            "Fork saved, but updating the reservation's device set failed; commit again to retry",
-          );
+        } catch (err) {
+          toastDeviceSetAfterSave(err, removedDeviceIds, nameOf);
         }
       }
     } finally {
@@ -2029,6 +2058,7 @@ function TopologyEditorInner() {
     updateReservation,
     allDeviceIds,
     fork,
+    takenOffNames,
   ]);
 
   const handleCancelLiveEdit = useCallback(() => {

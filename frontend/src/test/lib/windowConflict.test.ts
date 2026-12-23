@@ -230,6 +230,38 @@ describe("toastReservationSaveFailure (issue #1939)", () => {
   });
 });
 
+describe("toastReservationSaveFailure on a device-set edit (issue #2240)", () => {
+  beforeEach(() => toastError.mockClear());
+  const said = () => toastError.mock.calls.map(([text]) => String(text));
+
+  it("names the devices the topology draws and says what to do", () => {
+    const refusal = (device_ids: unknown) =>
+      conflictError({ detail: { error: "topology_device_not_member", device_ids } }, 400);
+    toastReservationSaveFailure(refusal([DEV_A]), "Fallback", nameOf);
+    toastReservationSaveFailure(refusal([DEV_A, "d-none"]), "Fallback", () => undefined);
+    // A body out of shape names nothing.
+    toastReservationSaveFailure(refusal([7]), "Fallback", nameOf);
+    expect(said()).toEqual([
+      `Update refused: the topology draws 1 device this reservation would not hold\n\u2068${nameOf(DEV_A)}\u2069\n` +
+        "Keep it on the reservation, or take it off the topology first.",
+      "Update refused: the topology draws 2 devices this reservation would not hold\nUnknown device\nUnknown device\n" +
+        "Keep them on the reservation, or take them off the topology first.",
+      "Fallback",
+    ]);
+  });
+
+  it("adds the caller's hint to a refusal that names lines, and to no other", () => {
+    const lines = {
+      detail: "Topology has unreachable edges",
+      unreachable_edges: [{ source_device_id: DEV_A, target_device_id: null, reason: "no_path" }],
+    };
+    toastReservationSaveFailure(conflictError(lines, 400), "Fallback", nameOf, "Do this first.");
+    toastReservationSaveFailure(conflictError(lines, 400), "Fallback", nameOf);
+    toastReservationSaveFailure(conflictError(WELL_FORMED), "Fallback", nameOf, "Do this first.");
+    expect(said().map((text) => text.endsWith("\nDo this first."))).toEqual([true, false, false]);
+  });
+});
+
 describe("bookedInWindowText and windowConflictLines (issues #1939, #2140)", () => {
   it("counts in the singular and the plural", () => {
     expect(bookedInWindowText(1)).toBe("1 device is booked in this window");
