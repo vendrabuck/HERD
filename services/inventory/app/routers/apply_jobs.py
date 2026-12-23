@@ -3,8 +3,10 @@
 A job points at a specific `device_config_version` and a `scheduled_for`
 timestamp. A background task in `app.services.apply_scheduler` fires due
 jobs against the execution service. If a job has a `reservation_id`, the
-scheduler verifies the reservation is currently active before firing;
-otherwise the job is marked `skipped`.
+scheduler fires it only when the reservations service answers that the
+reservation is active: an answer that it is not marks the job `skipped`, and
+a job whose check is not answered is kept and tried again within a bound
+(CFG-SCHED-11).
 """
 
 import logging
@@ -214,10 +216,9 @@ async def schedule_apply_job(
     authorization: str | None = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
-    # Past-time guard: the scheduler will not "catch up" missed runs, so a
-    # past timestamp would either fire instantly (surprising) or sit idle as a
-    # zombie. Reject up front. Equal-to-now also rejected to avoid clock-skew
-    # firing-before-creation races.
+    # Past-time guard: the scheduler fires a job at the first tick at or after its
+    # time, however late, so a past timestamp would fire almost at once
+    # (surprising). Reject up front. Equal-to-now is rejected too.
     now = datetime.now(timezone.utc)
     scheduled_for = body.scheduled_for
     if scheduled_for.tzinfo is None:

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import toast from "react-hot-toast";
 
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { edgeLabel, named } from "@/components/topology-editor/diffLabels";
 import { canvasNodeLabel } from "@/lib/canvasNodes";
 import type { ForkVersionSummary } from "@/types/reservation.types";
@@ -21,8 +22,14 @@ interface ForkHistoryPanelProps {
   // signal that the draft is a pending restore.
   draftRestoredFromId: string | null;
   preview: UseForkVersionPreviewResult;
+  // A Commit is out: Restore waits for it and says why (TOPO-UIFORK-6, issue #2289).
+  isCommitting?: boolean;
   onClose: () => void;
 }
+
+const RESTORE_WAITS_FOR_COMMIT_TEXT =
+  "Not available while a Commit is under way. Restore once it has ended.";
+const RESTORE_WAITS_ID = "fork-restore-waits-for-commit";
 
 function formatDate(iso: string): string {
   try {
@@ -55,6 +62,7 @@ export function ForkHistoryPanel({
   isActiveReservation,
   draftRestoredFromId,
   preview,
+  isCommitting = false,
   onClose,
 }: ForkHistoryPanelProps) {
   const [diffPickerFor, setDiffPickerFor] = useState<string | null>(null);
@@ -121,6 +129,12 @@ export function ForkHistoryPanel({
         </div>
       )}
 
+      {isCommitting && (
+        <span id={RESTORE_WAITS_ID} className="sr-only">
+          {RESTORE_WAITS_FOR_COMMIT_TEXT}
+        </span>
+      )}
+
       <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
         {versions.length === 0 && (
           <p className="px-4 py-3 text-sm text-gray-500">
@@ -160,9 +174,11 @@ export function ForkHistoryPanel({
                 </button>
                 {isActiveReservation && (
                   <button
-                    onClick={() => setRestoreCandidate(v)}
+                    {...holdControl(isCommitting, () => setRestoreCandidate(v))}
+                    aria-describedby={isCommitting ? RESTORE_WAITS_ID : undefined}
+                    title={isCommitting ? RESTORE_WAITS_FOR_COMMIT_TEXT : undefined}
                     disabled={preview.isRestoring}
-                    className="text-xs text-amber-600 hover:text-amber-800 disabled:opacity-50"
+                    className={`text-xs text-amber-600 hover:text-amber-800 disabled:opacity-50 ${HELD_CONTROL_CLASS}`}
                   >
                     Restore
                   </button>
@@ -268,8 +284,9 @@ export function ForkHistoryPanel({
       <ConfirmDialog
         open={!!restoreCandidate}
         title={`Restore v${restoreCandidate?.version_number ?? "?"}?`}
-        description="This replaces the fork's draft canvas with this version's snapshot. Nothing is wired until you click Commit to reservation."
+        description={`This replaces the fork's draft canvas with this version's snapshot. Nothing is wired until you click Commit to reservation.${isCommitting ? ` ${RESTORE_WAITS_FOR_COMMIT_TEXT}` : ""}`}
         confirmLabel="Restore"
+        confirmDisabled={isCommitting}
         onConfirm={handleRestoreConfirm}
         onCancel={() => setRestoreCandidate(null)}
       />

@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { flushSync } from "react-dom";
+import { onlineManager, useQueryClient } from "@tanstack/react-query";
+import { isCancel } from "axios";
 import toast from "react-hot-toast";
 
-import { fetchForkVersion, forkVersionKey, useForkVersion, useRestoreForkVersion } from "@/api/reservations";
+import { rejectOnAbort, withClientTimeout } from "@/api/client";
+import {
+  FORK_RESTORE_TIMEOUT_MS,
+  fetchForkVersion,
+  forkVersionKey,
+  trackForkWrite,
+  useForkVersion,
+  useRestoreForkVersion,
+} from "@/api/reservations";
 import type { ForkVersionDetail, ForkVersionSummary } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 import { buildForkDiffOverlayCanvas, diffForkCanvases, type ForkCanvasDiff } from "@/lib/forkDiff";
@@ -10,12 +20,24 @@ import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
+import { REFUSES_WITH_4XX_ONLY } from "@/lib/removalOutcome";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
 
 export type ForkDiffCompareTarget =
   | { kind: "version"; version: ForkVersionSummary }
   | { kind: "current" };
+
+/** A restore given up before it was sent: what it waits for did not answer in time. */
+export function restoreNotSentText(versionNumber: number): string {
+  return `v${versionNumber} was not restored, because the server did not answer in time. Your canvas is unchanged. You can try the restore again.`;
+}
+
+/** A restore given up before it was sent, because the browser reports no network. */
+export function restoreOfflineText(versionNumber: number): string {
+  return `v${versionNumber} was not restored, because the browser is offline. Your canvas is unchanged. You can try the restore again once you are back online.`;
+}
 
 const NONE_HELD: readonly string[] = [];
 const readNoneHeld = () => Promise.resolve(NONE_HELD);
@@ -36,13 +58,20 @@ interface UseForkVersionPreviewParams {
   // The same set read for `canvas` before a restore puts it on screen for editing
   // (TOPO-UI-40); it rejects when the reservation cannot be read.
   readHeldDeviceIds?: (canvas: CanvasData | null) => Promise<readonly string[]>;
+  // A Commit is out. It carries the canvas it was pressed with, so a restore sent now
+  // could be overwritten by it: none is sent until it has ended (issue #2289).
+  isCommitting?: boolean;
   // Fires the fork's debounced autosave immediately if a pending edit exists
   // (ForkAutosaveController.flush), called before this hook hijacks the
   // canvas store. Without this an edit made just before Preview/Diff sits
   // unsaved: the autosave effect's own cleanup only CANCELS a pending PUT
-  // when it gets disabled (which entering a history view does, via
-  // isReadOnly), it never sends one first.
-  flushAutosave: () => void;
+  // when it gets disabled (which a restore does), it never sends one first.
+  // Settles once every draft already sent has been answered: a restore waits
+  // for it before it is sent (issue #2241).
+  flushAutosave: () => void | Promise<void>;
+  // Called as soon as a restore has replaced the stored draft, before its canvas
+  // is on screen: the draft held here is no longer owed to the server.
+  onDraftReplaced?: () => void;
 }
 
 export interface UseForkVersionPreviewResult {
@@ -50,6 +79,10 @@ export interface UseForkVersionPreviewResult {
   // True whenever a history view (preview or diff) has taken over the canvas:
   // callers lock editing, the wiring dialog, and Save on this.
   isActive: boolean;
+  // While a history view is up: the person's own draft, as a save would send it and
+  // as Exit brings it back. Null otherwise, when the canvas on screen is theirs.
+  // Everything the page sends or books reads this one (TOPO-UIFORK-14).
+  keptDraft: CanvasData | null;
 
   previewVersion: ForkVersionSummary | null;
   previewLoading: boolean;
@@ -65,7 +98,16 @@ export interface UseForkVersionPreviewResult {
   exit: () => void;
 
   restoreVersion: (version: ForkVersionSummary) => Promise<void>;
+  // True from a restore's confirm until the restored canvas is on screen or the
+  // restore has failed, its inventory read included. The canvas on screen for that
+  // time is about to be replaced, so callers lock editing and Commit on this. Each
+  // wait of a restore has a bound, so it always ends.
   isRestoring: boolean;
+  // The number of the version whose restore was sent and got no answer that says what
+  // became of it, until a later restore lands; null otherwise. The stored draft may be
+  // that version, and a draft or a Commit names no revision the server could refuse it
+  // by, so callers send nothing of the canvas held here (TOPO-UIFORK-15).
+  unsettledRestore: number | null;
 }
 
 /**
@@ -79,7 +121,8 @@ export interface UseForkVersionPreviewResult {
  * topology version preview uses in TopologyEditorPage's handlePreviewVersion)
  * and restoring the preserved live draft on exit. Restore is different: it is
  * a real mutation (POST .../restore) that replaces the fork's DRAFT
- * canvas_data server-side; nothing is wired until the caller's own Save.
+ * canvas_data server-side; nothing is wired until the caller's own Save. The view on
+ * screen stays up until the restored canvas takes its place, in one render.
  */
 export function useForkVersionPreview({
   reservationId,
@@ -88,12 +131,16 @@ export function useForkVersionPreview({
   loadCanvas,
   heldDeviceIds = NONE_HELD,
   readHeldDeviceIds = readNoneHeld,
+  isCommitting = false,
   flushAutosave,
+  onDraftReplaced,
 }: UseForkVersionPreviewParams): UseForkVersionPreviewResult {
   const [mode, setMode] = useState<ForkHistoryViewMode>("idle");
   const [previewVersion, setPreviewVersion] = useState<ForkVersionSummary | null>(null);
   const [diffBase, setDiffBase] = useState<ForkVersionSummary | null>(null);
   const [diffCompare, setDiffCompare] = useState<ForkDiffCompareTarget | null>(null);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [unsettledRestore, setUnsettledRestore] = useState<number | null>(null);
 
   // The live canvas and the draft of it, as they stood the instant a history view
   // was entered: the first to restore on exit, the second as the "current draft"
@@ -120,22 +167,26 @@ export function useForkVersionPreview({
     // captures whatever is live right now, so ordering only matters in that
     // flush must run before loadCanvas below ever overwrites the store with
     // a preview/diff/restored canvas.
-    flushAutosave();
+    void flushAutosave();
     setPreserved(
       (prev) => prev ?? { live: liveCanvas, draft: currentCanvas ?? { nodes: [], edges: [] } },
     );
   }, [currentCanvas, liveCanvas, flushAutosave]);
 
-  const exit = useCallback(() => {
-    if (preserved) {
-      loadCanvas(preserved.live);
-    }
+  const clearHistoryView = useCallback(() => {
     setPreserved(null);
     setMode("idle");
     setPreviewVersion(null);
     setDiffBase(null);
     setDiffCompare(null);
-  }, [loadCanvas, preserved]);
+  }, []);
+
+  const exit = useCallback(() => {
+    if (preserved) {
+      loadCanvas(preserved.live);
+    }
+    clearHistoryView();
+  }, [loadCanvas, preserved, clearHistoryView]);
 
   const startPreview = useCallback(
     (version: ForkVersionSummary) => {
@@ -235,9 +286,13 @@ export function useForkVersionPreview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewErrored, diffErrored]);
 
-  const restoreVersion = useCallback(
-    async (version: ForkVersionSummary) => {
-      if (!reservationId) return;
+  const runRestore = useCallback(
+    async (reservationId: string, version: ForkVersionSummary) => {
+      setIsRestoring(true);
+      // An edit not yet sent is stored first, and every draft already sent is
+      // answered before the restore goes out: one that reached the server after it
+      // would replace the restored draft (issue #2241).
+      const draftsAnswered = flushAutosave();
       // The restore response carries no canvas payload (ForkVersionRestoreResult
       // is ForkCanvasUpdateResponse-shaped); the version's own canvas_data is
       // immutable, so the cached version detail, or a fetch of it, gives the
@@ -255,46 +310,84 @@ export function useForkVersionPreview({
       // #1765).
       let detail: ForkVersionDetail;
       let held: readonly string[];
-      try {
-        detail =
+      const readForRestore = async () => {
+        const read =
           queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(reservationId, version.id)) ??
           (await fetchForkVersion(reservationId, version.id));
-        held = await readHeldDeviceIds(detail.canvas_data);
+        const heldNow = await readHeldDeviceIds(read.canvas_data);
+        await draftsAnswered;
+        return [read, heldNow] as const;
+      };
+      try {
+        // One bound over everything the restore waits for before it is sent.
+        [detail, held] = await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+          Promise.race([readForRestore(), rejectOnAbort(bound)]),
+        );
+        // Sent offline it would fail with no answer, which reads as a restore that may be
+        // stored and holds a canvas whose last edit no draft has carried.
+        if (!onlineManager.isOnline()) throw new Error("offline");
       } catch (err: unknown) {
         // The restore was never sent.
-        toast.error(errorDetail(err, "Failed to restore version"));
+        setIsRestoring(false);
+        const number = version.version_number;
+        if (!onlineManager.isOnline()) toastErrorUntilDismissed(restoreOfflineText(number));
+        else if (isCancel(err)) toastErrorUntilDismissed(restoreNotSentText(number));
+        else toast.error(errorDetail(err, "Failed to restore version"));
         return;
       }
       try {
         await restoreMutation.mutateAsync(version.id);
-      } catch {
-        // `useRestoreForkVersion`'s onError has shown the refusal.
+      } catch (err: unknown) {
+        // `useRestoreForkVersion`'s onError has shown the failure, by the same rule.
+        setIsRestoring(false);
+        if (REFUSES_WITH_4XX_ONLY(err)) setUnsettledRestore(version.version_number);
         return;
       }
+      onDraftReplaced?.();
       // Clear the history-view state directly (not via exit(), which would
       // load the stale preserved canvas onto the store first) so the ONLY
       // visible canvas write here is the restored version itself; a null
-      // canvas_data still replaces the stale draft, with an empty canvas.
-      setPreserved(null);
-      setMode("idle");
-      setPreviewVersion(null);
-      setDiffBase(null);
-      setDiffCompare(null);
+      // canvas_data still replaces the stale draft, with an empty canvas. In one
+      // render with the restored canvas, and not before it: a view ended while the
+      // inventory read is out left the version on screen as an ordinary, editable
+      // canvas that a Commit sent (issue #2241).
       await hydrateAndLoadCanvas(
         detail.canvas_data ?? { nodes: [], edges: [] },
         (hydrated) => {
-          loadCanvas(hydrated);
+          flushSync(() => {
+            clearHistoryView();
+            setIsRestoring(false);
+            setUnsettledRestore(null);
+            loadCanvas(hydrated);
+          });
           if (mountedRef.current) toastLeftOutProposal(detail.canvas_data, "reservation", held);
         },
         held,
       );
     },
-    [reservationId, queryClient, readHeldDeviceIds, restoreMutation, loadCanvas],
+    [
+      queryClient,
+      readHeldDeviceIds,
+      restoreMutation,
+      loadCanvas,
+      flushAutosave,
+      onDraftReplaced,
+      clearHistoryView,
+    ],
+  );
+  const restoreVersion = useCallback(
+    async (version: ForkVersionSummary) => {
+      // The panel offers no Restore during a Commit and says why.
+      if (!reservationId || isCommitting) return;
+      await trackForkWrite(reservationId, runRestore(reservationId, version));
+    },
+    [reservationId, isCommitting, runRestore],
   );
 
   return {
     mode,
     isActive: mode !== "idle",
+    keptDraft: preserved?.draft ?? null,
     previewVersion,
     previewLoading: mode === "preview" && previewQuery.isLoading,
     startPreview,
@@ -312,6 +405,7 @@ export function useForkVersionPreview({
     startDiff,
     exit,
     restoreVersion,
-    isRestoring: restoreMutation.isPending,
+    isRestoring,
+    unsettledRestore,
   };
 }

@@ -18,6 +18,13 @@ interface LiveEditBarProps {
   // block: the save answers 200 for them and wires everything else.
   serverInvalidEdgeCount?: number;
   isCommitting: boolean;
+  // A version restore is under way (TOPO-UIFORK-6): the canvas on screen is about to
+  // be replaced, so Commit waits for the restored one.
+  isRestoring?: boolean;
+  // The number of a version whose restore got no answer that says what became of it
+  // (TOPO-UIFORK-15): the stored draft may not be the canvas on screen, so it is neither
+  // saved nor committed.
+  unsettledRestore?: number | null;
   // False until the reservation's fork has been fetched and hydrated onto the
   // canvas (TopologyEditorPage's forkLoaded state). Committing before then
   // would save whatever is currently in the store, which is an empty canvas
@@ -43,6 +50,10 @@ const AUTOSAVE_LABEL: Record<ForkAutosaveStatus, string> = {
   error: "Draft save failed",
 };
 
+function restoreUnsettledText(versionNumber: number): string {
+  return `v${versionNumber} may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore v${versionNumber} again.`;
+}
+
 // Shown when the topology editor is opened bound to a live (ACTIVE) reservation
 // (/topology/:id?reservationId=...). Editing the canvas here re-wires the
 // reservation's fork: edits autosave as loose drafts, and committing reconciles
@@ -56,6 +67,8 @@ export function LiveEditBar({
   invalidEdgeCount,
   serverInvalidEdgeCount = 0,
   isCommitting,
+  isRestoring = false,
+  unsettledRestore = null,
   forkLoaded,
   reservationStatus,
   autosaveStatus,
@@ -69,9 +82,11 @@ export function LiveEditBar({
     ? "Committing..."
     : !forkLoaded
       ? "Loading fork..."
-      : reservationStatus === "loading"
-        ? "Loading reservation..."
-        : "Commit to reservation";
+      : isRestoring
+        ? "Restoring version..."
+        : reservationStatus === "loading"
+          ? "Loading reservation..."
+          : "Commit to reservation";
   return (
     <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 bg-white border-2 border-blue-400 rounded-lg shadow-lg px-4 py-3 max-w-2xl">
       <div className="flex items-start gap-4">
@@ -83,7 +98,7 @@ export function LiveEditBar({
             <span className="text-sm font-medium text-gray-900">
               {deviceCount} device{deviceCount !== 1 ? "s" : ""}
             </span>
-            {autosaveStatus && (
+            {autosaveStatus && unsettledRestore === null && (
               <span
                 className={`text-xs ${
                   autosaveStatus === "error" ? "text-red-600" : "text-gray-400"
@@ -99,6 +114,11 @@ export function LiveEditBar({
             Edits autosave as drafts; committing saves a fork version and
             leaves the master topology untouched.
           </p>
+          {unsettledRestore !== null && (
+            <p className="text-xs text-red-600 mt-1" role="alert">
+              {restoreUnsettledText(unsettledRestore)}
+            </p>
+          )}
           {autosaveRefusal && (
             <p className="text-xs text-red-600 mt-1" role="alert">
               Draft not saved: {autosaveRefusal.replace(/\.$/, "")}. Remove the devices the
@@ -140,7 +160,14 @@ export function LiveEditBar({
           </button>
           <button
             onClick={onCommit}
-            disabled={blocked || isCommitting || !forkLoaded || !reservationLoaded}
+            disabled={
+              blocked ||
+              isCommitting ||
+              isRestoring ||
+              unsettledRestore !== null ||
+              !forkLoaded ||
+              !reservationLoaded
+            }
             title={
               blocked
                 ? `Cannot commit: ${invalidEdgeCount} edge${invalidEdgeCount !== 1 ? "s" : ""} have no physical path`

@@ -13,7 +13,11 @@ from collections.abc import AsyncIterator, Callable
 import httpx
 import pytest
 from app.config import settings
-from app.services.auth_client import fetch_user_groups, fetch_user_groups_internal
+from app.services.auth_client import (
+    GroupsUnavailable,
+    fetch_user_groups,
+    fetch_user_groups_internal,
+)
 from herd_common.internal_client import internal_client_lifespan
 
 _user_id = uuid.uuid4()
@@ -84,46 +88,77 @@ async def test_every_auth_call_takes_its_timeout_from_auth_timeout_seconds(fetch
     assert request.extensions["timeout"] == _phases(2.5)
 
 
-async def test_fetch_user_groups_non_200_returns_empty():
-    """Non-200 response (e.g. 404) returns empty list."""
-    async with _auth_answers(_answer(404, {"detail": "Not Found"})):
-        result = await fetch_user_groups(_auth_url, _user_id, _token)
-
-    assert result == []
+# Each read, and the one status by which auth says the account itself is refused: the
+# caller's own token on the first route, the asked-about account on the second.
+_READS = [(fetch_user_groups, 401), (fetch_user_groups_internal, 404)]
 
 
-async def test_fetch_user_groups_500_returns_empty():
-    """Server error (500) returns empty list."""
-    async with _auth_answers(_answer(500, {"detail": "boom"})):
-        result = await fetch_user_groups(_auth_url, _user_id, _token)
-
-    assert result == []
+@pytest.mark.parametrize("fetch,refused", _READS)
+async def test_an_account_auth_refuses_has_no_groups(fetch, refused):
+    async with _auth_answers(_answer(refused, {"detail": "refused"})):
+        assert await fetch(_auth_url, _user_id, _token) == []
 
 
-async def test_fetch_user_groups_connection_error_returns_empty():
-    """Connection error returns empty list."""
-    async with _auth_answers(_raise(httpx.ConnectError("Connection refused"))):
-        result = await fetch_user_groups(_auth_url, _user_id, _token)
+@pytest.mark.parametrize(
+    "fetch,status",
+    [
+        (fetch, status)
+        for fetch, refused in _READS
+        for status in (204, 302, 401, 403, 404, 429, 500, 502, 503)
+        if status != refused
+    ],
+)
+async def test_any_other_status_is_not_an_answer(fetch, status):
+    """Issue #2254: auth did not say which groups the user is in, so the read raises
+    instead of answering that there are none."""
+    async with _auth_answers(_answer(status, [{"id": str(_group_id_1)}])):
+        with pytest.raises(GroupsUnavailable) as failed:
+            await fetch(_auth_url, _user_id, _token)
+    assert failed.value.reason == f"status {status}"
 
-    assert result == []
+
+@pytest.mark.parametrize("fetch,_refused", _READS)
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("Connection refused"),
+        httpx.ReadTimeout("Request timed out"),
+        # Issue #1346: no pooled connection came free within the timeout.
+        httpx.PoolTimeout("no connection free"),
+    ],
+    ids=lambda exc: type(exc).__name__,
+)
+async def test_a_transport_failure_is_not_an_answer(fetch, _refused, exc):
+    async with _auth_answers(_raise(exc)):
+        with pytest.raises(GroupsUnavailable) as failed:
+            await fetch(_auth_url, _user_id, _token)
+    assert failed.value.reason == type(exc).__name__
 
 
-async def test_fetch_user_groups_timeout_returns_empty():
-    """Timeout returns empty list."""
-    async with _auth_answers(_raise(httpx.ReadTimeout("Request timed out"))):
-        result = await fetch_user_groups(_auth_url, _user_id, _token)
-
-    assert result == []
-
-
-@pytest.mark.parametrize("fetch", [fetch_user_groups, fetch_user_groups_internal])
-async def test_no_free_pooled_connection_is_handled_as_a_timeout(fetch):
-    """Issue #1346: a call that waited past its timeout for a pooled connection
-    (httpx.PoolTimeout) takes the same closed-by-default branch as any timeout."""
-    async with _auth_answers(_raise(httpx.PoolTimeout("no connection free"))):
-        result = await fetch(_auth_url, _user_id, _token)
-
-    assert result == []
+@pytest.mark.parametrize("fetch,_refused", _READS)
+@pytest.mark.parametrize(
+    "content,reason",
+    [
+        (b"<p>marker-2254</p>", "not_json"),
+        (b"[" * 100_000 + b"]" * 100_000, "too_deep"),
+        (b'{"id": "marker-2254"}', "wrong_type"),
+        (b"null", "wrong_type"),
+        (b'["marker-2254"]', "wrong_field"),
+        (b'[{"name": "marker-2254"}]', "wrong_field"),
+        (b'[{"id": "marker-2254"}]', "wrong_field"),
+        (b'[{"id": 5}]', "wrong_field"),
+        (b'[{"id": null}]', "wrong_field"),
+    ],
+    ids=["html", "too deep", "object", "null", "not objects", "no id", "not a uuid", "int", "none"],
+)
+async def test_a_body_that_cannot_be_read_is_not_an_answer(
+    fetch, _refused, content, reason, caplog
+):
+    async with _auth_answers(lambda _request: httpx.Response(200, content=content)):
+        with pytest.raises(GroupsUnavailable) as failed:
+            await fetch(_auth_url, _user_id, _token)
+    assert failed.value.reason == reason
+    assert "marker-2254" not in caplog.text
 
 
 async def test_fetch_user_groups_empty_groups():
@@ -160,25 +195,10 @@ async def test_fetch_user_groups_internal_success():
     assert request.extensions["timeout"] == _phases(10.0)
 
 
-async def test_fetch_user_groups_internal_404_returns_empty():
-    """A deactivated or unknown user (404 from auth) returns an empty list."""
-    async with _auth_answers(_answer(404, {"detail": "User not found"})):
-        result = await fetch_user_groups_internal(_auth_url, _user_id, _token)
-
-    assert result == []
-
-
-async def test_fetch_user_groups_internal_connection_error_returns_empty():
-    async with _auth_answers(_raise(httpx.ConnectError("connection refused"))):
-        result = await fetch_user_groups_internal(_auth_url, _user_id, _token)
-
-    assert result == []
-
-
-async def test_fetch_user_groups_internal_no_token_returns_empty_without_calling():
-    """A missing internal token skips the HTTP call entirely (closed-by-default)."""
+async def test_fetch_user_groups_internal_without_a_token_asks_nobody():
+    """A missing internal token skips the HTTP call, so the groups are not known."""
     async with _auth_answers(_answer(200, [{"id": str(_group_id_1), "name": "G"}])) as seen:
-        result = await fetch_user_groups_internal(_auth_url, _user_id, "")
+        with pytest.raises(GroupsUnavailable):
+            await fetch_user_groups_internal(_auth_url, _user_id, "")
 
-    assert result == []
     assert seen == []

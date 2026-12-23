@@ -1,0 +1,2 @@
+- Fixed: Reserve Topology is not available while you view an older version of a topology, and its device count stays that of your own canvas; before, it booked the devices of the version on screen. Reserve Topology, Save, and Save as Template keep keyboard focus and say why they are not available (#2242).
+- Fixed: A booking refused because the saved topology holds a device the booking leaves out names each such device and says what to do, instead of "Failed to create reservation" (#2242).
