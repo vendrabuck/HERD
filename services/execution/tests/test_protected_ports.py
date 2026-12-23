@@ -328,6 +328,7 @@ async def test_a_transport_error_fails_closed(error):
 @pytest.mark.parametrize(
     "body",
     [
+        b"[" * 100_000 + b"]" * 100_000,
         b"not json",
         b"null",
         b"[]",
@@ -352,6 +353,7 @@ async def test_a_transport_error_fails_closed(error):
         ).encode(),
     ],
     ids=[
+        "too-deep",
         "not-json",
         "null",
         "list",
@@ -370,13 +372,19 @@ async def test_a_transport_error_fails_closed(error):
         "extra-device",
     ],
 )
-async def test_a_body_that_does_not_match_the_contract_fails_closed(body):
+async def test_a_body_that_does_not_match_the_contract_fails_closed(body, request):
     client, _ = _cabling(lambda request: httpx.Response(200, content=body))
     async with client:
         with pytest.raises(ProtectedPortsUnavailable) as failed:
             await real_fetch([SW], client)
+    reason = {
+        "too-deep": "too_deep",
+        "not-json": "not_json",
+        "null": "wrong_type",
+        "list": "wrong_type",
+    }.get(request.node.callspec.id, "wrong_field")
     assert str(failed.value) == (
-        "fetch protected ports of 1 device(s): upstream answered with a malformed body"
+        f"fetch protected ports of 1 device(s): upstream answered with a malformed body ({reason})"
     )
 
 

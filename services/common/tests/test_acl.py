@@ -10,6 +10,7 @@ import uuid
 import httpx
 import pytest
 from herd_common.acl import (
+    user_has_grant,
     user_has_manage_internal,
     user_has_manage_or_owns_active_reservation,
     user_has_manage_or_owns_active_reservation_internal,
@@ -28,7 +29,7 @@ class _Resp:
         self.status_code = status_code
         self._body = body
 
-    def json(self):
+    def json(self, **_kwargs):
         if isinstance(self._body, str):
             raise ValueError("not json")
         return self._body or {}
@@ -431,7 +432,7 @@ class _RawJsonResp:
     def __init__(self, body):
         self._body = body
 
-    def json(self):
+    def json(self, **_kwargs):
         return self._body
 
     @property
@@ -495,3 +496,84 @@ async def test_manage_internal_answer_not_an_object_is_false(monkeypatch, body):
         internal_api_token=INTERNAL_TOKEN,
     )
     assert result is False
+
+
+# --- The flag reads go through the one reader and take a JSON boolean (issue #2032) ---
+
+_FLAG_LEGS = {
+    # leg: (the key read, the call)
+    "check": (
+        "allowed",
+        lambda: user_has_grant(
+            user_id=USER_ID,
+            resource_type="device",
+            resource_id=DEVICE_ID,
+            permission="manage",
+            authorization=BEARER,
+            acl_service_url=ACL_URL,
+        ),
+    ),
+    "internal_check": (
+        "allowed",
+        lambda: user_has_manage_internal(
+            user_id=USER_ID,
+            device_id=DEVICE_ID,
+            acl_service_url=ACL_URL,
+            internal_api_token=INTERNAL_TOKEN,
+        ),
+    ),
+    "owns_active": (
+        "owns_active",
+        lambda: user_has_manage_or_owns_active_reservation(
+            user_id=USER_ID,
+            device_id=DEVICE_ID,
+            authorization=None,
+            acl_service_url=ACL_URL,
+            reservations_service_url=RES_URL,
+            internal_api_token=INTERNAL_TOKEN,
+        ),
+    ),
+}
+_NOT_A_FLAG = [None, "true", "false", "", 1, 0, 1.0, [True], {"value": True}]
+
+
+def _answer(monkeypatch, content: bytes) -> None:
+    resp = httpx.Response(200, content=content)
+    _patch_http(monkeypatch, acl_response=resp, res_response=resp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", list(_FLAG_LEGS))
+@pytest.mark.parametrize("flag", [True, False])
+async def test_a_json_boolean_is_the_answer(monkeypatch, leg, flag):
+    key, call = _FLAG_LEGS[leg]
+    _answer(monkeypatch, json.dumps({key: flag}).encode())
+    assert await call() is flag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", list(_FLAG_LEGS))
+@pytest.mark.parametrize(
+    "content,reason",
+    [
+        pytest.param(b"<p>not json</p>", "not_json", id="not_json"),
+        pytest.param(b"[" * 100_000 + b"]" * 100_000, "too_deep", id="too_deep"),
+        pytest.param(b"[true]", "wrong_type", id="list"),
+        pytest.param(b"true", "wrong_type", id="bare_true"),
+        pytest.param(b"null", "wrong_type", id="null"),
+        pytest.param(b"{}", "wrong_field", id="missing"),
+        *(pytest.param(flag, "wrong_field", id=f"flag_{flag!r}") for flag in _NOT_A_FLAG),
+    ],
+)
+async def test_any_other_answer_counts_as_no_and_is_logged_by_its_reason(
+    monkeypatch, caplog, leg, content, reason
+):
+    """The outcome of an unreachable peer: False, never an exception."""
+    caplog.set_level("INFO")
+    key, call = _FLAG_LEGS[leg]
+    if not isinstance(content, bytes):
+        content = json.dumps({key: content}).encode()
+    _answer(monkeypatch, content)
+    assert await call() is False
+    [line] = [r for r in caplog.records if r.name == "herd_common.acl"]
+    assert (line.getMessage(), line.flag, line.reason) == ("acl_answer_unusable", key, reason)

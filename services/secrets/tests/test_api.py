@@ -176,6 +176,33 @@ async def test_view_grant_sees_metadata_but_reveal_is_403(client, monkeypatch):
     assert resp.json()["detail"] == "manage permission required"
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<p>not json</p>",
+        b"[" * 100_000 + b"]" * 100_000,
+        b"[true]",
+        b"null",
+        b"{}",
+        b'{"allowed": null}',
+        b'{"allowed": "true"}',
+        b'{"allowed": "false"}',
+        b'{"allowed": 1}',
+        b'{"allowed": [true]}',
+    ],
+    ids=["not_json", "too_deep", "list", "null", "missing", "flag_null", "text", "no", "one", "l"],
+)
+async def test_an_unusable_grant_answer_is_the_404_of_no_grant(client, content):
+    """Through the real grant check (issue #2032): only a JSON boolean is an answer; any
+    other body is the answer of an unreachable acl, so both reads are 404."""
+    body = await _create(client)
+    answer = httpx.MockTransport(lambda request: httpx.Response(200, content=content))
+    async with internal_client_lifespan(transport=answer):
+        for path in (f"/secrets/{body['id']}", f"/secrets/{body['id']}/value"):
+            resp = await client.get(path, headers=_auth(_token("user")))
+            assert (resp.status_code, resp.json()) == (404, {"detail": "Secret not found"})
+
+
 async def test_manage_grant_reveals(client, monkeypatch):
     body = await _create(client)
     _patch_grants(monkeypatch, view=False, manage=True)
