@@ -56,6 +56,8 @@ function KnownDeviceNode({
   selected?: boolean;
 }) {
   const isProposal = !!data.isProposal;
+  // A previewed version draws as a ghost too, but nothing in it is proposed.
+  const isGhost = isProposal || !!data.isPreview;
   const { l3ValidationInvalid } = data;
   // Issue #1784: a stored device that inventory did not answer for keeps its
   // stored fields, each text or null as cabling stores it; a field that is not
@@ -79,7 +81,7 @@ function KnownDeviceNode({
         relative rounded-lg border-2 p-3 min-w-[140px] shadow-sm cursor-grab
         ${colorClass}
         ${selected ? "ring-2 ring-offset-1 ring-yellow-400" : ""}
-        ${isProposal ? "border-dashed opacity-70" : ""}
+        ${isGhost ? "border-dashed opacity-70" : ""}
       `}
     >
       {isProposal && (

@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import toast from "react-hot-toast";
 
 import { fetchForkVersion, forkVersionKey, useForkVersion, useRestoreForkVersion } from "@/api/reservations";
 import type { ForkVersionDetail, ForkVersionSummary } from "@/types/reservation.types";
-import type { CanvasData, DeviceNodeData, LayerEdgeData } from "@/types/topology.types";
+import type { CanvasData } from "@/types/topology.types";
 import { buildForkDiffOverlayCanvas, diffForkCanvases, type ForkCanvasDiff } from "@/lib/forkDiff";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
+import { previewCanvasOf } from "@/lib/canvasPersist";
+import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
@@ -15,13 +17,25 @@ export type ForkDiffCompareTarget =
   | { kind: "version"; version: ForkVersionSummary }
   | { kind: "current" };
 
+const NONE_HELD: readonly string[] = [];
+const readNoneHeld = () => Promise.resolve(NONE_HELD);
+
 interface UseForkVersionPreviewParams {
   reservationId: string | null;
-  // The live draft canvas (the editor's current nodes/edges), captured fresh
-  // on every render. Used as the "current draft" side of a diff and as the
-  // snapshot restored when the history view exits.
+  // The live draft as a save would send it, captured fresh on every render: the
+  // "current draft" side of a diff.
   currentCanvas: CanvasData | null;
+  // The canvas on screen, the ghosts of an AI proposal under review included
+  // (issue #2228): what exit puts back, so the review goes on where it was.
+  liveCanvas: CanvasData;
   loadCanvas: (canvas: CanvasData) => void;
+  // The devices the reservation holds, as the page has them: a version's device marked as
+  // proposed (issue #2228) is previewed and compared as an ordinary one when it is among
+  // them, as a restore would load it.
+  heldDeviceIds?: readonly string[];
+  // The same set read for `canvas` before a restore puts it on screen for editing
+  // (TOPO-UI-40); it rejects when the reservation cannot be read.
+  readHeldDeviceIds?: (canvas: CanvasData | null) => Promise<readonly string[]>;
   // Fires the fork's debounced autosave immediately if a pending edit exists
   // (ForkAutosaveController.flush), called before this hook hijacks the
   // canvas store. Without this an edit made just before Preview/Diff sits
@@ -70,7 +84,10 @@ export interface UseForkVersionPreviewResult {
 export function useForkVersionPreview({
   reservationId,
   currentCanvas,
+  liveCanvas,
   loadCanvas,
+  heldDeviceIds = NONE_HELD,
+  readHeldDeviceIds = readNoneHeld,
   flushAutosave,
 }: UseForkVersionPreviewParams): UseForkVersionPreviewResult {
   const [mode, setMode] = useState<ForkHistoryViewMode>("idle");
@@ -78,13 +95,22 @@ export function useForkVersionPreview({
   const [diffBase, setDiffBase] = useState<ForkVersionSummary | null>(null);
   const [diffCompare, setDiffCompare] = useState<ForkDiffCompareTarget | null>(null);
 
-  // The live draft as it stood the instant a history view was entered. Used
-  // both to restore on exit and as the "current draft" side of a diff, since
-  // by the time a diff resolves the store itself may already be painting a
+  // The live canvas and the draft of it, as they stood the instant a history view
+  // was entered: the first to restore on exit, the second as the "current draft"
+  // side of a diff, since by the time a diff resolves the store itself may already be painting a
   // locked, annotated canvas rather than the real draft. State, not a ref: it
   // is read during render (to build the diff), and a ref may not be read
   // there.
-  const [preservedCanvas, setPreservedCanvas] = useState<CanvasData | null>(null);
+  const [preserved, setPreserved] = useState<{ live: CanvasData; draft: CanvasData } | null>(null);
+
+  // False once the editor is gone: a restore still in flight then says nothing.
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const queryClient = useQueryClient();
   const restoreMutation = useRestoreForkVersion(reservationId ?? "");
@@ -95,19 +121,21 @@ export function useForkVersionPreview({
     // flush must run before loadCanvas below ever overwrites the store with
     // a preview/diff/restored canvas.
     flushAutosave();
-    setPreservedCanvas((prev) => prev ?? currentCanvas ?? { nodes: [], edges: [] });
-  }, [currentCanvas, flushAutosave]);
+    setPreserved(
+      (prev) => prev ?? { live: liveCanvas, draft: currentCanvas ?? { nodes: [], edges: [] } },
+    );
+  }, [currentCanvas, liveCanvas, flushAutosave]);
 
   const exit = useCallback(() => {
-    if (preservedCanvas) {
-      loadCanvas(preservedCanvas);
+    if (preserved) {
+      loadCanvas(preserved.live);
     }
-    setPreservedCanvas(null);
+    setPreserved(null);
     setMode("idle");
     setPreviewVersion(null);
     setDiffBase(null);
     setDiffCompare(null);
-  }, [loadCanvas, preservedCanvas]);
+  }, [loadCanvas, preserved]);
 
   const startPreview = useCallback(
     (version: ForkVersionSummary) => {
@@ -139,7 +167,7 @@ export function useForkVersionPreview({
 
   const diffCompareCanvas: CanvasData | null =
     mode === "diff" && diffCompare?.kind === "current"
-      ? preservedCanvas
+      ? (preserved?.draft ?? null)
       : (diffCompareQuery.data?.canvas_data ?? null);
 
   const diffReady =
@@ -149,15 +177,14 @@ export function useForkVersionPreview({
 
   const diffResult = useMemo<ForkCanvasDiff | null>(() => {
     if (!diffReady) return null;
-    return diffForkCanvases(diffBaseQuery.data?.canvas_data ?? null, diffCompareCanvas);
-  }, [diffReady, diffBaseQuery.data, diffCompareCanvas]);
+    return diffForkCanvases(diffBaseQuery.data?.canvas_data ?? null, diffCompareCanvas, heldDeviceIds);
+  }, [diffReady, diffBaseQuery.data, diffCompareCanvas, heldDeviceIds]);
 
   // Push the resolved preview/diff canvas onto the shared editor store once
-  // it is ready. Preview ghosts the whole canvas (isProposal, matching the
-  // parent-topology HistoryPanel's own preview treatment); diff shows the
-  // compare side at full opacity with only the changed edges colored, since
-  // the compare side can be the live draft itself, which should not look
-  // like an AI ghost proposal. Both route through hydrateAndLoadCanvas
+  // it is ready. Preview ghosts the whole canvas (previewCanvasOf, as the
+  // parent-topology preview does); diff shows the compare side at full opacity
+  // with only the changed edges colored, since the compare side can be the live
+  // draft itself, which should not look like a ghost. Both route through hydrateAndLoadCanvas
   // (issue #622 review), not a raw loadCanvas: a version's canvas_data comes
   // straight off the server and can carry thin nodes (`{ device: { id } }`
   // with no name/topology_type), exactly like the normal fork/topology load
@@ -165,31 +192,27 @@ export function useForkVersionPreview({
   useEffect(() => {
     let cancelled = false;
     if (mode === "preview" && previewQuery.data?.canvas_data) {
-      const canvas = previewQuery.data.canvas_data;
-      const ghosted: CanvasData = {
-        ...canvas,
-        nodes: canvas.nodes.map((n) => ({
-          ...n,
-          data: { ...(n.data as DeviceNodeData), isProposal: true },
-        })),
-        edges: canvas.edges.map((e) => ({
-          ...e,
-          data: { ...((e.data as LayerEdgeData | undefined) ?? { layer: "L1" }), isProposal: true },
-        })),
-      };
-      void hydrateAndLoadCanvas(ghosted, (hydrated) => {
-        if (!cancelled) loadCanvas(hydrated);
-      });
+      void hydrateAndLoadCanvas(
+        previewQuery.data.canvas_data,
+        (hydrated) => {
+          if (!cancelled) loadCanvas(previewCanvasOf(hydrated));
+        },
+        heldDeviceIds,
+      );
     } else if (mode === "diff" && diffResult && diffCompareCanvas) {
       const overlay = buildForkDiffOverlayCanvas(diffCompareCanvas, diffResult);
-      void hydrateAndLoadCanvas(overlay, (hydrated) => {
-        if (!cancelled) loadCanvas(hydrated);
-      });
+      void hydrateAndLoadCanvas(
+        overlay,
+        (hydrated) => {
+          if (!cancelled) loadCanvas(hydrated);
+        },
+        heldDeviceIds,
+      );
     }
     return () => {
       cancelled = true;
     };
-  }, [mode, previewQuery.data, diffResult, diffCompareCanvas, loadCanvas]);
+  }, [mode, previewQuery.data, diffResult, diffCompareCanvas, heldDeviceIds, loadCanvas]);
 
   // A failed version fetch leaves the mode active with no canvas ever
   // reaching loadCanvas: the store keeps showing the last thing it painted
@@ -231,10 +254,12 @@ export function useForkVersionPreview({
       // version is still out would share that fetch and its failure (issue
       // #1765).
       let detail: ForkVersionDetail;
+      let held: readonly string[];
       try {
         detail =
           queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(reservationId, version.id)) ??
           (await fetchForkVersion(reservationId, version.id));
+        held = await readHeldDeviceIds(detail.canvas_data);
       } catch (err: unknown) {
         // The restore was never sent.
         toast.error(errorDetail(err, "Failed to restore version"));
@@ -247,17 +272,24 @@ export function useForkVersionPreview({
         return;
       }
       // Clear the history-view state directly (not via exit(), which would
-      // load the stale preservedCanvas onto the store first) so the ONLY
+      // load the stale preserved canvas onto the store first) so the ONLY
       // visible canvas write here is the restored version itself; a null
       // canvas_data still replaces the stale draft, with an empty canvas.
-      setPreservedCanvas(null);
+      setPreserved(null);
       setMode("idle");
       setPreviewVersion(null);
       setDiffBase(null);
       setDiffCompare(null);
-      await hydrateAndLoadCanvas(detail.canvas_data ?? { nodes: [], edges: [] }, loadCanvas);
+      await hydrateAndLoadCanvas(
+        detail.canvas_data ?? { nodes: [], edges: [] },
+        (hydrated) => {
+          loadCanvas(hydrated);
+          if (mountedRef.current) toastLeftOutProposal(detail.canvas_data, "reservation", held);
+        },
+        held,
+      );
     },
-    [reservationId, queryClient, restoreMutation, loadCanvas],
+    [reservationId, queryClient, readHeldDeviceIds, restoreMutation, loadCanvas],
   );
 
   return {

@@ -152,6 +152,12 @@ describe("NetworkElementNode", () => {
     expect(screen.getByText("PROPOSED")).toBeInTheDocument();
   });
 
+  it("draws a previewed version's element as a ghost with no PROPOSED tag (issue #2228)", () => {
+    const { container } = renderNode({ ...elementData(), isPreview: true });
+    expect(screen.queryByText("PROPOSED")).not.toBeInTheDocument();
+    expect(container.querySelector(".opacity-70")).not.toBeNull();
+  });
+
   // Enter/Escape both end the edit by flipping `editing` to false, which
   // unmounts the input; in a real browser, removing a focused element from
   // the DOM fires a native blur on it as part of that removal, and since
