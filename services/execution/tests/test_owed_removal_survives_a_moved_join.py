@@ -414,8 +414,9 @@ async def test_a_pending_join_under_a_live_build_claim_is_parked_and_never_dropp
 ):
     """A retry holds the pending join and is driving its add on N1 when the save's join is
     recorded on N0. The park clears the claim. When the retry's add fails, its write is
-    refused and the row goes on owing the removal, which the tick drives; when it lands,
-    the row records the membership on N1 again. Either way a row names N1."""
+    refused; when it lands, the row is not flipped, since it no longer intends the join
+    (WIRE-LEDGER-2). Either way the row goes on owing the removal, which the tick drives,
+    and P1 has one ACTIVE row, on N0."""
     stage = unseeded
     await pending_join_over_an_owed_removal(stage)
     row = (await stage.rows_of())[stage.n1]
@@ -446,10 +447,6 @@ async def test_a_pending_join_under_a_live_build_claim_is_parked_and_never_dropp
             )
             assert written is None
             assert claims.lost == {row.id}
-    if holder_joined:
-        assert await stage.state() == {stage.n1: ACTIVE, stage.n0: ACTIVE}
-        assert await stage.n1_status() == "ACTIVE"
-        return
     await stage.check_owed_beside(ACTIVE)
     await stage.tick(P1, stage.far)
     assert stage.removals() == 1

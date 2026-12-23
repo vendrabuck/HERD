@@ -672,8 +672,7 @@ def direction_admits(model, intended: str):
     every layer (L3 since issue #1001, L1 and L2 since issue #1501), unless the flip
     to intended ACTIVE landed after that read, and except an L1 or L2 row with a
     pinned reason or under another pass's live claim, an L1 or L2 row whose key (and,
-    on L2, allocation) also has an ACTIVE row, and an L2 row with a nil or dangling
-    allocation on a port that has an ACTIVE row; and an L3 holder's
+    on L2, allocation) also has an ACTIVE row; and an L3 holder's
     partial-failure write can land over a pin the teardown parked (WIRE-TEARDOWN-6).
     A key-based build failure written after the freeze no longer makes that flip
     (issue #1501: it records intended RELEASED on a frozen reservation), so what
@@ -940,8 +939,10 @@ def claim_write_clauses(
 
     Not covered, by design: the reconcile's writes (`claims` is never passed on that
     path), a retry holder's success and release flips (they are unconditional, as on
-    main, issue #1481), and an ACTIVE row (a claim is only ever taken on a FAILED row,
-    and every flip out of FAILED clears it, so no ACTIVE row is held).
+    main, issue #1481; an L2 join's flip compares the direction of the retry's own row,
+    not the claim, `record_l2_membership_active`), and an ACTIVE row (a claim is only
+    ever taken on a FAILED row, and every flip out of FAILED clears it, so no ACTIVE row
+    is held).
     """
     now = datetime.now(timezone.utc)
     if claims is not None:
