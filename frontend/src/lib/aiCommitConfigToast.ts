@@ -13,9 +13,8 @@ import type { DeviceConfigResult } from "@/types/ai.types";
  * present with `; ` in the table's order, and the device lines follow in the
  * same order.
  *
- * Only `failed` is called failed. A push with no answer (`unknown`) may still be
- * running or may have finished, so its clause says it may have been configured and
- * to check it; a device the commit's time limit left unattempted (`skipped` with an
+ * Only `failed` is called failed. A push with no answer, or with one that could not
+ * be read (`unknown`), may have been applied, so its clause says that and to check it; a device the commit's time limit left unattempted (`skipped` with an
  * error, AI-COMMIT-20) was not configured, and its clause says so (issue #2042).
  */
 
@@ -39,7 +38,7 @@ export const CONFIG_PROBLEM_KINDS: readonly ConfigProblemKind[] = [
   {
     matches: (r) => r.status === "unknown",
     clause: (n) =>
-      `${deviceConfigs(n)} got no answer in time and may have been configured, so check ${n === 1 ? "it" : "them"}`,
+      `${deviceConfigs(n)} could not be confirmed and may have been applied, so check ${n === 1 ? "it" : "them"}`,
   },
   {
     matches: (r) => r.status === "skipped" && Boolean(r.error),

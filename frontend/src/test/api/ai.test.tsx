@@ -1,12 +1,13 @@
 import { http, HttpResponse } from "msw";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
-import { useAIGenerate, useAIStatus } from "@/api/ai";
+import { useAICommit, useAIGenerate, useAIStatus } from "@/api/ai";
+import type { AICommitRequest } from "@/types/ai.types";
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = createQueryClient({
@@ -34,6 +35,34 @@ describe("useAIStatus", () => {
     const { result } = renderHook(() => useAIStatus(), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toEqual({ enabled: false });
+  });
+});
+
+// Issue #2220: a commit that ends in an error may have booked a reservation or left a
+// topology, and its message sends the person to the Reservations page.
+describe("useAICommit", () => {
+  const COMMITTED = { topology_id: "t", reservation_id: "r", config_results: [] };
+
+  it.each([
+    ["succeeds", () => HttpResponse.json(COMMITTED)],
+    ["fails", () => HttpResponse.json({ detail: "The reservation was booked, but" }, { status: 502 })],
+    ["gets no answer", () => HttpResponse.error()],
+  ])("reads the topology and reservation lists again after a commit that %s", async (_how, answer) => {
+    server.use(http.post("/api/ai/commit", answer));
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const lists = [["topologies", "paginated"], ["reservations", "list"]];
+    const other = ["devices"];
+    for (const key of [...lists, other]) client.setQueryData(key, []);
+    const { result } = renderHook(() => useAICommit(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({} as AICommitRequest).catch(() => undefined);
+    });
+    for (const key of lists) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(other)?.isInvalidated).toBe(false);
   });
 });
 

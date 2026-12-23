@@ -114,8 +114,7 @@ async def test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate(
         assert result["status"] == "failed"
         assert result["run_id"] is None
         # Plain words from execution's structured 409 detail (issue #870), not
-        # a Python-dict-repr fallback: _detail(resp) would render the whole
-        # {"error": "driver_cannot_configure", ...} object as text.
+        # the whole {"error": "driver_cannot_configure", ...} object as text.
         assert "driver_cannot_configure" not in (result["error"] or "")
         assert "has no configure method" in (result["error"] or "")
 
