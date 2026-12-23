@@ -1158,7 +1158,7 @@ SURROUNDINGS = {
 @pytest.fixture(params=SURROUNDINGS.values(), ids=SURROUNDINGS)
 def surroundings(request, monkeypatch):
     """The stack variables tests/unit itself was started with, each set in turn, so that
-    a run by hand meets what `make test-root` (CI's backend job) exports."""
+    a run by hand meets what `make test-root` (CI's backend-guards job) exports."""
     for name in (*_stack_aim.ADDRESSES, *_stack_aim.COMPOSE_VARIABLES):
         monkeypatch.delenv(name, raising=False)
     for name, value in request.param.items():
