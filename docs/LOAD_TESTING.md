@@ -21,12 +21,12 @@ Exercises the reservation flow as an admin.
 - `on_start`: logs in, caches IDs of devices that are `AVAILABLE` and `exclusive=True`, the IDs of every listed device (at most 200), and the ids of up to 50 reservations from one `GET /api/reservations/?all=true` (row `/api/reservations/ [all, start]`), and the distinct topology ids of those rows.
 - Tasks:
   - `list_reservations` (weight 3): `GET /api/reservations/`
-  - `read_topology_names_of_a_page` (weight 3): `GET /api/cabling/topologies` with one `id` per cached topology id, the read the Reservations list makes for its Topology column (issue #2140; row `/api/cabling/topologies [ids of a page]`, unbudgeted until the data are refreshed); it sends nothing when the start's page held no topology
+  - `read_topology_names_of_a_page` (weight 3): `GET /api/cabling/topologies` with one `id` per cached topology id, the read the Reservations list makes for its Topology column (issue #2140; row `/api/cabling/topologies [ids of a page]`, unbudgeted); it sends nothing when the start's page held no topology
   - `query_calendar` (weight 2): `GET /api/reservations/calendar` with a 24-hour window
   - `check_availability` (weight 2, issue #1939): `POST /api/reservations/availability` for every listed device over the coming week
-  - `read_activity` (weight 1): `GET /api/reservations/{id}/activity` for one of the cached reservations (issue #1944; row `/api/reservations/[id]/activity`, unbudgeted until the data are refreshed)
-  - `list_a_page_of_500_with_activity` (weight 1): `GET /api/reservations/?all=true&limit=500`, whose activity figures are one ledger read for the page (issue #1946; row `/api/reservations/ [all, 500]`, unbudgeted until the data are refreshed)
-  - `read_a_year_of_utilization` (weight 1): `GET /api/reservations/reports/utilization` over the last 365 days, whose activity section is one ledger read for the window (issue #1946; row `/api/reservations/reports/utilization [year]`, unbudgeted until the data are refreshed)
+  - `read_activity` (weight 1): `GET /api/reservations/{id}/activity` for one of the cached reservations (issue #1944; row `/api/reservations/[id]/activity`, unbudgeted)
+  - `list_a_page_of_500_with_activity` (weight 1): `GET /api/reservations/?all=true&limit=500`, whose activity figures are one ledger read for the page (issue #1946; row `/api/reservations/ [all, 500]`, unbudgeted)
+  - `read_a_year_of_utilization` (weight 1): `GET /api/reservations/reports/utilization` over the last 365 days, whose activity section is one ledger read for the window (issue #1946; row `/api/reservations/reports/utilization [year]`, unbudgeted)
   - `create_and_release` (weight 1): `POST /api/reservations/` then `PUT /api/reservations/{id}/release`
   - `create_and_release_several` (weight 1): the same with three devices (row `/api/reservations/ [create several]`)
 - A task that books finishes when locust stops the user in the middle of it (`finish_when_stopped`), so its reservation is released.
@@ -40,7 +40,7 @@ Edits reservations as an admin (issue #2230): without it no request of the run c
 - Task: books three devices (row `/api/reservations/ [create several]`), makes four rounds of edits with 0.4 seconds after each, and releases the booking. A round is one swap of a device for another (`PATCH /api/reservations/{id}`, row `/api/reservations/[id] [edit devices]`), one move of the end time by a minute (row `/api/reservations/[id] [edit end time]`), and one `GET /api/reservations/`, the list the page reads again after a save. Every swap does the same work: the checks, the device locks, the commit, one hold and one release in inventory, and the fork's prune.
 - An edit must answer 200 with the reservation as edited. A refusal because another user holds the device is no failure and is recorded as `/api/reservations/[id] [edit refused]`, apart from the edits, since a refusal is quicker than an edit and would pull their p95 down. The route answers it in two ways: 409 `Time conflict: devices ...` for a booking in the window, and 400 `The following devices are not available: ...` for a device that is held now (RES-PATCH-9). Any other answer, another 409 or 400 included, is a recorded failure and the run exits 1.
 - It releases the booking on every way out: after an exception, and when locust stops the user in the middle, where it ends after the round it is in. A killed locust process cannot; such a booking ends by itself, 5 to 9 minutes after its create. `tests/unit/test_load_reservation_edits.py` runs each way out on real locust objects against a stub.
-- It is one user on one loop, not a task of `ReservationUser`, so that the number of edits is about the same in every run: 52 to 57 of each kind in the one-minute runs of issue #2230, where 21 are needed ("p95 latency budgets").
+- It is one user on one loop, not a task of `ReservationUser`, so that the number of edits is about the same in every run: 52 to 60 of each kind in the one-minute runs of issue #2230, where 21 are needed ("p95 latency budgets").
 - Think time: 1 to 2 seconds.
 
 ### `InventoryBrowser` (weight 5)
@@ -63,8 +63,8 @@ Hits the permission-check endpoints as a non-admin user.
 - `on_start`: logs in with `SEED_USER_EMAIL` / `SEED_USER_PASSWORD`, pulls its own user id from `/api/auth/me`, then caches the first four device ids.
 - Tasks:
   - `batch_check` (weight 7): `POST /api/acl/check/batch` for all cached devices
-  - `read_device_names` (weight 2): `POST /api/inventory/devices/batch` for all cached devices, the one batch read a regular user's reservation screen sends for the names its device list lacks (issue #2141; row `/api/inventory/devices/batch [names a page lacks]`, unbudgeted until the data are refreshed)
-  - `read_device_cables` (weight 2): `GET /api/cabling/connections?device_id=` for one cached device, what the device page, an expanded Inventory row, and a reservation's Inventory tab each send once: cabling resolves the regular user's visibility and reads the names at the cables' ends from inventory in one batch (issue #2154, TOPO-CONN-15; row `/api/cabling/connections [one device's cables]`, unbudgeted until the data are refreshed)
+  - `read_device_names` (weight 2): `POST /api/inventory/devices/batch` for all cached devices, the one batch read a regular user's reservation screen sends for the names its device list lacks (issue #2141; row `/api/inventory/devices/batch [names a page lacks]`, unbudgeted)
+  - `read_device_cables` (weight 2): `GET /api/cabling/connections?device_id=` for one cached device, what the device page, an expanded Inventory row, and a reservation's Inventory tab each send once: cabling resolves the regular user's visibility and reads the names at the cables' ends from inventory in one batch (issue #2154, TOPO-CONN-15; row `/api/cabling/connections [one device's cables]`, unbudgeted)
   - `single_check` (weight 2): `POST /api/acl/check` for one device
 - Think time: 1 to 3 seconds.
 
