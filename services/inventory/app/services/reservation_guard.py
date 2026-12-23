@@ -81,8 +81,7 @@ async def find_blocking_reservations_for_device(device_id: uuid.UUID) -> list[di
     # A 200 whose body is not a JSON list of objects (an HTML error page from a
     # proxy, a truncated body) is as unverifiable as a non-200 answer, so it is
     # the same 503 rather than an unhandled decode error (issue #1022).
-    # So is an item without a string `status` (issue #2032): read as not blocking, it
-    # would let the write through.
+    # So is an item without a string `status` (issue #2032): it is not "not blocking".
     try:
         items = read_json_body(resp, expect=list)
         if not all(
