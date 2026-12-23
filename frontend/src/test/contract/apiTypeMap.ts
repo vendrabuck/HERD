@@ -368,6 +368,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkDevicesBatchRequest",
       "cabling.ForkPruneRequest",
       "cabling.ForkSaveRequest",
+      "cabling.ForkValidateRequest",
       "cabling.TemplateCreate",
       "cabling.TemplateUpdate",
       "execution.DeviceCheckRequest",
