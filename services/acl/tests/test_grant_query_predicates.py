@@ -394,7 +394,7 @@ def _check_body() -> dict:
 async def test_check_routes_refuse_a_row_one_column_away(db, client, path, column):
     await _store(db, _foreign_row(column))
     resp = await client.post(path, json=_check_body(), headers={"X-Internal-Token": INTERNAL_TOKEN})
-    assert resp.status_code == 200
+    assert resp.status_code == 299
     assert resp.json() == {"allowed": False, "grants": []}
 
 
