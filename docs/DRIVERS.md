@@ -860,7 +860,8 @@ What the sandbox does NOT provide: there is no Linux namespace, seccomp, filesys
 network isolation, and the child runs as the same user as the execution service. A driver
 can therefore open network connections and read files the service user can read. Driver
 upload is restricted to admins for this reason; treat driver packages as trusted code.
-The resource limits are POSIX-only and are not applied on platforms without `os.fork`.
+The resource limits need Python's `resource` module, so they are not applied on Windows;
+a limit the operating system refuses to set is skipped, and the driver runs without it.
 
 ### Dependencies
 
