@@ -59,7 +59,8 @@ async def fetch_pathfind_batch(
     (issue #763), which the resolver reads as "no path" rather than as a
     distinguishable refusal.
 
-    Returns the concatenated per-pair result objects, in request order.
+    Returns the concatenated per-pair result objects, in request order. A 200 whose
+    body `_chunk_results` cannot use raises `CablingUnavailableError` too.
     """
     if not pairs:
         return []
@@ -83,7 +84,7 @@ async def fetch_pathfind_batch(
                 async with asyncio.timeout_at(deadline):
                     resp = await client.post(url, json=body, headers=headers)
             except httpx.HTTPError as e:
-                logger.warning("pathfind_batch_transport_error: %s", e)
+                logger.warning("pathfind_batch_transport_error: %s", type(e).__name__)
                 raise CablingUnavailableError("pathfind request failed") from e
             except TimeoutError:
                 logger.warning("pathfind_batch_deadline_passed")
@@ -94,15 +95,32 @@ async def fetch_pathfind_batch(
                 logger.warning("pathfind_batch_status: %s", resp.status_code)
                 raise CablingUnavailableError(f"pathfind returned HTTP {resp.status_code}")
             try:
-                payload = resp.json()
-            except ValueError as e:
-                logger.warning("pathfind_batch_bad_body")
-                raise CablingUnavailableError("pathfind returned a non-JSON body") from e
-            chunk_results = payload.get("results")
-            if not isinstance(chunk_results, list):
-                raise CablingUnavailableError("pathfind returned no results list")
-            results.extend(chunk_results)
+                results.extend(_chunk_results(resp, chunk))
+            except UpstreamBodyUnusable as e:
+                logger.warning("pathfind_batch_bad_body: %s", e.reason)
+                raise CablingUnavailableError("pathfind returned an unusable body") from e
 
+    return results
+
+
+def _chunk_results(resp: httpx.Response, chunk: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    """The results cabling answered for one chunk, or `UpstreamBodyUnusable`.
+
+    Usable means one object under `results` for each pair asked, in the order asked
+    (TOPO-PATH-7), each echoing its pair, with a boolean `reachable` and an `error` that
+    is text or null. A result left out would otherwise read as "not reachable".
+    """
+    results = read_json_body(resp, expect=dict).get("results")
+    if not isinstance(results, list) or len(results) != len(chunk):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    for result, pair in zip(results, chunk, strict=True):
+        if (
+            not isinstance(result, dict)
+            or (result.get("source_device_id"), result.get("target_device_id")) != pair
+            or not isinstance(result.get("reachable"), bool)
+            or not isinstance(result.get("error"), str | None)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
     return results
 
 

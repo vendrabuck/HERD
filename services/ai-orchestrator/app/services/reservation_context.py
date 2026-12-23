@@ -14,11 +14,17 @@ pathfind answers are pulled by the model on demand via the ToolDispatcher.
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
-from herd_common.upstream_body import UpstreamBodyUnusable
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 from app.services.cabling_client import fetch_topology_name
@@ -81,7 +87,7 @@ class ReservationNotFoundError(ContextError):
 
 class ContextUpstreamUnavailableError(ContextError):
     """Reservations or inventory could not answer the seed read: a transport
-    error, a non-2xx other than 404, or a body that is not JSON (issue #1035).
+    error, a non-2xx other than 404, or a body it cannot use (issues #1035, #2249).
     Carries only the service, the exception class, and the status, never the
     upstream error text (issue #1036)."""
 
@@ -92,26 +98,36 @@ class ContextUpstreamUnavailableError(ContextError):
         self.status_code = status_code
 
 
-async def _get_json(
-    client: httpx.AsyncClient, service: str, url: str, token: str
-) -> tuple[int, Any]:
-    """GET `url` and return (status, parsed body); body is None on a 404.
-    Every other failure raises ContextUpstreamUnavailableError."""
+async def _get_record(
+    client: httpx.AsyncClient,
+    service: str,
+    url: str,
+    token: str,
+    usable: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any] | None:
+    """GET `url` and return the record it answers, or None on a 404 and on nothing else.
+    A body that is not an object `usable` accepts, `null` and an empty object among them,
+    is an answer that cannot be used, never "not found". Every failure but the 404 raises
+    ContextUpstreamUnavailableError."""
     status_code: int | None = None
     try:
         resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
         status_code = resp.status_code
         if status_code == 404:
-            return status_code, None
+            return None
         resp.raise_for_status()
-        return status_code, resp.json()
-    except (httpx.HTTPError, ValueError) as exc:
+        record = read_json_body(resp, expect=dict)
+        if not usable(record):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        return record
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
         logger.warning(
             "assistant_seed_upstream_unavailable",
             extra={
                 "service": service,
                 "error_class": type(exc).__name__,
                 "status_code": status_code,
+                "reason": exc.reason if isinstance(exc, UpstreamBodyUnusable) else None,
             },
         )
         raise ContextUpstreamUnavailableError(service, type(exc).__name__, status_code) from exc
@@ -137,11 +153,18 @@ async def _fetch_reservation(
     client: httpx.AsyncClient, token: str, reservation_id: uuid.UUID
 ) -> dict[str, Any]:
     base = settings.reservations_service_url.rstrip("/")
-    _status, body = await _get_json(client, "reservations", f"{base}/{reservation_id}", token)
+
+    def usable(record: dict[str, Any]) -> bool:
+        device_ids = record.get("device_ids")
+        return (
+            record.get("id") == str(reservation_id)
+            and isinstance(device_ids, list)
+            and all(is_uuid_text(device_id) for device_id in device_ids)
+        )
+
+    body = await _get_record(client, "reservations", f"{base}/{reservation_id}", token, usable)
     if body is None:
         raise ReservationNotFoundError(str(reservation_id))
-    if not isinstance(body, dict):
-        raise ContextUpstreamUnavailableError("reservations", type(body).__name__, _status)
     return body
 
 
@@ -153,12 +176,13 @@ async def _fetch_device(
 ) -> dict[str, Any] | None:
     base = settings.inventory_service_url.rstrip("/")
     async with semaphore:
-        status_code, body = await _get_json(
-            client, "inventory", f"{base}/devices/{device_id}", token
+        return await _get_record(
+            client,
+            "inventory",
+            f"{base}/devices/{device_id}",
+            token,
+            lambda record: record.get("id") == device_id,
         )
-    if body is not None and not isinstance(body, dict):
-        raise ContextUpstreamUnavailableError("inventory", type(body).__name__, status_code)
-    return body
 
 
 async def _name_topology(client: httpx.AsyncClient, token: str, topology_id: Any) -> dict[str, str]:
@@ -199,7 +223,7 @@ async def gather_reservation_seed(token: str, reservation_id: uuid.UUID) -> Rese
     Raises ReservationNotFoundError if the caller cannot read the reservation.
     Raises ContextDeadlineExceededError if the gather exceeds GATHER_DEADLINE_SECONDS.
     Raises ContextUpstreamUnavailableError if reservations or inventory cannot
-    answer (transport error, non-2xx other than 404, or a non-JSON body).
+    answer (transport error, non-2xx other than 404, or a body that cannot be used).
     The topology is read for its name only, beside the devices, and that read never
     fails the gather (`_name_topology`); the model retrieves topology details through
     the find_path tool.
@@ -219,7 +243,7 @@ async def _gather_seed_inner(token: str, reservation_id: uuid.UUID) -> Reservati
         reservation_raw = await _fetch_reservation(client, token, reservation_id)
         reservation = _whitelist(reservation_raw, _SEED_RESERVATION_FIELDS)
 
-        device_ids = reservation_raw.get("device_ids", []) or []
+        device_ids = reservation_raw["device_ids"]
         device_tasks = [_fetch_device(client, token, str(did), semaphore) for did in device_ids]
         # return_exceptions=True so one failed device read waits for its
         # siblings instead of leaving them running against a closed client;
