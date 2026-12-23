@@ -215,6 +215,9 @@
       <div class="acc-body">
         <ul class="list">
           <li><b>"Inventory shifted during generation" (409):</b> while Generate was matching the plan to real devices, a template the AI picked had fewer free devices than the plan needs (or was gone), so Generate stopped. Just regenerate.</li>
+          <li><b>"AI picked 1 device(s) already on the canvas; proposal discarded":</b> the AI does not know what is on the canvas you have open, so it can pick a device you already placed, and the whole proposal is then dropped. Generate again, or start from an empty topology.</li>
+          <li><b>"Commit failed: cannot wire this topology":</b> no cable path joins the devices of the lines listed under it. Generate again, or have an admin record the missing cabling. Nothing is kept.</li>
+          <li><b>A commit that says the reservation "was booked" or "may have been booked":</b> HERD could not read the answer of its own reservations service. Look on the <a href="user-reservations.html#list">Reservations</a> page before you commit again, or you may book the lab twice.</li>
           <li><b>"No device templates with available devices that you can see":</b> nothing you can see is free for the window you gave. Try another window; if it happens for every window, your account has no device visibility, so the AI has nothing to propose. Same permissions fix as <a href="quickstart.html#empty">first boot</a>.</li>
         </ul>
       </div>
