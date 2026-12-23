@@ -13,7 +13,9 @@ The scheduler refreshes its "which devices to poll" registry from
 inventory's /devices/health-config endpoint every
 `health_poll_registry_refresh_seconds` (default 300), so adding a
 poll_interval_seconds to a device or template takes effect within
-roughly five minutes without thrashing inventory.
+roughly five minutes without thrashing inventory. Between two reads it learns the
+interval of a device whose row is due from the answer that says whether the device
+exists, so an old registry puts off no poll (issue #2216).
 
 Race safety mirrors `inventory.apply_scheduler`:
 SELECT ... FOR UPDATE SKIP LOCKED to fetch due rows, then a
@@ -26,8 +28,9 @@ each win a disjoint set of rows, so poller replicas scale horizontally.
 Fleet-scale bounds (issue #24): each tick claims at most
 `health_poll_batch_size` due rows of devices in the registry and runs at most
 `health_poll_max_concurrency` polls (driver subprocesses) at once. Rows of devices
-outside the registry are never polled and take none of that batch: a tick takes up to
-`UNREGISTERED_ROWS_PER_TICK` of them beside it (issue #2189).
+outside the registry take none of that batch: a tick takes up to
+`UNREGISTERED_ROWS_PER_TICK` of them beside it and asks inventory about them (issue
+#2189). One whose device has a poll interval joins the registry there and then.
 Devices carry a persisted polling tier ("idle" or "in_use") flipped by
 the reservation lifecycle events the NATS consumer already processes;
 `health_poll_in_use_interval_seconds` / `health_poll_idle_interval_seconds`
@@ -69,7 +72,7 @@ from herd_common.upstream_body import (
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import case, delete, select, update
+from sqlalchemy import and_, case, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -78,7 +81,7 @@ from app.config import settings
 from app.models.device_health_status import DeviceHealthStatus
 from app.models.execution_run import RunInitiator
 from app.models.outbox import OutboxEvent
-from app.services.device_absence import devices_absent_from_inventory
+from app.services.device_absence import ask_inventory_about, devices_absent_from_inventory
 from app.services.device_names import INVENTORY_BATCH_MAX_IDS
 from app.services.execution_service import (
     fetch_device,
@@ -232,15 +235,38 @@ def _readable_registry_row(row: object) -> bool:
     """A UUID `device_id` and a JSON integer interval, whatever the integer's size."""
     if not isinstance(row, dict) or not is_uuid_text(row.get("device_id")):
         return False
-    interval = row.get("resolved_interval_seconds")
-    return isinstance(interval, int) and not isinstance(interval, bool)
+    return _readable_interval(row.get("resolved_interval_seconds"))
 
 
 def _usable_registry_row(row: object) -> bool:
-    return (
-        _readable_registry_row(row)
-        and row["resolved_interval_seconds"] >= MIN_REGISTRY_INTERVAL_SECONDS
-    )
+    return _readable_registry_row(row) and _usable_interval(row["resolved_interval_seconds"])
+
+
+def _readable_interval(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _usable_interval(value: object) -> bool:
+    """THE test of an interval inventory sent, in a registry row or a batch entry."""
+    return _readable_interval(value) and value >= MIN_REGISTRY_INTERVAL_SECONDS
+
+
+def _usable_intervals(intervals: dict[uuid.UUID, object]) -> dict[uuid.UUID, int]:
+    """The entries of a batch answer's `intervals` a registry read would keep.
+
+    Null says the device has no interval. Any other value that is not usable is skipped
+    and counted in one warning, as a registry row is, and the warning holds no value.
+    """
+    usable = {d: value for d, value in intervals.items() if _usable_interval(value)}
+    skipped = sum(value is not None for value in intervals.values()) - len(usable)
+    if skipped:
+        logger.warning(
+            "health scheduler: skipped %d of %d devices asked about whose poll interval "
+            "is not usable",
+            skipped,
+            len(intervals),
+        )
+    return usable
 
 
 async def _refresh_registry_if_due(
@@ -513,6 +539,65 @@ async def _remove_rows_of_absent_devices(
             )
 
 
+async def _make_due_again(
+    session_factory: async_sessionmaker[AsyncSession],
+    taken: dict[uuid.UUID, tuple[datetime, datetime | None]],
+    put_off_until: datetime,
+) -> None:
+    """Give back the due time of rows this tick put off whose devices are polled (OPS-POLL-4).
+
+    `taken` maps each device to its row's `next_poll_at` and `last_polled_at` when the
+    tick took it. The old due time, not the present, keeps the row's place among the due
+    rows. The row must still hold the time the tick put there or, on the in-use tier, one
+    at most one in-use interval from now, as a booking writes: the booking saw the tick's
+    time and not the due one, and it never delays a row that is due (OPS-TIER-3). A row
+    polled since, one made due earlier still, and any other is left to its schedule.
+
+    Only that distance tells a booking's time from a peer's claim, which ends five
+    minutes after the peer's tick began. A claimed idle row is left to the peer. A claimed
+    in-use row is too while the in-use interval is shorter than what remains of the
+    claim; from 300 seconds on it never is, so the row passes and this tick can poll the
+    device a second time beside the peer's poll (issue #2278).
+
+    One statement and one commit per device, and a failure that stops nothing else, for
+    the reasons `_remove_rows_of_absent_devices` gives; a row it fails on stays put off.
+    """
+    in_use_interval = timedelta(seconds=settings.health_poll_in_use_interval_seconds)
+    for device_id, (due, last_polled_at) in taken.items():
+        try:
+            async with session_factory() as db:
+                await db.execute(
+                    update(DeviceHealthStatus)
+                    .where(
+                        DeviceHealthStatus.device_id == device_id,
+                        DeviceHealthStatus.next_poll_at > due,
+                        DeviceHealthStatus.last_polled_at.is_not_distinct_from(last_polled_at),
+                        or_(
+                            DeviceHealthStatus.next_poll_at == put_off_until,
+                            and_(
+                                DeviceHealthStatus.poll_tier == TIER_IN_USE,
+                                DeviceHealthStatus.next_poll_at
+                                <= datetime.now(timezone.utc) + in_use_interval,
+                            ),
+                        ),
+                    )
+                    .values(next_poll_at=due)
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+        except Exception as exc:
+            logger.error(
+                "health_row_left_put_off: device %s (%s)",
+                device_id,
+                type(exc).__name__,
+                extra={
+                    "action": "health_row_left_put_off",
+                    "device_id": str(device_id),
+                    "error_class": type(exc).__name__,
+                },
+            )
+
+
 # --- Tiered intervals (issue #24) ---
 
 
@@ -543,9 +628,8 @@ async def apply_tier_transition(session_factory, device_ids, tier: str) -> None:
     never touches next_poll_at: the slower cadence takes effect when the next
     poll reschedules. A device with no status row yet (reserved before its
     first registry seed) gets one inserted for the in-use transition; its
-    first poll still waits for the device to appear in the polling registry
-    (up to health_poll_registry_refresh_seconds), but it enters that first
-    poll already on the in-use tier. A row inserted for a device deleted
+    next tick that reaches it learns from inventory whether the device has a poll
+    interval, and polls it on the in-use tier if so. A row inserted for a device deleted
     meanwhile is due at once, so the next tick that reaches it removes it.
 
     `session_factory` accepts either an async_sessionmaker or the NATS
@@ -889,19 +973,23 @@ async def run_tick(
     the window), and a peer poller replica that claims a still-waiting row
     simply wins the conditional update and this replica skips it. The tick
     awaits every poll before returning, so a single replica never overlaps
-    its own ticks. A due row whose device is not in the registry is not polled:
-    it is deferred one registry refresh, and removed when inventory says the
-    device does not exist (OPS-POLL-4, OPS-POLL-15). A tick takes up to
-    `UNREGISTERED_ROWS_PER_TICK` of those, outside the batch, so their number
+    its own ticks.
+
+    A due row whose device is not in the registry is deferred one registry refresh, and
+    inventory is asked about it. The row is removed when the device does not exist
+    (OPS-POLL-15). When the answer names a usable poll interval, the registry was older
+    than the interval: the device joins it, the row is due again as it was, and it
+    competes for this tick's polls like any other (issue #2216). A tick takes up to
+    `UNREGISTERED_ROWS_PER_TICK` of those rows, outside the batch, so their number
     never makes a poll wait for a later tick (issue #2189). It takes none until the
     registry has been read once: an empty registry then says nothing about a device,
-    and deferring its row would put off a poll that is due.
+    and the whole fleet would be asked about.
 
     Returns the tick stats that are also emitted as the `health_tick`
     structured log: rows_due (total due, unbounded by either limit),
-    rows_unregistered (those of them outside the registry), rows_claimed,
-    polls_fired, and polls_deferred (polls that found the semaphore full and had to
-    wait).
+    rows_unregistered (those of them outside the registry once inventory answered),
+    rows_claimed, polls_fired, and polls_deferred (polls that found the semaphore full
+    and had to wait).
     """
     now = datetime.now(timezone.utc)
     async with session_factory() as db:
@@ -914,30 +1002,24 @@ async def run_tick(
         "polls_fired": 0,
         "polls_deferred": 0,
     }
-    to_fire: list[tuple[uuid.UUID, int]] = []
-    unregistered: list[uuid.UUID] = []
+    unregistered: dict[uuid.UUID, tuple[datetime, datetime | None]] = {}
     deferred_until = now + timedelta(seconds=settings.health_poll_registry_refresh_seconds)
     async with session_factory() as db:
         due = await _due_ids(db, now)
-        intervals = {d: _registry[d] for d in due if d in _registry}
-        outside = [d for d in due if d not in intervals]
-        stats["rows_due"] = len(due)
-        stats["rows_unregistered"] = len(outside)
-        for row in await _due_rows(db, now, list(intervals), settings.health_poll_batch_size):
-            to_fire.append(
-                (row.device_id, _effective_interval(intervals[row.device_id], row.poll_tier))
-            )
         if _registry_last_refresh is not None:
-            taken = await _due_rows(db, now, outside, UNREGISTERED_ROWS_PER_TICK)
-            unregistered = [row.device_id for row in taken]
+            outside = [d for d in due if d not in _registry]
+            unregistered = {
+                row.device_id: (row.next_poll_at, row.last_polled_at)
+                for row in await _due_rows(db, now, outside, UNREGISTERED_ROWS_PER_TICK)
+            }
         if unregistered:
-            # Not in the registry: no interval, or deleted. Don't poll it. Push
-            # next_poll_at far enough out that the row doesn't reappear every
-            # tick; that push is also the claim the removal below is guarded on.
+            # Not in the registry: no interval, deleted, or an interval newer than the
+            # registry. Push next_poll_at far enough out that the row doesn't reappear
+            # every tick; that push is also the claim the removal below is guarded on.
             # The rows are still locked by _due_rows, so this waits for nobody.
             await db.execute(
                 update(DeviceHealthStatus)
-                .where(DeviceHealthStatus.device_id.in_(unregistered))
+                .where(DeviceHealthStatus.device_id.in_(list(unregistered)))
                 .values(next_poll_at=deferred_until)
                 .execution_options(synchronize_session=False)
             )
@@ -945,8 +1027,22 @@ async def run_tick(
 
     if unregistered:
         # No row lock is held while inventory is asked.
-        absent = await devices_absent_from_inventory(unregistered)
-        await _remove_rows_of_absent_devices(session_factory, absent, deferred_until)
+        answer = await ask_inventory_about(unregistered)
+        await _remove_rows_of_absent_devices(session_factory, answer.absent, deferred_until)
+        learned = _usable_intervals(answer.intervals)
+        _registry.update(learned)
+        await _make_due_again(
+            session_factory, {d: unregistered[d] for d in learned}, deferred_until
+        )
+
+    intervals = {d: _registry[d] for d in due if d in _registry}
+    stats["rows_due"] = len(due)
+    stats["rows_unregistered"] = len(due) - len(intervals)
+    async with session_factory() as db:
+        to_fire = [
+            (row.device_id, _effective_interval(intervals[row.device_id], row.poll_tier))
+            for row in await _due_rows(db, now, list(intervals), settings.health_poll_batch_size)
+        ]
 
     sem = asyncio.Semaphore(max(1, settings.health_poll_max_concurrency))
 

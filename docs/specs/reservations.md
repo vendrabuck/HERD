@@ -3383,7 +3383,7 @@ level only, by `services/execution/tests/test_health_poll_audit.py`
 (`test_poll_runs_are_audited_as_the_nil_user`, which counts every outbox row a poll
 stages) and `services/execution/tests/test_run_activity_events.py`
 (`test_a_run_stages_one_event_exactly_when_its_initiator_is_counted` for `health_poll`),
-and not at integration level: a new device can wait about
+and not at integration level: a new device that is not booked can wait about
 `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (300 s by default) for its first poll, longer
 than an integration test's bound.
 

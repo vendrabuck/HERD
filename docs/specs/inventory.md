@@ -253,7 +253,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
 | POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
-| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists) | list of `{id, name, connection_type, status}` | INV-INT-1, INV-INT-3, INV-INT-4 |
+| POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
 | POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
@@ -2707,10 +2707,12 @@ user is acting.
   Enforced in: `services/inventory/app/routers/devices.py` (`get_device_by_id_internal`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_internal_get_device`, `test_internal_get_device_not_found`, `test_every_device_read_answers_the_stored_template_and_driver_fields`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
 - **INV-INT-3.** `POST /internal/devices/batch` answers only `id`, `name`,
-  `connection_type` (null without a driver), and `status`, for at most 500 ids,
-  collapsing repeats and leaving out unknown ids. \
+  `connection_type` (null without a driver), `status`, and
+  `resolved_poll_interval_seconds` (INV-POLL-3; null for a device with no poll interval,
+  and in every entry), for at most 500 ids, collapsing repeats and leaving out unknown
+  ids. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`, `InternalDeviceBatchEntry`) \
-  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`)
+  Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`, `test_batch_device_with_no_driver_has_null_connection_type`, `test_batch_omits_ids_that_do_not_exist`, `test_batch_deduplicates_repeated_ids`, `test_batch_request_rejects_more_than_cap_ids`, `test_batch_request_accepts_exactly_cap_ids`); `services/inventory/tests/test_poll_interval.py` (`test_every_route_names_the_same_interval_for_a_device`)
 - **INV-INT-4.** An empty id list answers `[]` without a query. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices_batch_internal`) \
   Pinned by: `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_empty_ids_returns_empty_list_no_query`)
@@ -2742,9 +2744,14 @@ the poller cannot honor.
   Enforced in: `services/inventory/app/schemas/device.py` (`MIN_POLL_INTERVAL_SECONDS`) \
   Pinned by: `tests/unit/test_poll_floor_parity.py` (`test_inventory_floor_matches_execution_default_tick`); `tests/unit/test_poll_floor_parity.py` (`test_executions_registry_floor_matches_inventorys_floor`)
 - **INV-POLL-3.** A device's resolved interval is its own value, else its template's,
-  else none; the health-config route lists only devices with a resolved interval. \
-  Enforced in: `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`) \
-  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`)
+  else none; the health-config route lists only devices with a resolved interval. One
+  function resolves it for that route, the device reads, and the internal batch read
+  (INV-INT-3), so all name the same value for a device (issue #2216). They name a stored
+  value as it is: one below the floor, 0 included, which only a direct database change
+  can leave, is named and not replaced by the template's, and execution does not poll at
+  it (OPS-POLL-2). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`resolve_poll_interval`, `resolved_poll_interval`); `services/inventory/app/routers/devices.py` (`list_devices_health_config`, `_device_to_response`, `get_devices_batch_internal`) \
+  Pinned by: `services/inventory/tests/test_poll_interval.py` (`test_health_config_returns_only_devices_with_resolved_interval`, `test_create_device_without_poll_interval_inherits_from_template`, `test_device_poll_interval_overrides_template`, `test_every_route_names_the_same_interval_for_a_device`)
 - **INV-POLL-4.** The template editor refuses a poll interval below 30 or not a whole
   number before it saves, and treats a blank value as null. \
   Enforced in: `frontend/src/pages/TemplateEditorPage.tsx` (`handleSave`) \
