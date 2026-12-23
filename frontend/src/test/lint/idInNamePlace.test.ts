@@ -42,9 +42,7 @@ const REFERENCES: Record<string, string> = {
 };
 
 const OTHER_ISSUES: Record<string, string> = {
-  "/src/pages/ReportingPage.tsx: r.device_id": "issue #2150",
-  "/src/pages/ReportingPage.tsx: d.device_id": "2 cuts: issue #2150",
-  "/src/pages/ReportingPage.tsx: row.id": "issue #2150",
+  "/src/pages/ReportingPage.tsx: row.id": "issue #2151 (an activity row of a user or a group)",
   "/src/pages/ReportingPage.tsx: r.user_id": "issue #2151",
   "/src/pages/ReportingPage.tsx: u.user_id": "issue #2151",
   "/src/pages/ReservationsPage.tsx: reservation.user_id": "issue #2151",

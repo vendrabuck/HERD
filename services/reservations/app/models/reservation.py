@@ -1,5 +1,6 @@
 import enum
 import uuid
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 
 from herd_common.enums import TopologyType
@@ -27,6 +28,10 @@ _fk_prefix = f"{settings.db_schema}." if settings.db_schema else ""
 # column's width and the request's bound (column_text) are this one value.
 LONG_RUNNING_NOTE_MAX_LENGTH = 200
 
+# The width of the stored device name (issue #2150): inventory's own
+# `devices.name` column (String(255)), so every name inventory holds fits.
+DEVICE_NAME_MAX_LENGTH = 255
+
 
 def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
     """Coerce a device id to UUID so the proxy tolerates str or UUID inputs.
@@ -37,6 +42,18 @@ def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
 
 
+def usable_device_name(value: object) -> str | None:
+    """A device's name as a reservation keeps it (RES-CREATE-24), or None when
+    inventory gave none that can be kept: not a string, empty or only white space,
+    longer than the column, or holding a NUL, which PostgreSQL refuses in a text
+    column. Kept exactly as given, never trimmed."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    if len(value) > DEVICE_NAME_MAX_LENGTH or "\x00" in value:
+        return None
+    return value
+
+
 class ReservationStatus(str, enum.Enum):
     PENDING = "PENDING"
     PENDING_PROVISION = "PENDING_PROVISION"
@@ -44,6 +61,15 @@ class ReservationStatus(str, enum.Enum):
     COMPLETED = "COMPLETED"
     CANCELLED = "CANCELLED"
     FAILED = "FAILED"
+
+
+# The statuses a reservation has ended in. While it is in any other, inventory
+# refuses to delete a device it holds (the delete guard, issue #391).
+ENDED_STATUSES = (
+    ReservationStatus.COMPLETED,
+    ReservationStatus.CANCELLED,
+    ReservationStatus.FAILED,
+)
 
 
 class Reservation(Base):
@@ -218,8 +244,10 @@ class Reservation(Base):
     # Devices live in the `reservation_devices` join table (single source of truth).
     # selectin eager-loads them with the parent so reading `device_ids` during async
     # response serialization, NATS payloads, reporting, and the expiration task never
-    # triggers a lazy load (MissingGreenlet). delete-orphan gives "replace the whole
-    # set" semantics when `device_ids` is reassigned. Device order is not preserved.
+    # triggers a lazy load (MissingGreenlet). Device order is not preserved. The
+    # service writes the set through `add_devices` and `replace_devices` only, which
+    # keep each device's name with it (RES-CREATE-24); assigning `device_ids`, as the
+    # tests do, stores memberships with no name.
     devices: Mapped[list["ReservationDevice"]] = relationship(
         "ReservationDevice",
         back_populates="reservation",
@@ -242,12 +270,54 @@ class Reservation(Base):
         lazy="selectin",
     )
 
+    def add_devices(self, device_ids: Iterable[uuid.UUID], names: Mapping[uuid.UUID, str]) -> None:
+        """Add each device the reservation does not hold yet, with its name from
+        `names`; a device `names` lacks joins with no name (RES-CREATE-24)."""
+        held = {member.device_id for member in self.devices}
+        for device_id in device_ids:
+            if device_id not in held:
+                held.add(device_id)
+                self.devices.append(
+                    ReservationDevice(device_id=device_id, device_name=names.get(device_id))
+                )
+
+    def replace_devices(
+        self,
+        device_ids: Iterable[uuid.UUID],
+        names: Mapping[uuid.UUID, str],
+        *,
+        name_kept: bool,
+    ) -> None:
+        """Make `device_ids` the reservation's device set. A device that stays keeps
+        its membership row, so the name it joined with; only one that has none takes
+        the name in `names`, and only when `name_kept` (RES-CREATE-24). A device that
+        leaves takes its row, and its name, with it."""
+        wanted = list(device_ids)
+        for member in [m for m in self.devices if m.device_id not in wanted]:
+            self.devices.remove(member)
+        if name_kept:
+            for member in self.devices:
+                if member.device_name is None:
+                    member.device_name = names.get(member.device_id)
+        self.add_devices(wanted, names)
+
+    @property
+    def device_names(self) -> dict[uuid.UUID, str]:
+        """The `device_names` a reservation response carries (RES-VIEW-10): each
+        device's stored name, only once the reservation has ended. Until then every
+        device it holds exists and its current name is read from inventory. It knows
+        nothing of the caller: a route that answers another user's reservation
+        withholds it (the calendar's `_withhold_from_other_users`)."""
+        if self.status not in ENDED_STATUSES:
+            return {}
+        return {m.device_id: m.device_name for m in self.devices if m.device_name}
+
     @property
     def wiring_refusal(self) -> dict | None:
         """The `wiring_refusal` a reservation response carries (RES-FORK-21), built
         from the stored record by `wiring_refusal_answer`. It knows nothing of the
         caller: a route that answers another user's reservation withholds it
-        (the calendar's `_withhold_wiring_refusal`)."""
+        (the calendar's `_withhold_from_other_users`)."""
         return wiring_refusal_answer(
             self.wiring_refusal_record,
             self.wiring_refused_at,
@@ -357,6 +427,11 @@ class ReservationDevice(Base):
     )
     device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # The name the device had when it joined the reservation (issue #2150, migration
+    # 0026, RES-CREATE-24), a name the reservation's owner could read then; never
+    # refreshed. NULL when it is not known: a row written before the column, or by a
+    # replica that predates it, or for a device whose record could not be read.
+    device_name: Mapped[str | None] = mapped_column(String(DEVICE_NAME_MAX_LENGTH), nullable=True)
 
     reservation: Mapped["Reservation"] = relationship("Reservation", back_populates="devices")
 

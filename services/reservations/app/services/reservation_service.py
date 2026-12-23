@@ -53,6 +53,7 @@ from app.database import AsyncSessionLocal
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
 from app.models.reservation import (
+    ENDED_STATUSES,
     WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
     WIRING_REFUSAL_MAX_PORTS,
     WIRING_REFUSAL_OTHER,
@@ -63,6 +64,7 @@ from app.models.reservation import (
     ReservationDynamicRequest,
     ReservationStatus,
     TopologyType,
+    usable_device_name,
     wiring_refusal_retrying,
 )
 from app.schemas.reservation import (
@@ -201,6 +203,13 @@ def _instance_request_ids(devices: Iterable[dict]) -> dict[str, uuid.UUID]:
     records, checked by `_usable_device_record`), keyed by the device id's text as
     inventory wrote it; a device without one is left out (RES-CONFLICT-9)."""
     return {str(d["id"]): uuid.UUID(d["request_id"]) for d in devices if d.get("request_id")}
+
+
+def _device_names(devices: Iterable[dict]) -> dict[uuid.UUID, str]:
+    """The name each device record from inventory gives its device, for the memberships
+    to keep (RES-CREATE-24); a device with no usable name is left out."""
+    names = {uuid.UUID(str(d["id"])): usable_device_name(d.get("name")) for d in devices}
+    return {device_id: name for device_id, name in names.items() if name is not None}
 
 
 class RefusalNamingIds(ValueError):
@@ -2919,16 +2928,23 @@ def _exclusive_read_with_token(
 
 async def _judged_as_system(
     device_ids: list[uuid.UUID],
-) -> tuple[set[str], set[str], dict[str, uuid.UUID]]:
+) -> tuple[set[str], set[str], dict[str, uuid.UUID], dict[uuid.UUID, str]]:
     """Which of `device_ids` inventory calls exclusive, which could not be read, and
-    the dynamic-request id of each instance device among them (RES-CONFLICT-9), read
-    with the internal token one device at a time (`_fetch_devices_best_effort`). A
-    device is unread on any failure of its read, a device gone included, and when its
-    answer carries a `request_id` that is neither null nor a UUID string."""
+    the dynamic-request id (RES-CONFLICT-9) and the name of each instance device among
+    them, read with the internal token one device at a time
+    (`_fetch_devices_best_effort`). A device is unread on any failure of its read, a
+    device gone included, and when its answer carries a `request_id` that is neither
+    null nor a UUID string.
+
+    Only an instance device's name is answered. This read knows nothing of who may see
+    a device, and an instance device is the one kind inventory shows to the owner of
+    the live reservation that holds it, so its name may be kept on that reservation
+    (RES-CREATE-24)."""
     results = await _fetch_devices_best_effort(device_ids)
     exclusive: set[str] = set()
     unread = {str(d) for d in device_ids}
     request_ids: dict[str, uuid.UUID] = {}
+    names: dict[uuid.UUID, str] = {}
     for device_id, result in zip(device_ids, results):
         if not isinstance(result, dict):
             continue
@@ -2940,13 +2956,76 @@ async def _judged_as_system(
             exclusive.add(str(device_id))
         if request_id is not None:
             request_ids[str(device_id)] = uuid.UUID(request_id)
-    return exclusive, unread, request_ids
+            name = usable_device_name(result.get("name"))
+            if name is not None:
+                names[device_id] = name
+    return exclusive, unread, request_ids, names
+
+
+# The most nameless memberships one tick of the sweep asks inventory about.
+DEVICE_NAME_FILL_BATCH = 50
+
+
+async def name_live_instance_devices(
+    after: tuple[uuid.UUID, uuid.UUID] | None,
+) -> tuple[uuid.UUID, uuid.UUID] | None:
+    """One batch of RES-SWEEP-12: store the name of each instance device that a live
+    reservation holds without one. Returns where the next call goes on from, None once
+    the last batch was reached.
+
+    A membership has no name when it was written before migration 0026 or by a replica
+    that predates it, or when its device could not be read at the attach. Only a
+    reservation that holds its devices (PENDING_PROVISION or ACTIVE) and booked an
+    instance is read, and only an instance device is named (`_judged_as_system`): that
+    is the one kind of device whose current name this service, which reads as the
+    system, knows the owner may read. Every other nameless device stays nameless, so
+    the batches go through the memberships by key and one that cannot be named never
+    holds the place of one that can.
+
+    The write touches only a membership still without a name, and never the
+    reservation's own row, so `updated_at` stays where it is.
+    """
+    key = (ReservationDevice.reservation_id, ReservationDevice.device_id)
+    stmt = (
+        select(*key)
+        .join(Reservation, Reservation.id == ReservationDevice.reservation_id)
+        .where(
+            Reservation.status.in_(_DEVICE_HOLDING_STATUSES),
+            Reservation.dynamic_requests.any(),
+            ReservationDevice.device_name.is_(None),
+        )
+        .order_by(*key)
+        .limit(DEVICE_NAME_FILL_BATCH)
+    )
+    if after is not None:
+        stmt = stmt.where(or_(key[0] > after[0], and_(key[0] == after[0], key[1] > after[1])))
+    async with AsyncSessionLocal() as db:
+        rows = [(row[0], row[1]) for row in (await db.execute(stmt)).all()]
+    if not rows:
+        return None
+    _, _, _, names = await _judged_as_system(list(dict.fromkeys(did for _, did in rows)))
+    named = [(rid, did) for rid, did in rows if did in names]
+    if named:
+        async with AsyncSessionLocal() as db:
+            for rid, did in named:
+                await db.execute(
+                    update(ReservationDevice)
+                    .where(key[0] == rid, key[1] == did, ReservationDevice.device_name.is_(None))
+                    .values(device_name=names[did])
+                )
+            await db.commit()
+        logger.info(
+            "Stored the names of %d instance device(s) of live reservations",
+            len(named),
+            extra={"action": "instance_device_names_stored", "count": len(named)},
+        )
+    return rows[-1] if len(rows) == DEVICE_NAME_FILL_BATCH else None
 
 
 async def _exclusive_read_as_system(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
     """Which of `device_ids` inventory calls exclusive and which could not be read, as
     `_judged_as_system` reads them."""
-    exclusive, unread, _ = await _judged_as_system(device_ids)
+    exclusive, unread, _, _ = await _judged_as_system(device_ids)
     return exclusive, unread
 
 
@@ -3011,11 +3090,7 @@ def _reservation_failed_event(reservation: Reservation) -> dict:
     }
 
 
-_TERMINAL_STATUSES = (
-    ReservationStatus.COMPLETED,
-    ReservationStatus.CANCELLED,
-    ReservationStatus.FAILED,
-)
+_TERMINAL_STATUSES = ENDED_STATUSES
 
 # Invariant (issues #897, #898, #899): an exclusive device is RESERVED in inventory
 # if and only if some reservation in {PENDING_PROVISION, ACTIVE} holds it. A PENDING
@@ -3375,7 +3450,6 @@ async def create_reservation(
     reservation = Reservation(
         user_id=user_id,
         owner_name=username,
-        device_ids=list(data.device_ids),
         topology_id=data.topology_id,
         topology_type=topology_type,
         purpose=data.purpose,
@@ -3393,6 +3467,7 @@ async def create_reservation(
             booked_at if initial_status == ReservationStatus.PENDING_PROVISION else None
         ),
     )
+    reservation.add_devices(data.device_ids, _device_names(devices))
     reservation.dynamic_requests = [
         ReservationDynamicRequest(template_id=req.template_id) for req in data.dynamic_requests
     ]
@@ -3425,7 +3500,7 @@ async def create_reservation(
         # device_ids association proxy: an unloaded selectin collection would
         # otherwise lazy-load in the sync builder and raise MissingGreenlet (#274).
         # A booking with non-exclusive physical devices already has the collection
-        # materialized by the association-proxy creator, so it needs no refresh.
+        # materialized by `add_devices`, so it needs no refresh.
         if not data.device_ids:
             await db.refresh(reservation)
         await enqueue_event(
@@ -3746,9 +3821,10 @@ async def apply_provision_result(
     claims: list[WindowClaim] = []
     conflict: WindowConflict | None = None
     attach = list(dict.fromkeys(device_ids)) if succeeded else []
+    names: dict[uuid.UUID, str] = {}
     if attach:
         # Every HTTP call before the gate, which holds the device locks to the commit.
-        exclusive_now, unread, request_ids = await _judged_as_system(attach)
+        exclusive_now, unread, request_ids, names = await _judged_as_system(attach)
         claims = [
             WindowClaim(
                 attach,
@@ -3788,11 +3864,7 @@ async def apply_provision_result(
         # Identity is the UUID, never its spelling (issue #1552): the request
         # schema parses each id, so two spellings of one id, or a spelling of an
         # id the row already holds, attach it at most once.
-        existing = set(reservation.device_ids)
-        for did in device_ids:
-            if did not in existing:
-                reservation.device_ids.append(did)
-                existing.add(did)
+        reservation.add_devices(attach, names)
         # The CAS already wrote ACTIVE; stage reservation.created in the same
         # transaction so the event commits atomically with the transition.
         await enqueue_event(
@@ -4738,6 +4810,7 @@ async def update_reservation(
     added_ids: list[uuid.UUID] = []
     removed_ids: list[uuid.UUID] = []
     added_exclusive_uuids: list[uuid.UUID] = []
+    new_devices: list[dict] = []
     device_set_changed = False
 
     if data.device_ids is not None:
@@ -4864,9 +4937,16 @@ async def update_reservation(
         reservation.purpose = data.purpose
 
     if device_set_changed:
-        # Proxy diffs the membership: delete-orphan removes departed devices,
-        # new ones are inserted; all flushed in the single commit below.
-        reservation.device_ids = list(data.device_ids)
+        # Departed devices are removed, new ones inserted with their names, and a kept
+        # device keeps the name it joined with; all flushed in the single commit below.
+        # The names were read with the caller's token. An added device is one the owner
+        # can see (RES-PATCH-7), but a kept one may be hidden from them by now, so only
+        # the owner's own edit names a kept device that has no name (RES-CREATE-24).
+        reservation.replace_devices(
+            data.device_ids,
+            _device_names(new_devices),
+            name_kept=user_id == reservation.user_id,
+        )
 
     # Durable prune marker (issue #462): record the removed devices whose fork wiring
     # must release in the SAME transaction as the edit, so a failed or crashed prune
