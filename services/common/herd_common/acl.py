@@ -7,9 +7,18 @@ adds the reservation-owner free pass: a caller who owns a currently-active
 reservation containing the device satisfies `manage` for the purposes of
 config-version writes and apply-job scheduling.
 
-Closed-by-default: any failure path (network error, non-2xx, malformed
-JSON, missing token) returns False so the caller cannot accidentally
-authorize a request.
+Each question to a peer has three answers: yes, no, and not known (a network
+error, a status other than 200, an unusable body, a missing token). Each leg
+below returns `True`, `False`, or `None` for them, so there is one reading of
+each peer answer, and what a caller does with "not known" depends on whether
+it can ask again:
+
+- `user_has_grant` and `user_has_manage_or_owns_active_reservation` serve a
+  request that must be answered now. They are closed by default: "not known"
+  is False, so a failure never authorizes a request.
+- `user_has_manage_or_owns_active_reservation_internal` serves a background job
+  that can ask again. It raises `AuthorityNotKnown` (issue #2254), so "nobody
+  answered" is never taken for "not authorized", nor for a yes.
 """
 
 from __future__ import annotations
@@ -26,11 +35,15 @@ logger = logging.getLogger(__name__)
 _ACL_HTTP_TIMEOUT_SECONDS = 5.0
 
 
-def _json_flag(resp: httpx.Response, key: str) -> bool:
-    """The JSON boolean under `key` of a 200 answer's object, closed by default.
+class AuthorityNotKnown(Exception):
+    """Neither yes nor no: a peer that decides the question did not answer it."""
+
+
+def _json_flag(resp: httpx.Response, key: str) -> bool | None:
+    """The JSON boolean under `key` of a 200 answer's object, or None.
 
     A body `read_json_body` refuses, or one whose `key` is missing or not a JSON
-    boolean, is an unusable answer and counts as no, like any other failure path
+    boolean, is an unusable answer and not known, like any other failure path
     (issues #1096, #2032); it never raises. The log line holds the fixed reason.
     """
     try:
@@ -39,7 +52,7 @@ def _json_flag(resp: httpx.Response, key: str) -> bool:
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
         logger.info("acl_answer_unusable", extra={"flag": key, "reason": exc.reason})
-        return False
+        return None
     return flag
 
 
@@ -55,8 +68,9 @@ async def user_has_grant(
     """Ask the ACL service whether the user has an explicit grant.
 
     Generic over resource_type/permission (issue #39 added the `secret`
-    resource type). Closed-by-default: network error, non-200, or malformed
-    JSON returns False.
+    resource type). Closed-by-default: network error, non-200 (acl's 503 when
+    it could not read the user's groups included), or malformed JSON returns
+    False.
     """
     body = {
         "user_id": user_id,
@@ -78,7 +92,7 @@ async def user_has_grant(
         return False
     if resp.status_code != 200:
         return False
-    return _json_flag(resp, "allowed")
+    return _json_flag(resp, "allowed") is True
 
 
 async def _explicit_acl_manage(
@@ -103,16 +117,16 @@ async def _owns_active_reservation(
     device_id: str,
     reservations_service_url: str,
     internal_api_token: str,
-) -> bool:
+) -> bool | None:
     """Ask reservations service whether the user owns an active reservation
-    containing this device.
+    containing this device; None when it did not answer.
 
     Uses INTERNAL_API_TOKEN auth (not the caller's JWT) because reservations'
     /internal/active endpoint is the service-to-service surface. The caller
     is identified by the user_id query parameter, not by the bearer token.
     """
     if not internal_api_token:
-        return False
+        return None
     params = {"user_id": user_id, "device_id": device_id}
     try:
         resp = await call_service(
@@ -125,9 +139,9 @@ async def _owns_active_reservation(
         )
     except httpx.HTTPError as exc:
         logger.info("reservations_active_unreachable", extra={"error": str(exc)})
-        return False
+        return None
     if resp.status_code != 200:
-        return False
+        return None
     return _json_flag(resp, "owns_active")
 
 
@@ -136,13 +150,14 @@ async def _explicit_acl_manage_internal(
     device_id: str,
     acl_service_url: str,
     internal_api_token: str,
-) -> bool:
+) -> bool | None:
     """Ask the ACL service's internal-token route (POST /internal/check)
     whether the user has an explicit `manage` grant, for a caller with no
-    user JWT to forward.
+    user JWT to forward; None when it did not answer (its 503 when auth did
+    not tell it the user's groups included).
     """
     if not internal_api_token:
-        return False
+        return None
     body = {
         "user_id": user_id,
         "resource_type": "device",
@@ -160,31 +175,10 @@ async def _explicit_acl_manage_internal(
         )
     except httpx.HTTPError as exc:
         logger.info("acl_check_internal_unreachable", extra={"error": str(exc)})
-        return False
+        return None
     if resp.status_code != 200:
-        return False
+        return None
     return _json_flag(resp, "allowed")
-
-
-async def user_has_manage_internal(
-    *,
-    user_id: str,
-    device_id: str,
-    acl_service_url: str,
-    internal_api_token: str,
-) -> bool:
-    """True iff the user has an explicit `manage` ACL grant on this device,
-    resolved with no user JWT (issue #704).
-
-    Used at fire time by a scheduled job re-checking its creator's
-    authority: the scheduler holds only the job's created_by user_id, not a
-    bearer token, so the JWT-guarded user_has_grant/POST /check path is not
-    available. Closed-by-default on any failure (see
-    _explicit_acl_manage_internal).
-    """
-    return await _explicit_acl_manage_internal(
-        str(user_id), str(device_id), acl_service_url, internal_api_token
-    )
 
 
 async def user_has_manage_or_owns_active_reservation_internal(
@@ -196,29 +190,31 @@ async def user_has_manage_or_owns_active_reservation_internal(
     internal_api_token: str,
 ) -> bool:
     """Internal-token counterpart of user_has_manage_or_owns_active_reservation
-    (issue #704), for a caller with no user JWT to forward.
+    (issue #704), for a background job with no user JWT to forward: a scheduled
+    job re-checking its creator's authority holds only the job's created_by.
 
-    True iff the user has an explicit `manage` grant (via ACL's
-    POST /internal/check) OR owns an ACTIVE reservation containing the
-    device (via reservations' existing GET /internal/active, unchanged).
-    Both checks run under INTERNAL_API_TOKEN. Closed-by-default: any
-    failure on either leg is treated as "no", not propagated.
+    True when the user has an explicit `manage` grant (ACL's POST
+    /internal/check) OR owns an ACTIVE reservation containing the device
+    (reservations' GET /internal/active). False only when both peers answered
+    no. Otherwise raises `AuthorityNotKnown` (issue #2254): a yes on either leg
+    decides whatever the other did, and without a yes one unanswered leg leaves
+    the question open.
     """
     user_id_str = str(user_id)
     device_id_str = str(device_id)
-    if await user_has_manage_internal(
-        user_id=user_id_str,
-        device_id=device_id_str,
-        acl_service_url=acl_service_url,
-        internal_api_token=internal_api_token,
-    ):
-        return True
-    return await _owns_active_reservation(
-        user_id_str,
-        device_id_str,
-        reservations_service_url,
-        internal_api_token,
+    granted = await _explicit_acl_manage_internal(
+        user_id_str, device_id_str, acl_service_url, internal_api_token
     )
+    if granted:
+        return True
+    owns = await _owns_active_reservation(
+        user_id_str, device_id_str, reservations_service_url, internal_api_token
+    )
+    if owns:
+        return True
+    if granted is None or owns is None:
+        raise AuthorityNotKnown
+    return False
 
 
 async def user_has_manage_or_owns_active_reservation(
@@ -247,9 +243,10 @@ async def user_has_manage_or_owns_active_reservation(
     if authorization:
         if await _explicit_acl_manage(user_id_str, device_id_str, authorization, acl_service_url):
             return True
-    return await _owns_active_reservation(
+    owns = await _owns_active_reservation(
         user_id_str,
         device_id_str,
         reservations_service_url,
         internal_api_token,
     )
+    return owns is True

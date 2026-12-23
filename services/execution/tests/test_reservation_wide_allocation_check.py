@@ -120,10 +120,21 @@ DRIVER_ID = str(uuid.uuid4())
 FABRIC_1 = uuid.uuid4()
 FABRIC_2 = uuid.uuid4()
 NIL = uuid.UUID(int=0)
-# A number the reconcile never derives for RES, so a seeded allocation never meets a
-# same-number rival created by the pass itself.
-SEEDED_VLAN = 100 if _derive_vlan_id(RES_ID) != 100 else 101
-OTHER_VLAN = 300 if _derive_vlan_id(RES_ID) != 300 else 301
+
+
+def _block_without_the_derived_number(first: int, size: int) -> int:
+    """The first number of a block of `size` numbers that does not hold the one the
+    product derives for RES: the block at `first`, or the next one."""
+    derived = _derive_vlan_id(RES_ID)
+    return first + size if first <= derived < first + size else first
+
+
+# The tests seed SEEDED_VLAN to SEEDED_VLAN + 6 and OTHER_VLAN to OTHER_VLAN + 2. The
+# reconcile derives none of these for RES, whatever id RES drew, so a seeded allocation
+# never meets a same-number rival created by the pass itself (issue #2292). A test still
+# tells the pass's own allocation from the seeded ones by row id, never by number.
+SEEDED_VLAN = _block_without_the_derived_number(100, 7)
+OTHER_VLAN = _block_without_the_derived_number(300, 3)
 
 SUCCESS = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 1}
 # A create_vlan that created the VLAN (issue #1769): the release deletes only those.
@@ -510,6 +521,7 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
 
     other = await _seed_foreign()
     target = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1], defined=[S1])
+    seeded = {target}
     up = _Upstreams()
     worked = None
     if path == "reconcile_delta":
@@ -531,6 +543,7 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
             )
         elif failed == "other_real":
             other_alloc = await _add_allocation(RES, SEEDED_VLAN + 5, uuid.uuid4(), [S1])
+            seeded.add(other_alloc)
             await _add_membership(RES, other_alloc, S1, "0/0/6")
             await _add_membership(RES, other_alloc, S1, "0/0/7", status="FAILED")
         elif failed == "release_row":
@@ -539,6 +552,7 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
             from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 
             released = await _add_allocation(RES, SEEDED_VLAN + 6, uuid.uuid4(), [S1])
+            seeded.add(released)
             async with TestSessionLocal() as s:
                 (await s.get(VlanAssignment, released)).status = "RELEASED"
                 await s.commit()
@@ -576,8 +590,7 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
     assert ((None, SEEDED_VLAN) in up.actions("delete_vlan")) is expect_released
     assert rows[target].defined_switch_ids == ([] if expect_released else [S1])
     if path == "reconcile_delta":
-        seeded = (SEEDED_VLAN + 5, SEEDED_VLAN + 6)
-        (new_id,) = {a for a in rows if a != target and rows[a].vlan_id not in seeded}
+        (new_id,) = set(rows) - seeded
         assert rows[new_id].status == "ACTIVE", "the delta's own join keeps its allocation"
     if path == "teardown":
         assert rows[worked].status == "RELEASED", "the per-pass check still runs"
