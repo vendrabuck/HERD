@@ -1682,9 +1682,9 @@ GET  /api/ai/recipes/draft/{draft_id}                  # admin or superadmin
 POST /api/ai/recipes/draft/{draft_id}/refine           # admin or superadmin
 ```
 
-The AI service has no right of its own: it reads and writes the other services with the
-caller's token, so a proposal names only what the caller can see and a commit is judged as
-the caller's own booking. A device configuration in a commit is pushed through
+For a proposal, a commit, and a conversation the AI service has no right of its own: it
+reads and writes the other services with the caller's token, so a proposal names only what
+the caller can see and a commit is judged as the caller's own booking. A device configuration in a commit is pushed through
 `POST /api/execution/execute`, so a user who holds no `manage` grant on the device gets
 that device's push refused; the topology and the reservation stay.
 
@@ -1717,8 +1717,8 @@ The configuration page does not use HERD accounts. It has one password, taken fr
 session token good for 30 minutes on these routes only. A HERD access token does not open
 them, a superadmin's included, and a configuration session opens nothing else. While the
 password is still a generated one, saving settings and applying them answer 403 until it is
-changed. Whoever holds the password can change the sign-in method and every setting of the
-stack, so treat it as you treat the superadmin's.
+changed. Whoever holds the password can change the sign-in method and every other setting
+on that page, so treat it as you treat the superadmin's.
 
 ---
 
@@ -2212,7 +2212,8 @@ connection answer carries the field. A new exclusive cable at a device that has 
 
 `POST /api/cabling/connections/bulk` (admin or superadmin) creates up to 200 connections in
 one request (`{"items": [...]}`), each judged by the same rules, and answers 200 with a
-report per row: a refused row does not stop the others.
+report per row: a refused row does not stop the others. When the device-group check cannot
+be made, the whole request is refused with 503 and nothing is created.
 
 ### Remove a connection
 
@@ -2287,7 +2288,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/auth/groups/user/{user_id}` | GET | yes (any user's) | yes | yes |
 | `/api/auth/groups/users/groups` | POST | yes (any users') | yes | yes |
 | `/api/auth/users` | GET | | yes | yes |
-| `/api/auth/users/{id}/role` | PUT | |  | yes (not their own account's or a superadmin's) |
+| `/api/auth/users/{id}/role` | PUT | | | yes (not their own account's or a superadmin's) |
 | `/api/auth/users/{id}/federated-identity` | PUT | | | yes |
 | `/api/auth/users/{id}/federated-identity/candidates` | GET | | | yes |
 | `/api/auth/users/{id}/activate` | POST | | yes | yes |
