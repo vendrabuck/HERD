@@ -190,7 +190,13 @@ export function ReservationCalendarPage() {
     for (const r of reservations ?? []) for (const did of r.device_ids) ids.add(did);
     return [...ids];
   }, [reservations]);
-  const names = useDeviceNames(rowIds);
+  // The names the ended reservations kept (issue #2150), for a device inventory no
+  // longer has. A device renamed between two bookings has the later booking's name.
+  const keptNames = useMemo(() => {
+    const byAge = [...(reservations ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return Object.assign({}, ...byAge.map((r) => r.device_names)) as Record<string, string>;
+  }, [reservations]);
+  const names = useDeviceNames(rowIds, { kept: keptNames });
 
   // Issue #2137 (RES-CAL-6): the rows are sorted by device name, so they are
   // drawn only once the names have settled (the listing and the batch read have

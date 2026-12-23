@@ -55,8 +55,43 @@ STRUCTURE = _load_structure_module()
 DRIVER_DIRS = sorted(p.parent for p in DRIVERS_DIR.glob("*/driver.py"))
 
 
+def _half_made_packages(root: Path) -> list[str]:
+    """Folders directly under ``root`` with a driver_metadata.json, or a driver.py one
+    level deeper, and no driver.py of their own, which every listing of packages passes
+    over (issue #2266). A package without metadata is whole: docs/DRIVERS.md requires
+    only driver.py."""
+    traces = [*root.glob("*/driver_metadata.json"), *root.glob("*/*/driver.py")]
+    folders = {root / path.relative_to(root).parts[0] for path in traces}
+    return sorted(d.name for d in folders if not (d / "driver.py").exists())
+
+
 def test_every_known_driver_is_discovered():
     assert KNOWN_DRIVERS <= {d.name for d in DRIVER_DIRS}
+
+
+def test_no_checked_in_driver_package_is_half_made():
+    assert _half_made_packages(DRIVERS_DIR) == []
+
+
+def test_the_half_made_check_names_only_a_package_without_its_driver_py(tmp_path):
+    for name in (
+        "complete/driver.py",
+        "complete/driver_metadata.json",
+        "complete/lib/driver.py",
+        "no_metadata/driver.py",
+        "__pycache__/layer2_contract.cpython-312.pyc",
+        "driver.py",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert _half_made_packages(tmp_path) == []
+
+    for name in ("metadata_only/driver_metadata.json", "one_deeper/src/driver.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.touch()
+    assert _half_made_packages(tmp_path) == ["metadata_only", "one_deeper"]
 
 
 @pytest.mark.parametrize("driver_dir", DRIVER_DIRS, ids=lambda d: d.name)
