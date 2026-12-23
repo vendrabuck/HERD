@@ -9,7 +9,7 @@ const { toastSuccess, toastError } = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }));
-vi.mock("react-hot-toast", () => ({ default: { success: toastSuccess, error: toastError } }));
+vi.mock("react-hot-toast", () => ({ default: { success: toastSuccess, error: toastError, dismiss: vi.fn() } }));
 
 // Identity stub (same pattern as TopologyEditorForkMode.test.tsx): the real
 // hydrateCanvasNodes fetches devices from inventory, which these tests don't

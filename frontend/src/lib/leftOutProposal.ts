@@ -1,3 +1,4 @@
+import toast from "react-hot-toast";
 import { nodeDisplayName } from "@/lib/canvasConnect";
 import { splitProposalItems } from "@/lib/canvasNodes";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
@@ -14,14 +15,27 @@ import type { CanvasData } from "@/types/topology.types";
 export type LeftOutPlace = "topology" | "reservation" | "as-built";
 
 // Who may open a topology may not always save it (TOPO-EDIT-1, TOPO-EDIT-4); anyone who
-// may open it may clone it, and the clone is theirs to save.
+// may open it may clone it, and the clone is theirs to save. A reservation that has not
+// started takes the canvas stored when it starts, so a save without a device it holds
+// would start it without that device's lines.
 const NEXT_STEP: Record<LeftOutPlace, string> = {
   topology:
-    " Add back any you want to keep, and save the topology before you reserve it." +
+    " Add back any you want to keep, and save the topology before you reserve it, or before a" +
+    " reservation you already have of it starts." +
     " If you cannot save it, clone it, then save and reserve the clone.",
   reservation: " Add back any you want to keep before the next Commit, which stores the canvas as shown.",
   "as-built": "",
 };
+
+const TOAST_ID = "left-out-proposal";
+
+/** How many devices and elements, and how many lines, the message names before "and N more". */
+export const LEFT_OUT_SHOWN = 10;
+
+function firstOf(names: string[]): string {
+  const rest = names.length - LEFT_OUT_SHOWN;
+  return [...names.slice(0, LEFT_OUT_SHOWN), ...(rest > 0 ? [`and ${rest} more`] : [])].join(", ");
+}
 
 /**
  * The sentences for the items the load of `stored` left out, or null when it left out
@@ -40,17 +54,18 @@ export function leftOutProposalText(
   if (leftOut.length > 0) {
     const extent = nodes.length === 0 ? "which held nothing else" : "with every line on them";
     said.push(
-      `Left off the canvas, ${extent}: ${leftOut.map((n) => isolated(nodeDisplayName(n))).join(", ")}.`,
+      `Left off the canvas, ${extent}: ${firstOf(leftOut.map((n) => isolated(nodeDisplayName(n))))}.`,
     );
   }
-  if (lines.size > 0) said.push(`Lines left off the canvas: ${[...lines].join(", ")}.`);
+  if (lines.size > 0) said.push(`Lines left off the canvas: ${firstOf([...lines])}.`);
   if (said.length === 0) return null;
   return `${said.join(" ")} They were marked as part of an AI proposal that was never accepted.${NEXT_STEP[place]}`;
 }
 
 /**
- * Shows them, until dismissed, when the load of `stored` left something out. One id, so
- * one message stands: that of the canvas opened last.
+ * Shows them, until dismissed, when the load of `stored` left something out, and takes
+ * down the message of the canvas before it when this one left nothing out. One id, so one
+ * message stands: that of the canvas opened last.
  */
 export function toastLeftOutProposal(
   stored: CanvasData | null | undefined,
@@ -58,6 +73,11 @@ export function toastLeftOutProposal(
   heldDeviceIds?: readonly string[],
 ): void {
   const text = leftOutProposalText(stored, place, heldDeviceIds);
-  if (text === null) return;
-  toastErrorUntilDismissed(text, { id: "left-out-proposal", className: BREAK_ANYWHERE_CLASS });
+  if (text === null) dismissLeftOutProposal();
+  else toastErrorUntilDismissed(text, { id: TOAST_ID, className: BREAK_ANYWHERE_CLASS });
+}
+
+/** Takes the message down: its canvas is no longer the one on screen. */
+export function dismissLeftOutProposal(): void {
+  toast.dismiss(TOAST_ID);
 }

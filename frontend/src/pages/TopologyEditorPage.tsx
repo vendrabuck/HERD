@@ -79,7 +79,7 @@ import {
   canvasNodeLabel,
 } from "@/lib/canvasNodes";
 import { persistableCanvasOf, previewCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
-import { toastLeftOutProposal } from "@/lib/leftOutProposal";
+import { dismissLeftOutProposal, toastLeftOutProposal } from "@/lib/leftOutProposal";
 import {
   connectionRefusal,
   connectSelectedState,
@@ -1012,7 +1012,10 @@ function TopologyEditorInner() {
   // request token.
   useLayoutEffect(() => {
     clearTopology();
-    return () => clearTopology();
+    return () => {
+      clearTopology();
+      dismissLeftOutProposal();
+    };
   }, [clearTopology]);
   useEffect(() => {
     if (isLiveEdit) {

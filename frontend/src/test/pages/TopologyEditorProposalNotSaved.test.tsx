@@ -7,6 +7,7 @@ import { NodeChangeset, type Node } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryDataRouter } from "../dataRouter";
 import type { AIGenerateResponse } from "@/types/ai.types";
+import type { User } from "@/types/auth.types";
 import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology.types";
 
 // Issue #2228: a device or line of an AI proposal under review is in no canvas and no
@@ -14,17 +15,18 @@ import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology
 // and no stored canvas opens with an item shown as proposed. Through the real page,
 // store, and hooks, with the requests read at the network.
 
-const { toastError, toastSuccess, toastCustom } = vi.hoisted(() => ({
+const { toastError, toastSuccess, toastCustom, toastDismiss } = vi.hoisted(() => ({
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
   toastCustom: vi.fn(),
+  toastDismiss: vi.fn(),
 }));
 vi.mock("react-hot-toast", () => ({
   default: Object.assign((msg: string) => toastSuccess(msg), {
     error: toastError,
     success: toastSuccess,
     custom: toastCustom,
-    dismiss: vi.fn(),
+    dismiss: toastDismiss,
   }),
 }));
 
@@ -374,7 +376,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
-  useAuthStore.setState({ isAuthenticated: false });
+  useAuthStore.setState({ isAuthenticated: false, user: null });
 });
 
 describe("live edit saves nothing of a proposal under review (issue #2228)", () => {
@@ -552,6 +554,69 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
         "They were marked as part of an AI proposal that was never accepted. " +
         "Add back any you want to keep before the next Commit, which stores the canvas as shown.",
     ]);
+  });
+
+  it("an admin opening another user's reservation gets its device set, and the held device opens as an ordinary one", async () => {
+    useAuthStore.setState({ user: { id: "admin", role: "admin" } as User });
+    // The by-id read answers the owner alone; the admin lookup answers the row. The
+    // fork answers last, so the read under test is not the page's own, still in flight.
+    let byIdReads = 0;
+    const lookups: string[] = [];
+    let forkAnswer = () => {};
+    const held = new Promise<void>((resolve) => (forkAnswer = resolve));
+    serve({
+      stored: BOOKED_WITH_PROPOSAL,
+      bookedIds: BOTH,
+      reservationAnswer: async () => {
+        byIdReads += 1;
+        return HttpResponse.json({ detail: "Reservation not found" }, { status: 404 });
+      },
+    });
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork`, () => held.then(() => undefined)),
+      http.get("/api/reservations/", ({ request }) => {
+        const query = new URL(request.url).searchParams;
+        lookups.push(`${query.get("all")} ${query.get("id")}`);
+        return HttpResponse.json({
+          items: [{ id: RES_ID, user_id: "u", owner_name: "u", device_ids: BOTH, purpose: "ghosts", status: "ACTIVE" }],
+          total: 1,
+          skip: 0,
+          limit: 1,
+        });
+      }),
+    );
+    mount("live");
+    await screen.findByText(/Editing reservation \(/);
+    expect([byIdReads, lookups]).toEqual([1, [`true ${RES_ID}`]]);
+    forkAnswer();
+    await waitForCanvasReady();
+    expect([byIdReads, lookups]).toEqual([2, [`true ${RES_ID}`, `true ${RES_ID}`]]);
+    expect(store().nodes.map((n) => [n.id, n.data.isProposal])).toEqual([["n-own", undefined], ["n-ai", false]]);
+    expect(store().edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("a version preview keeps a proposed device by the set the page has, and reads nothing for it", async () => {
+    let reads = 0;
+    serve({
+      bookedIds: BOTH,
+      reservationAnswer: async () => {
+        reads += 1;
+      },
+    });
+    server.use(
+      http.get(`/api/reservations/${RES_ID}/fork/versions/v-1`, () =>
+        HttpResponse.json({ id: "v-1", version_number: 1, fork_id: "fork-1", canvas_data: BOOKED_WITH_PROPOSAL }),
+      ),
+    );
+    await open("live");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() => expect(previewMarks(store()).length).toBeGreaterThan(0));
+    expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]);
+    expect(store().edges.map((e) => e.id)).toEqual(["e-drawn"]);
+    expect(reads).toBe(1);
   });
 
   it("a Restore in live edit keeps a proposed device the reservation holds", async () => {
@@ -734,7 +799,8 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     expect(leftOutToasts()).toEqual([
       "Left off the canvas, with every line on them: \u2068name-d-ai\u2069, \u2068lab net\u2069. " +
         "They were marked as part of an AI proposal that was never accepted. " +
-        "Add back any you want to keep, and save the topology before you reserve it. " +
+        "Add back any you want to keep, and save the topology before you reserve it, " +
+        "or before a reservation you already have of it starts. " +
         "If you cannot save it, clone it, then save and reserve the clone.",
     ]);
     expect(unloadAsks()).toBe(false);
@@ -845,6 +911,35 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     await open("plain");
     expect(leftOutToasts()).toHaveLength(2);
     expect(toastError.mock.calls.map(([, options]) => options.id)).toEqual(["left-out-proposal", "left-out-proposal"]);
+  });
+
+  it("the message goes when its editor is left, and when a canvas that left nothing out takes its place", async () => {
+    const ID = "left-out-proposal";
+    serve({ stored: STORED_WITH_PROPOSAL });
+    const view = await open("plain");
+    expect(leftOutToasts()).toHaveLength(1);
+    expect(toastDismiss).not.toHaveBeenCalled();
+
+    // Reload puts a clean canvas in its place, in the same editor.
+    const clean = { id: TOPO_ID, name: "Ghost topology", revision: 7, canvas_data: canvasOf([OWN]) };
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(clean)),
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json(
+          { detail: { error: "topology_changed", message: "changed", current_revision: 7 } },
+          { status: 409 },
+        ),
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const heading = await screen.findByText("Topology changed");
+    fireEvent.click(within(heading.closest("dialog") as HTMLElement).getByText("Reload", { selector: "button" }));
+    await waitFor(() => expect(toastDismiss.mock.calls).toEqual([[ID]]));
+
+    toastDismiss.mockClear();
+    view.unmount();
+    expect(toastDismiss.mock.calls).toEqual([[ID]]);
+    expect(leftOutToasts()).toHaveLength(1);
   });
 
   it("a stored canvas with nothing proposed says nothing", async () => {
