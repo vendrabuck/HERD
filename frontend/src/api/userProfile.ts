@@ -1,4 +1,12 @@
-import apiClient from "./client";
+import apiClient, { withClientTimeout } from "./client";
+
+/**
+ * The client-side limit on the preferences read (issue #2253): the bound of
+ * the refresh and login calls. The API client has no timeout of its own, so
+ * without this a read that never answers would hold the user's changes with
+ * nothing said; past the limit it is a failed read, with the notice and Retry.
+ */
+export const PREFERENCES_TIMEOUT_MS = 15000;
 
 export interface Preferences {
   user_id: string;
@@ -15,7 +23,9 @@ export interface PreferencesPatch {
 }
 
 export async function getPreferences(): Promise<Preferences> {
-  const resp = await apiClient.get<Preferences>("/user-profile/preferences");
+  const resp = await withClientTimeout(PREFERENCES_TIMEOUT_MS, (signal) =>
+    apiClient.get<Preferences>("/user-profile/preferences", { signal }),
+  );
   return resp.data;
 }
 

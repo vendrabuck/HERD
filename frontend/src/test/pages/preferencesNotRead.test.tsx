@@ -432,7 +432,25 @@ describe("the notice that the preferences could not be read, and the read tried 
     expect(control("Status").value).toBe(inventory.saved.status);
   });
 
-  it("a return to the window reads again, until a read succeeds", async () => {
+  it("a read with no answer within 15 seconds is a failed read, said so, and Retry works", async () => {
+    const { prefs } = await openUnread(inventory, "held");
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    pick("Status", "OFFLINE");
+    await wait(8_000);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await wait(3_000);
+    expect(alert()).toHaveTextContent(`${NOTICE} The server did not answer.`);
+    expect(prefs.reads).toBe(1);
+    expect(prefs.patches).toEqual([]);
+
+    prefs.mode = "ok";
+    fireEvent.click(screen.getByRole("button", RETRY));
+    await waitFor(() => expect(prefs.patches).toHaveLength(1));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(prefs.stored.saved_filters.inventory).toEqual({ ...inventory.saved, status: "OFFLINE" });
+  });
+
+  it("a hidden tab that becomes visible again reads again, until a read succeeds", async () => {
     const { prefs } = await openUnread(inventory, "failed");
     const comeBack = () =>
       act(async () => {
