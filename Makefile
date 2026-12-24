@@ -304,7 +304,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 # Self-documenting help is the default goal: a bare `make` prints the target list.
 .DEFAULT_GOAL := help
 
-.PHONY: help version gateway-url change-scope changelog changelog-release init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
+.PHONY: help version gateway-url change-scope changelog changelog-release function-budget init certs audit master master-quick master-clean everything everything-noload everything-withsummary \
 	up dev prod down build logs restart stack-up stack-down \
 	migrate test coverage \
 	$(addprefix test-,$(SERVICES)) \
@@ -385,6 +385,13 @@ changelog:  ## Print the Unreleased changelog section assembled from the fragmen
 changelog-release:  ## Release step: move the fragments under VERSION=X.Y.Z (DATE=YYYY-MM-DD, default today)
 	@if [ -z "$(VERSION)" ]; then echo "usage: make changelog-release VERSION=X.Y.Z [DATE=YYYY-MM-DD]" >&2; exit 2; fi
 	python3 -I scripts/changelog_fragments.py release --version "$(VERSION)" $(if $(DATE),--date "$(DATE)")
+
+# The budget of product functions over the size limit (docs/specs/DEVELOPMENT.md,
+# "Function size budget"). It records what shrank and prints what is left to do; it never
+# writes a larger number and adds no function. Raising an entry is an edit by hand,
+# with a reason in the same line.
+function-budget:  ## Lower tests/unit/function_budget.txt to the present sizes of the listed functions (never raises one)
+	@uv run --frozen python -I tests/unit/function_budget.py lower
 
 # -- Audit (dependency / security) --------------------------------------------
 #
