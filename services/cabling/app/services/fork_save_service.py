@@ -69,10 +69,12 @@ import heapq
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
+from herd_common.fork_write_order import WriteOrder
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -98,6 +100,7 @@ from app.services.device_types import (
     DeviceTypesUnavailable,
     fetch_device_types,
 )
+from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
 from app.services.pathfind_service import build_adjacency_graph, choose_path
@@ -872,7 +875,7 @@ async def resolve_canvas_wiring(
     *,
     graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] | None = None,
     context: "ForkPathContext | None" = None,
-    unavailable_detail: str = DEVICE_TYPES_UNAVAILABLE_DETAIL,
+    unavailable_detail: str | dict[str, str] = DEVICE_TYPES_UNAVAILABLE_DETAIL,
 ) -> CanvasWiringResolution:
     """Resolve a canvas's committed edges to intended physical wiring (WireSpecs).
 
@@ -1574,6 +1577,8 @@ async def save_fork(
     validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] | None = None,
     created_by: str = "system",
     context: ForkPathContext | None = None,
+    write_order: WriteOrder | None = None,
+    apply_by: datetime | None = None,
 ) -> ForkSaveResult:
     """Reconcile a fork's wiring against a submitted canvas and append a version.
 
@@ -1612,6 +1617,11 @@ async def save_fork(
     when path choice ran (another fork took it in between). The caller rolls back and
     runs path choice again. A refusal on a port that was already held then is today's
     409, raised unchanged.
+
+    ``write_order`` and ``apply_by`` are the save's place among its session's canvases and
+    the moment its commit must start by (``fork_write_order``). The mark is raised inside
+    ``reconcile()``: a version-race retry rolled it back and gave up the row lock, and a
+    newer canvas may have been stored since.
     """
     # Capture the id up front: a version-race rollback expires ``fork``, and a later
     # lazy ``fork.id`` read inside the reconcile closure would attempt synchronous IO
@@ -1625,6 +1635,7 @@ async def save_fork(
 
     async def reconcile() -> None:
         assert_endpoints_are_members(canvas_data, member_device_ids)
+        await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
         old_rows = (
             (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
@@ -1740,7 +1751,7 @@ async def save_fork(
         restored_from_id=restored_from_id,
         link_paths=link_paths_to_json(wiring_resolution.link_paths),
     )
-    await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile)
+    await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile, apply_by=apply_by)
 
     return ForkSaveResult(
         fork_id=fork_id,

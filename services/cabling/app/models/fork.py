@@ -206,6 +206,25 @@ class ForkVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ForkCanvasMark(Base):
+    """The newest canvas a fork has stored from one page session (TOPO-ORDER-1).
+
+    Written only by ``app/services/fork_write_order.py``, under the fork's row lock and
+    in the transaction of the write it belongs to. A fork keeps a bounded number of them,
+    and none once it is archived.
+    """
+
+    __tablename__ = "fork_canvas_marks"
+    __table_args__ = ({"schema": _schema},) if _schema else ()
+
+    fork_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey(_fork_fk, ondelete="CASCADE"), primary_key=True
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    raised_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class ForkL3Route(Base):
     """Resolved Layer 3 routing intent for one fork (ADR 0014 phase 1, issue #34).
 

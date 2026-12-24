@@ -52,6 +52,7 @@ from app.schemas.fork import (
     ForkL3RouteResponse,
     ForkPruneRequest,
     ForkPruneResponse,
+    ForkRestoreRequest,
     ForkRestoreResponse,
     ForkSaveRequest,
     ForkSaveResponse,
@@ -68,6 +69,7 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_save_service import (
+    DEVICE_TYPES_UNAVAILABLE_DETAIL,
     LINKS_UNWIREABLE_MESSAGE,
     PATH_CHOICE_ATTEMPTS,
     ForkLines,
@@ -86,6 +88,7 @@ from app.services.fork_save_service import (
     wired_ports_from_specs,
 )
 from app.services.fork_service import create_fork
+from app.services.fork_write_order import commit_in_time, forget_marks, take_turn
 from app.services.l3_intent import merge_candidates_by_device, walk_l3_nodes
 from app.services.topology_validation import validate_canvas_edges, validate_fork_wiring
 from app.services.visible_devices import resolve_caller_visibility
@@ -103,6 +106,14 @@ EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL = (
     "version, or rebuild the canvas, before saving a canvas with no nodes"
 )
 
+
+# The save's 503 when path choice cannot read device types. An object with an `error`, as
+# every 503 of a save that stored nothing: the editor reads any other 503 of a Commit as
+# one that may still be stored (TOPO-UIFORK-19).
+SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL = {
+    "error": "device_types_unavailable",
+    "message": DEVICE_TYPES_UNAVAILABLE_DETAIL,
+}
 
 # `fork_versions.link_paths` grows with the fork's links and every version stores it.
 # Only the latest version's is ever read (path choice, prune, and `_fork_lines`), so
@@ -667,6 +678,7 @@ async def get_fork_version_internal(
 async def restore_fork_version_internal(
     reservation_id: uuid.UUID,
     version_id: uuid.UUID,
+    body: ForkRestoreRequest | None = None,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -699,11 +711,16 @@ async def restore_fork_version_internal(
     regardless", so it must never make an inventory call or 503 on an unsaved
     draft. ``valid``/``invalid_edges`` are therefore edge-only, unchanged in
     shape and behavior from before ADR 0014.
+
+    A restore takes a place among its page session's canvases like a draft or a save, and
+    has the same time limit (``fork_write_order``); a caller that sends no body has neither.
     """
     _check_internal_token(x_internal_token)
+    limits = body or ForkRestoreRequest()
     fork = await _load_fork(db, reservation_id, for_update=True)
     if fork.status == ForkStatus_ARCHIVED:
         raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    await take_turn(db, fork.id, limits.write_order, limits.apply_by)
     version = await _load_fork_version(db, fork.id, version_id)
     await require_readable_canvas(version.canvas_data, kind="fork_version", row_id=version.id)
 
@@ -719,7 +736,7 @@ async def restore_fork_version_internal(
     edge_validation = await validate_canvas_edges(restored_canvas, db)
     fork_id = fork.id
     draft_restored_from_id = fork.draft_restored_from_id
-    await db.commit()
+    await commit_in_time(db, limits.apply_by)
 
     return ForkRestoreResponse(
         id=fork_id,
@@ -753,8 +770,9 @@ async def update_fork_canvas_internal(
 
     Loads the fork row FOR UPDATE (issue #626): this writes canvas_data after a
     plain load same as the other mutators, so it is locked for consistency even
-    though it never touches draft_restored_from_id and the canvas itself stays
-    last-writer-wins by design.
+    though it never touches draft_restored_from_id. The canvas stays last-writer-wins
+    between two sessions by design; within one, an older canvas is refused, and so is a
+    write past its time (``fork_write_order``).
 
     Runs ONLY the edge pass (``validate_canvas_edges``, R1 review fix on
     2ade362c), never the L3 pass, for the same "the draft stores regardless"
@@ -765,13 +783,14 @@ async def update_fork_canvas_internal(
     fork = await _load_fork(db, reservation_id, for_update=True)
     if fork.status == ForkStatus_ARCHIVED:
         raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    await take_turn(db, fork.id, body.write_order, body.apply_by)
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
 
     stripped_canvas = strip_device_nodes(body.canvas_data)
     fork.canvas_data = stripped_canvas
     edge_validation = await validate_canvas_edges(stripped_canvas, db)
     fork_id = fork.id
-    await db.commit()
+    await commit_in_time(db, body.apply_by)
 
     return ForkCanvasUpdateResponse(
         id=fork_id,
@@ -894,7 +913,11 @@ async def save_fork_internal(
     for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
         graph, path_context = await load_fork_path_inputs(db, fork.id, stripped_canvas)
         wiring_resolution = await resolve_canvas_wiring(
-            db, stripped_canvas, graph=graph, context=path_context
+            db,
+            stripped_canvas,
+            graph=graph,
+            context=path_context,
+            unavailable_detail=SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL,
         )
         if wiring_resolution.unwireable_edges:
             # BB-PATH-3: refused before anything is built, in validation's form.
@@ -940,6 +963,8 @@ async def save_fork_internal(
                 validated_config_version_ids=validated_config_version_ids,
                 created_by=body.created_by or "system",
                 context=path_context,
+                write_order=body.write_order,
+                apply_by=body.apply_by,
             )
             break
         except RestartPathChoice as restart:
@@ -1080,6 +1105,10 @@ async def archive_fork_internal(
 
     if fork.status != ForkStatus_ARCHIVED:
         fork.status = ForkStatus_ARCHIVED
+        # The UPDATE first: it waits for a write that holds the row, whose mark the
+        # delete then sees. No later write is taken.
+        await db.flush()
+        await forget_marks(db, fork.id)
         await db.commit()
 
     return ForkArchiveResponse(
