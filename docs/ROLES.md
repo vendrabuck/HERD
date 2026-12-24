@@ -480,9 +480,10 @@ Returns `{"removed": 1, "not_found": 1}`.
 ### Default "Not Grouped" group
 
 A group named "Not Grouped" is automatically created on auth service startup.
-Every new account is auto-assigned to this group, however it was created. Adding a user to
-any other group takes them out of it; removing them from their last group does not put
-them back.
+A new account is auto-assigned to this group, whether it is registered or created at a
+first directory or single sign-on login or by the directory sync. The superadmin of a first
+startup is not: that account is created before the group is. Adding a user to any other
+group takes them out of it; removing them from their last group does not put them back.
 
 ### Read a user's groups
 
@@ -492,9 +493,9 @@ POST /api/auth/groups/users/groups
 Authorization: Bearer <any-authenticated-token>
 ```
 
-The groups of one user, or of many (`{"user_ids": [...]}`, a map by user id). Any signed-in
-user may ask about any user id: the answer holds groups' names and descriptions, never a
-member list or an email address.
+The groups of one user, or of many (`{"user_ids": [...]}`, at most 500, answered as a map by
+user id). Open to any signed-in account, for any user id (IAM-GROUP-10 in
+`docs/specs/identity-and-access.md`). An unknown id answers an empty list.
 
 ---
 
@@ -1641,9 +1642,8 @@ PATCH /api/reservations/{reservation_id}/purpose-category
 Authorization: Bearer <token>   # owner or admin
 ```
 
-This is the one reservation route that answers a user who is neither with 403 (`Only the
-reservation owner or an admin may set its purpose category`) and not the 404 an unknown id
-gets.
+A user who is neither gets 403 `Only the reservation owner or an admin may set its purpose
+category`.
 
 Phase 2's AI suggestions wait for an admin on the Purpose Review page
 (`/admin/purpose-review`) rather than applying automatically. All five
@@ -1713,7 +1713,7 @@ POST /api/config/apply             # configuration session, password changed
 ```
 
 The configuration page does not use HERD accounts. It has one password, taken from
-`CONFIG_ADMIN_PASSWORD` or generated at the first start, and a login with it answers a
+`CONFIG_ADMIN_PASSWORD` or generated and logged on its first use, and a login with it answers a
 session token good for 30 minutes on these routes only. A HERD access token does not open
 them, a superadmin's included, and a configuration session opens nothing else. While the
 password is still a generated one, saving settings and applying them answer 403 until it is
@@ -2081,12 +2081,13 @@ Content-Type: application/json
 { "device_ids": ["uuid-1", "uuid-2"] }
 ```
 
-Feeds cabling's Layer 3 routing-intent validation pass (issue #34), which needs
-each L3-carrying switch node's `connection_type` and has no acting user to
-forward, and execution's health scheduler, which reads the poll interval of a device its
-list does not have yet. Deliberately thinner than the public `/devices/batch`: only id,
-name, connection_type, status, and `resolved_poll_interval_seconds`, no field_data, driver,
-or template detail.
+For callers with no acting user to forward: cabling's Layer 3 routing-intent validation pass
+(issue #34), which needs each L3-carrying switch node's `connection_type`; cabling's reads of
+the names and types of the devices at the ends of a cable; execution's names of the switches
+in a wiring status; and execution's health scheduler, which reads the poll interval of a
+device its list does not have yet. Deliberately thinner than the public `/devices/batch`: only
+id, name, connection_type, status, and `resolved_poll_interval_seconds`, no field_data,
+driver, or template detail.
 Unknown ids are omitted from the response rather than erroring.
 
 ### Materialize a dynamic instance (internal, ADR 0004)
@@ -2211,8 +2212,9 @@ connection answer carries the field. A new exclusive cable at a device that has 
 (a patch panel, for example) and already carries a shared cable is refused with 409.
 
 `POST /api/cabling/connections/bulk` (admin or superadmin) creates up to 200 connections in
-one request (`{"items": [...]}`), each judged by the same rules, and answers 200 with a
-report per row: a refused row does not stop the others. When the device-group check cannot
+one request (`{"items": [...]}`) and answers 200 with a report per row: a refused row does
+not stop the others. Each row is judged by the same rules, except that a row with `sharing`
+`shared` is refused: a shared connection is created on its own. When the device-group check cannot
 be made, the whole request is refused with 503 and nothing is created.
 
 ### Remove a connection
@@ -2503,13 +2505,13 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/ai/commit` | POST | yes (as the caller) | yes | yes |
 | `/api/ai/reservations/{id}/assistant` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
 | `/api/ai/reservations/{id}/assistant/stream` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
-| `/api/ai/classify-purpose/preview` | POST | yes | yes | yes |
+| `/api/ai/classify-purpose/preview` | POST | yes (403 while the feature is off) | yes (403 while the feature is off) | yes (403 while the feature is off) |
 | `/api/ai/internal/classify-purpose` | POST | internal | internal | internal |
 | `/api/ai/templates/suggest-identity` | POST | | yes | yes |
 | `/api/ai/usage` | GET | | yes | yes |
-| `/api/ai/recipes/draft` | POST | | yes | yes |
-| `/api/ai/recipes/draft/{id}` | GET | | yes | yes |
-| `/api/ai/recipes/draft/{id}/refine` | POST | | yes | yes |
+| `/api/ai/recipes/draft` | POST | | yes (403 while the feature is off) | yes (403 while the feature is off) |
+| `/api/ai/recipes/draft/{id}` | GET | | yes (403 while the feature is off) | yes (403 while the feature is off) |
+| `/api/ai/recipes/draft/{id}/refine` | POST | | yes (403 while the feature is off) | yes (403 while the feature is off) |
 | `/api/v1/reservations` | POST | yes (as the caller) | yes | yes |
 | `/api/v1/reservations` | GET | yes (as the caller) | yes | yes |
 | `/api/v1/reservations/{id}` | GET | yes (as the caller) | yes | yes |
@@ -2539,8 +2541,8 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/config/login` | POST | open | open | open |
 | `/api/config/change-password` | POST | configuration session | configuration session | configuration session |
 | `/api/config/settings` | GET | configuration session | configuration session | configuration session |
-| `/api/config/settings` | PUT | configuration session | configuration session | configuration session |
-| `/api/config/apply` | POST | configuration session | configuration session | configuration session |
+| `/api/config/settings` | PUT | configuration session, password changed | configuration session, password changed | configuration session, password changed |
+| `/api/config/apply` | POST | configuration session, password changed | configuration session, password changed | configuration session, password changed |
 | `/api/config/apply/last` | GET | configuration session | configuration session | configuration session |
 | `/api/auth/health` | GET | open | open | open |
 | `/api/inventory/health` | GET | open | open | open |
