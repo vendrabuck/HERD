@@ -404,6 +404,21 @@ async def test_a_run_that_is_no_longer_there_to_run_starts_no_driver(
     assert driver.calls == 0
 
 
+async def test_a_connection_lost_right_before_the_call_starts_no_driver(db, monkeypatch, driver):
+    """The last read before a configure could not be ended: the run fails, and says so,
+    with nothing sent."""
+    real = ex_service.configure_lease.latest_start
+
+    async def lost(*args):
+        _lose(monkeypatch, 1)
+        return await real(*args)
+
+    monkeypatch.setattr(ex_service.configure_lease, "latest_start", lost)
+    answer = await _execute(db, "configure", method_kwargs={})
+    assert (answer.status, answer.error) == ("FAILED", "execution failed: OperationalError")
+    assert driver.calls == 0
+
+
 async def test_a_run_an_exception_ended_leaves_its_session_free(db, monkeypatch, driver, caplog):
     def broken():
         raise RuntimeError(SECRET)
