@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Common failure modes and how to diagnose them. Organized by what the user sees.
+Common failure modes and how to diagnose them. Organized by what the user sees. Commands that name `$POSTGRES_USER` and `$POSTGRES_DB` need both values in your shell, unless they are inside `sh -c '...'`: `docker compose` reads `.env`, your shell does not.
 
 ## Login and setup
 
@@ -13,7 +13,7 @@ Common failure modes and how to diagnose them. Organized by what the user sees.
 `config.json` has not been written to the `herd-config` volume, so the login page is gating behind the setup flow. Two fixes:
 
 - Put every required value in `.env` (see `.env.example`) and run `make up` (`make prod` on a production host), which recreates every container whose environment changed. `make restart` is not enough here: it runs `docker compose restart`, which restarts each container with the environment it was created with and never re-reads `.env`. The config service's first-start auto-bootstrap will write `config.json` from the env on boot, and the login form will enable. If it does not, `docker compose logs config` carries a warning beginning `Config auto-bootstrap skipped;` that names the missing var or quotes the refusal of each value some service cannot start with, such as a placeholder `AUTH_SECRET_KEY`, an `AUTH_ALGORITHM` of `RS256`, or an `AI_GENERATE_MAX_REPAIRS` of `9` (the success line is logged at INFO, which the config service does not emit). A `LOG_LEVEL` the services start with but do not use (`verbose`, which they run at `INFO`) does not stop the bootstrap, since its copy ranks below `.env`; a save on the config page refuses it, so change it there or in `.env` before the first save (OPS-CONFIG-36).
-- Or click the wrench icon on the login page, log in with the config-page password (set `CONFIG_ADMIN_PASSWORD`, or read the generated password from `docker compose logs config`; it stays valid until you change it), fill in required settings, and click **Save and Restart**.
+- Or click the wrench icon on the login page, log in with the config-page password (the `CONFIG_ADMIN_PASSWORD` that was set when the page was first used; with none set, `admin123!` under `make up`, and under `make prod` the generated password in `docker compose logs config`; it stays valid until you change it, and setting the variable later does not replace it, see [OPERATIONS.md](OPERATIONS.md#option-b-use-the-config-ui)), fill in required settings, and click **Save and Restart**.
 
 See [OPERATIONS.md](OPERATIONS.md#config-service-first-run).
 
@@ -240,7 +240,7 @@ Refusing to start compose project herd-public: another stack already publishes h
   Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT (see .env.example).
 ```
 
-Remedy: use the gate stack as it is, or run `make gate-down` and then `make up`, or set `HERD_GATEWAY_HTTP_PORT` and `HERD_GATEWAY_HTTPS_PORT` in `.env` and run `make up` again: a stack on other ports starts beside the holder (`docs/ENV_VARS.md`). Every refusal ends with that last line, whoever holds the ports. `make gate-down` deletes the gate stack's volumes, so its seeded data is gone; the dev stack's own data is untouched. When the holder is another checkout's gate stack, the message gives the exact `docker compose -p <project> --profile e2e down -v --remove-orphans` teardown instead, since this checkout's `make gate-down` would not touch it; any other project is named with a `docker compose -p <project> down` hint. The guard compares against the project name `docker compose config` reports for the checkout, so a running dev stack of your own never blocks `make up`; when compose cannot render the configuration the guard refuses with `Could not determine this checkout's compose project name`. `make everything` and `make master` run the same check before they start the gate stack (ending in `then rerun the gate here.`), so a gate run never sends its tests into another checkout's serving stack. When the dev project has no containers, `make logs` follows the one HERD stack that holds the gateway ports (a compose project whose `traefik` service holds them: the gate stack, typically) after a line naming it, and when nothing, more than one holder, or a holder that is not a HERD stack holds them it follows nothing, lists each holder with the command that follows its logs, and exits non-zero (issue #1745); those lines go to stderr. The URL in these messages is the one this checkout's Makefile derives from `HERD_GATEWAY_BIND` (`make gateway-url`); for another checkout's stack, which may bind another address, it is a best guess. The guard judges by host port only, so it also refuses when the two stacks are bound to different addresses.
+Remedy: use the gate stack as it is, or run `make gate-down` and then `make up`. To run both, the two gateway ports in the message are not enough when the holder is another HERD stack, which also holds the loopback ports of the dashboard, Postgres, and NATS: set `HERD_GATEWAY_HTTP_PORT`, `HERD_GATEWAY_HTTPS_PORT`, `HERD_GATEWAY_DASHBOARD_PORT`, `POSTGRES_PORT`, `HERD_NATS_PORT`, and `HERD_NATS_MONITOR_PORT` in `.env`, add the new address to `CORS_ORIGINS`, and run `make up` again (`docs/ENV_VARS.md`). For a test stack, `make stack-up` moves every port at once ([OPERATIONS.md](OPERATIONS.md#quick-reference-commands)). Every refusal ends with the line that names the two gateway port settings, whoever holds the ports. `make gate-down` deletes the gate stack's volumes, so its seeded data is gone; the dev stack's own data is untouched. When the holder is another checkout's gate stack, the message gives the exact `docker compose -p <project> --profile e2e down -v --remove-orphans` teardown instead, since this checkout's `make gate-down` would not touch it; any other project is named with a `docker compose -p <project> down` hint. The guard compares against the project name `docker compose config` reports for the checkout, so a running dev stack of your own never blocks `make up`; when compose cannot render the configuration the guard refuses with `Could not determine this checkout's compose project name`. `make everything` and `make master` run the same check before they start the gate stack (ending in `then rerun the gate here.`), so a gate run never sends its tests into another checkout's serving stack. When the dev project has no containers, `make logs` follows the one HERD stack that holds the gateway ports (a compose project whose `traefik` service holds them: the gate stack, typically) after a line naming it, and when nothing, more than one holder, or a holder that is not a HERD stack holds them it follows nothing, lists each holder with the command that follows its logs, and exits non-zero (issue #1745); those lines go to stderr. The URL in these messages is the one this checkout's Makefile derives from `HERD_GATEWAY_BIND` (`make gateway-url`); for another checkout's stack, which may bind another address, it is a best guess. The guard judges by host port only, so it also refuses when the two stacks are bound to different addresses.
 
 Before this guard, starting anyway produced two failures. The dev Traefik could not bind the ports and stayed `Created`, and the dev `postgres` and `nats` could come up with no network attached, so every service died with `socket.gaierror: Temporary failure in name resolution` (`dependency ... is unhealthy` from compose). Worse, the gate stack's own Traefik read the dev stack's containers over the shared Docker socket, because both stacks carry the same `traefik.*` labels, and load-balanced each route across both stacks' containers; the dev ones sit on a network the gate Traefik cannot reach, so about half of the requests to `/` and `/api/config/status` hung and the page never finished loading. Each stack's Traefik now admits only containers of its own compose project (a `--providers.docker.constraints` rule on the `com.docker.compose.project` label in `docker-compose.yml`), so a second project on the host can no longer change what a running stack serves. If you still see a route with servers from two stacks (`curl -s http://127.0.0.1:8080/api/http/services` lists more than one server for `config@docker`), that Traefik predates the fix: recreate it with `docker compose -p <project> up -d --no-deps --force-recreate traefik`. Recreate, never restart, a Traefik from before the fix: restarting it fails with a `not a directory` mount error and leaves a root-owned `infra/traefik/traefik.yml` directory behind (see the upgrade note in `docs/OPERATIONS.md`; remove it with `sudo rmdir infra/traefik/traefik.yml`).
 
@@ -322,7 +322,7 @@ Use a password of 8 to 72 characters with no NUL character, the rules registrati
 
 ### LDAP login fails immediately
 
-When `AUTH_METHOD=ldap` (see [ENV_VARS.md](ENV_VARS.md#ldap--active-directory)), first look at the status of the failed `POST /api/auth/login` (the browser's network tab, or `docker compose logs auth`). Since issue #1403 the two kinds of failure answer differently, and the login page shows `Could not reach HERD. Try again in a moment.` for the first and `Invalid credentials` for the second.
+When `AUTH_METHOD=ldap` (see [ENV_VARS.md](ENV_VARS.md#ldap--active-directory)), first look at the status of the failed `POST /api/auth/login` (the browser's network tab, or `docker compose logs auth`). Since issue #1403 the two kinds of failure answer differently, and the login page shows `Could not reach HERD. Try again in a moment.` for the first and `Invalid credentials. Check your email or login name and your password.` for the second.
 
 A 503 `Directory unavailable, credentials not checked` on every login means HERD could not ask the directory, so no password was judged. Auth logs a WARNING `LDAP unavailable during login` (action `ldap_error`) whose message names the cause:
 
@@ -406,7 +406,11 @@ An attribute other than the group's member attribute sent in ranges (an email at
 
 ### `/register` returns 409 "Local registration is disabled"
 
-The stack is in LDAP mode (`AUTH_METHOD=ldap`). Accounts are provisioned on the first successful directory bind, not via the register form. Either log in with your directory credentials or ask the admin to switch `AUTH_METHOD=local`.
+The stack is in LDAP mode (`Local registration is disabled; this deployment uses LDAP authentication.`) or in single sign-on mode (`Local registration is disabled; this deployment uses single sign-on.`). Accounts are provisioned on the first successful directory or single sign-on login, not via the register form. Either log in that way or ask the admin to switch `AUTH_METHOD=local`.
+
+### An LDAP sync run ends `failed` with `stopped early: the run lost its database lock; ...`
+
+The run's own Postgres connection was lost, or did not answer within 5 seconds, so it stopped (issue #2193). The changes it had made are kept and the next run does the rest: press **Sync now** when the interval loop is off. If every run ends this way, the auth entry under "Scaling and sizing" in [OPERATIONS.md](OPERATIONS.md#scaling-and-sizing) says what to look for.
 
 ## Inventory and visibility
 
@@ -416,7 +420,7 @@ Happens to non-admin users. Three possibilities, in order of likelihood:
 
 1. **No device groups assigned to your user group.** Ask an admin; the fix is adding a user-group permission on the device group in question. See [ADMIN_HANDBOOK.md](ADMIN_HANDBOOK.md#device-groups-visibility).
 2. **Inventory or auth service is returning 503** (after B4, upstream-failure is surfaced rather than silently hidden; the inventory helpers map an unreachable or erroring auth service to 503, the cross-service convention for an unavailable dependency). Check `https://<host>/api/inventory/device-groups/visible-devices?user_id=<self>` in browser devtools network tab; if it's returning 503, check `make logs` for errors in inventory or auth.
-3. **All devices in your groups are currently reserved** and "Show reserved" is off in the palette. Toggle the filter.
+3. **All devices in your groups are currently reserved** and **Show reserved resources** is unticked in the topology editor's Equipment Browser (it is ticked by default). Tick it.
 
 To tell (1) from (2): an admin should see the same devices you cannot; if the admin also gets 503 on the helper endpoints, it's (2).
 
@@ -426,13 +430,13 @@ Inventory refuses an admin device delete while wiring still depends on the devic
 
 - `409` with `"error": "device_in_use"`: a live reservation (PENDING, PENDING_PROVISION, or ACTIVE) holds the device as a booked member, or a non-archived reservation fork routes through it as a transit hop. `reservation_ids` is the union of both; `transit_reservation_ids` is the subset that holds it only as a transit hop, and `transit_reservations` names those by purpose and owner. Cancel those reservations or let them end, then retry. A delete just after a cancel can still precede execution's asynchronous teardown, so wait a moment.
 - `409` with `"error": "device_cabled"` (checked after the one above): a cabling connection still names the device on either end. `connection_count` is the true total and `connection_ids` a sample of up to 10. Delete the cables first (Administration, then Connections), then delete the device.
-- `503` "Could not verify device is not in use": the reservations or cabling service could not be asked, or cabling answered without the connection fields (an older cabling image). The delete fails closed; check both services' health, and after an upgrade confirm cabling was rebuilt.
+- `503` "Could not verify device is not in use": the reservations or cabling service could not be asked, or gave an answer inventory cannot read, such as cabling's without the connection fields (an older cabling image). The delete fails closed; check both services' health, and after an upgrade confirm cabling was rebuilt.
 
 ### The Connections page refuses to share a chain, or to delete or create a cable
 
 Sharing acts on a whole chain: the cable and every cable reached through devices with no driver, such as patch panels. The refusals, each shown in words with device, port, and reservation names:
 
-- `422` (`sharing_not_switch_to_switch`, `sharing_layer1_channel`): an end of the chain is a server, a Layer 3 switch, a device inventory does not know, a Layer 1 switch, or the chain loops back to one switch. A server cabled to the same patch panel as a trunk makes every trunk through that panel unshareable, because HERD records no pairing between a panel's ports.
+- `422` (`sharing_not_switch_to_switch`, `sharing_layer1_channel`): an end of the chain is a server, a Layer 3 switch, a device inventory does not know, a Layer 1 switch, or the chain loops back to one switch. A server cabled to the same patch panel as a trunk makes every trunk through that panel unshareable, because HERD records no pairing between a panel's ports. `sharing_chain_too_long` is a chain of more than 100 cables.
 - `409 sharing_ports_wired`: execution still holds wiring (a row not released) on a port of the chain. `409 sharing_ports_claimed`: an active reservation wires one of its ports. Wait until those reservations end or are released.
 - `409 shared_link_in_use`: making the chain exclusive while more than one active reservation uses it.
 - `409 sharing_chain_differs` or `sharing_chain_changed`: the chain changed since the page showed it; reload the list and confirm again.
@@ -471,27 +475,25 @@ Repair each one as an admin through inventory's API (under `/api/inventory` at t
 
 ### Palette is empty but Inventory list has devices
 
-The equipment palette only shows DUTs (`Management` connection type) that aren't already on the canvas. If your inventory is all infrastructure switches, nothing appears in the palette by design.
+The device list of the Equipment Browser shows only DUTs (devices whose driver has the `Management` connection type) that aren't already on the canvas. If your inventory is all infrastructure switches, no device appears there by design.
 
 ## Reservations
 
 ### Reservation is `FAILED`
 
-The row is audit-only: no devices were actually reserved. The reservation service tried to flip exclusive devices to `RESERVED` in inventory, the call failed all retries (default 3 attempts, 0.5s initial backoff), so the row landed in `FAILED` and the NATS `reservation.created` event was suppressed (so downstream provisioning never ran).
+A `FAILED` reservation has ended: it holds no device and is kept for audit. Each way into it stages a `reservation.failed` event, which notifies the owner and has execution remove whatever was provisioned. The reservations log says which one it was, in the `action` of the line with the reservation's id:
 
-Diagnose:
+- `reservation_provision_failed`: a booking that starts now could not set its exclusive devices to `RESERVED` in inventory in three tries. The create answered the 503 of the next entry. Check inventory (`https://<host>/api/inventory/health` and its log), and that `INTERNAL_API_TOKEN` is the same in every service (a mismatch here is the most common cause).
+- `reservation_provision_result_failed`: execution reported that it could not create the reservation's dynamic instances; `error_class` names the exception. Execution's log and the reservation's runs say why (see "Drivers and execution" below).
+- `reservation_provision_result_conflict`: another reservation holds one of the instance devices execution reported.
+- `provision_timeout_failed`: a reservation with dynamic instances was still `PENDING_PROVISION` after `PROVISION_TIMEOUT_SECONDS` (900 by default).
+- `reservation_window_elapsed` (issue #898): a `PENDING` reservation's whole window had already elapsed when the expiration sweep reached it: inventory refused its devices at every try (see "Reservation stuck in `PENDING`" below), the sweep was down, or the window was very short. Nothing was provisioned.
 
-- Check reservations service logs for `action=reservation_provision_failed` with the reservation id.
-- Inspect inventory service health at `https://<host>/api/inventory/devices/{id}`.
-- Check that `INTERNAL_API_TOKEN` is set consistently across services (a mismatch here is the most common cause).
-
-Recover: create a new reservation for the same devices and window. Keep the `FAILED` row for audit or cancel it to hide it.
-
-A second cause (issue #898): a `PENDING` reservation whose whole window had already elapsed when the expiration sweep reached it (the sweep was down, or the window was very short) is moved to `FAILED` without any inventory or fork call, and the reservations log carries `action=reservation_window_elapsed`. Nothing was provisioned; book a new window.
+Recover: fix the cause and create a new reservation. A `FAILED` reservation stays `FAILED`: cancelling it changes nothing.
 
 ### `503 Failed to reserve devices in inventory after retries`
 
-Same root cause as `FAILED` above, surfaced at the API layer instead of landing a `FAILED` row. The create call raised after retries exhausted; the row was persisted as `FAILED` before the raise. Same fix.
+What the create call answers in the first case above (`reservation_provision_failed`): the reservation was stored as `FAILED` first, so it is also in the list. Same fix.
 
 ### `409 Time conflict: devices X already reserved`
 
@@ -501,11 +503,11 @@ Exclusive device is already held by another reservation during the window you re
 - Cancel the conflicting reservation if you own it.
 - Pick a different device.
 
-`PENDING_PROVISION` reservations also count as conflicts (this is the B2 race-close), so if someone else is mid-creating on the same device, you'll get 409 until their provisioning finishes or fails.
+`PENDING`, `PENDING_PROVISION`, and `ACTIVE` reservations all count as conflicts, so a booking that has not started yet blocks its window, and so does one whose provisioning is still running.
 
 ### `409 Reservation changed status during the update (...); nothing was changed`
 
-A PATCH to a reservation lost a race: while it was checking devices, the reservation was cancelled, released, completed by the sweep, or started its activation. The edit was discarded whole (no device change, no event, no inventory write). Reload the reservation and edit again if it is still `ACTIVE` or `PENDING` (issue #994).
+A PATCH to a reservation lost a race: while it was checking devices, the reservation was cancelled, released, completed by the sweep, or started its activation. The edit was discarded whole (no device change, no event, no inventory write). Reload the reservation and edit again if it is still `ACTIVE` or `PENDING` (issue #994). `409 Reservation was changed by another edit during the update; nothing was changed` is the same for two edits at once.
 
 ### `503 Could not verify device visibility; reservations were not returned`
 
@@ -513,7 +515,7 @@ The reservations calendar, for a non-admin, could not get the caller's visible d
 
 ### `422 The following devices are not available`
 
-A device's status is not compatible with the reservation:
+A device's status is not compatible with a booking that starts now (within `RESERVATION_START_GRACE_SECONDS`, 300 by default); a booking for later is judged by its window only. An edit that adds an exclusive device to an `ACTIVE` reservation answers the same text with 400 when the device is not `AVAILABLE`; it does not judge the status of a non-exclusive one.
 
 - **Exclusive devices** must be `AVAILABLE`. If one shows `RESERVED`, it's held by another reservation. If it shows `OFFLINE` or `MAINTENANCE`, an admin marked it so.
 - **Non-exclusive devices** can be `AVAILABLE` or `RESERVED`, but not `OFFLINE` or `MAINTENANCE`.
@@ -522,17 +524,17 @@ Check the device's current status in inventory. If `OFFLINE` or `MAINTENANCE` an
 
 ### `422 All devices must share the same topology type`
 
-You mixed `PHYSICAL` and `CLOUD` devices in one reservation. Split into two reservations, one per topology type. The `CLOUD` instance devices a reservation with dynamic instances already holds do not count on an edit (issue #1030), so keeping them in the device list next to physical devices is fine.
+You mixed `PHYSICAL` and `CLOUD` devices in one reservation (an edit that would mix them answers 400 with the same text). Split into two reservations, one per topology type. The `CLOUD` instance devices a reservation with dynamic instances already holds do not count on an edit (issue #1030), so keeping them in the device list next to physical devices is fine.
 
 ### `422 Template <id> not found in inventory` for a dynamic template you can see as admin
 
 The web app words it `Reservation refused: 1 template was not found. It was deleted, or you cannot see it.`, with the template's name where it has one.
 
-A non-admin sees and books a dynamic template only when its hypervisor names a device group one of their user groups has a permission on (issue #1053); otherwise the template is hidden and the booking answers exactly like an unknown id. Open the hypervisor under **Admin > Hypervisors** and set **Bookable by device group**. Hypervisors registered before this setting existed are admin-only until an admin sets it.
+A non-admin sees and books a dynamic template only when its hypervisor names a device group one of their user groups has a permission on (issue #1053); otherwise the template is hidden and the booking answers exactly like an unknown id. Open the hypervisor under **Administration**, then **Hypervisors**, and set **Bookable by device group**. Hypervisors registered before this setting existed are admin-only until an admin sets it.
 
 ### `422 Hypervisor '<name>' is disabled; ...`
 
-The dynamic template's hypervisor has **Enabled** unticked (issue #1033). Re-enable it under **Admin > Hypervisors**, or book a template on another hypervisor. A booking taken before the hypervisor was disabled stays `PENDING_PROVISION` and fails at the provision timeout; execution logs `dynamic_instance_hypervisor_disabled` for it and creates nothing.
+The dynamic template's hypervisor has **Enabled** unticked (issue #1033). Re-enable it under **Administration**, then **Hypervisors**, or book a template on another hypervisor. A booking taken before the hypervisor was disabled stays `PENDING_PROVISION` and fails at the provision timeout; execution logs `dynamic_instance_hypervisor_disabled` for it and creates nothing.
 
 ### Wiring tab says `Wiring was not set up.`
 
@@ -547,8 +549,9 @@ While the notice shows, **Edit topology** is disabled: the editor cannot load a 
 
 A `PENDING` reservation activates automatically when its start time passes. If it's past start time and still `PENDING`:
 
-- The expiration task runs every 60 seconds; allow up to a minute of drift.
-- If it's been much longer, the expiration task may have died. Check reservations service logs for the expiration loop; restart the service to recover.
+- The expiration task runs every `EXPIRATION_INTERVAL_SECONDS` (60 by default, 5 under `make up`); allow that much drift.
+- If the reservations log has a `Scheduled activation deferred for <id>: inventory flip failed; retry next tick` warning (action `scheduled_activation_deferred`), inventory did not take the reservation of the devices. The reservation goes back to `PENDING` and every later run of the task tries again until its window ends, when it becomes `FAILED`. Check inventory and `INTERNAL_API_TOKEN`; no restart is needed.
+- If neither explains it, look for `Expiration cycle failed (<class>)` errors, which name what stops each run. The loop goes on after one. If the log, read from the service's start, has no `Expiration loop started` line, restart the service.
 
 ## Topology editor
 
@@ -641,7 +644,7 @@ The commit does not know how the configuration push for those devices ended: eac
 
 ### AI button is disabled in the topology editor
 
-By design: when `AI_API_KEY` is blank, `GET /api/ai/status` returns `{"enabled": false}` and the frontend shows the **Use AI** button disabled, with the reason on hover. To re-enable the feature, set the key in `.env` and run `make up` (`make prod` on a production host), which recreates the ai-orchestrator container with the new environment (`make restart` only restarts containers with the environment they were created with, so it does not pick up a `.env` edit), or set it in the config UI and click **Save and Restart**. You can check the current state by hitting `/api/ai/status` directly; it is unauthenticated.
+By design: when no AI provider is configured (for `anthropic`, neither `AI_API_KEY` nor `AI_BASE_URL` is set; for `openai_compat`, no `AI_BASE_URL`), `GET /api/ai/status` reports `"enabled": false` and the frontend shows the **Use AI** button disabled, with the reason on hover. To re-enable the feature, set the key in `.env` and run `make up` (`make prod` on a production host), which recreates the ai-orchestrator container with the new environment (`make restart` only restarts containers with the environment they were created with, so it does not pick up a `.env` edit), or set it in the config UI and click **Save and Restart**. You can check the current state by hitting `/api/ai/status` directly; it is unauthenticated. `"degraded": true` there means the settings are present but the provider could not be built; `reason` names the exception class and the ai-orchestrator log says why.
 
 ### `400` on `POST /generate` naming an uploaded file
 
@@ -649,10 +652,11 @@ Symptom: the AI generate request answers 400 and no proposal is made. The detail
 file or the archive, and a tgz refusal ends in `nothing was extracted`. Any one refused
 file fails the whole request; no text from the other files is used. The route checks the
 files after the provider and quota gates and before it reads inventory, so a refused
-upload costs inventory nothing. A refusal writes no log line of its own (the 400 shows in
-the access log only); the response body is the record. Defaults first, then each message
+upload costs inventory nothing. A refused PDF or tgz logs one WARNING, `pdf read refused`
+or `tgz read refused`, with an `outcome` and nothing from the file; the other 400s show in the
+access log only, so the response body is the record. Defaults first, then each message
 (`services/ai-orchestrator/app/routes/generate.py` and `app/services/extractor.py`; see
-[AI_GENERATE.md](AI_GENERATE.md#file-uploads) and rules AI-UPLOAD-1 to AI-UPLOAD-28 in
+[AI_GENERATE.md](AI_GENERATE.md#file-uploads) and rules AI-UPLOAD-1 to AI-UPLOAD-29 in
 `docs/specs/ai-features.md`):
 
 | Limit | Default | Setting |
@@ -707,7 +711,7 @@ once) are fixed too, and its 400, 500, and 503 refusals are listed in
 
 ### Driver upload fails with `422`
 
-File type or size issue. Allowed: `.zip` or `.tar.gz`, max 10 MB. Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`), or is past one of the tar ceilings (`Driver package has more than 10000 entries; ...`, `... more than 104857600 bytes uncompressed, headers and padding included; ...`, `... more than 1048576 bytes of pax extended headers and GNU long names in front of one member; ...`, `... more than 4096 bytes of pax global headers; ...`, `Driver package has a pax global header that sets a member size, which is not supported; ...`, or `Driver package has a sparse member, which is not supported; ...`, the last for an archive made with GNU tar `-S`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
+File type or size issue. Allowed: `.zip` or `.tar.gz`, at most `DRIVER_MAX_SIZE_BYTES` (10 MB by default; `File too large: max <n> bytes`, or a 413 `body_too_large` for a file well over it). Check filename and size. A package under that cap is still refused when its `driver_metadata.json` is over 1 MiB (`driver_metadata.json is larger than 1048576 bytes; nothing was stored`) or a `.tar.gz` holds a pax extended header or GNU long name over 1 MiB (`Driver package has a tar header record over 1048576 bytes ...`), or is past one of the tar ceilings (`Driver package has more than 10000 entries; ...`, `... more than 104857600 bytes uncompressed, headers and padding included; ...`, `... more than 1048576 bytes of pax extended headers and GNU long names in front of one member; ...`, `... more than 4096 bytes of pax global headers; ...`, `Driver package has a pax global header that sets a member size, which is not supported; ...`, or `Driver package has a sparse member, which is not supported; ...`, the last for an archive made with GNU tar `-S`); nothing is stored. See [DRIVERS.md](DRIVERS.md).
 
 ### Driver upload fails with `409`
 
@@ -715,7 +719,7 @@ The driver `name` is already taken. Pick a different name; names are unique.
 
 ### Execution run status `TIMEOUT`
 
-The driver method took longer than the configured timeout (`execution_timeout_seconds`, default 30s for non-status methods; `status_check_timeout_seconds` for status). Either optimize the driver or raise the timeout.
+The driver method took longer than the configured timeout: `EXECUTION_TIMEOUT_SECONDS` (30 by default), `STATUS_CHECK_TIMEOUT_SECONDS` (10) for `status`, or `RECIPE_TIMEOUT_SECONDS` (300) for a dynamic recipe's steps. The run's `error` is `Execution timed out after <n>s`. Either optimize the driver or raise the timeout.
 
 ### Execution run status `FAILED` with `driver could not start a thread or process: a limit refused it`
 
@@ -729,9 +733,9 @@ The execution service itself could not start this call's driver process, or the 
 
 `docker compose logs execution` shows `WorkerPoolStartFailed: the container's process limit is <limit> (<file>), below the worker pool's <P> threads ...` or `WorkerPoolStartFailed: the worker pool could not start its <P> threads (RuntimeError): a thread start was refused ...`, and the container exits and starts again over and over (under the development reloader it stays up but serves nothing). The service starts its whole worker pool, `min(32, CPUs + 4)` threads, before it serves (issue #1747), and the container's process limit, `EXECUTION_PIDS_LIMIT`, is too low to hold them next to what the container already runs: below about the pool's size plus 10 it cannot start. Set `EXECUTION_PIDS_LIMIT` in `.env` to the value the message names or more (the default, 1024, fits every pool size), then `docker compose up -d execution`. If `docker inspect --format '{{.HostConfig.PidsLimit}}' <execution container>` already shows more than that and the start is still refused, a limit outside the container refuses it (for example a systemd slice's `TasksMax` on the host), which the service cannot read. A message ending `within 30 seconds (BrokenBarrierError)` means the threads were started but were not all running within 30 seconds, which a heavily loaded host can cause; restart the container once the load drops.
 
-### Execution run status `FAILED` with `Driver class not found`
+### Execution run status `FAILED` with `driver load failed: DriverPackageError`
 
-The driver package validation failed. Confirm `driver.py` exists in the package root and defines `Driver` with a plain top-level `class Driver` statement that provides the required methods for its connection type (the check parses `driver.py`; it does not import it). See [DRIVERS.md](DRIVERS.md), "Package structure".
+The driver package validation failed. Execution's log line `Driver load failed on run <id> (DriverPackageError): Driver validation failed: ...` names what is wrong, for example `driver.py must define a class named Driver`, `Missing driver.py at package root`, or `Driver class is missing required method: <name>`. `DriverDigestMismatchError` means the downloaded package is not the one the device's template names, usually because the driver file was replaced in between, and `DriverDigestInvalidError` that the template names no usable SHA256: start the run again ([DRIVERS.md](DRIVERS.md#debugging-tips) says what to do when it comes back). Any other class means the package could not be downloaded or extracted. Confirm `driver.py` exists in the package root and defines `Driver` with a plain top-level `class Driver` statement that provides the required methods for its connection type (the check parses `driver.py`; it does not import it). See [DRIVERS.md](DRIVERS.md), "Package structure".
 
 ### A reservation owner's run list is missing runs, or answers `503 Could not verify device visibility`
 
@@ -778,6 +782,14 @@ refused, even when the caller owns another reservation that holds the device. Dr
 field or send the right reservation. `503 Could not verify the reservation; nothing was
 scheduled. Retry the request.` means the reservations service could not answer; the
 inventory log line `Reservation check for schedule on device ... failed` says why.
+
+### A scheduled config apply stays `pending` past its time, or ends `skipped` with `could not check in time ...`
+
+Before it sends a scheduled apply, inventory checks that the creator may still configure the device
+and that the reservation is active. While acl, auth, or reservations cannot answer, the job waits
+and is tried again; it is `skipped` once that has lasted `APPLY_JOB_CHECK_RETRY_SECONDS` (600 by
+default). A later apply of the same device waits behind it. See "ACL, auth, or reservations was
+down when a scheduled config apply came due" in [OPERATIONS.md](OPERATIONS.md#disaster-scenarios).
 
 ### A manual port action answers `409 port_protected`, `422 This device has a protected port ...`, or `503 Could not read the device's protected ports from cabling`
 
@@ -906,7 +918,8 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   background retry tick picks it up, or press **Retry failed** while the reservation is
   `ACTIVE`. Each failed load counts one attempt, so a lasting outage stops the auto
   retries at `WIRING_RETRY_MAX_ATTEMPTS`; a manual retry still works after that.
-- `recorded hop unresolvable: driver load failed: DriverPackageError`: the package is
+- `recorded hop unresolvable: driver load failed: <ClassName>` (`DriverPackageError` when the
+  package fails validation, else the class of the error that stopped its extraction): the package is
   broken (a corrupt archive, an archive past the extraction ceilings of 10,000 entries,
   100 MiB uncompressed, or the tar header ceilings in [DRIVERS.md](DRIVERS.md), a missing or unparseable `driver.py`, a missing required
   method). The load parses `driver.py` and never imports it, so a `driver.py` whose
@@ -1116,7 +1129,7 @@ record instead of being retired, and the event is acknowledged. The log line car
   package that merely could not be DOWNLOADED (inventory or package storage briefly
   unreachable on a replica with no cached copy) is not logged here: teardown NAKs the
   terminal event so it is redelivered and the destroy runs then (issue #1029).
-- `recipe_config_missing`: the template, hypervisor, or secret is gone. The template read means gone only on a 404 (any other non-200 NAKs, issue #1203). The hypervisor and secret reads still mean gone on any non-200 below 500 except a 401 or 403: since issue #1216 a token refusal during an `INTERNAL_API_TOKEN` rotation NAKs the terminal event with the row unchanged, and the redelivery destroys the instance once the read is answered. On a version before issue #1216 a 401 or 403 on the hypervisor or secret read also landed here, so look the template's hypervisor and its secret up before you trust the reason on an older row.
+- `recipe_config_missing`: the template, hypervisor, or secret is gone. The template read means gone only on a 404 (any other non-200 NAKs, issue #1203). The hypervisor and secret reads still mean gone on any non-200 below 500 except a 401 or 403: since issue #1216 a token refusal during an `INTERNAL_API_TOKEN` rotation NAKs the terminal event with the row unchanged, and the redelivery destroys the instance once the read is answered. A 200 whose body execution cannot read NAKs the event as well (issue #2032). On a version before issue #1216 a 401 or 403 on the hypervisor or secret read also landed here, so look the template's hypervisor and its secret up before you trust the reason on an older row.
 
 Find the affected rows and log lines:
 
@@ -1267,7 +1280,7 @@ The execution service consumes `herd.reservations.*` events from NATS JetStream.
 - A poison message (invalid JSON, or JSON that is not an object) lands on the DLQ subject `herd.reservations.dlq.execution`; inspect with the `nats` CLI (see [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq)).
 - A failure no retry can change (for example a dynamic recipe whose template, hypervisor, or secret is missing, or whose package fails the load's checks) goes to the same DLQ on its first delivery, logged as `nats_dlq_permanent`.
 - A transient handler failure gets NAK'd with an explicit delay from the `NATS_NAK_BACKOFF_SECONDS` schedule (issue #895; `1,5,15,60,120` seconds by default) and retried up to `max_deliver=5`. After that it also goes to DLQ.
-- A log line with `"action": "nats_event_unverified"` means the event was acked WITHOUT running the handler: execution's consumer corroborates `reservation.created`/`.updated`/`.cancelled`/`.completed`/`.failed`/`.wiring_changed` against reservations' own status for the row before acting on it (see ARCHITECTURE.md's Event-driven flows section), and this event's claim did not match. This is the expected, correct outcome for an event whose reservation moved on (or never existed) before the message was processed, not a bug; the log line's `reported_status` names what reservations actually had on file, and its `reason` is `status does not corroborate event` or, for a 404, `reservation not found`. Only those two outcomes ack an event unrun. Any other answer to the check (a 401 or 403 while the services hold different `INTERNAL_API_TOKEN` values during a rotation, a 409, a 422 for a malformed id, a 5xx) or a transport error is transient since issue #1215: the event is NAKed with the backoff delay (`nats_message_nak`, exception `verify reservation event: upstream <status>`) and runs once reservations answers. During a rotation, put the same value in every service within the NAK window (five deliveries, about 81 seconds at the defaults); an event that outlasts it is dead-lettered (`nats_dlq_exhausted`) and can be replayed from the DLQ once every service holds the new value. On a version before issue #1215 a `reason` of `unexpected status 403` (or another non-200 below 500) meant the event was dropped unrun; re-publish a dropped terminal event to run its teardown.
+- A log line with `"action": "nats_event_unverified"` means the event was acked WITHOUT running the handler: execution's consumer corroborates `reservation.created`/`.updated`/`.provision_requested`/`.cancelled`/`.completed`/`.failed`/`.wiring_changed` against reservations' own status for the row before acting on it (see ARCHITECTURE.md's Event-driven flows section), and this event's claim did not match. This is the expected, correct outcome for an event whose reservation moved on (or never existed) before the message was processed, not a bug; the log line's `reported_status` names what reservations actually had on file, and its `reason` is `status does not corroborate event` or, for a 404, `reservation not found`. Only those two outcomes ack an event unrun. Any other answer to the check (a 401 or 403 while the services hold different `INTERNAL_API_TOKEN` values during a rotation, a 409, a 422 for a malformed id, a 5xx, a 200 whose body cannot be read) or a transport error is transient since issue #1215: the event is NAKed with the backoff delay (`nats_message_nak`, exception `verify reservation event: upstream <status>`) and runs once reservations answers. During a rotation, put the same value in every service within the NAK window (five deliveries, about 81 seconds at the defaults); an event that outlasts it is dead-lettered (`nats_dlq_exhausted`) and can be replayed from the DLQ once every service holds the new value. On a version before issue #1215 a `reason` of `unexpected status 403` (or another non-200 below 500) meant the event was dropped unrun; re-publish a dropped terminal event to run its teardown.
 
 ### Notifications container is stuck in a crash loop on a fresh stack
 
@@ -1277,8 +1290,8 @@ Older releases showed `InvalidSchemaNameError: schema "notifications" does not e
 
 The notifications service consumes the same `herd.reservations.*` events on its own durable consumer. If the bell stays at zero:
 
-- Make sure you're logged in as the reservation **owner**; iteration 1 only notifies the owner (co-owners and ACL grantees are deferred).
-- Check `Settings` and confirm the relevant event (`Reservation confirmed`, `updated`, `cancelled`, `completed`, `expiring soon`, `failed`) is still checked and the in-app channel is on.
+- Make sure you're logged in as the reservation **owner**: reservation notifications go to the owner only, not to co-owners or ACL grantees. (`Device health changes` go to admins and to the owners of active reservations that hold the device.)
+- Check **Settings** and confirm the relevant event (`Reservation confirmed`, `Reservation updated`, `Reservation cancelled`, `Reservation completed`, `Reservation expiring soon`, `Reservation failed`, `Wiring not set up`) is still checked and **Show in-app notifications** is on.
 - The notifications consumer has its own DLQ subject at `herd.reservations.dlq.notifications` (independent from execution's DLQ). Poison messages or exhausted retries land there; see [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq).
 - If user-profile is down or misconfigured (missing `INTERNAL_API_TOKEN` match), the consumer fails open and still delivers notifications with defaults; verify user-profile's health endpoint returns 200 if prefs aren't being respected. A failed preferences, admin-list, or contact lookup is never cached, so the next event asks again once the upstream recovers (issue #1075).
 - If the notifications service started while NATS was down, it logged `NATS connect failed (<class>); not running: notifications-consumer, notifications-health-consumer. The start is retried in this process ...` and keeps retrying in the background (1 second, doubling up to 60 seconds; issue #1350): once NATS is up it logs `NATS consumers started (reservations + health)` with no restart, and the events published meanwhile that are still within the stream's max age (`NATS_STREAM_MAX_AGE_SECONDS`, 7 days by default) are processed then (see [OPERATIONS.md](OPERATIONS.md#nats-is-down)). A `NATS consumer setup failed for durable ...` line means the broker answered but a consumer could not be set up; the line lists which consumers are not running, the setup of those is retried the same way, so they start once the cause is fixed, and they process every event published meanwhile that is still within the stream's max age. If no started line follows, the cause persists: the log holds one line per kind of failure, not one per retry, and while the start keeps failing a `NATS consumers still not running <n> seconds after the first failed start: <consumers>. The latest attempt failed (<class>); ...` reminder, five minutes or more apart, so the latest reminder says how long the consumers have been down even after the first lines have rotated out of the log. The NATS client's own `nats: encountered error` traceback is logged for the first connect's tries only (about six), not for the background retries.
@@ -1467,9 +1480,9 @@ Symptom: `make migrate` (or `make migrate-<svc>`) aborts almost immediately with
 in the models and migrations but missing from the running database (the #32
 `device_templates.hypervisor_id` case is the worked example).
 
-Root cause: the dev stacks create each service's tables at startup with SQLAlchemy
-`create_all` (a convenience so `make up` needs no migration step). On a long-lived dev
-volume that predates this fix, `create_all` never wrote an `alembic_version` row, so the
+Root cause: on a fresh volume each service creates its tables at startup with SQLAlchemy
+`create_all`. On a long-lived
+volume from a release before v0.1.0, `create_all` never wrote an `alembic_version` row, so the
 schema is unmanaged. Two consequences: `create_all` cannot ALTER an existing table to add
 a newly merged column, so the column is silently absent and the route 500s; and each
 service's Alembic chain runs from base against objects that already exist, so
@@ -1491,14 +1504,19 @@ make up
 The stack comes back with fresh, stamped schemas. This discards local dev data by design;
 for a stack whose data you need, apply the missing migration by hand instead
 (`docker compose exec <svc> alembic stamp <the revision before the new one>` then
-`alembic upgrade head`, matching the service's own chain). Production runs migrations, not
-`create_all`, so this does not apply to a `make prod` stack.
+`alembic upgrade head`, matching the service's own chain). `make prod` runs the same startup
+code, so a production volume that old shows the same warning: never recreate that one, stamp and
+upgrade it.
 
 ## E2E / testing
 
 ### A stack test target stops with `Test dependencies are not installed (pytest-asyncio is missing): run make install first.`
 
 `make test-contract`, `test-integration`, `test-e2e`, `test-smoke`, and the other stack suites need the test extras that only `make install` (`uv sync --all-extras`) installs; `make seed`'s `uv run` installs the default groups only. Run `make install`, then the target again. Before issue #2116 the same cause showed up as a pytest `INTERNALERROR` ending in `PytestConfigWarning: Unknown config option: asyncio_mode`.
+
+### A stack suite stops with `This tests/<suite> run is not aimed at one stack, so it stopped before any test`
+
+The addresses the run was given (`HERD_BASE_URL`, `NATS_URL_HOST`, `E2E_HOST_BASE_URL`, `SELENIUM_HUB`, locust's `--host`) belong to different stacks, or an extra stack's address was given without its `COMPOSE_PROJECT_NAME`; an address left out counts as the default stack's. The message names each one and the make target that sets them together: run that target, with `STACK=` and `STACK_PORT_BASE=` for an extra stack. There is no switch that turns the check off ([TESTING.md](specs/TESTING.md#running-stack-suites-against-an-extra-stack)).
 
 ### Playwright exits 127 with `libatomic.so.1: cannot open shared object file`
 
@@ -1589,17 +1607,17 @@ boot leaves the node `starting` until the restart. `make nos-reset` reboots the 
 ## Logs and where to look
 
 - **Global tail**: `make logs` (every container of the stack that is running: the dev stack, or the gate stack a `make everything` left serving; `make logs SERVICE=<service>` for one).
-- **Per service shell**: `make shell-<service>` (auth, inventory, reservations, cabling, acl, execution, user-profile, notifications, ai-orchestrator).
+- **Per service shell**: `make shell-<service>` (auth, inventory, reservations, cabling, acl, execution, user-profile, notifications, ai-orchestrator, integration, secrets). Config has none: use `docker compose exec config bash`.
 - **Structured fields to grep for**:
   - `action=reservation_create` / `reservation_provision_failed` (reservations)
-  - `action=nats_poison_message` / `nats_dlq_exhausted` / `nats_message_nak` (execution, notifications); `nats_dlq_permanent` (execution, and notifications after a `notification_refused_by_database` line, issue #1822)
+  - `action=nats_poison_message` / `nats_dlq_exhausted` / `nats_message_nak` (execution, notifications, integration, reservations); `nats_dlq_permanent` (execution, reservations for a `device.activity` event the contract refuses, and notifications after a `notification_refused_by_database` line, issue #1822)
   - `action=notification_delivered` / `notification_opted_out` / `prefs_fetch_failed` (notifications)
   - `action=device_group_create` / `device_group_add_devices` (inventory)
   - `method=POST path=/api/...` / `status_code=5xx` (middleware access log)
 
-All services emit JSON logs; pipe through `jq` for readable output:
+Every backend service but config emits JSON logs. Pipe them through `jq` for readable output, without the container prefix compose adds and skipping any line that is not JSON:
 ```bash
-docker compose logs reservations | jq 'select(.level=="ERROR")'
+docker compose logs reservations --no-log-prefix | jq -R 'fromjson? | select(.level=="ERROR")'
 ```
 
 ## Still stuck?
