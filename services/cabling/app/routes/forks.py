@@ -1058,7 +1058,7 @@ async def prune_fork_devices_internal(
     releases nothing and reports changed false with no version appended (see
     ``prune_fork_devices`` for the one prune that appends a version with no release).
 
-    Acts only under the newest permit, on a fork nothing has written since it was given
+    Acts only under the newest permit, on a fork nothing has changed since it was given
     (TOPO-PRUNE-5); any other answers 412 and changes nothing. The comparison is made
     under the row lock held to the commit.
 

@@ -11,17 +11,24 @@ Every row is committed in a scratch schema of the test's own (issue #2245).
 
 import asyncio
 import uuid
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
-from app.models.fork import ForkConnection, ForkVersion, ReservationFork
+from app.models.fork import (
+    ForkConnection,
+    ForkStatus_ARCHIVED,
+    ForkVersion,
+    ReservationFork,
+)
 from app.routes.forks import PRUNE_PERMIT_VOID
+from app.services.fork_save_service import fork_prune_permit
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tests._fork_prune import prune_fork
@@ -55,6 +62,19 @@ class _Fork:
     def __init__(self, sessions, client):
         self.sessions, self.client = sessions, client
         self.reservation_id = uuid.uuid4()
+        self._started: list[asyncio.Task] = []
+
+    def start(self, call) -> asyncio.Task:
+        task = asyncio.create_task(call)
+        self._started.append(task)
+        return task
+
+    async def end(self):
+        """Ends what a failed test left open: a transaction that still holds the fork's row
+        would keep the scratch schema from being dropped."""
+        for task in self._started:
+            task.cancel()
+        await asyncio.gather(*self._started, return_exceptions=True)
 
     async def store(self):
         async with self.sessions() as db:
@@ -78,6 +98,11 @@ class _Fork:
         resp = await self.client.post(path, headers=HDR)
         assert resp.status_code == 200, resp.text
         return resp.json()["permit"]
+
+    async def permit_as_stored(self) -> str:
+        async with self.sessions() as db:
+            row = (await db.execute(select(ReservationFork))).scalar_one()
+            return await fork_prune_permit(db, row)
 
     async def prune_b(self, permit: str):
         path = f"/internal/forks/{self.reservation_id}/prune-devices"
@@ -106,8 +131,11 @@ async def fork(monkeypatch):
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
                 made = _Fork(sessions, client)
-                await made.store()
-                yield made
+                try:
+                    await made.store()
+                    yield made
+                finally:
+                    await made.end()
         finally:
             app.dependency_overrides.pop(get_db, None)
             await engine.dispose()
@@ -142,9 +170,9 @@ async def test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is
 
     # The newer permit's transaction holds the fork's row and has not committed.
     with patch.object(AsyncSession, "commit", new=commit_when_told):
-        newer = asyncio.create_task(fork.permit())
+        newer = fork.start(fork.permit())
         await asyncio.wait_for(holding.wait(), LIMIT)
-        late = asyncio.create_task(fork.prune_b(old))
+        late = fork.start(fork.prune_b(old))
         await _until_one_waits_for_a_lock(fork, late)
         commit.set()
         permit, answer = await asyncio.wait_for(asyncio.gather(newer, late), LIMIT)
@@ -160,7 +188,7 @@ async def test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out
     permits = [await fork.permit() for _ in range(3)]
     async with fork.sessions() as holder:
         await holder.execute(select(ReservationFork).with_for_update())
-        prunes = [asyncio.create_task(fork.prune_b(p)) for p in permits]
+        prunes = [fork.start(fork.prune_b(p)) for p in permits]
         await _until_one_waits_for_a_lock(fork, prunes[-1])
         await holder.rollback()
         answers = await asyncio.wait_for(asyncio.gather(*prunes), LIMIT)
@@ -169,8 +197,12 @@ async def test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out
 
 async def test_a_permit_is_good_on_another_connection_until_the_draft_is_stored(fork):
     permit = await fork.permit()
-    moved = {**CANVAS, "viewport": {"x": 1, "y": 1, "zoom": 1}}
     path = f"/internal/forks/{fork.reservation_id}/canvas"
+    # Stored exactly as it was, the draft changes nothing, and the permit stands.
+    same = await fork.client.put(path, json={"canvas_data": CANVAS}, headers=HDR)
+    assert same.status_code == 200, same.text
+    assert await fork.permit_as_stored() == permit
+    moved = {**CANVAS, "viewport": {"x": 1, "y": 1, "zoom": 1}}
     put = await fork.client.put(path, json={"canvas_data": moved}, headers=HDR)
     assert put.status_code == 200, put.text
     assert (await fork.prune_b(permit)).status_code == 412
@@ -179,3 +211,52 @@ async def test_a_permit_is_good_on_another_connection_until_the_draft_is_stored(
     assert (pruned.status_code, pruned.json()["changed"]) == (200, True)
     canvas, wires, versions = await fork.stored()
     assert ([n["id"] for n in canvas["nodes"]], wires, versions) == (["nA"], [], [1, 2])
+
+
+async def test_a_draft_that_began_at_a_void_permits_time_does_not_make_it_good_again(fork):
+    """Its transaction began at the microsecond the first permit names, and it is stored
+    after a newer permit voided that one."""
+    async with fork.sessions() as draft:
+        began = await draft.scalar(select(func.now()))
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return began
+
+        async with fork.sessions() as db:
+            await db.execute(
+                update(ReservationFork).values(updated_at=began - timedelta(seconds=1))
+            )
+            await db.commit()
+        with patch("app.services.fork_save_service.datetime", new=Clock):
+            void = await fork.permit()
+        assert void.startswith(began.isoformat())
+        newer = await fork.permit()
+        row = (await draft.execute(select(ReservationFork).with_for_update())).scalar_one()
+        row.canvas_data = {**CANVAS, "viewport": {"x": 1, "y": 1, "zoom": 1}}
+        await draft.commit()
+    before = await fork.stored()
+    for permit in (void, newer):
+        assert (await fork.prune_b(permit)).status_code == 412
+    assert await fork.stored() == before
+
+
+@pytest.mark.parametrize("held", ["archived", "ahead"])
+async def test_a_permit_waits_for_a_writer_and_reads_what_it_committed(fork, held):
+    """A permit asked for while another transaction holds the fork's row: of one that
+    archives the fork, no permit is given; past a stored time ahead of this host's clock,
+    the permit still moves forward."""
+    ahead = datetime.now(timezone.utc) + timedelta(days=1)
+    values = {"status": ForkStatus_ARCHIVED} if held == "archived" else {"updated_at": ahead}
+    path = f"/internal/forks/{fork.reservation_id}/prune-permit"
+    async with fork.sessions() as holder:
+        await holder.execute(update(ReservationFork).values(**values))
+        asked = fork.start(fork.client.post(path, headers=HDR))
+        await _until_one_waits_for_a_lock(fork, asked)
+        await holder.commit()
+        answer = await asyncio.wait_for(asked, LIMIT)
+    if held == "archived":
+        assert answer.status_code == 409, answer.text
+        return
+    assert datetime.fromisoformat(answer.json()["permit"].split("/")[0]) > ahead

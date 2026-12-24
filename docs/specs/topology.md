@@ -1367,18 +1367,21 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`, `ForkPruneResult`) \
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
 - **TOPO-PRUNE-5.** A prune names a permit and is carried out only when that permit is the
-  newest given for the fork and nothing has written the fork since it was given; any other
+  newest given for the fork and nothing has changed the fork since it was given; any other
   answers 412 and changes nothing (issue #2379). `POST .../prune-permit` gives one, which
   voids every earlier one; it changes nothing of the fork but its row's `updated_at`,
   which it moves forward, also past a stored time that is ahead of the clock. The permit
-  is that time and the latest version number, so a stored draft, a restore, a save, and a
-  prune that released something void it too. Both routes hold the fork's row lock from the
+  is that time and the latest version number. Every write that changes the fork's row moves
+  that time forward too, also one that began before the permit was given, so a void permit
+  never becomes good again. A stored draft, a restore, a save, and a prune therefore void
+  the permit when they change the row or append a version; a draft stored exactly as it
+  was does neither, and the permit stands. Both routes hold the fork's row lock from the
   read to the commit, so a prune that waited for the row, after its caller gave up for
   example, is judged by the permit as it stands when it gets the row. No permit is given
   for a fork that does not exist (404) or is archived (409). A prune that names none is
   422. Which devices a prune may name is reservations' to judge (RES-FORK-26). \
-  Enforced in: `services/cabling/app/routes/forks.py` (`issue_fork_prune_permit_internal`, `prune_fork_devices_internal`, `PRUNE_PERMIT_VOID`); `services/cabling/app/services/fork_save_service.py` (`issue_fork_prune_permit`, `fork_prune_permit`) \
-  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_whose_permit_is_void_changes_nothing`, `test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice`, `test_a_prune_that_names_no_permit_is_refused`, `test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one`); `services/cabling/tests/test_fork_prune_permit_live_pg.py` (`test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is_refused`, `test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out`, `test_a_permit_is_good_on_another_connection_until_the_draft_is_stored`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
+  Enforced in: `services/cabling/app/routes/forks.py` (`issue_fork_prune_permit_internal`, `prune_fork_devices_internal`, `PRUNE_PERMIT_VOID`); `services/cabling/app/services/fork_save_service.py` (`issue_fork_prune_permit`, `fork_prune_permit`); `services/cabling/app/models/fork.py` (`ReservationFork`) \
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_whose_permit_is_void_changes_nothing`, `test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice`, `test_a_permit_stands_when_another_fork_is_written`, `test_a_prune_that_names_no_permit_is_refused`, `test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one`); `services/cabling/tests/test_fork_prune_permit_live_pg.py` (`test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is_refused`, `test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out`, `test_a_permit_is_good_on_another_connection_until_the_draft_is_stored`, `test_a_draft_that_began_at_a_void_permits_time_does_not_make_it_good_again`, `test_a_permit_waits_for_a_writer_and_reads_what_it_committed`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
   (forks created at the same instant by fork id ascending, issue #1589), with each
   fork's latest version number (0 when none) and `latest_saved_at`, the latest

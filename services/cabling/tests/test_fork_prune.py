@@ -493,6 +493,18 @@ async def test_a_prune_whose_permit_is_void_changes_nothing(client, after):
 
 
 @pytest.mark.asyncio
+async def test_a_permit_stands_when_another_fork_is_written(client):
+    dut, other = str(uuid.uuid4()), str(uuid.uuid4())
+    canvas = _canvas({"nD": dut, "nO": other}, [("e1", "nD", "nO")])
+    rid = await _mk_fork(canvas, [_row(dut, "eth0", other, "p1", "e1")])
+    strangers = await _mk_fork(canvas, [])
+    permit = await _permit(client, rid)
+    await _a_new_version(client, strangers, canvas)
+    await _permit(client, strangers)
+    assert (await _prune_under(client, rid, dut, permit)).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice(client):
     """Also when the row's stored time is ahead of this host's clock."""
     dut, other = str(uuid.uuid4()), str(uuid.uuid4())

@@ -1852,8 +1852,8 @@ def _link_paths_after_prune(
 
 async def fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
     """The permit that lets a prune act on the fork as it stands (TOPO-PRUNE-5): the
-    fork row's `updated_at` and its latest version number. A draft write moves the
-    first, a save or a prune that appends a version moves the second."""
+    fork row's `updated_at` and its latest version number. A write that changes the
+    draft moves the first, a save or a prune that appends a version moves the second."""
     latest = (
         await db.execute(
             select(func.max(ForkVersion.version_number)).where(ForkVersion.fork_id == fork.id)
@@ -1873,7 +1873,8 @@ async def issue_fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> st
     which voids the permit of any prune still on its way.
 
     The caller holds the fork's row lock. `updated_at` only ever moves forward here,
-    also when this host's clock is behind the stored value, so no two permits are equal.
+    also when this host's clock is behind the stored value, and in every other write of the
+    row (`ReservationFork`), so no two permits are equal and a void one stays void.
     """
     fork.updated_at = max(
         datetime.now(timezone.utc), to_utc_instant(fork.updated_at) + timedelta(microseconds=1)
