@@ -8,6 +8,8 @@ from herd_common.device_config import (
     ALLOWED_CONFIG_KEYS,
     CONFIG_SCHEMAS,
     ConfigValidationError,
+    judge_on_a_worker,
+    registry_schema_for,
     validate_device_config,
 )
 
@@ -15,5 +17,7 @@ __all__ = [
     "ALLOWED_CONFIG_KEYS",
     "CONFIG_SCHEMAS",
     "ConfigValidationError",
+    "judge_on_a_worker",
+    "registry_schema_for",
     "validate_device_config",
 ]

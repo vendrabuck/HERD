@@ -71,7 +71,7 @@
       <div class="gcard" style="cursor:default;">
         <span class="ix shared"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg></span>
         <h3>No <b>AI Assistant</b> tab</h3>
-        <p>AI is off on this deployment, or configured but not working. Ask your admin.</p>
+        <p>On a reservation you own, AI is off on this deployment, or its settings are ones HERD cannot start the model with. Ask your admin.</p>
       </div>
     </div>
     <div class="callout calm">
@@ -90,24 +90,24 @@
             <div class="hd-modal wide">
               <div class="mhead"><h2>Reservation</h2><span class="x">&times;</span></div>
               <div class="mbody">
-                <div class="hd-mtabs">
-                  <span class="hd-mtab">Details</span>
-                  <span class="hd-mtab">Inventory</span>
-                  <span class="hd-mtab">Routes</span>
-                  <span class="hd-mtab">Wiring</span>
-                  <span class="hd-mtab">Schedule</span>
-                  <span class="hd-mtab active" data-anno="1" data-anno-pin="t" data-anno-arrow>AI Assistant</span>
+                <div class="hd-mtabs" style="flex-wrap:wrap;align-items:center;margin:0 0 16px;padding:0 0 8px;">
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Details</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Inventory</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Routes</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Wiring</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Schedule</span>
+                  <span class="hd-mtab active" style="border-bottom:0;border-radius:4px;padding:6px 11px;background:var(--gray-900);color:#fff;" data-anno="1" data-anno-pin="t" data-anno-arrow>AI Assistant</span>
                 </div>
                 <div class="hd-chat">
-                  <div class="hd-msg user"><span class="av">you</span><div class="hd-bub">What devices are reserved here, and how are they connected?</div></div>
-                  <div class="hd-msg ai"><span class="av"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M9 14h.01M15 14h.01"/></svg></span>
+                  <div class="hd-msg user"><div class="hd-bub" style="background:var(--gray-900);border-radius:8px;">What devices are reserved here, and how are they connected?</div></div>
+                  <div class="hd-msg ai" style="max-width:80%;">
                     <div style="min-width:0;">
-                      <div class="hd-bub" data-anno="2" data-anno-pin="l" data-anno-arrow>This reservation holds 3 devices: <span class="mono">fw-edge-01</span>, <span class="mono">spine-sw-01</span>, and <span class="mono">client-07</span>. <span class="mono">fw-edge-01</span> reaches <span class="mono">client-07</span> over an L2 path through <span class="mono">spine-sw-01</span> (3 hops, counting both ends). All ports on the path are cabled.</div>
-                      <div class="hd-toolpanel" data-anno="3" data-anno-pin="l" data-anno-arrow>
-                        <div class="tph"><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>Tool calls (3) <span style="background:var(--gray-200);color:var(--gray-700);padding:1px 6px;border-radius:4px;margin-left:8px;font-weight:400;">2 iterations</span></div>
-                        <div class="hd-toolrow"><svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg><span class="tn">get_device_ports</span><span class="ta">device_id=fw-edge-01</span><span class="td">61&thinsp;ms</span></div>
-                        <div class="hd-toolrow"><svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg><span class="tn">get_device_ports</span><span class="ta">device_id=spine-sw-01</span><span class="td">58&thinsp;ms</span></div>
-                        <div class="hd-toolrow"><svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg><span class="tn">find_path</span><span class="ta">fw-edge-01 to client-07</span><span class="td">112&thinsp;ms</span></div>
+                      <div class="hd-bub" style="border-radius:8px;" data-anno="2" data-anno-pin="l" data-anno-arrow>This reservation holds 3 devices: <span class="mono">fw-edge-01</span>, <span class="mono">spine-sw-01</span>, and <span class="mono">client-07</span>. <span class="mono">fw-edge-01</span> reaches <span class="mono">client-07</span> over an L2 path through <span class="mono">spine-sw-01</span> (3 hops, counting both ends). All ports on the path are cabled.</div>
+                      <div class="hd-toolpanel" style="border:0;border-radius:0;background:none;overflow:visible;" data-anno="3" data-anno-pin="l" data-anno-arrow>
+                        <div class="tph" style="background:none;font-weight:400;padding:0 4px;"><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>Tool calls (3) <span style="background:var(--gray-200);color:var(--gray-700);padding:1px 6px;border-radius:4px;margin-left:8px;font-weight:400;">3 iterations</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">get_device_ports</span><span class="td">61ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6...</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">get_device_ports</span><span class="td">58ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=b81d04f7-52c6-4f1a-8e3b-60a9d...</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">find_path</span><span class="td">112ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">source_device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6..., target_device_id=9c47e2a0-...</span></div>
                       </div>
                     </div>
                   </div>
@@ -130,7 +130,7 @@
     <ol class="legend">
       <li><b>The tab.</b> Only here when AI is configured, and only on a reservation you own: the assistant answers no one else, so anyone else's reservation, an admin's view included, shows no <b>AI Assistant</b> tab.</li>
       <li><b>The answer.</b> Grounded in live data; device names, real config, actual paths; not a guess. If it can't find something, it says so rather than inventing it.</li>
-      <li><b>The tool-call panel.</b> Collapsible. Shows exactly which tools the assistant called, how many rounds it took (iterations), and each call's arguments and time in milliseconds.</li>
+      <li><b>The tool-call panel.</b> Collapsible. Shows which tools the assistant called, how many rounds it took (iterations, the one that wrote the answer included), and each call's time in milliseconds and arguments, long ones cut short. A call that failed shows its error in red. Devices appear here by their ids; the answer calls them by name.</li>
       <li><b>The input.</b> Type, then <kbd>Enter</kbd> to send or click <b>Send</b>. Under the box: the conversation id (or "New conversation will start on send."), a character counter, and <b>Start new conversation</b>.</li>
     </ol>
     <p>Everything in the tab is scoped to this one reservation, and the tool-call panel shows you <em>how</em> the assistant reached its answer.</p>
@@ -149,7 +149,7 @@
 
     <h2 class="sec" id="read">How it actually answers</h2>
     <p class="sectitle">Reading the answer</p>
-    <p>Behind the scenes the assistant is handed a thin <strong>seed</strong> when the conversation opens; the reservation's basics and a one-line summary of each device. If your question fits in that, it answers immediately with <b>zero tool calls</b>. If it needs more (a device's real config, the cable path, the last run's result), it calls one or more <strong>read-only tools</strong>, then answers. The tool-call panel under each answer is your receipt.</p>
+    <p>Behind the scenes the assistant is handed a thin <strong>seed</strong> when the conversation opens; the reservation's basics, its topology's name, and a one-line summary of each device. If your question fits in that, it answers immediately with <b>zero tool calls</b>. If it needs more (a device's real config, the cable path, the last run's result), it calls one or more <strong>read-only tools</strong>, then answers. The tool-call panel under each answer is your receipt.</p>
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg></span>
       <div><span class="ttl">The panel is how you trust it</span><p>If an answer looks surprising, expand the tool panel. The named lookups and their arguments tell you whether the assistant actually checked the thing it's claiming; or whether it's reasoning from the seed alone.</p></div>
@@ -157,7 +157,7 @@
 
     <h2 class="sec" id="sees">Its reach is your reach</h2>
     <p class="sectitle">What the assistant can see</p>
-    <p>Every lookup the assistant makes runs <strong>as you</strong>; same login, same device-group visibility, same ownership rules. It can't see a device you can't see, or peek into someone else's reservation. There are nine read-only tools:</p>
+    <p>Every lookup the assistant makes runs <strong>as you</strong>; same login, same device-group visibility, same ownership rules. It can't see a device you can't see, or peek into someone else's reservation, and it looks up only the devices of this reservation: ask about any other device and the lookup is refused. There are nine read-only tools:</p>
 
     <div class="hd-card" style="margin:18px 0;">
       <table class="hd-table">
@@ -168,8 +168,8 @@
           <tr><td class="name">Current config</td><td>The config version the last successful apply pushed to the device, and its contents, with who wrote it and when. When no version has been applied yet, the assistant is told so and how many versions are saved, never shown a draft as the running config.</td></tr>
           <tr><td class="name">Config schema</td><td>Which config keys are valid for that device's type.</td></tr>
           <tr><td class="name">Config history</td><td>Recent config versions (metadata only, newest first) and which of them the last successful apply pushed.</td></tr>
-          <tr><td class="name">Find path</td><td>Whether two devices in this reservation can reach each other, and over how many hops.</td></tr>
-          <tr><td class="name">Recent executions</td><td>The last driver runs for <em>this</em> reservation; the reservation is pinned server-side, so it can't be redirected at another one.</td></tr>
+          <tr><td class="name">Find path</td><td>Whether two devices in this reservation can reach each other, over how many hops, and through which devices. A device on the way that you may not see is called "a device you cannot see".</td></tr>
+          <tr><td class="name">Recent executions</td><td>The last driver runs for <em>this</em> reservation; the reservation is pinned server-side, so it can't be redirected at another one. A run somebody else started is said to be another user's or an administrator's, without a name.</td></tr>
           <tr><td class="name">Search docs</td><td>Ranked hits from the HERD user manual (and any documentation your admin has added), by keyword.</td></tr>
           <tr><td class="name">Read doc</td><td>The text of one manual page or corpus file found by Search docs, one window at a time so a long page can be paged through.</td></tr>
         </tbody>
@@ -235,7 +235,7 @@
       <li><b>Captured commands.</b> The commands the driver simulated, with its responses, each marked <i>simulated</i>. Drivers that don't declare dry-run support can't be driven this way at all.</li>
       <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds; then it schedules a real apply of the same config version, due in about ten seconds.</li>
     </ol>
-    <p><b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way.</p>
+    <p><b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way. If HERD schedules the dry run but cannot read back its id, no review opens; the job is under <b>Scheduled applies</b> on the device's page.</p>
     <div class="callout warn">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3z"/><path d="M12 9v4M12 17h.01"/></svg></span>
       <div><span class="ttl">No write tools? Then it's looking only</span><p>If your deployment hasn't enabled write tools, the assistant simply won't offer to change anything; it'll tell you what it would do and leave the doing to you. There is no way for it to apply a change without the confirm step.</p></div>
@@ -245,7 +245,7 @@
     <p class="sectitle">Privacy &amp; limits</p>
     <ul class="list">
       <li><b>What is kept, and for how long.</b> So follow-ups work, HERD stores each conversation: your questions, the assistant's answers, the tools it called and what they returned (credentials masked as described below), and the reservation and device summary it started from. A long conversation drops its oldest exchanges once it grows past its size limit. A sweep that runs every hour deletes a conversation once it has been idle longer than the expiry window (24 hours by default). One exception: if your admin has turned on purpose classification and left transcripts included (the default once it is on), a conversation is kept while its reservation is still live, and after the reservation ends until the end-of-reservation classifier has produced its suggestion (or has given up after its retries); if HERD cannot tell, it keeps the conversation. That classifier sends the most recent part of your questions and the assistant's answers (whole messages, newest kept first, up to 12,000 characters, though the newest message is always sent whole even when it is longer; your first question carries the reservation and device summary; never the tool results) to the same AI provider. Its suggestion includes an explanation of up to 500 characters that the model writes from what it was sent, and that explanation is kept on the reservation after the conversation is deleted: no sweep removes it. You see it as the hover text on the reservation's AI suggested line, and admins see it on the <a href="admin-purpose-review.html">Purpose Review</a> page while it waits for review. Separately, HERD's log lines about an answer hold counts such as the number of tool calls, and at most the names of the tools called and of any error, not your questions or its answers; the daily usage total kept when your admin sets an AI quota holds token counts only.</li>
-      <li><b>Password fields never reach the model.</b> Password-typed fields are stripped server-side before any device detail is handed to the assistant. Stored configurations and run output are also masked for common credential names (password, secret, community, token) before they are handed over, but that mask is a keyword heuristic and cannot catch every secret, so keep credentials in password-typed fields.</li>
+      <li><b>Password fields never reach the model.</b> Password-typed fields are stripped server-side before any device detail is handed to the assistant. When HERD cannot tell from the device's template which of its fields are passwords, it leaves out every field value of that device. Stored configurations and run output are also masked for common credential names (password, secret, community, token) before they are handed over, but that mask is a keyword heuristic and cannot catch every secret, so keep credentials in password-typed fields.</li>
       <li><b>It can't be tricked into other reservations.</b> The reservation is fixed when the chat opens; the executions tool won't accept a different one.</li>
       <li><b>There are guardrails on length.</b> Very long answers get trimmed, the assistant caps how many rounds of lookups one question can trigger (then it answers with what it has), and a question still working at the deadline ends with a timeout message rather than spinning forever.</li>
     </ul>
@@ -256,10 +256,12 @@
         <ul class="list">
           <li><b>No AI Assistant tab at all:</b> AI isn't configured on this deployment (same switch as the <a href="user-ai.html#have">Use AI</a> button); ask your admin.</li>
           <li><b>&ldquo;Reservation not found&rdquo;:</b> the reservation service did not answer the reservation as yours. The assistant answers only on reservations you own, and the tab shows only on those.</li>
-          <li><b>&ldquo;Not configured&rdquo; / it refuses:</b> the AI provider isn't set up. Admin task, not yours.</li>
+          <li><b>&ldquo;AI feature is not configured&rdquo;:</b> usually the AI provider isn't set up, an admin task, not yours. The first question of a conversation also gets this message when HERD could not read the reservation or its devices just then, so ask once more before you report it.</li>
+          <li><b>&ldquo;AI provider is unreachable&rdquo;:</b> HERD could not reach the model it is set up to use. Try again later, and tell your admin if it stays.</li>
+          <li><b>&ldquo;Daily AI limit reached&rdquo;:</b> your admin has set a daily AI quota and you have used yours up. It starts again at midnight UTC.</li>
           <li><b>It timed out:</b> a heavy question that fanned out into many lookups can hit the deadline. Ask something narrower, or break it into two questions. If no write had happened yet (the default read-only tools never write), the turn is an error ("Assistant did not respond within 90s" by default) and nothing from it is saved, even when lookups had run. If a proposed config change or a scheduled dry run had already landed, the turn is kept instead (next item).</li>
           <li><b>It answered with a fixed sentence instead of a summary:</b> the assistant ran tools and then could not write its reply. If the model returned no text after running any tool, you get "I ran the steps above but did not produce a summary. Check the tool results for what was done, or ask me again." If a write had landed and the assistant then timed out, the provider failed, or another error stopped it, you get "The steps above ran, but the assistant could not finish this reply. Review the results before continuing." In both cases the turn is kept, the tool panel shows what ran, and a config version the assistant proposed is kept too. Read the panel before asking again.</li>
-          <li><b>It says it can't see a device:</b> that device isn't in your visibility. Same permissions fix as <a href="quickstart.html#empty">first boot</a>; the assistant is bounded by your access on purpose.</li>
+          <li><b>It says it can't look up a device:</b> either the device isn't part of this reservation, and the assistant looks up no other, or it isn't in your visibility. For the second, same permissions fix as <a href="quickstart.html#empty">first boot</a>; the assistant is bounded by your access on purpose.</li>
         </ul>
       </div>
     </div>
