@@ -28,16 +28,18 @@ make test-load
 ```
 
 `make test-load` fails on a request error, and also (issue #1305) when a row of
-`p95_budgets.json` has a p95 over its budget or recorded no requests; a row with no
-budget passes with a `p95 no budget` line that says how many runs it still needs. It writes locust's `--csv` files
-(`load_stats.csv` and the rest) and the verdict `load_p95_budgets.txt` to
+`p95_budgets.json` recorded no requests, or recorded at least 21 with a p95 over its
+budget. One with 5 to 20 requests fails on a median over its budget; any other with 1 to
+20 is not judged and passes with a `p95 not judged` line; a row with no budget passes with
+a `p95 no budget` line that says how many runs it still needs. It writes locust's `--csv`
+files (`load_stats.csv` and the rest) and the verdict `load_p95_budgets.txt` to
 `HERD_LOAD_RESULTS_DIR` (default `$TMPDIR/herd-load-results`) whether it passes or
 fails; the nightly uploads them as the `nightly-load-stats` artifact on every run.
 `p95_budgets.py` derives the table from every green main nightly that carries the
 artifact (a budget is 1.5 times the row's worst green p95, never under 250 ms,
 rounded up to the step to which locust records a time of that size, for a row that five
 stored runs recorded with at least 21 requests each); how, why, and how
-to refresh the data is in docs/LOAD_TESTING.md, "p95 latency budgets".
+to refresh the data, retire a row, or give a budget up is in docs/LOAD_TESTING.md, "p95 latency budgets".
 
 ### Custom parameters
 
