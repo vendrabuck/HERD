@@ -57,12 +57,13 @@ deactivated_by_sync=False, admin intent outranking the directory.
 import asyncio
 import contextlib
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from herd_common import advisory_lock
-from sqlalchemy import or_, select, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -1159,6 +1160,27 @@ async def _apply_sweep_flips(
 OUTCOME_TRY_SECONDS = 5
 OUTCOME_WINDOW_SECONDS = 10
 OUTCOME_PAUSE_SECONDS = 1
+# How long Postgres lets the transaction of one try sit idle before it ends that session
+# itself. A network that drops between the write and its commit, unnoticed by the server,
+# would otherwise leave the old session holding the row's lock, and every later try would
+# wait for it. The write is answered, or given up and cancelled, at most
+# OUTCOME_TRY_SECONDS after its try began, so a first try's lock is gone after
+# 5 + 3 = 8 of the window's 10 seconds, and the second try, which waits for it by then,
+# still has 2 to write the row. No step of a try waits for anything but Postgres, so only
+# a process that stalls this long between two statements loses a live transaction to it,
+# and that is a failed try like any other.
+OUTCOME_IDLE_SECONDS = 3
+
+# What no Postgres text column takes: a NUL, and a surrogate code point, which no UTF-8
+# text can hold (the characters execution's storable_driver_value replaces, #1804).
+_UNSTORABLE_CHARACTER = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable_text(value: str) -> str:
+    """`value` with each character a text column refuses as its JSON escape (`\\u0000`).
+    An exception's text can quote one a directory sent; every try at the run's row would
+    be refused for it, and the run's outcome lost with the text."""
+    return _UNSTORABLE_CHARACTER.sub(lambda found: f"\\u{ord(found[0]):04x}", value)
 
 
 async def _drop_uncommitted_work(db: AsyncSession) -> asyncio.CancelledError | None:
@@ -1185,8 +1207,15 @@ async def _write_outcome(db: AsyncSession, run_id: uuid.UUID, outcome: dict) -> 
     committed and its answer lost. Returns None when the row holds the outcome, else the
     status the row has ("missing" without a row). RETURNING, and the read when nothing
     matched, also reload the caller's run object, which a rollback expires.
+
+    On Postgres the transaction first bounds its own idle time (OUTCOME_IDLE_SECONDS), on
+    the connection that then writes the row and before it takes the row's lock. SET LOCAL
+    ends with the transaction, so the connection goes back to the pool without it.
     """
     reload = {"populate_existing": True}
+    if advisory_lock.is_postgres_dialect(db.get_bind().dialect.name):
+        idle_ms = int(OUTCOME_IDLE_SECONDS * 1000)
+        await db.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = '{idle_ms}ms'"))
     written = await db.execute(
         update(LdapSyncRun)
         .where(
@@ -1426,7 +1455,7 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         )
         cancelled = await _drop_uncommitted_work(db)
     except Exception as exc:
-        error = str(exc)
+        error = _storable_text(str(exc))
         logger.exception(
             "LDAP sync run failed",
             extra={"action": "ldap_sync_run_failed", "run_id": str(run_id)},

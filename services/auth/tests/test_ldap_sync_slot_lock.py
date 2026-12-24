@@ -884,6 +884,59 @@ async def test_a_try_does_not_go_on_past_the_window(directory, last_write, monke
     assert (failed.tries, failed.exc_info[0]) == (1, TimeoutError)
 
 
+def test_the_idle_bound_leaves_a_later_try_time_to_write_the_row():
+    """The lock a dropped first try left behind is gone, at the latest, the idle bound
+    after that try was given up, and that is inside the window with a second to spare."""
+    s = ldap_sync_service
+    assert 0 < s.OUTCOME_IDLE_SECONDS
+    assert s.OUTCOME_TRY_SECONDS + s.OUTCOME_IDLE_SECONDS + 1 <= s.OUTCOME_WINDOW_SECONDS
+
+
+async def test_every_try_bounds_its_idle_time_on_postgres_before_it_writes(
+    directory, last_write, monkeypatch
+):
+    """On the run's own session, the first try and the next one: the statement is only
+    sent to Postgres, so the rest of this file (SQLite would refuse it) shows it is not
+    sent to another database. What it does there is the live suite's subject."""
+    real_execute, sent = AsyncSession.execute, []
+
+    async def execute(session, statement, *args, **kwargs):
+        if not last_write.over:
+            return await real_execute(session, statement, *args, **kwargs)
+        sent.append((session, str(statement).split(" SET ")[0], last_write.commits))
+        if str(statement).startswith("SET LOCAL"):
+            return None
+        return await real_execute(session, statement, *args, **kwargs)
+
+    await directory.seed(2)
+    last_write.answers = [ConnectionError("gone")]
+    async with TestSessionLocal() as db:
+        run = await ldap_sync_service.create_run(db, "manual")
+        monkeypatch.setattr(AsyncSession, "execute", execute)
+        monkeypatch.setattr(advisory_lock, "is_postgres_dialect", lambda _name: True)
+        await ldap_sync_service.execute_run(db, run)
+        bound = "SET LOCAL idle_in_transaction_session_timeout = '3000ms'"
+        assert sent == [
+            (db, bound, 0),
+            (db, "UPDATE ldap_sync_runs", 0),
+            (db, bound, 1),
+            (db, "UPDATE ldap_sync_runs", 1),
+        ]
+    _assert_outcome(await _stored(), "success")
+
+
+@pytest.mark.parametrize("character", ["\x00", "\ud800"], ids=["nul", "surrogate"])
+async def test_an_error_text_no_column_takes_is_stored_with_its_escape(directory, character):
+    async def during(_name):
+        raise RuntimeError(f"bad {character}{character} caf\u00e9 text")
+
+    await directory.seed(1)
+    directory.during = during
+    run = await _run()
+    escape = f"\\u{ord(character):04x}"
+    assert (run.status, run.error) == ("failed", f"bad {escape}{escape} caf\u00e9 text")
+
+
 async def test_a_rollback_that_is_never_answered_is_given_up(
     directory, timeline, monkeypatch, caplog
 ):

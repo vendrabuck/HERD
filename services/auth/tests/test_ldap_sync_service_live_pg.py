@@ -292,12 +292,14 @@ class _Observer:
         async with self._engine.connect() as conn:
             await conn.exec_driver_sql(f'ALTER DATABASE "{self._name}" ALLOW_CONNECTIONS {accept}')
 
-    async def waiting_on_a_row(self) -> bool:
-        """Whether a pooled session waits for another one's row lock."""
+    async def waiting_on_a_row(self, *, seconds: float = 0) -> bool:
+        """Whether a pooled session waits for another one's row lock, in a statement that
+        began at least `seconds` ago."""
         return bool(
             await self._pids(
                 "SELECT pid FROM pg_stat_activity WHERE datname = :name "
-                f"AND application_name = '{POOLED}' AND wait_event_type = 'Lock'"
+                f"AND application_name = '{POOLED}' AND wait_event_type = 'Lock' "
+                f"AND clock_timestamp() - query_start >= interval '{seconds} seconds'"
             )
         )
 
@@ -1022,9 +1024,10 @@ SKIPPED_GROUP1 = {
 class _End:
     """The run is over and only its row is left to write: `reached()` says so, and from
     then on each hook of `at` is awaited once, at its point: "end" (before anything
-    else), "write" (before the first statement of that write), "commit" (between the
-    write and its commit), "committed" (after the commit, before its answer). `writes`
-    counts the statements that wrote the row."""
+    else), "write" (before the first statement of a try), "bounded" (before the write,
+    after the statement that bounds the transaction's idle time), "written" (after the
+    write, before anything else), "commit" (before the commit), "committed" (after the
+    commit, before its answer). `writes` counts the tries."""
 
     def __init__(self, monkeypatch, observer) -> None:
         self.at: dict[str, object] = {}
@@ -1032,22 +1035,31 @@ class _End:
         self._reached = False
         self._observer = observer
         real_execute, real_commit = AsyncSession.execute, AsyncSession.commit
+        real_write = ldap_sync_service._write_outcome
 
-        async def execute(session, statement, *args, **kwargs):
-            if self._reached and isinstance(statement, Update):
-                assert statement.table.name == "ldap_sync_runs"
+        async def write(*args):
+            if self._reached:
                 self.writes += 1
                 await self._hook("write")
-            return await real_execute(session, statement, *args, **kwargs)
+            return await real_write(*args)
+
+        async def execute(session, statement, *args, **kwargs):
+            if not (self._reached and isinstance(statement, Update)):
+                return await real_execute(session, statement, *args, **kwargs)
+            assert statement.table.name == "ldap_sync_runs"
+            await self._hook("bounded")
+            result = await real_execute(session, statement, *args, **kwargs)
+            await self._hook("written")
+            return result
 
         async def commit(session):
             if self._reached:
-                await self._hook("write")
                 await self._hook("commit")
             await real_commit(session)
             if self._reached:
                 await self._hook("committed")
 
+        monkeypatch.setattr(ldap_sync_service, "_write_outcome", write)
         monkeypatch.setattr(AsyncSession, "execute", execute)
         monkeypatch.setattr(AsyncSession, "commit", commit)
 
@@ -1214,6 +1226,7 @@ POINTS = {
     # point: (hook, what pg_stat_activity says of the run's backend there)
     "transaction-open": ("end", "idle in transaction"),
     "no-transaction": ("write", "idle"),
+    "before-the-write": ("bounded", "idle in transaction"),
     "between-write-and-commit": ("commit", "idle in transaction"),
     "commit-answer-lost": ("committed", "idle"),
 }
@@ -1438,37 +1451,161 @@ async def test_a_run_whose_connection_stops_answering_at_its_end_keeps_its_outco
     _assert_outcome(await _own_row(replica, foreign), way_out)
 
 
-async def test_a_drop_the_server_has_not_noticed_can_hold_the_row_against_the_run(
+async def test_a_drop_the_server_has_not_noticed_does_not_hold_the_row_against_the_run(
     own_database, replica, observer, directory, end, monkeypatch, caplog
 ):
-    """The limit IAM-RUN-7 states: the network drops between the write and its commit, so
-    the server keeps the old session and its lock on the row. Every try waits for it in
-    vain, the row stays `running`, and the log has the outcome. The slot is free."""
-    monkeypatch.setattr(ldap_sync_service, "OUTCOME_TRY_SECONDS", 0.5)
-    monkeypatch.setattr(ldap_sync_service, "OUTCOME_PAUSE_SECONDS", 3600)  # two tries
-    caplog.set_level(logging.INFO, logger=ldap_sync_service.__name__)
+    """With the real bounds: the network drops right after the write was answered, so the
+    server keeps the old session and its lock on the row, and hears no commit. It ends
+    that session itself after OUTCOME_IDLE_SECONDS, which lets the second try write the
+    row inside the window. Nothing else here ends the session: the relay stays open."""
     await directory.seed(2)
     foreign = await _seed_foreign_runs(replica)
+    others = await observer.session_pids(pooled=True)
+    holder = []
     async with _Wire(own_database[1]) as wire:
         behind = _Replica(wire.url)
         behind.become_this_process(monkeypatch)
         _success(monkeypatch, end, directory, observer, True)
 
         async def drop():
+            (pid,) = await observer.session_pids(pooled=True) - others
+            assert await observer.state_of(pid) == "idle in transaction"
+            holder.append(pid)
             assert wire.drop_the_pool() == 1
 
-        end.at["commit"] = drop
+        end.at["written"] = drop
         try:
-            with pytest.raises(TimeoutError):
-                await _run_directly(behind)
-            assert end.writes == 2
+            await _run_to_its_end(behind, _success)
+            assert holder[0] not in await observer.session_pids(pooled=True)
             run = await _own_row(replica, foreign)
         finally:
             await behind.engine.dispose()
-    assert (run.status, run.finished_at) == ("running", None)
-    (failed,) = _logged(caplog, "ldap_sync_run_finalize_commit_failed")
-    _assert_outcome_logged(failed, run.id, _success)
+    _assert_outcome(run, _success)
+    assert end.writes == 2
+    (retry,) = _logged(caplog, "ldap_sync_run_outcome_retry")
+    assert retry.error_class == "TimeoutError"
+    assert _logged(caplog, "ldap_sync_run_already_ended") == []
     assert not ldap_sync_service._sync_lock.locked()
+
+
+async def test_a_run_that_stalls_longer_than_the_idle_bound_still_writes_its_outcome(
+    replica, observer, directory, end, monkeypatch, caplog
+):
+    """The process stops between the write and its commit until Postgres has ended the
+    live transaction: a failed try like any other, and the next one writes the row."""
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_IDLE_SECONDS", 0.05)
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_TRY_SECONDS", 30)
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_WINDOW_SECONDS", 60)
+    await directory.seed(2)
+    foreign = await _seed_foreign_runs(replica)
+    ended_by_postgres = []
+
+    async def stall():
+        # The next try is not the one this test is about, and a slow host may not cut it.
+        monkeypatch.setattr(ldap_sync_service, "OUTCOME_IDLE_SECONDS", 30)
+        async with asyncio.timeout(COORDINATION_TIMEOUT):
+            while await observer.session_pids(pooled=True):
+                await asyncio.sleep(0.01)
+        ended_by_postgres.append(True)
+
+    _success(monkeypatch, end, directory, observer, True)
+    end.at["written"] = stall
+    await _run_to_its_end(replica, _success)
+    assert ended_by_postgres and end.writes == 2
+    _assert_outcome(await _own_row(replica, foreign), _success)
+    await observer.assert_nothing_left(replica)
+
+
+async def test_a_write_postgres_answers_slowly_is_not_cut_off_by_the_idle_bound(
+    replica, own_database, observer, directory, end, monkeypatch
+):
+    """The write waits for another session's row lock for longer than the bound. The
+    server is at work on it then, not idle, so the one try writes the row."""
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_TRY_SECONDS", 30)
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_WINDOW_SECONDS", 60)
+    await directory.seed(1)
+    foreign = await _seed_foreign_runs(replica)
+    other = _Replica(own_database[1])
+    background = []
+
+    async def hold_the_row(locked: asyncio.Event) -> None:
+        async with other.engine.begin() as conn:
+            await conn.execute(
+                select(LdapSyncRun.id).where(LdapSyncRun.id.not_in(foreign)).with_for_update()
+            )
+            locked.set()
+            async with asyncio.timeout(COORDINATION_TIMEOUT):
+                while not await observer.waiting_on_a_row(
+                    seconds=ldap_sync_service.OUTCOME_IDLE_SECONDS + 0.5
+                ):
+                    await asyncio.sleep(0.05)
+
+    async def at_the_write() -> None:
+        locked = asyncio.Event()
+        background.append(asyncio.create_task(hold_the_row(locked)))
+        async with asyncio.timeout(COORDINATION_TIMEOUT):
+            await locked.wait()
+
+    _clean_end(monkeypatch, end)
+    end.at["bounded"] = at_the_write
+    try:
+        await _run_to_its_end(replica, _success)
+        await asyncio.gather(*background)
+    finally:
+        await other.engine.dispose()
+    assert end.writes == 1
+    assert (await _own_row(replica, foreign)).status == "success"
+
+
+async def test_the_idle_bound_holds_for_the_last_write_only(replica, directory, end, monkeypatch):
+    """The run's transactions wait for the directory, for minutes if it is slow, so no
+    bound is on them; nor is one left on the connection the pool gets back."""
+    bound = text("SHOW idle_in_transaction_session_timeout")
+    seen: dict[str, list[str]] = {"working": [], "writing": []}
+    session = []
+
+    async def during(_name):
+        seen["working"].append(await session[0].scalar(bound))
+
+    async def before(db):
+        session.append(db)
+
+    async def writing():
+        seen["writing"].append(await session[0].scalar(bound))
+
+    await directory.seed(2)
+    directory.during = during
+    _around_execute_run(monkeypatch, before)
+    _clean_end(monkeypatch, end)
+    end.at["bounded"] = writing
+    await _run_directly(replica)
+    assert seen == {"working": ["0"] * 3, "writing": ["3s"]}
+    async with replica.sessions() as db:
+        assert await db.scalar(bound) == "0"
+
+
+@pytest.mark.parametrize("character", ["\x00", "\ud800"], ids=["nul", "surrogate"])
+async def test_an_error_text_postgres_refuses_does_not_cost_the_run_its_row(
+    character, replica, observer, directory, end
+):
+    """An exception's text can quote what a directory sent; one in the details is JSON,
+    which escapes both characters itself."""
+    await directory.seed(2)
+    foreign = await _seed_foreign_runs(replica)
+
+    async def during(name):
+        if name == "group0":
+            raise ldap_service.LdapUnavailableError(f"bad {character} detail")
+        await end.reached()
+        raise RuntimeError(f"bad {character} text")
+
+    directory.during = during
+    await _run_directly(replica)
+    assert end.writes == 1
+    run = await _own_row(replica, foreign)
+    assert (run.status, run.error) == ("failed", f"bad \\u{ord(character):04x} text")
+    assert run.detail["skipped_groups"][0]["error"] == f"bad {character} detail"
+    await observer.assert_nothing_left(replica)
 
 
 @pytest.mark.parametrize("when", ["before-the-first-try", "between-two-tries", "during-a-try"])
