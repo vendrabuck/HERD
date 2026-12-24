@@ -74,7 +74,7 @@
       <li><b>The bell.</b> Counts your unread notifications. Click it to open the panel.</li>
       <li><b>Settings.</b> Where you turn the noise up or down. Also reachable from inside the bell panel.</li>
     </ol>
-    <p>The bell ticks up when a reservation you own goes live, changes devices or end time, completes, is cancelled, fails, or is about to expire, when HERD could not set up its wiring, and when a device you're using (or, for admins, any device) goes unhealthy or recovers. Booking a future reservation, and its start before it goes live, send nothing.</p>
+    <p>The bell ticks up when a reservation you own goes live, changes devices or end time, completes, is cancelled, fails, or is about to expire, when HERD could not set up its wiring or that wiring is no longer blocked, and when a device you're using (or, for admins, any device) goes unhealthy or recovers. Booking a future reservation, and its start before it goes live, send nothing.</p>
 
     <h2 class="sec" id="panel">What's in there</h2>
     <p class="sectitle">The notifications panel</p>
@@ -106,13 +106,13 @@
     <p class="sectitle">What sets it off</p>
     <p>Three families of event reach the bell:</p>
     <div class="cardgrid c3" style="margin-top:16px;">
-      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed (when it goes live), updated (devices or end time changed), completed, cancelled, failed, wiring not set up (once per refusal, while it is active), and wiring no longer blocked (once, when that refusal clears), for reservations you own. The last three name the reservation by its purpose, in the bell and in email, with its short id after it.</p></div>
+      <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span><h3>Reservation lifecycle</h3><p>Confirmed (when it goes live), updated (devices or end time changed), completed, cancelled, failed, wiring not set up (once per refusal, while it is active), and wiring no longer blocked (once, when that refusal clears), for reservations you own. The last three name the reservation by its purpose, in the bell and in email, with its short id after it. A chat channel and a webhook get the short id alone, never the purpose, since other people read them.</p></div>
       <div class="gcard" style="cursor:default;"><span class="ix user"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><h3>Expiring soon</h3><p>A single reminder before an ACTIVE reservation's end time, an hour before by default (your admin can change the window), so a deadline doesn't sneak up.</p></div>
       <div class="gcard" style="cursor:default;"><span class="ix shared"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></span><h3>Device health</h3><p>When a device crosses into unhealthy (or recovers). Goes to admins and to anyone with an active reservation on it. See <a href="admin-health-config.html#alerts">health monitoring</a>.</p></div>
     </div>
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><p>The expiry reminder fires <b>once</b> per reservation, and health alerts fire on the <b>threshold crossing</b>, not on every failed poll &mdash; so a flapping device won't bury you. You can switch any of these off individually below.</p></div>
+      <div><p>The expiry reminder fires <b>once</b> per reservation, and a health alert fires on the <b>threshold crossing</b> (the third failed poll in a row, by default), not on every failed poll. The first good poll after any failed one sends "Device &lt;name&gt; recovered", also after a single failure that sent no alert, so a device that keeps failing and answering can send one message after another. You can switch any of these off individually below.</p></div>
     </div>
 
     <h2 class="sec" id="channels">Where it lands</h2>
