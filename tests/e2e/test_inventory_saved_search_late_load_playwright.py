@@ -464,7 +464,10 @@ def test_a_change_whose_save_failed_is_said_and_saved_by_retry(pw_page):
         status_select.select_option("MAINTENANCE")
 
         down["GET"] = False
-        with pw_page.expect_response(lambda r: _is_prefs_patch(r.request) and r.status == 404):
+        # Playwright reports a misdirected request under the address it went to.
+        with pw_page.expect_response(
+            lambda r: r.request.method == "PATCH" and r.url.endswith("/no-such-route-2272")
+        ):
             unread.get_by_role("button", name="Retry loading your saved list settings").click()
         expect(unsaved).to_contain_text("Not Found")
         expect(unsaved).to_contain_text("are kept for this visit but are not saved yet.")
@@ -520,9 +523,7 @@ def test_a_filter_change_is_saved_while_auth_me_fails(pw_page):
         assert _read_inventory_pref(pw_page) == saved
 
         pw_page.route("**/api/auth/me", misdirect_me)
-        with pw_page.expect_response(
-            lambda r: urlparse(r.request.url).path.endswith("/api/auth/me") and r.status == 404
-        ):
+        with pw_page.expect_response(lambda r: r.url.endswith("/no-such-route-2274")):
             pw_page.goto(f"{HOST_BASE_URL}/inventory")
         expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(
             saved["search"]

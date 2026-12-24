@@ -328,6 +328,26 @@ describe("AppLayout", () => {
     startSignedOut();
   });
 
+  it("does not read again on new tokens of the same account after a failed read", async () => {
+    // A read answered 401 renews the tokens: asking again for each would never end.
+    let reads = 0;
+    server.use(
+      http.get("/api/auth/me", () => HttpResponse.json(user())),
+      http.get("/api/user-profile/preferences", () => {
+        reads += 1;
+        return HttpResponse.json({ detail: "down" }, { status: 503 });
+      }),
+    );
+    usePreferencesStore.getState().clear();
+    signIn(ALICE, "RA");
+    renderLayout("/inventory");
+    await screen.findByRole("alert");
+    signIn(ALICE_NEXT, "RA2");
+    await flushPending();
+    expect(reads).toBe(1);
+    startSignedOut();
+  });
+
   it("disables the Logout button while the logout request is pending", async () => {
     server.use(
       http.get("/api/auth/me", () => HttpResponse.json(user())),

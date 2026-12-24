@@ -755,6 +755,31 @@ describe("preferencesStore when a save fails (issue #2272)", () => {
     expect(store().saveFailure).toBeNull();
   });
 
+  it("a change taken along by a try that fails is not sent again when its own wait ends", async () => {
+    mockedPatch.mockRejectedValue(DOWN);
+    store().setPageSize("inventory", 100);
+    await pass(200);
+    store().setPageSize("topologies", 25);
+    await store().catchUp();
+    await pass(5_000);
+    expect(sent()).toHaveLength(2);
+  });
+
+  it("a change due at a sign-out does not send the next account's failed save again", async () => {
+    holdSave();
+    store().setPageSize("inventory", 100);
+    await pass(200);
+    store().setPageSize("topologies", 100);
+    await pass(200);
+    store().clear();
+    await store().load();
+    mockedPatch.mockRejectedValue(DOWN);
+    store().setPageSize("inventory", 25);
+    await pass(5_000);
+    expect(sent()).toHaveLength(2);
+    expect(store().saveFailure).toEqual({ error: DOWN });
+  });
+
   // An earlier save that arrives after a later one would store its older value.
   it.each([
     ["succeeds", { inventory: ["status"] }],
