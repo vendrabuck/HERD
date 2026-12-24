@@ -1,9 +1,13 @@
+import fcntl
 import json
 import logging
 import os
 import secrets
+import shutil
 import stat
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 
 import bcrypt
 
@@ -106,6 +110,7 @@ PASSWORD_NOT_UTF8_DETAIL = "Password must be valid UTF-8 text"
 PASSWORD_EMPTY_DETAIL = "Password must not be empty"
 PASSWORD_TOO_SHORT_DETAIL = "Password must be at least 8 characters"
 PASSWORD_TOO_LONG_DETAIL = "Password must be at most 32 characters"
+PASSWORD_IS_DEVELOPMENT_DEFAULT_DETAIL = "Password must not be the development default"
 NEW_PASSWORD_MIN_CHARS = 8
 NEW_PASSWORD_MAX_CHARS = 32
 
@@ -116,6 +121,17 @@ class InvalidPassword(ValueError):
     Its message is always one of the fixed PASSWORD_*_DETAIL texts, never the
     value, so main.py answers it as the 422 detail as it stands.
     """
+
+
+# The config password docker-compose.override.yml passes when CONFIG_ADMIN_PASSWORD
+# is not set. It signs in only where the environment passes it (OPS-CONFIG-39).
+# tests/unit/test_config_development_default.py holds the two equal.
+DEVELOPMENT_DEFAULT = "admin123!"
+
+
+def _environment_value() -> str:
+    """CONFIG_ADMIN_PASSWORD as this process was given it; blank reads as unset."""
+    return os.environ.get("CONFIG_ADMIN_PASSWORD", "").strip()
 
 
 def password_problem(password: str) -> str | None:
@@ -148,7 +164,8 @@ def password_problem(password: str) -> str | None:
 
 
 def new_password_problem(password: str) -> str | None:
-    """What change-password refuses: the length bound first, then password_problem.
+    """What change-password refuses: the length bound first, then password_problem,
+    then the development default where the environment does not pass it.
 
     The bound counts characters (code points), not bytes: 32 characters can be 128
     UTF-8 bytes, of which bcrypt reads 72 (OPS-CONFIG-6). Checking the bound first
@@ -158,7 +175,12 @@ def new_password_problem(password: str) -> str | None:
         return PASSWORD_TOO_SHORT_DETAIL
     if len(password) > NEW_PASSWORD_MAX_CHARS:
         return PASSWORD_TOO_LONG_DETAIL
-    return password_problem(password)
+    problem = password_problem(password)
+    if problem is not None:
+        return problem
+    if password == DEVELOPMENT_DEFAULT and _environment_value() != DEVELOPMENT_DEFAULT:
+        return PASSWORD_IS_DEVELOPMENT_DEFAULT_DETAIL
+    return None
 
 
 def _password_bytes(password: str) -> bytes:
@@ -212,7 +234,7 @@ ENV_VALUE_REFUSED_LOG = (
 
 
 def _initial_password() -> tuple[str, bool]:
-    """Resolve the config-page password seeded on first boot.
+    """Resolve the config-page password stored when no record stands.
 
     Returns (password, changed). An operator-provided CONFIG_ADMIN_PASSWORD is
     treated as a chosen credential (changed=True, so the write surface is
@@ -223,7 +245,7 @@ def _initial_password() -> tuple[str, bool]:
     previous "admin123!" default let anyone reach the publicly-routed config
     write surface (issue #256).
     """
-    env_pw = os.environ.get("CONFIG_ADMIN_PASSWORD", "").strip()
+    env_pw = _environment_value()
     if env_pw:
         # The environment cannot hold a NUL, and a blank value never reaches this
         # branch, so the one refusal password_problem can make here is a byte
@@ -253,16 +275,138 @@ def _default_auth() -> dict:
     }
 
 
+# The one WARNING logged when a stored record is replaced, by what took its place.
+# Fixed text with no arguments: no value and nothing derived from one is logged.
+SIGN_IN_RESET_LOGS = {
+    "variable": (
+        "Config sign-in reset: the stored record was not chosen for this stack, so "
+        "CONFIG_ADMIN_PASSWORD now signs in and earlier config sessions have ended"
+    ),
+    "generated": (
+        "Config sign-in reset: the stored record was not chosen for this stack, so the "
+        "one-time value logged above now signs in and earlier config sessions have ended"
+    ),
+}
+
+# The last stored hash compared with the development default, and the answer.
+# load_auth runs on every /status read, which needs no session, so the answer is
+# kept until another hash is compared.
+_judged: tuple[str, bool] | None = None
+
+
+def _is_development_default(hashed: object) -> bool | None:
+    """Whether `hashed` is the development default's, or None when bcrypt cannot
+    read it. Logs nothing: _check_password reports an unusable value on a login."""
+    global _judged
+    if not isinstance(hashed, str):
+        return None
+    # Read once: a route's worker thread and the event loop judge side by side, and
+    # the answer returned belongs to the hash asked about. No lock: a pair is stored
+    # whole, and the worst of two at once is one more compare.
+    judged = _judged
+    if judged is None or judged[0] != hashed:
+        try:
+            matched = bcrypt.checkpw(_password_bytes(DEVELOPMENT_DEFAULT), hashed.encode())
+        except ValueError:
+            return None
+        _judged = judged = (hashed, matched)
+    return judged[1]
+
+
+def _record_stands(auth: dict) -> bool:
+    """Whether the stored record is the one this stack signs in with (OPS-CONFIG-39).
+
+    A record stands when a person chose its password: on the page, or through
+    CONFIG_ADMIN_PASSWORD. Two do not, and are treated as if no file existed:
+
+    - the development default's, unless the environment passes that value now;
+    - a generated one nobody has changed, once CONFIG_ADMIN_PASSWORD is set to
+      anything but the development default.
+
+    So where the environment passes the development default every record that
+    signs somebody in stands, and the default is stored only when there is no file.
+
+    Judged from the hash and the flag alone. A hash bcrypt cannot read always
+    stands: it signs nobody in, and only the operator removes it (OPS-CONFIG-7).
+    """
+    value = _environment_value()
+    if value == DEVELOPMENT_DEFAULT:
+        return True
+    is_default = _is_development_default(auth.get("password_hash"))
+    if is_default is None:
+        return True
+    return not is_default and (not value or auth.get("password_changed") is not False)
+
+
+@contextmanager
+def _auth_file_lock() -> Iterator[None]:
+    """One writer of the auth file at a time, across every process on the volume.
+
+    An advisory lock on the data directory itself, so it leaves no file behind and
+    ends with the process. A directory that cannot be opened or locked goes on
+    without one: the write then answers for itself, and it is atomic either way.
+    """
+    fd = None
+    try:
+        fd = os.open(DATA_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def load_auth() -> dict:
-    if not os.path.exists(AUTH_FILE):
-        # Checked BEFORE a password is generated: on a directory that cannot keep
-        # the file, a generated password would be logged, never stored, and
-        # regenerated (with a bcrypt hash) on every call (issue #1326).
-        if not data_dir_writable():
-            raise DataDirNotWritable(f"cannot create {AUTH_FILE}")
-        auth = _default_auth()
-        _save_auth(auth)
+    """The record this stack signs in with, storing one first when none stands."""
+    auth = _read_auth()
+    if auth is not None and _record_stands(auth):
         return auth
+    with _auth_file_lock():
+        return _settle_auth()
+
+
+def settle_stored_record() -> None:
+    """At start: replace a stored record that does not stand, and log it then.
+
+    With no auth file nothing is stored yet: the first use does that (OPS-CONFIG-5).
+    A record that cannot be read or written is already logged, and the service
+    starts all the same.
+    """
+    if os.path.exists(AUTH_FILE):
+        try:
+            load_auth()
+        except (ConfigAuthError, DataDirNotWritable):
+            pass
+
+
+def _settle_auth() -> dict:
+    """load_auth's record, read again under the lock its caller holds.
+
+    Of two processes that both found no standing record, the second reads what the
+    first stored, so one password is generated and logged, not two.
+    """
+    auth = _read_auth()
+    if auth is not None and _record_stands(auth):
+        return auth
+    # Checked BEFORE a password is generated: on a directory that cannot keep the
+    # file, a generated password would be logged, never stored, and regenerated
+    # (with a bcrypt hash) on every call (issue #1326).
+    if not data_dir_writable():
+        raise DataDirNotWritable(f"cannot write {AUTH_FILE}")
+    fresh = _default_auth()
+    _save_auth(fresh)
+    if auth is not None:
+        logger.warning(SIGN_IN_RESET_LOGS["variable" if _environment_value() else "generated"])
+    return fresh
+
+
+def _read_auth() -> dict | None:
+    """The auth file's object, None when there is no file, or ConfigAuthError."""
+    if not os.path.exists(AUTH_FILE):
+        return None
     try:
         with open(AUTH_FILE, encoding="utf-8") as f:
             loaded = json.load(f)
@@ -289,27 +433,55 @@ def load_auth() -> dict:
 
 
 def _save_auth(auth: dict) -> None:
+    """Replace the auth file in one step, so a reader or a stop in the middle finds
+    the old record or the new one, never a part of either.
+
+    A new file is for this process's user alone (mkstemp's mode 600); a replaced one
+    keeps its mode."""
     _ensure_data_dir()
-    with open(AUTH_FILE, "w") as f:
-        json.dump(auth, f, indent=2)
+    fd, path = tempfile.mkstemp(dir=DATA_DIR, prefix="config_auth.", suffix=".tmp")
+    try:
+        with open(fd, "w") as f:
+            json.dump(auth, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(AUTH_FILE):
+            shutil.copymode(AUTH_FILE, path)
+        os.replace(path, AUTH_FILE)
+    except BaseException:
+        os.unlink(path)
+        raise
 
 
-def verify_password(password: str) -> bool:
+def signed_in_record(password: str) -> dict | None:
+    """The stored record when `password` signs in with it, else None."""
     try:
         auth = load_auth()
     except ConfigAuthError:
         # Fail closed: deny login when the auth file is present but corrupt.
-        return False
+        return None
     # load_auth answers an object or raises; an object that holds no hash (the
     # key missing) fails closed the same way, in _check_password.
-    return _check_password(password, auth.get("password_hash"))
+    return auth if _check_password(password, auth.get("password_hash")) else None
 
 
-def change_password(new_password: str) -> None:
-    """Store a new password and mark it rotated, or raise InvalidPassword.
+def verify_password(password: str) -> bool:
+    return signed_in_record(password) is not None
 
-    The password is judged before the file is read, so a refused one never
-    touches it.
+
+class SessionEnded(Exception):
+    """The record a config session was opened with is not the stored one."""
+
+
+def change_password(
+    new_password: str, session_holds: Callable[[dict], bool] = lambda _auth: True
+) -> dict:
+    """Store a new password, mark it rotated, and answer the new record.
+
+    Raises InvalidPassword for a refused password, judged before the file is read,
+    so it never touches the file. `session_holds` says whether the caller's session
+    belongs to a record; it is asked under the lock, so of two changes made at once
+    the second meets the record the first stored and raises SessionEnded.
     """
     problem = new_password_problem(new_password)
     if problem is not None:
@@ -317,10 +489,17 @@ def change_password(new_password: str) -> None:
     # Reached with an unusable auth file only by a session issued before the file
     # broke; load_auth's ConfigAuthError then propagates (main.py: 503) and the
     # file is never rewritten, so a session cannot turn it into a rotated one.
-    auth = load_auth()
-    auth["password_hash"] = _hash_password(new_password)
-    auth["password_changed"] = True
-    _save_auth(auth)
+    with _auth_file_lock():
+        auth = _settle_auth()
+        if not session_holds(auth):
+            raise SessionEnded
+        changed = {
+            **auth,
+            "password_hash": _hash_password(new_password),
+            "password_changed": True,
+        }
+        _save_auth(changed)
+    return changed
 
 
 def is_password_changed() -> bool:

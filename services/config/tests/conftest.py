@@ -43,6 +43,8 @@ def tmp_config_dir(monkeypatch):
         monkeypatch.setattr(store, "DATA_DIR", tmpdir)
         monkeypatch.setattr(store, "CONFIG_FILE", os.path.join(tmpdir, "config.json"))
         monkeypatch.setattr(store, "AUTH_FILE", os.path.join(tmpdir, "config_auth.json"))
+        # What this process has judged about an earlier test's stored hash.
+        monkeypatch.setattr(store, "_judged", None)
         yield tmpdir
 
 

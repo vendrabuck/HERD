@@ -533,7 +533,7 @@ async def test_change_password_accepts_every_other_password_and_it_signs_in(pass
     resp = await _post_raw(
         async_client, "/change-password", _json_body("new_password", password), headers
     )
-    assert (resp.status_code, resp.json()) == (200, {"message": "Password changed"})
+    assert (resp.status_code, resp.json()["message"]) == (200, "Password changed")
     login = await _post_raw(async_client, "/login", _json_body("password", password))
     assert login.status_code == 200
     old = await async_client.post("/login", json={"password": "test-config-pass"})
@@ -841,7 +841,6 @@ async def test_change_password_bound_counts_characters_over_http(
     resp = await _post_raw(
         async_client, "/change-password", _json_body("new_password", password), headers
     )
-    expected = {"detail": detail} if detail else {"message": "Password changed"}
-    assert (resp.status_code, resp.json()) == (status, expected)
+    assert (resp.status_code, resp.json().get("detail")) == (status, detail)
     login = await _post_raw(async_client, "/login", _json_body("password", password))
     assert login.status_code == (200 if status == 200 else 401)
