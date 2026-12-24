@@ -81,6 +81,7 @@ class Inventory:
     """Inventory as the PATCH meets it: what the owner sees, and which reads fail."""
 
     def __init__(self, router):
+        self.router = router
         self.devices = {d: _record(d) for d in (KEPT, SEEN, NEW, HIDDEN)}
         self.seen_by_owner = {SEEN, NEW}
         self.down: set[str] = set()
@@ -134,13 +135,14 @@ def inventory():
         yield inv
 
 
-async def _insert(status=ACTIVE, names=None, instance=False) -> uuid.UUID:
+async def _insert(status=ACTIVE, names=None, instance=False, topology_id=None) -> uuid.UUID:
     now = datetime.now(timezone.utc)
     start = now + timedelta(days=1) if status == PENDING else now - timedelta(hours=1)
     async with Session() as s:
         row = Reservation(
             user_id=OWNER,
             owner_name="owner",
+            topology_id=topology_id,
             topology_type=TopologyType.PHYSICAL,
             purpose="issue 2281",
             start_time=start,
@@ -354,6 +356,30 @@ async def test_with_no_device_answer_an_add_is_503(inventory):
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Failed to contact inventory service: HTTP 503"}
     await _assert_unchanged(rid, inventory)
+
+
+# --- live edit: what a Commit sends, for a kept device the canvas draws or does not --------
+
+
+@pytest.mark.parametrize("canvas", [[KEPT, NEW], [NEW]], ids=["drawn", "undrawn"])
+async def test_a_commit_that_keeps_a_hidden_device_goes_through(inventory, canvas):
+    """A live-edit Commit names every booked device it keeps, the ones its canvas does
+    not draw included: before the save with the devices it adds, after the save without
+    the ones it takes off. The hidden one, on the canvas or not, refuses neither, so the
+    save in between is never left without its change of the devices."""
+    fork = inventory.router.post(url__regex=r".+/internal/forks/[^/]+/validate").respond(
+        json={"valid": True, "invalid_edges": [], "device_ids": canvas}
+    )
+    rid = await _insert(topology_id=uuid.uuid4())
+    added = await _patch(rid, [KEPT, SEEN, NEW])
+    assert added.status_code == 200, added.text
+    removed = await _patch(rid, [KEPT, NEW])
+    assert removed.status_code == 200, removed.text
+    assert set(await _stored(rid)) == {KEPT, NEW}
+    assert [json.loads(c.request.content)["member_device_ids"] for c in fork.calls] == [
+        [KEPT, SEEN, NEW],
+        [KEPT, NEW],
+    ]
 
 
 # --- the type of a kept device the caller cannot see ----------------------------------------

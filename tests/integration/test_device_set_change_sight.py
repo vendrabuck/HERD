@@ -177,3 +177,37 @@ async def test_only_a_device_that_is_added_must_be_visible(
     )
     assert added.status_code == 200, added.text
     assert set(added.json()["device_ids"]) == {kept, leaving, visible}
+
+
+@pytest.mark.timeout(90)
+async def test_a_commit_takes_a_device_off_while_one_the_canvas_does_not_draw_is_hidden(
+    admin_client, user_client, hidden_after_booking
+):
+    """What a live-edit Commit sends when the kept, hidden device is booked and not on
+    the canvas: the save of the canvas, then the PATCH that names it with the devices the
+    canvas draws. First the canvas swaps it for one the owner can see, then `leaving` is
+    taken off."""
+    rid, kept, leaving, visible, _never = hidden_after_booking
+
+    async def patch(*device_ids: str) -> None:
+        resp = await user_client.patch(
+            f"/reservations/{rid}", json={"device_ids": list(device_ids)}
+        )
+        assert resp.status_code == 200, resp.text
+        assert set(resp.json()["device_ids"]) == set(device_ids)
+
+    async def save(*device_ids: str) -> None:
+        canvas = {**_canvas(*device_ids), "edges": []}
+        resp = await user_client.post(
+            f"/reservations/{rid}/fork/save", json={"canvas_data": canvas}
+        )
+        assert resp.status_code == 200, resp.text
+
+    await patch(kept, leaving, visible)
+    await save(leaving, visible)
+    await save(visible)
+    await patch(kept, visible)
+    left = await admin_client.get(f"/inventory/devices/{leaving}")
+    assert left.json()["status"] == "AVAILABLE", left.text
+    held = await admin_client.get(f"/inventory/devices/{kept}")
+    assert held.json()["status"] == "RESERVED", held.text
