@@ -1258,7 +1258,9 @@ they hear about; everything is on in the app by default and off everywhere else.
   another save's choices included. user-profile keeps every stored switch the body does not
   name, and stores the default of one that is neither stored nor named (OPS-PREF-17), so of
   two writes sent at the same moment both are stored, and of two that name the same switch
-  the later one stands. The caller's cached entry is dropped whatever the outcome. \
+  the later one stands. The caller's cached entry is dropped whatever the outcome. A
+  user-profile older than issue #2385 ignores the switches: the write is answered 200 with
+  the preferences as they were, and stores nothing (docs/OPERATIONS.md has the upgrade order). \
   Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`); `services/user-profile/app/services/preferences_service.py` (`_merge_switches`) \
   Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_sends_the_switches_the_body_names`, `test_put_preferences_answers_what_user_profile_stored`, `test_put_preferences_drops_the_callers_cached_entry`); `services/notifications/tests/test_preferences_through_user_profile.py` (`test_two_saves_from_one_old_copy_are_both_stored`, `test_a_save_over_stored_settings_no_read_answers_takes_effect`); `tests/integration/test_notification_settings_two_sessions.py` (`test_each_of_two_saves_keeps_what_the_other_stored`, `test_saves_sent_at_the_same_moment_all_land`); `tests/integration/test_notification_channels_flow.py` (`test_channel_preferences_round_trip`)
 - **INTEG-PREFS-5.** A write changes only the channels and events its body names, whatever
@@ -1267,8 +1269,8 @@ they hear about; everything is on in the app by default and off everywhere else.
   ignored; a name in `events` is stored whether or not HERD sends such an event. A channel
   or an event whose value does not read as a boolean, null included, is a 422 and stores
   nothing. A body that names
-  every channel is answered and stored as it was before issue #2385; one that names some
-  used to reset the others to their defaults. \
+  every channel is answered and stored as it was before issue #2385; one whose `channels`
+  named some, or no known one, used to reset the others to their defaults. \
   Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`); `services/notifications/app/schemas/preferences.py` (`NotificationPreferencesUpdate`) \
   Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_sends_the_switches_the_body_names`, `test_a_channel_that_is_no_boolean_is_a_422_before_any_call`); `services/notifications/tests/test_preferences_through_user_profile.py` (`test_a_caller_that_sends_every_switch_stores_exactly_what_it_sent`, `test_a_caller_that_sends_every_channel_and_no_event`, `test_a_save_that_names_no_switch_changes_no_choice`, `test_a_name_that_is_no_channel_is_ignored_and_one_that_is_no_event_is_stored`)
 - **INTEG-PREFS-6.** Only a usable 200 (INTEG-PREFS-3) from user-profile is cached, for
