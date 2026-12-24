@@ -1897,13 +1897,13 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   drive claim, and a health row's claim are rows, committed before the call, and the wiring
   pass slot is a lock on a connection of its own outside the pool. Limits: a session may
   still hold its connection while execution waits on another service and no driver runs
-  (the read of the switch names of a wiring status, of who may see a run, and of a
-  switch's fabric when a VLAN allocation's scope is refreshed or its release is judged);
+  (the read of who may see a run whose commands are asked for, and of a switch's fabric
+  when a VLAN allocation's scope is refreshed or its release is judged);
   and how many driver calls run at once is bounded only by the worker threads, which also
   look up host names (CFG-SBX-12), so while slow calls hold them all, a request that must
   open a new connection or call another service waits for one of them.
   `calls_made_in_a_transaction` in `services/execution/tests/conftest.py` judges every
-  driver call that suite makes. \
+  driver call of that suite that reaches `asyncio.to_thread`. \
   Enforced in: `services/execution/app/services/read_transaction.py` (`end_read_transaction`); `services/execution/app/services/execution_service.py` (`create_execution_run`, `update_execution_run`, `_drive_run`); `services/execution/app/services/driver_loader.py` (`load_driver`); `services/execution/app/services/configure_lease.py` (`latest_start`); `services/execution/app/routers/executions.py` (`retry_run`) \
   Pinned by: `services/execution/tests/test_no_connection_held_while_a_driver_runs.py` (`test_the_pools_one_connection_is_free_while_a_driver_call_is_out`, `test_no_driver_call_in_the_source_follows_an_open_transaction`, `test_the_scan_sees_a_call_after_an_open_transaction_and_no_other`); `services/execution/tests/test_run_result_write.py` (`test_a_new_run_is_whole_with_no_read_after_its_commit`, `test_an_unfinished_run_moves_and_the_session_is_free`, `test_a_run_an_exception_ended_leaves_its_session_free`); `services/execution/tests/test_driver_call_connection_live_pg.py` (`test_a_connection_lost_during_the_call_changes_nothing`, `test_more_slow_calls_than_connections_leave_the_pool_free`); `tests/integration/test_slow_driver_calls.py` (`test_a_run_list_answers_while_more_calls_are_out_than_the_pool_holds`)
 - **CFG-EXEC-25.** The result of a driver call that returned is stored by the ONE writer
@@ -1924,7 +1924,7 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   judges the device by it, and a wiring or recipe step does its next write by it. The row is
   then left as it was, `RUNNING` for an on-demand action or a poll and `PENDING` for a
   wiring or recipe call, and is never recorded as failed for the database's sake. Limits:
-  nothing settles such a row later, and a run retry refuses it (CFG-RUN-5); the
+  nothing settles such a row later (issue #2390), and a run retry refuses it (CFG-RUN-5); the
   same holds for a run whose process died or whose request was cancelled during
   its call; its command transcript is not tried again (CFG-EXEC-12); and a wiring row or an
   instance row is written once, after the run, so a database still gone then fails the event,

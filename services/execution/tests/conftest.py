@@ -3,18 +3,23 @@
 
 Every driver call, and every other wait on a driver's child (a dependency install, the
 read of its config schema), reaches its worker thread through `asyncio.to_thread`. So each
-test of this suite that drives anything, by whatever path, is also a test that the call
-holds no pooled connection. SQLAlchemy reports every transaction a session begins; the
-sessions judged are those whose transaction the calling task began, the test's own
-included, since the code under test is handed them. A thread the test itself asks for is
-not judged.
+test of this suite in which product code calls that is also a test that the call is made
+in no transaction. SQLAlchemy reports every transaction a session begins; the sessions
+judged are those whose transaction the calling task began, the test's own included, since
+the code under test is handed them. A thread the test itself asks for is not judged.
 
 A test that breaks the rule fails when it ends, not inside the call: a wiring path takes an
 exception out of a driver call for the driver's own failure, and would hide it. A test that
 runs another replica's work inside this one's transaction runs it in a task of its own.
 
-Its limit: it sees only what a test drives. `test_no_connection_held_while_a_driver_runs.py`
-reads the source for the rest.
+Its limits: it sees only what a test drives, and only at `asyncio.to_thread`. A test that
+replaces that function, or one between it and the caller (`_run_driver_with_retry`,
+`_run_sandbox`), is not judged for the call, nor is anything after a test's own
+`monkeypatch.undo()`. Three things the product does not do today would pass unseen: asking
+for the thread in another task than the one that began the transaction, `run_in_executor`,
+and holding a pooled connection taken from the engine without a session.
+`test_no_connection_held_while_a_driver_runs.py` reads the source for the calls no test
+drives.
 """
 
 import asyncio
