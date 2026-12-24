@@ -49,12 +49,12 @@ _STRANGERS_ROWS = {
 
 
 class ScratchLedger:
-    """One scratch schema: `schema` is its name, `sessions` makes sessions in it, and
+    """One scratch schema: `schema_name` is its name, `sessions` makes sessions in it, and
     `engine()` builds another engine in it, which the caller disposes."""
 
-    def __init__(self, dsn: str, schema: str) -> None:
+    def __init__(self, dsn: str, schema_name: str) -> None:
         self._dsn = dsn
-        self.schema = schema
+        self.schema_name = schema_name
         self.default_engine = self.engine()
         # expire_on_commit=False mirrors herd_common.database.make_database.
         self.sessions = async_sessionmaker(self.default_engine, expire_on_commit=False)
@@ -63,7 +63,7 @@ class ScratchLedger:
     def engine(self, **server_settings: str) -> AsyncEngine:
         return create_async_engine(
             self._dsn,
-            connect_args={"server_settings": {**server_settings, "search_path": self.schema}},
+            connect_args={"server_settings": {**server_settings, "search_path": self.schema_name}},
         )
 
     async def seed_strangers(self) -> None:

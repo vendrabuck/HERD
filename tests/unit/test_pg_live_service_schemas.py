@@ -150,6 +150,9 @@ LISTED: dict[str, dict[str, str]] = {
         "services/notifications/tests/test_notification_title_width_live_pg.py": (
             "in-app notifications of a random user; no loop selects them"
         ),
+        "services/user-profile/tests/test_preferences_concurrent_live_pg.py": (
+            "one preferences row of a random user; no loop selects it"
+        ),
         _RESERVATIONS + "test_activity_ledger_live_pg.py": (
             "migration 0024 on the used tables is rolled back; the rest commits COMPLETED "
             "reservations with no classification asked for"
