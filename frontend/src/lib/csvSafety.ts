@@ -9,10 +9,14 @@
 // spreadsheet app treats a leading `'` as a marker that the cell is literal
 // text, and the quote itself is never shown to the user.
 //
+// A value that is one or more apostrophes and then such a value gets one more
+// too, as the backend helper does, so no two values are written as the same
+// cell (issue #2377).
+//
 // Call this BEFORE any RFC 4180 comma/quote/newline escaping step (see
 // ReportingPage.tsx's escapeCsvCell), so the neutralizing quote rides inside
 // that escaping when the value also needs it, not outside it.
-const CSV_FORMULA_TRIGGER = /^ *[=+\-@\t\r]/;
+const CSV_FORMULA_TRIGGER = /^'* *[=+\-@\t\r]/;
 
 export function csvSafeCell(value: string): string {
   return CSV_FORMULA_TRIGGER.test(value) ? `'${value}` : value;
