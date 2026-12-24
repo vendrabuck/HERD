@@ -23,8 +23,9 @@ export const REFUSES_WITH_4XX_OR_503: RemovalOutcomeRule = mayHaveBeenCreated;
 /**
  * The rule of a route that may answer 503 after it acted: a proxy that maps
  * the upstream service's 5xx, or a lost upstream answer, to its own 503 (the
- * reservations service's fork version restore). Only a 4xx means nothing
- * changed; every other failure, a 503 included, may have taken effect.
+ * reservations service's fork version restore, the notifications service's
+ * preferences save). Only a 4xx means nothing changed; every other failure, a
+ * 503 included, may have taken effect.
  */
 export const REFUSES_WITH_4XX_ONLY: RemovalOutcomeRule = (err) => {
   const status = responseStatus(err);
@@ -49,7 +50,8 @@ function refusalText(err: unknown, refusal: RefusalText): string {
  * `RefusalText`); any other failure (no answer, an unreadable one, a 500, a
  * gateway 502 or 504, and a 503 where `rule` is `REFUSES_WITH_4XX_ONLY`) may
  * have taken effect, and `lostText` says so. The notification bell shows it
- * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast.
+ * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast. The save of
+ * the notification settings words its failure by it too (INTEG-UI-5).
  */
 export function removalFailureText(
   err: unknown,

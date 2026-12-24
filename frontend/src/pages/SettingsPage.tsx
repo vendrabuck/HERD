@@ -4,12 +4,18 @@ import { ProfileForm } from "@/components/profile/ProfileForm";
 import { profileSaveErrorText } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { REFUSES_WITH_4XX_ONLY, removalFailureText } from "@/lib/removalOutcome";
 import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
   useUpdateNotificationPreferences,
 } from "@/api/notifications";
 import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
+
+// Notifications answers 503 also when user-profile stored the save and its answer was lost
+// (INTEG-PREFS-3), so only a 4xx says that nothing was stored.
+const SAVE_ANSWER_LOST_TEXT =
+  "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.";
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -104,8 +110,15 @@ export function SettingsPage() {
       await update.mutateAsync(changes);
       saved();
       toast.success("Preferences saved");
-    } catch {
-      toast.error("Failed to save preferences");
+    } catch (err) {
+      toast.error(
+        removalFailureText(
+          err,
+          SAVE_ANSWER_LOST_TEXT,
+          "Failed to save preferences",
+          REFUSES_WITH_4XX_ONLY,
+        ),
+      );
     }
   };
 

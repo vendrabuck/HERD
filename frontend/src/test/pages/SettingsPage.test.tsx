@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -15,6 +15,7 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { PREFERENCES_TIMEOUT_MS } from "@/api/userProfile";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { useAuthStore } from "@/stores/authStore";
 import type { User } from "@/types/auth.types";
@@ -50,6 +51,9 @@ const DEFAULT_PREFS = {
     "reservation.completed": true,
   },
 };
+
+const SAVE_ANSWER_LOST =
+  "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.";
 
 beforeEach(() => {
   toastError.mockClear();
@@ -298,7 +302,7 @@ describe("SettingsPage", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith("Failed to save preferences"),
+      expect(toastError).toHaveBeenCalledWith(SAVE_ANSWER_LOST),
     );
   });
 });
@@ -560,13 +564,100 @@ describe("SettingsPage saves only the switches that were changed", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await screen.findByRole("button", { name: "Saving..." });
+    expect(await screen.findByRole("button", { name: "Saving..." })).toBeDisabled();
     const switches = screen.getAllByRole("checkbox");
     expect(switches).toHaveLength(12);
     switches.forEach((box) => expect(box).toBeDisabled());
     answer();
     await screen.findByRole("button", { name: "Save" });
     switches.forEach((box) => expect(box).toBeEnabled());
+  });
+
+  it.each([
+    [
+      "refused with a reason",
+      () => HttpResponse.json({ detail: "too large to store" }, { status: 413 }),
+      "too large to store",
+    ],
+    ["refused with none", () => HttpResponse.json({}, { status: 400 }), "Failed to save preferences"],
+    // Notifications answers this one also after user-profile stored the save.
+    [
+      "answered 503",
+      () => HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 }),
+      SAVE_ANSWER_LOST,
+    ],
+    ["cut off", () => HttpResponse.error(), SAVE_ANSWER_LOST],
+  ])("a save that is %s says what is known, and keeps its change", async (_how, answer, text) => {
+    click("Email");
+    refuse = answer;
+    await save(toastError);
+    expect(toastError).toHaveBeenCalledWith(text);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Email")).toBeEnabled();
+    expect(screen.getByLabelText("Email")).toBeChecked();
+  });
+
+  it("gives up a save with no answer after the bound, and follows what is stored from then on", async () => {
+    server.use(
+      http.put(
+        "/api/notifications/notifications/preferences",
+        async ({ request }) => {
+          sent.push((await request.json()) as Switches);
+          return new Promise<never>(() => {});
+        },
+        { once: true },
+      ),
+    );
+    click("Email");
+    toastError.mockClear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await act(() => vi.advanceTimersByTimeAsync(PREFERENCES_TIMEOUT_MS - 1000));
+      expect(toastError).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("Email")).toBeDisabled();
+      // Stored after all, and its answer still out when the bound passes.
+      storeFromAnotherTab({ channels: { email: true } });
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      // The page hears of the outcome a turn later.
+      await act(() => vi.advanceTimersByTimeAsync(100));
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(toastError).toHaveBeenCalledExactlyOnceWith(SAVE_ANSWER_LOST);
+    expect(screen.getByLabelText("Email")).toBeEnabled();
+    expect(screen.getByLabelText("Email")).toBeChecked();
+    await waitFor(() =>
+      expect(client.getQueryData(["notifications", "preferences"])).toEqual(stored),
+    );
+    // Another tab takes it back. "Save again" then does not undo that.
+    storeFromAnotherTab({ channels: { email: false } });
+    await readAgain();
+    expect(screen.getByLabelText("Email")).not.toBeChecked();
+    await save();
+    expect(sent).toEqual([
+      { channels: { email: true }, events: {} },
+      { channels: {}, events: {} },
+    ]);
+  });
+
+  it("a save made offline fails at once and is never sent later", async () => {
+    // The browser fails a request made offline; what is counted here is a request made later.
+    refuse = () => HttpResponse.error();
+    click("Email");
+    onlineManager.setOnline(false);
+    try {
+      await save(toastError);
+      expect(toastError).toHaveBeenCalledWith(SAVE_ANSWER_LOST);
+      sent = [];
+      refuse = null;
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await readAgain();
+    expect(sent).toEqual([]);
+    expect(screen.getByLabelText("Email")).toBeEnabled();
+    expect(screen.getByLabelText("Email")).toBeChecked();
   });
 
   it("a read answered before the save does not replace what the save stored", async () => {
