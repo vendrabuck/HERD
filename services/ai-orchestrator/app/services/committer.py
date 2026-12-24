@@ -74,7 +74,8 @@ HTTP_TIMEOUT = 15.0
 # create, from the bounds it sets on its own requests, each counted once at its timeout. A
 # create whose window starts now does more after its own commit, so this counts a booking
 # that starts now, whatever the window. tests/unit/test_booking_wait_parity.py compares each
-# value with reservations' code and fails on a request the create makes that is not counted.
+# value with reservations' code and fails on a request the create makes that is not counted,
+# within the limits its docstring gives.
 #
 # One request of the create to inventory or cabling, but for the topology check.
 BOOKING_REQUEST_SECONDS = 10.0

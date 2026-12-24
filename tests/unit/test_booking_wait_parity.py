@@ -1,51 +1,84 @@
 """Static pin: an AI commit waits for its booking as long as reservations may take to answer
-(issue #2358, AI-COMMIT-12), and nothing between the browser and the commit gives up first.
+(issue #2358, AI-COMMIT-12), and nothing HERD sets between the browser and the commit gives up
+first.
 
 ai-orchestrator works its wait out in `booking_bound_seconds`
 (services/ai-orchestrator/app/services/committer.py) from constants that repeat reservations'
-own bounds. A bound raised in reservations, a request added to its create, or one more
-attempt would leave the commit giving up on a booking that works, which it then tells as one
-of unknown outcome. So this reads the create in reservations' code and compares:
+own bounds. A create that may take longer than they say would leave the commit giving up on a
+booking that works, which it then tells as one of unknown outcome. So this parses the source of
+services/reservations/app and services/common/herd_common, runs none of it, and follows the
+names from the create route: a name, or an attribute, reaches every function, class, and
+assignment at the top level of any of those files that has it, but for `call_service` and
+`retry_with_backoff`, which are judged where they are called. What it finds must be what the
+tables below say:
 
-- `BOOKING_REQUESTS` names every function that opens an HTTP client and can be reached from
-  the create route, by the names each function's body uses, across services/reservations/app
-  (`DYNAMIC_ONLY` are reached for a booking with dynamic requests alone, which the commit
-  never sends); a new one fails here until the wait counts it and the table names it;
-- the timeout of each request, and the attempts and waits of the two retried steps, are the
-  committer's constants;
-- the create calls each step as often as the longest way through it, the one that books a
-  window that starts now, is counted.
+- `BOOKING_REQUESTS`: each definition reached that makes a request, with the committer's
+  constant for it (`DYNAMIC_ONLY` make one for a booking with dynamic requests alone, which the
+  commit never sends). A request is a call of `call_service`, or of a method named in
+  `REQUEST_VERBS` that is awaited, entered, or given an argument named in `REQUEST_ARGUMENTS`,
+  on anything but a database session (`SESSIONS`); a function that names `AsyncClient`, and a
+  definition that names `call_service`, count as making one;
+- each definition in that table makes one request, with one `timeout`, equal to its constant.
+  The timeout must be a number, a constant its file binds once to a number, or a keyword
+  parameter's default that no caller reached from the route overrides;
+- `CALLS`: how often each definition on the way from the route to a request names the next one,
+  itself and a function written inside it included;
+- a loop or a comprehension round a request, or round a step of that way, stands only in
+  `LOOPS`; only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
+  committer's constants; nothing reached names `sleep`; and no definition on the way but the
+  route has a decorator.
 
-Then the chain: the longest a commit takes, from its own bounds, against what the gateway and
-the browser allow. The gateway sets no bound on an answer, and axios is given none
-(frontend/src/test/api/ai.test.tsx pins that). `BROWSER_GIVES_UP_SECONDS` is Firefox's
-default `network.http.response.timeout`. A commit that pushes no configuration ends inside
-it. One that does may not: its pushes alone may take `AI_COMMIT_CONFIG_DEADLINE_S`, and a
-browser that gives up then shows AI-UI-24's words.
+The sum of the longest way is written out in its own test and compared with what
+`booking_bound_seconds` answers, the one function this runs.
 
-Limits. Functions are matched by bare name, so a request made through a method or an
-attribute (`service.fetch(...)`) or inside `herd_common` is not seen. Each request is counted
-once at its timeout, though httpx gives the connect, the write, and the read each that long:
-the margin covers a slow one. Not counted, for the same margin: the locks and the database.
-The way through a create that fails to mark the devices reserved is not read: it makes the
-same attempts and then one release, which is less than the copy of the topology and the read
-again it leaves out. The commit's judgment of its configurations, before its first write, is
-processor time and in no sum here.
+Then the chain: the longest a commit takes, from its own bounds. The gateway sets no bound on
+an answer (docker-compose.yml, infra/traefik/dynamic.yml), and axios is given none
+(frontend/src/test/api/ai.test.tsx pins that). `LONGEST_WITHOUT_PUSHES_SECONDS` is a limit of
+this test's own, five minutes, so that a longer bound in the sum is a decision and not an
+accident. A commit with pushes may take longer: they alone may take
+`AI_COMMIT_CONFIG_DEADLINE_S`. A proxy or a browser that gives up first is AI-UI-24's case.
+
+It also fails on some changes that make no create take longer, and its message says so: a
+step renamed or moved into a definition of its own, a second call that excludes the first or
+runs beside it, a timeout made shorter or written in another way than those above, a sleep of
+nothing, a definition that only shares its name with something the create uses.
+
+Limits, what it does not see:
+
+- a request the route makes through none of the names it uses: in a middleware, or in a package
+  other than the two; one that is none of the calls above, such as a method kept in a variable
+  first (`send = client.post`) in a function that does not name `AsyncClient`; and one httpx
+  repeats by itself (a redirect it follows, a transport's own retries);
+- a function called through a variable: it is counted where it is named, not where it is
+  called. `HANDED_ON`, the read again that the overlap report is given, is followed;
+- which way a create takes: how often the loops in `LOOPS` go round (the status batch sends
+  again only for a release, never for the write a create retries), that two calls in `CALLS`
+  exclude each other, and the code of `retry_with_backoff` beyond its defaults;
+- the way through a create that fails to mark the devices reserved: it makes the same attempts
+  and then one release, less than the copy of the topology and the read again it leaves out;
+- any other wait: the locks and the database, for which the margin is. Each request is counted
+  once at its timeout, though httpx gives the connect, the write, and each read that long: the
+  margin covers a slow one;
+- the commit's judgment of its configurations, processor time before its first write.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
+import functools
+from collections import Counter
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMITTER = REPO_ROOT / "services/ai-orchestrator/app/services/committer.py"
-RESERVATIONS = REPO_ROOT / "services/reservations/app"
+SCANNED = (REPO_ROOT / "services/reservations/app", REPO_ROOT / "services/common/herd_common")
 ROUTE = "create_new_reservation"
 
-# Each function that makes a request of the create, and the committer's constant for it.
+# Each definition that makes a request of the create, and the committer's constant for it.
 BOOKING_REQUESTS = {
     "_fetch_visible_device_ids_strict": "BOOKING_REQUEST_SECONDS",
     "_fetch_devices": "BOOKING_REQUEST_SECONDS",
@@ -54,76 +87,221 @@ BOOKING_REQUESTS = {
     "_create_reservation_fork": "BOOKING_REQUEST_SECONDS",
 }
 DYNAMIC_ONLY = {"_fetch_dynamic_templates", "_fetch_hypervisor_internal"}
-RETRIED = ("create_reservation", "_create_reservation_fork_best_effort")
-BROWSER_GIVES_UP_SECONDS = 300.0
+REQUEST_VERBS = {"get", "post", "put", "patch", "delete", "request", "send", "stream"}
+REQUEST_ARGUMENTS = {"timeout", "headers", "json", "params"}
+SESSIONS = {"db", "own", "session"}
+HANDED_ON = "read_exclusive"
+# How often each definition on the way to a request names the next. The create names the read
+# again and the lost activation once per way through it that ends there.
+CALLS = {
+    "create_new_reservation": {"_fetch_visible_device_ids": 1, "create_reservation": 1},
+    "_fetch_visible_device_ids": {"_fetch_visible_device_ids_strict": 1},
+    "create_reservation": {
+        "_fetch_devices": 1,
+        "_validate_topology_connectivity": 1,
+        "_validate_dynamic_requests": 1,
+        "_reserve_attempt": 1,
+        "_lost_activation_race": 3,
+        "_revert_flipped_devices_best_effort": 1,
+        "_create_reservation_fork_best_effort": 1,
+        "_exclusive_read_with_token": 2,
+        "_report_overlaps_after_exclusive_flip": 2,
+    },
+    "_validate_dynamic_requests": {
+        "_fetch_dynamic_templates": 1,
+        "_fetch_hypervisor_internal": 1,
+    },
+    "_fetch_dynamic_templates": {"fetch_one": 1},
+    "_reserve_attempt": {"_update_device_statuses": 1},
+    "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
+    "_revert_flipped_devices_best_effort": {"_update_device_statuses": 1},
+    "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
+    "_exclusive_read_with_token": {"_fetch_devices": 1, "read": 1},
+    "_report_overlaps_after_exclusive_flip": {"_report_overlaps": 1, "read_exclusive": 1},
+    "_report_overlaps": {"read_exclusive": 1},
+}
+# The hypervisors of dynamic requests, and the status batch.
+LOOPS = {"_validate_dynamic_requests", "_fetch_dynamic_templates", "_update_device_statuses"}
+RETRIED = {"create_reservation", "_create_reservation_fork_best_effort"}
+LONGEST_WITHOUT_PUSHES_SECONDS = 300.0
+
+WHAT_TO_DO = (
+    "A booking may now take longer than an AI commit waits for it. Find the longest way through "
+    "reservations' create again. If it is longer, bring booking_bound_seconds and its constants "
+    "in services/ai-orchestrator/app/services/committer.py, AI-COMMIT-12 in "
+    "docs/specs/ai-features.md, and this file's tables and sum to it. If it is not (a step was "
+    "renamed or moved, or its timeout is shorter), change this file's tables, or the constant "
+    "and the rule."
+)
 
 Function = ast.FunctionDef | ast.AsyncFunctionDef
+Definitions = dict[str, list[tuple[Path, ast.stmt]]]
 
 
+def _told(what: str) -> str:
+    return f"{what}\n{WHAT_TO_DO}"
+
+
+@functools.cache
+def _tree(path: Path) -> ast.Module:
+    """A file's code, with each name imported `as` another under its own name again."""
+    tree = ast.parse(path.read_text())
+    own = {
+        alias.asname: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.asname
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            node.id = own.get(node.id, node.id)
+    return tree
+
+
+def _bound(code: ast.AST) -> list[str]:
+    """The names a piece of code assigns, once for each time it does."""
+    names = (n for n in ast.walk(code) if isinstance(n, ast.Name))
+    return [n.id for n in names if isinstance(n.ctx, ast.Store)]
+
+
+@functools.cache
 def _constants(path: Path) -> dict[str, object]:
-    found = {}
-    for stmt in ast.parse(path.read_text()).body:
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name):
+    """The literals a file binds at its top level to names it assigns nowhere else."""
+    tree, found = _tree(path), {}
+    times = Counter(_bound(tree))
+    for stmt in tree.body:
+        target = stmt.targets[0] if isinstance(stmt, ast.Assign) else getattr(stmt, "target", None)
+        if isinstance(target, ast.Name) and getattr(stmt, "value", None) and times[target.id] == 1:
             try:
-                found[stmt.targets[0].id] = ast.literal_eval(stmt.value)
+                found[target.id] = ast.literal_eval(stmt.value)
             except ValueError:
                 continue
     return found
 
 
-def _functions() -> dict[str, list[tuple[Path, Function]]]:
-    """Every module-level function of reservations, by name."""
-    found: dict[str, list[tuple[Path, Function]]] = {}
-    for path in sorted(RESERVATIONS.rglob("*.py")):
-        for stmt in ast.parse(path.read_text()).body:
-            if isinstance(stmt, Function):
-                found.setdefault(stmt.name, []).append((path, stmt))
+@functools.cache
+def _definitions() -> Definitions:
+    """Every function, class, and assignment at the top level of a scanned file, by name."""
+    found: Definitions = {}
+    for path in sorted(p for root in SCANNED for p in root.rglob("*.py")):
+        for stmt in _tree(path).body:
+            if isinstance(stmt, Function | ast.ClassDef):
+                names = [stmt.name]
+            else:
+                names = _bound(stmt) if isinstance(stmt, ast.Assign | ast.AnnAssign) else []
+            for name in names:
+                found.setdefault(name, []).append((path, stmt))
     return found
 
 
-def _names(function: Function) -> list[str]:
-    return [n.id for n in ast.walk(function) if isinstance(n, ast.Name)]
+@functools.cache
+def _used(code: ast.AST) -> tuple[str, ...]:
+    """Every name and attribute a piece of code uses."""
+    nodes = tuple(ast.walk(code))
+    names = tuple(n.id for n in nodes if isinstance(n, ast.Name))
+    return names + tuple(n.attr for n in nodes if isinstance(n, ast.Attribute))
 
 
-def _reached(functions, start: str) -> set[str]:
-    assert start in functions, f"reservations has no {start}"
-    reached, waiting = set(), [start]
+def _reached(definitions: Definitions) -> dict[str, list[ast.stmt]]:
+    assert ROUTE in definitions, _told(f"reservations has no {ROUTE}")
+    reached, waiting = {}, [ROUTE]
     while waiting:
         name = waiting.pop()
-        if name in reached:
+        # These two are read for what they are, where they are called.
+        if name in reached or name in {"call_service", "retry_with_backoff"}:
             continue
-        reached.add(name)
-        for _path, function in functions[name]:
-            waiting += [n for n in _names(function) if n in functions]
+        reached[name] = [node for _path, node in definitions[name]]
+        waiting += [n for node in reached[name] for n in _used(node) if n in definitions]
     return reached
 
 
-def _opens_a_client(function: Function) -> bool:
-    return any(isinstance(n, ast.Attribute) and n.attr == "AsyncClient" for n in ast.walk(function))
+@functools.cache
+def _requests(code: ast.AST) -> list[ast.Call]:
+    run = {n.value for n in ast.walk(code) if isinstance(n, ast.Await)}
+    run |= {n.context_expr for n in ast.walk(code) if isinstance(n, ast.withitem)}
+    found = []
+    for call in (n for n in ast.walk(code) if isinstance(n, ast.Call)):
+        called = getattr(call.func, "attr", getattr(call.func, "id", None))
+        asks = call in run or not REQUEST_ARGUMENTS.isdisjoint(k.arg for k in call.keywords)
+        method = isinstance(call.func, ast.Attribute) and called in REQUEST_VERBS
+        on_a_session = method and getattr(call.func.value, "id", None) in SESSIONS
+        if called == "call_service" or (method and asks and not on_a_session):
+            found.append(call)
+    return found
 
 
-def _one(functions, name: str) -> tuple[Path, Function]:
-    assert len(functions[name]) == 1, f"reservations has more than one {name}"
-    return functions[name][0]
+@functools.cache
+def _asks(code: ast.AST) -> bool:
+    client = isinstance(code, Function) and "AsyncClient" in _used(code)
+    return client or "call_service" in _used(code) or bool(_requests(code))
 
 
-def _calls(function: Function, name: str) -> list[ast.Call]:
-    return [
-        n
-        for n in ast.walk(function)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
-    ]
+def _on_the_way(reached: dict[str, list[ast.stmt]]) -> dict[str, dict[str, int]]:
+    """Each definition reached that names one which makes a request, or one on the way to it,
+    with how often it names each."""
+    asking = {name for name, nodes in reached.items() if any(map(_asks, nodes))} | {HANDED_ON}
+    calls: dict[str, dict[str, int]] = {}
+    while True:
+        found = {}
+        for name, nodes in reached.items():
+            on_it = asking | set(calls)
+            for inner in (n for node in nodes for n in ast.walk(node) if n not in nodes):
+                if isinstance(inner, Function):
+                    if _asks(inner) or not on_it.isdisjoint(_used(inner)):
+                        on_it = on_it | {inner.name}
+            counts = Counter(n for node in nodes for n in _used(node) if n in on_it)
+            if counts:
+                found[name] = dict(counts)
+        if found == calls:
+            return calls
+        calls = found
 
 
-def _value(node: ast.expr, path: Path, function: Function) -> object:
-    """A literal, a constant of the module, or a parameter's default."""
-    if not isinstance(node, ast.Name):
+@functools.cache
+def _repeated(code: ast.AST) -> list[ast.AST]:
+    """What a piece of code runs once for each round of a loop or a comprehension."""
+    found: list[ast.AST] = []
+    for node in ast.walk(code):
+        if isinstance(node, ast.For | ast.AsyncFor):
+            found += node.body
+        elif isinstance(node, ast.While):
+            found += [node.test, *node.body]
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.GeneratorExp | ast.DictComp):
+            first = node.generators[0].iter
+            found += [n for n in ast.iter_child_nodes(node) if not isinstance(n, ast.comprehension)]
+            found += [n for g in node.generators for n in (g.iter, *g.ifs) if n is not first]
+    return found
+
+
+def _one(definitions: Definitions, name: str) -> tuple[Path, Function]:
+    found = [(p, n) for p, n in definitions.get(name, []) if isinstance(n, Function)]
+    assert len(found) == 1, _told(f"{len(found)} functions are named {name}, and not one")
+    return found[0]
+
+
+def _value(node: ast.expr, name: str, definitions: Definitions) -> object:
+    """What an argument in the function `name` is: a literal, a constant of its file, or the
+    default of a keyword parameter that no caller reached gives, itself one of the two."""
+    path, function = _one(definitions, name)
+    what = _told(f"{name}: {ast.unparse(node)} is no number that can be read here")
+    parameters = zip(function.args.kwonlyargs, function.args.kw_defaults, strict=True)
+    defaults = {a.arg: default for a, default in parameters if default is not None}
+    if isinstance(node, ast.Name):
+        assert node.id not in _bound(function), what
+        for caller, codes in _reached(definitions).items() if node.id in defaults else ():
+            for call in (n for code in codes for n in ast.walk(code) if isinstance(n, ast.Call)):
+                named = [getattr(n, "attr", getattr(n, "id", "")) for n in (call.func, *call.args)]
+                overrides = name in named and {node.id, None} & {k.arg for k in call.keywords}
+                assert not overrides, _told(f"{caller} gives {name} its {node.id}")
+        node = defaults.get(node.id, node)
+    if isinstance(node, ast.Name):
+        assert node.id in _constants(path), what
+        return _constants(path)[node.id]
+    try:
         return ast.literal_eval(node)
-    arguments = function.args
-    defaults = dict(zip([a.arg for a in arguments.kwonlyargs], arguments.kw_defaults, strict=True))
-    if node.id in defaults:
-        return ast.literal_eval(defaults[node.id])
-    return _constants(path)[node.id]
+    except ValueError:
+        raise AssertionError(what) from None
 
 
 def _booking_bound() -> float:
@@ -138,14 +316,165 @@ def _booking_bound() -> float:
     return namespace["booking_bound_seconds"]()
 
 
+def _judge_requests(definitions: Definitions) -> None:
+    asking = {n for n, nodes in _reached(definitions).items() if any(map(_asks, nodes))}
+    counted = set(BOOKING_REQUESTS) | DYNAMIC_ONLY
+    assert asking == counted, _told(
+        f"requests not counted: {sorted(asking - counted)}; gone: {sorted(counted - asking)}"
+    )
+
+
+def _judge_timeouts(definitions: Definitions) -> None:
+    for name, constant in BOOKING_REQUESTS.items():
+        _path, function = _one(definitions, name)
+        requests = _requests(function)
+        assert len(requests) == 1, _told(f"{name} makes {len(requests)} requests, and not one")
+        timeouts = [
+            _value(keyword.value, name, definitions)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            for keyword in node.keywords
+            if keyword.arg == "timeout"
+        ]
+        expected = _constants(COMMITTER)[constant]
+        assert timeouts == [expected], _told(f"{name}: timeouts {timeouts}, {constant} {expected}")
+
+
+def _judge_retries(definitions: Definitions) -> None:
+    _path, retry = _one(definitions, "retry_with_backoff")
+    parameters = zip(retry.args.kwonlyargs, retry.args.kw_defaults, strict=True)
+    defaults = {a.arg: default for a, default in parameters}
+    counted = _constants(COMMITTER)["BOOKING_RETRY_WAITS_SECONDS"]
+    for name in RETRIED:
+        _path, function = _one(definitions, name)
+        calls = [
+            n
+            for n in ast.walk(function)
+            if isinstance(n, ast.Call) and "retry_with_backoff" in _used(n.func)
+        ]
+        assert len(calls) == 1, _told(f"{name} retries {len(calls)} steps, and not one")
+        given = {k.arg: k.value for k in calls[0].keywords}
+        assert None not in given, _told(
+            f"{name} gives its retry arguments that are not written out"
+        )
+        attempts, first, factor, most = (
+            _value(given[k], name, definitions) if k in given else ast.literal_eval(defaults[k])
+            for k in ("attempts", "initial_delay", "factor", "max_delay")
+        )
+        waits = tuple(min(first * factor**n, most) for n in range(attempts - 1))
+        assert waits == counted, _told(f"{name} waits {waits} between its attempts, not {counted}")
+
+
+def _judge_calls(definitions: Definitions) -> None:
+    calls = _on_the_way(_reached(definitions))
+    changed = {n: calls.get(n) for n in {*calls, *CALLS} if calls.get(n) != CALLS.get(n)}
+    assert not changed, _told(f"what these call on the way to a request has changed: {changed}")
+
+
+def _judge_repeats(definitions: Definitions) -> None:
+    way = set(CALLS) | set(BOOKING_REQUESTS) | {name for calls in CALLS.values() for name in calls}
+    found = {"retry": set(), "sleep": set(), "loop": set(), "are decorated": set()}
+    for name, nodes in _reached(definitions).items():
+        used = {n for node in nodes for n in _used(node)}
+        if "retry_with_backoff" in used:
+            found["retry"].add(name)
+        if "sleep" in used:
+            found["sleep"].add(name)
+        if any(_asks(r) or not way.isdisjoint(_used(r)) for n in nodes for r in _repeated(n)):
+            found["loop"].add(name)
+        if name in way - {ROUTE} and any(getattr(n, "decorator_list", None) for n in nodes):
+            found["are decorated"].add(name)
+    expected = {"retry": RETRIED, "sleep": set(), "loop": LOOPS, "are decorated": set()}
+    for what, names in expected.items():
+        assert found[what] == names, _told(f"{sorted(found[what])} {what}, not {sorted(names)}")
+
+
+JUDGES = (_judge_requests, _judge_timeouts, _judge_retries, _judge_calls, _judge_repeats)
+
+
 def test_every_request_of_the_create_is_one_the_wait_counts():
-    functions = _functions()
-    asking = {
-        name
-        for name in _reached(functions, ROUTE)
-        if any(_opens_a_client(function) for _path, function in functions[name])
-    }
-    assert asking == set(BOOKING_REQUESTS) | DYNAMIC_ONLY
+    _judge_requests(_definitions())
+
+
+def test_each_request_has_the_timeout_the_wait_counts_for_it():
+    _judge_timeouts(_definitions())
+
+
+def test_each_retried_step_has_the_attempts_and_waits_the_wait_counts():
+    _judge_retries(_definitions())
+
+
+def test_each_function_on_the_way_to_a_request_calls_the_next_as_often_as_counted():
+    _judge_calls(_definitions())
+
+
+def test_nothing_on_the_way_repeats_or_sleeps_but_the_steps_named_for_it():
+    _judge_repeats(_definitions())
+
+
+def _with(name: str, code: str) -> Definitions:
+    """The definitions with `code` put first in the function `name`, and anything it defines
+    at its own top level put beside it."""
+    definitions = {n: list(found) for n, found in _definitions().items()}
+    path, function = _one(definitions, name)
+    changed = copy.deepcopy(function)
+    for stmt in ast.parse(code).body:
+        if isinstance(stmt, Function):
+            definitions[stmt.name] = [(path, stmt)]
+        else:
+            changed.body.insert(0, stmt)
+    definitions[name] = [(path, changed)]
+    return definitions
+
+
+ASK = "call_service(url, 'GET', '/', timeout=10.0, auth=auth)"
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("create_reservation", "await _fetch_devices(ids, token)"),
+        ("create_reservation", "await reservation_service._fetch_devices(ids, token)"),
+        ("create_reservation", f"await more()\nasync def more():\n    await {ASK}"),
+        ("create_reservation", "await more()\nasync def more():\n    await HTTP.get(url)"),
+        ("create_reservation", "await _fetch_devices_for_edit(ids, held, token)"),
+        ("_device_names", "asyncio.sleep(60)"),
+        ("_fetch_devices", f"await {ASK}"),
+        ("_fetch_devices", "await client.post(url)"),
+        ("_fetch_devices", "await _fetch_devices(ids, token)"),
+        (
+            "_fetch_visible_device_ids",
+            "for _ in ids:\n    await _fetch_visible_device_ids_strict(u, t)",
+        ),
+        ("_fetch_visible_device_ids", "await retry_with_backoff(more)"),
+        ("_create_reservation_fork_best_effort", "await _one_try()"),
+        ("_report_overlaps", "await read_exclusive(ids)"),
+    ],
+)
+def test_a_create_that_asks_or_waits_once_more_is_found(name, code):
+    changed, found = _with(name, code), []
+    for judge in JUDGES:
+        try:
+            judge(changed)
+        except AssertionError as exc:
+            found.append(str(exc))
+    assert found and all(WHAT_TO_DO in text for text in found)
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [
+        ("create_reservation", "logger.info('booking %s', data.device_ids)"),
+        ("create_reservation", "row = await db.get(Reservation, user_id)"),
+        ("create_reservation", "note(data)\ndef note(data):\n    return data.get('timeout')"),
+        ("_fetch_devices", "ids = [str(d) for d in device_ids]"),
+        ("_fetch_devices", "'''Ask again with call_service, in a loop.'''"),
+    ],
+)
+def test_a_create_that_takes_no_longer_passes(name, code):
+    changed = _with(name, code)
+    for judge in JUDGES:
+        judge(changed)
 
 
 def test_the_commit_sends_no_dynamic_request():
@@ -164,52 +493,10 @@ def test_the_commit_sends_no_dynamic_request():
     assert "device_ids" in keys and "dynamic_requests" not in keys
 
 
-def test_each_request_has_the_timeout_the_wait_counts_for_it():
-    functions, committer = _functions(), _constants(COMMITTER)
-    for name, constant in BOOKING_REQUESTS.items():
-        path, function = _one(functions, name)
-        timeouts = [
-            _value(keyword.value, path, function)
-            for node in ast.walk(function)
-            if isinstance(node, ast.Call)
-            for keyword in node.keywords
-            if keyword.arg == "timeout"
-        ]
-        assert timeouts == [committer[constant]], f"{name}: {timeouts}, {constant}"
-
-
-def test_each_retried_step_has_the_attempts_and_waits_the_wait_counts():
-    functions, committer = _functions(), _constants(COMMITTER)
-    for name in RETRIED:
-        path, function = _one(functions, name)
-        [call] = _calls(function, "retry_with_backoff")
-        given = {
-            k.arg: _value(k.value, path, function) for k in call.keywords if k.arg != "retryable"
-        }
-        waits = tuple(
-            min(given["initial_delay"] * given["factor"] ** n, given["max_delay"])
-            for n in range(given["attempts"] - 1)
-        )
-        assert waits == committer["BOOKING_RETRY_WAITS_SECONDS"], name
-
-
-def test_the_create_makes_each_step_as_often_as_the_wait_counts_it():
+def test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create():
     """The visible devices, the devices, the check; the two retried steps; the devices again.
-    The read again is written twice, on two ways through the create that exclude each other
-    (a later start returns after its own)."""
-    functions = _functions()
-    _path, create = _one(functions, "create_reservation")
-    steps = {
-        "_fetch_devices": 1,
-        "_validate_topology_connectivity": 1,
-        "_reserve_attempt": 1,
-        "_create_reservation_fork_best_effort": 1,
-        "_report_overlaps_after_exclusive_flip": 2,
-    }
-    assert {step: len(_calls(create, step)) for step in steps} == steps
-    [fork] = _calls(create, "_create_reservation_fork_best_effort")
-    assert not {"attempts", "deadline_seconds"} & {k.arg for k in fork.keywords}
-
+    `CALLS` counts the read again twice, on two ways through the create that exclude each
+    other (a later start returns after its own)."""
     committer = _constants(COMMITTER)
     request = committer["BOOKING_REQUEST_SECONDS"]
     waits = committer["BOOKING_RETRY_WAITS_SECONDS"]
@@ -226,7 +513,7 @@ def test_the_create_makes_each_step_as_often_as_the_wait_counts_it():
     assert committer["BOOKING_MARGIN_SECONDS"] >= request
 
 
-def test_a_commit_that_pushes_nothing_ends_before_a_browser_gives_up():
+def test_a_commit_that_pushes_nothing_ends_within_five_minutes():
     committer = _constants(COMMITTER)
     each = committer["HTTP_TIMEOUT"]
     longest = (
@@ -237,7 +524,7 @@ def test_a_commit_that_pushes_nothing_ends_before_a_browser_gives_up():
         + committer["BOOKING_MARGIN_SECONDS"]
         + each  # the topology's delete
     )
-    assert longest < BROWSER_GIVES_UP_SECONDS, longest
+    assert longest < LONGEST_WITHOUT_PUSHES_SECONDS, longest
 
 
 def test_the_gateway_sets_no_bound_on_an_answer():
@@ -245,6 +532,6 @@ def test_the_gateway_sets_no_bound_on_an_answer():
     given here must be longer than a commit with its pushes."""
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
     said = " ".join(str(part) for part in compose["services"]["traefik"]["command"]).lower()
-    said += (REPO_ROOT / "infra/traefik/dynamic.yml").read_text().lower()
+    said += str(yaml.safe_load((REPO_ROOT / "infra/traefik/dynamic.yml").read_text())).lower()
     for bound in ("writetimeout", "responseheadertimeout", "forwardingtimeouts"):
         assert bound not in said, f"the gateway now sets {bound}: judge it against AI-COMMIT-12"
