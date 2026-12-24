@@ -770,6 +770,57 @@ describe("TopologyEditorPage version Restore on the real canvas: one restore per
     expect(restores).toBe(2);
   });
 
+  // A booking made in the window already gets the restored topology, so Reserve compares
+  // the canvas on screen with that one, not with the canvas from before the Restore
+  // (issue #2343, TOPO-UI-9).
+  async function reserveInTheWindow(): Promise<HTMLElement> {
+    pathsFound();
+    await openLoaded(true);
+    holdRestoreLoad();
+    restoreAnswer = { ...restoreAnswer, edges: STORED.edges.slice(1) };
+    const dialog = await confirmIntoTheWindow();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    reserve();
+    expect(screen.queryByLabelText("Purpose (optional)")).toBeNull();
+    return screen.findByRole("dialog", RESERVE_QUESTION);
+  }
+
+  it("Reserve in the window asks, and with the restored canvas on screen opens the form and saves nothing", async () => {
+    const question = await reserveInTheWindow();
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    fireEvent.click(within(question).getByRole("button", { name: "Save and reserve" }));
+    expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
+    expect(puts).toEqual([]);
+  });
+
+  it("Save and reserve in the window opens no form once the restored canvas landed before the save was answered", async () => {
+    const question = await reserveInTheWindow();
+    let answerSave: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answerSave = resolve;
+    });
+    let saves = 0;
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async () => {
+        saves += 1;
+        await answered;
+        return HttpResponse.json({ ...TOPOLOGY, revision: 9, canvas_data: STORED });
+      }),
+    );
+    fireEvent.click(within(question).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(saves).toBe(1));
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await act(async () => answerSave());
+    await waitFor(() => expect(screen.queryByRole("dialog", RESERVE_QUESTION)).toBeNull());
+    expect(screen.queryByLabelText("Purpose (optional)")).toBeNull();
+  });
+
   it("an editor unmounted in the window writes nothing when the load lands and logs no React error", async () => {
     const consoleError = vi.spyOn(console, "error");
     try {

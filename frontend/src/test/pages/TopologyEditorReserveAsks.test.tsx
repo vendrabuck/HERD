@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { Route, Routes, useLocation } from "react-router-dom";
+import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeChangeset, type Node } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
@@ -202,6 +202,7 @@ async function open() {
     <QueryClientProvider client={client}>
       <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
         <Path />
+        <Link to="/elsewhere">Elsewhere</Link>
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
           <Route path="*" element={<div>another page</div>} />
@@ -563,6 +564,43 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     pressReserve();
     expect(cloneQuestion()).toBeNull();
     expect(question()).not.toBeNull();
+  });
+
+  it.each([
+    ["and planned instances, which it does not hold", true, " Dynamic placeholders are not saved; add them again before you reserve."],
+    ["and nothing else", false, ""],
+  ])("the clone opens with a message that names it: with an edit %s", async (_label, planned, more) => {
+    signInAs("u-other");
+    serve();
+    await open();
+    addDevice();
+    if (planned) act(() => store().addDeviceNode(placeholder(2)));
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(CLONE_ID));
+    expect(toastSuccess.mock.calls.map(([message]) => toastText(message))).toEqual([
+      "Topology cloned as \u2068Shared lab (copy)\u2069, with this canvas. You can reserve it from here." + more,
+    ]);
+    expect(cloneQuestion()).toBeNull();
+  });
+
+  it("a person who left the editor while the clone was being saved is not taken to it", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    const put = held();
+    lab.answer.put = () => put.until;
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() => expect(lab.sent.puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("another page")).toBeInTheDocument();
+    put.release();
+    await waitFor(() => expect(lab.stored(CLONE_ID).revision).toBe(8));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(screen.getByTestId("path")).toHaveTextContent("/elsewhere");
   });
 
   it("a clone that fails says why and changes nothing", async () => {

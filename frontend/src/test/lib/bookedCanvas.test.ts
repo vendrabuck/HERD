@@ -80,6 +80,11 @@ describe("bookingDiffers: a booking would hold something else (issue #2343)", ()
     expectBothWays(routes({ routes: [ROUTE], mode: "x" }), SAVED, true);
   });
 
+  it("a line moved from one network element to another", () => {
+    const both = nodes(A, B, V, element("n-w", "el-w"));
+    expectBothWays({ ...both, edges: [AB, { ...AV, target: "n-w" }] }, both, true);
+  });
+
   it("a stored device still marked as proposed: the server counts the device, the editor leaves it off", () => {
     const ghost = device("n-p", "d-p", { isProposal: true });
     expectBothWays(SAVED, { ...SAVED, nodes: [...SAVED.nodes, ghost] }, true);
@@ -110,7 +115,15 @@ describe("bookingDiffers: a booking would hold the same", () => {
       "a line's id, handles, port ids, and path status",
       edges(line("e-new", "n-a", "n-b", { source_port_name: "eth1", target_port_name: "eth2", source_port_id: "p", pathValid: false, pathHopCount: 4, portsCabled: true }, { sourceHandle: "top", selected: true }), AV),
     ],
+    [
+      "a network element on a new node, with its line",
+      { ...SAVED, nodes: [A, B, element("n-new", "el-v")], edges: [AB, { ...AV, target: "n-new" }] },
+    ],
     ["nodes and lines in another order", { ...SAVED, nodes: [V, B, A], edges: [AV, AB] }],
+    [
+      "a route's fields in another order",
+      routes({ routes: [{ virtual_router: null, interface: "eth1", next_hop: null, destination: "10.0.0.0/24" }] }),
+    ],
     ["a route listed twice", routes({ routes: [ROUTE, ROUTE] })],
     ["a route's blank next hop as an empty text or left out", routes({ routes: [{ destination: "10.0.0.0/24", interface: "eth1", next_hop: "" }] })],
     ["a proposed line", edges(AB, AV, line("e-p", "n-a", "n-b", { isProposal: true }))],
