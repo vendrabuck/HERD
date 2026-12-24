@@ -82,11 +82,11 @@ const moveText = (count: number) => (count === 0 ? "Move" : `Move ${count}`);
 function droppedText(count: number) {
   if (count === 0) return "";
   return count === 1
-    ? "1 ticked item is no longer listed, so it was unticked."
-    : `${count} ticked items are no longer listed, so they were unticked.`;
+    ? "1 ticked item left the list, so it was unticked."
+    : `${count} ticked items left the list, so they were unticked.`;
 }
 
-// Two lines are reserved: the text takes two in a dialog's pane, and the rows under
+// Two lines are reserved: the text can take two in a narrow pane, and the rows under
 // the pointer must not move when it appears.
 const DROPPED_CLASS = "min-h-8 text-xs text-gray-600";
 

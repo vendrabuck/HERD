@@ -241,14 +241,14 @@ describe.each([
     tick("user2");
     expect(said()).toEqual(["", ""]);
     search("user");
-    expect(said()).toEqual(inPane("1 ticked item is no longer listed, so it was unticked."));
+    expect(said()).toEqual(inPane("1 ticked item left the list, so it was unticked."));
     search("user2");
     search("");
-    expect(said()).toEqual(inPane("2 ticked items are no longer listed, so they were unticked."));
+    expect(said()).toEqual(inPane("2 ticked items left the list, so they were unticked."));
     tick("user1");
     expect(said()).toEqual(["", ""]);
     setItems(people.filter((p) => p.id !== "u1"));
-    expect(said()).toEqual(inPane("1 ticked item is no longer listed, so it was unticked."));
+    expect(said()).toEqual(inPane("1 ticked item left the list, so it was unticked."));
     fireEvent.click(moveButton());
     expect(said()).toEqual(["", ""]);
     // What a move took leaves the pane without a word: it was not unticked by the page.

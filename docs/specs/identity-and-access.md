@@ -1479,8 +1479,8 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   after a refused move they are ticked again by hand; it leaves the other pane's ticks
   and both searches. The pane says how many ticks were dropped, in a status line under
   its search box (`role="status"`, so a screen reader announces a change of it politely):
-  `1 ticked item is no longer listed, so it was unticked.`, or, with their number,
-  `2 ticked items are no longer listed, so they were unticked.` The number counts every
+  `1 ticked item left the list, so it was unticked.`, or, with their number,
+  `2 ticked items left the list, so they were unticked.` The number counts every
   tick dropped since the last tick, untick, or move in that pane, any of which empties
   the line; the line stays when a dropped item is listed again. The rule is the page's:
   the bulk routes judge the ids alone and cannot know what was listed (IAM-GROUP-8,
