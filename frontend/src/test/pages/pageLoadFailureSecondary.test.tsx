@@ -71,6 +71,15 @@ const DEVICE = {
   resolved_poll_interval_seconds: null,
 };
 
+const HEALTH = {
+  device_id: "dev-1",
+  last_polled_at: null,
+  last_status: "UNKNOWN",
+  last_run_id: null,
+  consecutive_failures: 0,
+  next_poll_at: null,
+};
+
 const PORT = {
   id: "p1",
   device_id: "dev-1",
@@ -375,6 +384,7 @@ const SPECS: SecondarySpec[] = [
       ok("/api/inventory/templates", page([])),
       ok("/api/cabling/connections", page([])),
       ok("/api/inventory/device-groups/device/dev-1", []),
+      ok("/api/execution/device-health/dev-1", HEALTH),
       flaky("/api/inventory/devices/dev-1/ports", [PORT], "inventory is restarting"),
     ],
     open: async () => {
@@ -392,6 +402,7 @@ const SPECS: SecondarySpec[] = [
       ok("/api/inventory/templates", page([])),
       ok("/api/inventory/devices/dev-1/ports", [PORT]),
       ok("/api/inventory/device-groups/device/dev-1", []),
+      ok("/api/execution/device-health/dev-1", HEALTH),
       flaky("/api/cabling/connections", page([]), "cabling is restarting"),
     ],
     open: async () => {
