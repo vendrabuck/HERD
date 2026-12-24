@@ -2,10 +2,11 @@
 
 Each read has two outcomes. It returns the user's groups, an empty list when auth
 answered that the user has none or that the account is refused; or it raises
-`GroupsUnavailable` when auth did not answer that question (issue #2254). A route turns
-the second into a 503 (`groups_unavailable`), never into "no grant", so a caller that
-can ask again (inventory's apply scheduler) can tell the two apart. Every other caller
-in HERD reads any status but 200 as "no grant".
+`GroupsUnavailable` when auth did not answer that question (issue #2254), a 200 whose
+body cannot be used included (issue #2256). A route turns the second into a 503
+(`groups_unavailable`), never into "no grant", so a caller that can ask again
+(inventory's apply scheduler) can tell the two apart. Every other caller in HERD reads
+any status but 200 as "no grant".
 """
 
 import logging
@@ -55,8 +56,10 @@ async def _read_groups(
     """The group ids auth answers at `path`, bounded by AUTH_TIMEOUT_SECONDS.
 
     `refused_status` is the one status by which that route says the account itself is
-    refused: no groups. A transport error, any other status, and a body that is not a
-    list of objects with a UUID `id` raise `GroupsUnavailable`.
+    refused: no groups. A transport error, any other status, and a 200 body that cannot
+    be used raise `GroupsUnavailable`: one `read_json_body` refuses (not JSON, nested too
+    deep, not a list), or a list with one entry that is not an object with a UUID `id` in
+    the canonical spelling (`is_uuid_text`).
     """
     try:
         resp = await call_service(

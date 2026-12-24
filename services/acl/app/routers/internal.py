@@ -50,9 +50,10 @@ async def check_permission_internal(
     """Same shape and evaluation as POST /check, token-guarded instead of JWT-guarded.
 
     `allowed` is false only when that is known: the user's groups hold no such grant, or
-    auth answered that the account is unknown or inactive. When auth did not answer, the
-    route answers 503 (issue #2254), so the caller does not record "not authorized" for
-    a question nobody answered.
+    auth answered that the account is unknown or inactive. When auth did not answer, or
+    answered a body that cannot be used (issue #2256), the route answers 503 (issue
+    #2254), so the caller does not record "not authorized" for a question nobody
+    answered.
     """
     try:
         group_ids = await fetch_user_groups_internal(

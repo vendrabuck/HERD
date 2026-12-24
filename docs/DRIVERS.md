@@ -2057,7 +2057,11 @@ the driver's environment. (On a device template the rule is the other way round:
 the template does not define as a field of a known non-password type is masked and
 withheld like a password field, `herd_common.field_masking`; such a key that the
 template does not define at all is withheld from the environment by its own key only,
-so a field the template defines under the same key in another case keeps its variable.) A recipe that produces a credential for the
+so a field the template defines under the same key in another case keeps its variable.)
+Both rules need a template that names its fields: for one whose stored sections are
+null, empty, or not sections of fields (INV-TPL-34), of either type, a non-admin read
+answers none of the device's values (INV-RED-6) and none is copied into the driver's
+environment. A recipe that produces a credential for the
 instance (a generated root password, an API key, an SSH private key) must therefore
 either:
 
