@@ -55,7 +55,7 @@ from app.main import app
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
-from app.routers.reservations import ForkCanvasBody, ForkSaveBody, bearer_scheme
+from app.routers.reservations import ForkCanvasBody, ForkRestoreBody, ForkSaveBody, bearer_scheme
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -73,11 +73,16 @@ VERSION_ID = str(uuid.uuid4())
 TOKEN = "fork-routes-internal-token"
 
 CANVAS = {"nodes": [{"id": "n1"}], "edges": []}
-FORK_BODIES = {ForkCanvasBody: {"canvas_data": CANVAS}, ForkSaveBody: {"canvas_data": CANVAS}}
+FORK_BODIES = {
+    ForkCanvasBody: {"canvas_data": CANVAS},
+    ForkSaveBody: {"canvas_data": CANVAS},
+    ForkRestoreBody | None: {},
+}
 
-# The upstream call each route makes, as (service, method, path, body). The body is
-# what the route must send: None, the canvas alone, or the save body that RES-FORK-7
-# stamps with the caller and the reservation's own devices.
+# The upstream call each route makes, as (service, method, path, body). The body is None
+# for no body at all, or what a canvas write must send beside its `apply_by`
+# (RES-FORK-26): nothing more, the canvas alone, or the save body that RES-FORK-7 stamps
+# with the caller and the reservation's own devices.
 UPSTREAM = {
     ("GET", "/{reservation_id}/fork"): (
         "cabling",
@@ -107,7 +112,7 @@ UPSTREAM = {
         "cabling",
         "POST",
         "/internal/forks/{reservation_id}/versions/{version_id}/restore",
-        None,
+        "restore",
     ),
     ("GET", "/{reservation_id}/wiring-status"): (
         "execution",
@@ -390,6 +395,7 @@ async def test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_n
     assert sent.headers.get("Authorization") == (CALLER_BEARER if forwards else None)
     expected_body = {
         None: None,
+        "restore": {},
         "canvas": {"canvas_data": CANVAS},
         "save": {
             "canvas_data": CANVAS,
@@ -397,7 +403,10 @@ async def test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_n
             "member_device_ids": [str(d) for d in target.device_ids],
         },
     }[body_kind]
-    assert (json.loads(sent.content) if sent.content else None) == expected_body
+    sent_body = json.loads(sent.content) if sent.content else None
+    if body_kind is not None:
+        assert sent_body.pop("apply_by")
+    assert sent_body == expected_body
 
 
 # --- RES-FORK-10 and RES-FORK-18: the upstream's answer, relayed or mapped -----------

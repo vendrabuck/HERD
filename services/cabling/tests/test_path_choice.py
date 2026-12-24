@@ -1516,7 +1516,10 @@ async def test_inventory_unavailable_when_pairs_meet_is_503(client, monkeypatch)
     rid = await _new_fork(client)
     resp = await _save(client, rid, _canvas([d1, d2, d3], [(0, 1), (2, 1)]))
     assert resp.status_code == 503
-    assert resp.json()["detail"] == fork_save_service.DEVICE_TYPES_UNAVAILABLE_DETAIL
+    assert resp.json()["detail"] == {
+        "error": "device_types_unavailable",
+        "message": fork_save_service.DEVICE_TYPES_UNAVAILABLE_DETAIL,
+    }
 
 
 # --- BB-PATH-3 reported: validation, the save's refusal, activation ---

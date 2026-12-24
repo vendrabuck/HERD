@@ -9,6 +9,7 @@ import { rejectOnAbort, withClientTimeout } from "@/api/client";
 import {
   FORK_RESTORE_TIMEOUT_MS,
   fetchForkVersion,
+  forkWriteMayBeStored,
   forkVersionKey,
   trackForkWrite,
   useForkVersion,
@@ -22,7 +23,6 @@ import { splitProposalItems } from "@/lib/canvasNodes";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
-import { REFUSES_WITH_4XX_ONLY } from "@/lib/removalOutcome";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
@@ -107,8 +107,8 @@ export interface UseForkVersionPreviewResult {
   isRestoring: boolean;
   // The number of the version whose restore was sent and got no answer that says what
   // became of it, until a later restore lands; null otherwise. The stored draft may be
-  // that version, and a draft or a Commit names no revision the server could refuse it
-  // by, so callers send nothing of the canvas held here (TOPO-UIFORK-15).
+  // that version, and the server would take a draft or a Commit sent now as the newer one,
+  // so callers send nothing of the canvas held here (TOPO-UIFORK-15).
   unsettledRestore: number | null;
 }
 
@@ -342,7 +342,7 @@ export function useForkVersionPreview({
       } catch (err: unknown) {
         // `useRestoreForkVersion`'s onError has shown the failure, by the same rule.
         setIsRestoring(false);
-        if (REFUSES_WITH_4XX_ONLY(err)) setUnsettledRestore(version.version_number);
+        if (forkWriteMayBeStored(err)) setUnsettledRestore(version.version_number);
         return;
       }
       onDraftReplaced?.(splitProposalItems(detail.canvas_data, held).nodes);

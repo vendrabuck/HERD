@@ -93,14 +93,16 @@ logger = logging.getLogger(__name__)
 # first and misreport a slow-but-answering cabling as a transport failure.
 _VALIDATE_TOPOLOGY_TIMEOUT_SECONDS = 20.0
 
-# Issue #759: the fork SAVE forward has the same timeout-inversion hazard S13
-# fixed for validate. Cabling's save gate (`gate_l3_intent`) runs the identical
-# L3 pass, up to the same 12s `l3_validation._L3_PASS_DEADLINE_SECONDS`, inside
-# the locked reconcile; forwarding the save at the default 10s could time out
-# here while cabling goes on to commit, so the caller sees a 503 for a save
-# that actually landed. Needs the same headroom as
-# `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`.
-_FORK_SAVE_TIMEOUT_SECONDS = 20.0
+# How long cabling may take to start the commit of a canvas forwarded to it (issue #2425,
+# RES-FORK-26). Cabling carries on when this service stops waiting, so each forward names
+# the moment its commit must start by (`apply_by`), and cabling refuses it after that.
+# A save needs headroom over cabling's L3 pass (issue #759: `gate_l3_intent` runs up to
+# the 12s `l3_validation._L3_PASS_DEADLINE_SECONDS`); a draft or a restore calls nothing.
+FORK_SAVE_APPLY_SECONDS = 20.0
+FORK_DRAFT_APPLY_SECONDS = 10.0
+# How much longer than that this service waits for the answer. It covers cabling's commit,
+# its answer's way back, and how far the two services' clocks may differ.
+FORK_WRITE_MARGIN_SECONDS = 3.0
 
 # Test-only fault-injection seam (issue #573), mirroring inventory's
 # HERD_FAULT_INJECTION convention (services/inventory/app/routers/devices.py).
@@ -1941,11 +1943,10 @@ async def _cabling_fork_call(
     booking owner does not necessarily own the parent topology, so a JWT-forward
     would 403 against cabling's fork routes.
 
-    `timeout` defaults to 10s, plenty for GET/PUT/archive/restore, none of which
-    fan out to inventory. The save forward needs more (issue #759): it passes
-    `_FORK_SAVE_TIMEOUT_SECONDS` explicitly, matching
-    `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`'s headroom over cabling's L3 pass budget. The
-    fork validation of a device-set PATCH passes the latter, the parent check's own.
+    `timeout` defaults to 10s, plenty for GET and archive, neither of which fans out to
+    inventory. The user's canvas writes (draft, save, restore) pass one that outlasts the
+    `apply_by` they carry (the router's `_cabling_canvas_write`). The fork validation of a
+    device-set PATCH passes `_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS`, the parent check's own.
 
     `on_behalf_of` (issue #1008) is the acting user's ``Bearer <token>``, sent beside
     the internal token on the user-facing fork READ only, so cabling redacts hops on

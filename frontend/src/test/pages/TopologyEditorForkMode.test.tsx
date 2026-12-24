@@ -1890,11 +1890,11 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     );
   });
 
-  it("a transport failure with no detail falls back to the default save-failed message", async () => {
+  it("a refusal with no detail falls back to the default save-failed message", async () => {
     server.use(
       ...baseHandlers(makeFork()),
       http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
-        HttpResponse.json({}, { status: 500 }),
+        HttpResponse.json({}, { status: 400 }),
       ),
     );
     renderPage();

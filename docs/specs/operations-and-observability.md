@@ -4235,13 +4235,13 @@ fixed set (OPS-VALID-7).
   Pinned by: `services/common/tests/test_request_body_limit.py` (`test_messages_are_handed_on_as_received_never_copied_or_joined`, `test_handing_on_a_body_allocates_nothing_that_grows_with_it`, `test_the_cost_per_message_does_not_grow_with_its_size`, `test_through_an_app_an_over_limit_body_costs_less_than_parsing_it`); `services/common/tests/test_request_body_limit_socket.py` (`test_refusing_a_64_mib_chunked_body_holds_no_more_than_the_limit`)
 - **OPS-VALID-12.** A body one HERD service admitted is not refused for its size by the
   service it forwards it to, by decision of the #1466 review. Every outbound call that
-  sends a body (40 call sites in `app/` and `herd_common`, found by a source scan) is
+  sends a body (50 call sites in `app/` and `herd_common`, found by a source scan) is
   classified in the guard's `FORWARDS` table, and a new one fails the guard until it
   is. The scan finds a call with a `json=` or non-`None` `json_body=` keyword; an
   httpx method, `client.request`, `client.stream`, `client.build_request`, or
   `httpx.Request` with a body keyword or a `**` splat; and a call to one of HERD's own
-  forwarders (`call_service`, `_cabling_fork_call`, `_execution_wiring_call`, the
-  facade's `_forward`) with a body by keyword or by position. Each call site is keyed
+  forwarders (`call_service`, `_cabling_fork_call`, `_cabling_canvas_write`,
+  `_execution_wiring_call`, the facade's `_forward`) with a body by keyword or by position. Each call site is keyed
   by its function and its receiver (the method and the URL or path as written, with an
   ordinal for a repeat), never by its line, so a second body call in a classified
   function fails until it is classified and moving a call does not. It does not see a

@@ -17,6 +17,11 @@ End-to-end flows over a running HERD stack:
   left); then save again and assert THAT save both advances the version and
   releases the wire that only the intermediate version had.
 
+- The order of one page session's canvases (issues #2425 and #2426): a save and a restore
+  sent after a newer draft of the same session, and a write past its time, are refused and
+  leave the fork as it was; another session, and a caller that names none, replace the
+  draft as before.
+
 - The port claim at activation (RES-FORK-2, RES-FORK-21): two reservations whose
   paths share one trunk cable; the second is refused at activation, answers why, and
   is wired by the sweep once the first ends.
@@ -761,3 +766,79 @@ async def test_a_fork_save_refused_by_a_port_claim_names_the_holder(admin_client
             await delete_topology_checked(admin_client, topology_id)
         for connection_id in connections:
             await admin_client.delete(f"/cabling/connections/{connection_id}")
+
+
+async def test_an_older_canvas_of_one_session_is_refused_and_changes_nothing(
+    admin_client, base_url, fresh_devices
+):
+    """What a Commit and a draft leave behind when they reach the server in the other order
+    (TOPO-ORDER-1, TOPO-ORDER-2)."""
+    devices = await fresh_devices(2)
+    a_id, b_id = devices[0]["id"], devices[1]["id"]
+    connection_id = await _create_connection(admin_client, a_id, b_id)
+    wired = _canvas_with_edge(a_id, b_id)
+    topology_id = await _create_topology_with_canvas(admin_client, wired)
+    session, other = str(uuid.uuid4()), str(uuid.uuid4())
+    reservation_id: str | None = None
+
+    def moved(x: int, edges: bool) -> dict:
+        nodes = [{**n, "position": {"x": x, "y": 0}} for n in wired["nodes"]]
+        return {"nodes": nodes, "edges": wired["edges"] if edges else []}
+
+    try:
+        reservation_id = await _create_reservation(admin_client, [a_id, b_id], topology_id)
+        fork_url = f"/reservations/{reservation_id}/fork"
+
+        async def fork() -> dict:
+            resp = await admin_client.get(fork_url)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        def body(x: int, number: int, session_id: str = session, edges: bool = True) -> dict:
+            order = {"session_id": session_id, "number": number}
+            return {"canvas_data": moved(x, edges), "write_order": order}
+
+        version_1 = (await fork())["versions"][-1]["id"]
+        drafted = await admin_client.put(f"{fork_url}/canvas", json=body(51, 2))
+        assert drafted.status_code == 200, drafted.text
+        before = await fork()
+        assert len(before["connections"]) == 1
+
+        # The Commit made before the draft: it would also release the reservation's wire.
+        late_save = await admin_client.post(f"{fork_url}/save", json=body(0, 1, edges=False))
+        late_restore = await admin_client.post(
+            f"{fork_url}/versions/{version_1}/restore",
+            json={"write_order": {"session_id": session, "number": 1}},
+        )
+        for late in (late_save, late_restore):
+            assert late.status_code == 409, late.text
+            assert late.json()["detail"]["error"] == "fork_canvas_superseded", late.text
+        assert await fork() == before
+
+        if INTERNAL_TOKEN:
+            expired = await admin_client.put(
+                f"{base_url}/cabling/internal/forks/{reservation_id}/canvas",
+                json={
+                    **body(9, 3),
+                    "apply_by": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+                },
+                headers={"X-Internal-Token": INTERNAL_TOKEN},
+            )
+            assert expired.status_code == 409, expired.text
+            assert expired.json()["detail"]["error"] == "fork_write_expired", expired.text
+            assert await fork() == before
+
+        # The same canvas again, another session's older number, and no session at all.
+        for sent, x in (
+            (body(51, 2), 51),
+            (body(7, 1, other), 7),
+            ({"canvas_data": moved(8, True)}, 8),
+        ):
+            taken = await admin_client.post(f"{fork_url}/save", json=sent)
+            assert taken.status_code == 200, taken.text
+            assert (await fork())["canvas_data"]["nodes"][0]["position"]["x"] == x
+    finally:
+        if reservation_id:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        await delete_topology_checked(admin_client, topology_id)
+        await admin_client.delete(f"/cabling/connections/{connection_id}")

@@ -379,7 +379,9 @@
     },
     "ForkCanvasUpdate": {
       "properties": {
-        "canvas_data": "object"
+        "apply_by": "anyOf",
+        "canvas_data": "object",
+        "write_order": "anyOf"
       },
       "required": [
         "canvas_data"
@@ -549,6 +551,14 @@
       ],
       "type": "object"
     },
+    "ForkRestoreRequest": {
+      "properties": {
+        "apply_by": "anyOf",
+        "write_order": "anyOf"
+      },
+      "required": [],
+      "type": "object"
+    },
     "ForkRestoreResponse": {
       "properties": {
         "draft_restored_from_id": "anyOf",
@@ -565,9 +575,11 @@
     },
     "ForkSaveRequest": {
       "properties": {
+        "apply_by": "anyOf",
         "canvas_data": "object",
         "created_by": "anyOf",
-        "member_device_ids": "array"
+        "member_device_ids": "array",
+        "write_order": "anyOf"
       },
       "required": [
         "canvas_data",
@@ -1181,6 +1193,17 @@
         "build",
         "service",
         "version"
+      ],
+      "type": "object"
+    },
+    "WriteOrder": {
+      "properties": {
+        "number": "integer",
+        "session_id": "string"
+      },
+      "required": [
+        "number",
+        "session_id"
       ],
       "type": "object"
     }

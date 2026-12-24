@@ -385,7 +385,9 @@ fork row loads it locked and holds that lock from the load through its own
 final commit or rollback: restore, the loose canvas PUT, save, and
 prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
 last-writer-wins by design; the lock's job is only to stop the marker field
-from being lost mid-flight, not to change that.
+from being lost mid-flight, not to change that. A writer is one editing
+session. Within a session the newest canvas wins, whatever order its writes
+arrive in.
 
 Tests: `services/cabling/tests/test_fork_restore_save_race_live_pg.py`
 proves the lock genuinely serializes two independent Postgres sessions in
