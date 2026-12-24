@@ -95,6 +95,19 @@ function serve(cables: ListedConnection[], ports: string[] = ["eth0"]) {
     http.get("/api/cabling/connections", () =>
       HttpResponse.json({ items: cables, total: cables.length, skip: 0, limit: 500 }),
     ),
+    // The Inventory list's expanded row holds the device's information panel, whose
+    // health and groups reads each show an alert of their own when they fail.
+    http.get(`/api/execution/device-health/${DUT}`, () =>
+      HttpResponse.json({
+        device_id: DUT,
+        last_polled_at: null,
+        last_status: "UNKNOWN",
+        last_run_id: null,
+        consecutive_failures: 0,
+        next_poll_at: null,
+      }),
+    ),
+    http.get(`/api/inventory/device-groups/device/${DUT}`, () => HttpResponse.json([])),
   );
 }
 
