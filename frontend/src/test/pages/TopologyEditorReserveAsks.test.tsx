@@ -104,6 +104,7 @@ interface Put {
   id: string;
   canvas_data: CanvasData;
   expected_revision: number;
+  description?: string;
 }
 
 function held() {
@@ -569,6 +570,7 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     const lab = serve();
     await open();
     addDevice();
+    fireEvent.change(screen.getByLabelText("Version description"), { target: { value: " third device " } });
     pressReserve();
     expect(question()).toBeNull();
     expect(cloneQuestion()).toHaveAccessibleDescription(
@@ -584,6 +586,7 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${CLONE_ID}`));
     expect(lab.sent.clones).toEqual([{ name: "Shared lab (copy)" }]);
     expect(lab.sent.puts.map((p) => [p.id, p.expected_revision])).toEqual([[CLONE_ID, 7]]);
+    expect(lab.sent.puts[0].description).toBe("third device");
     expect(deviceIdsOf(lab.stored(CLONE_ID).canvas_data)).toEqual(["d-a", "d-b", "d-c"]);
     expect(lab.stored().revision).toBe(1);
     expect(lab.sent.bookings).toEqual([]);
@@ -645,13 +648,15 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     ["and nothing else", false, ""],
   ])("the clone opens with a message that names it: with an edit %s", async (_label, planned, more) => {
     signInAs("u-other");
-    serve();
+    const lab = serve();
     await open();
     addDevice();
     if (planned) act(() => store().addDeviceNode(placeholder(2)));
     pressReserve();
     fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
     await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(CLONE_ID));
+    // No description was typed, so none is sent.
+    expect(lab.sent.puts.map((p) => "description" in p)).toEqual([false]);
     expect(toastSuccess.mock.calls.map(([message]) => toastText(message))).toEqual([
       "Topology cloned as \u2068Shared lab (copy)\u2069, with this canvas. You can reserve it from here." + more,
     ]);

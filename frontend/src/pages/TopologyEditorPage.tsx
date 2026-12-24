@@ -1937,6 +1937,7 @@ function TopologyEditorInner() {
         id: clone.id,
         canvas_data: persistableCanvas,
         expected_revision: clone.revision,
+        ...(description.trim() ? { description: description.trim() } : {}),
       });
     } catch {
       setReserveStep("closed");
