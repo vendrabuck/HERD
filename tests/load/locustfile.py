@@ -490,9 +490,9 @@ class ReservationEditor(HerdUser):
     the device list, and this one takes its devices from past it when there are any.
 
     It is always exactly one user, not a task of ReservationUser, because a row is judged
-    only in a run with at least 21 requests of it (tests/load/p95_budgets.py): one user on one loop
-    makes about the same number of edits in each run, while a randomly picked task does
-    not."""
+    only in a run with at least 21 requests of it (tests/load/p95_budgets.py): one user
+    on one loop makes about the same number of edits in each run, while a randomly picked
+    task does not."""
 
     fixed_count = 1
     wait_time = between(1, 2)

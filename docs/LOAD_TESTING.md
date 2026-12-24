@@ -333,7 +333,8 @@ a row, by its count of the row's requests:
   nothing, since its request was not written yet. After it, see "A row that stops being
   recorded" below.
 
-For each row any stored run recorded, the first of these that holds:
+For each row any stored run recorded, except the retired ones ("Refreshing the data"
+below), the first of these that holds:
 
 - a row whose budget is given up on purpose (`BUDGETS_GIVEN_UP`, below), or that has no
   full run, is not budgeted (`too_few_requests`);
@@ -363,8 +364,8 @@ not change, so in both cases the row goes into `BUDGETS_GIVEN_UP` in
 then lists the row under `too_few_requests` with that reason. Once the row's newest five
 runs are all full, the unit tests ask for the entry to be removed, and the budget is
 back, from all the row's full runs. They also fail on an entry whose row the locustfile
-does not send, that has fewer than five full runs (it has no budget to give up), or
-that has no reason.
+does not send, that has fewer than five full runs (it has no budget to give up), that is
+retired too, or that has no reason.
 
 What the rule does not do:
 
@@ -532,7 +533,8 @@ a higher `LIST_LIMIT`. Each new run's `load_stats.csv` goes into the store as it
 and its record into `runs.json`; then the table is derived from every run in the
 store, old and new, and written to `tests/load/p95_budgets.json`, and the command
 names the new runs, says how many green runs it skipped for having no live artifact,
-prints each budgeted row's worst p95 and budget, and then names each row whose budget is given up (`BUDGET GIVEN UP`) with the budget it had
+prints each budgeted row's worst p95 and budget, and then names each retired row
+(`RETIRED`) and each row whose budget is given up (`BUDGET GIVEN UP`) with the budget it had
 in the table before, each other budget of that table the new one does not hold (`LOST ITS
 BUDGET`), each budgeted row whose newest five runs are thin (`STAYS THIN`) or that a later
 run did not record (`NOT RECORDED`), and each row that still needs runs. A refresh that fails (fewer than
@@ -546,8 +548,20 @@ refresh: the data are the nightlies'.
 A run stays in the store after its artifact expires and counts for good, so a budget
 never drops because GitHub deleted a file. The same holds for its rows: a row of the
 data stays in the table after its request is renamed or removed, and the unit tests
-below fail until the locustfile sends that row again; the tool has no way to retire a
-row.
+below fail, because a removed request and a mistyped one look the same to them.
+
+To retire a row whose request was removed on purpose (issue #2303), name it in
+`RETIRED_ROWS` in `tests/load/p95_budgets.py`, with why the request is gone and the issue
+number, and derive the table again (`--offline` is enough). The table then holds the row
+in no section, the refresh prints it with the budget it had, and the pull request shows
+the entry. The stored CSV files do not change, so every other row keeps its evidence. The
+unit tests fail on an entry whose row the locustfile still sends, that no stored run
+recorded (a typo retires nothing), that is in `NOT_IN_THE_DATA` too, or that has no
+reason. Retire the row in the pull request that removes the request; when no stored run
+recorded the row by then, remove its `NOT_IN_THE_DATA` entry there, and retire it in the
+first refresh that brings the row in. If the request is sent again later, remove the entry
+and derive again: the row is judged from its old full runs as before, and the runs without
+it are named under `missed_runs`.
 
 The table and the locustfile must name the same rows: the unit tests fail on a row
 of the table the locustfile does not send, and on a row the locustfile sends that no

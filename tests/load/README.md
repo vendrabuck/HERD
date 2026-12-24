@@ -38,7 +38,7 @@ fails; the nightly uploads them as the `nightly-load-stats` artifact on every ru
 artifact (a budget is 1.5 times the row's worst green p95, never under 250 ms,
 rounded up to the step to which locust records a time of that size, for a row that five
 stored runs recorded with at least 21 requests each); how, why, and how
-to refresh the data, or give a budget up is in docs/LOAD_TESTING.md, "p95 latency budgets".
+to refresh the data, retire a row, or give a budget up is in docs/LOAD_TESTING.md, "p95 latency budgets".
 
 ### Custom parameters
 

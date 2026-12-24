@@ -1,4 +1,5 @@
-"""Per-endpoint p95 latency budgets for `make test-load` (issues #1305, #1739, #2230, #2304).
+"""Per-endpoint p95 latency budgets for `make test-load` (issues #1305, #1739, #2230, #2303,
+#2304).
 
 The budget table is `p95_budgets.json`, next to this file. It is derived, never typed
 by hand, from the stats of every green nightly on main that carries the
@@ -36,8 +37,8 @@ the newest LIST_LIMIT green runs; when it returns that many and the oldest of th
 was created after the newest stored run (or the store is empty), green runs between
 the two may be missing, and the refresh fails instead of deriving from a cut list.
 
-The rule, for each stats row (`METHOD name`) any run of the store recorded. A stored
-run says one of three things about a row, by its
+The rule, for each stats row (`METHOD name`) any run of the store recorded, except the
+rows of RETIRED_ROWS (below). A stored run says one of three things about a row, by its
 count of the row's requests:
 
 - MIN_REQUESTS or more: a full run. A row is judged from its full runs alone;
@@ -76,6 +77,14 @@ change, so either way the row goes into BUDGETS_GIVEN_UP with the reason, unless
 stored since is full. An entry there is stale, and fails the unit tests, once the row's
 newest THIN_RUNS_LIMIT runs are all full: the entry goes and the budget is back, from
 all the row's full runs.
+
+A row whose request was removed. A stored run counts for good, so its rows stay in the
+data, and the unit tests fail on a row of the table the locustfile does not send, since
+that is also what a renamed or mistyped request looks like. RETIRED_ROWS is how a person
+says the request was removed on purpose (issue #2303): `derive` leaves the row out of
+the table, the refresh prints it with the budget it had, and no stored CSV changes, so
+the other rows lose nothing. If the request is sent again, the unit tests ask for the
+entry to be removed, and the row is judged from its old runs as before.
 
 What the rule does not do:
 
@@ -242,12 +251,21 @@ NOT_IN_THE_DATA = {
     ),
 }
 
+# Rows that stored runs recorded and whose request was removed on purpose, each with why
+# it is gone and the issue number (issue #2303). The table leaves them out; the store
+# keeps their runs. To retire a row, name it here and derive the table again
+# (`--offline` is enough), in the pull request that removes the request, or in the first
+# refresh that brings the row in when no stored run had recorded it by then. The unit
+# tests fail on an entry whose row the locustfile still sends, that no stored run
+# recorded, that NOT_IN_THE_DATA names too, or that has no reason.
+RETIRED_ROWS: dict[str, str] = {}
+
 # Rows the locustfile sends whose budget is given up because their runs stay thin, each
 # with the reason: the row is meant to be rare, or its weight was raised in a named
 # issue and the stored runs do not show it yet (issue #2304, module docstring). The unit
 # tests fail on an entry whose row the locustfile does not send, that has fewer than
 # MIN_RUNS full runs (it has no budget to give up), whose newest THIN_RUNS_LIMIT runs are
-# all full, or that has no reason.
+# all full, that RETIRED_ROWS names too, or that has no reason.
 BUDGETS_GIVEN_UP: dict[str, str] = {}
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
@@ -495,15 +513,17 @@ def rows_that_stay_thin(table: Mapping) -> dict[str, int]:
 def derive(
     runs: Sequence[tuple[Run, Mapping[str, Row]]],
     derived_on: str,
+    retired: Mapping[str, str] | None = None,
     given_up: Mapping[str, str] | None = None,
 ) -> dict:
     """The budget table for the given runs (each with its stats rows), in start_order.
     Each row is judged from the runs that recorded it with at least MIN_REQUESTS requests
     (module docstring); in its lists, one value per run of the table, a run that did not
     record it has 0 requests, and every run with fewer than MIN_REQUESTS a null p95.
-    `given_up` is BUDGETS_GIVEN_UP unless given.
+    `retired` and `given_up` are RETIRED_ROWS and BUDGETS_GIVEN_UP unless given.
     ValueError when there are fewer than MIN_RUNS runs, a run is given twice, or a
     run is not a green main nightly."""
+    retired = RETIRED_ROWS if retired is None else retired
     given_up = BUDGETS_GIVEN_UP if given_up is None else given_up
     if len(runs) < MIN_RUNS:
         raise ValueError(f"the budgets come from at least {MIN_RUNS} green runs, not {len(runs)}")
@@ -518,7 +538,7 @@ def derive(
     run_ids = [run.id for run, _ in ordered]
     keys = {key for _, rows in ordered for key, row in rows.items() if row.requests}
     budgets, waiting, too_few = {}, {}, {}
-    for key in sorted(keys):
+    for key in sorted(keys - set(retired)):
         found = [rows.get(key) for _, rows in ordered]
         requests = [row.requests if row else 0 for row in found]
         p95 = [row.p95_ms if row and row.requests >= MIN_REQUESTS else None for row in found]
@@ -895,17 +915,27 @@ def _budgets_before(path: Path) -> dict[str, int]:
         return {}
 
 
-def change_lines(before: Mapping[str, int], table: Mapping) -> list[str]:
-    """What a refresh must say beside the budgets, given the budgets of the table before
-    and the new table: each row whose budget is given up with the budget it had; each
-    other budget of the table before that the new one does not hold; each budgeted row
-    whose runs stay thin or that some later run did not record; and each row that waits
-    for runs."""
+def change_lines(
+    before: Mapping[str, int],
+    table: Mapping,
+    recorded: Iterable[str],
+    retired: Mapping[str, str] | None = None,
+) -> list[str]:
+    """What a refresh must say beside the budgets, given the budgets of the table before,
+    the new table, and the rows the stored runs recorded: each retired row with the
+    budget it had; each row whose budget is given up, the same way; each other budget of
+    the table before that the new one does not hold; each budgeted row whose runs stay
+    thin or that some later run did not record; and each row that waits for runs."""
+    retired = RETIRED_ROWS if retired is None else retired
+    recorded = set(recorded)
 
     def had(key: str) -> str:
         return f"had a budget of {before[key]} ms" if key in before else "had no budget"
 
     lines = []
+    for key, reason in sorted(retired.items()):
+        unknown = "" if key in recorded else "; NO STORED RUN RECORDED IT, so nothing was retired"
+        lines.append(f"  RETIRED: {key}: {had(key)} in the table before: {reason}{unknown}")
     given_up = {
         key: entry["budget_given_up"]
         for key, entry in table["too_few_requests"].items()
@@ -913,7 +943,7 @@ def change_lines(before: Mapping[str, int], table: Mapping) -> list[str]:
     }
     for key, reason in given_up.items():
         lines.append(f"  BUDGET GIVEN UP: {key}: {had(key)} in the table before: {reason}")
-    for key in sorted(set(before) - set(table["budgets"]) - set(given_up)):
+    for key in sorted(set(before) - set(table["budgets"]) - set(retired) - set(given_up)):
         lines.append(
             f"  LOST ITS BUDGET of {before[key]} ms: {key}: fewer than {MIN_RUNS} stored runs "
             f"recorded it with at least {MIN_REQUESTS} requests"
@@ -1006,7 +1036,8 @@ def main(
             f"  {key}: worst p95 {entry['worst_ms']} ms (run {entry['worst_run']}), "
             f"budget {entry['budget_ms']} ms"
         )
-    for line in change_lines(before, table):
+    recorded = {key for _, rows, _ in everything for key in rows}
+    for line in change_lines(before, table, recorded):
         print(line)
     return 0
 

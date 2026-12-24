@@ -1,4 +1,5 @@
-"""The locust load test's per-endpoint p95 budgets (issues #1305, #1739, #2230, #2304).
+"""The locust load test's per-endpoint p95 budgets (issues #1305, #1739, #2230, #2303,
+#2304).
 
 `tests/load/p95_budgets.py` reads locust stats, derives the budget table
 `tests/load/p95_budgets.json` from every green main nightly kept in its store, and
@@ -26,10 +27,12 @@ listener apply it when `make test-load` runs. These tests pin, without a stack:
   a hole keep the budget, and a run without the row fails; on the checked-in data every
   budget of the rule before #2230 is unchanged;
 - a budgeted row whose newest five runs are all thin fails, four do not, and
-  `BUDGETS_GIVEN_UP` names one whose budget is given up on purpose; an entry there that
-  no longer holds fails; the states a row can be in, sent or not, thin or not, named or
-  not, are one table;
-- what the refresh prints of each budget given up or lost, each row
+  `BUDGETS_GIVEN_UP` names one whose budget is given up on purpose; `RETIRED_ROWS` names
+  one whose request was removed on purpose (issue #2303); each entry of either mapping
+  that no longer holds fails, and so does a removed row that neither the locustfile
+  sends nor `RETIRED_ROWS` names; the states a row can be in, sent or not, thin or not,
+  named or not, are one table;
+- what the refresh prints of each retired row, each budget given up or lost, each row
   that stays thin, each run that missed a budgeted row, and each row that waits;
 - that every budget of the checked-in table is that rule applied to the p95 values the
   table itself lists, that the table is exactly what the derivation gives from every run
@@ -68,7 +71,8 @@ listener apply it when `make test-load` runs. These tests pin, without a stack:
 - that the table and the locustfile name the same rows, both ways, by method and
   name: a row the locustfile sends that no stored run recorded fails unless
   `NOT_IN_THE_DATA` names it with a reason, a row of the table (budgeted or not) the
-  locustfile does not send fails, and so does a stale `NOT_IN_THE_DATA` entry; a
+  locustfile does not send fails (a retired row is in no section of the table), and so
+  does a stale `NOT_IN_THE_DATA` entry; a
   request whose row the scan cannot read fails unless `UNREAD_REQUESTS` names the
   function that holds it with a reason, and so does a stale entry there (how the scan
   reads a row, and what it still does not see, are in the comment above those
@@ -370,7 +374,7 @@ def _run(n: int, **changes) -> pb.Run:
 def _derive(per_run: list[dict[str, Row]], changes: dict[int, dict] | None = None) -> dict:
     changes = changes or {}
     pairs = [(_run(n, **changes.get(n, {})), rows) for n, rows in enumerate(per_run)]
-    return pb.derive(pairs, "2026-12-09", given_up={})
+    return pb.derive(pairs, "2026-12-09", retired={}, given_up={})
 
 
 def test_derive_budgets_rows_with_enough_full_runs_and_lists_the_rest():
@@ -605,7 +609,7 @@ def test_a_row_some_later_run_did_not_record_keeps_its_budget_and_a_run_without_
     assert entry["missed_runs"] == missed
     assert entry["worst_ms"] == max(300 + n for n, count in enumerate(counts) if count)
     assert _fails_without_the_row(table)
-    lines = pb.change_lines({ROW: 250, STEADY: 250}, table)
+    lines = pb.change_lines({ROW: 250, STEADY: 250}, table, {ROW, STEADY}, {})
     assert lines == [
         f"  NOT RECORDED: {ROW}: run(s) {', '.join(missed)} did not record it after an "
         "earlier run did; it keeps its budget, so a run without it fails"
@@ -742,11 +746,13 @@ def _rule_before_2230(runs) -> tuple[dict, dict]:
 
 def test_a_row_every_run_recorded_keeps_exactly_the_budget_of_the_rule_before():
     """INVARIANT 4, on the checked-in data: every budget of the rule before #2230 is in
-    the table unchanged unless it is given up, and a row that is budgeted now
+    the table unchanged unless it is given up or retired, and a row that is budgeted now
     and was not is one that some run did not record, or recorded with 1 to 20 requests."""
     stored = [(run, rows) for run, rows, _ in pb.read_store(FIXTURES)]
     before, rest = _rule_before_2230(stored)
-    before = {k: v for k, v in before.items() if k not in pb.BUDGETS_GIVEN_UP}
+    before = {
+        k: v for k, v in before.items() if k not in {**pb.RETIRED_ROWS, **pb.BUDGETS_GIVEN_UP}
+    }
     table = json.loads(TABLE_PATH.read_text())
     assert before
     assert {key: table["budgets"].get(key) for key in before} == before
@@ -839,6 +845,7 @@ def test_the_refresh_names_a_row_that_waits_and_a_budget_the_store_no_longer_car
 @pytest.mark.parametrize(
     ("mapping", "word", "section"),
     [
+        ("RETIRED_ROWS", "RETIRED", None),
         ("BUDGETS_GIVEN_UP", "BUDGET GIVEN UP", "too_few_requests"),
     ],
 )
@@ -877,6 +884,21 @@ def test_the_refresh_prints_the_budget_a_named_row_had_and_changes_no_stored_csv
     monkeypatch.setattr(pb, mapping, {})
     assert _refresh(tmp_path, FakeGh([], {}), "--offline")[0] == 0
     assert json.loads(out.read_text()) == before
+
+
+def test_the_refresh_says_when_a_retired_row_is_one_no_stored_run_recorded(
+    tmp_path, capsys, monkeypatch
+):
+    """A mistyped entry retires nothing, and the row it meant stays."""
+    monkeypatch.setattr(pb, "RETIRED_ROWS", {f"{KEY}s": "a typo"})
+    live = _texts(dict.fromkeys(range(5), 30))
+    code, out, _ = _refresh(tmp_path, FakeGh([_record(n) for n in range(5)], live))
+    assert code == 0
+    assert KEY in json.loads(out.read_text())["budgets"]
+    assert (
+        f"  RETIRED: {KEY}s: had no budget in the table before: a typo; NO STORED RUN RECORDED "
+        "IT, so nothing was retired\n"
+    ) in capsys.readouterr().out
 
 
 def test_every_budget_of_the_checked_in_table_is_the_rule_applied_to_its_own_data():
@@ -1992,9 +2014,10 @@ def test_the_name_scan_flags_exactly_the_unstable_calls(snippet, flagged):
 # row the locustfile stopped sending would stay in the table. The scan reads the rows
 # the locustfile can send, and the tests fail on a row it sends that is in neither the
 # table nor `NOT_IN_THE_DATA` (tests/load/p95_budgets.py), on a row of the table,
-# budgeted or not, that it does not send, on an entry of `NOT_IN_THE_DATA` that the
-# table holds or the locustfile does not send, on a stale entry of `BUDGETS_GIVEN_UP`
-# (the comment on it says which those are), and on a request whose row the scan
+# budgeted or not, that it does not send (a row `RETIRED_ROWS` names is not in the
+# table), on an entry of `NOT_IN_THE_DATA` that the table holds or the locustfile does
+# not send, on a stale entry of `RETIRED_ROWS` or `BUDGETS_GIVEN_UP` (the comments on
+# them say which those are), and on a request whose row the scan
 # cannot read, unless UNREAD_REQUESTS below names the function or method that holds
 # it, with the reason. A request is a call of `self._auth_<method>`, of
 # `<x>.client.<method>` or `client.<method>` (get, post, put, delete, patch, request);
@@ -2244,8 +2267,9 @@ def _budgeted_rows_not_produced(source: str, keys) -> list[str]:
     return missing
 
 
-_RENAME_BACK = (
-    "rename the request back; a stored run counts for good, so a refresh keeps the row "
+_RENAME_OR_RETIRE = (
+    "rename the request back; or, when it was removed on purpose, name the row in "
+    "RETIRED_ROWS in tests/load/p95_budgets.py with the reason and derive the table again "
     '(docs/LOAD_TESTING.md, "Refreshing the data")'
 )
 
@@ -2254,7 +2278,7 @@ def _not_produced_message(missing: list[str]) -> str:
     return (
         f"budgeted p95 row(s) {missing} of tests/load/p95_budgets.json are produced by no "
         "request in tests/load/locustfile.py, so the next load run would fail them as "
-        f"'recorded no requests': {_RENAME_BACK}"
+        f"'recorded no requests': {_RENAME_OR_RETIRE}"
     )
 
 
@@ -2276,7 +2300,7 @@ def test_renaming_a_budgeted_request_in_the_real_locustfile_is_caught():
     others = {f"{method} {name}" for method, name in _oversized_rows(source)}
     assert _budgeted_rows_not_produced(renamed, keys - others) == ["GET /api/reservations/"]
     message = _not_produced_message(["GET /api/reservations/"])
-    assert "rename the request back; a stored run counts for good" in message
+    assert "rename the request back; or, when it was removed on purpose, name" in message
 
 
 @pytest.mark.parametrize(
@@ -2518,7 +2542,8 @@ def test_every_row_the_locustfile_sends_is_in_the_data_or_named_as_not_in_it():
         f"rows {missing} are sent by tests/load/locustfile.py but no run of the store "
         "recorded them: refresh the store and the table once the nightlies ran them "
         '(docs/LOAD_TESTING.md, "Refreshing the data"), and until then name each in '
-        "NOT_IN_THE_DATA in tests/load/p95_budgets.py with the reason"
+        "NOT_IN_THE_DATA in tests/load/p95_budgets.py with the reason; a row RETIRED_ROWS "
+        "names is recorded and sent again: remove that entry instead"
     )
 
 
@@ -2526,7 +2551,7 @@ def test_every_row_of_the_data_is_one_the_locustfile_sends():
     missing = _in_the_data_but_not_sent(LOCUSTFILE.read_text(), json.loads(TABLE_PATH.read_text()))
     assert missing == [], (
         f"rows {missing} of tests/load/p95_budgets.json are sent by no request of "
-        f"tests/load/locustfile.py: {_RENAME_BACK}"
+        f"tests/load/locustfile.py: {_RENAME_OR_RETIRE}"
     )
 
 
@@ -2549,7 +2574,22 @@ def test_every_row_named_as_not_in_the_data_is_sent_and_still_not_in_it():
     assert stale == []
 
 
-def _stale_given_up(source: str, table: dict, given_up) -> list[str]:
+def _stale_retired(source: str, recorded, retired, not_in_data) -> list[str]:
+    rows = _sent_rows(source)
+    stale = []
+    for key, reason in sorted(retired.items()):
+        if not str(reason).strip():
+            stale.append(f"{key}: no reason given")
+        if _sends(rows, key):
+            stale.append(f"{key}: the locustfile sends it, remove it from RETIRED_ROWS")
+        if key not in recorded:
+            stale.append(f"{key}: no stored run recorded it")
+        if key in not_in_data:
+            stale.append(f"{key}: in NOT_IN_THE_DATA too")
+    return stale
+
+
+def _stale_given_up(source: str, table: dict, given_up, retired) -> list[str]:
     rows = _sent_rows(source)
     stale = []
     for key, reason in sorted(given_up.items()):
@@ -2557,6 +2597,9 @@ def _stale_given_up(source: str, table: dict, given_up) -> list[str]:
             stale.append(f"{key}: no reason given")
         if not _sends(rows, key):
             stale.append(f"{key}: the locustfile does not send it")
+        if key in retired:
+            stale.append(f"{key}: in RETIRED_ROWS too")
+            continue
         requests = table["too_few_requests"].get(key, {}).get("requests", [])
         if sum(count >= pb.MIN_REQUESTS for count in requests) < pb.MIN_RUNS:
             stale.append(f"{key}: it has no budget to give up")
@@ -2565,62 +2608,101 @@ def _stale_given_up(source: str, table: dict, given_up) -> list[str]:
     return stale
 
 
+def test_every_retired_row_is_recorded_no_longer_sent_and_named_with_a_reason():
+    recorded = {key for _, rows, _ in pb.read_store(FIXTURES) for key in rows}
+    source = LOCUSTFILE.read_text()
+    assert _stale_retired(source, recorded, pb.RETIRED_ROWS, pb.NOT_IN_THE_DATA) == []
+
+
 def test_every_budget_given_up_is_one_a_sent_row_that_is_still_thin_would_have():
     source, table = LOCUSTFILE.read_text(), _real_table()
-    assert _stale_given_up(source, table, pb.BUDGETS_GIVEN_UP) == []
+    assert _stale_given_up(source, table, pb.BUDGETS_GIVEN_UP, pb.RETIRED_ROWS) == []
 
 
 _STEADY_SENT = 'self._auth_get("/steady")\n'
 _ROW_SENT = f'self._auth_patch(p, name="{ROW.split(" ", 1)[1]}")\n'
-_WHY = "thin on purpose (issue #1)"
+_WHY = "removed or thin on purpose (issue #1)"
 _THIN = [30] * 5 + [20] * 5
 
 
 @pytest.mark.parametrize(
-    ("sent", "counts", "given_up", "place", "problems"),
+    ("sent", "counts", "retired", "given_up", "place", "problems"),
     [
-        # Sent, and not named.
-        (True, [30] * 5, "", "budgets", []),
-        (True, [30] * 5 + [20] * 4, "", "budgets", []),
-        (True, _THIN, "", "budgets", ["stays thin"]),
-        (True, [20] * 9, "", "too_few_requests", []),
-        (True, [30] * 5 + [0] * 5, "", "budgets", []),
-        (True, [0] * 5, "", None, ["not in the data"]),
+        # Sent, and in neither mapping.
+        (True, [30] * 5, "", "", "budgets", []),
+        (True, [30] * 5 + [20] * 4, "", "", "budgets", []),
+        (True, _THIN, "", "", "budgets", ["stays thin"]),
+        (True, [20] * 9, "", "", "too_few_requests", []),
+        (True, [30] * 5 + [0] * 5, "", "", "budgets", []),
+        (True, [0] * 5, "", "", None, ["not in the data"]),
         # Sent, its budget given up.
-        (True, _THIN, _WHY, "too_few_requests", []),
-        (True, [*_THIN, 30], _WHY, "too_few_requests", []),
-        (True, [*_THIN, 30, 30, 30, 30], _WHY, "too_few_requests", []),
-        (True, [*_THIN, 30, 30, 30, 30, 30], _WHY, "too_few_requests", ["its newest runs"]),
-        (True, [30] * 4 + [20] * 5, _WHY, "too_few_requests", ["it has no budget"]),
-        (True, [0] * 5, _WHY, None, ["not in the data", "it has no budget"]),
-        (True, _THIN, " ", "too_few_requests", ["no reason given"]),
+        (True, _THIN, "", _WHY, "too_few_requests", []),
+        (True, [*_THIN, 30], "", _WHY, "too_few_requests", []),
+        (True, [*_THIN, 30, 30, 30, 30], "", _WHY, "too_few_requests", []),
+        (True, [*_THIN, 30, 30, 30, 30, 30], "", _WHY, "too_few_requests", ["its newest runs"]),
+        (True, [30] * 4 + [20] * 5, "", _WHY, "too_few_requests", ["it has no budget"]),
+        (True, [0] * 5, "", _WHY, None, ["not in the data", "it has no budget"]),
+        (True, _THIN, "", " ", "too_few_requests", ["no reason given"]),
         # Removed, and not named: fails whatever its runs were.
-        (False, [30] * 5, "", "budgets", ["not sent"]),
-        (False, [30] * 5 + [0] * 5, "", "budgets", ["not sent"]),
-        (False, [30] * 2, "", "waiting_for_runs", ["not sent"]),
-        (False, [2] * 7, "", "too_few_requests", ["not sent"]),
-        (False, _THIN, "", "budgets", ["not sent", "stays thin"]),
+        (False, [30] * 5, "", "", "budgets", ["not sent"]),
+        (False, [30] * 5 + [0] * 5, "", "", "budgets", ["not sent"]),
+        (False, [30] * 2, "", "", "waiting_for_runs", ["not sent"]),
+        (False, [2] * 7, "", "", "too_few_requests", ["not sent"]),
+        (False, _THIN, "", "", "budgets", ["not sent", "stays thin"]),
         # Giving a budget up does not retire the row.
-        (False, _THIN, _WHY, "too_few_requests", ["not sent", "the locustfile does not"]),
+        (False, _THIN, "", _WHY, "too_few_requests", ["not sent", "the locustfile does not"]),
+        # Removed and retired: gone from the table whatever its runs were.
+        (False, [30] * 5, _WHY, "", None, []),
+        (False, [30] * 5 + [0] * 5, _WHY, "", None, []),
+        (False, [30] * 2, _WHY, "", None, []),
+        (False, [2] * 7, _WHY, "", None, []),
+        (False, _THIN, _WHY, "", None, []),
+        (False, [30] * 5, " ", "", None, ["no reason given"]),
+        (False, [0] * 5, _WHY, "", None, ["no stored run"]),
+        (False, _THIN, _WHY, _WHY, None, ["the locustfile does not", "in RETIRED_ROWS too"]),
+        # Retired, then sent again: the entry goes and the old runs count again.
+        (True, [30] * 5 + [0] * 3, _WHY, "", None, ["not in the data", "the locustfile sends"]),
+        (True, [30] * 5 + [0] * 3 + [30], "", "", "budgets", []),
     ],
 )
-def test_the_states_of_a_row(sent, counts, given_up, place, problems):
-    """Sent or not, thin or not, its budget given up or not: where the
+def test_the_states_of_a_row(sent, counts, retired, given_up, place, problems):
+    """Sent or not, thin or not, retired or not, its budget given up or not: where the
     table puts the row, and which of the checks above fail on it."""
     source = _STEADY_SENT + (_ROW_SENT if sent else "")
     runs = [_rows(count, 300) for count in [*counts, *[0] * (5 - len(counts))]]
+    retired = {ROW: retired} if retired else {}
     given_up = {ROW: given_up} if given_up else {}
     pairs = [(_run(n), rows) for n, rows in enumerate(runs)]
-    table = pb.derive(pairs, "2026-12-09", given_up)
+    table = pb.derive(pairs, "2026-12-09", retired, given_up)
     assert _place(table, ROW) == place
     found = ["not in the data"] * len(_sent_but_not_in_the_data(source, table, {}))
     found += ["not sent"] * len(_in_the_data_but_not_sent(source, table))
     found += ["stays thin"] * len(pb.rows_that_stay_thin(table))
-    stale = _stale_given_up(source, table, given_up)
+    recorded = {key for rows in runs for key in rows}
+    stale = _stale_retired(source, recorded, retired, {})
+    stale += _stale_given_up(source, table, given_up, retired)
     found += [line.removeprefix(f"{ROW}: ") for line in stale]
     assert len(found) == len(problems), found
     for line, start in zip(found, problems, strict=True):
         assert line.startswith(start), found
+
+
+def test_a_stale_retired_entry_is_caught_every_way_on_the_real_locustfile():
+    source = LOCUSTFILE.read_text()
+    recorded = {key for _, rows, _ in pb.read_store(FIXTURES) for key in rows}
+    gone = "DELETE /api/never/sent"
+    assert _stale_retired(source, recorded | {gone}, {gone: "removed by #1"}, {}) == []
+    assert _stale_retired(source, recorded | {gone}, {gone: ""}, {}) == [f"{gone}: no reason given"]
+    assert _stale_retired(source, recorded, {gone: "a typo"}, {}) == [
+        f"{gone}: no stored run recorded it"
+    ]
+    assert _stale_retired(source, recorded | {gone}, {gone: "x"}, {gone: "x"}) == [
+        f"{gone}: in NOT_IN_THE_DATA too"
+    ]
+    for key in ("GET /api/reservations/", "POST /api/v1/webhooks [413 over the body limit]"):
+        assert _stale_retired(source, recorded, {key: "x"}, {}) == [
+            f"{key}: the locustfile sends it, remove it from RETIRED_ROWS"
+        ]
 
 
 def test_the_oversized_body_rows_are_read_from_the_routes_and_the_name_line():
