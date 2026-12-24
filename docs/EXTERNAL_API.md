@@ -500,7 +500,7 @@ Example `device.health_transition` (issue #831):
 `transition_kind` says what a `device.health_transition` event means. `bad_news` is sent
 once, when the number of failed polls in a row reaches
 `HEALTH_POLL_MAX_CONSECUTIVE_FAILURES` (3 by default); `recovery` is sent when a poll
-succeeds after at least one failed poll, also when no `bad_news` was sent before it.
+succeeds after a failure for which `bad_news` was sent, and for no other failure.
 `old_status` and `new_status` are the results of the last two polls (`HEALTHY`,
 `DEGRADED`, `UNREACHABLE`, or `UNKNOWN` before the first), so a `bad_news` event
 usually names a failing status in both: decide on `transition_kind`, not on a change

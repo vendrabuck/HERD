@@ -43,7 +43,7 @@ TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 REFRESH = timedelta(seconds=300)
 OTHER_DEVICE = uuid.uuid4()
-OTHER_NEXT_POLL = datetime(2099, 1, 1, tzinfo=timezone.utc)
+OTHER_NEXT_POLL = START + timedelta(seconds=DAY_SECONDS)
 MARKER = "UPSTREAM-BODY-TEXT"
 
 
@@ -381,20 +381,25 @@ async def test_a_new_device_waits_for_the_rows_asked_about_before_it_and_no_long
 # --- Writers and failures while inventory is asked ---
 
 
+@pytest.mark.parametrize("released", [False, True], ids=["booked", "booked_and_released"])
+@pytest.mark.parametrize("in_use_interval", [45, 600])
 async def test_a_booking_while_inventory_answers_does_not_delay_the_first_poll(
-    inventory, poller, monkeypatch
+    inventory, poller, monkeypatch, in_use_interval, released
 ):
-    """The booking finds the row put off and pulls it to one in-use interval from now.
-    The row was due before the tick took it, so it is polled in this tick, on the
-    booking's tier."""
-    monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", 45)
+    """The booking finds the row put off and pulls it to one in-use interval from now,
+    or leaves it when that is later. The row was due before the tick took it, so it is
+    polled in this tick, on the tier it has by then."""
+    monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", in_use_interval)
+    in_use = timedelta(seconds=in_use_interval)
     (device,) = await _add_rows([Clock.current], poll_tier=TIER_IDLE)
     inventory.intervals[device] = DAY_SECONDS
 
     async def _book(asked):
         assert (await _next_polls())[device] == Clock.current + REFRESH
         await poller.book(asked)
-        assert (await _next_polls())[device] == Clock.current + timedelta(seconds=45)
+        if released:
+            await poller.module.apply_tier_transition(TestSessionLocal, asked, TIER_IDLE)
+        assert (await _next_polls())[device] == Clock.current + min(in_use, REFRESH)
 
     inventory.before_answer = _book
     await poller.tick()
@@ -402,8 +407,9 @@ async def test_a_booking_while_inventory_answers_does_not_delay_the_first_poll(
     assert [d for d, _, _ in poller.starts] == [device]
     async with TestSessionLocal() as db:
         row = await db.get(DeviceHealthStatus, device)
-    assert row.poll_tier == TIER_IN_USE
-    assert _as_utc(row.next_poll_at) == Clock.current + timedelta(seconds=45)
+    assert row.poll_tier == (TIER_IDLE if released else TIER_IN_USE)
+    interval = timedelta(seconds=DAY_SECONDS) if released else in_use
+    assert _as_utc(row.next_poll_at) == Clock.current + interval
 
 
 @pytest.mark.parametrize("tier", [TIER_IDLE, TIER_IN_USE])
@@ -412,19 +418,21 @@ async def test_a_row_another_poller_has_meanwhile_is_left_to_it(
     inventory, poller, monkeypatch, finished, tier
 ):
     """Another writer made the row due and a peer claimed it, or has polled it already:
-    its schedule stands and the device is not polled a second time."""
+    its schedule stands and the device is not polled a second time. The peer's tick
+    began a moment before this one."""
     monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", 45)
     (device,) = await _add_rows([Clock.current], poll_tier=tier)
     inventory.intervals[device] = 45
-    theirs = Clock.current + (timedelta(seconds=45) if finished else timedelta(seconds=299))
+    peer = Poller(TestSessionLocal, [])
+    peer_now = Clock.current - timedelta(seconds=1)
+    theirs = Clock.current + timedelta(seconds=45) if finished else peer_now + CLAIM_WINDOW
 
     async def _peer(_asked):
         async with TestSessionLocal() as db:
-            row = await db.get(DeviceHealthStatus, device)
-            row.next_poll_at = theirs
-            if finished:
-                row.last_polled_at = Clock.current
-            await db.commit()
+            await peer.module._make_unregistered_rows_due(db, poller.registry, peer_now)
+            assert await peer.module._claim_row(db, device, peer_now)
+        if finished:
+            await peer.module.fire_poll(TestSessionLocal, device, 45)
 
     inventory.before_answer = _peer
     stats = await poller.tick()
@@ -432,16 +440,19 @@ async def test_a_row_another_poller_has_meanwhile_is_left_to_it(
     assert (await _next_polls())[device] == theirs
 
 
-@pytest.mark.parametrize("in_use_interval", [300, 600])
-async def test_a_claimed_idle_row_is_left_to_the_peer_whatever_the_in_use_interval(
-    inventory, poller, monkeypatch, in_use_interval
+@pytest.mark.parametrize("refresh", [300, 900])
+@pytest.mark.parametrize("tier", [TIER_IDLE, TIER_IN_USE])
+@pytest.mark.parametrize("in_use_interval", [0, 45, 299, 300, 301, 600])
+async def test_a_claimed_row_is_left_to_the_peer_whatever_the_in_use_interval(
+    inventory, poller, monkeypatch, in_use_interval, tier, refresh
 ):
-    """A claim ends five minutes after the peer's tick began, which is no more than such
-    an in-use interval from now. No booking writes a time on an idle row, so the row is
-    the peer's. The peer's registry read made it due (OPS-POLL-16), as its tick began a
-    moment before this one."""
+    """A claim ends five minutes after the peer's tick began, which can be a time a
+    booking writes too, so no distance tells the two apart; `claimed_until` does (issues
+    #2276 and #2278). The peer's registry read made the row due (OPS-POLL-16), as its
+    tick began a moment before this one."""
     monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", in_use_interval)
-    (device,) = await _add_rows([Clock.current], poll_tier=TIER_IDLE)
+    monkeypatch.setattr(settings, "health_poll_registry_refresh_seconds", refresh)
+    (device,) = await _add_rows([Clock.current], poll_tier=tier)
     inventory.intervals[device] = DAY_SECONDS
     peer = Poller(TestSessionLocal, poller.starts)
     peer_now = Clock.current - timedelta(seconds=1)
@@ -456,6 +467,28 @@ async def test_a_claimed_idle_row_is_left_to_the_peer_whatever_the_in_use_interv
 
     assert (stats["polls_fired"], poller.starts) == (0, [])
     assert (await _next_polls())[device] == peer_now + CLAIM_WINDOW
+
+
+async def test_a_refresh_by_a_peer_while_inventory_answers_does_not_delay_the_first_poll(
+    inventory, poller
+):
+    """A peer reads the registry, which lists the device by now, while this tick has the
+    row put off: it finds the row further away than the device's interval and pulls it
+    closer (OPS-POLL-17). The row was due before the tick took it, so it is polled in
+    this tick."""
+    (device,) = await _add_rows([Clock.current])
+    inventory.intervals[device] = 60
+    peer = Poller(TestSessionLocal, poller.starts)
+
+    async def _refresh(_asked):
+        assert (await _next_polls())[device] == Clock.current + REFRESH
+        await peer.tick()
+        assert (await _next_polls())[device] == Clock.current + timedelta(seconds=60)
+
+    inventory.before_answer = _refresh
+    await poller.tick()
+
+    assert [(d, by) for d, _, by in poller.starts] == [(device, poller)]
 
 
 async def test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time(inventory, poller, monkeypatch):
