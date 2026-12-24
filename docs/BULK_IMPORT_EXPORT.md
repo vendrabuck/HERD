@@ -219,7 +219,10 @@ report does not point it out: before you import a file written by hand, read the
 A name that refers to something else (a device row's `template_name`, a template row's
 `driver_name` and `hypervisor_name`) is looked up as the row writes it, upper and lower
 case and spaces included, and only when nothing has that name, with the spaces at its ends
-removed.
+removed. So take care when you move `Twin` and `Twin ` to an instance that has neither:
+the template import creates `Twin` and rejects `Twin `, and a device row that names
+`Twin ` is then created on `Twin`, with no word of it in the report. Correct the rejected
+template's name, and the device rows that name it, before you import the devices.
 
 ### Devices
 
@@ -440,8 +443,9 @@ no trigger after that quote and is left completely alone, so it is never
 mangled by an import. This is what makes the round trip exact: exporting a
 topology, device, or template named `=1+1` and importing that CSV straight
 back in restores the literal name `=1+1`, not `'=1+1`. A CSV exported before issue
-#2377 was fixed holds the cell `'=1+1` for both names and is read as `=1+1`; export
-again, or use JSON, when a name starts with an apostrophe and a trigger. The utilization
+#2377 was fixed holds the cell `'=1+1` for both names and is read as `=1+1`, and its
+cell `''=1+1`, for the name `''=1+1`, is read as `'=1+1`; export again, or use JSON,
+when a name starts with one or more apostrophes and a trigger. The utilization
 report has no CSV importer at all, so it needs only the export-side
 neutralization.
 

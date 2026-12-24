@@ -2381,7 +2381,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   follows it is a text the export quotes (INV-CSV-1), so every exported value comes back
   as it was and an apostrophe-led name is kept; JSON import strips nothing. A file
   exported before issue #2377 holds one cell, `'=x`, for both `=x` and `'=x`, and it is
-  read as `=x`. \
+  read as `=x`; its cell for a text with more apostrophes before the trigger is that
+  text as it is, and is read with one fewer. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`_parse_csv`, `parse_import`); `services/common/herd_common/csv_safety.py` (`csv_unsafe_cell`) \
   Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_csv_strips_neutralizing_quote_from_named_text_columns`, `test_parse_csv_leaves_apostrophe_led_value_alone`); `services/inventory/tests/test_bulk.py` (`test_device_csv_roundtrip_with_formula_trigger_name`, `test_template_csv_roundtrip_with_formula_trigger_name`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/common/tests/test_csv_safety.py` (`test_no_two_values_share_a_cell_and_every_value_comes_back`)
 - **INV-BULK-17.** The import dialog can run a dry run and lists each rejected row with
