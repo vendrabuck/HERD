@@ -47,6 +47,7 @@ NAMES = (
 ONE = {"sub": str(uuid.UUID(int=1)), "username": "one", "role": "user"}
 TWO = {"sub": str(uuid.UUID(int=2)), "username": "two", "role": "user"}
 ADMIN = {"sub": str(uuid.UUID(int=3)), "username": "root", "role": "admin"}
+SUPERADMIN = {"sub": str(uuid.UUID(int=4)), "username": "super", "role": "superadmin"}
 CALLERS = {"one": ONE, "two": TWO, "admin": ADMIN}
 
 # Device names, two of which differ by a space at the end only; every pair is cabled on

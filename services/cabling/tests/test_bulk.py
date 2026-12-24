@@ -2674,6 +2674,67 @@ async def test_two_topologies_of_one_file_never_write_the_same_one(rows, outcome
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_superadmin_updates_another_users_topology_and_is_named_as_its_editor(fmt):
+    await lab.cable_every_pair(TestSessionLocal)
+    tid = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    with patch.dict(lab.CALLERS, {"super": lab.SUPERADMIN}):
+        async with _client_as("super") as client:
+            [row] = await lab.import_file(client, _row_file(fmt, [(tid, "Lab")]), fmt, False)
+    assert (row["action"], row["reason"]) == ("update", None)
+    after = (await lab.stored(TestSessionLocal))[tid]
+    assert (str(after["created_by"]), str(after["modified_by"])) == (
+        lab.ONE["sub"],
+        lab.SUPERADMIN["sub"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_export_lists_topologies_of_one_name_by_id():
+    ids = [uuid.UUID(int=n) for n in (30, 10, 20)]
+    async with TestSessionLocal() as session:
+        for tid in ids:
+            session.add(Topology(id=tid, name="Lab", created_by=uuid.uuid4(), owner_name="o"))
+            await session.commit()
+    async with _client_as("one") as client:
+        exported = json.loads(await lab.export_file(client, "json"))
+    assert [item["id"] for item in exported["items"]] == [str(tid) for tid in sorted(ids)]
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_fails_in_its_write_leaves_nothing_for_the_next_row_to_store():
+    """The first row's update raises after the topology was changed in the session; the
+    second row's create commits, and only itself."""
+    await lab.cable_every_pair(TestSessionLocal)
+    tid = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    fail = AsyncMock(side_effect=RuntimeError("boom"))
+    async with _client_as("one") as client:
+        with patch("app.services.bulk_service.commit_with_new_version", new=fail):
+            rows = await lab.import_file(
+                client, _row_file("json", [(tid, "Lab"), (None, "New")]), "json", False
+            )
+    assert [(r["action"], r["reason"]) for r in rows] == [
+        ("reject", "row could not be imported: RuntimeError"),
+        ("create", None),
+    ]
+    after = await lab.stored(TestSessionLocal)
+    assert after[tid] == before[tid]
+    assert len(after) == 2
+
+
+@pytest.mark.asyncio
+async def test_what_a_row_holds_is_judged_before_what_its_file_holds():
+    """Two rows of one name with no id, one with a canvas that has no shape: each is told
+    its own trouble, and the good one still counts the bad one's name."""
+    good = {"name": "New", "canvas": lab.pair_canvas("sw-a", "sw-b")}
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, [good, {"name": "New", "canvas": 7}], "json", False)
+    assert [r["reason"] for r in rows] == [_same_name("New"), "canvas: must be an object"]
+    assert await lab.stored(TestSessionLocal) == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["New", "Lab"])
 async def test_a_json_file_with_one_name_twice_and_no_id_writes_neither(name):
     """A CSV cannot hold this: its lines of one name are one topology."""
