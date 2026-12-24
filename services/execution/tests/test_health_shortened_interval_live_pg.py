@@ -21,8 +21,9 @@ UPDATE. Here, on Postgres:
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema
 of its own (`herd_common.pg_live_suite.scratch_schema`), so no service, relay, or poller
 reads a row of it. It already holds other devices' rows, registered and not, near,
-claimed, and in backoff, asserted unchanged. The pollers' clock is the test's, and no sleep decides an outcome;
-WAIT_SECONDS only bounds a wait that would otherwise never end.
+claimed, and in backoff, asserted unchanged. The pollers' clock is the test's, and no
+sleep decides an outcome; WAIT_SECONDS only bounds a wait that would otherwise never
+end.
 
 Env contract identical to the other execution live-pg suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
