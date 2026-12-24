@@ -55,6 +55,12 @@ import {
   topologyChangedDetail,
 } from "@/lib/errors";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import {
+  COMMIT_WITHOUT_NEW_DEVICES_TEXT,
+  NO_DEVICE_COMMIT_TEXT,
+  dismissDeviceSetAfterSave,
+  toastDeviceSetAfterSave,
+} from "@/lib/deviceSetAfterSave";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import {
   RELOAD_FAILED_FALLBACK,
@@ -65,6 +71,7 @@ import {
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
+import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { useOwnerDeviceAccess } from "@/hooks/useOwnerDeviceAccess";
 import { ownerCannotSeeProposedText, ownerCannotSeeText } from "@/lib/ownerDeviceAccess";
@@ -93,7 +100,7 @@ import {
   nodeKeyboardHelp,
   NODE_KEYBOARD_HELP_READ_ONLY,
 } from "@/lib/canvasConnect";
-import { UNKNOWN_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
+import { UNKNOWN_DEVICE_LABEL, UNNAMED_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import { revealAfterAdd } from "@/lib/canvasReveal";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
@@ -1172,6 +1179,19 @@ function TopologyEditorInner() {
     () => canvasDeviceIds(persistableCanvas.nodes),
     [persistableCanvas.nodes],
   );
+  // The devices the reservation holds and the canvas no longer draws, and their names,
+  // for the messages of a Commit (issue #2240): from the fork as it was read, and one
+  // batch read for any it does not name, as after a first refused Commit. A stored node
+  // with no name of its own is asked for too, not called unnamed.
+  const forkDeviceNames = useMemo(() => {
+    const labels = Object.entries(forkSaveDeviceLabels({}, fork?.canvas_data?.nodes));
+    return new Map(labels.filter(([, name]) => name !== UNNAMED_DEVICE_LABEL));
+  }, [fork?.canvas_data?.nodes]);
+  const takenOffIds = useMemo(
+    () => (forkLoaded ? (liveReservation?.device_ids ?? []) : []).filter((d) => !allDeviceIds.includes(d)),
+    [forkLoaded, liveReservation, allDeviceIds],
+  );
+  const takenOffNames = useDeviceNames(takenOffIds, { names: forkDeviceNames });
   // Every device drawn, a proposal's included, for the palette and the check that
   // no device is placed twice. Never sent.
   const drawnDeviceIds = useMemo(() => canvasDeviceIds(nodes), [nodes]);
@@ -1917,6 +1937,12 @@ function TopologyEditorInner() {
     const removedDeviceIds = currentDeviceIds.filter(
       (deviceId) => !allDeviceIds.includes(deviceId),
     );
+    // The set the reservation ends with is the canvas's, and an empty one is refused
+    // (RES-PATCH-6): said before the save, so the canvas is not stored without it.
+    if (allDeviceIds.length === 0) {
+      toast.error(NO_DEVICE_COMMIT_TEXT);
+      return;
+    }
     // Each device of this canvas as the canvas draws it: a refusal that names
     // devices by id is written with these (issues #1939, #2152).
     const canvasLabels = new Map(
@@ -1924,6 +1950,10 @@ function TopologyEditorInner() {
         .filter(isDeviceNode)
         .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
     );
+    // A device the canvas no longer draws is named by what the page read of it.
+    const nameOf = (deviceId: string) =>
+      canvasLabels.get(deviceId) ?? takenOffNames.nameOf(deviceId);
+    dismissDeviceSetAfterSave();
     setIsCommitting(true);
     try {
       if (addedDeviceIds.length > 0) {
@@ -1943,7 +1973,8 @@ function TopologyEditorInner() {
           toastReservationSaveFailure(
             err,
             "Failed to update the reservation's device set",
-            (deviceId) => canvasLabels.get(deviceId),
+            nameOf,
+            COMMIT_WITHOUT_NEW_DEVICES_TEXT,
           );
           return;
         }
@@ -2045,11 +2076,13 @@ function TopologyEditorInner() {
       // map, which also holds the fork's devices as stored before this save,
       // so a line released with a device the save took off still has a name.
       const deviceLabels = forkSaveDeviceLabels(
-        Object.fromEntries(
-          persistableCanvas.nodes
-            .filter(isDeviceNode)
-            .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
-        ),
+        Object.fromEntries([
+          ...removedDeviceIds.flatMap((deviceId) => {
+            const name = takenOffNames.nameOf(deviceId);
+            return name === undefined ? [] : [[deviceId, name]];
+          }),
+          ...canvasLabels,
+        ]),
         fork?.canvas_data?.nodes,
       );
       const hasSkippedLines = (result.constrained_edges_skipped?.length ?? 0) > 0;
@@ -2067,17 +2100,16 @@ function TopologyEditorInner() {
       // device now that the save is durable. Skipped when the pre-save add
       // above already left the set at exactly allDeviceIds (no removal
       // pending), so a pure addition does not PATCH twice. A failure here
-      // must not be reported as a failed save, it gets its own message.
+      // must not be reported as a failed save, it gets its own message: the
+      // devices still on the reservation, why, and what to do (issue #2240).
       if (removedDeviceIds.length > 0 || addedDeviceIds.length === 0) {
         try {
           await updateReservation.mutateAsync({
             id: reservationId,
             data: { device_ids: allDeviceIds },
           });
-        } catch {
-          toast.error(
-            "Fork saved, but updating the reservation's device set failed; commit again to retry",
-          );
+        } catch (err) {
+          toastDeviceSetAfterSave(err, removedDeviceIds, nameOf);
         }
       }
     } finally {
@@ -2097,6 +2129,7 @@ function TopologyEditorInner() {
     updateReservation,
     allDeviceIds,
     fork,
+    takenOffNames,
   ]);
 
   const handleCancelLiveEdit = useCallback(() => {

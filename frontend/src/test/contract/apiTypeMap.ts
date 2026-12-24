@@ -368,6 +368,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkDevicesBatchRequest",
       "cabling.ForkPruneRequest",
       "cabling.ForkSaveRequest",
+      "cabling.ForkValidateRequest",
       "cabling.TemplateCreate",
       "cabling.TemplateUpdate",
       "execution.DeviceCheckRequest",
@@ -448,5 +449,13 @@ export const API_TYPE_MAP: ApiTypeMap = {
     ],
   },
 
-  allowedDrift: [],
+  allowedDrift: [
+    {
+      type: "ReservationFork",
+      schema: "cabling.ForkDetailResponse",
+      key: "wires_keyed_by_line",
+      side: "schema-only",
+      reason: "Always true; it tells execution how to pair the wires (WIRE-ORDER-6), and the UI pairs none",
+    },
+  ],
 };

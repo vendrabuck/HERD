@@ -709,9 +709,12 @@ def _build_recipe_context(
     from app.services.driver_sandbox import DriverContext
 
     context: dict = {}
-    for section in template.get("sections", []):
-        for field in section.get("fields", []):
-            key = field.get("key")
+    sections = template.get("sections")
+    # A section or a field of another shape is skipped, and the good ones are kept.
+    for section in sections if isinstance(sections, list) else []:
+        fields = section.get("fields") if isinstance(section, dict) else None
+        for field in fields if isinstance(fields, list) else []:
+            key = field.get("key") if isinstance(field, dict) else None
             if key is None:
                 continue
             context[f"HERD_{key}"] = field.get("default")
@@ -2080,10 +2083,10 @@ async def _execute_dynamic_teardown(
 
 # --- Connection-driven L1 reconcile (ADR 0007, issue #345 P3b phase 3) --------
 #
-# A reservation.wiring_changed event carries a fork-save's released/built L1 hop
-# delta (or, for a sweeper heal, no delta at all). The consumer applies it to
-# hardware connection-by-connection: disconnect the released switch cross-connects,
-# then connect the built ones, keyed by the l1_connection_assignments table (phase 1).
+# A reservation.wiring_changed event says a fork has a new version. The consumer reads
+# the fork's intended wires and brings the hardware to them connection-by-connection:
+# disconnect the switch cross-connects that left, then connect the new ones, keyed by
+# the l1_connection_assignments table (phase 1).
 # Ordering, gap-reconcile, verbatim-hop apply, per-connection failure, and the frozen
 # no-op guard are all Decision 4 to 7 of ADR 0007.
 
@@ -2213,10 +2216,13 @@ async def _wires_to_switch_pairs(
     A mixed delta processes keyed groups exactly and the NULL remainder via the fallback.
 
     Positional pairing (group a switch's hop ports, pair them by array order) is UNSOUND
-    and NOT used: the delta arrays carry no reliable order. cabling builds released/built
-    from set differences (fork_save_service reconcile_connection_sets), and the
-    full-reconcile source orders fork_connections by a shared-timestamp created_at, so
-    equal-time ties are unstable. Array-order pairing can physically mis-cross-connect.
+    and NOT used: the fork read orders fork_connections by a shared-timestamp created_at,
+    so equal-time ties are unstable. Array-order pairing can physically mis-cross-connect.
+
+    A cable listed twice in one group (a fork stored before #2283 may hold a row for each
+    way two lines cross it) is one hop. Two or more hops that each end on one Layer 1
+    switch and pair with nothing there are logged, `wiring_hops_pair_with_nothing`: the
+    canvas draws something on that switch that no cross-connect serves.
 
     Returns (pairs_by_switch, unresolvable):
       pairs_by_switch: switch_id -> list of (port_a, port_b, physical_connection_id).
@@ -2234,11 +2240,16 @@ async def _wires_to_switch_pairs(
     keyed_groups: dict[str, list[dict]] = {}
     null_group: list[dict] = []
     unresolvable: list[tuple[dict, str]] = []
+    seen_cables: set[tuple] = set()
     for wire in wires:
         da = str(wire.get("device_a_id"))
         pa = wire.get("port_a")
         db_dev = str(wire.get("device_b_id"))
         pb = wire.get("port_b")
+        cable = (wire.get("edge_key"), frozenset(((da, pa), (db_dev, pb))))
+        if cable in seen_cables:
+            continue
+        seen_cables.add(cable)
         dev_a = await ctx.get_device(da)
         dev_b = await ctx.get_device(db_dev)
         if dev_a is None or dev_b is None:
@@ -2268,11 +2279,32 @@ async def _wires_to_switch_pairs(
     groups = list(keyed_groups.values())
     if null_group:
         groups.append(null_group)
+    unpaired: dict[str, list[str]] = {}
     for group in groups:
         group_pairs, group_unresolvable = _chain_walk_group(group, device_is_switch)
         for switch_id, pairs in group_pairs.items():
             pairs_by_switch.setdefault(switch_id, []).extend(pairs)
         unresolvable.extend(group_unresolvable)
+        ends: dict[str, list[str]] = {}
+        for rw in group:
+            for device_id, port in (rw["ep_a"], rw["ep_b"]):
+                if device_is_switch[device_id]:
+                    ends.setdefault(device_id, []).append(str(port))
+        for switch_id, ports in ends.items():
+            if len(ports) == 1:
+                unpaired.setdefault(switch_id, []).extend(ports)
+    for switch_id, ports in unpaired.items():
+        if len(ports) > 1:
+            logger.warning(
+                "%d wires end on Layer 1 switch %s and pair with nothing there",
+                len(ports),
+                switch_id,
+                extra={
+                    "action": "wiring_hops_pair_with_nothing",
+                    "device_id": switch_id,
+                    "ports": sorted(ports),
+                },
+            )
     return pairs_by_switch, unresolvable
 
 
@@ -2417,7 +2449,7 @@ async def _apply_wiring_pairs(
     reservation_id: str,
     release_by_switch: dict[str, list[tuple[str, str, str | None]]],
     build_by_switch: dict[str, list[tuple[str, str, str | None]]],
-    unresolvable: list[tuple[dict, str, str]],
+    unresolvable: list[tuple[dict, str]],
     ctx: UpstreamReader,
     get_db_session,
     retry_row_ids: dict[tuple[str, str, str], uuid.UUID] | None = None,
@@ -2436,10 +2468,8 @@ async def _apply_wiring_pairs(
     a successful disconnect. A recorded hop that no longer resolves to a live
     switch/port is a FAILED row with the pinned unresolvable reason (Decision 5).
 
-    `unresolvable` items carry the direction (ADR 0009 Decision 2, issue #369) the
-    caller resolved them from: (wire, reason, intended), so a hop that fell out of
-    the RELEASE side of a delta parks FAILED with intended RELEASED, not the
-    build-direction default.
+    `unresolvable` items are hops of the intended set, (wire, reason), so each parks
+    FAILED with intended ACTIVE.
 
     `retry_row_ids` (issue #814) is passed ONLY by the retry channels, which call
     this per reservation: it maps (switch_id, canonical pair) to the id of the FAILED
@@ -2453,8 +2483,8 @@ async def _apply_wiring_pairs(
     `claims` (issue #817) is the retry pass's per-row claim ledger, passed together
     with `retry_row_ids`: each retried row is claimed by a compare-and-swap on
     `claimed_until` immediately before its own driver call, and a row another channel
-    already holds is not driven at all. The reconcile path passes neither and claims
-    nothing; it drives the intended set, not a loaded FAILED row.
+    already holds is not driven at all. The reconcile path passes neither; it drives the
+    intended set, not a loaded FAILED row, and holds a pair's FAILED row through `parks`.
 
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED builds it settles (WIRE-STALE-1), keyed by (switch_id, canonical pair). Each
@@ -2463,7 +2493,14 @@ async def _apply_wiring_pairs(
     removals before it, or right before the failure write on a switch that cannot be
     driven or whose login failed), and a declined park drives and writes nothing for
     the pair. So the hold covers the row's own removal, however long the switches
-    ahead of it took.
+    ahead of it took. Its ledger also holds the FAILED row of each pair the reconcile
+    connects, at the same step (`hold_l1_build`, issue #2283): a pair whose row a retry
+    pass is driving at that moment is left to that pass, driven and written nothing for.
+
+    A release admitted by `pair_needs_release` is settled with no driver call when a newer
+    row of another reservation holds one of its ports (`settle_release_if_port_held`,
+    issue #2283), for the reconcile and the teardown. The retry channels made that check
+    on the rows they loaded, before this call.
 
     `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
     before this apply: at the start of each switch, before its reads, the holds of the
@@ -2497,9 +2534,11 @@ async def _apply_wiring_pairs(
     )
     from app.services.l1_assignment_service import (
         canonical_port_pair,
+        hold_l1_build,
         is_pair_active,
         pair_needs_release,
         record_l1_failed,
+        settle_release_if_port_held,
     )
     from app.services.wiring_claim import park_planned, switch_walk_budget
 
@@ -2509,13 +2548,30 @@ async def _apply_wiring_pairs(
     def _retry_id(switch_id: str, port_a: str, port_b: str) -> uuid.UUID | None:
         return retry_ids.get((switch_id, *canonical_port_pair(port_a, port_b)))
 
-    async def _may_remove(db, switch_id: str, port_a: str, port_b: str) -> bool:
-        return await park_planned(
+    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        # Issue #1823: a stale build the reconcile settles is parked and held here, at its
+        # own step, so its hold starts at its own removal.
+        if not await park_planned(
             parks,
             db,
             (switch_id, *canonical_port_pair(port_a, port_b)),
             holds=holds,
             model=L1ConnectionAssignment,
+        ):
+            return False
+        if not await pair_needs_release(db, res_uuid, uuid.UUID(switch_id), port_a, port_b):
+            # Nothing believed live for this pair (already released, never applied, or a
+            # FAILED row whose intended is ACTIVE): an idempotent no-op.
+            return False
+        # A retry pass (`claims`) settled its superseded rows before this apply, under
+        # their claim guard.
+        return claims is not None or not await settle_release_if_port_held(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b
+        )
+
+    async def _may_build(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        return parks is None or await hold_l1_build(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b, parks.holds
         )
 
     # Protected ports (BB-PROT-3): one read for every switch with a build, before any
@@ -2566,7 +2622,7 @@ async def _apply_wiring_pairs(
     # not a simple chain so its pairing is unrecoverable. A verbatim apply cannot
     # proceed and re-routing/guessing is forbidden. Park each hop FAILED with its
     # pinned reason, keyed on the hop's own recorded endpoints.
-    for wire, reason, wire_intended in unresolvable:
+    for wire, reason in unresolvable:
         async with get_db_session() as db:
             await record_l1_failed(
                 db,
@@ -2577,7 +2633,7 @@ async def _apply_wiring_pairs(
                 attempts=0,
                 last_error=reason,
                 physical_connection_id=wire.get("physical_connection_id"),
-                intended=wire_intended,
+                intended="ACTIVE",
             )
 
     switch_ids = list({*release_by_switch.keys(), *build_by_switch.keys()})
@@ -2627,6 +2683,8 @@ async def _apply_wiring_pairs(
         if load_error is not None or driver_path is None:
             async with get_db_session() as db:
                 for port_a, port_b, phys in build_pairs:
+                    if not await _may_build(db, switch_id, port_a, port_b):
+                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2641,9 +2699,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _may_remove(db, switch_id, port_a, port_b):
-                        continue
-                    if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
+                    if await _release_is_due(db, switch_id, port_a, port_b):
                         await record_l1_failed(
                             db,
                             res_uuid,
@@ -2696,6 +2752,8 @@ async def _apply_wiring_pairs(
                 # would have applied on this switch is parked FAILED with the attempts,
                 # tagged with the direction it was going (issue #369).
                 for port_a, port_b, phys in build_pairs:
+                    if not await _may_build(db, switch_id, port_a, port_b):
+                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2710,9 +2768,7 @@ async def _apply_wiring_pairs(
                         claims=claims,
                     )
                 for port_a, port_b, phys in release_pairs:
-                    if not await _may_remove(db, switch_id, port_a, port_b):
-                        continue
-                    if await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
+                    if await _release_is_due(db, switch_id, port_a, port_b):
                         await record_l1_failed(
                             db,
                             res_uuid,
@@ -2731,14 +2787,7 @@ async def _apply_wiring_pairs(
             # Release-before-build. Disconnect the released pairs first so a moved
             # cable frees its port before the rebuild claims it.
             for port_a, port_b, phys in release_pairs:
-                # Issue #1823: a stale build the reconcile settles is parked and held
-                # here, at its own step, so its hold starts at its own removal.
-                if not await _may_remove(db, switch_id, port_a, port_b):
-                    continue
-                if not await pair_needs_release(db, res_uuid, switch_uuid, port_a, port_b):
-                    # Nothing believed live for this pair (already released, never
-                    # applied, or a FAILED row whose intended is ACTIVE): an
-                    # idempotent no-op, no driver call and no hardware touch.
+                if not await _release_is_due(db, switch_id, port_a, port_b):
                     continue
                 await _apply_one_port_action(
                     db,
@@ -2763,6 +2812,8 @@ async def _apply_wiring_pairs(
 
             # Build the built pairs.
             for port_a, port_b, phys in build_pairs:
+                if not await _may_build(db, switch_id, port_a, port_b):
+                    continue
                 if await is_pair_active(db, res_uuid, switch_uuid, port_a, port_b):
                     # Convergent replay: the pair is already ACTIVE for this
                     # reservation, so the build is a no-op success, not a driver call.
@@ -4610,8 +4661,10 @@ async def _reconcile_l2_memberships(
     definition_scope = await _derive_l2_definition_scope(intended_wires, ctx)
 
     async with get_db_session() as db:
-        active_rows = await active_memberships_for_reservation(db, reservation_id)
+        # FAILED first, then ACTIVE, as the L1 pass reads them: a retry's join recorded
+        # between the two reads is then in the second list.
         failed_rows = await failed_memberships_for_reservation(db, reservation_id)
+        active_rows = await active_memberships_for_reservation(db, reservation_id)
     # The ports this reservation is joined on, for the add side. The remove side is built
     # from the rows themselves (issue #2203): a port may hold an ACTIVE row on each of two
     # allocations (WIRE-LEDGER-3), and each row's own number is removed.
@@ -5882,8 +5935,10 @@ async def _reconcile_l3_adjacency(
     wired_ports = _wired_ports_by_device(intended_wires)
 
     async with get_db_session() as db:
-        active_rows = await get_route_assignments(db, reservation_id)
+        # FAILED first, then ACTIVE, as the L1 pass reads them: a retry's provision recorded
+        # between the two reads is then in the second list.
         failed_rows = await failed_route_assignments_for_reservation(db, reservation_id)
+        active_rows = await get_route_assignments(db, reservation_id)
     current: dict[str, object] = {str(row.device_id): row for row in active_rows}
 
     # Stale-build widening (issue #491): FAILED intended-ACTIVE pins whose switch left
@@ -6109,6 +6164,15 @@ class WiringPassLockLost(Exception):
     naks the event and the wiring lag sweep counts the reservation failed."""
 
 
+class WiringPairHeld(TransientUpstreamError):
+    """A retry pass was driving an L1 pair the other way when a wiring_changed pass
+    reached it (`ParkHolds.opposed`, issue #2283): connecting one the fork no longer asks
+    for, or disconnecting one it asks for. The pass left the pair to it, so once that
+    drive ends the switch may not hold what the fork asks for. Raised after the pass did
+    everything else and before its stamp, so the event is applied again like one whose
+    upstream did not answer: nacked with the usual delays, then the lag sweep's."""
+
+
 class WiringPassSlot:
     """What `wiring_pass_slot` yields: `held`, whether this pass holds the slot, and
     `ensure_held`, the check a pass makes before each layer and before its stamp."""
@@ -6225,7 +6289,7 @@ async def handle_wiring_changed(
     *,
     reader: UpstreamReader | None = None,
 ) -> str:
-    """Consume reservation.wiring_changed: ordered, connection-driven L1 reconcile.
+    """Consume reservation.wiring_changed: ordered, connection-driven reconcile.
 
     Returns WIRING_PASS_APPLIED when the passes ran and the version was stamped,
     WIRING_PASS_FROZEN or WIRING_PASS_STALE for the two no-ops below, and
@@ -6240,27 +6304,29 @@ async def handle_wiring_changed(
 
       - frozen reservation:            no-op ack before any driver call (Decision 7).
       - fork_version <= LA:            stale/duplicate delivery, no-op ack.
-      - delta-less event (heal), any:  full reconcile from cabling's intended set.
-      - missing wiring_state row:      gap by definition, full reconcile, then stamp.
-      - fork_version == LA + 1, delta: contiguous, apply the carried released/built.
-      - fork_version >  LA + 1:        gap, full reconcile from cabling's intended set.
+      - anything else:                 full reconcile from cabling's intended set.
+
+    Every layer reconciles against that set, L1 too since issue #2283. The event's
+    `released` and `built` are the cables a save added and dropped, for the record, and
+    are not read: a line's cross-connect needs every cable of the line, and a save that
+    moves one end of a line keeps the cable at the other end, so neither list holds the
+    pair. The ledger says what is connected, and the set what should be.
 
     The version is stamped after the pass even when it left FAILED rows (the version
     was processed). An UPSTREAM cabling/inventory failure raises TransientUpstreamError
-    and NAKs; a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
+    and NAKs, and so does WiringPairHeld, a pair a retry pass was driving the other way;
+    a per-connection DRIVER failure lands a FAILED row and acks (Decision 7).
 
-    Right after the fork read, the protected ports of every device a wire of the pass
-    names (the intended set, and the carried delta's built wires) are read in one
-    `get_protected_ports` call (BB-PROT-5), so the layers below find them in the
-    reader's cache, and a cabling outage NAKs the event before any driver call.
+    Right after the fork read, the protected ports of every device an intended wire
+    names are read in one `get_protected_ports` call (BB-PROT-5), so the layers below
+    find them in the reader's cache, and a cabling outage NAKs the event before any
+    driver call.
 
     Every read goes through one UpstreamReader for the event, opened by open_reader
     from `reader` (None opens a new one; a supplied one gives a fresh() copy).
     """
     reservation_id = event_data.get("reservation_id")
     fork_version = event_data.get("fork_version")
-    released = event_data.get("released")
-    built = event_data.get("built")
 
     if reservation_id is None or fork_version is None:
         logger.warning("wiring_changed event missing reservation_id or fork_version; ignoring")
@@ -6274,18 +6340,12 @@ async def handle_wiring_changed(
 
     async with wiring_pass_slot(get_db_session, reservation_id, wait=True) as slot:
         return await _apply_wiring_changed(
-            reservation_id,
-            fork_version,
-            released,
-            built,
-            get_db_session,
-            reader,
-            slot=slot,
+            reservation_id, fork_version, get_db_session, reader, slot=slot
         )
 
 
 async def _apply_wiring_changed(
-    reservation_id, fork_version, released, built, get_db_session, reader, *, slot
+    reservation_id, fork_version, get_db_session, reader, *, slot
 ) -> str:
     """handle_wiring_changed's pass, run under the reservation's pass lock. `slot` is
     the WiringPassSlot it runs in: the pass asks `slot.ensure_held` before each layer
@@ -6316,147 +6376,120 @@ async def _apply_wiring_changed(
         )
         return WIRING_PASS_STALE
 
-    delta_less = released is None or built is None
-    # Full reconcile when: heal (no delta) at any version; a missing state row; a
-    # version gap. Otherwise the contiguous carried-delta apply. The delta_less check
-    # comes first so a heal at exactly last_applied + 1 takes the full-reconcile path
-    # and applies the missed save, never the empty carried delta (ADR 0007 Decision 2).
-    full_reconcile = delta_less or last_applied is None or fork_version != last_applied + 1
-
     from app.services.wiring_claim import RemovalParks, park_holds_cleared_at_end
 
     # Issue #1823: the stale builds this pass settles on every layer are parked at their
     # own step and held until their removal is recorded; whatever hold is still this
     # pass's when it ends (it returned, raised, or was cancelled) is cleared here.
     async with park_holds_cleared_at_end(get_db_session) as holds, open_reader(reader) as ctx:
-        # L2 membership is ALWAYS a full reconcile against cabling's intended set (the
-        # session lead's settled call, ADR 0009 phase 4): a released hop cannot prove a
-        # membership should leave, only the intended set can. In the full_reconcile branch
-        # the intended wires are fetched anyway (reused); the carried-delta branch fetches
-        # them once here for the L2 pass. The fork stores L1-hop-only rows, so this is the
-        # complete recorded-hop set L2 membership is derived from (option C).
-        l2_intended_wires: list[dict]
-        # The fork's resolved L3 routing intent, grouped by switch device id (ADR
-        # 0014 phase 3, issue #34): rides along on the SAME fetch as the wires
-        # (ForkIntent.l3_routes), never a second HTTP call.
-        l3_intent_by_switch: dict[str, list[dict]] = {}
+        # Every layer is ALWAYS a full reconcile against cabling's intended set: a
+        # released hop cannot prove a membership should leave (ADR 0009 phase 4), nor
+        # name the pair it was half of (issue #2283); only the intended set can. The fork
+        # stores L1-hop-only rows, so this is the complete recorded-hop set that L2
+        # membership is derived from too (option C). The fork's resolved L3 routing
+        # intent, grouped by switch device id (ADR 0014 phase 3, issue #34), rides along
+        # on the SAME fetch (ForkIntent.l3_routes), never a second HTTP call.
+        desired_wires = await ctx.read_fork_intent(str(reservation_id))
+        # BB-PROT-5: the protected ports of every device the pass can touch, in one
+        # read before any driver call; an outage defers the whole pass (NAK).
+        await ctx.get_protected_ports(_wire_device_ids(desired_wires))
+        l3_intent_by_switch = getattr(desired_wires, "l3_routes", {}) or {}
+        desired_by_switch, unresolvable = await _wires_to_switch_pairs(desired_wires, ctx)
 
-        if full_reconcile:
-            desired_wires = await ctx.read_fork_intent(str(reservation_id))
-            # BB-PROT-5: the protected ports of every device the pass can touch, in one
-            # read before any driver call; an outage defers the whole pass (NAK).
-            await ctx.get_protected_ports(_wire_device_ids(desired_wires))
-            l2_intended_wires = desired_wires
-            l3_intent_by_switch = getattr(desired_wires, "l3_routes", {}) or {}
-            desired_by_switch, unresolvable = await _wires_to_switch_pairs(desired_wires, ctx)
-
-            # Convergent reconcile against the current ACTIVE rows: release ACTIVE pairs
-            # not desired, build desired pairs not yet ACTIVE.
-            async with get_db_session() as db:
-                from app.services.l1_assignment_service import (
-                    active_assignments_for_reservation,
-                    failed_assignments_for_reservation,
-                )
-                from app.services.l1_assignment_service import (
-                    canonical_port_pair as _canon,
-                )
-
-                active_rows = await active_assignments_for_reservation(db, reservation_id)
-                failed_rows = await failed_assignments_for_reservation(db, reservation_id)
-            current: dict[tuple[str, str, str], None] = {}
-            for row in active_rows:
-                ca, cb = _canon(row.port_a, row.port_b)
-                current[(str(row.switch_device_id), ca, cb)] = None
-            # Stale-build widening (issue #491): FAILED intended-ACTIVE rows join the
-            # RELEASE diff so a build that failed and then lost its intent (a fork
-            # re-save removed the wiring) is settled instead of surviving as a row the
-            # retry channel rebuilds forever. Scoped to hardware-retryable failures:
-            # a pinned-reason row (unresolvable / not-a-simple-chain) never reached a
-            # driver, is keyed on raw hop endpoints rather than a switch pair, and its
-            # documented recovery is a re-save, so it is not a release candidate.
-            failed_intended_active: dict[tuple[str, str, str], object] = {}
-            for row in failed_rows:
-                if row.intended != "ACTIVE":
-                    continue
-                if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
-                    continue
-                ca, cb = _canon(row.port_a, row.port_b)
-                failed_intended_active[(str(row.switch_device_id), ca, cb)] = row
-            desired: dict[tuple[str, str, str], tuple[str, str, str | None]] = {}
-            for switch_id, pairs in desired_by_switch.items():
-                for port_a, port_b, phys in pairs:
-                    ca, cb = _canon(port_a, port_b)
-                    desired[(switch_id, ca, cb)] = (port_a, port_b, phys)
-
-            # The asymmetry is load-bearing (issue #491): releases diff against
-            # (ACTIVE UNION FAILED intended-ACTIVE) so stale failed builds are settled,
-            # but builds keep diffing desired against ACTIVE rows ONLY. Widening the
-            # build diff would make a failed-but-still-intended pair look "current" and
-            # stop being rebuilt by the reconcile, a regression.
-            release_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
-            build_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
-            for key in current.keys() - desired.keys():
-                switch_id, ca, cb = key
-                release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
-            stale_keys = failed_intended_active.keys() - desired.keys() - current.keys()
-            from app.services.l1_assignment_service import park_stale_l1_build
-
-            l1_parks = RemovalParks(park_stale_l1_build, WIRING_STALE_BUILD_REASON, holds)
-            for key in stale_keys:
-                switch_id, ca, cb = key
-                stale_row = failed_intended_active[key]
-                # The row's direction is flipped (the park) at its own step in the
-                # apply, right before the release path's pair_needs_release gate, which
-                # then admits it, and the park leaves it held (issue #1823); the
-                # disconnect then either flips it RELEASED (release_l1_connection
-                # matches FAILED rows) or re-parks it FAILED intended RELEASED for the
-                # retry channels, clearing the hold.
-                l1_parks.plan(key, stale_row.id)
-                release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
-            for key in desired.keys() - current.keys():
-                switch_id, ca, cb = key
-                build_by_switch.setdefault(switch_id, []).append(desired[key])
-
-            # unresolvable is resolved purely from the DESIRED (build) set, so every
-            # item is build-direction (issue #369): intended ACTIVE.
-            tagged_unresolvable = [(wire, reason, "ACTIVE") for wire, reason in unresolvable]
-            await slot.ensure_held(reservation_id, "l1")
-            await _apply_wiring_pairs(
-                str(reservation_id),
-                release_by_switch,
-                build_by_switch,
-                tagged_unresolvable,
-                ctx,
-                get_db_session,
-                parks=l1_parks,
+        # Convergent reconcile against the current ACTIVE rows: release ACTIVE pairs
+        # not desired, build desired pairs not yet ACTIVE.
+        async with get_db_session() as db:
+            from app.services.l1_assignment_service import (
+                active_assignments_for_reservation,
+                failed_assignments_for_reservation,
             )
-        else:
-            l2_intended_wires = await ctx.read_fork_intent(str(reservation_id))
-            await ctx.get_protected_ports(_wire_device_ids([*l2_intended_wires, *built]))
-            l3_intent_by_switch = getattr(l2_intended_wires, "l3_routes", {}) or {}
-            release_by_switch, unresolvable_r = await _wires_to_switch_pairs(released, ctx)
-            build_by_switch, unresolvable_b = await _wires_to_switch_pairs(built, ctx)
-            # Tag each side with its direction (issue #369) before merging: a hop
-            # that fell out of the RELEASE delta is intended RELEASED, one from the
-            # BUILD delta is intended ACTIVE.
-            tagged_unresolvable = [
-                (wire, reason, "RELEASED") for wire, reason in unresolvable_r
-            ] + [(wire, reason, "ACTIVE") for wire, reason in unresolvable_b]
-            await slot.ensure_held(reservation_id, "l1")
-            await _apply_wiring_pairs(
-                str(reservation_id),
-                release_by_switch,
-                build_by_switch,
-                tagged_unresolvable,
-                ctx,
-                get_db_session,
+            from app.services.l1_assignment_service import (
+                canonical_port_pair as _canon,
             )
+
+            # FAILED first, then ACTIVE: a retry's connect recorded between the two reads
+            # is then in the second list, or in both.
+            failed_rows = await failed_assignments_for_reservation(db, reservation_id)
+            active_rows = await active_assignments_for_reservation(db, reservation_id)
+        current: dict[tuple[str, str, str], None] = {}
+        for row in active_rows:
+            ca, cb = _canon(row.port_a, row.port_b)
+            current[(str(row.switch_device_id), ca, cb)] = None
+        # Stale-build widening (issue #491): FAILED intended-ACTIVE rows join the
+        # RELEASE diff so a build that failed and then lost its intent (a fork
+        # re-save removed the wiring) is settled instead of surviving as a row the
+        # retry channel rebuilds forever. Scoped to hardware-retryable failures:
+        # a pinned-reason row (unresolvable / not-a-simple-chain) never reached a
+        # driver, is keyed on raw hop endpoints rather than a switch pair, and its
+        # documented recovery is a re-save, so it is not a release candidate.
+        failed_intended_active: dict[tuple[str, str, str], object] = {}
+        for row in failed_rows:
+            if row.intended != "ACTIVE":
+                continue
+            if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
+                continue
+            ca, cb = _canon(row.port_a, row.port_b)
+            failed_intended_active[(str(row.switch_device_id), ca, cb)] = row
+        desired: dict[tuple[str, str, str], tuple[str, str, str | None]] = {}
+        for switch_id, pairs in desired_by_switch.items():
+            for port_a, port_b, phys in pairs:
+                ca, cb = _canon(port_a, port_b)
+                desired[(switch_id, ca, cb)] = (port_a, port_b, phys)
+
+        # The asymmetry is load-bearing (issue #491): releases diff against
+        # (ACTIVE UNION FAILED intended-ACTIVE) so stale failed builds are settled,
+        # but builds keep diffing desired against ACTIVE rows ONLY. Widening the
+        # build diff would make a failed-but-still-intended pair look "current" and
+        # stop being rebuilt by the reconcile, a regression. The one exception (issue
+        # #2283) is such a pair whose attempts reached the retry cap: the fork asked for it
+        # already when it failed, so this version did not change it, and it waits for a
+        # manual retry as it does with the tick. A pinned reason is no part of that, since
+        # a re-save is its recovery.
+        past_cap = {
+            key
+            for key, row in failed_intended_active.items()
+            if row.attempts >= settings.wiring_retry_max_attempts
+        }
+        release_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
+        build_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
+        for key in current.keys() - desired.keys():
+            switch_id, ca, cb = key
+            release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
+        stale_keys = failed_intended_active.keys() - desired.keys() - current.keys()
+        from app.services.l1_assignment_service import park_stale_l1_build
+
+        l1_parks = RemovalParks(park_stale_l1_build, WIRING_STALE_BUILD_REASON, holds)
+        for key in stale_keys:
+            switch_id, ca, cb = key
+            stale_row = failed_intended_active[key]
+            # The row's direction is flipped (the park) at its own step in the
+            # apply, right before the release path's pair_needs_release gate, which
+            # then admits it, and the park leaves it held (issue #1823); the
+            # disconnect then either flips it RELEASED (release_l1_connection
+            # matches FAILED rows) or re-parks it FAILED intended RELEASED for the
+            # retry channels, clearing the hold.
+            l1_parks.plan(key, stale_row.id)
+            release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
+        for key in desired.keys() - current.keys() - past_cap:
+            switch_id, ca, cb = key
+            build_by_switch.setdefault(switch_id, []).append(desired[key])
+
+        await slot.ensure_held(reservation_id, "l1")
+        await _apply_wiring_pairs(
+            str(reservation_id),
+            release_by_switch,
+            build_by_switch,
+            unresolvable,
+            ctx,
+            get_db_session,
+            parks=l1_parks,
+        )
 
         await slot.ensure_held(reservation_id, "l2")
         # L2 membership reconcile runs AFTER the L1 pass (Decision 4 ordering: L2 removes
         # land after L1 builds), always as a full reconcile against the intended wires.
         await _reconcile_l2_memberships(
-            str(reservation_id), l2_intended_wires, ctx, get_db_session, holds=holds
+            str(reservation_id), desired_wires, ctx, get_db_session, holds=holds
         )
 
         await slot.ensure_held(reservation_id, "l3")
@@ -6466,12 +6499,17 @@ async def _apply_wiring_changed(
         # The fork's L3 routing intent (ADR 0014 phase 3) rode along on that same fetch.
         await _reconcile_l3_adjacency(
             str(reservation_id),
-            l2_intended_wires,
+            desired_wires,
             l3_intent_by_switch,
             ctx,
             get_db_session,
             holds=holds,
         )
+        if holds.opposed:
+            raise WiringPairHeld(
+                f"{len(holds.opposed)} L1 pair(s) of reservation {reservation_id} are being "
+                "driven the other way by a retry"
+            )
 
     # Advance the monotonic marker: the version was processed (Decision 4/6), even if
     # the pass left FAILED rows for the Decision 6 retry channel.
@@ -6480,10 +6518,9 @@ async def _apply_wiring_changed(
         await stamp_last_applied(db, reservation_id, fork_version)
 
     logger.info(
-        "Applied wiring_changed version %s for reservation %s (%s)",
+        "Applied wiring_changed version %s for reservation %s",
         fork_version,
         reservation_id,
-        "full-reconcile" if full_reconcile else "carried-delta",
     )
     return WIRING_PASS_APPLIED
 
@@ -6529,7 +6566,7 @@ async def reconcile_lagging_wiring(
         if verification is not None and not verification.verified:
             return WIRING_PASS_UNVERIFIED
         return await _apply_wiring_changed(
-            str(reservation_id), fork_version, None, None, get_db_session, reader, slot=slot
+            str(reservation_id), fork_version, get_db_session, reader, slot=slot
         )
 
 

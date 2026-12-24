@@ -2718,8 +2718,8 @@ async def test_save_edge_id_only_change_reconciles_as_unchanged(client):
     """CRITICAL invariant: edge_key is NOT part of connection identity (ADR 0006 D3).
 
     A re-save that changes ONLY the canvas edge id, over the same physical hop, must
-    reconcile as unchanged (no release, no build); the stored row keeps its original
-    edge_key. If edge_key joined the identity this would churn as a release plus build.
+    reconcile as unchanged (no release, no build). If edge_key joined the identity this
+    would churn as a release plus build. The row takes the line's present id (#2283).
     """
     a, b = uuid.uuid4(), uuid.uuid4()
     await _make_physical(a, "a0", b, "b0")
@@ -2755,16 +2755,14 @@ async def test_save_edge_id_only_change_reconciles_as_unchanged(client):
     assert body["released"] == []
     assert body["built"] == []
 
-    # The untouched row keeps the edge_key it was first built with; the identity-only
-    # reconcile never rewrote it.
     conns = await _fork_connections(uuid.UUID(body["fork_id"]))
-    assert len(conns) == 1
-    assert conns[0].edge_key == "e0"
+    assert [c.edge_key for c in conns] == ["renamed-edge"]
 
 
 @pytest.mark.asyncio
 async def test_save_tolerates_edge_without_id(client):
-    """A canvas edge carrying no id leaves the hop ungrouped (edge_key NULL) end to end."""
+    """The hops of a canvas edge carrying no id share a key made from the line, end to
+    end, so execution groups them as it groups any line's (TOPO-FORK-27)."""
     a, b = uuid.uuid4(), uuid.uuid4()
     await _make_physical(a, "a0", b, "b0")
     rid = uuid.uuid4()
@@ -2789,15 +2787,16 @@ async def test_save_tolerates_edge_without_id(client):
     assert resp.status_code == 200, resp.text
     built = resp.json()["built"]
     assert len(built) == 1
-    assert built[0]["edge_key"] is None
+    made = built[0]["edge_key"]
+    assert made.startswith("line:")
 
     conns = await _fork_connections(uuid.UUID(resp.json()["fork_id"]))
-    assert conns[0].edge_key is None
+    assert conns[0].edge_key == made
 
-    # The GET surface reports it as null too.
+    # The GET surface reports the same one.
     get = await client.get(f"/internal/forks/{rid}", headers=_hdr())
     assert get.status_code == 200
-    assert get.json()["connections"][0]["edge_key"] is None
+    assert get.json()["connections"][0]["edge_key"] == made
 
 
 @pytest.mark.asyncio

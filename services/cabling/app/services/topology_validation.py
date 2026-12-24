@@ -15,6 +15,8 @@ composable passes plus one orchestrator:
   The loose canvas PUT and fork restore (``routes/forks.py``) call
   ``validate_canvas_edges`` alone, since their contract is "the draft stores
   regardless": they must never make an inventory call or 503 on an unsaved draft.
+- ``validate_fork_wiring``: the edge pass over a fork's saved canvas, for the device
+  set a reservation is about to hold.
 
 ``touched_devices`` for the L3 pass (R2 review fix) is derived from
 ``resolve_canvas_wiring(canvas).specs`` (both endpoints of every resolved hop, port
@@ -43,6 +45,8 @@ from app.services.canvas_nodes import (
 )
 from app.services.fork_save_service import (
     ForkPathContext,
+    device_lines,
+    link_identity,
     resolve_canvas_wiring,
     touched_devices_from_specs,
     unwireable_as_invalid_edges,
@@ -311,8 +315,48 @@ async def run_full_topology_validation(
     )
 
 
+async def validate_fork_wiring(
+    canvas: dict | None,
+    wired_lines: set[tuple],
+    member_device_ids: set[uuid.UUID],
+    db: AsyncSession,
+) -> TopologyValidationResponse:
+    """Judge a fork's saved canvas for a reservation about to hold
+    ``member_device_ids`` (issue #2240, TOPO-FORK-26).
+
+    The answer is the edge pass over what the fork would still wire: the canvas
+    without the devices outside ``member_device_ids`` and the lines that end on them,
+    and of the lines left only those whose ``link_identity`` is in ``wired_lines``, the
+    ones the fork holds wiring for (``ForkLines.paths``), whatever their edge id. A save
+    accepts a line it cannot wire and builds nothing for it (TOPO-FORK-18), so such a
+    line is no reason to refuse a device. No inventory call.
+    """
+    canvas = canvas or {}
+    edges = canvas.get("edges") or []
+    outside = {
+        node_id
+        for node_id, device_id in node_to_device_map(canvas).items()
+        if device_id not in member_device_ids
+    }
+    kept = {
+        "nodes": [n for n in canvas.get("nodes") or [] if n.get("id") not in outside],
+        "edges": [
+            edges[idx]
+            for idx, info in device_lines(canvas)
+            if link_identity(*info[:4]) in wired_lines and member_device_ids.issuperset(info[:2])
+        ],
+    }
+    edge_validation = await validate_canvas_edges(kept, db)
+    return TopologyValidationResponse(
+        valid=not edge_validation.invalid_edges,
+        invalid_edges=edge_validation.invalid_edges,
+        device_ids=edge_validation.device_ids,
+    )
+
+
 __all__ = [
     "EdgeValidation",
     "run_full_topology_validation",
     "validate_canvas_edges",
+    "validate_fork_wiring",
 ]
