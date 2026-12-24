@@ -317,6 +317,30 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
     await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("name already taken"));
   });
 
+  it("shows which stored fields the sections of a template opened without any still miss, and keeps the form", async () => {
+    const detail =
+      "The devices and ports of this template store fields that the new sections do not " +
+      "define; define each one, with the type password for a password, then save the " +
+      "template again. Missing: admin_password, host";
+    mockUseTemplate.mockReturnValue({
+      data: { ...EXISTING_DEVICE_TEMPLATE, sections: [] },
+      isLoading: false,
+    });
+    mockUpdateTemplate.mutateAsync.mockRejectedValueOnce({
+      response: { status: 409, data: { detail } },
+    });
+    renderEditor();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Add Section" }));
+    fireEvent.change(screen.getByPlaceholderText("Section name"), { target: { value: "Access" } });
+    fireEvent.click(selectSave());
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith(detail));
+    expect(mockUpdateTemplate.mutateAsync.mock.calls[0][0].data.sections).toMatchObject([
+      { name: "Access" },
+    ]);
+    expect(screen.getByPlaceholderText("Section name")).toHaveValue("Access");
+  });
+
   it("falls back to a generic save-failure message with no response detail", async () => {
     mockUpdateTemplate.mutateAsync.mockRejectedValueOnce(new Error("network down"));
     renderEditor();

@@ -566,9 +566,11 @@ the credentials leaking into the process environment or the run records.
 **Rules.**
 
 - **DYN-CTX-1.** Each field of the dynamic template's sections becomes
-  `HERD_<key>` valued from the field's `default`; a field without a `key` is skipped. \
+  `HERD_<key>` valued from the field's `default`; a section that is no object or whose
+  `fields` is no list, a field that is no object, and a field without a `key` are
+  skipped, and the others are kept. `sections` that are no list give no field. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_build_recipe_context`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_build_recipe_context_carries_hypervisor_and_ids`, `test_build_recipe_context_skips_field_with_no_key`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_build_recipe_context_carries_hypervisor_and_ids`, `test_build_recipe_context_skips_field_with_no_key`); `services/execution/tests/test_untyped_field_entries.py` (`test_a_recipes_context_skips_a_malformed_section_or_field_and_keeps_the_good_ones`, `test_a_recipes_context_is_built_from_a_template_that_does_not_name_its_fields`, `test_a_recipes_context_reads_no_field_from_sections_that_are_no_list`)
 - **DYN-CTX-2.** The context carries `HERD_hypervisor_endpoint`,
   `HERD_hypervisor_type`, `HERD_request_id`, `HERD_reservation_id`, and `HERD_user_id`
   (the event's `user_id`, the reservation owner). These and the `HERD_secret_<key>`
