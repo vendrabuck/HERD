@@ -274,6 +274,33 @@ async def test_an_add_whose_permit_answer_cannot_be_read_changes_nothing(client,
     assert (await _held(rid), await _owed(rid)) == ({A}, [B])
 
 
+# Cabling fails, or is a release that has no permit route yet: its 404 is not "no fork".
+PERMIT_ERRORS = [(500, "x"), (404, "Not Found")]
+
+
+@pytest.mark.parametrize(("status", "detail"), PERMIT_ERRORS, ids=["error", "no_such_route"])
+async def test_an_add_that_is_answered_an_error_for_its_permit_changes_nothing(
+    client, status, detail
+):
+    rid = await _book(A, marker=[B])
+    answer = svc.httpx.Response(status, json={"detail": detail})
+    with patch(f"{SVC}._cabling_fork_call", new=AsyncMock(return_value=answer)):
+        resp = await _set_devices(client, rid, A, B, status=503)
+    assert resp.json() == {"detail": f"Cabling prune permit returned {status}"}
+    assert (await _held(rid), await _owed(rid)) == ({A}, [B])
+
+
+@pytest.mark.parametrize(("status", "detail"), PERMIT_ERRORS, ids=["error", "no_such_route"])
+async def test_a_sweep_that_is_answered_an_error_for_its_permit_prunes_nothing(status, detail):
+    rid = await _book(A, marker=[B])
+    cabling = AsyncMock(return_value=svc.httpx.Response(status, json={"detail": detail}))
+    with patch(f"{SVC}._cabling_fork_call", new=cabling):
+        await _run_pending_prune_reconcile()
+    asked = [call.args for call in cabling.await_args_list]
+    assert asked == [("POST", f"/internal/forks/{rid}/prune-permit")]
+    assert await _owed(rid) == [B]
+
+
 async def test_an_add_that_loses_its_status_guard_leaves_the_prune_owed(client, fork):
     rid = await _book(A, marker=[B])
     with patch(f"{SVC}._claim_status_transition", new=AsyncMock(return_value=False)):

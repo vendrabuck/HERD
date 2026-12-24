@@ -2372,14 +2372,15 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     prune names the permit and the devices left; with none left, none is sent. The lock is
     not held across a call. A permit or a read that fails fails the attempt, and the
     marker stays.
-  - An edit of an `ACTIVE` reservation takes every device the reservation holds after it
-    out of the marker, in the transaction that books it. The marker is read under the row
-    lock of RES-PATCH-15, not as first read. When it names a device the edit adds, the edit
-    first asks cabling for a permit under that lock, for the voiding alone.
+  - An edit that changes the device set of an `ACTIVE` reservation takes every device the
+    reservation holds after it out of the marker, in its own transaction. The marker is
+    read under the row lock of RES-PATCH-15, not as first read. When it names a device the
+    edit adds, the edit first asks cabling for a permit under that lock, for the voiding
+    alone.
   - So an edit that committed before the attempt read the devices is seen there, and one
     that commits after voided the attempt's permit before it committed, and cabling
     refuses the prune (412), which changes nothing. What else that prune named stays in
-    the marker for the next tick.
+    the marker for the next attempt.
   - When cabling does not give that permit within 5 seconds, answers an error, or
     answers a body with no permit (`Cabling prune permit returned an answer that could not
     be read`), the edit is 503 and changes nothing. A reservation without a fork or with
@@ -2390,7 +2391,7 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     prune that was carried out before the device was added again stands, and the device
     is then like any other added one (RES-PATCH-12). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_union_prune_marker`, `_void_fork_prune_permits`, `_ask_fork_prune_permit`, `_devices_due_a_prune`, `_prune_removed_devices_from_fork`); `services/cabling/app/routes/forks.py` (`prune_fork_devices_internal`) \
-  Pinned by: `services/reservations/tests/test_prune_spares_booked_devices.py` (`test_a_device_added_again_is_never_pruned`, `test_the_other_device_still_owed_is_pruned_and_the_one_added_again_is_not`, `test_a_second_removal_does_not_prune_a_device_added_back_before_it`, `test_one_edit_that_adds_the_owed_device_and_removes_another`, `test_a_device_removed_again_after_it_was_added_again_is_pruned`, `test_a_dynamic_instance_stays_owed_when_another_device_is_added_again`, `test_an_add_that_cannot_void_the_permits_changes_nothing`, `test_an_add_whose_permit_answer_cannot_be_read_changes_nothing`, `test_an_add_that_loses_its_status_guard_leaves_the_prune_owed`, `test_an_add_stands_when_cabling_says_there_is_nothing_to_prune`, `test_an_add_of_a_device_nothing_is_owed_for_asks_cabling_nothing`, `test_an_add_waits_for_cabling_no_longer_than_its_bound`, `test_a_removal_takes_a_device_held_all_along_out_of_the_marker_and_asks_nothing`, `test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was`, `test_the_add_judges_the_marker_under_its_lock_not_as_first_read`, `test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen`, `test_an_add_that_commits_while_the_prune_is_on_its_way_voids_it`, `test_a_device_removed_again_during_the_prune_that_left_it_out_stays_owed`, `test_the_sweep_settles_a_marker_that_names_a_held_device`, `test_a_prune_that_cannot_read_what_is_held_is_not_sent`, `test_no_sequence_of_edits_and_ticks_prunes_a_held_device`); `services/reservations/tests/test_prune_spares_booked_devices_live_pg.py` (`test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the_device`, `test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows`, `test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held`, `test_adds_against_sweeps_at_random_moments_never_lose_a_held_device`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed`)
+  Pinned by: `services/reservations/tests/test_prune_spares_booked_devices.py` (`test_a_device_added_again_is_never_pruned`, `test_the_other_device_still_owed_is_pruned_and_the_one_added_again_is_not`, `test_a_second_removal_does_not_prune_a_device_added_back_before_it`, `test_one_edit_that_adds_the_owed_device_and_removes_another`, `test_a_device_removed_again_after_it_was_added_again_is_pruned`, `test_a_dynamic_instance_stays_owed_when_another_device_is_added_again`, `test_an_add_that_cannot_void_the_permits_changes_nothing`, `test_an_add_whose_permit_answer_cannot_be_read_changes_nothing`, `test_an_add_that_is_answered_an_error_for_its_permit_changes_nothing`, `test_a_sweep_that_is_answered_an_error_for_its_permit_prunes_nothing`, `test_an_add_that_loses_its_status_guard_leaves_the_prune_owed`, `test_an_add_stands_when_cabling_says_there_is_nothing_to_prune`, `test_an_add_of_a_device_nothing_is_owed_for_asks_cabling_nothing`, `test_an_add_waits_for_cabling_no_longer_than_its_bound`, `test_a_removal_takes_a_device_held_all_along_out_of_the_marker_and_asks_nothing`, `test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was`, `test_the_add_judges_the_marker_under_its_lock_not_as_first_read`, `test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen`, `test_an_add_that_commits_while_the_prune_is_on_its_way_voids_it`, `test_a_device_removed_again_during_the_prune_that_left_it_out_stays_owed`, `test_the_sweep_settles_a_marker_that_names_a_held_device`, `test_a_prune_that_cannot_read_what_is_held_is_not_sent`, `test_no_sequence_of_edits_and_ticks_prunes_a_held_device`); `services/reservations/tests/test_prune_spares_booked_devices_live_pg.py` (`test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the_device`, `test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows`, `test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held`, `test_adds_against_sweeps_at_random_moments_never_lose_a_held_device`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
@@ -2750,12 +2751,13 @@ provision-result callback.
   <service> service: <label>` for a call that raised, where the label is `HTTP
   <status>` for an error status raised by `raise_for_status` and the exception's class
   name otherwise; `<call> returned <status>` for an error status (`Cabling validation`,
-  `Cabling fork-create`); `Failed to reserve devices in inventory after retries`; or
+  `Cabling fork-create`, `Cabling prune permit`); `Failed to reserve devices in inventory after retries`; or
   one of the fixed constants (the hypervisor check, the unusable answers of issue
   #1577, a missing internal token). The detail never holds the body the service
   answered or the exception's own text. The background fork create, archive, and
   prune raise the same messages (`Cabling fork-create returned <status>`, `Cabling
-  fork-archive returned <status>`, `Cabling fork prune returned <status>`) for an
+  fork-archive returned <status>`, `Cabling prune permit returned <status>`, `Cabling
+  fork prune returned <status>`) for an
   error status, so the traceback their failure lines attach starts with that
   message. For a call that raised, the archive and the prune raise `Failed to
   contact cabling service: <label>`, whose traceback also holds the httpx exception
@@ -3377,6 +3379,8 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH, or fork validation on PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
+| 503 | `Cabling prune permit returned <status>` or `Failed to contact cabling service: <class>` | a PATCH that adds back a device whose prune is owed, when cabling answers the permit with an error other than its 404 `Fork not found` or a 409, cannot be reached, or does not answer within 5 seconds | RES-FORK-26, RES-UPSTREAM-1 |
+| 503 | `Cabling prune permit returned an answer that could not be read` | the same PATCH, when cabling answers a 200 whose body does not parse or holds no permit | RES-FORK-26 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
 | 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
 | 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
