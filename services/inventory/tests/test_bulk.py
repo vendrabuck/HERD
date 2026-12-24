@@ -25,6 +25,7 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
+from app.models.template import DeviceTemplate
 from app.services.bulk_service import (
     DEVICE_CSV_COLUMNS,
     IMPORT_JSON_UNREADABLE_DETAIL,
@@ -36,7 +37,7 @@ from app.services.bulk_service import (
 from fastapi import HTTPException
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
@@ -981,6 +982,172 @@ async def test_a_row_names_the_template_with_its_name_as_written_then_trimmed(cl
         **{device: stored for stored, device in on.items()},
         **({} if dry_run else created),
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [None, ""], ids=["null", "empty"])
+async def test_an_update_rows_null_or_empty_key_takes_its_fields_default(client, sent):
+    """The one value an update row carries that the device does not then hold
+    (INV-FIELD-2): a key whose field has a default; one whose field has none is stored
+    as sent (INV-FIELD-7)."""
+    fields = [
+        {"key": "rack", "label": "Rack", "type": "string", "default": "R1"},
+        {"key": "note", "label": "Note", "type": "string"},
+    ]
+    template = await client.post(
+        "/templates",
+        json={
+            "name": "Defaults",
+            "driver_id": await _create_driver(client),
+            "vendor": "V",
+            "model": "M",
+            "sections": [{"name": "S", "fields": fields}],
+        },
+    )
+    assert template.status_code == 201, template.text
+    device = {"name": "D", "template_id": template.json()["id"], "topology_type": "PHYSICAL"}
+    created = await client.post("/devices", json={**device, "field_data": {"rack": "R9"}})
+    assert created.status_code == 201, created.text
+    row = {"name": "D", "template_name": "Defaults", "field_data": {"rack": sent, "note": sent}}
+    report = await _import_rows(client, [row], "json", False)
+    assert [(r["action"], r["reason"]) for r in report["rows"]] == [("update", None)]
+    assert (await _device_by_name(client, "D"))["field_data"] == {"rack": "R1", "note": sent}
+
+
+async def _stored_rows(model) -> list[dict]:
+    """Every stored column of every row of `model`, in id order."""
+    async with TestSessionLocal() as db:
+        rows = await db.execute(select(model.__table__).order_by(model.__table__.c.id))
+        return [dict(row) for row in rows.mappings()]
+
+
+# What an update records about itself (INV-DEV-10), which a no-op one records too.
+_UPDATE_STAMPS = {"modified_by", "modified_by_name", "updated_at"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("kind, model", [("devices", Device), ("templates", DeviceTemplate)])
+async def test_an_export_imported_back_unchanged_changes_nothing_stored(
+    client, kind, model, fmt, dry_run
+):
+    """The round trip through the real routes: each row of HERD's own file is an update,
+    and every stored column but the update's own stamps is what it was; a dry run leaves
+    those too. The names of devices and templates here have no outer space of their own
+    when their kind is imported: a row is matched by its trimmed name (INV-BULK-8)."""
+    twin = await _create_template(client, name="Twin")
+    templates = [twin]
+    if kind == "devices":
+        templates.append(await _create_template(client, name="Twin "))
+    else:
+        full = await client.post(
+            "/templates",
+            json={
+                "name": '=1+1, "quoted"\nsecond line',
+                "driver_id": twin["driver_id"],
+                "exclusive": False,
+                "description": "-a, b",
+                "vendor": " V",
+                "model": "M ",
+                "part_number": "+PN",
+                "poll_interval_seconds": 300,
+                "sections": [
+                    {
+                        "name": "S",
+                        "fields": [
+                            {"key": "secret", "label": "Secret", "type": "password"},
+                            {
+                                "key": "size",
+                                "label": "Size",
+                                "type": "dropdown",
+                                "options": ["a", "b"],
+                                "default": "b",
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+        assert full.status_code == 201, full.text
+        port = await client.post(
+            "/templates", json={"name": "SFP", "template_type": "port", "sections": _ONE_SECTION}
+        )
+        assert port.status_code == 201, port.text
+        await _create_dynamic_template(client, "Dyn", "=pve")
+    for index, template in enumerate(templates):
+        await _create_device(client, template["id"], name=f"FW-{index}")
+        other = await client.post(
+            "/devices",
+            json={
+                "name": f'=FW, "{index}"',
+                "template_id": template["id"],
+                "topology_type": "CLOUD",
+                "status": "MAINTENANCE",
+                "field_data": {"model": " =X ", "rack": "caf\u00e9"},
+                "poll_interval_seconds": 90,
+            },
+        )
+        assert other.status_code == 201, other.text
+    before = await _stored_rows(model)
+    exported = await client.get(f"/{kind}/export", params={"format": fmt})
+    assert exported.status_code == 200, exported.text
+    resp = await client.post(
+        f"/{kind}/import",
+        params={"format": fmt, "dry_run": "true" if dry_run else "false"},
+        files={"file": (f"x.{fmt}", io.BytesIO(exported.content), "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()["rows"]
+    assert [(r["action"], r["reason"]) for r in rows] == [("update", None)] * 4
+    assert sorted(r["identity"] for r in rows) == sorted(r["name"] for r in before)
+    after = await _stored_rows(model)
+    if not dry_run:
+        before, after = (
+            [{k: v for k, v in row.items() if k not in _UPDATE_STAMPS} for row in stored]
+            for stored in (before, after)
+        )
+    assert after == before
+    again = await client.get(f"/{kind}/export", params={"format": fmt})
+    assert again.content == exported.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("existing", [True, False], ids=["update", "create"])
+async def test_a_template_poll_interval_with_a_fraction_is_cut_in_json_and_refused_as_text(
+    client, existing, dry_run
+):
+    """INV-BULK-28: the template importer cuts a JSON number with a fraction to the
+    whole number and reports the row as written, where the device importer rejects it;
+    text with a fraction, a CSV cell among it, is rejected for both."""
+    await _create_named_driver(client, "Mgmt", "Management")
+    base = {"driver_name": "Mgmt", "vendor": "V", "model": "M", "sections": _ONE_SECTION}
+    names = ["number", "text"]
+    if existing:
+        seeded = [{**base, "name": n, "poll_interval_seconds": 60} for n in names]
+        assert (await _post_import(client, "templates", seeded, dry_run=False))["created"] == 2
+    not_whole = "poll_interval_seconds: must be a whole number"
+    items = [
+        {**base, "name": "number", "poll_interval_seconds": 90.5},
+        {**base, "name": "text", "poll_interval_seconds": "90.5"},
+    ]
+    report = await _post_import(client, "templates", items, dry_run=dry_run)
+    assert [(r["action"], r["reason"]) for r in report["rows"]] == [
+        ("update" if existing else "create", None),
+        ("reject", not_whole),
+    ]
+    resp = await client.post(
+        "/templates/import",
+        params={"format": "csv", "dry_run": "true" if dry_run else "false"},
+        files={
+            "file": ("t.csv", io.BytesIO(b"name,poll_interval_seconds\ntext,90.5\n"), "text/csv")
+        },
+    )
+    assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [("reject", not_whole)]
+    stored = {r["name"]: r["poll_interval_seconds"] for r in await _stored_rows(DeviceTemplate)}
+    held = {"number": 60, "text": 60} if existing else {}
+    assert stored == (held if dry_run else {**held, "number": 90})
 
 
 @pytest.mark.asyncio

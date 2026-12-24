@@ -228,8 +228,9 @@ route for that. Nor can it move a device to another template: every row must car
 is rejected, in a dry run too, with none of its values written: `the device is on
 template 'Arista 7050' and the row names 'Arista 7280'; an import cannot move a device
 to another template`. A row reports `update` only when the device then holds every
-value the row carries in the columns above; a CSV column or a JSON key that is none of
-them is not read. The import looks for the template with the
+value the row carries in the columns above, except that a `field_data` key sent null or
+empty takes its field's default when the template sets one; a CSV column or a JSON key
+that is none of the columns is not read. The import looks for the template with the
 name exactly as the row writes it, upper and lower case and spaces included, and only
 when there is none, for the one with the name trimmed; so beside templates `Twin` and
 `Twin ` (with a space at the end, which only the API stores) a row names each of them as
