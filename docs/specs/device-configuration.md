@@ -175,7 +175,7 @@ or `RUNNING`.
   age is measured from the claim, so a job claimed late (a backlog or an outage) is not
   re-queued while its claimer is still firing it; a job claimed before the column
   existed (inventory migration 0024) has it null and is measured from `scheduled_for`. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_resweep_stale_running`, `stale_running_after`, `START_WITHIN_SECONDS`, `CLOCK_ALLOWANCE_SECONDS`, `fire_job`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`); `services/inventory/migrations/versions/0024_apply_job_claimed_at.py` (`upgrade`) \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_resweep_stale_running`, `stale_running_after`, `START_WITHIN_SECONDS`, `fire_job`); `services/inventory/app/services/apply_outcome.py` (`CLOCK_ALLOWANCE_SECONDS`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`); `services/inventory/migrations/versions/0024_apply_job_claimed_at.py` (`upgrade`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_resweep_stale_running_requeues`, `test_resweep_leaves_fresh_running_alone`, `test_resweep_leaves_terminal_jobs_alone`, `test_claim_records_claimed_at`, `test_sweep_does_not_requeue_a_late_claimed_job_still_firing`, `test_sweep_requeues_a_job_claimed_past_the_threshold_and_clears_the_claim`, `test_sweep_leaves_a_recent_claim_alone_whatever_its_scheduled_time`, `test_sweep_requeues_only_running_jobs_that_never_finished`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_the_wait_and_the_stale_threshold_follow_executions_own_bound`, `test_a_send_that_never_arrived_is_sent_again_once_it_can_no_longer_start`)
 - **CFG-STATE-6.** A claimed job becomes `skipped`, with its reason in `error` and
   `fired_at` set, when its reservation is not active (CFG-SCHED-5), when its creator
@@ -1191,11 +1191,13 @@ versions to the device immediately and sees whether the push worked.
   (CFG-VER-7). The pointer follows the order of the runs, not of the writes: it moves only
   when the run started at or after the one that set it (`devices.current_config_applied_at`,
   execution's `started_at`, inventory's clock when an answer gives none; null, as on every
-  row from before inventory migration 0028, always moves; a time ahead of inventory's clock
-  counts as now), so an outcome recorded late never puts it back over a newer apply
-  (issue #2296). \
-  Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_an_outcome_learned_late_leaves_the_pointer_of_a_newer_apply`, `test_a_start_time_ahead_of_the_clock_does_not_hold_the_pointer`)
+  row from before inventory migration 0028, always moves). Both times are execution's, so
+  the order holds however its clock stands to inventory's within the 30 seconds they may
+  differ by (CFG-STATE-5), also for an outcome recorded late (issue #2296). A time further
+  ahead than those 30 seconds is stored as 30 seconds from now, so it holds the pointer no
+  longer than that. \
+  Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`, `CLOCK_ALLOWANCE_SECONDS`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_record_outcome`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_an_outcome_learned_late_leaves_the_pointer_of_a_newer_apply`, `test_an_outcome_learned_late_is_ordered_whatever_executions_clock_says`, `test_a_start_time_ahead_of_the_clock_does_not_hold_the_pointer`)
 - **CFG-APPLY-7.** Both apply paths wait `EXECUTION_TIMEOUT_SECONDS`, the variable
   execution bounds the driver call by, plus `EXECUTE_ANSWER_MARGIN_SECONDS` (90, which
   covers execution's reads and an install of the driver's dependencies) for the answer,
@@ -3191,10 +3193,15 @@ None at present. (#1279 is resolved by CFG-LOAD-3.)
   between its last lease check and the start of the driver child, and goes on after the
   lease ended; what a device still does after its driver call was killed at its timeout;
   clocks of the inventory host and an execution host, or of two execution hosts, more than
-  30 seconds apart; an immediate apply that answered `unknown`, which nothing settles, so
-  the current config pointer stays on the version before it even when the run succeeded;
-  and a run whose driver call ended and whose result could not be stored, which reads
-  `FAILED` with `execution failed: <ClassName>` although the configuration may be applied.
+  30 seconds apart; the current config pointer when two applies of a device start closer
+  together than the clocks that timed them differ, which are those of two execution hosts,
+  or one host's before and after it was set back; an immediate apply that
+  answered `unknown`, which nothing settles, so the pointer stays on the version before it
+  even when the run succeeded; a run whose driver call ended and whose result could not be
+  stored, which reads `FAILED` with `execution failed: <ClassName>` although the
+  configuration may be applied, or stays `RUNNING` when that could not be stored either; and
+  a scheduled apply that is out while inventory or execution is upgraded to the release with
+  these rules, which can be sent a second time (CFG-STATE-5).
 - The credential mask is a heuristic (the `config_redaction.py` module docstring,
   "Limits") (CFG-EXEC-8). Not masked: a secret under a key none of whose parts is a keyword and that the log
   pattern does not match (`pw`, `pass`, `otp`, `pin`, `privkey`, `keystring`, `hash`); a

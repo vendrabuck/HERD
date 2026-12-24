@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from herd_common.configure_runs import CONFIGURE_NOT_STARTED_ERRORS
@@ -65,6 +65,13 @@ NOT_SENT_ERRORS = (
 # dependencies (60). A download of the package can outlast this; the outcome is then not
 # known yet, never a failure.
 EXECUTE_ANSWER_MARGIN_SECONDS = 90
+
+# Allowed between the clocks of inventory and execution.
+CLOCK_ALLOWANCE_SECONDS = 30
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def execute_timeout() -> httpx.Timeout:
@@ -189,11 +196,14 @@ async def move_current_config_pointer(
     `applied_at` is when the run started (now when execution did not say). Real configures
     of a device never overlap (CFG-EXEC-22), so that order is the device's own, and an
     outcome recorded late leaves the pointer of a newer apply where it is (issue #2296).
-    Never later than now: a time execution's clock put ahead would hold the pointer until
-    then, against every apply that succeeds meanwhile.
+    Two runs are compared by the one clock that wrote both times, execution's, so a time
+    within the allowance is stored as it is: cut to inventory's clock, the newer of two
+    could come before the older. A time further ahead is cut, since it would hold the
+    pointer until then, against every apply that succeeds meanwhile.
     """
-    now = datetime.now(timezone.utc)
-    applied_at = min((applied_at or now).astimezone(timezone.utc), now)
+    now = _utc_now()
+    latest = now + timedelta(seconds=CLOCK_ALLOWANCE_SECONDS)
+    applied_at = min((applied_at or now).astimezone(timezone.utc), latest)
     await db.execute(
         update(Device)
         .where(

@@ -61,6 +61,7 @@ from app.models.device import Device
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
 from app.services.apply_outcome import (
+    CLOCK_ALLOWANCE_SECONDS,
     NOT_SENT_ERRORS,
     OUTCOME_NOT_KNOWN_ERROR,
     STORED_CONFIG_TOO_DEEP_DETAIL,
@@ -286,9 +287,6 @@ class _ExecutionNotReached(_RunNotKnown):
 # (CFG-EXEC-23), so once a claim is stale nothing it sent can still start, however long
 # its scheduler was paused (issue #2301).
 START_WITHIN_SECONDS = 60
-
-# Allowed between the clocks of inventory and execution.
-CLOCK_ALLOWANCE_SECONDS = 30
 
 
 def stale_running_after() -> int:

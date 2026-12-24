@@ -27,6 +27,7 @@ from app.models.device import Device, DeviceStatus
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
 from app.models.template import DeviceTemplate
+from app.routers.device_configs import apply_config_version
 from app.services import apply_outcome, apply_scheduler
 from herd_common.configure_runs import configure_run_bound_seconds
 from herd_common.enums import TopologyType
@@ -43,6 +44,8 @@ class Execution:
         self.runs: dict[str, dict] = {}
         self.sends: list[tuple[str, float]] = []  # the configuration's name, and when
         self.lose_the_answer = None  # an exception, or a status, in place of the answer
+        self.lose_the_answer_of: str | None = None  # one configuration's name
+        self.ahead = timedelta(0)  # of its clock, before inventory's
         self.lose_the_request = False
         self.answers_reads = True
         self.busy_until: datetime | None = None  # held by a configure HERD did not schedule
@@ -53,11 +56,12 @@ class Execution:
             "id": run["id"],
             "status": run["result"] if done else "RUNNING",
             "error": run["error"] if done else None,
-            "started_at": run["starts"].isoformat(),
+            "started_at": (run["starts"] + self.ahead).isoformat(),
         }
 
     def answer(self, request: httpx.Request) -> httpx.Response:
-        assert request.headers["x-internal-token"] == "test-token"
+        if request.url.path != "/execute":  # the immediate apply's, under its caller's token
+            assert request.headers["x-internal-token"] == "test-token"
         if request.method == "GET":
             if not self.answers_reads:
                 raise httpx.ConnectError("down")
@@ -68,7 +72,7 @@ class Execution:
         self.sends.append((config["name"], (now - START).total_seconds()))
         if self.lose_the_request:
             raise httpx.RemoteProtocolError("dropped")
-        if now > datetime.fromisoformat(body["start_by"]):
+        if "start_by" in body and now + self.ahead > datetime.fromisoformat(body["start_by"]):
             return httpx.Response(409, json={"detail": {"error": "configure_sent_too_late"}})
         lease = timedelta(seconds=configure_run_bound_seconds(settings.execution_timeout_seconds))
         if any(now < (r["ends"] or r["starts"] + lease) for r in self.runs.values()) or (
@@ -78,8 +82,9 @@ class Execution:
             return httpx.Response(409, json={"detail": detail})
         seconds = config["seconds"]
         ends = None if seconds is None else now + timedelta(seconds=seconds)
-        run = self.runs[body["run_id"]] = {
-            "id": body["run_id"],
+        run_id = body.get("run_id") or str(uuid.uuid4())
+        run = self.runs[run_id] = {
+            "id": run_id,
             "name": config["name"],
             "starts": now,
             "ends": ends,
@@ -93,6 +98,8 @@ class Execution:
         self.lab.now = ends
         if isinstance(self.lose_the_answer, Exception):
             raise self.lose_the_answer
+        if self.lose_the_answer_of == config["name"]:
+            raise httpx.ReadError("dropped")
         if self.lose_the_answer:
             return httpx.Response(self.lose_the_answer)
         return httpx.Response(201, json=self.state(run))
@@ -105,18 +112,24 @@ class Lab:
         self.device_id: uuid.UUID
         self.versions: list[uuid.UUID] = []
         self._monkeypatch = monkeypatch
+        self.while_the_creator_is_checked = None
         monkeypatch.setattr(apply_scheduler, "_utc_now", lambda: self.now)
+        monkeypatch.setattr(apply_outcome, "_utc_now", lambda: self.now)
         monkeypatch.setattr(settings, "internal_api_token", "test-token")
         monkeypatch.setattr(settings, "apply_scheduler_interval_seconds", INTERVAL)
         monkeypatch.setattr(settings, "execution_service_url", "http://execution")
 
         async def yes(job):
+            if self.while_the_creator_is_checked:
+                await self.while_the_creator_is_checked()
             return True
 
         monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", yes)
         real_client = httpx.AsyncClient
         transport = httpx.MockTransport(lambda request: self.execution.answer(request))
-        monkeypatch.setattr(httpx, "AsyncClient", lambda: real_client(transport=transport))
+        monkeypatch.setattr(
+            httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw)
+        )
 
     async def applies(self, *configs: dict, **job) -> list[uuid.UUID]:
         """One device, and one due apply per configuration, in that order."""
@@ -159,6 +172,23 @@ class Lab:
                 ids.append(row.id)
             await db.commit()
         return ids
+
+    async def immediate(self, config: dict) -> None:
+        """An immediate apply of a new version, through its route."""
+        async with self.sessions() as db:
+            version = DeviceConfigVersion(
+                device_id=self.device_id,
+                version_number=len(self.versions) + 1,
+                connection_type="Management",
+                config=config,
+                created_by=uuid.uuid4(),
+            )
+            db.add(version)
+            await db.commit()
+            self.versions.append(version.id)
+            admin = {"sub": str(uuid.uuid4()), "role": "admin"}
+            answer = await apply_config_version(self.device_id, version.id, admin, "Bearer x", db)
+        assert answer.status == "success"
 
     async def ticks(self, count: int) -> None:
         left = count
@@ -380,16 +410,21 @@ async def test_a_refusal_puts_back_only_the_job_its_own_claim_holds(lab):
     assert (row.status, apply_scheduler._as_utc(row.claimed_at)) == ("running", theirs)
 
 
-async def test_a_run_that_cannot_be_read_holds_back_no_other_job(lab):
-    """At every tick the first run asked about answers 500. The other device's job is
-    settled all the same."""
+@pytest.mark.parametrize(
+    "unusable",
+    [httpx.Response(500), httpx.Response(200, text="{"), httpx.Response(200, json={})],
+    ids=["500", "not JSON", "no status"],
+)
+async def test_a_run_that_cannot_be_read_holds_back_no_other_job(lab, unusable):
+    """At every tick the first run asked about has no usable answer. The other device's job
+    is settled all the same."""
     jobs = [(await lab.applies(_config(name, WAIT + 1)))[0] for name in ("A", "B")]
     real, asked_at = lab.execution.answer, set()
 
     def answer(request):
         if request.method == "GET" and lab.now not in asked_at:
             asked_at.add(lab.now)
-            return httpx.Response(500)
+            return unusable
         return real(request)
 
     lab.execution.answer = answer
@@ -467,18 +502,47 @@ async def test_an_outcome_learned_late_leaves_the_pointer_of_a_newer_apply(lab):
     assert await lab.pointer() == newer.id
 
 
+@pytest.mark.parametrize("ahead", [-30, -10, 0, 10, 30])
+@pytest.mark.parametrize("newest", ["the immediate apply", "the late one"])
+async def test_an_outcome_learned_late_is_ordered_whatever_executions_clock_says(
+    lab, newest, ahead
+):
+    """Within the 30 seconds the two clocks may differ by, the pointer names the run that
+    started last. The answer of A is lost, and a short immediate apply of B runs right after
+    A, or between A's claim and its start, while the job's creator is checked."""
+    [job_id] = await lab.applies(_config("A", 3))
+    lab.execution.ahead = timedelta(seconds=ahead)
+    lab.execution.lose_the_answer_of = "A"
+    if newest == "the late one":
+
+        async def b_runs():
+            lab.now += timedelta(seconds=1)
+            await lab.immediate(_config("B", 2))
+
+        lab.while_the_creator_is_checked = b_runs
+    await lab.ticks(1)
+    assert await lab.status(job_id) == "running"
+    if newest == "the immediate apply":
+        lab.now = START + timedelta(seconds=4)
+        await lab.immediate(_config("B", 2))
+        assert await lab.pointer() == lab.versions[1]
+    await lab.ticks(1)
+    assert await lab.status(job_id) == "success"
+    started = [run["name"] for run in lab.execution.runs.values()]
+    assert started == (["A", "B"] if newest == "the immediate apply" else ["B", "A"])
+    assert await lab.pointer() == lab.versions[0 if newest == "the late one" else 1]
+
+
 async def test_a_start_time_ahead_of_the_clock_does_not_hold_the_pointer(lab):
-    """Execution's clock was a day ahead for one apply. The next one still moves the
-    current version."""
-    await lab.applies(_config("A"), _config("B"))
-    now = datetime.now(timezone.utc)
-    for version_id, started_at in zip(lab.versions, (now + timedelta(days=1), now), strict=True):
-        async with lab.sessions() as db:
-            await apply_outcome.move_current_config_pointer(
-                db, lab.device_id, version_id, max(started_at, datetime.now(timezone.utc))
-            )
-            await db.commit()
-    assert await lab.pointer() == lab.versions[1]
+    """Execution's clock was a day ahead for one apply, and was then put right. The start
+    time counts as at most 30 seconds from now, so an apply after that moves the pointer."""
+    await lab.applies(_config("waits"))
+    lab.execution.ahead = timedelta(days=1)
+    await lab.immediate(_config("A"))
+    lab.execution.ahead = timedelta(0)
+    lab.now += timedelta(seconds=30)
+    await lab.immediate(_config("B"))
+    assert await lab.pointer() == lab.versions[2]
 
 
 async def test_a_dry_run_is_settled_and_moves_no_pointer(lab):
