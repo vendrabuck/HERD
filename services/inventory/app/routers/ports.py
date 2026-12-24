@@ -39,9 +39,11 @@ def _port_to_response(port: Port, *, redact_passwords: bool = False) -> PortResp
     )
     # A port's field_data can hold password-typed fields (its template is a
     # DeviceTemplate), so non-admin reads mask those values, reusing the shared
-    # field_redaction module so ports and devices stay consistent (issue #310).
+    # field_redaction module so ports and devices stay consistent (issue #310); when the
+    # port's template does not name its fields, no value is answered (INV-RED-6).
     if redact_passwords:
-        field_data = redact_row_field_data(port.template, field_data)
+        field_data, unnamed = redact_row_field_data(port.template, field_data)
+        withheld = withheld or unnamed
     return PortResponse(
         id=port.id,
         name=port.name,

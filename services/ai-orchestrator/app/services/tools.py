@@ -51,9 +51,11 @@ from typing import Any
 import httpx
 from herd_common.config_redaction import REDACTED_VALUE, redact_config
 from herd_common.field_masking import (
+    FIELDS_UNKNOWN,
     any_case_match,
     keys_treated_as_password,
     password_field_keys,
+    sections_name_their_fields,
 )
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
@@ -968,26 +970,6 @@ def _validation_entry_text(entry: Any) -> str:
     ):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     return f"{'.'.join(str(part) for part in loc)}: {msg}"
-
-
-def _sections_usable(sections: Any) -> bool:
-    """Whether a template's `sections` say which fields it defines: a list of at least one
-    section (INV-TPL-4), each an object with a list of fields, each an object with a
-    non-empty text `key`. A field's missing or unknown `type` is usable: the shared rule
-    counts it as a password field."""
-    return (
-        isinstance(sections, list)
-        and len(sections) > 0
-        and all(
-            isinstance(section, dict)
-            and isinstance(section.get("fields"), list)
-            and all(
-                isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
-                for field in section["fields"]
-            )
-            for section in sections
-        )
-    )
 
 
 def _is_count(value: Any, *, least: int = 0) -> bool:
@@ -1982,9 +1964,9 @@ class ToolDispatcher:
     async def _template_fields(self, template_id: Any) -> tuple[Any, str | None] | None:
         """The template's sections and type, or None if the template cannot be
         read (callers fail closed): the request failed, or the answer does not carry the
-        id asked for or say which fields it defines (`_sections_usable`). A row with no
-        template id has no template: no sections and no type, so every stored key of it is
-        treated as password-typed.
+        id asked for or say which fields it defines (`sections_name_their_fields`). A row
+        with no template id has no template: no sections and no type, so which of its keys
+        are password-typed cannot be told (`FIELDS_UNKNOWN`).
         """
         if template_id is None:
             return (None, None)
@@ -1998,7 +1980,7 @@ class ToolDispatcher:
             resp = await self._http.get(url, headers=self._auth_headers)
             resp.raise_for_status()
             template = read_json_body(resp, expect=dict)
-            if _uuid_key(template.get("id")) != key or not _sections_usable(
+            if _uuid_key(template.get("id")) != key or not sections_name_their_fields(
                 template.get("sections")
             ):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -2037,8 +2019,8 @@ class ToolDispatcher:
     async def _strip_password_fields(self, obj: dict[str, Any], template_id: Any) -> dict[str, Any]:
         """Drop from a device's or port's field_data every key
         `herd_common.field_masking.keys_treated_as_password` names for its template;
-        when the template cannot be read, or field_data is not an object, drop the whole
-        field_data block."""
+        when the row has no template, the template cannot be read, or field_data is not an
+        object, drop the whole field_data block."""
         result = dict(obj)
         if result.get("field_data") is None:
             return result
@@ -2054,7 +2036,10 @@ class ToolDispatcher:
             return result
         sections, template_type = fields
         dropped = keys_treated_as_password(sections, template_type, result["field_data"])
-        if dropped:
+        if dropped is FIELDS_UNKNOWN:
+            result["field_data"] = {}
+            result["_field_data_stripped"] = "no template to check against; closed-by-default"
+        elif dropped:
             result["field_data"] = {
                 k: v for k, v in result["field_data"].items() if k not in dropped
             }

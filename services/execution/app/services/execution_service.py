@@ -17,7 +17,11 @@ from herd_common.device_config import (
     validate_device_config,
     validate_device_config_with_schema,
 )
-from herd_common.field_masking import keys_treated_as_password, password_field_keys
+from herd_common.field_masking import (
+    FIELDS_UNKNOWN,
+    keys_treated_as_password,
+    password_field_keys,
+)
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -445,6 +449,10 @@ def extract_password_keys(template_data: dict, context: dict) -> PasswordKeys:
     field_data"). An entry the template does not define as a field is matched by its own
     key only (`driver_sandbox.PasswordKeys.exact`), so a field of another type whose
     key differs from it only in case keeps its value.
+
+    When the template does not name its fields (`FIELDS_UNKNOWN`), every field entry of
+    `context` is withheld, on every template type. The driver still receives every value
+    in its context.
     """
     sections = template_data.get("sections")
     any_case = {f"HERD_{key}" for key in password_field_keys(sections)}
@@ -455,6 +463,8 @@ def extract_password_keys(template_data: dict, context: dict) -> PasswordKeys:
         if key not in written and key.startswith("HERD_")
     }
     treated = keys_treated_as_password(sections, template_data.get("template_type"), entries)
+    if treated is FIELDS_UNKNOWN:
+        return PasswordKeys(any_case, entries.values())
     return PasswordKeys(any_case, (entries[key] for key in treated))
 
 
