@@ -12,6 +12,7 @@ from herd_common.auth import make_auth_dependencies
 from herd_common.column_text import ColumnText, column_text
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
+from herd_common.read_transaction import end_read_transaction
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from herd_common.validation_errors import (
     FORWARD_ENVELOPE_BYTES,
@@ -58,7 +59,6 @@ from app.services.l1_assignment_service import (
     get_wiring_state,
 )
 from app.services.l2_membership_service import all_memberships_for_reservation
-from app.services.read_transaction import end_read_transaction
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
 from app.services.wiring.upstream import TransientUpstreamError

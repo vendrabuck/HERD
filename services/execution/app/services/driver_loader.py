@@ -29,6 +29,7 @@ from herd_common.device_config import (
     published_schema_text,
 )
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -38,7 +39,6 @@ from app.config import settings
 from app.models.driver_cache import DriverCache
 from app.services.driver_structure import REQUIRED_METHODS as REQUIRED_METHODS
 from app.services.driver_structure import DriverSourceError, driver_structure_errors
-from app.services.read_transaction import end_read_transaction
 
 # Capability declarations are opt-in and closed by default: a package whose
 # driver_metadata.json is missing, unreadable, or silent on a flag declares

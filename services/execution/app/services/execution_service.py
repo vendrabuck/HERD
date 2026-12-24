@@ -23,6 +23,7 @@ from herd_common.field_masking import (
     keys_treated_as_password,
     password_field_keys,
 )
+from herd_common.read_transaction import end_read_transaction
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,7 +60,6 @@ from app.services.protected_ports import (
     clear_port_operation,
     named_ports,
 )
-from app.services.read_transaction import end_read_transaction
 from app.services.wiring import upstream
 
 logger = logging.getLogger(__name__)

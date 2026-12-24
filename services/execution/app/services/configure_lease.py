@@ -32,6 +32,7 @@ from herd_common.configure_runs import (
     CONFIGURE_SENT_TOO_LATE_ERROR,
     configure_run_bound_seconds,
 )
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -39,7 +40,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.configure_lease import ConfigureLease
-from app.services.read_transaction import end_read_transaction
 from app.services.wiring_claim import install_ms_per_action
 
 logger = logging.getLogger(__name__)

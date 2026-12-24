@@ -66,5 +66,5 @@ def calls_made_in_a_transaction(monkeypatch):
     yield broken
     assert broken == [], (
         "a session was in a transaction, and so held a pooled connection, while a worker "
-        f"thread took {broken}: end it first (app.services.read_transaction)"
+        f"thread took {broken}: end it first (herd_common.read_transaction)"
     )
