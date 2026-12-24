@@ -219,6 +219,8 @@ export interface AICommitTopologyUnwireableDetail {
   error: "topology_unwireable";
   invalid_edges: AICommitInvalidEdge[];
   message: string;
+  /** Present when the rollback did not delete the new topology: the sentence that names it (issue #2322). */
+  topology_left?: string;
 }
 
 export interface SuggestIdentityRequest {

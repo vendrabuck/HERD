@@ -1,0 +1,1 @@
+- Fixed: An AI commit waits up to 143 seconds for its booking, as long as reservations may take to answer for a window that starts now and 30 seconds more, where it gave up after 15 and told a booking that worked as one that may have been booked (AI-COMMIT-12, #2358).

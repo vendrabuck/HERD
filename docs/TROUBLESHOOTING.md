@@ -608,7 +608,7 @@ After the repair budget (`AI_GENERATE_MAX_REPAIRS`, default 2) the proposal stil
 
 ### `422 topology_unwireable` or `503` during AI commit
 
-Commit re-validates the saved canvas against cabling before the reservation is created (issue #827). A `422 topology_unwireable` names each bad edge by role; the new topology is deleted, so nothing is left behind. A `503` means cabling could not answer, and the commit fails closed; check cabling's health and retry. See [AI_GENERATE.md](AI_GENERATE.md#commit-time-wireability-check).
+Commit re-validates the saved canvas against cabling before the reservation is created (issue #827). A `422 topology_unwireable` names each bad edge by role; the new topology is deleted, so nothing is left behind, unless the answer also says that it could not be deleted. A `503` means cabling could not answer, and the commit fails closed; check cabling's health and retry. See [AI_GENERATE.md](AI_GENERATE.md#commit-time-wireability-check).
 
 ### `The reservation was booked, but reservations' answer could not be read` during AI commit
 
@@ -616,7 +616,15 @@ The reservation exists and so does its topology; the commit answers 502 only bec
 
 ### `The reservation may have been booked: no clear answer came from reservations` during AI commit
 
-The commit waits 15 seconds for the booking. The request was sent and no answer came in that time, or the connection dropped, so the booking may still be running, and the commit keeps the topology. Wait a minute, then look on the Reservations page. If the reservation is there, use it or cancel it before you commit again. If it is not, or it reads FAILED, delete the topology and commit again. The `ai_commit_booking_no_answer` warning of ai-orchestrator names the topology and the error class, or the status when something between the two services answered with a 5xx of its own; if it repeats, check how long inventory and cabling take to answer reservations. `Failed to create reservation: reservations could not be reached` is a different case: nothing was sent and nothing was booked, so you can commit again. While reservations is down cabling refuses to delete the new topology, since it cannot check that no reservation holds it, and the message then says that the topology may be left; delete it once reservations is back.
+The commit waits 143 seconds for the booking, the longest reservations may take and 30 more. The request was sent and no answer came in that time, or the connection dropped, so the booking may still be running, and the commit keeps the topology. Wait a minute, then look on the Reservations page. If the reservation is there, use it or cancel it before you commit again. If it is not, or it reads FAILED, delete the topology and commit again. The `ai_commit_booking_no_answer` warning of ai-orchestrator names the topology and the error class, or the status when something between the two services answered with a 5xx of its own; if it repeats, check how long inventory and cabling take to answer reservations. `Failed to create reservation: reservations could not be reached` is a different case: nothing was sent and nothing was booked, so you can commit again. While reservations is down cabling refuses to delete the new topology, since it cannot check that no reservation holds it, and the message then says that the topology may be left; delete it once reservations is back.
+
+### `The new topology "<name>" could not be deleted and may be left in your topologies` during AI commit
+
+The sentence before it says why the commit was refused; nothing was booked. The commit then tried to delete the topology it had made and cabling did not confirm it: cabling is down, or it cannot ask reservations whether the topology is in use. Find the topology by that name on the Topologies page and delete it. If it is not there, the delete worked and only its answer was lost. The `rollback_topology_delete_failed` or `rollback_topology_delete_refused` line of ai-orchestrator holds the topology's id.
+
+### `No usable answer came back, so the topology and the reservation may have been created` during AI commit
+
+The page got no answer to its commit, or one it cannot use: the connection dropped, the browser or a proxy in front of HERD gave up, or the gateway answered for a service it could not reach. The commit goes on without the page. Wait a few minutes, then look for the reservation on the Reservations page and for the topology, by the name in the message, on the Topologies page. If both are there, the commit worked. If neither is, commit again. A topology without a reservation can be deleted.
 
 ### `the reason cannot be shown here (HTTP <status>)` during AI commit
 

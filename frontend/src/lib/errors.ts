@@ -408,6 +408,8 @@ export interface AICommitWindowConflictDetail {
   /** `Failed to create reservation: <reason>`, with proposal roles in place of device ids, for a reader of text. */
   message: string;
   conflicts: WindowConflictDevice[];
+  /** Present when the rollback did not delete the new topology: the sentence that names it (issue #2322). */
+  topology_left?: string;
 }
 
 /**
