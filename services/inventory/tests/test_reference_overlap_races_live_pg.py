@@ -41,13 +41,15 @@ The pairs, one per foreign key that can refuse:
 And the same-row overlaps: a device deleted between a device create, a port create or
 bulk create, or a port update and its read-back answers 404; a template, hypervisor,
 device, device group, or driver deleted before or after its PUT commits answers that
-resource's 404. So does every other read-back after a commit: a config version create
-or restore, a schedule, or a dry-run confirm whose device is deleted (the route's
-404), a template, hypervisor, device group, or driver deleted after its create
-committed, and a device deleted before or after an internal status write commits; a
-device deleted before a device or dynamic instance create's "No Pool" membership
-commits answers 404 (a "No Pool" group is made for the test); a job whose device is
-deleted after the scheduler's claim is not fired.
+resource's 404, and so does a device update that carries `field_data`, by the route or
+an import row, whose device is deleted between its read of the device and its read of
+the template, or whose UPDATE waits on that delete. So does every other read-back after
+a commit: a config version create or restore, a schedule, or a dry-run confirm whose
+device is deleted (the route's 404), a template, hypervisor, device group, or driver
+deleted after its create committed, and a device deleted before or after an internal
+status write commits; a device deleted before a device or dynamic instance create's "No
+Pool" membership commits answers 404 (a "No Pool" group is made for the test); a job
+whose device is deleted after the scheduler's claim is not fired.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Each test runs in a scratch schema of its own (issue #2245), so
@@ -62,6 +64,7 @@ must be unchanged.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -827,6 +830,52 @@ async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
         assert await _count(session_factory, model, model.id == row_id) == 0
     finally:
         await _delete_row(session_factory, model, row_id)
+
+
+@pytest.mark.parametrize("delete_commits", ["before the second read", "while the update waits"])
+@pytest.mark.parametrize("through", ["route", "import"])
+async def test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device(
+    client, session_factory, tag, device_template, through, delete_commits
+):
+    """An update that carries `field_data` reads the device, then its template. The
+    delete runs between the two and commits at once, or holds the row until the UPDATE
+    waits on it."""
+    (gone,) = await _add(session_factory, _device(tag, device_template.id))
+    real = inventory_service.get_device
+    held: list[asyncio.Task] = []
+
+    async def commit_later(deleting):
+        await asyncio.sleep(BLOCK_SECONDS)
+        await deleting.commit()
+        await deleting.close()
+
+    async def read_then_delete(db, device_id):
+        device = await real(db, device_id)
+        if delete_commits == "before the second read":
+            await _delete_row(session_factory, Device, gone.id)
+        else:
+            deleting = session_factory()
+            await deleting.execute(delete(Device).where(Device.id == gone.id))
+            held.append(asyncio.create_task(commit_later(deleting)))
+        return device
+
+    with patch.object(inventory_service, "get_device", read_then_delete):
+        if through == "route":
+            resp = await client.put(f"/devices/{gone.id}", json={"field_data": {}})
+            assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
+        else:
+            row = {"name": gone.name, "template_name": device_template.name, "field_data": {}}
+            resp = await client.post(
+                "/devices/import",
+                params={"format": "json"},
+                files={"file": ("d.json", json.dumps([row]).encode(), "application/json")},
+            )
+            assert resp.status_code == 200, resp.text
+            assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+                ("reject", "Device not found")
+            ]
+    await asyncio.gather(*held)
+    assert await _count(session_factory, Device, Device.id == gone.id) == 0
 
 
 # ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----
