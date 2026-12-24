@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.device_config import (
     ConfigValidationError,
     PublishedSchemaError,
+    judge_on_a_worker,
     validate_device_config,
     validate_device_config_with_schema,
 )
@@ -97,13 +98,19 @@ async def _validate_config_for_device(
     library cannot judge the config with (a cyclic $ref, issue #1923), raises
     PublishedSchemaError from the validator; we log its fixed text and fall back to the
     registry too, never breaking the write. Raises ConfigValidationError (mapped
-    to 422 by the caller) on a genuine validation failure.
+    to 422 by the caller) on a genuine validation failure, and for a config the
+    registry's schema cannot judge within a judgment's bounds (CFG-SCHEMA-17). Each
+    judgment runs on a worker thread (`judge_on_a_worker`).
     """
     published = await published_schema_for_device(device)
     if published is not None:
         try:
-            validate_device_config_with_schema(
-                connection_type, config, schema=published, role=device.name
+            await judge_on_a_worker(
+                validate_device_config_with_schema,
+                connection_type,
+                config,
+                schema=published,
+                role=device.name,
             )
             return
         except PublishedSchemaError as exc:
@@ -113,7 +120,7 @@ async def _validate_config_for_device(
                 device.name,
                 exc,
             )
-    validate_device_config(connection_type, config, role=device.name)
+    await judge_on_a_worker(validate_device_config, connection_type, config, role=device.name)
 
 
 async def _load_version(
@@ -388,6 +395,10 @@ async def create_config_version(
 
     connection_type = _connection_type_for(device)
 
+    # The rows are read; the session gives its pooled connection back before the config
+    # is judged, so a create waiting for its turn holds none (as in
+    # `driver_service.download_driver`). The rows' loaded columns stay readable.
+    await db.close()
     try:
         await _validate_config_for_device(device, connection_type, body.config)
     except ConfigValidationError as exc:
@@ -481,6 +492,8 @@ async def restore_config_version(
     # The driver-published schema may have tightened since the source version
     # was written (e.g. the driver file was replaced), so a restore is a fresh
     # write that must satisfy today's schema, not the one in force historically.
+    # The session gives its pooled connection back first, as in the create.
+    await db.close()
     try:
         await _validate_config_for_device(device, source.connection_type, source.config)
     except ConfigValidationError as exc:
