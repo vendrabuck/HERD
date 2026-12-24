@@ -3,7 +3,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
 import { fetchForkVersion, forkVersionKey } from "@/api/reservations";
 import { isDeviceShapedNode } from "@/lib/canvasNodes";
-import type { ForkVersionDetail, ForkVersionSummary, Reservation } from "@/types/reservation.types";
+import type {
+  ForkVersionDetail,
+  ForkVersionSummary,
+  Reservation,
+  ReservationFork,
+} from "@/types/reservation.types";
 import type { CanvasNodeData, DeviceNodeData } from "@/types/topology.types";
 
 type CanvasNodes = Node<CanvasNodeData>[];
@@ -25,19 +30,7 @@ function joinedBefore(addedAt: string | undefined, version: ForkVersionSummary):
   return addedAt !== undefined && Date.parse(addedAt) <= Date.parse(version.created_at);
 }
 
-/** The version a stored draft was edited from: the one it names, or the last one when it
- * names none, since a Commit stores its canvas as both and a restore replaces the draft.
- * Null when it names one that is not listed. */
-function versionOf(
-  draftOfVersion: number | undefined,
-  versions: readonly ForkVersionSummary[] | undefined,
-): ForkVersionSummary | null {
-  const found =
-    draftOfVersion === undefined
-      ? versions?.[0]
-      : versions?.find((v) => v.version_number === draftOfVersion);
-  return found ?? null;
-}
+type OpenedFork = Pick<ReservationFork, "canvas_data" | "versions" | "draft_restored_from_id">;
 
 /**
  * Which booked devices a live-edit Commit takes off the reservation (TOPO-UIFORK-17,
@@ -51,8 +44,8 @@ function versionOf(
  * opened draft was edited from: a device it draws and that draft did not was taken off in
  * an earlier visit, unless it joined the reservation after that version (removed and added
  * again with Edit Resources, which takes it off the draft and not off the version). Never
- * a newer version: a draft stored by an editor opened before that one was committed lacks
- * what it added, and nobody took that off.
+ * another version, and none for a draft that names none: a draft stored by an editor opened
+ * before a Commit made elsewhere lacks what that one added, and nobody took that off.
  */
 export function useCanvasDevicesHeld(reservationId: string | null) {
   const queryClient = useQueryClient();
@@ -61,22 +54,38 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
   const savedRef = useRef<ForkVersionSummary | null>(null);
 
   return useMemo(() => {
+    const readVersion = async (of: string, versionId: string) =>
+      queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(of, versionId)) ??
+      (await fetchForkVersion(of, versionId));
     const hold = (ids: readonly string[]) => ids.forEach((id) => heldRef.current.add(same(id)));
     const isHeld = (id: string) => heldRef.current.has(same(id)) || restoredRef.current.has(same(id));
     return {
-      /** The fork's draft is on screen, with these nodes; null when none was stored. Nobody
-       * took a device off that one, so no version says anything. `draftOfVersion` is what
-       * the stored draft names. Answers what the drafts this page stores must name. */
-      opened(
-        draft: CanvasNodes | null,
-        versions: readonly ForkVersionSummary[] | undefined,
-        draftOfVersion?: number,
-      ): number {
+      /** The fork's draft is on screen, with these nodes; null when none was stored. */
+      opened(draft: CanvasNodes | null, fork: OpenedFork) {
         heldRef.current = new Set();
         restoredRef.current = new Set();
         hold(deviceIdsIn(draft ?? []));
-        savedRef.current = draft ? versionOf(draftOfVersion, versions) : null;
-        return savedRef.current?.version_number ?? 0;
+        const named = fork.canvas_data?.draftOfVersion;
+        savedRef.current = fork.versions?.find((v) => v.version_number === named) ?? null;
+      },
+      /** The version the drafts this page stores must name, 0 for none: the one the opened
+       * draft names, or, when it names none, the one it is a copy of, stored by a restore
+       * or a Commit. It is a copy only when it has every device that version draws, which
+       * is read here: a page of an older release names no version, and its draft may lack
+       * what a later Commit added. Never rejects. */
+      async versionToName({ canvas_data, versions, draft_restored_from_id }: OpenedFork): Promise<number> {
+        if (!canvas_data?.nodes) return 0;
+        if (canvas_data.draftOfVersion !== undefined) return savedRef.current?.version_number ?? 0;
+        const stored = versions?.find((v) => v.id === draft_restored_from_id) ?? versions?.[0];
+        if (!stored || !reservationId) return 0;
+        try {
+          const version = await readVersion(reservationId, stored.id);
+          const inDraft = new Set(deviceIdsIn(canvas_data.nodes).map(same));
+          const isCopy = deviceIdsIn(version.canvas_data?.nodes ?? []).every((id) => inDraft.has(same(id)));
+          return isCopy ? stored.version_number : 0;
+        } catch {
+          return 0;
+        }
       },
       /** A version with these nodes was restored onto the draft. It replaces the one
        * restored before it, whose devices nobody took off. */
@@ -112,9 +121,7 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
         );
         let takenOffBefore: string[] = [];
         if (reservationId && saved && undecided.length > 0) {
-          const version =
-            queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(reservationId, saved.id)) ??
-            (await fetchForkVersion(reservationId, saved.id));
+          const version = await readVersion(reservationId, saved.id);
           const drawnBefore = new Set(deviceIdsIn(version.canvas_data?.nodes ?? []).map(same));
           takenOffBefore = undecided.filter((id) => drawnBefore.has(same(id)));
           if (takenOffBefore.length > 0) {

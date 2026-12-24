@@ -105,6 +105,7 @@ const FORK = {
     nodes: [forkNode("keep-node", "d-keep"), forkNode("new-node", "d-new")],
     edges: [],
     selectedEdgeLayer: "L2",
+    draftOfVersion: 1,
   },
   created_at: "2026-06-01T00:00:00Z",
   updated_at: "2026-06-01T00:00:00Z",

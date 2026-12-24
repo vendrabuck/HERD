@@ -19,9 +19,10 @@ export const NO_DEVICE_COMMIT_TEXT =
 export const RESERVATION_UNREAD_COMMIT_TEXT =
   "Could not load this reservation, so nothing was committed; reload the page to try again";
 /** A Commit that cannot tell a device taken off the canvas from one it never held, since
- * the last committed canvas could not be read: nothing was sent (TOPO-UIFORK-17). */
+ * the version the draft names, which may not be the last one, could not be read: nothing
+ * was sent (TOPO-UIFORK-17). */
 export const COMMITTED_CANVAS_UNREAD_TEXT =
-  "Could not read the last committed canvas, so nothing was committed. Commit again to retry.";
+  "Could not read the saved version your draft was edited from, so nothing was committed. Commit again to retry.";
 
 /** The last line of an add refused for a line of the last committed canvas (RES-PATCH-8). */
 export const COMMIT_WITHOUT_NEW_DEVICES_TEXT =

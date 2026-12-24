@@ -39,7 +39,6 @@ import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
 import {
-  COMMITTED_CANVAS_UNREAD_TEXT,
   NO_DEVICE_COMMIT_TEXT,
   RESERVATION_UNREAD_COMMIT_TEXT,
 } from "@/lib/deviceSetAfterSave";
@@ -62,6 +61,8 @@ const node = (deviceId: string) => ({
 });
 const canvasOf = (...ids: string[]) => ({ nodes: ids.map(node), edges: [], selectedEdgeLayer: "L2" });
 type Canvas = ReturnType<typeof canvasOf> & { draftOfVersion?: number };
+/** The draft as an earlier visit left it after an edit of v1. */
+const editedV1 = (...ids: string[]): Canvas => ({ ...canvasOf(...ids), draftOfVersion: 1 });
 const drawnIn = (canvas: Canvas) => canvas.nodes.map((n) => n.data.device.id);
 
 interface LabStart {
@@ -76,6 +77,7 @@ function startLab({ booked, draft, saved }: LabStart) {
   const lab = {
     booked: { ...booked },
     draft: draft === undefined ? saved : draft,
+    restoredFrom: null as string | null,
     versions: [{ id: "fv-1", canvas: saved, created_at: SAVED_AT }],
     /** What was sent, in order. A PATCH is the device set it named. */
     sent: [] as (string | string[])[],
@@ -85,7 +87,7 @@ function startLab({ booked, draft, saved }: LabStart) {
     // An answer put in place of the service's own, once each.
     refusePatch: [] as (() => Response)[],
     refuseSave: [] as (() => Response)[],
-    refuseVersion: [] as (() => Response)[],
+    refuseVersion: [] as (() => Response | Promise<Response>)[],
     beforePatch: [] as (() => void)[],
   };
   const reservation = () => ({
@@ -123,7 +125,7 @@ function startLab({ booked, draft, saved }: LabStart) {
         updated_at: SAVED_AT,
         connections: [],
         versions: lab.versions.map(summary).reverse(),
-        draft_restored_from_id: null,
+        draft_restored_from_id: lab.restoredFrom,
       }),
     ),
     http.get(`${base}/fork/versions/:versionId`, ({ params }) => {
@@ -139,6 +141,7 @@ function startLab({ booked, draft, saved }: LabStart) {
     http.post(`${base}/fork/versions/:versionId/restore`, ({ params }) => {
       lab.restores += 1;
       lab.draft = lab.versions.find((v) => v.id === params.versionId)!.canvas;
+      lab.restoredFrom = params.versionId as string;
       return HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: params.versionId });
     }),
     http.put(`${base}/fork/canvas`, async ({ request }) => {
@@ -158,6 +161,7 @@ function startLab({ booked, draft, saved }: LabStart) {
         );
       }
       lab.draft = canvas;
+      lab.restoredFrom = null;
       const number = lab.versions.length + 1;
       lab.versions.push({ id: `fv-${number}`, canvas, created_at: `2026-06-01T03:00:0${number}.000Z` });
       return HttpResponse.json({ fork_id: "fork-1", version_number: number, released: [], built: [], unchanged_count: 0 });
@@ -270,11 +274,11 @@ const UNDRAWN: [string, LabStart][] = [
   ],
   [
     "a device removed and added again in Edit Resources, still in the last version",
-    { booked: { ...drawnTwo, x: JOINED_LATER }, draft: canvasOf("a", "b"), saved: canvasOf("a", "b", "x") },
+    { booked: { ...drawnTwo, x: JOINED_LATER }, draft: editedV1("a", "b"), saved: canvasOf("a", "b", "x") },
   ],
   [
     "a device the draft lost, when the answer does not say when it joined",
-    { booked: { ...drawnTwo, x: null }, draft: canvasOf("a", "b"), saved: canvasOf("a", "b", "x") },
+    { booked: { ...drawnTwo, x: null }, draft: editedV1("a", "b"), saved: canvasOf("a", "b", "x") },
   ],
 ];
 
@@ -344,7 +348,7 @@ describe("a device the person took off the canvas leaves the reservation (issue 
   const start: LabStart = { booked: { ...drawnTwo, x: BOOKED_AT }, saved: canvasOf("a", "b") };
 
   it("when it was taken off in an earlier visit and left in the draft", async () => {
-    const lab = startLab({ ...start, draft: canvasOf("a") });
+    const lab = startLab({ ...start, draft: editedV1("a") });
     await openEditor();
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
     // What the last version draws is read once; the Commit after it needs no read.
@@ -353,30 +357,43 @@ describe("a device the person took off the canvas leaves the reservation (issue 
     expect(lab.versionReads).toBe(1);
   });
 
-  it("nothing is sent when the last version cannot be read, and the next Commit carries it out", async () => {
-    const lab = startLab({ ...start, draft: canvasOf("a") });
+  it("nothing is sent when the draft's version cannot be read, and the next Commit carries it out", async () => {
+    const lab = startLab({ ...start, draft: editedV1("a") });
     lab.refuseVersion.push(refusal(503, "Cabling service unreachable"));
     await openEditor();
     expect(await commit(lab)).toEqual([]);
-    expect(errorTexts()).toEqual([COMMITTED_CANVAS_UNREAD_TEXT]);
+    expect(errorTexts()).toEqual([
+      "Could not read the saved version your draft was edited from, so nothing was committed. Commit again to retry.",
+    ]);
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
   });
 
   it("when the draft was stored before a newer version, from one that draws it", async () => {
-    const lab = startLab({ ...start, draft: { ...canvasOf("a"), draftOfVersion: 1 } });
+    const lab = startLab({ ...start, draft: editedV1("a") });
     lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: JOINED_LATER });
     await openEditor();
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
   });
 
+  it("when it was taken off in one earlier visit and the draft was edited again in the next", async () => {
+    const lab = startLab({ ...start, draft: editedV1("a") });
+    await openEditor();
+    draw("x");
+    cleanup();
+    await waitFor(() => expect(drawnIn(lab.draft!)).toEqual(["a", "x"]));
+    expect(lab.draft!.draftOfVersion).toBe(1);
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
+  });
+
   it("when it joined in the instant the version was saved", async () => {
-    const lab = startLab({ ...start, booked: { ...start.booked, b: SAVED_AT }, draft: canvasOf("a") });
+    const lab = startLab({ ...start, booked: { ...start.booked, b: SAVED_AT }, draft: editedV1("a") });
     await openEditor();
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
   });
 
   it("nothing is sent when the reservation cannot be read again for it, and the next Commit carries it out", async () => {
-    const lab = startLab({ ...start, draft: canvasOf("a") });
+    const lab = startLab({ ...start, draft: editedV1("a") });
     await openEditor();
     lab.refuseReservation.push(refusal(503, "Reservations service unavailable"));
     expect(await commit(lab)).toEqual([]);
@@ -390,6 +407,20 @@ describe("a device the person took off the canvas leaves the reservation (issue 
     lab.draft = canvasOf("a", "b");
     await openEditor();
     await restore(lab, "v1");
+    expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
+  });
+
+  it("when a version was restored that does not draw it, and an edit was stored before the page was left", async () => {
+    const lab = startLab({ ...start, saved: canvasOf("a") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
+    lab.draft = canvasOf("a", "b");
+    await openEditor();
+    await waitFor(() => expect(lab.versionReads).toBe(1));
+    await restore(lab, "v1");
+    draw("x");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(2));
+    await openEditor();
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
   });
 
@@ -482,6 +513,81 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     expect(await commit(lab)).toEqual(["save"]);
   });
 
+  it("missing from a draft that names no version, as a page of an older release stores it", async () => {
+    const lab = startLab({ ...start, booked: { ...start.booked, n: SAVED_AT }, draft: canvasOf("a", "b") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b", "n"), created_at: JOINED_LATER });
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("missing from a draft that names no version, after an edit and another visit", async () => {
+    const lab = startLab({ ...start, booked: { ...start.booked, n: SAVED_AT }, draft: canvasOf("a", "b") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b", "n"), created_at: JOINED_LATER });
+    await openEditor();
+    await waitFor(() => expect(lab.versionReads).toBe(1));
+    takeOff("b");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(0));
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("committed elsewhere, when an older version was then restored here and the page opened again, also after an edit", async () => {
+    const lab = startLab(start);
+    await openEditor();
+    lab.booked.n = SAVED_AT;
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b", "n"), created_at: JOINED_LATER });
+    lab.draft = lab.versions[1].canvas;
+    await restore(lab, "v1");
+    cleanup();
+    await openEditor();
+    await waitFor(() => expect(lab.versionReads).toBeGreaterThan(1));
+    await act(() => delay(20));
+    draw("x");
+    cleanup();
+    // The restored draft is a copy of v1, not of the last version.
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(1));
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+    expect(Object.keys(lab.booked)).toEqual(["a", "b", "x", "n"]);
+  });
+
+  it("when the version a draft without a name is a copy of cannot be read: the drafts stored then name none", async () => {
+    const lab = startLab(start);
+    lab.refuseVersion.push(refusal(503, "Cabling service unreachable"));
+    await openEditor();
+    await waitFor(() => expect(lab.versionReads).toBe(1));
+    takeOff("b");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(0));
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("a Commit that lands while the opened draft's version is read is the one the next draft names", async () => {
+    const lab = startLab(start);
+    let answer = () => {};
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    lab.refuseVersion.push(async () => {
+      await held;
+      return HttpResponse.json({ id: "fv-1", version_number: 1, created_at: SAVED_AT, canvas_data: start.saved });
+    });
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+    answer();
+    await act(() => delay(20));
+    draw("x");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(2));
+  });
+
+  it("never drawn: a Commit reads the reservation again for none, so one that cannot be read does not stop it", async () => {
+    const lab = startLab({ ...start, draft: editedV1("a", "b") });
+    await openEditor();
+    lab.refuseReservation.push(refusal(503, "Reservations service unavailable"));
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
   it("drawn only by a version that was restored and then replaced by another", async () => {
     const lab = startLab({ ...start, saved: canvasOf("a", "b", "x") });
     lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
@@ -490,6 +596,31 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     await restore(lab, "v1");
     await restore(lab, "v2");
     expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("drawn only by a restored version and taken off, once the page was left before the Commit", async () => {
+    const lab = startLab({ ...start, draft: editedV1("a", "b") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b", "x"), created_at: SAVED_AT });
+    await openEditor();
+    await restore(lab, "v2");
+    takeOff("x");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(1));
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("added by a Commit whose save was refused, then taken off, once the page was left before the next", async () => {
+    const lab = startLab(start);
+    lab.refuseSave.push(refusal(409, "Reservation is not ACTIVE"));
+    await openEditor();
+    draw("n");
+    expect(await commit(lab)).toEqual([["a", "b", "x", "n"], "save"]);
+    takeOff("n");
+    cleanup();
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+    expect(Object.keys(lab.booked)).toEqual(["a", "b", "x", "n"]);
   });
 
   it("drawn by a restored version, taken off by a Commit, then added again elsewhere", async () => {
@@ -525,7 +656,7 @@ describe("a device the person did not take off stays (issue #2320)", () => {
   });
 
   it("taken off in an earlier visit, then removed and added again elsewhere while the page is open", async () => {
-    const lab = startLab({ ...start, draft: canvasOf("a") });
+    const lab = startLab({ ...start, draft: editedV1("a") });
     await openEditor();
     lab.booked.b = JOINED_LATER;
     expect(await commit(lab)).toEqual(["save"]);
@@ -625,7 +756,7 @@ describe("a device the person did not take off stays (issue #2320)", () => {
 });
 
 it("a Commit that would leave no device is refused before anything is sent", async () => {
-  const lab = startLab({ booked: drawnTwo, draft: canvasOf("a"), saved: canvasOf("a", "b") });
+  const lab = startLab({ booked: drawnTwo, draft: editedV1("a"), saved: canvasOf("a", "b") });
   await openEditor();
   takeOff("a");
   expect(await commit(lab)).toEqual([]);

@@ -557,8 +557,8 @@ function TopologyEditorInner() {
   // Which booked devices a Commit takes off the reservation (TOPO-UIFORK-17).
   const canvasDevicesHeld = useCanvasDevicesHeld(reservationId);
   // The saved version the canvas on screen was edited from, which each draft names
-  // (TOPO-UIFORK-17); null until the fork's canvas is on screen.
-  const [draftOfVersion, setDraftOfVersion] = useState<number | null>(null);
+  // (TOPO-UIFORK-17); 0 for none, and until it is known.
+  const [draftOfVersion, setDraftOfVersion] = useState(0);
   const handleDraftReplaced = useCallback(
     (restored: Node<CanvasNodeData>[]) => {
       canvasDevicesHeld.restored(restored);
@@ -1098,9 +1098,11 @@ function TopologyEditorInner() {
                 persisted,
                 (canvas) => {
                   if (!isCurrent()) return;
-                  setDraftOfVersion(
-                    canvasDevicesHeld.opened(canvas.nodes, fork.versions, persisted.draftOfVersion),
-                  );
+                  canvasDevicesHeld.opened(canvas.nodes, fork);
+                  // Not over the version a Commit saved while this was read.
+                  void canvasDevicesHeld.versionToName(fork).then((version) => {
+                    if (isCurrent()) setDraftOfVersion((now) => now || version);
+                  });
                   loadCanvas(canvas);
                   toastLeftOutProposal(
                     persisted,
@@ -1112,7 +1114,7 @@ function TopologyEditorInner() {
               )
             : Promise.resolve().then(() => {
                 if (!isCurrent()) return;
-                setDraftOfVersion(canvasDevicesHeld.opened(null, fork.versions));
+                canvasDevicesHeld.opened(null, fork);
                 clearTopology();
               });
         void readHeldDeviceIds(persisted).then(
@@ -1173,7 +1175,7 @@ function TopologyEditorInner() {
     setServerEdgeProblems(serverEdgeProblemsFrom(result.invalid_edges));
   }, []);
   const draftCanvas = useMemo<CanvasData>(
-    () => (draftOfVersion === null ? persistableCanvas : { ...persistableCanvas, draftOfVersion }),
+    () => ({ ...persistableCanvas, draftOfVersion }),
     [persistableCanvas, draftOfVersion],
   );
   const autosave = useForkAutosave({
