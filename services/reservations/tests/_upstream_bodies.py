@@ -52,6 +52,18 @@ NOT_AN_OBJECT: dict[str, bytes] = {
 
 EVERY_BAD_BODY: dict[str, bytes] = {**UNPARSEABLE, **NOT_AN_OBJECT}
 
+# The 404s that are not cabling's own "no fork" (`{"detail": "Fork not found"}`), as keyword
+# arguments of `httpx.Response`: they say nothing about the fork (issues #2240 and #2283).
+OTHER_404S: dict[str, dict] = {
+    "no such route": {"json": {"detail": "Not Found"}},
+    "a version": {"json": {"detail": "Version not found"}},
+    "a gateway": {"text": "404 page not found\n"},
+    "a page": {"html": "<html><body>Fork not found</body></html>"},
+    "a list": {"json": ["Fork not found"]},
+    "no detail": {"json": {}},
+    "empty": {},
+}
+
 DECODER_TEXT = (
     "Expecting value",
     "codec can't decode",

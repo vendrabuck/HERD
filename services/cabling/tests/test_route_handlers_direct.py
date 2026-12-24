@@ -2963,16 +2963,11 @@ def test_node_to_element_map_skips_element_node_with_no_id():
 
 
 def test_prune_canvas_for_devices_none_canvas_is_a_no_op():
-    """A None canvas (a fork with no saved version yet) prunes to itself with
-    empty edge-id sets, rather than raising on `.get` (fork_save_service.py
-    line 606's early return)."""
+    """A None canvas (a fork with no saved version yet) prunes to itself, rather than
+    raising on `.get`."""
     from app.services.fork_save_service import prune_canvas_for_devices
 
-    pruned, changed, remaining, dropped = prune_canvas_for_devices(None, {"anything"})
-    assert pruned is None
-    assert changed is False
-    assert remaining == set()
-    assert dropped == set()
+    assert prune_canvas_for_devices(None, {"anything"}) == (None, False)
 
 
 def test_prune_canvas_for_devices_empty_canvas_is_a_no_op():
@@ -2980,11 +2975,9 @@ def test_prune_canvas_for_devices_empty_canvas_is_a_no_op():
     from app.services.fork_save_service import prune_canvas_for_devices
 
     empty: dict = {}
-    pruned, changed, remaining, dropped = prune_canvas_for_devices(empty, {"anything"})
+    pruned, changed = prune_canvas_for_devices(empty, {"anything"})
     assert pruned is empty
     assert changed is False
-    assert remaining == set()
-    assert dropped == set()
 
 
 @pytest.mark.asyncio

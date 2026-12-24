@@ -80,9 +80,14 @@ import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import { UNNAMED_DEVICE_LABEL } from "@/lib/canvasValues";
 import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT } from "@/lib/forkLoad";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
+import { COMMIT_WITHOUT_NEW_DEVICES_TEXT, NO_DEVICE_COMMIT_TEXT } from "@/lib/deviceSetAfterSave";
+import { invalidEdgeReasonText } from "@/lib/edgeProblems";
+import { toastText } from "../toastText";
 
 // The real setTimeout, captured before any test fakes the timers (issue #1659).
 const realSetTimeout = globalThis.setTimeout;
+
+const errorTexts = () => toastError.mock.calls.map(([message]) => toastText(message));
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-1";
@@ -1893,7 +1898,10 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     );
   });
 
-  it("a device-set PATCH failure after a successful fork save gets its own toast, distinct from a save failure", async () => {
+  it.each([
+    [500, "confirmed"],
+    [503, "updated"],
+  ])("a %i for the device set after a successful fork save gets its own toast, distinct from a save failure", async (status, word) => {
     server.use(
       ...baseHandlers(makeFork()),
       http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
@@ -1905,7 +1913,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
           unchanged_count: 0,
         }),
       ),
-      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json({ detail: "boom" }, { status: 500 })),
+      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json({ detail: "boom" }, { status })),
     );
     renderPage();
     await waitFor(() =>
@@ -1915,12 +1923,171 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
+    // The canvas took no device off, so the message names none.
     await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith(
-        "Fork saved, but updating the reservation's device set failed; commit again to retry",
-      ),
+      expect(errorTexts()).toEqual([
+        `Canvas saved, but the reservation's devices were not ${word}. boom. Commit again to retry.`,
+      ]),
     );
     // The fork-save toast still fired: the two failures are reported distinctly.
     expect(toastCustom).toHaveBeenCalled();
+  });
+
+  describe("a device taken off whose removal is refused after the save (issue #2240)", () => {
+    // The reservation holds d-other as well. The fork, as it was read, draws it by name,
+    // draws it with no name of its own (a canvas stored through the API), or does not
+    // draw it; without a name from the fork, inventory's batch names it.
+    type Drawn = "by name" | "without a name" | "not";
+    async function commitWithout(refusal: () => Response, drawnAs: Drawn) {
+      const drawn = drawnAs !== "not";
+      const node = forkNode("other-node", "d-other");
+      if (drawnAs === "by name") node.data.device.name = "leaf-other";
+      else delete (node.data.device as { name?: string }).name;
+      const batches: string[][] = [];
+      const saves: unknown[] = [];
+      const fork = makeFork({
+        canvas_data: {
+          nodes: [forkNode("fork-node", "d-fork"), ...(drawn ? [node] : [])],
+          edges: [],
+          selectedEdgeLayer: "L2",
+        },
+      });
+      server.use(
+        // The fork comes after the reservation: no name is asked for until it is here.
+        http.get(`/api/reservations/${RES_ID}/fork`, async () => {
+          await new Promise((resolve) => realSetTimeout(resolve, 100));
+          return HttpResponse.json(fork);
+        }),
+        ...baseHandlers(fork, { ...RESERVATION, device_ids: ["d-fork", "d-other"] }),
+        http.post("/api/inventory/devices/batch", async ({ request }) => {
+          batches.push(((await request.json()) as { device_ids: string[] }).device_ids);
+          return HttpResponse.json({ items: [{ id: "d-other", name: "leaf-other" }] });
+        }),
+        http.post(`/api/reservations/${RES_ID}/fork/save`, () => {
+          saves.push(1);
+          return HttpResponse.json({ fork_id: "fork-1", version_number: 2, released: [], built: [], unchanged_count: 0 });
+        }),
+        http.patch(`/api/reservations/${RES_ID}`, refusal),
+      );
+      renderPage();
+      await waitFor(() =>
+        expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+      );
+      await waitForCanvasReady();
+      if (drawn) {
+        act(() =>
+          useTopologyStore.setState((state) => ({
+            nodes: state.nodes.filter((n) => n.id !== "other-node"),
+          })),
+        );
+      }
+      if (drawnAs !== "by name") {
+        await waitFor(() => expect(batches).toEqual([["d-other"]]));
+        // The answer is read before the click below.
+        await act(() => new Promise((resolve) => realSetTimeout(resolve, 50)));
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+      await waitFor(() => expect(toastError).toHaveBeenCalled());
+      expect(saves).toHaveLength(1);
+      if (drawnAs === "by name") expect(batches).toEqual([]);
+      // The save toast's released lines name it the same way.
+      const saved = toastCustom.mock.calls[0][0] as (t: { id: string }) => React.ReactElement<{
+        deviceLabels: Record<string, string>;
+      }>;
+      expect(saved({ id: "t" }).props.deviceLabels["d-other"]).toBe("leaf-other");
+    }
+
+    it.each<[string, Drawn]>([
+      ["the canvas drew it when it opened", "by name"],
+      ["the stored canvas holds only its id", "without a name"],
+      ["an earlier Commit already took it off", "not"],
+    ])("names the device and the reason, and offers no retry that cannot succeed: %s", async (_name, drawn) => {
+      await commitWithout(
+        () => HttpResponse.json({ detail: "Cannot update a COMPLETED reservation" }, { status: 400 }),
+        drawn,
+      );
+      expect(errorTexts()).toEqual([
+        "Canvas saved, but 1 device is still on the reservation: \u2068leaf-other\u2069. " +
+          "Cannot update a COMPLETED reservation. Reload the page to see the reservation as it is now.",
+      ]);
+      // It stays until dismissed, and the next Commit takes it down.
+      const options = toastError.mock.calls[0][1] as { id: string; duration: number };
+      expect(options.duration).toBe(Infinity);
+      toastDismiss.mockClear();
+      fireEvent.click(await screen.findByRole("button", { name: "Commit to reservation" }));
+      expect(toastDismiss).toHaveBeenCalledWith(options.id);
+      // The second Commit's own answer, so nothing of it is left for the next test.
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    });
+
+    it("offers a retry when no answer came, and does not say the device is still on", async () => {
+      await commitWithout(() => HttpResponse.error(), "by name");
+      expect(errorTexts()).toEqual([
+        "Canvas saved, but taking 1 device off the reservation was not confirmed: \u2068leaf-other\u2069. " +
+          "The server did not answer. Commit again to retry.",
+      ]);
+    });
+  });
+
+  it("a canvas with no device is refused before anything is sent (issue #2240)", async () => {
+    const sent: string[] = [];
+    server.use(
+      ...baseHandlers(makeFork()),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () => {
+        sent.push("save");
+        return HttpResponse.json({});
+      }),
+      http.patch(`/api/reservations/${RES_ID}`, () => {
+        sent.push("patch");
+        return HttpResponse.json(RESERVATION);
+      }),
+    );
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+    );
+    await waitForCanvasReady();
+    act(() => useTopologyStore.setState({ nodes: [] }));
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+    expect(errorTexts()).toEqual([NO_DEVICE_COMMIT_TEXT]);
+    expect(sent).toEqual([]);
+  });
+
+  it("an add refused for a line of the last committed canvas says to commit without it first (issue #2240)", async () => {
+    const saves: unknown[] = [];
+    server.use(
+      ...baseHandlers(makeNamedFork(), { ...RESERVATION, device_ids: ["d-old"] }),
+      http.post("/api/inventory/devices/batch", () =>
+        HttpResponse.json({ items: [{ id: "d-old", name: "leaf-old" }] }),
+      ),
+      http.post(`/api/reservations/${RES_ID}/fork/save`, () => {
+        saves.push(1);
+        return HttpResponse.json({});
+      }),
+      http.patch(`/api/reservations/${RES_ID}`, () =>
+        HttpResponse.json(
+          {
+            detail: "The reservation's wiring has unreachable edges in the cabling graph: e1 (no_path)",
+            unreachable_edges: [{ source_device_id: "d-fork", target_device_id: "d-old", reason: "no_path" }],
+            wiring_of: "reservation",
+          },
+          { status: 400 },
+        ),
+      ),
+    );
+    renderPage();
+    await waitFor(() =>
+      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
+    );
+    await waitForCanvasReady();
+    await act(() => new Promise((resolve) => realSetTimeout(resolve, 100)));
+    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(errorTexts()).toEqual([
+      "Update refused: 1 line of the reservation's wiring cannot be wired\n" +
+        `\u2068${FORK_NODE_NAME}\u2069 to \u2068leaf-old\u2069: ${invalidEdgeReasonText("no_path")}\n` +
+        COMMIT_WITHOUT_NEW_DEVICES_TEXT,
+    ]);
+    expect(saves).toEqual([]);
   });
 });
