@@ -926,6 +926,7 @@ async def test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer():
     `layer` key defaults to L1, a non-L1 row is dropped)."""
     a, b, c, d, e, f = (str(uuid.UUID(int=n)) for n in range(1, 7))
     payload = {
+        "wires_keyed_by_line": True,
         "connections": [
             {"device_a_id": a, "port_a": "p1", "device_b_id": b, "port_b": "p2"},
             {
@@ -942,7 +943,7 @@ async def test_fetch_fork_intended_wires_200_filters_to_l1_and_defaults_layer():
                 "port_b": "p6",
                 "layer": "L2",
             },
-        ]
+        ],
     }
     with _patch_httpx_get(status_code=200, json_body=payload):
         result = await _fetch_fork_intended_wires("res-1")

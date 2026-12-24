@@ -251,23 +251,32 @@ def test_redact_template_sections_empty_input(sections):
     assert redact_template_sections(sections) == []
 
 
-def test_redact_template_sections_tolerates_malformed_entries():
-    """Malformed sections and fields pass through rather than breaking a read."""
-    sections = [
+@pytest.mark.parametrize(
+    "bad",
+    [
         "not a section",
         {"name": "no fields"},
         {"name": "fields not a list", "fields": "x"},
-        {"name": "odd fields", "fields": ["not a field", {"type": "password", "default": 7}]},
-        {"name": "ok", "fields": [{"key": "p", "type": "password", "default": "s"}]},
-    ]
-    original = copy.deepcopy(sections)
-    out = redact_template_sections(sections)
-    assert sections == original
-    assert out[:3] == original[:3]
-    # A non-string default on a password field is not a stored secret shape the
-    # schema accepts; it is returned as stored.
-    assert out[3] == original[3]
-    assert out[4]["fields"][0]["default"] == REDACTED_VALUE
+        {"name": "fields an object", "fields": {"key": "p", "type": "password", "default": "s"}},
+        {"name": "odd field", "fields": ["not a field"]},
+        {"name": "no key", "fields": [{"type": "password", "default": "s"}]},
+    ],
+)
+def test_redact_template_sections_answers_no_section_of_a_template_that_does_not_name_its_fields(
+    bad,
+):
+    """One malformed section or field is enough (INV-TPL-34), beside a good section too."""
+    good = {"name": "ok", "fields": [{"key": "p", "type": "password", "default": "s"}]}
+    for sections in ([bad], [good, bad]):
+        original = copy.deepcopy(sections)
+        assert redact_template_sections(sections) == []
+        assert sections == original
+
+
+def test_redact_template_sections_returns_a_default_that_is_no_text_as_stored():
+    """A non-string default on a password field is not a secret shape the schema accepts."""
+    sections = [{"name": "S", "fields": [{"key": "p", "type": "password", "default": 7}]}]
+    assert redact_template_sections(sections) == sections
 
 
 def _swapped(password_key: str, text_key: str) -> list[dict]:

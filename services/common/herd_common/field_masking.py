@@ -16,9 +16,14 @@ or handed to a driver asks this module which keys to treat as password-typed:
 
 The rule: a key is treated as password-typed unless the template defines that exact
 key as a field of a known type that is not `password` (`NON_PASSWORD_FIELD_TYPES`). A
-field whose type is missing or is any other value counts as a `password` field. An
-absent or malformed template defines no field, so every key of such a row is treated
-as password-typed.
+field whose type is missing or is any other value counts as a `password` field.
+
+The rule needs a template that names its fields (`sections_name_their_fields`: at least
+one section, each with a list of fields, each with a key). For a row with no template,
+or whose template's `sections` is missing, null, empty, or of another shape, the answer
+is `FIELDS_UNKNOWN`, on every template type. A caller handles that answer by itself,
+before it uses the keys: inventory's non-admin reads and the assistant's tools answer
+none of the row's values, and execution treats every field entry as password-typed.
 
 The one exception is a dynamic template's instance device. Its `field_data` also holds
 what the recipe's `create_instance` returned, which inventory stores without a template
@@ -50,14 +55,30 @@ its template's password field keys stays under a key the template types as `pass
 
 from __future__ import annotations
 
+import enum
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, Final, Literal
 
 DYNAMIC_TEMPLATE_TYPE = "dynamic"
 # The field types a template may give a field other than `password` (the
 # `FieldDefinition.type` literal in inventory's template schema). Any other type
 # value, a missing one included, counts as `password`.
 NON_PASSWORD_FIELD_TYPES = frozenset({"string", "number", "boolean", "dropdown"})
+
+
+class TemplateFields(enum.Enum):
+    """The type of `FIELDS_UNKNOWN`, `keys_treated_as_password`'s third answer.
+
+    Not a set: `in`, iteration, and the set operations raise TypeError on it, and it is
+    truthy, so a caller handles it by name.
+    """
+
+    UNKNOWN = "unknown"
+
+
+# The template does not say which fields it defines, so which of a row's keys are
+# password-typed cannot be told.
+FIELDS_UNKNOWN: Final = TemplateFields.UNKNOWN
 
 
 def is_password_type(field_type: Any) -> bool:
@@ -120,12 +141,38 @@ def keys_differing_only_in_case(keys: Iterable[str]) -> list[list[str]]:
     return [group for group in groups.values() if len(group) > 1]
 
 
+def sections_name_their_fields(sections: Any) -> bool:
+    """Whether a template's `sections` say which fields the template defines: a list of
+    at least one section (INV-TPL-4), each an object with a list of `fields`, each an
+    object with a non-empty text `key`.
+
+    A section with an empty list of fields names its fields (none). A field's missing or
+    unknown `type` does not matter here: `is_password_type` counts it as `password`. A
+    section's name is not looked at: it says nothing about the fields.
+    """
+    return (
+        isinstance(sections, list)
+        and len(sections) > 0
+        and all(
+            isinstance(section, dict)
+            and isinstance(section.get("fields"), list)
+            and all(
+                isinstance(field, dict) and isinstance(field.get("key"), str) and field["key"]
+                for field in section["fields"]
+            )
+            for section in sections
+        )
+    )
+
+
 def defined_field_types(sections: Any) -> dict[str, Any]:
     """Each field key the template's sections define, with the field's type.
 
     Malformed sections and fields are skipped, so a bad template never breaks a
     read; a key defined twice keeps the type of its first definition that counts
     as `password` (`is_password_type`), so a second definition cannot unmask it.
+    An empty answer does not say whether the template names its fields:
+    `sections_name_their_fields` does.
     """
     types: dict[str, Any] = {}
     if not isinstance(sections, list):
@@ -150,18 +197,26 @@ def defined_field_types(sections: Any) -> dict[str, Any]:
 
 def password_field_keys(sections: Any) -> set[str]:
     """The field keys the template's sections define as a field that counts as
-    `password` (`is_password_type`)."""
+    `password` (`is_password_type`).
+
+    Empty also for sections that do not name their fields: a caller that decides what
+    is shown asks `keys_treated_as_password`, or `sections_name_their_fields` first."""
     return {key for key, ftype in defined_field_types(sections).items() if is_password_type(ftype)}
 
 
 def keys_treated_as_password(
     sections: Any, template_type: str | None, keys: Iterable[str]
-) -> set[str]:
-    """The keys among `keys` whose values are treated as password-typed.
+) -> set[str] | Literal[TemplateFields.UNKNOWN]:
+    """The keys among `keys` whose values are treated as password-typed, or
+    `FIELDS_UNKNOWN` when `sections` do not name the template's fields
+    (`sections_name_their_fields`), whatever the template's type and the keys.
 
     `sections` and `template_type` are the template's; `keys` are the stored keys of
-    one device's or port's `field_data`. See the module docstring for the rule.
+    one device's or port's `field_data`. An empty set means that no key is
+    password-typed. See the module docstring for the rule.
     """
+    if not sections_name_their_fields(sections):
+        return FIELDS_UNKNOWN
     types = defined_field_types(sections)
     spells_a_password_key = any_case_match(
         key for key, ftype in types.items() if is_password_type(ftype)
@@ -186,5 +241,9 @@ def password_keys_not_kept(stored_sections: Any, new_sections: Any) -> list[str]
     renamed, re-cased (another key), or retyped to a non-password type is not kept.
     A field moved between sections or reordered, a changed label, default, or
     `required`, and an added field all keep every key. Sorted.
+
+    A malformed stored section or field holds no key to keep, so null, empty, or
+    unreadable stored sections answer an empty list and an admin's update can replace
+    them (INV-TPL-34).
     """
     return sorted(password_field_keys(stored_sections) - password_field_keys(new_sections))
