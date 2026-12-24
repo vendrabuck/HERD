@@ -1,9 +1,13 @@
 """Tests for the herd-common ACL helper.
 
 Covers the explicit-grant path, the reservation-owner free pass (iter-3
-widening), and the closed-by-default behavior on every failure mode.
+widening), the closed-by-default behavior on every failure mode, and the check
+made for a user who is not there (a scheduled job's creator): it is yes only
+while auth says the account is active, no for an account that is not, and not
+known when auth did not say.
 """
 
+import itertools
 import json
 import uuid
 
@@ -17,6 +21,7 @@ from herd_common.acl import (
     user_has_manage_or_owns_active_reservation_internal,
 )
 
+AUTH_URL = "http://auth"
 ACL_URL = "http://acl"
 RES_URL = "http://reservations"
 INTERNAL_TOKEN = "internal-token"
@@ -47,13 +52,17 @@ def _patch_http(
     res_response: _Resp | Exception | None = None,
     acl_exception: Exception | None = None,
     res_exception: Exception | None = None,
-):
-    """Install a fake httpx.AsyncClient that returns/raises per-method.
+    account: httpx.Response | Exception | None = None,
+) -> list[str]:
+    """Install a fake httpx.AsyncClient that returns/raises per-peer, and return the
+    list each request adds its peer to.
 
-    acl.py now issues both calls through herd_common.internal_client.call_service,
-    which always calls client.request(method, url, ...): POST for the ACL
-    check, GET for the reservations active-reservation check.
+    acl.py issues its calls through herd_common.internal_client.call_service,
+    which always calls client.request(method, url, ...): a GET on AUTH_URL for the
+    state of the account (`account`; None answers as for an active one in no group),
+    POST for the ACL check, GET for the reservations active-reservation check.
     """
+    asked: list[str] = []
 
     class FakeClient:
         def __init__(self, *args, **kwargs):
@@ -66,6 +75,15 @@ def _patch_http(
             return None
 
         async def request(self, method, url, **kwargs):
+            if url.startswith(AUTH_URL):
+                asked.append("auth")
+                assert (method, url) == ("GET", f"{AUTH_URL}/internal/users/{USER_ID}/groups")
+                assert kwargs["headers"] == {"X-Internal-Token": INTERNAL_TOKEN}
+                assert kwargs["timeout"] == 5.0
+                if isinstance(account, Exception):
+                    raise account
+                return httpx.Response(200, json=[]) if account is None else account
+            asked.append("acl" if method == "POST" else "reservations")
             if method == "POST":
                 if acl_exception is not None:
                     raise acl_exception
@@ -75,6 +93,7 @@ def _patch_http(
             return res_response
 
     monkeypatch.setattr("herd_common.internal_client.httpx.AsyncClient", FakeClient)
+    return asked
 
 
 @pytest.mark.asyncio
@@ -287,6 +306,7 @@ async def _internal_check(internal_api_token: str = INTERNAL_TOKEN) -> bool:
     return await user_has_manage_or_owns_active_reservation_internal(
         user_id=USER_ID,
         device_id=DEVICE_ID,
+        auth_service_url=AUTH_URL,
         acl_service_url=ACL_URL,
         reservations_service_url=RES_URL,
         internal_api_token=internal_api_token,
@@ -314,20 +334,21 @@ _ANSWERS = {
 }
 
 
-def _patch_legs(monkeypatch, acl: str, reservations: str) -> None:
+def _patch_legs(monkeypatch, acl: str, reservations: str, account=None) -> list[str]:
     legs = {}
     for leg, name in (("acl", acl), ("res", reservations)):
         answer = _ANSWERS[name]
         legs[f"{leg}_{'exception' if isinstance(answer, Exception) else 'response'}"] = answer
-    _patch_http(monkeypatch, **legs)
+    return _patch_http(monkeypatch, account=account, **legs)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reservations", list(_ANSWERS))
 @pytest.mark.parametrize("acl", list(_ANSWERS))
 async def test_the_internal_check_is_yes_no_or_not_known(monkeypatch, acl, reservations):
-    """A yes on either leg decides, whatever the other did; no needs a no from both;
-    anything else raises, so an unanswered question is neither yes nor no."""
+    """For an active account: a yes on either leg decides, whatever the other did; no
+    needs a no from both; anything else raises, so an unanswered question is neither yes
+    nor no."""
     _patch_legs(monkeypatch, acl, reservations)
     if _YES in (acl, reservations):
         assert await _internal_check() is True
@@ -336,6 +357,80 @@ async def test_the_internal_check_is_yes_no_or_not_known(monkeypatch, acl, reser
     else:
         with pytest.raises(AuthorityNotKnown):
             await _internal_check()
+
+
+_GROUP = {"id": str(uuid.uuid4()), "name": "lab"}
+# What auth answers about the account, and what that says: active, not active, or
+# nothing. Auth answers the same 404 for an account that is inactive and for an id it
+# does not know.
+_ACCOUNT = {
+    "active, in no group": (True, httpx.Response(200, json=[])),
+    "active, in a group": (True, httpx.Response(200, json=[_GROUP])),
+    "inactive or unknown": (False, httpx.Response(404, json={"detail": "User not found"})),
+    "connection refused": (None, httpx.ConnectError("down")),
+    "timeout": (None, httpx.ReadTimeout("slow")),
+    "401": (None, httpx.Response(401, json={"detail": "Could not validate credentials"})),
+    "403": (None, httpx.Response(403, json={"detail": "Invalid internal token"})),
+    "500": (None, httpx.Response(500, json=[_GROUP])),
+    "503": (None, httpx.Response(503, json={"detail": "Internal API token not configured"})),
+    "204": (None, httpx.Response(204)),
+    "a redirect": (None, httpx.Response(307, json=[_GROUP], headers={"Location": "/x"})),
+    "not json": (None, httpx.Response(200, content=b"<p>not json</p>")),
+    "nested too deep": (None, httpx.Response(200, content=b"[" * 100_000 + b"]" * 100_000)),
+    "not a list": (None, httpx.Response(200, json={"is_active": True})),
+    "null": (None, httpx.Response(200, json=None)),
+    "a list of no groups": (None, httpx.Response(200, json=[_GROUP, "lab"])),
+    "a group without an id": (None, httpx.Response(200, json=[{"name": "lab"}])),
+}
+
+
+def _expected(active: bool | None, acl: str, reservations: str) -> tuple:
+    """The answer and the peers asked: an account that is not active is a no, and one
+    auth said nothing about is not known, before anyone else is asked."""
+    if not active:
+        return ("not known" if active is None else False), ["auth"]
+    if acl == _YES:
+        return True, ["auth", "acl"]
+    everyone = ["auth", "acl", "reservations"]
+    if reservations == _YES:
+        return True, everyone
+    return (False if acl == reservations == _NO else "not known"), everyone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", list(_ACCOUNT))
+async def test_the_internal_check_is_yes_only_for_an_active_account(monkeypatch, account):
+    """Every answer about the account, crossed with every answer of acl and of
+    reservations."""
+    active, answer = _ACCOUNT[account]
+    for acl, reservations in itertools.product(_ANSWERS, repeat=2):
+        asked = _patch_legs(monkeypatch, acl, reservations, account=answer)
+        try:
+            said = await _internal_check()
+        except AuthorityNotKnown:
+            said = "not known"
+        assert (said, asked) == _expected(active, acl, reservations), (acl, reservations)
+
+
+@pytest.mark.asyncio
+async def test_an_unusable_answer_about_the_account_is_logged_by_its_reason(monkeypatch, caplog):
+    """One line each: the exception's class, the status, or the reader's fixed reason, and
+    nothing else of what was raised or sent."""
+    caplog.set_level("INFO")
+    for name, message, field, value in (
+        ("connection refused", "account_state_unreachable", "error", "ConnectError"),
+        ("timeout", "account_state_unreachable", "error", "ReadTimeout"),
+        ("403", "account_state_unusable", "reason", "status 403"),
+        ("a redirect", "account_state_unusable", "reason", "status 307"),
+        ("not json", "account_state_unusable", "reason", "not_json"),
+        ("a list of no groups", "account_state_unusable", "reason", "wrong_field"),
+    ):
+        caplog.clear()
+        _patch_legs(monkeypatch, _YES, _YES, account=_ACCOUNT[name][1])
+        with pytest.raises(AuthorityNotKnown):
+            await _internal_check()
+        [line] = [r for r in caplog.records if r.name == "herd_common.acl"]
+        assert (line.getMessage(), getattr(line, field)) == (message, value), name
 
 
 @pytest.mark.asyncio

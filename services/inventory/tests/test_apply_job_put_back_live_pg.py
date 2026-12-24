@@ -46,7 +46,8 @@ the models and which already holds another device's jobs in every status, assert
 unchanged. The gate's own scheduler ticks over the inventory schema, so a due job seeded
 there could be fired by it in the middle of a test; the suite writes nothing to that
 schema (its only statements there are the scratch schemas' CREATE and DROP and the schema
-check). The creator check, the call to execution, and the read of a run are patched.
+check). The call to execution and the read of a run are patched, and so is the creator check,
+except in the test of the account's state, which fakes the peers that check asks.
 
 Env contract identical to the other inventory live-pg suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
@@ -59,6 +60,7 @@ import itertools
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 from app.config import settings
 from app.database import Base
@@ -86,6 +88,8 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
+# The real check, before the `lab` fixture patches it.
+CREATOR_CHECK = apply_scheduler._creator_still_authorized
 INVENTORY_SCHEMA = "inventory"
 WAIT_SECONDS = 5.0
 STATUSES = ("pending", "running", "success", "failed", "skipped", "cancelled")
@@ -301,6 +305,51 @@ async def test_two_schedulers_put_a_job_back_and_then_fire_it_once(lab):
     await _two_schedulers_at_once(lab, job_id)
     assert (await lab.row(job_id)).status == "success"
     assert lab.executed == [job_id]
+
+
+@pytest.mark.parametrize("active", [True, False], ids=["active", "not active"])
+async def test_two_schedulers_keep_a_job_until_auth_says_whether_its_account_is_active(
+    lab, monkeypatch, active
+):
+    """The real creator check, its peers faked at the HTTP transport, acl and reservations
+    both saying yes throughout (CFG-AUTH-7). While auth does not answer, the job is put
+    back; its answer then fires the job once, or ends it once with the reason of a no."""
+    account = [httpx.ConnectError("down")]
+    asked: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        if request.url.host != "auth":
+            return httpx.Response(200, json={"allowed": True, "owns_active": True})
+        if isinstance(account[0], Exception):
+            raise account[0]
+        return account[0]
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda: real_client(transport=httpx.MockTransport(answer))
+    )
+    monkeypatch.setattr(settings, "internal_api_token", "test-token")
+    for peer in ("auth", "acl", "reservations"):
+        monkeypatch.setattr(settings, f"{peer}_service_url", f"http://{peer}")
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", CREATOR_CHECK)
+
+    job_id = await lab.job()
+    for _ in range(2):
+        await _two_schedulers_at_once(lab, job_id)
+        job = await lab.row(job_id)
+        assert (job.status, job.claimed_at, job.fired_at, job.error) == ("pending",) + (None,) * 3
+        assert job.check_unanswered_since is not None
+    assert (set(asked), lab.executed) == ({"auth"}, [])
+
+    account[0] = httpx.Response(200, json=[]) if active else httpx.Response(404, json={})
+    await _two_schedulers_at_once(lab, job_id)
+    job = await lab.row(job_id)
+    if active:
+        assert (job.status, job.error, lab.executed) == ("success", None, [job_id])
+    else:
+        assert (job.status, job.error) == ("skipped", apply_scheduler.CREATOR_UNAUTHORIZED_ERROR)
+        assert (set(asked), lab.executed) == ({"auth"}, [])
 
 
 async def test_two_schedulers_end_a_job_kept_past_the_bound_once(lab):
