@@ -1,5 +1,6 @@
 import logging
 import uuid
+from collections.abc import Collection
 
 from fastapi import HTTPException
 from herd_common.driver_context import (
@@ -8,7 +9,13 @@ from herd_common.driver_context import (
     reserved_field_keys,
     reserved_field_keys_detail,
 )
-from herd_common.field_masking import DYNAMIC_TEMPLATE_TYPE, password_keys_not_kept
+from herd_common.field_masking import (
+    DYNAMIC_TEMPLATE_TYPE,
+    any_case_match,
+    defined_field_types,
+    password_keys_not_kept,
+    sections_name_their_fields,
+)
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -208,16 +215,15 @@ async def create_template(db: AsyncSession, data: TemplateCreate) -> DeviceTempl
 
 
 def stored_field_keys(sections: list | None) -> list[str]:
-    """Every field key of stored `sections`, in every section, in order."""
-    return [
-        field.get("key")
-        for section in sections or []
-        for field in section.get("fields", [])
-        if isinstance(field.get("key"), str)
-    ]
+    """Every field key of stored `sections`, in every section, each once, in order. A
+    malformed section or field is skipped (`defined_field_types`), so sections that do
+    not name their fields never stop the update that replaces them (INV-TPL-34)."""
+    return list(defined_field_types(sections))
 
 
-def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> None:
+def _refuse_added_field_keys(
+    template: DeviceTemplate, data: TemplateUpdate, row_keys: Collection[str] = ()
+) -> None:
     """422 when the new sections add a field key that create would refuse (#1785, #1802).
 
     Three rules are checked here rather than in the update schema: a key ending in a
@@ -227,8 +233,10 @@ def _refuse_added_field_keys(template: DeviceTemplate, data: TemplateUpdate) -> 
     template stored before those rules keeps loading and stays editable, a pair of
     stored keys that differ only in case may be kept, and an edit can rename a key
     away. An added key is refused with the create path's words, in that order of rules.
+    `row_keys`, given for a template whose stored sections do not name its fields
+    (INV-TPL-35), are the keys its devices and ports store, no added keys either.
     """
-    stored = set(stored_field_keys(template.sections))
+    stored = {*stored_field_keys(template.sections), *row_keys}
     keys = section_field_keys(data.sections)
     added = [key for key in keys if key not in stored]
     invalid = [key for key in added if not field_key_is_valid(key)]
@@ -337,6 +345,55 @@ async def _refuse_password_field_change_with_instances(
         raise HTTPException(status_code=409, detail=PASSWORD_FIELD_IN_USE_DETAIL)
 
 
+# INV-TPL-35: the 409 of an update whose new sections leave out a field that the
+# template's devices or ports store. The missing keys follow, sorted.
+UNDEFINED_ROW_FIELDS_DETAIL_PREFIX = (
+    "The devices and ports of this template store fields that the new sections do not "
+    "define; define each one, with the type password for a password, then save the "
+    "template again. Missing: "
+)
+# Rows fetched at a time by `_row_field_keys`, so its memory does not grow with the rows.
+ROW_FIELD_KEYS_BATCH = 500
+
+
+async def _row_field_keys(db: AsyncSession, template_id: uuid.UUID) -> dict[str, bool]:
+    """Each key the template's devices and ports store in `field_data`, with whether any
+    of them stores a value under it. Null and an empty text, list, or object are no
+    value; `0` and `false` are values. Only the keys are kept, no value."""
+    keys: dict[str, bool] = {}
+    for model in (Device, Port):
+        rows = await db.stream_scalars(
+            select(model.field_data)
+            .where(model.template_id == template_id)
+            .execution_options(yield_per=ROW_FIELD_KEYS_BATCH)
+        )
+        async for field_data in rows:
+            if not isinstance(field_data, dict):
+                continue
+            for key, value in field_data.items():
+                keys[key] = keys.get(key, False) or value not in (None, "", [], {})
+    return keys
+
+
+def _refuse_undefined_row_fields(row_keys: dict[str, bool], data: TemplateUpdate) -> None:
+    """409 when the new sections do not define a field that a device or a port of the
+    template stores a value under (INV-TPL-35), naming the missing keys, never a value.
+
+    A key is defined when the new sections hold it in the same or another case
+    (`any_case_match`). A key no template can define, one outside a field key's
+    character set, is an attribute a recipe returned (INV-DYN-3) and is not asked for.
+    """
+    defined = any_case_match(section_field_keys(data.sections))
+    missing = sorted(
+        key
+        for key, holds_value in row_keys.items()
+        if holds_value and field_key_is_valid(key.removesuffix("\n")) and not defined(key)
+    )
+    if missing:
+        named = ", ".join(key if field_key_is_valid(key) else repr(key) for key in missing)
+        raise HTTPException(status_code=409, detail=UNDEFINED_ROW_FIELDS_DETAIL_PREFIX + named)
+
+
 async def _lock_template_row(db: AsyncSession, template_id: uuid.UUID) -> DeviceTemplate | None:
     """Read the template row again `FOR UPDATE`, its stored values refreshed; None
     when the row is gone.
@@ -373,9 +430,10 @@ async def report_stored_field_keys(session_factory) -> None:
     hold a key the driver's context reserves (INV-TPL-5, #1785) or two keys that
     differ only in case (INV-TPL-32, #1802); each such template gets one WARNING per
     rule, naming its id, its type, and the keys, never a value. Nothing is changed. A
-    template whose stored sections cannot be read as sections of fields is skipped
-    with one WARNING naming its id and the error's class name, and the check goes on
-    to the next. A failure to read the templates at all (a database error) is logged
+    template of any type whose stored sections do not name its fields
+    (`sections_name_their_fields`: null, empty, or not sections of fields) is skipped
+    with one WARNING naming its id, and the check goes on to the next.
+    A failure to read the templates at all (a database error) is logged
     by its class name and ends the check. Startup never fails because of it.
     """
     try:
@@ -395,21 +453,20 @@ async def report_stored_field_keys(session_factory) -> None:
         )
         return
     for template_id, template_type, sections in rows:
-        try:
-            keys = stored_field_keys(sections)
-            reserved = reserved_field_keys(keys, template_type)
-            colliding = case_colliding_field_keys(keys, template_type)
-        except Exception as exc:
+        if not sections_name_their_fields(sections):
             logger.warning(
-                "Stored field key check skipped template %s (%s)",
+                "Stored field key check skipped template %s "
+                "(its stored sections do not name its fields)",
                 template_id,
-                type(exc).__name__,
                 extra={
                     "action": "template_field_keys_unreadable",
                     "template_id": str(template_id),
                 },
             )
             continue
+        keys = stored_field_keys(sections)
+        reserved = reserved_field_keys(keys, template_type)
+        colliding = case_colliding_field_keys(keys, template_type)
         if reserved:
             logger.warning(
                 "Template %s (%s) holds field keys reserved for driver context: %s",
@@ -468,12 +525,18 @@ async def update_template(
         hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
         _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
         await _validate_driver_connection_type(db, template.template_type, driver_id)
+    # Only sections that do not name the template's fields make the update read its
+    # devices and ports (INV-TPL-35).
+    row_keys: dict[str, bool] = {}
     if data.sections is not None:
-        _refuse_added_field_keys(template, data)
+        if not sections_name_their_fields(template.sections):
+            row_keys = await _row_field_keys(db, template_id)
+        _refuse_added_field_keys(template, data, row_keys)
     if names_recipe:
         await _refuse_recipe_change_with_instances(db, template, update_data)
     if data.sections is not None:
         await _refuse_password_field_change_with_instances(db, template, data)
+        _refuse_undefined_row_fields(row_keys, data)
     if modified_by is not None:
         template.modified_by = modified_by
     if "sections" in update_data and update_data["sections"] is not None:
