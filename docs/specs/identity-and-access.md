@@ -96,7 +96,7 @@ API token, a sync run, and an OIDC login flow.
 | (none) | API token `active` | `POST /tokens` | admin; rank checks | nothing | IAM-APITOK-1, IAM-APITOK-2 |
 | API token `active` | API token `revoked` | `DELETE /tokens/{id}` | admin | nothing | IAM-APITOK-7 |
 | (none) | run `running` | sync-now, interval tick, direct `run_sync` | run slot acquired | nothing | IAM-RUN-1 |
-| run `running` | `success`, `partial`, `aborted`, `failed` | the run's own finalizer | see rules | nothing | IAM-RUN-2, IAM-RUN-3, IAM-RUN-4, IAM-RUN-5, IAM-SERIAL-5 |
+| run `running` | `success`, `partial`, `aborted`, `failed` | the run's own finalizer | still `running` at write time; see rules | nothing | IAM-RUN-2, IAM-RUN-3, IAM-RUN-4, IAM-RUN-5, IAM-RUN-7, IAM-SERIAL-5 |
 | run `running` | run `failed` | stale-run reaper | older than the stale threshold, still `running` at write time | nothing | IAM-RUN-6 |
 | (none) | OIDC flow `pending` | `GET /oidc/login` (`start_flow`) | none; prunes first | nothing | IAM-OIDC-1, IAM-OIDC-3, IAM-OIDC-17 |
 | OIDC flow `pending` | OIDC flow `claimed` | `GET /oidc/callback` (`claim_flow`) | state and binding hashes match, `pending`, unexpired, all at write time | nothing | IAM-OIDC-4 |
@@ -107,9 +107,10 @@ API token, a sync run, and an OIDC login flow.
 The deactivation sweep and the manual endpoints are the only writers of `is_active`;
 nothing deletes a user account.
 
-**Concurrency.** The sweep's flips and the reaper are conditional `UPDATE ... WHERE`
-compare-and-swaps, so a concurrent admin write or a finalizing run wins (IAM-ACCT-3,
-IAM-ACCT-4, IAM-RUN-6). Refresh consumes its token with a conditional update that
+**Concurrency.** The sweep's flips, the reaper, and a run's own last write are conditional
+`UPDATE ... WHERE` compare-and-swaps, so a concurrent admin write wins over the sweep, and
+of a finalizing run and the reaper the first to commit wins (IAM-ACCT-3, IAM-ACCT-4,
+IAM-RUN-6, IAM-RUN-7). Refresh consumes its token with a conditional update that
 re-checks every liveness condition (IAM-SESSION-2). Every OIDC flow transition is one
 conditional update naming the expected status, so of concurrent claims, exchanges, or a
 completion racing a failure exactly one wins (IAM-OIDC-4 to IAM-OIDC-7); concurrent first
@@ -187,7 +188,7 @@ except in the window IAM-SERIAL-5 names after a lost lock connection.
   recorded and `partial` otherwise; every detail category degrades except
   `provision_races`, `deactivated`, and `reactivated`. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`, `_Tally`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_set_difference_applies_exact_diff_through_group_service`, `test_member_skip_reasons_counted_without_failing_group`, `test_tally_apply_to_writes_deactivation_counters_and_stays_non_degrading`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_set_difference_applies_exact_diff_through_group_service`, `test_member_skip_reasons_counted_without_failing_group`, `test_tally_counts_deactivations_and_stays_non_degrading`)
 - **IAM-RUN-3.** A tripped circuit breaker (IAM-SWEEP-7) makes the run `aborted` with
   the breaker message as `error`, overriding `success` and `partial`; a lock found lost
   after that, before the sweep's reactivations, overrides it (IAM-SERIAL-5). \
@@ -201,15 +202,43 @@ except in the window IAM-SERIAL-5 names after a lost lock connection.
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_machinery_exception_yields_failed_run_with_error`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`)
 - **IAM-RUN-5.** A cancellation (service shutdown) rolls back, ends the run `failed`
   with error `cancelled during service shutdown`, and re-raises the cancellation, also
-  when the rollback or the finalizing commit itself fails. \
+  when the rollback or the finalizing write itself fails. A cancellation that arrives in
+  the rollback after a lost lock or an exception, or during the finalizing write, does not
+  change the outcome the run already has; it is raised once that write is over
+  (IAM-RUN-7). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`execute_run`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_execute_run_cancelled_mid_reconcile_commits_failed_with_cancelled_error`, `test_execute_run_cancelled_with_broken_finalize_commit_still_raises_cancelled`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_execute_run_cancelled_mid_reconcile_commits_failed_with_cancelled_error`, `test_execute_run_cancelled_with_broken_finalize_commit_still_raises_cancelled`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_rollback_that_raises_does_not_hide_why_the_run_stopped`, `test_a_cancellation_during_the_last_write_reaches_the_caller_and_costs_no_outcome`, `test_a_cancellation_wins_over_a_last_write_that_never_goes_through`, `test_a_cancellation_in_a_rollback_wins_over_a_last_write_that_fails`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_cancelled_at_any_await_has_its_row_ended_and_its_outcome_logged`)
 - **IAM-RUN-6.** The reaper sets every row still `running` whose `started_at` is older
   than the stale threshold (IAM-REAP-2) to `failed` with error `run did not finalize
   (process died mid-run)` and a `finished_at`, by one conditional update, so a run that
   finalized first keeps its outcome. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`reap_stale_running_runs`, `STALE_RUN_ERROR`) \
   Pinned by: `services/auth/tests/test_ldap_sync_stale_run_reaper.py` (`test_stale_running_row_flips_to_failed_with_exact_error_and_finished_at`, `test_fresh_running_row_younger_than_threshold_is_untouched`, `test_terminal_rows_untouched_regardless_of_age`, `test_cas_leaves_a_row_a_racing_finalize_claimed_between_cutoff_and_update`)
+- **IAM-RUN-7.** A run that is over, however it ended (IAM-RUN-2 to IAM-RUN-5,
+  IAM-SERIAL-5), first logs its status and its six counts in one INFO line (action
+  `ldap_sync_run_finished`) and then writes its status, `error`, counts, details, and
+  `finished_at` to its row, in one conditional update of that one row. The update matches
+  while the row is still `running`, or when it has this run's own `finished_at`, which only
+  an earlier try can have written whose commit had no answer. A row the reaper has ended is
+  therefore not changed; the run then logs the WARNING `ldap_sync_run_already_ended` with
+  its status, its counts, and the row's status (`row_status`, `missing` without a row).
+  When a try fails, for example because the run's connection is gone, it is rolled back and
+  the row is written again on a new connection, on the same session (IAM-SERIAL-4): the
+  second try at once, each later one after `OUTCOME_PAUSE_SECONDS` (1 second). A try with
+  no answer within `OUTCOME_TRY_SECONDS` (5 seconds) counts as failed, and no try starts,
+  and none goes on, more than `OUTCOME_WINDOW_SECONDS` (10 seconds) after the first began;
+  giving up a connection that does not answer can add 2 seconds. The rollback before the
+  write (IAM-RUN-4, IAM-RUN-5, IAM-SERIAL-5) has the same bound of 5 seconds. All three are
+  constants, and the run holds its slot meanwhile. Each failed try but the last logs the
+  WARNING `ldap_sync_run_outcome_retry` with an exception's class name only. After the last
+  one the ERROR `ldap_sync_run_finalize_commit_failed`, with the traceback, carries the
+  status and the counts again, the failure is raised (IAM-RUN-5 for a cancelled run), and
+  the row stays `running` until the reaper ends it (IAM-RUN-6). The details and the `error`
+  are not in these lines. One case can use up the tries although Postgres answers: a
+  network that drops between the write and its commit, unnoticed by the server, leaves the
+  old session holding the row's lock, and every new write waits for it. \
+  Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_finish_run`, `_write_outcome`, `_drop_uncommitted_work`, `execute_run`, `OUTCOME_TRY_SECONDS`, `OUTCOME_WINDOW_SECONDS`, `OUTCOME_PAUSE_SECONDS`) \
+  Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_last_write_that_fails_once_is_written_again`, `test_a_last_write_that_keeps_failing_leaves_the_outcome_in_the_log`, `test_the_second_try_comes_at_once_and_no_later_one_is_put_past_the_window`, `test_a_last_write_that_is_never_answered_is_given_up_and_written_again`, `test_a_commit_that_landed_without_an_answer_counts_as_written`, `test_a_rollback_that_is_never_answered_is_given_up`, `test_a_row_the_reaper_has_ended_is_not_changed`, `test_a_row_that_is_gone_is_said_to_be_missing`, `test_sync_now_through_the_routes_shows_the_outcome_of_a_retried_write`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_whose_backend_ends_at_its_end_keeps_its_outcome`, `test_a_run_waits_a_short_time_for_a_postgres_that_comes_back`, `test_a_run_no_connection_can_be_had_for_leaves_its_outcome_in_the_log`, `test_a_run_whose_connection_stops_answering_at_its_end_keeps_its_outcome`, `test_a_drop_the_server_has_not_noticed_can_hold_the_row_against_the_run`, `test_a_row_the_reaper_ended_first_is_not_changed`, `test_an_admin_reads_the_outcome_of_a_run_whose_connection_was_lost_at_its_end`)
 - **IAM-OIDC-1.** A new OIDC flow row is `pending`, expires 600 s after it is written,
   and stores the SHA-256 hashes of `state` and the binding secret, never the raw values;
   the `nonce` and the PKCE verifier are stored as given (the callback compares the
@@ -1820,12 +1849,13 @@ copy of the auth service.
   Enforced in: `services/auth/app/routers/ldap_sync.py` (`start_sync_run`); `services/auth/app/services/ldap_sync_service.py` (`start_background_run`, `_run_in_background`) \
   Pinned by: `services/auth/tests/test_ldap_sync.py` (`test_sync_run_202_then_run_visible_and_finalized`, `test_sync_run_refused_outside_ldap_mode_without_leaking_lock`); `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_the_connection_stays_open_across_the_hand_off_and_ends_with_the_task`, `test_a_task_cancelled_as_soon_as_it_exists_still_releases_the_slot`, `test_a_task_that_cannot_be_created_leaves_the_slot_to_the_caller`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_hand_off_that_fails_releases_the_slot`, `test_a_task_cancelled_before_the_loop_runs_it_again_releases_the_slot`); `tests/integration/test_ldap_sync_admin.py` (`test_concurrent_sync_now_runs_never_overlap`)
 - **IAM-SERIAL-3.** The slot never outlives the run: whether the run succeeds, raises, or
-  is cancelled at any await from the lock connection's opening to its close, the
-  connection's Postgres session ends, and the advisory lock with it, and the in-process
-  lock is freed. A failed unlock is logged (`ldap_sync_advisory_unlock_failed`), and so
+  is cancelled at any await from the lock connection's opening to its close, HERD ends its
+  side of the connection, and the in-process lock is freed. The connection's Postgres
+  session ends with it, and the advisory lock with the session, except after a network loss
+  the server has not noticed: it keeps both until it does (IAM-SERIAL-5). A failed unlock is logged (`ldap_sync_advisory_unlock_failed`), and so
   is a close that fails after a good unlock (`ldap_sync_lock_connection_close_failed`);
-  in both cases the connection is invalidated, which ends its session, and the run's own
-  outcome stands. A cancellation during either is logged the same way and is raised
+  in both cases the connection is invalidated, which ends its session within the same
+  limit, and the run's own outcome stands. A cancellation during either is logged the same way and is raised
   again. \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `_run_in_background`); `services/common/herd_common/advisory_lock.py` (`dedicated_connection`) \
   Pinned by: `services/auth/tests/test_ldap_sync_slot_lock.py` (`test_a_failed_unlock_is_logged_and_unwinds_the_connection`, `test_a_cancellation_during_the_unlock_is_not_swallowed`, `test_a_failed_close_is_logged_as_the_close_and_not_as_the_unlock`, `test_a_connection_that_cannot_be_opened_frees_the_in_process_lock`); `services/auth/tests/test_ldap_sync_service_live_pg.py` (`test_a_run_that_raises_leaves_no_lock_and_no_session`, `test_a_failed_unlock_ends_the_lock_with_its_session`, `test_a_run_cancelled_at_any_await_leaves_no_lock_and_no_session`, `test_sync_now_cancelled_at_any_await_before_the_hand_off_leaves_nothing`, `test_a_background_run_cancelled_at_any_await_leaves_nothing`)
@@ -1862,14 +1892,13 @@ copy of the auth service.
   `sweep_writes`, and an exception's class name only). Both the error and the WARNING
   are set before the run's rollback, so they stand when the run's own connection is gone
   too, as after a restart, and that rollback fails; the row is then written on a new
-  connection. If Postgres still refuses connections at that write, it fails
-  (`ldap_sync_run_finalize_commit_failed`) and the row stays `running` until the reaper
-  (IAM-RUN-6). The slot is released as after any run (IAM-SERIAL-3), where the unlock on
+  connection, with the tries and the time IAM-RUN-7 gives that write. The slot is released as after any run (IAM-SERIAL-3), where the unlock on
   a lost connection logs `ldap_sync_advisory_unlock_failed`, and the next run starts
   normally once the lock's old session has ended on the server: after a network loss
   that Postgres has not noticed, it keeps that session and its lock, and until it drops
   them a run on any replica is refused as busy `replica` (IAM-SERIAL-1). The run row's
-  own final write is not guarded: it is that run's record. Without a lock connection (a
+  own final write is not preceded by an ask: it is that run's record, and it changes no row
+  that has been ended (IAM-RUN-7). Without a lock connection (a
   database that is not Postgres) nothing is asked. A lock lost inside a step is noticed
   only at the next ask (section 13, Limits by decision). \
   Enforced in: `services/auth/app/services/ldap_sync_service.py` (`_SyncSlot`, `SyncLockLost`, `_ensure_lock_held`, `execute_run`, `_run_deactivation_sweep`, `LOCK_HELD_READ_DEADLINE_SECONDS`, `LOCK_LOST_ERROR`); `services/common/herd_common/advisory_lock.py` (`session_lock_held`) \
