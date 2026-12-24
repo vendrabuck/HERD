@@ -50,8 +50,7 @@ function refusalText(err: unknown, refusal: RefusalText): string {
  * `RefusalText`); any other failure (no answer, an unreadable one, a 500, a
  * gateway 502 or 504, and a 503 where `rule` is `REFUSES_WITH_4XX_ONLY`) may
  * have taken effect, and `lostText` says so. The notification bell shows it
- * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast. The save of
- * the notification settings words its failure by it too (INTEG-UI-5).
+ * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast.
  */
 export function removalFailureText(
   err: unknown,
@@ -65,13 +64,15 @@ export function removalFailureText(
 /**
  * A failed removal or restore on a page (every page in the removal route
  * table that shows its outcome in a toast: the list pages' deletes, the API
- * Tokens page's revoke, the fork version restore). A refusal shows
+ * Tokens page's revoke, the fork version restore), and a failed save of the
+ * notification settings (INTEG-UI-5). A refusal shows
  * `removalFailureText`'s refusal text in a toast; a failure that may have
  * taken effect shows `lostText` in a toast that stays until dismissed. The
  * caller's hook reads the list again whatever the outcome, and does not make
  * the failure wait for that read, so the message comes first and the list
  * then shows what is stored. `refusalOptions` go to the refusal's toast, for a
- * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`).
+ * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`). `lostToastId` names
+ * the toast that stays, for a caller that takes it down itself.
  */
 export function toastRemovalFailure(
   err: unknown,
@@ -79,8 +80,9 @@ export function toastRemovalFailure(
   refusal: RefusalText,
   rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
   refusalOptions?: ToastOptions,
+  lostToastId?: string,
 ): void {
-  if (rule(err)) toastErrorUntilDismissed(lostText);
+  if (rule(err)) toastErrorUntilDismissed(lostText, { id: lostToastId });
   else if (refusalOptions) toast.error(refusalText(err, refusal), refusalOptions);
   else toast.error(refusalText(err, refusal));
 }

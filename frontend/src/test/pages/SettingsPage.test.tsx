@@ -5,13 +5,19 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { toastError, toastSuccess } = vi.hoisted(() => ({
+const { toastError, toastKept, toastSuccess } = vi.hoisted(() => ({
   toastError: vi.fn(),
+  // An error that stays until it is dismissed.
+  toastKept: vi.fn(),
   toastSuccess: vi.fn(),
 }));
 
 vi.mock("react-hot-toast", () => ({
-  default: { error: toastError, success: toastSuccess },
+  default: { error: toastError, success: toastSuccess, remove: () => {} },
+}));
+
+vi.mock("@/lib/toastUntilDismissed", () => ({
+  toastErrorUntilDismissed: (text: string) => toastKept(text),
 }));
 
 import { server } from "../mocks/server";
@@ -53,10 +59,11 @@ const DEFAULT_PREFS = {
 };
 
 const SAVE_ANSWER_LOST =
-  "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.";
+  "No usable answer came back, so your changes may or may not have been saved. Check your choices in Settings, then save again.";
 
 beforeEach(() => {
   toastError.mockClear();
+  toastKept.mockClear();
   toastSuccess.mockClear();
   useAuthStore.setState({ isAuthenticated: false, user: null });
 });
@@ -302,7 +309,7 @@ describe("SettingsPage", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith(SAVE_ANSWER_LOST),
+      expect(toastKept).toHaveBeenCalledWith(SAVE_ANSWER_LOST),
     );
   });
 });
@@ -437,7 +444,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
   it("keeps a change whose save failed, and sends the same change when tried again", async () => {
     click("Email");
     refuse = () => HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
-    await save(toastError);
+    await save(toastKept);
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Email")).toBeChecked();
     refuse = null;
@@ -454,7 +461,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
       storeFromAnotherTab({ channels: { email: true } });
       return HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
     };
-    await save(toastError);
+    await save(toastKept);
     await waitFor(() =>
       expect(client.getQueryData(["notifications", "preferences"])).toEqual(stored),
     );
@@ -487,7 +494,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
           storeFromAnotherTab({ channels: { email: true } });
           return HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
         };
-        await save(toastError);
+        await save(toastKept);
         refuse = null;
       },
     ],
@@ -590,8 +597,11 @@ describe("SettingsPage saves only the switches that were changed", () => {
   ])("a save that is %s says what is known, and keeps its change", async (_how, answer, text) => {
     click("Email");
     refuse = answer;
-    await save(toastError);
-    expect(toastError).toHaveBeenCalledWith(text);
+    // A refusal is known to have stored nothing; the other text stays until it is dismissed.
+    const said = text === SAVE_ANSWER_LOST ? toastKept : toastError;
+    await save(said);
+    expect(said).toHaveBeenCalledExactlyOnceWith(text);
+    expect(said === toastKept ? toastError : toastKept).not.toHaveBeenCalled();
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Email")).toBeEnabled();
     expect(screen.getByLabelText("Email")).toBeChecked();
@@ -609,12 +619,11 @@ describe("SettingsPage saves only the switches that were changed", () => {
       ),
     );
     click("Email");
-    toastError.mockClear();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await act(() => vi.advanceTimersByTimeAsync(PREFERENCES_TIMEOUT_MS - 1000));
-      expect(toastError).not.toHaveBeenCalled();
+      expect(toastKept).not.toHaveBeenCalled();
       expect(screen.getByLabelText("Email")).toBeDisabled();
       // Stored after all, and its answer still out when the bound passes.
       storeFromAnotherTab({ channels: { email: true } });
@@ -624,7 +633,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
     } finally {
       vi.useRealTimers();
     }
-    expect(toastError).toHaveBeenCalledExactlyOnceWith(SAVE_ANSWER_LOST);
+    expect(toastKept).toHaveBeenCalledExactlyOnceWith(SAVE_ANSWER_LOST);
     expect(screen.getByLabelText("Email")).toBeEnabled();
     expect(screen.getByLabelText("Email")).toBeChecked();
     await waitFor(() =>
@@ -692,8 +701,8 @@ describe("SettingsPage saves only the switches that were changed", () => {
     click("Email");
     onlineManager.setOnline(false);
     try {
-      await save(toastError);
-      expect(toastError).toHaveBeenCalledWith(SAVE_ANSWER_LOST);
+      await save(toastKept);
+      expect(toastKept).toHaveBeenCalledWith(SAVE_ANSWER_LOST);
       sent = [];
       refuse = null;
     } finally {

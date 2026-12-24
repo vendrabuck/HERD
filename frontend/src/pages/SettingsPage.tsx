@@ -1,10 +1,11 @@
+import { useEffect } from "react";
 import toast from "react-hot-toast";
 import { useCurrentUser, useUpdateMyProfile } from "@/api/auth";
 import { ProfileForm } from "@/components/profile/ProfileForm";
 import { profileSaveErrorText } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
-import { REFUSES_WITH_4XX_ONLY, removalFailureText } from "@/lib/removalOutcome";
+import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
@@ -13,17 +14,25 @@ import {
 import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
 import type { NotificationChanges } from "@/lib/notificationChanges";
 
+const SAVE_ANSWER_LOST_TOAST_ID = "notification-settings-save-answer-lost";
+
+// Removed, not dismissed: a dismissed toast fades out for a second, and the next failure
+// would reuse its element with the same text, which a screen reader does not read again.
+const takeDownSaveFailure = () => toast.remove(SAVE_ANSWER_LOST_TOAST_ID);
+
 /**
- * What a failed save of the notification settings says. Notifications answers 503 also when
+ * Says that a save of the notification settings failed. Notifications answers 503 also when
  * user-profile stored the save and its answer was lost (INTEG-PREFS-3), so only a 4xx says
  * that nothing was stored.
  */
-const saveFailureText = (err: unknown) =>
-  removalFailureText(
+const toastSaveFailure = (err: unknown) =>
+  toastRemovalFailure(
     err,
-    "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.",
+    "No usable answer came back, so your changes may or may not have been saved. Check your choices in Settings, then save again.",
     "Failed to save preferences",
     REFUSES_WITH_4XX_ONLY,
+    undefined,
+    SAVE_ANSWER_LOST_TOAST_ID,
   );
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
@@ -106,17 +115,23 @@ function ProfileSection() {
   );
 }
 
-/** Save on the Notifications card: sends `changes`, says how it went, and calls `saved`. */
+/**
+ * Save on the Notifications card: sends `changes`, says how it went, and calls `saved`. The
+ * message of a failure that stays goes with the next save, or when the page is left; a save
+ * that fails after the page was left says so on the page shown then.
+ */
 function useSaveSwitches(changes: NotificationChanges, saved: () => void) {
   const update = useUpdateNotificationPreferences();
+  useEffect(() => takeDownSaveFailure, []);
 
   const handleSave = async () => {
+    takeDownSaveFailure();
     try {
       await update.mutateAsync(changes);
       saved();
       toast.success("Preferences saved");
     } catch (err) {
-      toast.error(saveFailureText(err));
+      toastSaveFailure(err);
     }
   };
 
