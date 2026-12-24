@@ -56,6 +56,8 @@ class _HeldDriver:
     """In place of the driver's child process, on the real worker thread: says it was
     entered, then waits for the test."""
 
+    transcript = ()
+
     def __init__(self):
         self.entered = threading.Semaphore(0)
         self.go_on = threading.Event()
@@ -64,7 +66,8 @@ class _HeldDriver:
         self.entered.release()
         if not self.go_on.wait(60):
             raise RuntimeError("the test never let the driver go on")
-        return {"success": True, "output": OUTPUT, "duration_ms": 7}
+        answer = {"success": True, "output": OUTPUT, "duration_ms": 7}
+        return answer | {"transcript": list(self.transcript)}
 
     async def running(self, calls: int = 1) -> None:
         for _ in range(calls):
@@ -250,12 +253,24 @@ async def line():
     server.close()
 
 
-@pytest.mark.parametrize("cut_at", [b"BEGIN", b"UPDATE", b"COMMIT"])
-async def test_a_result_write_that_hangs_is_made_again(
-    make_engine, schema, driver, monkeypatch, line, cut_at
+@pytest.mark.parametrize(
+    "cut_at, transcript",
+    [
+        (b"BEGIN", []),
+        (b"UPDATE", []),
+        (b"COMMIT", []),
+        (b"BEGIN", [{"command": "show version"}]),
+        (b"INSERT", [{"command": "show version"}]),
+    ],
+    ids=["pool_test", "write", "commit", "pool_test_of_the_transcript", "transcript"],
+)
+async def test_a_write_after_the_call_that_hangs_costs_the_result_nothing(
+    make_engine, schema, driver, monkeypatch, line, cut_at, transcript
 ):
     """Silent at the pool's own test, at the write, or at its commit, which then landed: the
-    try is cut, its connection dropped, and the next one is made on another."""
+    try is cut, its connection dropped, and the next one is made on another. The transcript
+    is written first, and is cut the same way."""
+    driver.transcript = transcript
     monkeypatch.setattr(ex_service, "RESULT_WRITE_TRY_SECONDS", 1)
     through = make_url(PG_DSN).set(host="127.0.0.1", port=line.port)
     engine = await make_engine(dsn=through, pool_pre_ping=True)

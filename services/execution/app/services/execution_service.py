@@ -1121,13 +1121,15 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
 async def _store_transcript(db: AsyncSession, run: ExecutionRun, transcript: list[dict]) -> None:
     """Persist a run's per-command transcript. Observational; never fail a run on insert
     errors: insert_command_log flushes its rows in a savepoint, so a refused row
-    leaves the session usable for the run's own writes after it (CFG-EXEC-12). Only
+    leaves the session usable for the run's own writes after it (CFG-EXEC-12). It comes
+    before the run's result, so one that hangs is cut as a try of that write is. Only
     the class name is logged: a database error's text can quote a value of the row.
     """
     if not transcript:
         return
     try:
-        await insert_command_log(db, run.id, transcript)
+        async with asyncio.timeout(RESULT_WRITE_TRY_SECONDS):
+            await insert_command_log(db, run.id, transcript)
     except Exception as exc:
         logger.warning(
             "Failed to persist command-log rows",
