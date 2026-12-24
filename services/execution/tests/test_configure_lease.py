@@ -279,10 +279,11 @@ async def test_no_driver_call_starts_that_its_lease_could_not_cover(lab, monkeyp
     if what == "a wait for a thread":
         real = asyncio.to_thread
 
-        async def late(call, **kwargs):
-            now = datetime.now(timezone.utc)
-            monkeypatch.setattr(configure_lease, "_utc_now", lambda: now + timedelta(seconds=1001))
-            return await real(call, **kwargs)
+        async def late(call, *args, **kwargs):
+            if "driver_path" in kwargs:  # not a judgment of the configuration
+                past = datetime.now(timezone.utc) + timedelta(seconds=1001)
+                monkeypatch.setattr(configure_lease, "_utc_now", lambda: past)
+            return await real(call, *args, **kwargs)
 
         monkeypatch.setattr(ex_service.asyncio, "to_thread", late)
     run = (await _send(lab)).json()
@@ -328,17 +329,26 @@ async def test_a_send_past_its_start_by_starts_nothing(lab, dry_run):
     assert lab.driver.calls == []
 
 
-async def test_a_process_that_stopped_before_it_took_the_device_starts_nothing(lab, monkeypatch):
-    """`start_by` had not passed when the send was judged, and has when the lease is taken:
-    the job may be cancelled, or sent by another process, since."""
+@pytest.mark.parametrize("reads_in_time", [1, 2])
+async def test_a_process_that_stopped_before_its_driver_call_starts_nothing(
+    lab, monkeypatch, reads_in_time
+):
+    """The process stops for 400 seconds: the job may be cancelled, or sent by another
+    process, since. Stopped before the clock read that takes the device, the send is too
+    late; stopped right after it, the lease that read gave is spent."""
     now = datetime.now(timezone.utc)
-    reads = iter([now])
+    reads = iter([now] * reads_in_time)
     monkeypatch.setattr(
         configure_lease, "_utc_now", lambda: next(reads, now + timedelta(seconds=400))
     )
     resp = await _send(lab, start_by=(now + timedelta(seconds=60)).isoformat())
-    assert (resp.status_code, resp.json()["detail"]["error"]) == (409, "configure_sent_too_late")
-    assert (await _rows(lab, ExecutionRun), await _rows(lab, ConfigureLease)) == ([], [])
+    if reads_in_time == 1:
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["error"] == "configure_sent_too_late"
+        assert await _rows(lab, ExecutionRun) == []
+    else:
+        assert resp.json()["error"] == configure_lease.CONFIGURE_LEASE_SPENT_ERROR
+    assert await _rows(lab, ConfigureLease) == []
     assert lab.driver.calls == []
 
 

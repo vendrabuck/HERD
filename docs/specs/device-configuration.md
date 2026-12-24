@@ -1847,7 +1847,8 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   with 409 `{"error": "device_configure_in_progress", "message"}`, with no run row and no
   driver load. The lease is removed when the run ends, however it ends, and when its row
   could not be written. When the process dies, the request is cancelled (a driver call that
-  had begun runs on in its worker thread), or the database refuses the removal, the lease
+  had begun runs on in its worker thread), the connection is lost while the lease is being
+  committed, or the database refuses the removal, the lease
   ends at `held_until` and until then the refusal says another configuration is being
   applied although none may be; nothing frees it sooner. `held_until` is
   `configure_run_bound_seconds` after the lease was taken, `EXECUTION_TIMEOUT_SECONDS`
@@ -1867,10 +1868,11 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   dry run too (issue #2301). It is judged after the device and template reads, and again by
   the clock read that sets the lease's end. So a sender paused after its last look at its
   claim, or an execution process paused before it took the lease, for however long, starts
-  nothing once that claim can be another's. The clocks of inventory and execution
+  nothing once that claim can be another's; a dry run, which takes no lease and changes no
+  device, is judged once. The clocks of inventory and execution
   may differ by 30 seconds (CFG-STATE-5). `POST /execute` has no such field. \
   Enforced in: `services/execution/app/schemas/execution.py` (`InternalExecuteRequest`); `services/execution/app/services/configure_lease.py` (`refuse_late`, `CONFIGURE_SENT_TOO_LATE_DETAIL`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
-  Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_send_past_its_start_by_starts_nothing`, `test_a_process_that_stopped_before_it_took_the_device_starts_nothing`, `test_a_manual_execute_names_no_run_id`); `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`)
+  Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_send_past_its_start_by_starts_nothing`, `test_a_process_that_stopped_before_its_driver_call_starts_nothing`, `test_a_manual_execute_names_no_run_id`); `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device

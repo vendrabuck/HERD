@@ -7,8 +7,9 @@ are. The space: contenders for a free device, for one whose lease has expired, a
 whose holder is still running; a second contender that waits on the first's uncommitted
 row; and a release that must not free a lease another run took over.
 
-Used ledger (issue #819): another device's lease and runs are there before and are
-asserted unchanged. The suite's own rows are deleted after.
+The suite commits in a scratch schema of its own (issue #2245), which its connections
+also carry as their application name, so it sees and ends no session but its own. Another
+device's lease and run are there before each test and are asserted unchanged after.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN, HERD_TEST_PG_REQUIRED).
 """
@@ -22,13 +23,14 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
+from app.database import Base
 from app.models.configure_lease import ConfigureLease
 from app.models.execution_run import ExecutionRun, RunInitiator
 from app.services import configure_lease
 from app.services import execution_service as ex_service
 from fastapi import HTTPException
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select, text
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -36,7 +38,6 @@ PG_DSN = _PG.dsn
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
-EXECUTION_SCHEMA = "execution"
 CONTENDERS = 8
 
 
@@ -47,14 +48,18 @@ def _fail_when_pg_live_cannot_run():
 
 
 class _Lab:
-    def __init__(self, engine):
+    def __init__(self, engine, schema):
         self.sf = async_sessionmaker(engine, expire_on_commit=False)
+        self.sessions = f"FROM pg_stat_activity WHERE application_name = '{schema}'"
         self.device_id, self.foreign_id = uuid.uuid4(), uuid.uuid4()
         self.driving = self.most_at_once = 0
         self.entered, self.go_on = asyncio.Event(), asyncio.Event()
 
-    async def drive(self, call, **_kwargs) -> dict:
-        """In place of the worker thread: counts the driver calls that overlap."""
+    async def drive(self, call, *args, **kwargs):
+        """In place of the worker thread: counts the driver calls that overlap. Any other
+        work given to a thread, such as a judgment of the configuration, is done here."""
+        if "driver_path" not in kwargs:
+            return call(*args, **kwargs)
         self.driving += 1
         self.most_at_once = max(self.most_at_once, self.driving)
         self.entered.set()
@@ -104,21 +109,27 @@ class _Lab:
 
 
 @pytest.fixture
-async def lab(monkeypatch):
+async def schema():
+    async with scratch_schema(PG_DSN, Base.metadata, "configure_lease") as name:
+        yield name
+
+
+@pytest.fixture
+async def lab(monkeypatch, schema):
     engine = create_async_engine(
         PG_DSN,
         pool_size=CONTENDERS + 2,
         pool_pre_ping=True,  # as the service's own engine
         connect_args={
             "server_settings": {
-                "search_path": EXECUTION_SCHEMA,
+                "search_path": schema,
                 "lock_timeout": "10s",
-                "application_name": "herd_configure_lease",
+                "application_name": schema,
             }
         },
     )
-    await assert_connected_schema(engine, EXECUTION_SCHEMA)
-    lab = _Lab(engine)
+    await assert_connected_schema(engine, schema)
+    lab = _Lab(engine, schema)
     monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
     monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
     monkeypatch.setattr(ex_service, "get_driver_config_schema", AsyncMock(return_value=None))
@@ -139,11 +150,6 @@ async def lab(monkeypatch):
         yield lab
         assert await lab.rows(lab.foreign_id) == before
     finally:
-        async with lab.sf() as s:
-            for model in (ConfigureLease, ExecutionRun):
-                for device_id in (lab.device_id, lab.foreign_id):
-                    await s.execute(delete(model).where(model.device_id == device_id))
-            await s.commit()
         await engine.dispose()
 
 
@@ -175,10 +181,7 @@ async def test_a_contender_that_meets_an_uncommitted_lease_waits_and_is_refused(
         first.commit = AsyncMock()
         assert await configure_lease._take(first, lab.device_id, holder)
         contender = asyncio.create_task(configure_lease._take(second, lab.device_id, late))
-        waiting = text(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-            "AND application_name = 'herd_configure_lease'"
-        )
+        waiting = text(f"SELECT count(*) {lab.sessions} AND wait_event_type = 'Lock'")
         async with asyncio.timeout(10):
             while not await watcher.scalar(waiting):
                 await watcher.rollback()
@@ -211,12 +214,11 @@ async def test_a_release_frees_only_the_lease_of_its_own_run(lab):
 async def test_no_connection_is_held_while_the_driver_call_runs(lab):
     """The pool is not spent on slow devices, and a connection the server ends meanwhile
     does not turn a configure that succeeded into a failed run."""
-    ours = "FROM pg_stat_activity WHERE application_name = 'herd_configure_lease'"
     async with lab.sf() as watcher:
         await watcher.execute(text("SELECT 1"))  # a connection of its own, before the run's
         run = asyncio.create_task(lab.configure())
         await asyncio.wait_for(lab.entered.wait(), 20)
-        others = f"{ours} AND pid <> pg_backend_pid()"
+        others = f"{lab.sessions} AND pid <> pg_backend_pid()"
         states = (await watcher.execute(text(f"SELECT state {others}"))).scalars().all()
         assert states and set(states) == {"idle"}
         await watcher.execute(text(f"SELECT pg_terminate_backend(pid) {others}"))
