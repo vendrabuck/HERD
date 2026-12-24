@@ -18,7 +18,7 @@ Dark by default. Three conditions must all hold:
 3. The caller is an admin or superadmin.
 
 `GET /api/ai/status` reports the flag as `recipe_authoring`; the frontend
-renders the "Draft with AI" button on the drivers page only when both
+renders the **Draft with AI** button on the Drivers page (Administration menu) only when both
 `enabled` and `recipe_authoring` are true. The ai-orchestrator also needs
 `INTERNAL_API_TOKEN` to reach the validator (the service also uses it for the purpose
 classification signal reads and the transcript-retention lookup; see
@@ -67,10 +67,25 @@ classification signal reads and the transcript-retention lookup; see
    with `GET /api/ai/recipes/draft/{id}`.
 6. Approval is the admin's explicit click: the panel submits the returned
    archive through inventory's existing admin `POST /drivers` endpoint under
-   the admin's own JWT, with the connection type pinned to Hypervisor. The
-   panel refuses to upload a draft that failed validation (download it and
-   finish by hand if you want it anyway). The ai-orchestrator itself cannot
-   upload a driver.
+   the admin's own JWT, with the connection type pinned to Hypervisor (**Approve and
+   upload**). The panel refuses to upload a draft that failed validation (use
+   **Download package** and finish by hand if you want it anyway). The
+   ai-orchestrator itself cannot upload a driver.
+
+## What is sent and stored
+
+The provider is sent your prompt and the hypervisor type you typed. A repair round or a
+**Refine** also sends the current draft's two files and either the validator's errors or
+your feedback. HERD sends no hypervisor address, credential, device, or reservation: a
+draft sees the names of the context keys, never their values.
+
+Each draft is one stored row in the ai-orchestrator's schema: who asked, the prompt, the
+hypervisor type, the two files, the explanation, the validation report, the attempts, and
+the model. A refine overwrites the files and the report of the same row; the feedback text
+is not stored. Drafts are kept until someone deletes them in the database: HERD deletes
+none, has no route that deletes or lists them, and any admin who has a draft's id can read
+it. The panel shows only the draft it made, so closing it loses the way back to that draft
+in the web UI. A package you approve is stored by inventory as any uploaded driver is.
 
 ## Cost and quota
 
@@ -90,7 +105,10 @@ is called.
 | 403 `AI recipe authoring is disabled` | The flag is off on ai-orchestrator. |
 | 503 `AI orchestrator is not configured` | No usable AI provider (same as every AI feature). |
 | 503 `AI provider is unreachable` | Provider transport failure. |
-| 503 `Recipe validator is unreachable` | Execution's validate-package endpoint could not be reached; a draft is never presented as reviewed when it was not validated. |
+| 502 `AI recipe drafting failed` | The model's answer held no draft, the provider refused the request, or the time limit passed. |
+| 503 `Recipe validator is unreachable` | Execution's validate-package endpoint could not be reached, or its report could not be read; a draft is never presented as reviewed when it was not validated. |
+| 429 | Your daily AI token quota is used up. |
+| 404 `Recipe draft not found` | The draft id of a read or a refine names no stored draft. |
 | Draft returned with `valid: false` | The repair loop exhausted its attempts; the validation report in the response says exactly what failed. Refine, or download and fix by hand. |
 
 ## What v1 deliberately does not do
