@@ -1,6 +1,7 @@
 import uuid
 
 from fastapi import HTTPException
+from herd_common.json_depth import answerable_object
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +49,27 @@ async def get_or_create(db: AsyncSession, user_id: uuid.UUID) -> UserPreferences
     return prefs
 
 
+async def _get_for_write(db: AsyncSession, user_id: uuid.UUID) -> UserPreferences:
+    """The user's row, created when missing, locked until the transaction ends.
+
+    A PATCH stores what it read plus what it was sent, so two at once must take turns:
+    without the lock the later commit would drop the earlier one's change. The row is
+    read again under the lock (`populate_existing`), never from the session's memory.
+    SQLite has no row lock and ignores the clause.
+    """
+    locked = (
+        select(UserPreferences)
+        .where(UserPreferences.user_id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    prefs = (await db.execute(locked)).scalar_one_or_none()
+    if prefs is None:
+        await get_or_create(db, user_id)
+        prefs = (await db.execute(locked)).scalar_one()
+    return prefs
+
+
 async def replace(
     db: AsyncSession,
     user_id: uuid.UUID,
@@ -55,7 +77,7 @@ async def replace(
     page_sizes: dict,
     extras: dict,
 ) -> UserPreferences:
-    prefs = await get_or_create(db, user_id)
+    prefs = await _get_for_write(db, user_id)
     prefs.saved_filters = saved_filters
     prefs.page_sizes = page_sizes
     prefs.extras = extras
@@ -70,8 +92,10 @@ async def patch(
     saved_filters: dict | None,
     page_sizes: dict | None,
     extras: dict | None,
+    saved_filter_fields: dict[str, list[str]] | None = None,
 ) -> UserPreferences:
-    """Shallow-merge each supplied dict into the stored one.
+    """Shallow-merge each supplied dict into the stored one; of a page named in
+    `saved_filter_fields`, change only the fields named (`_merge_filters`).
 
     The request schema caps only the INCOMING dict; the caps must also hold on
     the MERGED result, or repeated patches grow one JSONB row without bound
@@ -79,8 +103,8 @@ async def patch(
     so a rejected PATCH leaves the row exactly as it was. The router does not
     translate a service ValueError, so the 422 is raised here explicitly.
     """
-    prefs = await get_or_create(db, user_id)
-    merged_filters = _merge(prefs.saved_filters, saved_filters)
+    prefs = await _get_for_write(db, user_id)
+    merged_filters = _merge_filters(prefs.saved_filters, saved_filters, saved_filter_fields)
     merged_sizes = _merge(prefs.page_sizes, page_sizes)
     merged_extras = _merge(prefs.extras, extras)
     try:
@@ -112,8 +136,33 @@ def _merge(current: dict, incoming: dict | None) -> dict | None:
     return merged
 
 
+def _merge_filters(
+    current: dict, incoming: dict | None, changed_fields: dict[str, list[str]] | None
+) -> dict | None:
+    """`_merge`, except that a page `changed_fields` names keeps its stored object and
+    takes only the named fields from the incoming one: a named field the incoming object
+    lacks is removed (OPS-PREF-14). The request schema has checked that `incoming` holds
+    an object for each named page. A stored value that is no object, or that no read
+    answers (OPS-PREF-10), counts as an empty one, so a page can always be saved again.
+    """
+    merged = _merge(current, incoming)
+    if merged is None or not changed_fields:
+        return merged
+    answered, _ = answerable_object(current)
+    for page, names in changed_fields.items():
+        stored = answered.get(page)
+        fields = dict(stored) if isinstance(stored, dict) else {}
+        for name in names:
+            if name in incoming[page]:
+                fields[name] = incoming[page][name]
+            else:
+                fields.pop(name, None)
+        merged[page] = fields
+    return merged
+
+
 async def reset(db: AsyncSession, user_id: uuid.UUID) -> UserPreferences:
-    prefs = await get_or_create(db, user_id)
+    prefs = await _get_for_write(db, user_id)
     prefs.saved_filters = {}
     prefs.page_sizes = {}
     prefs.extras = {}

@@ -99,6 +99,10 @@ class ReservationLockStore {
     this.set(next);
   }
 
+  releaseAll() {
+    this.unlock([...this.locked]);
+  }
+
   private cachedReads(): CachedRead[] {
     return this.queryClient
       .getQueryCache()
@@ -157,6 +161,14 @@ function storeFor(queryClient: QueryClient): ReservationLockStore {
     stores.set(queryClient, store);
   }
   return store;
+}
+
+/**
+ * Unlock every reservation: the signed-in account changed (`resetOnSignOut`), so
+ * the answers that would unlock them are dropped (IAM-UI-2).
+ */
+export function releaseReservationLocks(queryClient: QueryClient): void {
+  stores.get(queryClient)?.releaseAll();
 }
 
 export interface ReservationLocks {

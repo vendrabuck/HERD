@@ -5,7 +5,9 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-vi.mock("react-hot-toast", () => ({ default: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("react-hot-toast", () => ({
+  default: { error: vi.fn(), success: vi.fn(), remove: vi.fn() },
+}));
 
 import { server } from "./mocks/server";
 import { fakeJwt } from "./fixtures/jwt";
@@ -250,7 +252,7 @@ describe("a change of the signed-in account with no sign-out clears both too (is
   });
 
   it("the preferences store is cleared, and a change not yet sent is dropped", async () => {
-    usePreferencesStore.getState().setSavedFilter("inventory", FILTER);
+    usePreferencesStore.getState().setSavedFilter("inventory", FILTER, ["status"]);
     useAuthStore.getState().setTokens(BOB, "RB");
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
     expect(cacheSizeAtSignOut).toEqual([]);

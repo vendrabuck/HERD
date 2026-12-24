@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
-import apiClient, { freshAccessToken } from "./client";
+import { dropped, forTheAccountSignedIn, isSignedInAs } from "@/lib/signedInAccount";
+import apiClient, { freshTokenOfSameAccount } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { detailText } from "@/lib/errors";
 import type {
@@ -101,13 +102,18 @@ export type AssistantStreamEvent =
  * Uses fetch + a ReadableStream reader (axios buffers, so it cannot stream), with
  * the same access token and /api base as apiClient. A 401 before the stream opens
  * gets what apiClient gives any request: the client's single-flight refresh
- * (`freshAccessToken`), then ONE retry with the new token. A refresh that fails
+ * (`freshTokenOfSameAccount`), then ONE retry with the new token. A refresh that fails
  * ends as it does for every other call (a refused refresh signs the session out;
  * any other failure keeps the tokens), and the turn fails with the 401; a second
  * 401 fails the turn with no further refresh. Any other pre-stream non-2xx
  * (503/404/422/429...) is thrown as an AssistantStreamError carrying the status
  * and the normalized detail, for the caller to map. Pass an AbortSignal to
  * cancel an in-flight stream.
+ *
+ * The turn belongs to the account that asked, by the client's rule (IAM-UI-2):
+ * it is retried with that account's token only, and once another account, or
+ * nobody, is signed in the stream is closed, no further frame is passed on, and
+ * the turn is dropped.
  */
 async function streamReservationAssistant(
   reservationId: string,
@@ -131,42 +137,57 @@ async function streamReservationAssistant(
       signal,
     });
 
-  const sentToken = useAuthStore.getState().accessToken;
-  let resp = await send(sentToken);
+  const sentAs = useAuthStore.getState().accessToken;
+  let resp = await forTheAccountSignedIn(() => send(sentAs));
   if (resp.status === 401) {
-    const unauthorized = await streamSetupError(resp);
+    const refused = resp;
+    const unauthorized = await forTheAccountSignedIn(() => streamSetupError(refused));
+    if (sentAs === null) throw unauthorized;
     let retryToken: string;
     try {
-      retryToken = await freshAccessToken(sentToken, unauthorized);
+      retryToken = await freshTokenOfSameAccount(sentAs, unauthorized);
     } catch {
       throw unauthorized;
     }
-    resp = await send(retryToken);
+    resp = await forTheAccountSignedIn(() => send(retryToken));
   }
 
   if (!resp.ok || !resp.body) {
     // Setup failure before the stream opened (auth/config/quota/validation).
-    throw await streamSetupError(resp);
+    const failed = resp;
+    throw await forTheAccountSignedIn(() => streamSetupError(failed));
   }
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  // The stream is closed as soon as the account changes, not at the next frame.
+  const stopWatching = useAuthStore.subscribe(() => {
+    if (!isSignedInAs(sentAs)) void reader.cancel().catch(() => undefined);
+  });
 
-  // Parse SSE frames: events are separated by a blank line; each frame has an
-  // `event:` line and a `data:` line. Accumulate across chunk boundaries.
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let sep: number;
-    while ((sep = buffer.indexOf("\n\n")) !== -1) {
-      const frame = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      const parsed = parseSseFrame(frame);
-      if (parsed) onEvent(parsed);
+  try {
+    // Parse SSE frames: events are separated by a blank line; each frame has an
+    // `event:` line and a `data:` line. Accumulate across chunk boundaries.
+    while (true) {
+      const { done, value } = await reader.read();
+      if (!isSignedInAs(sentAs)) break;
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        const frame = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        const parsed = parseSseFrame(frame);
+        if (parsed) onEvent(parsed);
+      }
     }
+  } catch (error) {
+    if (isSignedInAs(sentAs)) throw error;
+  } finally {
+    stopWatching();
   }
+  return dropped();
 }
 
 /** A shaped error (status and detail) for a stream that never opened. */

@@ -169,13 +169,13 @@
               <div class="mhead"><h2>Commit AI proposal</h2><span class="x">&times;</span></div>
               <div class="mbody">
                 <p style="font-size:14px;color:var(--gray-600);margin:0 0 16px;">Creates a new topology and reservation from the accepted proposal. 4 devices, 6 edges.</p>
-                <div class="hd-field"><label class="hd-label">Topology name</label><div class="hd-input">AI: HA firewall pair (2026-05-31)</div></div>
+                <div class="hd-field"><label class="hd-label">Topology name</label><div class="hd-input">AI: HA firewall pair (2026-05-31 14:05)</div></div>
                 <div class="hd-row2">
                   <div class="hd-field"><label class="hd-label">Start time</label><div class="hd-input" data-anno="1" data-anno-pin="t" data-anno-arrow>2026-05-31 15:00</div></div>
                   <div class="hd-field"><label class="hd-label">End time</label><div class="hd-input">2026-05-31 19:00</div></div>
                 </div>
                 <p style="font-size:12px;color:var(--gray-500);margin:-4px 0 14px;">None of the 4 devices is booked in this window.</p>
-                <div class="hd-field" style="margin-bottom:0;"><label class="hd-label">Purpose</label><div class="hd-input">HA failover validation</div></div>
+                <div class="hd-field" style="margin-bottom:0;"><label class="hd-label">Purpose</label><div class="hd-input">HA firewall pair</div></div>
                 <div data-anno="2" data-anno-pin="l" data-anno-arrow data-anno-pad="4" style="display:flex;align-items:flex-start;gap:10px;border:1px solid #e9d5ff;background:#faf5ff;border-radius:var(--radius-md);padding:12px;margin-top:16px;">
                   <span style="width:16px;height:16px;border:1px solid var(--gray-400);border-radius:4px;background:#fff;margin-top:1px;flex:none;"></span>
                   <span style="font-size:13px;color:var(--gray-700);line-height:1.45;">Apply device configs after commit (2 devices have suggested config). Needs admin, or a manage grant on each device; per-device failures are reported, not rolled back.</span>
@@ -215,6 +215,9 @@
       <div class="acc-body">
         <ul class="list">
           <li><b>"Inventory shifted during generation" (409):</b> while Generate was matching the plan to real devices, a template the AI picked had fewer free devices than the plan needs (or was gone), so Generate stopped. Just regenerate.</li>
+          <li><b>"AI picked 1 device(s) already on the canvas; proposal discarded":</b> the AI does not know what is on the canvas you have open, so it can pick a device you already placed, and the whole proposal is then dropped. Generate again, or start from an empty topology.</li>
+          <li><b>"Commit failed: cannot wire this topology":</b> no cable path joins the devices of the lines listed under it. Generate again, or have an admin record the missing cabling. Nothing is kept.</li>
+          <li><b>A commit that says the reservation "was booked" or "may have been booked":</b> HERD got no clear answer from its own reservations service. If the message says the booking may still be running, wait a minute. Then look on the <a href="user-reservations.html#list">Reservations</a> page before you commit again, or you may book the lab twice. If the reservation is not there, you can delete the topology the commit left.</li>
           <li><b>"No device templates with available devices that you can see":</b> nothing you can see is free for the window you gave. Try another window; if it happens for every window, your account has no device visibility, so the AI has nothing to propose. Same permissions fix as <a href="quickstart.html#empty">first boot</a>.</li>
         </ul>
       </div>

@@ -1758,7 +1758,7 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   saved once, so a change of the owner alone never saves an empty search over the saved
   one; only an emptied search box (INV-LIST-8) and Clear filters do (OPS-PREF-12; issues
   #985 and #2253). \
-  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`) \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergeUnsavedFilter`) \
   Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`a status change before the load keeps the saved search (the issue's observation)`, `a search typed before the load wins over the saved search`, `nothing is sent while the load is pending, however many writes are made`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`)
 - **TOPO-UILIST-4.** The selection covers the current page only and clears on any page,
   sort, search, or owner change; a search counts from its first keystroke. No selection,
@@ -2359,7 +2359,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   fork's draft autosaves after edits pause and is flushed when the editor unmounts
   (`useForkAutosave`), so an in-app navigation loses nothing; an archived fork is
   read-only. A tab closed within the autosave delay of an edit, or after a draft PUT
-  failed, can still lose that edit, with no `beforeunload` question. \
+  failed, can still lose that edit, with no `beforeunload` question; so can a sign-out
+  or a change of the signed-in account within that delay (TOPO-UIFORK-4). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `isLiveEdit`); `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`never asks: the fork's draft autosaves, and leaving flushes the last edit`)
 
@@ -2805,7 +2806,9 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`a structured 409 port-claim conflict opens the conflict dialog and keeps the drawing`, `a fork_device_not_member 409 names the offending devices in plain words (issue #701)`, `an l3_intent_invalid 409 toasts the problem count`, `an l3_intent_malformed 422 toasts the parser's message`, `an l3_config_unavailable 503 toasts that inventory could not be reached`, `a plain 409 with a string detail toasts that string verbatim`, `a port-claim 409 whose fields are not in shape keeps the editor and its drawing (issue #1406)`, `an l3_intent_malformed 422 whose message is not usable text toasts fixed text (issue #1406)`); `frontend/src/test/api/reservationFork.test.tsx` (`forkConflictDetail checks every field the dialog renders (issue #1406)`, `forkConflictDetail checks the holder fields (issue #2068)`, `the other fork narrowers check what they hand on (issue #1406)`); `frontend/src/test/components/ForkConflictDialog.test.tsx` (`cuts a very long message to the shared detail bound`, `renders markup in the message as text, never as HTML`)
 - **TOPO-UIFORK-4.** The draft is sent as a canvas PUT 2000 ms after the last edit, never
   for the canvas as loaded, and flushed when the page closes; an archived fork never
-  autosaves. During a preview or a diff it is still the person's own draft that is sent,
+  autosaves. It is sent only while the account that opened the editor is signed in: an
+  edit not yet sent at a sign-out or a change of account is dropped (IAM-UI-19 in
+  `identity-and-access.md`). During a preview or a diff it is still the person's own draft that is sent,
   never the canvas on screen (TOPO-UIFORK-14), and nothing is sent during
   a restore (TOPO-UIFORK-6) or after one no answer settled (TOPO-UIFORK-15). Opening live edit writes nothing: the path answer the editor stores on each
   line after the load (`pathValid` and `pathHopCount`, from the pathfind batch) is not an
@@ -2814,7 +2817,7 @@ reservation's fork opens read-only.
   the path answers included, but nothing of an AI proposal under review, which on its own
   sends no PUT (TOPO-UI-39). \
   Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `forgetBaseline`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
-  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
+  Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/api/answersBelongToTheirAccount.test.tsx` (`is not sent by %s`, `an unsent draft is sent, once, when the same account has new tokens by then`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed or compared
   or a restore is under way (TOPO-UIFORK-6) or unsettled (TOPO-UIFORK-15), renders
   read-only. \
@@ -2823,7 +2826,7 @@ reservation's fork opens read-only.
 - **TOPO-UIFORK-6.** Restore is shown only for an `ACTIVE` reservation and asks for
   confirmation; a draft restored and not yet saved shows a chip from the fork's restore
   marker. The confirmation closes at once and nothing waits on the restore, so a failure
-  is shown and never passed on (`restoreVersion` always fulfils, and leaves no unhandled
+  is shown and never passed on (`restoreVersion` never rejects, so it leaves no unhandled
   rejection). The restore takes the version's canvas from the query cache when the cache
   holds it (a preview or diff of that version loaded it), and otherwise fetches it by a
   request of its own that leaves the cache as it was, so a failed fetch is never read as the open view's own failed load
@@ -3011,13 +3014,17 @@ reservation's fork opens read-only.
   draft PUT, a Commit from its click to its last answer, a restore from its confirm to its
   end), since it could otherwise answer with the draft from before one; an attempt at the
   read fails when they have not settled within `FORK_RESTORE_TIMEOUT_MS` (15 seconds), and
-  the app tries a failed read once more before it shows the error. Another tab's or
+  the app tries a failed read once more before it shows the error. Only writes of
+  the account signed in when the editor opens are waited for. One still under way at a
+  sign-out or a change of account counts for 15 seconds more at most, since an answer that
+  arrives while its account is not signed in is dropped (IAM-UI-2 in
+  `identity-and-access.md`); after that an editor opens without waiting for it. Another tab's or
   another person's writes are not waited for: drafts and Commits of one fork from two
   editors stay last-writer-wins (ADR 0006). A plain topology may open on a cached copy,
   since its Save names the revision that copy was read at and is refused when the
   topology was stored again since (TOPO-UI-37). \
-  Enforced in: `frontend/src/api/reservations.ts` (`useReservationForkToEdit`, `trackForkWrite`, `putForkCanvas`); `frontend/src/pages/TopologyEditorPage.tsx` (`useReservationForkToEdit`, `trackForkWrite`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`after a restore with no answer that %s`, `after an edit the autosave stored, %s, with no restore at all`, `while the read is out nothing is editable and the bar says it is loading`, `when the read fails the load error stands, no canvas does, and Retry opens the stored draft`, `%s still out from the visit before is answered before the fork is read`, `a write from the visit before that is never answered ends the wait at the bound, in the load error`, `the plain editor opened on a cached copy cannot store it over a newer topology`); `tests/e2e/test_version_view_writes_playwright.py` (`test_the_live_editor_opened_again_keeps_the_edit_stored_before`, `test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
+  Enforced in: `frontend/src/api/reservations.ts` (`useReservationForkToEdit`, `trackForkWrite`, `putForkCanvas`, `releaseForkWrites`); `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/pages/TopologyEditorPage.tsx` (`useReservationForkToEdit`, `trackForkWrite`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`after a restore with no answer that %s`, `after an edit the autosave stored, %s, with no restore at all`, `while the read is out nothing is editable and the bar says it is loading`, `when the read fails the load error stands, no canvas does, and Retry opens the stored draft`, `%s still out from the visit before is answered before the fork is read`, `a write from the visit before that is never answered ends the wait at the bound, in the load error`, `the plain editor opened on a cached copy cannot store it over a newer topology`, `%s still out is not waited for by the editor opened next, and nothing follows its answer`, `%s still out is waited for by the same account's next editor`, `a write never answered holds the same account's next editor until 15 seconds after the sign-out, then it opens`, `the editor's wait for earlier writes goes on to its read by account: %s`); `tests/e2e/test_version_view_writes_playwright.py` (`test_the_live_editor_opened_again_keeps_the_edit_stored_before`, `test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may

@@ -35,9 +35,11 @@ interface PreferencesState {
   /** Read the stored preferences once per account signed in. Does nothing once a read
    * succeeded, and joins a read already out, so any caller may ask again. */
   load: () => Promise<void>;
-  /** `whole` says the person chose every field of `filter` (Clear filters), so
-   * no stored field may come back when the write is merged after a late read. */
-  setSavedFilter: (page: string, filter: unknown, whole?: boolean) => void;
+  /** `filter` is the page's whole filter object as this tab shows it; `changed`
+   * names the stored fields of it the person just changed, or is "all" when the person
+   * chose every field (Clear filters). The save changes the fields named and those of
+   * earlier changes no save has carried yet, and no others. */
+  setSavedFilter: (page: string, filter: object, changed: readonly string[] | "all") => void;
   getPageSize: (page: string, fallback: number) => number;
   setPageSize: (page: string, size: number) => void;
   getSortState: (page: string) => SortState | null;
@@ -50,14 +52,61 @@ const PATCH_DEBOUNCE_MS = 200;
 let pendingPatch: PreferencesPatch = {};
 let patchTimer: ReturnType<typeof setTimeout> | null = null;
 
+// The filter changes of each page that no save has carried to the server yet
+// (issues #985, #2253, and #2271). A page's filter object is what this tab shows,
+// and another tab of the account may have saved a newer value of any field in it, so
+// a save names the fields the person changed here (`saved_filter_fields`) and the
+// service leaves every other stored field alone. Each change has a number, so
+// a save that succeeds settles the changes made up to it and none made since; after
+// one that failed, or is not answered yet, the page's next save names its fields too.
+interface UnsavedFilter {
+  /** The number of the last change of each stored field the person changed. */
+  fields: Map<string, number>;
+  /** The number of the last choice of every field at once (Clear filters), which
+   * replaces the page's stored object; null when there is none. */
+  all: number | null;
+}
+
+let unsavedFilters: Record<string, UnsavedFilter> = {};
+let filterChanges = 0;
+
+function recordFilterChange(page: string, changed: readonly string[] | "all") {
+  const unsaved = (unsavedFilters[page] ??= { fields: new Map(), all: null });
+  filterChanges += 1;
+  if (changed === "all") unsaved.all = filterChanges;
+  else for (const field of changed) unsaved.fields.set(field, filterChanges);
+}
+
+function settleFilterChanges(pages: string[], upTo: number) {
+  for (const page of pages) {
+    const unsaved = unsavedFilters[page];
+    if (!unsaved) continue;
+    if (unsaved.all !== null && unsaved.all <= upTo) unsaved.all = null;
+    for (const [field, change] of unsaved.fields) {
+      if (change <= upTo) unsaved.fields.delete(field);
+    }
+    if (unsaved.all === null && unsaved.fields.size === 0) delete unsavedFilters[page];
+  }
+}
+
 function flush() {
   const payload = pendingPatch;
   pendingPatch = {};
   patchTimer = null;
   if (Object.keys(payload).length === 0) return;
-  patchPreferences(payload).catch(() => {
-    // Silently swallow: prefs are best-effort and shouldn't break UX.
-  });
+  const pages = Object.keys(payload.saved_filters ?? {});
+  const upTo = filterChanges;
+  payload.saved_filter_fields = {};
+  for (const page of pages) {
+    const unsaved = unsavedFilters[page];
+    if (unsaved?.all === null) payload.saved_filter_fields[page] = [...unsaved.fields.keys()];
+  }
+  patchPreferences(payload).then(
+    () => settleFilterChanges(pages, upTo),
+    () => {
+      // Silently swallow: prefs are best-effort and shouldn't break UX.
+    },
+  );
 }
 
 function scheduleFlush() {
@@ -65,22 +114,10 @@ function scheduleFlush() {
   patchTimer = setTimeout(flush, PATCH_DEBOUNCE_MS);
 }
 
-// Writes made before a preferences read succeeds (issues #985 and #2253). A
-// page builds its filter object from whatever the store holds, and before the
-// load that is the defaults (an empty search), so sending such an object as it
-// stands would overwrite the saved values with defaults the user never chose.
-// Until `loaded` is true nothing is sent, whether the read is still out or
-// failed: each write is recorded here, and when a read succeeds the store
-// applies only what the user changed on top of the loaded value and queues the
-// merged result once.
-interface PreLoadFilterWrite {
-  latest: unknown;
-  // Keys of an object filter the user changed. null means the whole value is
-  // the user's choice: the filter was not a plain object, or was cleared.
-  touched: Set<string> | null;
-}
-
-let preLoadFilters: Record<string, PreLoadFilterWrite> = {};
+// Writes made before a preferences read succeeds (issues #985 and #2253). Until
+// `loaded` is true nothing is sent, whether the read is still out or failed: each
+// filter change is recorded above, each page size and sort here, and when a read
+// succeeds the store puts them over the loaded values and queues them once.
 let preLoadPageSizes: Record<string, number> = {};
 let preLoadExtras: Record<string, unknown> = {};
 
@@ -88,44 +125,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Every page filter serializes its defaults as absent or the empty string, so
-// absent, null, and "" are the same unchosen value when comparing writes.
-function isUnset(value: unknown): boolean {
-  return value === undefined || value === null || value === "";
-}
-
-function sameFilterValue(a: unknown, b: unknown): boolean {
-  if (isUnset(a) && isUnset(b)) return true;
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-function recordPreLoadFilter(page: string, filter: unknown, whole: boolean) {
-  const prior = preLoadFilters[page];
-  if (whole || !isPlainObject(filter) || (prior && prior.touched === null)) {
-    preLoadFilters[page] = { latest: filter, touched: null };
-    return;
-  }
-  const previous = prior && isPlainObject(prior.latest) ? prior.latest : {};
-  const touched = new Set(prior?.touched ?? []);
-  for (const key of new Set([...Object.keys(previous), ...Object.keys(filter)])) {
-    if (!sameFilterValue(previous[key], filter[key])) touched.add(key);
-  }
-  preLoadFilters[page] = { latest: filter, touched };
-}
-
-function mergePreLoadFilter(loaded: unknown, write: PreLoadFilterWrite): unknown {
-  if (write.touched === null) return write.latest;
-  const latest = write.latest as Record<string, unknown>;
+/** The loaded filter object of a page with this tab's unsaved changes put over it. */
+function mergeUnsavedFilter(loaded: unknown, shown: unknown, unsaved: UnsavedFilter): unknown {
+  if (unsaved.all !== null) return shown;
   const merged: Record<string, unknown> = isPlainObject(loaded) ? { ...loaded } : {};
-  for (const key of write.touched) {
-    if (key in latest) merged[key] = latest[key];
-    else delete merged[key];
+  const latest = isPlainObject(shown) ? shown : {};
+  for (const field of unsaved.fields.keys()) {
+    if (field in latest) merged[field] = latest[field];
+    else delete merged[field];
   }
   return merged;
 }
 
 function resetPreLoadWrites() {
-  preLoadFilters = {};
   preLoadPageSizes = {};
   preLoadExtras = {};
 }
@@ -176,8 +188,9 @@ async function readAndApply(set: (state: Partial<PreferencesState>) => void): Pr
   // Apply the writes made before this read succeeded on top of what it
   // returned, then save the merged values once (issue #985).
   const filterWrites: Record<string, unknown> = {};
-  for (const [page, write] of Object.entries(preLoadFilters)) {
-    const merged = mergePreLoadFilter(savedFilters[page], write);
+  const shown = usePreferencesStore.getState().savedFilters;
+  for (const [page, unsaved] of Object.entries(unsavedFilters)) {
+    const merged = mergeUnsavedFilter(savedFilters[page], shown[page], unsaved);
     savedFilters[page] = merged;
     filterWrites[page] = merged;
   }
@@ -214,13 +227,11 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     return read;
   },
 
-  setSavedFilter: (page, filter, whole = false) => {
+  setSavedFilter: (page, filter, changed) => {
     const next = { ...get().savedFilters, [page]: filter };
     set({ savedFilters: next });
-    if (!get().loaded) {
-      recordPreLoadFilter(page, filter, whole);
-      return;
-    }
+    recordFilterChange(page, changed);
+    if (!get().loaded) return;
     queuePatch({ saved_filters: { [page]: filter } });
   },
 
@@ -264,6 +275,7 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
       patchTimer = null;
     }
     pendingPatch = {};
+    unsavedFilters = {};
     resetPreLoadWrites();
     resets += 1;
     readInFlight = null;
