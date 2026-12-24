@@ -7,8 +7,9 @@ judges a run against it; the locustfile's `--p95-budgets` option and `quitting`
 listener apply it when `make test-load` runs. These tests pin, without a stack:
 
 - the judging rules, row by row (under, at, and over the budget, a budgeted row with 1
-  to 20 requests, which is not judged, one with no requests or missing, a row with no
-  budget, a known row with too few requests);
+  to 20 requests, which fails only when it has 5 or more and their median is over the
+  budget, one with no requests or missing, a row with no budget, a known row with too few
+  requests);
 - the derivation rule: a budget is max(ceil(1.5 x the worst p95), 250 ms) rounded up
   to locust's recording step at that size, checked at its boundaries and for every
   worst value from 0 to 7000 ms, with the script's copy of locust's rounding compared
@@ -38,8 +39,9 @@ listener apply it when `make test-load` runs. These tests pin, without a stack:
   table itself lists, that the table is exactly what the derivation gives from every run
   of the store (`tests/unit/fixtures/load_p95/`: the artifacts' `load_stats.csv` files
   and `runs.json`), that every stored run is green, records its artifact, and still has
-  the SHA-256 recorded at its fetch, that no stored run is over a budget of the table or
-  lacks a budgeted row the table does not say it lacks, that none of its rows stays
+  the SHA-256 recorded at its fetch, that no stored run with 21 or more requests of a row
+  is over its budget and none lacks a budgeted row the table does not say it lacks, that
+  none of its rows stays
   thin, and that for every budgeted row a p95 of 1.5 times its worst (as locust records
   it) passes and one recording step over the budget fails;
 - the store (what it writes it reads back byte for byte; a CSV edited after its fetch,
@@ -54,8 +56,8 @@ listener apply it when `make test-load` runs. These tests pin, without a stack:
   and a refused refresh writes neither the table nor the store;
 - reading a log (the last locust run only, which must have exited 0) and a stats CSV;
 - the listener on real locust objects, in a subprocess so gevent's monkey patching
-  stays out of this process: the option parses, the p95 it judges is the one locust
-  prints and writes to its CSV, every row at 1.5 times its worst passes, a row over
+  stays out of this process: the option parses, the p95 and the median it judges are the
+  ones locust prints and writes to its CSV, every row at 1.5 times its worst passes, a row over
   its budget or without requests sets the exit code to 1, and nothing else ever sets
   it;
 - the wiring: `make test-load`'s real recipe (run through make with a stub `uv`)
@@ -145,12 +147,19 @@ KEY = "GET /api/inventory/devices"
         (Row(requests=21, p95_ms=150), False, "within"),
         (Row(requests=20, p95_ms=2000), False, "not_judged"),
         (Row(requests=20, p95_ms=5), False, "not_judged"),
+        (Row(requests=20, p95_ms=2000, median_ms=150), False, "not_judged"),
+        (Row(requests=20, p95_ms=2000, median_ms=151), True, "over"),
+        (Row(requests=5, p95_ms=2000, median_ms=151), True, "over"),
+        (Row(requests=4, p95_ms=2000, median_ms=2000), False, "not_judged"),
+        (Row(requests=21, p95_ms=150, median_ms=151), False, "within"),
         (Row(requests=1, p95_ms=2000), False, "not_judged"),
         (Row(requests=0, p95_ms=0), True, "no_requests"),
         (None, True, "no_requests"),
     ],
     ids=["under", "at", "one-ms-over", "over-at-the-minimum", "at-the-minimum"]
-    + ["thin-and-slow", "thin-and-fast", "one-slow-request", "zero-requests", "missing"],
+    + ["thin-and-slow", "thin-and-fast", "thin-median-at", "thin-median-over"]
+    + ["five-median-over", "four-slow-requests", "median-not-read-from-21"]
+    + ["one-slow-request", "zero-requests", "missing"],
 )
 def test_a_budgeted_row_is_judged_on_its_p95(row, failed, bucket):
     rows = {} if row is None else {KEY: row}
@@ -197,6 +206,30 @@ def test_a_thin_run_of_a_budgeted_row_is_said_and_counted_and_never_fails():
     assert verdict.failed
     assert [key for key, _ in verdict.no_requests] == [gone]
     assert [key for key, _, _ in verdict.not_judged] == [thin]
+
+
+def test_a_row_slow_enough_to_be_sent_too_rarely_fails_on_its_median():
+    """A locust user waits for each answer, so a slow row is sent less often: 3 seconds
+    added to the unread count on a real stack left 19 requests of it."""
+    key = "GET /api/notifications/notifications/unread-count"
+    verdict = pb.evaluate(_table({key: 250}), {key: Row(19, 3019, 3004)})
+    assert verdict.failed
+    assert verdict.failure_lines() == [
+        f"median over budget: {key}: median 3004 ms, budget 250 ms (19 requests, 21 needed "
+        "for a p95)"
+    ]
+    assert verdict.note_lines() == []
+    assert "1 budgeted, 0 within, 1 over" in verdict.summary()
+
+
+def test_the_median_is_read_from_the_csv_of_every_stored_run():
+    rows = [row for _, rows, _ in pb.read_store(FIXTURES) for row in rows.values()]
+    assert rows and all(0 <= row.median_ms <= row.p95_ms for row in rows)
+    assert Row(20, 900, 120) != Row(20, 900, 121), "the comparisons below would not see it"
+    row = pb.parse_stats_csv(
+        "Type,Name,Request Count,50%,95%\r\nGET,/a,20,120,900\r\nGET,/b,3,,7\r\n"
+    )
+    assert [r.median_ms for r in row.values()] == [120, None]
 
 
 def test_a_row_with_no_budget_passes_and_is_reported_on_its_own_line():
@@ -710,7 +743,7 @@ def test_no_budgeted_row_of_the_checked_in_table_stays_thin():
     thin = pb.rows_that_stay_thin(pb.load_table(TABLE_PATH))
     assert thin == {}, (
         f"the newest runs of these budgeted rows (row: how many) all recorded fewer than "
-        f"{pb.MIN_REQUESTS} requests: {thin}. Their budgets judge nothing: raise the weight "
+        f"{pb.MIN_REQUESTS} requests: {thin}. Their budgets judge no p95: raise the weight "
         "of each task or give the budget up, name the row in BUDGETS_GIVEN_UP in "
         "tests/load/p95_budgets.py with the reason, and derive the table again with --offline "
         '(docs/LOAD_TESTING.md, "How the table is derived")'
@@ -994,23 +1027,45 @@ def test_a_run_at_the_margin_times_the_worst_passes_every_budget_and_a_step_over
     assert (pb.recorded_ms(1185), pb.budget_ms([790])) == (1200, 1200)
 
 
-def test_the_checked_in_table_loads_and_no_stored_run_is_over_a_budget_of_it():
-    """A stored run can fail the table only for a budgeted row it did not record, and
-    then the table's own list says 0 for that run."""
-    table = pb.load_table(TABLE_PATH)
-    assert "POST /api/auth/login" in table["budgets"]
-    for n, (run, rows, _) in enumerate(pb.read_store(FIXTURES)):
+def _assert_no_full_run_is_over(table: dict, stored) -> None:
+    """A stored run can fail the table only for a budgeted row it did not record, where the
+    table's own list says 0 for that run, or on the median of a thin one."""
+    for n, (run, rows) in enumerate(stored):
         assert table["runs"][n]["id"] == run.id
         verdict = pb.evaluate(table, rows)
-        assert verdict.over == [], (run.id, verdict.failure_lines())
+        full_and_over = [key for key, row, _ in verdict.over if row.requests >= pb.MIN_REQUESTS]
+        assert full_and_over == [], (run.id, verdict.failure_lines())
         assert [key for key, _ in verdict.no_requests] == [
             key for key, entry in sorted(table["budgets"].items()) if not entry["requests"][n]
         ], run.id
-        assert [key for key, _, _ in verdict.not_judged] == [
+        assert sorted(key for key, _, _ in [*verdict.not_judged, *verdict.over]) == [
             key
             for key, entry in sorted(table["budgets"].items())
             if run.id in entry.get("thin_runs", [])
         ], run.id
+
+
+def test_the_checked_in_table_loads_and_no_stored_full_run_is_over_a_budget_of_it():
+    table = pb.load_table(TABLE_PATH)
+    assert "POST /api/auth/login" in table["budgets"]
+    _assert_no_full_run_is_over(table, [(run, rows) for run, rows, _ in pb.read_store(FIXTURES)])
+
+
+def test_a_stored_run_thin_and_slow_before_the_row_had_a_budget_does_not_block_a_refresh():
+    """The budget comes from the full runs alone, so a green run stored while the row was
+    thin, slow, and not budgeted can have a median over it. That run stays in the store for
+    good, so a check that refused it could never be cleared again. A full run over a budget
+    is still refused: the rule cannot derive such a table."""
+    slow = {STEADY: Row(40, 10, 8), ROW: Row(20, 900, 600)}
+    fast = {STEADY: Row(40, 10, 8), ROW: Row(30, 50, 20)}
+    stored = [(_run(n), slow if n == 0 else fast) for n in range(6)]
+    table = pb.derive(stored, "2026-12-09", {}, {})
+    assert table["budgets"][ROW]["budget_ms"] == 250
+    assert [key for key, _, _ in pb.evaluate(table, slow).over] == [ROW]
+    _assert_no_full_run_is_over(table, stored)
+    table["budgets"][ROW]["budget_ms"] = 40
+    with pytest.raises(AssertionError, match="p95 over budget"):
+        _assert_no_full_run_is_over(table, stored)
 
 
 @pytest.mark.parametrize(
@@ -1151,8 +1206,8 @@ def test_parse_log_reads_the_last_locust_run_only(prefix):
     lines = ["noise", *_locust_tail(0, [_OIDC_ROW]), "pytest noise", *_locust_tail(0, _LOAD_ROWS)]
     rows = pb.parse_log("\n".join(prefix + line for line in lines))
     assert rows == {
-        "POST /api/auth/login": Row(109, 640),
-        "GET /api/cabling/topologies [search, owner, sort]": Row(22, 21),
+        "POST /api/auth/login": Row(109, 640, 290),
+        "GET /api/cabling/topologies [search, owner, sort]": Row(22, 21, 10),
     }
 
 
@@ -1188,7 +1243,7 @@ def test_parse_stats_csv_reads_request_rows_and_skips_the_aggregate():
         ]
     )
     assert pb.parse_stats_csv(text) == {
-        "GET /api/cabling/topologies [search, owner, sort]": Row(22, 21)
+        "GET /api/cabling/topologies [search, owner, sort]": Row(22, 21, 10)
     }
     with pytest.raises(ValueError, match="not a locust stats CSV"):
         pb.parse_stats_csv("a,b\n1,2\n")
@@ -1622,6 +1677,17 @@ def _requests_at(table: dict, ms_of) -> list:
     ]
 
 
+# A budgeted row with this many requests, this many of them slow and the rest exactly at
+# the budget, and whether its median, as locust computes it, is over the budget.
+_THIN_LOGINS = [(4, 4, False), (5, 2, False), (5, 3, True), (6, 2, False), (6, 3, True)] + [
+    (19, 9, False),
+    (19, 10, True),
+    (20, 0, False),
+    (20, 9, False),
+    (20, 10, True),
+]
+
+
 @pytest.fixture(scope="module")
 def listener_results(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("listener")
@@ -1631,6 +1697,7 @@ def listener_results(tmp_path_factory):
         table, lambda key, entry: 2000 if key == "GET /api/inventory/devices" else 5
     )
     budgets = ["--p95-budgets", str(TABLE_PATH)]
+    login = table["budgets"]["POST /api/auth/login"]["budget_ms"]
 
     def p95_at(ms_of) -> list:
         # 29 requests at the time, one slower: locust's p95 of 30 is the 29th
@@ -1677,8 +1744,23 @@ def listener_results(tmp_path_factory):
                 "id": "one-thin",
                 "argv": ["--headless", *budgets, "--csv", str(tmp / "thin")],
                 "requests": [r for r in at_budget if r[1] != "/api/auth/login"]
-                + [["POST", "/api/auth/login", [9000] * 20]],
+                + [["POST", "/api/auth/login", [100] * 11 + [9000] * 9]],
             },
+            {
+                "id": "one-thin-and-slow",
+                "argv": ["--headless", *budgets],
+                "requests": [r for r in at_budget if r[1] != "/api/auth/login"]
+                + [["POST", "/api/auth/login", [100] * 10 + [9000] * 10]],
+            },
+            *(
+                {
+                    "id": f"{count}-requests-{slow}-slow",
+                    "argv": ["--headless", *budgets],
+                    "requests": [r for r in at_budget if r[1] != "/api/auth/login"]
+                    + [["POST", "/api/auth/login", [login] * (count - slow) + [9000] * slow]],
+                }
+                for count, slow, _ in _THIN_LOGINS
+            ),
             {
                 "id": "one-at-the-minimum",
                 "argv": ["--headless", *budgets],
@@ -1812,9 +1894,47 @@ def test_the_listener_passes_a_thin_budgeted_row_says_so_and_judges_it_from_21(l
     ]
     budget = json.loads(TABLE_PATH.read_text())["budgets"]["POST /api/auth/login"]["budget_ms"]
     assert f"not judged         20    9000 {budget:>7}  POST /api/auth/login" in thin["report"]
+    slow = results["one-thin-and-slow"]
+    assert slow["exit_code"] == 1
+    assert slow["messages"][0][1].startswith(
+        "median over budget: POST /api/auth/login: median 9000"
+    )
     enough = results["one-at-the-minimum"]
     assert enough["exit_code"] == 1
     assert enough["messages"][0][1].startswith("p95 over budget: POST /api/auth/login: p95 9000")
+
+
+@pytest.mark.parametrize(("count", "slow", "fails"), _THIN_LOGINS)
+def test_the_listener_fails_a_thin_row_once_half_of_its_requests_are_slow(
+    listener_results, count, slow, fails
+):
+    """Five to twenty requests, on locust's own median: of an even count it is the slower of
+    the two in the middle, a median at the budget passes, and four requests are never
+    judged. Each such row is counted once in the summary, as over or as not judged."""
+    result = listener_results[0][f"{count}-requests-{slow}-slow"]
+    assert result["same_p95"] is True
+    assert result["exit_code"] == (1 if fails else None)
+    table = json.loads(TABLE_PATH.read_text())["budgets"]
+    budget = table["POST /api/auth/login"]["budget_ms"]
+    line = (
+        [
+            "ERROR",
+            f"median over budget: POST /api/auth/login: median 9000 ms, budget {budget} ms "
+            f"({count} requests, 21 needed for a p95)",
+        ]
+        if fails
+        else ["INFO", f"p95 not judged: POST /api/auth/login: {count} requests, 21 needed"]
+    )
+    over, not_judged = (1, 0) if fails else (0, 1)
+    assert result["messages"] == [
+        line,
+        [
+            "INFO",
+            f"p95 budgets: {len(table)} budgeted, {len(table) - 1} within, {over} over, "
+            f"0 without requests; {not_judged} not judged (under 21 requests); "
+            "0 rows with no budget",
+        ],
+    ]
 
 
 def test_the_listener_never_clears_the_exit_code_locust_gives_request_errors(listener_results):

@@ -268,15 +268,23 @@ An "Error report" at the bottom lists exception messages for any failed requests
 Since issue #1305 `make test-load` fails not only on a request error but also on a
 slow endpoint. When locust quits, the locustfile's `quitting` listener judges every
 row of `tests/load/p95_budgets.json` (a row is `METHOD name`, as locust's tables
-print it) against the p95 locust kept for the whole run, the same number its
-percentile table prints and its CSV holds:
+print it) against the p95 locust kept for the whole run, or against the median when the
+run has only 5 to 20 requests of the row. Both are the numbers its percentile table
+prints and its CSV holds:
 
 - a budgeted row with 21 or more requests whose p95 is above its budget fails the run
   with `p95 over budget: <row>: p95 <N> ms, budget <B> ms (<n> requests)`; a p95 equal
   to the budget passes;
-- a budgeted row with 1 to 20 requests is not judged, since its "p95" is the slowest
-  single request (issue #2304): it passes at any p95 and is logged as `p95 not judged:
-  <row>: <n> requests, 21 needed`;
+- a budgeted row with 5 to 20 requests whose median is above its budget fails the run with
+  `median over budget: <row>: median <N> ms, budget <B> ms (<n> requests, 21 needed for a
+  p95)`; a median equal to the budget passes. Locust's median of an even count is the
+  slower of the two in the middle, so the row fails once at least half of its requests are
+  over the budget (3 of 5, 10 of 20), and one or two slow requests never fail it. A locust
+  user waits for each answer, so a slow request is sent less often and can make its own row
+  thin: on a stack, 3 seconds added to the unread count took it from 34 requests to 19;
+- any other budgeted row with 1 to 20 requests is not judged, since its "p95" is the
+  slowest single request (issue #2304): it passes at any p95 and is logged as `p95 not
+  judged: <row>: <n> requests, 21 needed`;
 - a budgeted row that recorded no requests fails the run with `p95 budget row
   recorded no requests: <row>`, so a renamed or dropped task cannot pass unnoticed;
 - a row the table does not know (a new task, such as one another pull request adds,
@@ -286,12 +294,14 @@ percentile table prints and its CSV holds:
 - a row the table lists under `too_few_requests` passes and is only listed in the
   verdict file.
 
-The listener logs one summary line, `p95 budgets: <n> budgeted, <n> within, <n> over,
-<n> without requests; <n> not judged (under 21 requests); <n> rows with no budget`, which the `make everything-withsummary`
-summary shows after the load figures, and writes every row with its requests, p95,
-and budget to `load_p95_budgets.txt` beside the CSV files. It only ever sets locust's
-exit code to 1, never to 0, so request errors fail the run exactly as before. Only a
-run given `--p95-budgets` is judged: the OIDC sign-in load, `make test-load-ui`, and a
+The listener logs one summary line,
+`p95 budgets: <n> budgeted, <n> within, <n> over, <n> without requests; <n> not judged
+(under 21 requests); <n> rows with no budget`,
+which the `make everything-withsummary` summary shows after the load figures. A row that
+fails on its median counts as over. The listener also writes every row with its requests,
+p95, and budget to `load_p95_budgets.txt` beside the CSV files. It only ever sets locust's
+exit code to 1, never to 0, so request errors fail the run exactly as before. Only a run
+given `--p95-budgets` is judged: the OIDC sign-in load, `make test-load-ui`, and a
 hand-run locust are not.
 
 ### How the table is derived
@@ -327,8 +337,8 @@ a row, by its count of the row's requests:
   top and stops at the first request), so it is one request's time, not a percentile.
   From 21 to 40 requests it is the second slowest, which is where eight of the twelve
   budgeted rows sit in most runs, so the 21-request minimum is a floor on what the number
-  means, not a promise that it is a stable percentile. The table names a row's thin runs
-  under `thin_runs`.
+  means, not a promise that it is a stable percentile. The table names the thin runs of a
+  budgeted or waiting row under `thin_runs`.
 - 0: the run did not record the row. Before the row's first recorded run that says
   nothing, since its request was not written yet. After it, see "A row that stops being
   recorded" below.
@@ -354,31 +364,31 @@ row too rarely. A row that sends 21 or more in a run has a count of 0 by chance 
 once in 10^9 runs (e^-21, taking its count as Poisson), so a 0 is a request that was
 renamed, dropped, or never ran.
 
-A row that stays thin. A budget judges nothing in a run in which its row is thin, so a
-budgeted row whose newest five runs are all thin (`THIN_RUNS_LIMIT`) fails the unit test
-on the table, and the refresh prints it as `STAYS THIN`. Only the runs that recorded the
-row count: a run without it neither ends the thin runs in a row nor adds to them. Then a
-person either raises the weight of the row's task or gives the budget up. Stored runs do
-not change, so in both cases the row goes into `BUDGETS_GIVEN_UP` in
+A row that stays thin. In a run in which its row is thin a budget judges no p95, only a
+median, so a budgeted row whose newest five runs are all thin (`THIN_RUNS_LIMIT`) fails
+the unit test on the table, and the refresh prints it as `STAYS THIN`. Only the runs that
+recorded the row count: a run without it neither ends the thin runs in a row nor adds to
+them. Then a person either raises the weight of the row's task or gives the budget up.
+Stored runs do not change, so in both cases the row goes into `BUDGETS_GIVEN_UP` in
 `tests/load/p95_budgets.py` with the reason, unless a run stored since is full, and the
-table is derived again (`--offline` is enough). The table
-then lists the row under `too_few_requests` with that reason. After a weight was raised,
-prefer to store one green nightly first: one full run ends the thin runs in a row, and
-the budget stays. Once the row's newest five
-runs are all full, the unit tests ask for the entry to be removed, and the budget is
-back, from all the row's full runs. A row that never had five thin runs in a row since its
-last five full ones did not stay thin, and an entry that names it fails, so a budget
-cannot be given up for one thin run. They also fail on an entry whose row the locustfile
-does not send, that has fewer than five full runs (it has no budget to give up), that is
-retired too, or that has no reason.
+table is derived again (`--offline` is enough). The table then lists the row under
+`too_few_requests` with that reason. After a weight was raised, prefer to store one green
+nightly first: one full run ends the thin runs in a row, and the budget stays. Once the
+row's newest five runs are all full, the unit tests ask for the entry to be removed, and
+the budget is back, from all the row's full runs. A row that never had five thin runs in a
+row since its last five full ones did not stay thin, and an entry that names it fails, so
+a budget cannot be given up for one thin run. They also fail on an entry whose row the
+locustfile does not send, that has fewer than five full runs (it has no budget to give
+up), that is retired too, or that has no reason.
 
 What the rule does not do:
 
-- A run in which a budgeted row is thin passes that row at any p95, and a run in which
-  every row is thin passes them all; the log and the summary line say how many were not
-  judged. So a budgeted row needs a count well above 21, not just above it: the weights
-  of `list_topologies`, `get_device_detail`, `batch_check`, and `unread_count` carry
-  their rows, and `ReservationEditor`'s list reads carry `GET /api/reservations/`.
+- A run in which a budgeted row is thin passes that row at any p95 while its median is
+  within the budget, and with 1 to 4 requests at any median; the log and the summary line
+  say how many were not judged. So a budgeted row needs a count well above 21, not just
+  above it: the weights of `list_topologies`, `get_device_detail`, `batch_check`, and
+  `unread_count` carry their rows, and `ReservationEditor`'s list reads carry
+  `GET /api/reservations/`.
 - The thin runs in a row are counted in the store, so nothing is said about them before a
   refresh has stored the nightlies. A red nightly is never stored and is not counted.
 - A row that never had five full runs has no budget to give up, so no test fails on its
@@ -393,9 +403,11 @@ What the rule does not do:
 What leaving thin runs out does, on the 54 green nightlies of 2026-12-06 to 2026-12-23
 with a live artifact (the 15 of the store and 39 after them, which the store does not hold
 yet): 17 rows have a budget instead of 5. With each nightly judged by a table derived from
-the ones before it, 6 of 656 judgements fail when thin runs are judged by those budgets,
-and none of 481 when they are not. The table below passes every one of the 39 later
-nightlies; 105 of its 468 judgements there are `p95 not judged`.
+the ones before it, 6 of 656 judgements fail when thin runs are judged on their p95, none
+of 481 when they are not judged at all, and none of 656 when they are judged on their
+median from 5 requests up, where the closest median is 0.48 of its budget. The table below
+passes every one of the 39 later nightlies; 105 of its 468 judgements there are
+`p95 not judged`.
 
 Why 1.5 times the worst green run. A budget must fail on a regression and never on
 noise. The worst green p95 of a row is noise the stack has already been seen to make
@@ -469,7 +481,10 @@ that run's p95: "every run" divides by the smallest p95 of them, "half the runs"
 their median. Each run's p95 is itself recorded to a step, so its real value is
 within half a step of the number (0.5 ms under 100 ms, 5 ms from 100 to 990 ms):
 each delay edge holds to that, and a slowdown edge on a small p95 is rougher (on a
-4 ms p95, half a ms is an eighth of it).
+4 ms p95, half a ms is an eighth of it). The figures leave each run's count of requests as
+it was. A delay also lowers the count, and once it is under 21 the median has to be over the
+threshold instead, which takes a longer delay: up to 38 ms longer by row, and 259 ms longer
+on the login (the threshold minus the smallest median of the 15 runs).
 
 | Row | Budget (ms) | Delay that fails every run | Slowdown that fails every run | Slowdown that fails half |
 |---|---|---|---|---|
@@ -487,14 +502,16 @@ each delay edge holds to that, and a slowdown edge on a small p95 is rougher (on
 | `PUT /api/reservations/[id]/release` | 320 | over 237 ms | over 3.7x | over 2.1x |
 
 So a deliberate 2 s delay on any one of the twelve rows fails every one of its full runs
-(each row's smallest p95 plus 2000 ms is at least 2004 ms, over every budget); on a
-row at the floor a delay of 260 ms does too, and on the login one of 810 ms. A
-slowdown is caught only once it is large: a threefold slowdown of the topology list
-fails 3 of the 15 runs and a fivefold one of the device list 1, and on the login a 50
-percent slowdown fails none (790 x 1.5 is 1185 ms, which locust records as 1200 ms,
-the budget itself, which passes) and a twofold one 4. The other 57 rows run too rarely
-in one minute and are not judged at all (docs/GAPS.md names the busiest of them). A
-longer run would let more rows in; the owner kept the run at one minute.
+(each row's smallest p95 plus 2000 ms is at least 2004 ms, over every budget), and a run
+it leaves with 5 to 20 requests of the row as well (each row's smallest median plus 2000
+ms is at least 2002 ms). A run it leaves with 1 to 4 requests of the row is not judged.
+While the row keeps 21 requests, a delay of 260 ms does too on a row at the floor, and one
+of 810 ms on the login. A slowdown is caught only once it is large: a threefold slowdown
+of the topology list fails 3 of the 15 runs and a fivefold one of the device list 1, and
+on the login a 50 percent slowdown fails none (790 x 1.5 is 1185 ms, which locust records
+as 1200 ms, the budget itself, which passes) and a twofold one 4. The other 57 rows run
+too rarely in one minute and are not judged at all (docs/GAPS.md names the busiest of
+them). A longer run would let more rows in; the owner kept the run at one minute.
 
 One table serves the nightly and the gate. The gate runs on a faster host: in the nine
 `make everything` runs of 2026-11-29 to 2026-12-05 on the 32-core build host the
@@ -514,8 +531,30 @@ table:
 uv run python tests/load/p95_budgets.py
 ```
 
-It only reads GitHub, and names the repository, `vendrabuck/HERD` (`REPOSITORY` in
-the script), in every call rather than trusting `gh`'s default:
+The steps, in this order (the paragraphs below say more about each):
+
+1. If `tests/load/locustfile.py` came to send a request more often, or to send a new one,
+   and no green nightly on main has run it since, start one and wait until it is green:
+   `gh workflow run nightly.yml --repo vendrabuck/HERD --ref main`. The refresh then stores
+   it with the others. Without it a row that is busy by now is still thin in its newest
+   five runs, and its budget would be given up for nothing; one full run ends the thin
+   runs in a row, and the budget stays. The first refresh after 2026-12-23 needs this step:
+   no nightly up to that day ran `ReservationEditor` (issue #2230), which carries
+   `GET /api/reservations/`.
+2. Run the command above, and read the lines it prints.
+3. Run `uv run pytest tests/unit/test_load_p95_budgets.py`, and settle what it names in
+   `tests/load/p95_budgets.py`: a row whose request was removed on purpose goes into
+   `RETIRED_ROWS` (one whose request was renamed by mistake gets its name back in the
+   locustfile), and an entry of `NOT_IN_THE_DATA` that the data now hold is removed.
+4. For each row the refresh printed as `STAYS THIN`, raise the weight of its task or give
+   its budget up, and name it in `BUDGETS_GIVEN_UP` with the reason ("How the table is
+   derived" above).
+5. Derive the table again from the store, `uv run python tests/load/p95_budgets.py
+   --offline`, and run the unit file again: it passes.
+6. Commit the store, the table, and `tests/load/p95_budgets.py` together.
+
+The command only reads GitHub, and names the repository, `vendrabuck/HERD` (`REPOSITORY`
+in the script), in every call rather than trusting `gh`'s default:
 
 ```bash
 gh run list --repo vendrabuck/HERD --workflow nightly.yml --branch main --status success \
@@ -626,8 +665,9 @@ To add a new scenario:
    the same in every run; `tests/unit/test_load_p95_budgets.py` fails on one that has
    none. A new row runs unbudgeted (`p95 no budget`) until a refresh has stored five green
    nightlies that recorded it, each with at least 21 requests, so give a row that is
-   to be judged a count well above that in every run: a run with fewer does not judge it. Until the first refresh it needs an entry in `NOT_IN_THE_DATA` in `tests/load/p95_budgets.py`
-   ("Refreshing the data" above).
+   to be judged a count well above that in every run: a run with fewer does not judge its
+   p95. Until the first refresh it needs an entry in `NOT_IN_THE_DATA` in
+   `tests/load/p95_budgets.py` ("Refreshing the data" above).
 
 Run a short smoke of your class before committing, naming it on the command line:
 

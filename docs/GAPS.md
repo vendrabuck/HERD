@@ -201,17 +201,19 @@ five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
 Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
 twelve rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
-budgets", which has the numbers for each row from the 15 green nightlies the table
-came from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never
-under 250 ms, rounded up to the step to which locust records a time of that size. The
-nine rows at the 250 ms floor are judged only against it: an added delay fails every
-one of those runs only once it is over 226 to 251 ms, by row (a 2 s delay always does),
-and a slowdown only once it is large (a threefold slowdown of the topology list failed
-3 of the 15 runs); the login, at 1200 ms, needs an added delay over 800 ms to fail
-every run, or a slowdown over 2.2 times to fail half. Since issue #2304 a budgeted row
-with 1 to 20 requests in a run is not judged in that run, only reported: four of the
-twelve rows (the templates list, the reservations calendar, the single ACL check, and the
-release) were that thin in 1 to 5 of the 15 runs, and a slow answer there passes.
+budgets", which has the numbers for each row from the 15 green nightlies the table came
+from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never under 250
+ms, rounded up to the step to which locust records a time of that size. The nine rows at
+the 250 ms floor are judged only against it: an added delay fails every one of those runs
+only once it is over 226 to 251 ms, by row (a 2 s delay does, as long as it leaves the row
+at least 5 requests in the run), and a slowdown only once it is large (a threefold
+slowdown of the topology list failed 3 of the 15 runs); the login, at 1200 ms, needs an
+added delay over 800 ms to fail every run, or a slowdown over 2.2 times to fail half.
+Since issue #2304 a budgeted row with 1 to 20 requests in a run fails only when it has at
+least 5 and their median is over the budget, and is otherwise reported and not judged in
+that run: four of the twelve rows (the templates list, the reservations calendar, the
+single ACL check, and the release) were that thin in 1 to 5 of the 15 runs, and a few slow
+answers there pass.
 Busy rows with no budget, judged by nothing but request errors:
 
 - `DELETE /api/cabling/connections/[id]` (11 to 25 requests a run, 21 or more in 3 of the

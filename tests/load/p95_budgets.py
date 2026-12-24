@@ -23,7 +23,9 @@ table from every run in the store. A run whose artifact is gone (runs before #13
 have none, and GitHub deletes it after 30 days) is skipped and named; a run already
 in the store stays there and counts for good, also after its artifact expires.
 `--offline` derives from the store alone. The unit tests derive the table again from
-the store and compare it with the checked-in one.
+the store and compare it with the checked-in one. docs/LOAD_TESTING.md, "Refreshing the
+data", has the steps of a refresh in order; the first is one green nightly on main of
+today's locustfile, so that a row whose weight was raised is not taken for a thin one.
 
 Green: a run counts only when `gh` reports it as a run of the `Nightly` workflow on
 the `main` branch whose conclusion is `success`, whether the schedule or a dispatch
@@ -46,7 +48,8 @@ count of the row's requests:
   #2304). Locust's p95 of n <= 20 requests is the slowest request, so the p95 of a thin
   run is one request's time, not a percentile; from 21 to 40 requests it is the second
   slowest, so the minimum is a floor on what the number means, not a promise that it is
-  a stable percentile. The table names a row's thin runs under `thin_runs`;
+  a stable percentile. The table names the thin runs of a budgeted or waiting row under
+  `thin_runs`;
 - 0: the run did not record the row. Before the row's first recorded run that says
   nothing (its request was not written yet; the owner's decision of 2026-12-23, issue
   #2230). After it, the run gives no p95 and takes nothing away either: a budgeted row
@@ -68,16 +71,17 @@ sends 21 or more in a run sends none by chance about once in 10 ** 9 runs (exp(-
 taking its count as Poisson), so a 0 is a request that was renamed, dropped, or never
 ran.
 
-A row that stays thin. Its budget judges nothing while the runs are thin, so a budgeted
-row whose newest THIN_RUNS_LIMIT runs are all thin fails the unit test on the table
-(`rows_that_stay_thin`), and the refresh prints it. Only the runs that recorded the row
-are counted, so a run without it neither ends the row of thin runs nor adds to it. Two
-ways out: raise the weight of its task, or give the budget up. Stored runs do not
-change, so either way the row goes into BUDGETS_GIVEN_UP with the reason, unless a run
-stored since is full, and the table is derived again. An entry there holds only for a row
-that stayed thin (`stayed_thin`): one that never had THIN_RUNS_LIMIT thin runs in a row,
-or has had that many full ones in a row since, fails the unit tests. The entry then goes
-and the budget is back, from all the row's full runs.
+A row that stays thin. Its budget judges no p95 while the runs are thin, only a median
+(`evaluate`), so a budgeted row whose newest THIN_RUNS_LIMIT runs are all thin fails the
+unit test on the table (`rows_that_stay_thin`), and the refresh prints it. Only the runs
+that recorded the row are counted, so a run without it neither ends the row of thin runs
+nor adds to it. Two ways out: raise the weight of its task, or give the budget up.
+Stored runs do not change, so either way the row goes into BUDGETS_GIVEN_UP with the
+reason, unless a run stored since is full, and the table is derived again. An entry
+there holds only for a row that stayed thin (`stayed_thin`): one that never had
+THIN_RUNS_LIMIT thin runs in a row, or has had that many full ones in a row since, fails
+the unit tests. The entry then goes and the budget is back, from all the row's full
+runs.
 
 A row whose request was removed. A stored run counts for good, so its rows stay in the
 data, and the unit tests fail on a row of the table the locustfile does not send, since
@@ -89,8 +93,9 @@ entry to be removed, and the row is judged from its old runs as before.
 
 What the rule does not do:
 
-- a run in which a budgeted row is thin passes that row at any p95, with a line that
-  says so; a run in which every row is thin passes them all;
+- a run in which a budgeted row is thin passes that row at any p95 while its median is
+  within the budget, with a line that says so, and with fewer than MEDIAN_REQUESTS
+  requests at any median;
 - the thin runs in a row are counted in the store, so nothing is said about them before
   a refresh stores the nightlies, and a red nightly, which is never stored, is not
   counted;
@@ -143,8 +148,15 @@ How a run is judged (`evaluate`), from the stats locust keeps for the whole run:
 
 - a budgeted row with MIN_REQUESTS or more requests whose p95 is above its budget fails
   the run, named with its p95 and its budget; a p95 equal to the budget passes;
-- a budgeted row with 1 to MIN_REQUESTS - 1 requests is not judged: it passes at any
-  p95, is reported on its own line, and is counted apart from the rows within budget;
+- a budgeted row with MEDIAN_REQUESTS to MIN_REQUESTS - 1 requests whose median is above
+  its budget fails the run, named with its median and its budget; a median equal to the
+  budget passes. Locust's median of an even count is the slower of the two in the middle,
+  so the row fails once at least half of its requests are over: 3 of 5, 10 of 20. A locust
+  user waits for each answer, so a slow request is sent less often: 3 seconds added to the
+  unread count took it from 34 requests to 19, and without this rule that run passed.
+  MEDIAN_REQUESTS is 5 so that one or two slow requests never fail a row;
+- any other budgeted row with 1 to MIN_REQUESTS - 1 requests is not judged: it passes at
+  any p95, is reported on its own line, and is counted apart from the rows within budget;
 - a budgeted row that recorded no requests fails the run, so a renamed or dropped
   task cannot pass unnoticed;
 - a row that is not in the table at all (a new task, a renamed request), or that waits
@@ -175,9 +187,11 @@ from pathlib import Path
 MARGIN = 1.5
 FLOOR_MS = 250
 MIN_REQUESTS = 21
+MEDIAN_REQUESTS = 5
 MIN_RUNS = 5
 THIN_RUNS_LIMIT = 5
 PERCENT = 0.95
+MEDIAN = 0.5
 
 # Locust's recording steps (module docstring), as powers of ten: (below this many ms,
 # round to 10 ** this many ms), and the power for everything above the last bound.
@@ -274,15 +288,19 @@ _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 _SHUTDOWN = re.compile(r"Shutting down \(exit code (\d+)\)")
 _PERCENTILE_HEADER = "Response time percentiles (approximated)"
 _PERCENTILE_COLUMNS = 11  # 50% to 100%, as locust prints them
+_MEDIAN_COLUMN = 0
 _P95_COLUMN = 5
 
 
 @dataclass(frozen=True)
 class Row:
-    """One locust stats row: its request count and its p95 in milliseconds."""
+    """One locust stats row: its request count, its p95 in milliseconds, and its median.
+    The median is None only for a stats CSV without a `50%` value; `evaluate` then has no
+    median to judge a thin row on, which a live run (`observed`) never lacks."""
 
     requests: int
     p95_ms: int
+    median_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -413,7 +431,9 @@ def parse_log(text: str) -> dict[str, Row]:
             raise ValueError(f"unreadable percentile row: {line!r}")
         name = " ".join(words[1 : -len(numbers)])
         rows[f"{words[0]} {name}"] = Row(
-            requests=int(numbers[-1]), p95_ms=int(numbers[_P95_COLUMN])
+            requests=int(numbers[-1]),
+            p95_ms=int(numbers[_P95_COLUMN]),
+            median_ms=int(numbers[_MEDIAN_COLUMN]),
         )
         end += 1
     if not rows:
@@ -434,7 +454,10 @@ def parse_stats_csv(text: str) -> dict[str, Row]:
             continue
         requests = int(record["Request Count"])
         if requests:
-            rows[f"{record['Type']} {record['Name']}"] = Row(requests, int(record["95%"]))
+            median = record.get("50%")
+            rows[f"{record['Type']} {record['Name']}"] = Row(
+                requests, int(record["95%"]), int(median) if median else None
+            )
     if not rows:
         raise ValueError("the stats CSV holds no request row")
     return rows
@@ -442,12 +465,14 @@ def parse_stats_csv(text: str) -> dict[str, Row]:
 
 def observed(entries: Mapping[object, object]) -> dict[str, Row]:
     """The rows of a live locust `RequestStats.entries`, keyed `METHOD name`, with the
-    same p95 locust prints (`get_response_time_percentile(0.95)`)."""
+    same p95 and median locust prints (`get_response_time_percentile`)."""
     rows = {}
     for entry in entries.values():
         if entry.num_requests:
             rows[f"{entry.method} {entry.name}"] = Row(
-                entry.num_requests, int(entry.get_response_time_percentile(PERCENT))
+                entry.num_requests,
+                int(entry.get_response_time_percentile(PERCENT)),
+                int(entry.get_response_time_percentile(MEDIAN)),
             )
     return rows
 
@@ -590,7 +615,8 @@ def derive(
             f"runs recorded with at least {MIN_REQUESTS} requests each; a run with fewer "
             "(thin_runs) or none (missed_runs) gives the row no p95 and takes no budget "
             "away; a run fails when a budgeted row recorded no requests, or recorded at "
-            f"least {MIN_REQUESTS} and its p95 is over its budget; a budgeted row with 1 to "
+            f"least {MIN_REQUESTS} and its p95 is over its budget, or {MEDIAN_REQUESTS} to "
+            f"{MIN_REQUESTS - 1} and its median is; any other budgeted row with 1 to "
             f"{MIN_REQUESTS - 1} requests in the run is not judged; a row under "
             "waiting_for_runs or too_few_requests or not in the table at all passes"
         ),
@@ -654,7 +680,8 @@ def load_table(path: Path) -> dict:
 class Verdict:
     within: list[tuple[str, Row, int]] = field(default_factory=list)
     over: list[tuple[str, Row, int]] = field(default_factory=list)
-    # A budgeted row with 1 to MIN_REQUESTS - 1 requests in the run.
+    # A budgeted row with 1 to MIN_REQUESTS - 1 requests in the run, unless its median is
+    # over the budget, which puts it in `over`.
     not_judged: list[tuple[str, Row, int]] = field(default_factory=list)
     no_requests: list[tuple[str, int]] = field(default_factory=list)
     # Each with why it has none, for its note line.
@@ -669,6 +696,9 @@ class Verdict:
         lines = [
             f"p95 over budget: {key}: p95 {row.p95_ms} ms, budget {budget} ms "
             f"({row.requests} requests)"
+            if row.requests >= MIN_REQUESTS
+            else f"median over budget: {key}: median {row.median_ms} ms, budget {budget} ms "
+            f"({row.requests} requests, {MIN_REQUESTS} needed for a p95)"
             for key, row, budget in self.over
         ]
         lines += [
@@ -736,7 +766,8 @@ def evaluate(table: Mapping, rows: Mapping[str, Row]) -> Verdict:
         if row is None or row.requests == 0:
             verdict.no_requests.append((key, budget))
         elif row.requests < MIN_REQUESTS:
-            verdict.not_judged.append((key, row, budget))
+            slow = row.requests >= MEDIAN_REQUESTS and (row.median_ms or 0) > budget
+            (verdict.over if slow else verdict.not_judged).append((key, row, budget))
         elif row.p95_ms > budget:
             verdict.over.append((key, row, budget))
         else:
