@@ -124,11 +124,10 @@ async def test_two_at_once_have_schemas_of_their_own():
 
 async def test_a_killed_process_leaves_its_rows_where_only_its_schema_holds_them():
     child = (
-        "import asyncio, sys\n"
+        "import asyncio\n"
         "from tests import test_scratch_schema_live_pg as suite\n"
         "async def main():\n"
-        "    async with suite.scratch_schema(sys.argv[1], suite.METADATA, 'killed') as mine:\n"
-        "        suite.PG_DSN = sys.argv[1]\n"
+        "    async with suite.scratch_schema(suite.PG_DSN, suite.METADATA, 'killed') as mine:\n"
         "        await suite._run(mine, suite._row(7))\n"
         "        print(mine, flush=True)\n"
         "        await asyncio.Event().wait()\n"
@@ -139,7 +138,6 @@ async def test_a_killed_process_leaves_its_rows_where_only_its_schema_holds_them
             sys.executable,
             "-c",
             child,
-            PG_DSN,
             cwd=Path(__file__).resolve().parents[1],
             stdout=asyncio.subprocess.PIPE,
         )

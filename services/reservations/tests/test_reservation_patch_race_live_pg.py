@@ -24,6 +24,11 @@ Asserted in every case: the row ends CANCELLED, exactly one `reservation.cancell
 is staged, a `reservation.updated` exists only when the PATCH returned, and the
 added device is never left with RESERVED as its last write.
 
+An edit of the device set also re-reads the row's status under its row lock before that
+compare-and-swap, and either check alone closes this race: these tests stay green when one
+of the two is removed and fail when both are. The compare-and-swap alone is pinned by
+test_reservation_patch_hold.py (test_patch_route_answers_409_when_the_status_guard_loses).
+
 Env contract and scoping are identical to test_reservation_status_cas_live_pg.py: every
 test runs in a scratch schema of its own that already holds strangers' reservations
 (issues #2245 and #819), owns a random user and random device ids, and compares every

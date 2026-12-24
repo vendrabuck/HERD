@@ -32,15 +32,18 @@ schemas are the ones `infra/postgres/init.sql` creates and the `db_schema` defau
 `services/*/app/config.py`.
 
 Limits. The heading and the reason are a person's statement: the scan does not read
-whether a suite commits, because the commit is often made by the product code it calls,
-so a suite that only rolls back is listed too. Not seen: a schema's name put together at
-run time or read from a setting or another package; an engine built in a module outside
-the suite's `tests` package or by a call under another name (`from asyncpg import
-connect`); a `search_path` whose value is a variable holding a service's schema that no
-string here names; a suite that calls `scratch_schema` and does not use it. Read
-conservatively (refused though it may be sound): a string that is exactly a service
-schema's name for another reason (a service's name in a log field), `connect_args`
-passed as a variable, and a suite that builds its scratch schema or database itself.
+whether a suite commits, because the commit is often made by the product code it calls, so
+a suite that only rolls back is listed too. Not seen: a schema's name put together at run
+time or read from a setting or another package; an engine built in a module outside the
+suite's `tests` package or by a call under another name (`from asyncpg import connect`); a
+fixture of a `conftest.py`, which no suite imports, and a module in a folder under
+`tests`; `SET SCHEMA '<name>'`; a qualified table that does not stand right after one of
+the words of rule 2 (the second of a list, the one after a trigger's `ON`); a
+`search_path` whose value is a variable holding a service's schema that no string here
+names; a suite that calls `scratch_schema` and does not use it. Read conservatively
+(refused though it may be sound): a string that is exactly a service schema's name for
+another reason (a service's name in a log field), `connect_args` passed as a variable, and
+a suite that builds its scratch schema or database itself.
 
 The detector tests below feed these spellings to the same scan the real-tree test uses,
 in both directions.
@@ -153,10 +156,6 @@ LISTED: dict[str, dict[str, str]] = {
         "services/user-profile/tests/test_preferences_concurrent_live_pg.py": (
             "one preferences row of a random user; no loop selects it"
         ),
-        _RESERVATIONS + "test_activity_ledger_live_pg.py": (
-            "migration 0024 on the used tables is rolled back; the rest commits COMPLETED "
-            "reservations with no classification asked for"
-        ),
     },
     SELECTED: {
         "services/auth/tests/test_federated_identity_live_pg.py": (
@@ -196,6 +195,10 @@ LISTED: dict[str, dict[str, str]] = {
         _EXECUTION + "test_wiring_retry_claim_race_live_pg.py": (
             "for a moment FAILED rows under the retry cap, which the retry tick selects, and "
             "rows of frozen reservations, which its warning counts"
+        ),
+        _RESERVATIONS + "test_activity_ledger_live_pg.py": (
+            "an ACTIVE reservation that ends in two hours: when the run is killed, the expiry "
+            "reminder and the auto-complete step select it once it comes due"
         ),
     },
 }
