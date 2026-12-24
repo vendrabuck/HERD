@@ -447,6 +447,7 @@ ASK = "call_service(url, 'GET', '/', timeout=10.0, auth=auth)"
             "for _ in ids:\n    await _fetch_visible_device_ids_strict(u, t)",
         ),
         ("_fetch_visible_device_ids", "await retry_with_backoff(more)"),
+        ("create_reservation", "await retry_with_backoff(more)"),
         ("_create_reservation_fork_best_effort", "await _one_try()"),
         ("_report_overlaps", "await read_exclusive(ids)"),
     ],
