@@ -40,6 +40,7 @@ from tests.test_commit import (
     RESERVATIONS_URL,
     TOPOLOGY_ID,
     _commit_body,
+    _mock_devices_found,
     _mock_valid_validate,
     _user_token,
 )
@@ -365,6 +366,7 @@ async def test_commit_answers_each_devices_known_outcome_within_the_deadline(mon
     )
     started = time.monotonic()
     with respx.mock(assert_all_called=False) as mock:
+        _mock_devices_found(mock)
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
