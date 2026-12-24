@@ -3,7 +3,7 @@
 The scheduler polls `device_config_apply_jobs` every
 `settings.apply_scheduler_interval_seconds` for rows where
 `status='pending' AND scheduled_for <= now()`. Each due job is claimed by
-flipping its status to `running`, then resolved in one of four ways:
+flipping its status to `running`, then resolved in one of these ways:
 
 - `success` if the execution service returns 2xx with a SUCCESS run.
 - `skipped` if the job had a `reservation_id` and the reservations service
@@ -12,12 +12,18 @@ flipping its status to `running`, then resolved in one of four ways:
   check schedule_apply_job required (explicit `manage` ACL, or reservation-owner
   of an active reservation containing the device), re-evaluated at fire time with
   no user JWT via herd_common.acl's internal-token variants.
-- `failed` for any other outcome (HTTP error, non-2xx, malformed payload).
+- `failed` for any other known outcome (never sent, refused, malformed payload).
 - back to `pending`, to be tried at a later tick, when one of the two checks above
   could not be answered (issue #2254): a service that decides it was unreachable or
   gave no usable answer. This claim sent nothing. A job still without an answer at a
   try `settings.apply_job_check_retry_seconds` or more after the first such try ends
   `skipped`, with a reason that says the check could not be made.
+- back to `pending` as well, for as long as it takes, when execution answered that it did
+  not start the run (issues #2296, #2301): the device was busy with another configure, or
+  the send came too late.
+
+A job whose run may still be going, or may have ended unheard, stays `running` (issue
+#2296). Each tick asks execution how such runs ended (`_settle_sent_jobs`).
 
 The applies of one device are claimed in the order they were due (`_in_turn`): a job
 waits while one due before it is not finished. A dry run changes no device and has no
@@ -34,13 +40,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 import httpx
 from herd_common.acl import (
     AuthorityNotKnown,
     user_has_manage_or_owns_active_reservation_internal,
 )
+from herd_common.configure_runs import configure_run_bound_seconds
 from herd_common.device_config import connection_type_supports_configure
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy import and_, case, exists, func, or_, select, tuple_, update
@@ -52,9 +61,14 @@ from app.models.device import Device
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
 from app.services.apply_outcome import (
+    CLOCK_ALLOWANCE_SECONDS,
+    NOT_SENT_ERRORS,
+    OUTCOME_NOT_KNOWN_ERROR,
     STORED_CONFIG_TOO_DEEP_DETAIL,
+    execute_timeout,
     judge_success_answer,
     move_current_config_pointer,
+    not_started,
     refusal_error,
     stored_config_too_deep,
     unreachable_error,
@@ -248,13 +262,89 @@ async def _creator_still_authorized(job: DeviceConfigApplyJob) -> bool:
     )
 
 
+# What a send is, beside a job's `success` and `failed`: the run may still be going, or
+# may have ended unheard; or execution did not start it.
+_STILL_OUT = "still out"
+_NOT_STARTED = "not started"
+
+
+class _Sent(NamedTuple):
+    status: str
+    run_id: uuid.UUID | None
+    error: str | None
+    started_at: datetime | None = None
+
+
+class _RunNotKnown(Exception):
+    """Execution gave no usable answer about a run."""
+
+
+class _ExecutionNotReached(_RunNotKnown):
+    """Execution gave no answer at all, so asking about another run is of no use now."""
+
+
+# A claim may start its run this long and no longer. Execution refuses a later send
+# (CFG-EXEC-23), so once a claim is stale nothing it sent can still start, however long
+# its scheduler was paused (issue #2301).
+START_WITHIN_SECONDS = 60
+
+
+def stale_running_after() -> int:
+    """The age, in seconds, past which a claim is stale: its run, if one was started, has
+    ended or never will (CFG-STATE-5)."""
+    return (
+        START_WITHIN_SECONDS
+        + configure_run_bound_seconds(settings.execution_timeout_seconds)
+        + CLOCK_ALLOWANCE_SECONDS
+    )
+
+
+def _run_id(job_id: uuid.UUID, claimed_at: datetime) -> uuid.UUID:
+    """The id of the one run this claim of the job may start, chosen here so that the run
+    can be asked for when its answer is lost."""
+    return uuid.uuid5(job_id, _as_utc(claimed_at).astimezone(timezone.utc).isoformat())
+
+
+async def _read_run(client: httpx.AsyncClient, run_id: uuid.UUID) -> _Sent | None:
+    """How a run ended, `_STILL_OUT` while it has not, or None when execution has no such
+    run. Raises `_RunNotKnown` when execution did not say."""
+    url = f"{settings.execution_service_url.rstrip('/')}/runs/{run_id}/internal"
+    headers = {"X-Internal-Token": settings.internal_api_token}
+    try:
+        resp = await client.get(url, headers=headers, timeout=5.0)
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise _RunNotKnown(f"status {resp.status_code}")
+        status = read_json_body(resp, expect=dict).get("status")
+        if not isinstance(status, str):
+            raise _RunNotKnown(WRONG_FIELD)
+    except httpx.HTTPError as exc:
+        raise _ExecutionNotReached(type(exc).__name__) from None
+    except UpstreamBodyUnusable as exc:
+        raise _RunNotKnown(exc.reason) from None
+    if status in ("PENDING", "RUNNING"):
+        return _Sent(_STILL_OUT, run_id, None)
+    return _judged(resp)
+
+
+def _judged(resp) -> _Sent:
+    # One success rule for both apply paths (issue #1094, apply_outcome): a 2xx
+    # is a success only with a JSON object whose run status is SUCCESS; a missing
+    # status is never a success (issue #720).
+    outcome = judge_success_answer(resp)
+    return _Sent(outcome.job_status, outcome.run_id, outcome.error, outcome.started_at)
+
+
 async def _post_internal_execute(
     client: httpx.AsyncClient,
     job: DeviceConfigApplyJob,
     config: dict,
-) -> tuple[str, uuid.UUID | None, str | None]:
-    """POST to /execute/internal. Returns (status, run_id, error)."""
+) -> _Sent:
+    """POST to /execute/internal and say what came of it."""
     url = f"{settings.execution_service_url.rstrip('/')}/execute/internal"
+    claimed_at = _as_utc(job.claimed_at or _utc_now())
+    run_id = _run_id(job.id, claimed_at)
     headers = {"X-Internal-Token": settings.internal_api_token}
     body = {
         "device_id": str(job.device_id),
@@ -269,29 +359,38 @@ async def _post_internal_execute(
         # The version the configuration came from: execution stores the run's
         # arguments masked and reads them back from this version on a retry.
         "config_version_id": str(job.version_id),
+        "run_id": str(run_id),
+        "start_by": (claimed_at + timedelta(seconds=START_WITHIN_SECONDS)).isoformat(),
     }
     try:
-        resp = await client.post(url, json=body, headers=headers, timeout=30.0)
+        resp = await client.post(url, json=body, headers=headers, timeout=execute_timeout())
+    except NOT_SENT_ERRORS as exc:
+        return _Sent("failed", None, unreachable_error(exc))
     except httpx.HTTPError as exc:
-        return "failed", None, unreachable_error(exc)
+        unreachable_error(exc)
+        return _Sent(_STILL_OUT, run_id, None)
+    if not_started(resp):
+        return _Sent(_NOT_STARTED, None, refusal_error(resp))
+    if resp.status_code >= 500:
+        # An answer of execution's own failure says nothing about the run: ask for it.
+        try:
+            run = await _read_run(client, run_id)
+        except _RunNotKnown:
+            return _Sent(_STILL_OUT, run_id, None)
+        if run is not None:
+            return run
     if resp.status_code >= 400:
         # The job row's error is HERD-authored text only (issue #1093), the
         # same text the immediate apply returns.
-        return "failed", None, refusal_error(resp)
-    # One success rule for both apply paths (issue #1094, apply_outcome): a 2xx
-    # is a success only with a JSON object whose run status is SUCCESS; a missing
-    # status is never a success (issue #720).
-    outcome = judge_success_answer(resp)
-    return outcome.job_status, outcome.run_id, outcome.error
-
-
-STALE_RUNNING_AFTER_SECONDS = 300
+        return _Sent("failed", None, refusal_error(resp))
+    return _judged(resp)
 
 
 async def _resweep_stale_running(
     db: AsyncSession,
     now: datetime,
-    stale_after_seconds: int = STALE_RUNNING_AFTER_SECONDS,
+    stale_after_seconds: int | None = None,
+    keep: Collection[uuid.UUID] = (),
 ) -> int:
     """Re-queue jobs left in `running` past the stale threshold.
 
@@ -301,14 +400,17 @@ async def _resweep_stale_running(
     from `scheduled_for`: a job claimed late (after a scheduler outage, behind a
     backlog, or created with a time already in the past) is legitimately being
     fired long after its scheduled time, and re-queuing it would let a second
-    scheduler fire it again. A healthy fire takes at most the reservation, auth,
-    ACL, and execute timeouts (under a minute) from its claim, so a job still
-    running five minutes after its claim has crashed. A row claimed before
+    scheduler fire it again. Past the threshold (`stale_running_after`) the run of the
+    claim has ended or never started (issue #2301), and `keep` names the jobs whose run
+    execution knows or could not be asked about (`_settle_sent_jobs`): those stay. So a
+    job re-queued here was never run. A row claimed before
     `claimed_at` existed has it null and falls back to `scheduled_for`, the old
     rule. The re-queue clears `claimed_at` so the next claim restarts the clock.
 
     Returns the row count that was re-queued (useful for tests + logs).
     """
+    if stale_after_seconds is None:
+        stale_after_seconds = stale_running_after()
     threshold = now - timedelta(seconds=stale_after_seconds)
     result = await db.execute(
         update(DeviceConfigApplyJob)
@@ -317,6 +419,7 @@ async def _resweep_stale_running(
             DeviceConfigApplyJob.fired_at.is_(None),
             func.coalesce(DeviceConfigApplyJob.claimed_at, DeviceConfigApplyJob.scheduled_for)
             < threshold,
+            DeviceConfigApplyJob.id.not_in(keep),
         )
         .values(status="pending", claimed_at=None)
         .execution_options(synchronize_session=False)
@@ -496,6 +599,41 @@ async def _put_back(
     )
 
 
+async def _requeue_not_started(
+    db: AsyncSession, job_id: uuid.UUID, claimed_at: datetime, why: str | None
+) -> None:
+    """Return a job execution did not start to the queue, if this claim still holds it."""
+    await db.execute(
+        update(DeviceConfigApplyJob)
+        .where(*_held_by_this_claim(job_id, claimed_at))
+        .values(status="pending", claimed_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    logger.warning("apply job %s was not started and is tried again (%s)", job_id, why)
+
+
+async def _record_outcome(
+    db: AsyncSession, job: DeviceConfigApplyJob, claimed_at: datetime, sent: _Sent
+) -> None:
+    """Store how the run of this claim ended, with the records that go with it."""
+    if not await _finish(db, job.id, claimed_at, sent.status, sent.error, sent.run_id):
+        # Another scheduler claimed the job after the stale sweep re-queued it:
+        # its outcome, and the records that go with it, are left to that claim.
+        await db.commit()
+        return
+    if sent.status == "success":
+        version = await db.get(DeviceConfigVersion, job.version_id)
+        if version is not None and sent.run_id is not None:
+            version.last_apply_run_id = sent.run_id
+        # The device now has this version applied (issue #1094), the same record
+        # an immediate apply writes. A dry run pushed nothing, so it leaves the
+        # pointer where it was.
+        if not job.dry_run:
+            await move_current_config_pointer(db, job.device_id, job.version_id, sent.started_at)
+    await db.commit()
+
+
 async def fire_job(
     db: AsyncSession,
     job: DeviceConfigApplyJob,
@@ -504,7 +642,9 @@ async def fire_job(
     claimed_at: datetime | None = None,
 ) -> None:
     """Drive a single due job through to terminal state, or put it back in the queue
-    when one of its two checks could not be answered (`_put_back`, issue #2254).
+    when one of its two checks could not be answered (`_put_back`, issue #2254) or
+    execution did not start its run. A job whose run may still be going stays `running`
+    (issue #2296).
 
     The claim step is a conditional UPDATE: only flip to `running` if the row
     is still `pending` and its turn has come (`_in_turn`). If another replica raced
@@ -605,30 +745,97 @@ async def fire_job(
             await db.commit()
             return
 
-    new_status, run_id, error = await _post_internal_execute(client, job, version.config)
-    if not await _finish(db, job_id, claimed_at, new_status, error, run_id):
-        # Another scheduler claimed the job after the stale sweep re-queued it:
-        # its outcome, and the records that go with it, are left to that claim.
-        await db.commit()
-        return
-    if new_status == "success":
-        if run_id is not None:
-            version.last_apply_run_id = run_id
-        # The device now has this version applied (issue #1094), the same record
-        # an immediate apply writes. A dry run pushed nothing, so it leaves the
-        # pointer where it was.
-        if not job.dry_run:
-            await move_current_config_pointer(db, job.device_id, version.id)
+    # A claim that no longer holds its job sends nothing (issue #2301): the sweep took it
+    # back while this scheduler was paused, and the job may be cancelled or sent since.
+    held = await db.scalar(
+        select(DeviceConfigApplyJob.id).where(*_held_by_this_claim(job_id, claimed_at))
+    )
+    # The reads are done: hold no pooled connection while execution works.
     await db.commit()
+    if held is None:
+        logger.warning("apply job %s is no longer held by this claim; not sent", job_id)
+        return
+    sent = _Sent(*await _post_internal_execute(client, job, version.config))
+    if sent.status == _STILL_OUT:
+        logger.warning("apply job %s: its run may still be going; asked for at each tick", job_id)
+        return
+    try:
+        if sent.status == _NOT_STARTED:
+            await _requeue_not_started(db, job_id, claimed_at, sent.error)
+        else:
+            await _record_outcome(db, job, claimed_at, sent)
+    except Exception:
+        # Not a crash to record as `failed`: execution knows how the run ended, or that it
+        # has none, and the next ticks ask it.
+        logger.exception("answer to apply job %s not stored; it is asked for again", job_id)
+
+
+async def _settle_sent_jobs(
+    session_factory: async_sessionmaker[AsyncSession], now: datetime
+) -> list[uuid.UUID]:
+    """Ask execution how the run of each `running` job ended, and store it (issue #2296,
+    CFG-STATE-10). Returns the jobs the stale sweep must leave as they are.
+
+    A job of another scheduler that is still firing it is asked about too: the outcome is
+    the same one, and only one of the two writes stores it. A run execution has not
+    finished when its claim is stale never will be (its process died): the job ends
+    `failed` with a reason that says the outcome is not known, and is not sent again. A
+    job with no run is left to the sweep. When execution does not answer, every job left
+    stays `running`, and holds back the later applies of its device (`_in_turn`).
+    """
+    async with session_factory() as db:
+        rows = await db.execute(
+            select(DeviceConfigApplyJob.id, DeviceConfigApplyJob.claimed_at).where(
+                DeviceConfigApplyJob.status == "running",
+                DeviceConfigApplyJob.fired_at.is_(None),
+                DeviceConfigApplyJob.claimed_at.is_not(None),
+            )
+        )
+        running = [(job_id, _as_utc(claimed_at)) for job_id, claimed_at in rows]
+    keep = [job_id for job_id, _ in running]
+    if not running:
+        return keep
+    async with httpx.AsyncClient() as client:
+        for job_id, claimed_at in running:
+            try:
+                run = await _read_run(client, _run_id(job_id, claimed_at))
+            except _RunNotKnown as exc:
+                logger.warning("apply scheduler: execution did not say how a run ended (%s)", exc)
+                if isinstance(exc, _ExecutionNotReached):
+                    break
+                continue
+            if run is None:
+                keep.remove(job_id)
+                continue
+            stale = now - claimed_at > timedelta(seconds=stale_running_after())
+            if run.status == _STILL_OUT:
+                if not stale:
+                    continue
+                error = OUTCOME_NOT_KNOWN_ERROR.format(why="execution never finished the run")
+                run = _Sent("failed", run.run_id, error)
+            try:
+                async with session_factory() as db:
+                    job = await db.get(DeviceConfigApplyJob, job_id)
+                    if job is not None:
+                        await _record_outcome(db, job, claimed_at, run)
+            except Exception:
+                logger.exception("outcome of apply job %s not stored", job_id)
+                if stale:
+                    error = OUTCOME_NOT_KNOWN_ERROR.format(why="its outcome could not be stored")
+                    await _mark_failed_in_fresh_session(session_factory, job_id, claimed_at, error)
+    return keep
 
 
 async def _list_due_job_ids(
-    session_factory: async_sessionmaker[AsyncSession], now: datetime
+    session_factory: async_sessionmaker[AsyncSession],
+    now: datetime,
+    keep: Collection[uuid.UUID] = (),
 ) -> list[uuid.UUID]:
-    """Run the stale sweep, then list the ids of the due jobs. The listing's session
-    ends here, so its row locks are released before any claim (issue #1834)."""
+    """Run the stale sweep (which leaves `keep`), then list the ids of the due jobs. The
+    listing's session ends here, so its row locks are released before any claim (issue
+    #1834)."""
     async with session_factory() as db:
-        await _resweep_stale_running(db, now)
+        await _resweep_stale_running(db, now, keep=keep)
         return [job.id for job in await _due_jobs(db, now)]
 
 
@@ -666,7 +873,8 @@ async def _fire_jobs(
 async def run_scheduler_loop(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Long-running poll loop. Cancellable via task.cancel().
 
-    Each tick: re-queue stale-running rows, then fetch + fire due jobs. A tick
+    Each tick: settle the runs still out, re-queue stale-running rows, then fetch + fire
+    due jobs. A tick
     that fails (e.g. DB unreachable) backs off exponentially up to a cap so a
     long outage does not keep hammering the upstream at the base interval. A
     successful tick resets the backoff to the base interval.
@@ -679,7 +887,8 @@ async def run_scheduler_loop(session_factory: async_sessionmaker[AsyncSession]) 
         tick_failed = False
         try:
             now = _utc_now()
-            due_ids = await _list_due_job_ids(session_factory, now)
+            keep = await _settle_sent_jobs(session_factory, now)
+            due_ids = await _list_due_job_ids(session_factory, now, keep)
             if due_ids:
                 async with httpx.AsyncClient() as client:
                     await _fire_jobs(session_factory, due_ids, client)

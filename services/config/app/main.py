@@ -29,6 +29,7 @@ from app.config_store import (
     verify_password,
 )
 from app.docker_ctl import IN_PROGRESS_ERROR, restart_services
+from app.exact_paths import answer_exact_paths
 from app.request_limits import max_request_body_bytes
 from app.validation_errors import holds_lone_surrogate, install_validation_errors
 from app.version import add_version_route, service_version
@@ -57,6 +58,9 @@ app = FastAPI(
 
 # The description and its pages, which work under the gateway's prefix (issue #2335).
 add_api_pages(app)
+
+# A route answers at its own path; any other path is a 404 (app.exact_paths).
+answer_exact_paths(app)
 
 # Every 422 is rendered as {type, loc, msg}: never pydantic's input or ctx, so never
 # a submitted password, and never a 500 on a lone surrogate (app/validation_errors.py).

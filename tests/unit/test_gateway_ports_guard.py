@@ -15,6 +15,21 @@ These tests pin both fixes without a stack and without a Docker daemon:
 
 - `scripts/check_gateway_ports_free.sh` refuses when another project publishes
   host port 80 or 443, run here against a STUB `docker` on PATH;
+- its refusal ends with one line that says how to start this stack beside the
+  holder, the same line whoever holds the ports (issue #2326): it names the setting
+  of every host port the compose files of `make prod`, `make up`, and the gate
+  publish without a profile, compared here with those files as parsed (their `ports`
+  and `profiles`; `include`, `extends`, host networking, and a compose file the user
+  adds are not read), and under `make stack-up`, where make sets those from the base,
+  it names another base instead. The line cannot promise that the ports a reader
+  picks are free;
+- a remedy that ends in "then run" names the make command that was refused: `make up`,
+  `make dev`, `make prod`, or the gate a person ran, one to two makes above the guard
+  (`make stack-up`, which names the stack too, is in tests/unit/test_extra_stack.py).
+  Each gate is run here through real `make` with every other target its recipe runs
+  replaced by an empty rule and stubs for the tools it calls. The targets that must
+  have a name are read from the Makefile's rules (prerequisites and `$(MAKE) <target>`
+  or `$(SUBMAKE) <target>`; a gate started any other way is not seen);
 - `make up`, `dev`, `prod`, and the gate's `_master-stack-up` run that guard
   first, with the project name docker compose itself reports for the checkout
   (dev) or the gate project (gate); exercised through real `make` in a scratch
@@ -39,8 +54,8 @@ These tests pin both fixes without a stack and without a Docker daemon:
   exec'd, so docker's parent is make itself, as before;
 - the gateway's host ports are HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT
   (default 80 and 443): the guard asks Docker about exactly the two ports THIS
-  stack is about to bind, so a stack on other ports beside a holder of 80 and 443
-  starts and a second stack on the same ports is refused; the Makefile reads both
+  stack is about to bind, so a stack on other gateway ports passes it beside a holder
+  of 80 and 443 and a second stack on the same ones is refused; the Makefile reads both
   from the environment or `.env` as it reads the bind, passes them to both guards,
   and GATEWAY_URL (so every exported harness URL) carries a non-default HTTPS port;
 - `make up` (and `make dev`) ends, after a successful compose up only, with one line
@@ -71,6 +86,16 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+from tests.unit.test_compose_ports import (
+    Replaced,
+    _args,
+    _host_binding,
+    _load_compose_text,
+    _makefile_value,
+    _published,
+    _render,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check_gateway_ports_free.sh"
@@ -111,6 +136,8 @@ GATEWAY_ENV = (
     "SELENIUM_HUB",
     "STACK",
     "STACK_PORT_BASE",
+    "HERD_STACK_PORT_BASE",
+    "HERD_GATE_GOAL",
     "COMPOSE_FILE",
     "CORS_ORIGINS",
     "HERD_E2E_ARTIFACT_DIR",
@@ -330,6 +357,8 @@ def test_retry_text_is_the_callers(tmp_path):
     assert result.returncode == 1
     assert "then rerun the gate." in result.stdout
     assert "'make up'" not in result.stdout
+    # An empty text, which the Makefile passes under STACK, is the default one.
+    assert "then run 'make up'." in _run_script(env, "herd-x-gate", "").stdout
 
 
 def test_gateway_host_names_the_address_in_both_gate_remedies(tmp_path):
@@ -374,25 +403,41 @@ def test_container_without_compose_project_refuses_by_name(tmp_path):
 
 
 PORT_SETTINGS_LINE = (
-    "  Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT"
-    " and HERD_GATEWAY_HTTPS_PORT (see .env.example)."
+    "  Or give this stack host ports of its own: set each of HERD_GATEWAY_HTTP_PORT,"
+    " HERD_GATEWAY_HTTPS_PORT, HERD_GATEWAY_DASHBOARD_PORT, POSTGRES_PORT, HERD_NATS_PORT,"
+    " and HERD_NATS_MONITOR_PORT to a free port (see .env.example)."
 )
 
+HERD_HOLDER = ("herd-y", "herd-y-traefik-1", "/w/y", "traefik")
 
+
+@pytest.mark.parametrize("ports", [("80",), ("443",), ("80", "443")], ids=["80", "443", "both"])
 @pytest.mark.parametrize(
     "rows",
     [
-        [("herd-public-gate", "herd-public-gate-traefik-1")],
-        [("herd-x-gate", "t")],
-        [("reportportal", "reportportal-gateway-1")],
+        [("herd-public-gate", "herd-public-gate-traefik-1", "/w/HERD-public", "traefik")],
+        [("herd-x-gate", "herd-x-gate-traefik-1", "/w/x", "traefik")],
+        [HERD_HOLDER],
+        [("reportportal", "reportportal-gateway-1", "/w/rp", "gateway")],
         [("", "some-proxy")],
+        [HERD_HOLDER, ("", "some-proxy")],
+        [("", "some-proxy"), ("reportportal", "reportportal-gateway-1"), HERD_HOLDER],
     ],
-    ids=["own-gate", "other-gate", "other-project", "bare-container"],
+    ids=[
+        "own-gate",
+        "other-gate",
+        "other-herd-stack",
+        "other-project",
+        "bare-container",
+        "herd-and-container",
+        "three-kinds",
+    ],
 )
-def test_every_refusal_ends_naming_the_two_port_settings(tmp_path, rows):
-    """A newcomer whose port 443 is busy learns the ports are settings (the newcomer
-    walk, 2026-12-17), whoever holds them; the line comes once, last."""
-    env, _ = _stub_docker(tmp_path, {"443": rows})
+def test_every_refusal_ends_naming_every_port_setting(tmp_path, rows, ports):
+    """Whoever holds the ports, and whichever of the two is held, the last line is the
+    same one, printed once: it names a setting for every host port a start publishes
+    (issue #2326), so following it does not end on a port the check never looked at."""
+    env, _ = _stub_docker(tmp_path, {port: rows for port in ports})
     env["HERD_GATE_PROJECT"] = "herd-public-gate"
     result = _run_script(env, "herd-public")
     assert result.returncode == 1
@@ -401,11 +446,262 @@ def test_every_refusal_ends_naming_the_two_port_settings(tmp_path, rows):
     assert lines.count(PORT_SETTINGS_LINE) == 1
 
 
+def test_the_gates_refusal_ends_with_the_same_line(tmp_path):
+    """The gate passes its own retry text; its stack reads the same settings."""
+    env, _ = _stub_docker(tmp_path, {"443": [HERD_HOLDER]})
+    result = _run_script(env, "herd-public-gate", "rerun the gate")
+    assert result.returncode == 1
+    assert result.stdout.splitlines()[-1] == PORT_SETTINGS_LINE
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize("base", ["unset", "environment", "dotenv"])
+@pytest.mark.parametrize("target", ["up", "dev", "prod", "_master-stack-up"])
+def test_a_start_without_a_base_ends_with_the_settings_line_through_make(tmp_path, target, base):
+    """Only `make stack-up` has a base; a HERD_STACK_PORT_BASE exported in the caller's
+    shell or set in `.env` must not turn another start's last line into the `stack-up`
+    one."""
+    dotenv = "HERD_STACK_PORT_BASE=20000\n" if base == "dotenv" else None
+    root = _checkout(tmp_path, "herd-public", dotenv=dotenv)
+    env, calls = _stub_docker(tmp_path, {"443": [HERD_HOLDER]}, compose_name="herd-public")
+    if base == "environment":
+        env["HERD_STACK_PORT_BASE"] = "20000"
+    result = _make(root, target, env)
+    assert result.returncode != 0
+    assert result.stdout.splitlines()[-1] == PORT_SETTINGS_LINE, result.stdout
+    assert "make stack-up" not in result.stdout
+    assert not _ran_up(calls), _calls(calls)
+
+
+# The compose files each start reads: `make prod`, `make up`, and the gate.
+STARTS = {
+    "prod": ["docker-compose.yml"],
+    "up": ["docker-compose.yml", "docker-compose.override.yml"],
+    "gate": _makefile_value("TEST_STACK_COMPOSE_FILE").split(":"),
+}
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("target", "named"), [("prod", STARTS["prod"]), ("up", []), ("_master-stack-up", [])]
+)
+def test_the_compared_files_are_the_ones_each_start_reads(tmp_path, target, named):
+    """STARTS against the `docker compose ... up` call each start makes through make:
+    `make prod` names its files with `-f`; `make up` and the gate name none, so compose
+    reads its default pair for the one and the gate's exported COMPOSE_FILE
+    (TEST_STACK_COMPOSE_FILE, tests/unit/test_ai_mock_wiring.py) for the other."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {}, compose_name="herd-public")
+    assert _make(root, target, env).returncode == 0
+    ups = [call for call in _calls(calls) if " up " in f" {call} "]
+    assert len(ups) == 1, ups
+    assert re.findall(r"(?<!\S)(?:-f|--file)[ =]?(\S+)", ups[0]) == named, ups
+
+
+def _named_settings(line: str) -> set[str]:
+    return set(re.findall(r"\b[A-Z][A-Z0-9_]*_PORT\b", line))
+
+
+def _host_ports(texts: list[str], *, profiled: bool) -> set[str]:
+    """What sets each host port the compose files `texts`, merged in order, publish: the
+    variable's name, or the port as written when no variable sets it. Services with a
+    profile, which a plain `up` does not start, count only when `profiled`. An entry
+    with no host port (Docker picks a free one) cannot collide and is left out."""
+    ports: dict[str, list] = {}
+    profiles: dict[str, list] = {}
+    for text in texts:
+        for name, service in _load_compose_text(text).get("services", {}).items():
+            for key, merged in (("ports", ports), ("profiles", profiles)):
+                value = (service or {}).get(key) or []
+                keep = [] if isinstance(value, Replaced) else merged.get(name, [])
+                merged[name] = [*keep, *value]
+    found: set[str] = set()
+    for name, entries in ports.items():
+        if profiles[name] and not profiled:
+            continue
+        for entry in entries:
+            host_port = _host_binding(entry)[1]
+            if host_port:
+                names = re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", host_port)
+                found.update(names or [f"{name}: {host_port}"])
+    return found
+
+
+def _line_against_compose(line: str, texts: list[str]) -> tuple[set[str], set[str]]:
+    """(host ports a start publishes that `line` names no setting for, names in `line`
+    that set no published port)."""
+    named = _named_settings(line)
+    return (
+        _host_ports(texts, profiled=False) - named,
+        named - _host_ports(texts, profiled=True),
+    )
+
+
+def _printed_settings_line(tmp_path: Path) -> str:
+    env, _ = _stub_docker(tmp_path, {"443": [HERD_HOLDER]})
+    return _run_script(env, "herd-public").stdout.splitlines()[-1]
+
+
+@pytest.mark.parametrize("start", STARTS)
+def test_the_line_names_every_host_port_a_start_publishes(tmp_path, start):
+    """The printed line against the compose files: a host port published without a
+    profile that the line does not name fails here, and so does a name that sets no
+    port. A port moved under a profile stays named without harm."""
+    texts = [(REPO_ROOT / name).read_text() for name in STARTS[start]]
+    line = _printed_settings_line(tmp_path)
+    assert _line_against_compose(line, texts) == (set(), set())
+
+
+# A compose file of this test's own, publishing exactly the ports the line names, so the
+# cases below judge the comparison and never fail on an edit of the real files.
+SAMPLE = """\
+services:
+  traefik:
+    image: x
+    ports:
+      - "${HERD_GATEWAY_BIND:-0.0.0.0}:${HERD_GATEWAY_HTTP_PORT:-80}:80"
+      - "${HERD_GATEWAY_BIND:-0.0.0.0}:${HERD_GATEWAY_HTTPS_PORT:-443}:443"
+      - "127.0.0.1:${HERD_GATEWAY_DASHBOARD_PORT:-8080}:8080"
+  postgres:
+    image: x
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+  nats:
+    image: x
+    ports:
+      - "127.0.0.1:${HERD_NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${HERD_NATS_MONITOR_PORT:-8222}:8222"
+"""
+NATS_PORT_ENTRY = '      - "127.0.0.1:${HERD_NATS_PORT:-4222}:4222"'
+
+
+def _with_service(body: str) -> str:
+    return SAMPLE.replace("services:\n", f"services:\n  added:\n    image: x\n{body}", 1)
+
+
+@pytest.mark.parametrize(
+    ("text", "missing"),
+    [
+        (_with_service('    ports: ["127.0.0.1:${NEW_PORT:-9000}:9000"]\n'), {"NEW_PORT"}),
+        (_with_service('    ports: ["${NEW_PORT:-9000}:9000/udp"]\n'), {"NEW_PORT"}),
+        (
+            _with_service('    ports: [{target: 9000, published: "${NEW_PORT:-9000}"}]\n'),
+            {"NEW_PORT"},
+        ),
+        (_with_service('    ports: ["127.0.0.1:9000:9000"]\n'), {"added: 9000"}),
+        (
+            _with_service('    ports: ["${NEW_PORT:?set it}:9000"]\n    profiles: []\n'),
+            {"NEW_PORT"},
+        ),
+        (
+            SAMPLE.replace(
+                NATS_PORT_ENTRY, f'{NATS_PORT_ENTRY}\n      - "${{NEW_PORT:-9000}}:9000"', 1
+            ),
+            {"NEW_PORT"},
+        ),
+        (SAMPLE.replace("${HERD_NATS_PORT:-4222}", "${BROKER_PORT:-4222}"), {"BROKER_PORT"}),
+    ],
+    ids=["new", "udp", "long-form", "literal", "empty-profiles", "second-entry", "renamed"],
+)
+def test_a_published_port_the_line_does_not_name_is_found(text, missing):
+    assert text != SAMPLE
+    assert _line_against_compose(PORT_SETTINGS_LINE, [text])[0] == missing
+
+
+def _reordered(text: str) -> str:
+    data = yaml.safe_load(text)
+    data["services"] = dict(reversed(data["services"].items()))
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _with_service('    ports: ["${NEW_PORT:-9000}:9000"]\n    profiles: [debug]\n'),
+        SAMPLE.replace("\n  nats:\n", "\n  nats:\n    profiles: [broker]\n", 1),
+        SAMPLE + '\n# ports: ["127.0.0.1:${NEW_PORT:-9000}:9000"]\n',
+        _reordered(SAMPLE),
+        SAMPLE,
+        _with_service('    ports: ["9000"]\n    expose: ["9001"]\n'),
+    ],
+    ids=[
+        "new-under-a-profile",
+        "moved-under-a-profile",
+        "comment",
+        "reordered",
+        "unchanged",
+        "no-host-port",
+    ],
+)
+def test_an_honest_compose_change_does_not_ask_for_a_new_line(text):
+    assert _line_against_compose(PORT_SETTINGS_LINE, [text]) == (set(), set())
+
+
+def test_a_name_that_sets_no_port_is_found():
+    line = PORT_SETTINGS_LINE.replace("POSTGRES_PORT", "POSTGRESS_PORT")
+    assert _line_against_compose(line, [SAMPLE]) == ({"POSTGRES_PORT"}, {"POSTGRESS_PORT"})
+
+
+def test_a_later_file_can_add_a_port_or_a_profile():
+    port = 'services:\n  nats:\n    ports: ["${NEW_PORT:-9000}:9000"]\n'
+    assert _line_against_compose(PORT_SETTINGS_LINE, [SAMPLE, port])[0] == {"NEW_PORT"}
+    both = port + "    profiles: [broker]\n"
+    assert _line_against_compose(PORT_SETTINGS_LINE, [SAMPLE, both]) == (set(), set())
+
+
+@pytest.mark.skipif(not HAS_COMPOSE, reason="docker compose is not installed")
+@pytest.mark.parametrize("start", STARTS)
+def test_following_the_line_shares_no_host_port_with_a_stack_on_the_defaults(tmp_path, start):
+    """What a person who follows the line gets, rendered by docker compose itself: with
+    each named setting moved, no host port is one a HERD stack on the defaults holds."""
+    args = _args(STARTS[start], False)
+
+    def host_ports(names) -> set[str]:
+        moved = {name: str(20000 + i) for i, name in enumerate(sorted(names))}
+        return {port for *_, port in _published(_render(REPO_ROOT, args, tmp_path, moved))}
+
+    held = host_ports([])
+    assert {"80", "443"} <= held
+    assert held & host_ports(_named_settings(_printed_settings_line(tmp_path))) == set()
+
+
+def test_the_file_the_line_points_at_shows_every_setting_it_names():
+    text = (REPO_ROOT / ".env.example").read_text()
+    for name in _named_settings(PORT_SETTINGS_LINE):
+        assert re.search(rf"^# {name}=\d+$", text, re.MULTILINE), name
+
+
+@pytest.mark.parametrize("document", ["docs/TROUBLESHOOTING.md", "docs/specs/DEVELOPMENT.md"])
+def test_the_documents_quote_the_line_as_printed(document):
+    assert PORT_SETTINGS_LINE in (REPO_ROOT / document).read_text()
+
+
+def test_an_extra_stacks_refusal_names_another_base_not_the_settings(tmp_path):
+    """Under `make stack-up` make sets every port from the base, whatever .env says, so
+    the settings would change nothing; the last line names what does."""
+    env, _ = _stub_docker(tmp_path, {"20443": [("herd-y-gate", "t", "", "traefik")]})
+    env.update(
+        HERD_STACK_PORT_BASE="20000",
+        HERD_GATEWAY_HTTP_PORT="20080",
+        HERD_GATEWAY_HTTPS_PORT="20443",
+    )
+    result = _run_script(env, "herd-x")
+    assert result.returncode == 1
+    out = result.stdout
+    assert out.splitlines()[-1] == (
+        "  Or give this stack another port base, one no other stack uses: make stack-up"
+        " STACK=herd-x STACK_PORT_BASE=<base>. Every host port follows the base."
+    )
+    assert _named_settings(out) == set()
+    assert "then run 'make stack-up STACK=herd-x STACK_PORT_BASE=20000' here." in out
+    assert "'make up'" not in out
+
+
 def test_list_mode_and_free_ports_never_print_the_port_settings_line(tmp_path):
     env, _ = _stub_docker(tmp_path, {"443": [("reportportal", "r")]})
     listed = _run_script(env, "--list", "herd-public")
     assert listed.returncode == 0
-    assert "HERD_GATEWAY_HTTP_PORT" not in listed.stdout
+    assert listed.stdout == "project reportportal other\n"
     env, _ = _stub_docker(tmp_path / "free", {})
     assert _run_script(env, "herd-public").stdout == ""
 
@@ -766,8 +1062,132 @@ def test_foreign_stack_stops_the_gate_stack_up_through_real_make(tmp_path):
     assert "'docker compose -p herd-public-gate --profile e2e down -v --remove-orphans'" in (
         result.stdout
     )
-    assert "then rerun the gate here." in result.stdout
+    assert "then run 'make _master-stack-up' here." in result.stdout
     assert not _ran_up(calls), _calls(calls)
+
+
+def _then_run(result: subprocess.CompletedProcess) -> list[str]:
+    """Every command the refusal tells the reader to run once the ports are free."""
+    assert "Refusing to start compose project" in result.stdout, result.stdout + result.stderr
+    return re.findall(r"then (?:re)?run (.*?)(?: here)?\.$", result.stdout, re.MULTILINE)
+
+
+OWN_GATE = ("herd-public-gate", "t", "/w/HERD-public", "traefik")
+OTHER_GATE = ("herd-x-gate", "t", "/w/x", "traefik")
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize("holder", [OWN_GATE, OTHER_GATE], ids=["own-gate", "other-gate"])
+@pytest.mark.parametrize(
+    ("goals", "command"),
+    [
+        (("up",), "make up"),
+        (("dev",), "make dev"),
+        (("prod",), "make prod"),
+        (("prod", "seed"), "make prod"),
+        (("prod", "up"), "make prod up"),
+    ],
+    ids=["up", "dev", "prod", "prod-then-another-goal", "two-starts"],
+)
+def test_a_start_refusal_names_the_start_that_was_refused(tmp_path, goals, command, holder):
+    """`make prod` must not send its reader to `make up`, which starts another stack
+    (issue #2326); `make stack-up` has its own test in tests/unit/test_extra_stack.py."""
+    root = _checkout(tmp_path, "herd-public")
+    env, calls = _stub_docker(tmp_path, {"443": [holder]}, compose_name="herd-public")
+    result = _make(root, goals[-1], env, *goals[:-1])
+    assert result.returncode != 0
+    assert _then_run(result) == [f"'{command}'"], result.stdout
+    assert not _ran_up(calls), _calls(calls)
+
+
+def _gate_targets() -> list[str]:
+    """Every public target whose run reaches `_master-stack-up`, read from the rules: a
+    recipe or prerequisite that names it, or names a target that does."""
+    names = re.findall(r"^([A-Za-z][\w-]*):(?!=)", MAKEFILE.read_text(), re.MULTILINE)
+    reached = {"_master-stack-up"}
+    while True:
+        more = {
+            name
+            for name in names
+            if name not in reached and reached & set(_starts_of(name)) - {name}
+        }
+        if not more:
+            return sorted(reached - {"_master-stack-up"})
+        reached |= more
+
+
+def _starts_of(target: str) -> list[str]:
+    """The targets `target` runs: its prerequisites and its recipe's sub-makes."""
+    prereqs, recipe = _rule(target)
+    return prereqs + re.findall(r"\$\((?:SUB)?MAKE\) ([\w-]+)", "\n".join(recipe))
+
+
+def test_every_target_that_starts_the_gate_stack_is_a_gate_make_can_name():
+    """A new gate left out of GATE_TARGETS would name `_master-stack-up` instead."""
+    assert _gate_targets() == sorted(_makefile_value("GATE_TARGETS").split())
+
+
+def _gate_checkout(tmp_path: Path, env: dict[str, str]) -> Path:
+    """A scratch checkout whose gates run for real down to the ports guard: every other
+    target a gate recipe runs is an empty rule (a GNUmakefile, which make prefers, reads
+    the real Makefile and then replaces them, in every sub-make too), and the tools the
+    recipes call directly are stubs that do nothing."""
+    root = _checkout(tmp_path, "herd-wt")
+    summary = REPO_ROOT / "scripts" / "gate_summary.py"
+    shutil.copy2(summary, root / "scripts" / summary.name)
+    (root / "frontend").mkdir()
+    gates = _makefile_value("GATE_TARGETS").split()
+    others = {name for gate in gates for name in _starts_of(gate)}
+    others -= {*gates, "_master-stack-up"}
+    assert {"gate-clean", "_clean-images", "_master-stack-down"} <= others
+    rules = "".join(f"{name}:\n\t@:\n" for name in sorted(others))
+    (root / "GNUmakefile").write_text(f"include Makefile\n{rules}")
+    for tool in ("uv", "npm", "npx", "git"):
+        stub = tmp_path / "stub" / "bin" / tool
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return root
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize("shell", ["clean", "exports-both"])
+@pytest.mark.parametrize("target", _makefile_value("GATE_TARGETS").split())
+def test_a_gates_refusal_names_the_gate_that_was_run(tmp_path, target, shell):
+    """Each gate run through make, down to the guard one to two makes below it.
+    What the caller's shell exports names neither another gate nor a port base; and with
+    nothing exported there, which make would pass on by itself, the name still arrives."""
+    env, calls = _stub_docker(tmp_path, {"443": [OTHER_GATE]}, compose_name="herd-wt")
+    root = _gate_checkout(tmp_path, env)
+    if shell == "exports-both":
+        env["HERD_GATE_GOAL"] = "everything" if target == "master" else "master"
+        env["HERD_STACK_PORT_BASE"] = "20000"
+    result = _make(root, target, env)
+    assert result.returncode != 0
+    assert _then_run(result) == [f"'make {target}'"], result.stdout + result.stderr
+    # The settings line closes the refusal, right after that remedy; what a gate prints
+    # later (the summary) is its own.
+    after_remedy = result.stdout.split(f"then run 'make {target}' here.\n", 1)[1]
+    assert after_remedy.splitlines()[0] == PORT_SETTINGS_LINE, result.stdout
+    assert "make stack-up" not in result.stdout
+    assert not _ran_up(calls), _calls(calls)
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+@pytest.mark.parametrize(
+    ("level", "exported", "command"),
+    [
+        ("0", "master", "make _master-stack-up"),
+        ("1", "master-clean", "make master-clean"),
+        ("1", "$(shell echo x); echo x", "make _master-stack-up"),
+    ],
+    ids=["outermost-ignores-it", "inner-inherits-it", "inner-takes-gate-names-only"],
+)
+def test_the_gate_stack_helper_names_the_gate_it_runs_under(tmp_path, level, exported, command):
+    root = _checkout(tmp_path, "herd-wt")
+    env, _ = _stub_docker(tmp_path, {"443": [OTHER_GATE]})
+    env.update(MAKELEVEL=level, HERD_GATE_GOAL=exported)
+    assert _then_run(_make(root, "_master-stack-up", env)) == [f"'{command}'"]
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")

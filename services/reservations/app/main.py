@@ -11,6 +11,7 @@ from herd_common.consumer_schema_gate import (
     stop_consumer_schema_gate,
 )
 from herd_common.cors import add_cors_middleware
+from herd_common.exact_paths import answer_exact_paths
 from herd_common.jetstream import connect_nats, ensure_stream
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.outbox import run_outbox_relay
@@ -200,6 +201,9 @@ app = FastAPI(
 
 # The description and its pages, which work under the gateway's prefix (issue #2335).
 add_api_pages(app)
+
+# A route answers at its own path; any other path is a 404 (herd_common.exact_paths).
+answer_exact_paths(app)
 
 add_cors_middleware(app, settings.cors_origins)
 
