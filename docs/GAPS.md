@@ -200,20 +200,28 @@ test provider, only in the OIDC-mode stack phase (`HERD_LOAD_OIDC=1`); a 30 s ru
 five users, so it shows the chain holds under concurrency and the flow table is
 pruned, not a throughput figure.
 Since issue #1305 `make test-load` also fails on a p95 over budget, but only for the
-eight rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
-budgets", which has the numbers for each row from the 15 green nightlies the table
-came from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never
-under 250 ms, rounded up to the step to which locust records a time of that size. The
-seven rows at the 250 ms floor are judged only against it: an added delay fails every
-one of those runs only once it is over 226 to 251 ms, by row (a 2 s delay always does),
-and a slowdown only once it is large (a threefold slowdown of the topology list failed
-3 of the 15 runs); the login, at 1200 ms, needs an added delay over 800 ms to fail
-every run, or a slowdown over 2.2 times to fail half.
+twelve rows of `tests/load/p95_budgets.json` (see docs/LOAD_TESTING.md, "p95 latency
+budgets", which has the numbers for each row from the 15 green nightlies the table came
+from). Since issue #1739 a budget is 1.5 times the row's worst green p95, never under 250
+ms, rounded up to the step to which locust records a time of that size. The nine rows at
+the 250 ms floor are judged only against it: an added delay fails every one of those runs
+only once it is over 226 to 251 ms, by row (a 2 s delay does, as long as it leaves the row
+at least 5 requests in the run), and a slowdown only once it is large (a threefold
+slowdown of the topology list failed 3 of the 15 runs); the login, at 1200 ms, needs an
+added delay over 800 ms to fail every run, or a slowdown over 2.2 times to fail half.
+Since issue #2304 a budgeted row with 1 to 20 requests in a run fails only when it has at
+least 5 and their median is over the budget, and is otherwise reported and not judged in
+that run: four of the twelve rows (the templates list, the reservations calendar, the
+single ACL check, and the release) were that thin in 1 to 5 of the 15 runs, and a few slow
+answers there pass.
 Busy rows with no budget, judged by nothing but request errors:
 
-- `GET /api/reservations/calendar` (18 to 30 requests a run over its per-window
-  rows, 21 or more in 12 of the 15 runs) and `GET /api/inventory/templates` (20 to
-  41; 21 or more in 14 of the 15): too few requests in some runs.
+- `DELETE /api/cabling/connections/[id]` (11 to 25 requests a run, 21 or more in 3 of the
+  15 runs), `GET /api/inventory/drivers/[id]/download` (9 to 23, 3 of the 15),
+  `GET /api/notifications/notifications?limit=50&offset=0` (12 to 23, 3 of the 15),
+  `GET /api/cabling/topologies [search, owner, sort]` (9 to 26, 2 of the 15), and
+  `PUT /api/cabling/topologies/[id] [large canvas save]` (18 to 21, 1 of the 15): fewer
+  than the five runs with enough requests that a budget needs.
 - `POST /api/reservations/ [create]` (5 to 18) and
   `POST /api/reservations/ [create several]` (issue #1351; 8 to 20): under 21 in
   every one of the 15 runs.
@@ -223,11 +231,13 @@ Busy rows with no budget, judged by nothing but request errors:
   availability check, the activity reads, the 500-row list, the yearly report, and the
   names reads stay under 21 in most runs.
 
-Since issue #2230 a row is judged from its own runs: it has a budget once five stored
-runs recorded it, each with at least 21 requests, and one run of 1 to 20 keeps it out
-for good. So the rows above stay out at the one-minute run length and their present
-weights; each refresh of the data (`uv run python tests/load/p95_budgets.py`,
-docs/LOAD_TESTING.md, "Refreshing the data") budgets any that qualify.
+Since issues #2230 and #2304 a row is judged from its own runs with at least 21 requests:
+it has a budget once five stored runs recorded it that often. A budgeted row whose newest
+five runs all have fewer fails the unit test on the table until its weight is raised or
+its budget is given up by name. So the rows above that stay under 21 stay out at the
+one-minute run length and their present weights; each refresh of the data (`uv run python
+tests/load/p95_budgets.py`, docs/LOAD_TESTING.md, "Refreshing the data") budgets any that
+qualify.
 Missing coverage:
 
 - [MEDIUM] Reservation writes other than create, edit, and release: the purpose category,

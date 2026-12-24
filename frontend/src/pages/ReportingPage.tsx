@@ -24,11 +24,16 @@ import { isUnclassifiedCategory, purposeCategoryLabel } from "@/lib/purposeCateg
 import { csvSafeCell } from "@/lib/csvSafety";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { reservationDeviceLabel, usableName, type DeviceLabel } from "@/lib/deviceLabels";
-import { resolvedDeviceLabel } from "@/lib/nameLabels";
+import { deviceTemplateLabel, resolvedDeviceLabel, type NameLabel } from "@/lib/nameLabels";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import type { Device } from "@/types/device.types";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { errorDetail } from "@/lib/errors";
 import { trendAxis } from "@/lib/trendAxis";
+
+/** What the read behind the By Template card is of, in its error and its notice. */
+const DEVICES_WHAT = "the report's devices";
 
 /** The toast of a failed CSV download whose answer names no reason (issue #2065). */
 export const CSV_DOWNLOAD_FAILED_TEXT = "Could not download the CSV.";
@@ -53,6 +58,17 @@ function escapeCsvCell(v: string | number): string {
 
 /** The label of a device row, from its id and the name the server put on it. */
 type DeviceRowLabel = (id: string, serverName: string | undefined) => DeviceLabel;
+
+/** `isValid` for the read of the report's devices: a list of devices the page can use. */
+function isDeviceList(devices: Device[]): boolean {
+  return devices.every(
+    (d) =>
+      isPlainObject(d) &&
+      typeof d.id === "string" &&
+      typeof d.name === "string" &&
+      (d.template_name === null || typeof d.template_name === "string"),
+  );
+}
 
 type RangePreset = "7d" | "30d" | "custom";
 
@@ -126,13 +142,14 @@ export function ReportingPage() {
   }, [report.data]);
   const devices = useDevicesByIds(reportDeviceIds);
 
-  const deviceIndex = useMemo(() => {
-    const map = new Map<string, { name: string; template_name: string }>();
-    for (const d of devices.data ?? []) {
-      map.set(d.id, { name: d.name, template_name: d.template_name ?? "Unknown" });
-    }
-    return map;
-  }, [devices.data]);
+  // `loading` also while the report itself is out, when no device is asked for.
+  const devicesState = loadState(devices, undefined, isDeviceList);
+  const readDevices = devicesState === "loaded" ? devices.data : undefined;
+
+  const deviceIndex = useMemo(
+    () => new Map((readDevices ?? []).map((d) => [d.id, d])),
+    [readDevices],
+  );
 
   // A device row's name (issue #2150, OPS-REPORT-25): inventory's, else the one the
   // server put on the row, which for a device inventory no longer has is the name
@@ -142,8 +159,8 @@ export function ReportingPage() {
     const name = usableName(device?.name) ?? usableName(serverName);
     if (name !== undefined) return { text: name, named: true };
     if (device) return reservationDeviceLabel({ kind: "unnamed" }, true);
-    if (devices.isError) return reservationDeviceLabel({ kind: "failed" }, true);
-    return reservationDeviceLabel({ kind: devices.data ? "withheld" : "pending" }, true);
+    if (devicesState === "error") return reservationDeviceLabel({ kind: "failed" }, true);
+    return reservationDeviceLabel({ kind: readDevices ? "withheld" : "pending" }, true);
   };
 
   // Purpose classification (issue #646 phase 1) reports users by id; their names
@@ -156,19 +173,31 @@ export function ReportingPage() {
     return map;
   }, [report.data]);
 
+  // The By Template rows, on the page and in its CSV (issue #2229, OPS-REPORT-26).
+  // They exist only once the devices were read: until then, and after a failed
+  // read, no hour can be put under a template or under words that are true.
   const byTemplate = useMemo(() => {
-    if (!report.data) return [];
-    const rollup = new Map<string, { template_name: string; hours: number; count: number }>();
+    if (!report.data || !readDevices) return [];
+    const rollup = new Map<
+      string,
+      { key: string; label: NameLabel; hours: number; count: number }
+    >();
     for (const b of report.data.by_device) {
-      const meta = deviceIndex.get(b.device_id);
-      const name = meta?.template_name ?? "Unknown";
-      const entry = rollup.get(name) ?? { template_name: name, hours: 0, count: 0 };
+      const label = deviceTemplateLabel(deviceIndex.get(b.device_id));
+      // A template that has one of the fixed words for a name keeps its own row.
+      const key = `${label.named ? "name" : "words"}:${label.text}`;
+      const entry = rollup.get(key) ?? { key, label, hours: 0, count: 0 };
       entry.hours += b.hours;
       entry.count += b.reservation_count;
-      rollup.set(name, entry);
+      rollup.set(key, entry);
     }
     return Array.from(rollup.values()).sort((a, b) => b.hours - a.hours);
-  }, [report.data, deviceIndex]);
+  }, [report.data, readDevices, deviceIndex]);
+
+  // A report with no device rows has nothing to look up, so its By Template card
+  // is empty whatever became of the read (which the activity rows also use).
+  const templatesState =
+    report.data && report.data.by_device.length > 0 ? devicesState : "empty";
 
   const canDownload = Boolean(report.data) && windowValid && !report.isLoading;
 
@@ -192,7 +221,7 @@ export function ReportingPage() {
   const handleTemplateCsv = () => {
     const header = "template_name,hours,reservation_count";
     const rows = byTemplate.map((t) =>
-      [escapeCsvCell(csvSafeCell(t.template_name)), t.hours.toFixed(4), t.count].join(","),
+      [escapeCsvCell(csvSafeCell(t.label.text)), t.hours.toFixed(4), t.count].join(","),
     );
     const body = [header, ...rows].join("\n") + "\n";
     const startDate = toDateInputValue(window.start);
@@ -404,7 +433,7 @@ export function ReportingPage() {
                             />
                           </div>
                           {meta && (
-                            <div className="text-xs text-gray-500">{meta.template_name}</div>
+                            <div className="text-xs text-gray-500">{deviceTemplateLabel(meta).text}</div>
                           )}
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums">{formatHours(d.hours)}</td>
@@ -491,8 +520,24 @@ export function ReportingPage() {
               />
             }
           >
-            {report.isLoading || devices.isLoading ? (
+            {templatesState === "loaded" && (
+              <LoadErrorNotice
+                what={DEVICES_WHAT}
+                query={devices}
+                isValid={isDeviceList}
+                className={`m-4 ${BREAK_ANYWHERE_CLASS}`}
+              />
+            )}
+            {report.isLoading || templatesState === "loading" ? (
               <SkeletonRows />
+            ) : templatesState === "error" ? (
+              <LoadError
+                what={DEVICES_WHAT}
+                error={devices.error}
+                onRetry={() => void devices.refetch()}
+                retrying={devices.isFetching}
+                className={`m-4 ${BREAK_ANYWHERE_CLASS}`}
+              />
             ) : (
               <table className="w-full text-sm text-left">
                 <thead className="bg-gray-50 text-gray-500 uppercase text-xs">
@@ -504,8 +549,10 @@ export function ReportingPage() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {byTemplate.map((t) => (
-                    <tr key={t.template_name} className="hover:bg-gray-50">
-                      <td className="px-4 py-2 font-medium text-gray-900">{t.template_name}</td>
+                    <tr key={t.key} className="hover:bg-gray-50">
+                      <td className="px-4 py-2 font-medium text-gray-900">
+                        <NameOrWords label={t.label} />
+                      </td>
                       <td className="px-4 py-2 text-right tabular-nums">{formatHours(t.hours)}</td>
                       <td className="px-4 py-2 text-right tabular-nums">{t.count}</td>
                     </tr>
