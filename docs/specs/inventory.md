@@ -790,9 +790,9 @@ deleted, and can be booked.
   Pinned by: `services/inventory/tests/test_drivers.py` (`test_device_response_includes_driver_info`); `services/inventory/tests/test_devices.py` (`test_device_response_carries_driver_sha256_and_filename`, `test_device_response_includes_exclusive`); `services/inventory/tests/test_devices_internal_batch.py` (`test_batch_returns_identity_and_connection_type`)
 - **INV-DEV-8.** `PUT /devices/{id}` changes only the fields the body names (name,
   topology type, status, `field_data`, poll interval); an unknown id answers 404, and
-  so does a device another request deleted after the update read it: the UPDATE then changes no row (SQLAlchemy's `StaleDataError`), or the read-back after the commit (`db_refusal.read_committed`) finds none (issue #1829), as a port update answers (INV-PORT-7). \
+  so does a device another request deleted after the update read it: the UPDATE then changes no row (SQLAlchemy's `StaleDataError`), or the read-back after the commit (`db_refusal.read_committed`) finds none (issue #1829), as a port update answers (INV-PORT-7). A `field_data` the template refuses is judged first and answers its own 422. \
   Enforced in: `services/inventory/app/schemas/device.py` (`DeviceUpdate`); `services/inventory/app/services/inventory_service.py` (`update_device`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`, `test_update_device_not_found`, `test_update_device_name_to_same_name`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_update_device`, `test_update_device_not_found`, `test_update_device_name_to_same_name`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`, `test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`, `test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`)
 - **INV-DEV-9.** An update that names `field_data` replaces the whole object after
   validating it against the device's template (INV-FIELD-1 to INV-FIELD-7). \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`update_device`) \
@@ -1200,9 +1200,12 @@ filter pages through the device templates instead of stopping at the first 500
   `status` when given, all combined with AND. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_filter_by_status`, `test_filter_by_template_id`, `test_combined_filters`)
-- **INV-LIST-2.** `search` matches a case-insensitive substring of the device name. \
+- **INV-LIST-2.** `search` keeps the devices whose name holds the trimmed text,
+  compared without case and with every character taken literally: `%`, `_`, and a
+  backslash match only themselves (issue #2291). A text of whitespace alone filters
+  nothing. The page's rows and `total` are read with the same filter. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`, `test_the_search_is_trimmed_and_every_character_is_literal`); `services/inventory/tests/test_inventory_service_unit.py` (`test_a_literal_search_narrows_within_the_other_filters`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
   `Management` package: HERD's one definition of a device under test, which cabling's
   cable list judges by too (`topology.md`, TOPO-CONN-15). \
@@ -2281,11 +2284,16 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_import_existing_device_is_update`, `test_template_reexport_reimport_is_noop_update`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`)
 - **INV-BULK-9.** A device row without a name, without a template name, or naming a
   template that does not exist is rejected with that reason, and so is a new device row
-  without a topology type (`missing required field: topology_type`). A schema error
+  without a topology type (`missing required field: topology_type`). The template name is
+  looked up as written, in its own case, and, when no template has it so, trimmed: the
+  API stores a name's outer spaces, and a name of nothing but spaces, and the export
+  writes them. A new device's
+  status is `AVAILABLE` when the row's is absent, null, or empty; any other value that
+  is not a status is a schema error, 0 and false included. A schema error
   rejects the row with each failing field and its message (`<field>: <message>`), never
   the row's input values. No reason is the text of an exception (INV-BULK-28). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_new_device_whose_status_is_not_a_status_is_rejected`, `test_an_export_names_the_template_a_device_is_on_whatever_its_outer_spaces`, `test_a_row_names_the_template_with_its_name_as_written_then_trimmed`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
 - **INV-BULK-10.** A device row goes through the same create or update functions as the
   interactive routes, so their rules (INV-DEV-1 to INV-DEV-3, INV-FIELD-1 to
   INV-FIELD-7, INV-POLL-1) reject it on a committed import. \
@@ -2297,13 +2305,25 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   rolled back when the import ends. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_writes_nothing`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`); `tests/integration/test_bulk_import_export.py` (`test_device_import_dry_run_writes_nothing`)
-- **INV-BULK-12.** A device update row leaves out every column it does not carry or
+- **INV-BULK-12.** A device row is reported `update` only when the device then holds
+  every value the row carries in the import's columns (issue #2336), its `name` and
+  `template_name` read by INV-BULK-8 and INV-BULK-9, a `field_data` key
+  sent null or empty excepted when its field has a default, which it then takes
+  (INV-FIELD-2). A row whose
+  `template_name` resolves to another template than the device's is rejected, dry run
+  included, and none of its values are written, with the reason `the device is on
+  template '<its template>' and the row names '<the row's>'; an import cannot move a
+  device to another template`. A row whose device another request deletes while the
+  row is written is rejected `Device not found`, unless the template refuses its
+  `field_data`, which is judged first. A key of a JSON item that is none of
+  the columns is not read, as a CSV column is not (INV-BULK-6), and the row does not
+  say so. An update row leaves out every column it does not carry or
   leaves empty, so an omitted `field_data`, poll interval, status, or topology type
   keeps its stored value (the template importer's rule, INV-BULK-14). A row that
   carries `field_data` replaces the whole object (INV-DEV-9). An import cannot clear a
   device's poll interval; the device update route can. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_json_reimport_omitting_columns_keeps_stored_values`, `test_device_csv_export_drop_columns_reimport_keeps_omitted_values`, `test_device_csv_name_and_template_only_is_a_no_op_update`, `test_import_existing_device_is_update`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_json_reimport_omitting_columns_keeps_stored_values`, `test_device_csv_export_drop_columns_reimport_keeps_omitted_values`, `test_device_csv_name_and_template_only_is_a_no_op_update`, `test_import_existing_device_is_update`, `test_a_device_row_that_names_another_template_is_rejected`, `test_a_two_column_csv_that_names_another_template_is_rejected`, `test_every_device_column_an_update_row_carries_is_what_the_device_then_holds`, `test_a_json_key_that_is_no_device_column_is_not_read`, `test_an_update_rows_null_or_empty_key_takes_its_fields_default`, `test_an_export_imported_back_unchanged_changes_nothing_stored`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_around_its_import_update_is_a_rejected_row`, `test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `tests/integration/test_bulk_import_export.py` (`test_device_import_row_that_names_another_template_is_rejected`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
@@ -2312,7 +2332,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
 - **INV-BULK-15.** A template row resolves its hypervisor by `hypervisor_name` the way it
   resolves its driver (rejected `hypervisor not found by name: '<name>'` when the name is
   unknown), so a dynamic template exported from one instance is created on another that
@@ -2515,11 +2535,11 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   `field_data` or `sections` value that is a number or a boolean, `a JSON cell must
   be an object, a list, or JSON text`; and in either format a poll interval that
   `int` cannot read (text that is not an integer, a list, an object, infinity, or
-  NaN; a JSON number with a fraction is truncated), `poll_interval_seconds: must be a
-  whole number`. A refused row is rolled back and the rows after it are judged on
+  NaN), or a JSON number with a fraction in a device row (a template row's is cut to
+  the whole number), `poll_interval_seconds: must be a whole number`. A refused row is rolled back and the rows after it are judged on
   their own (INV-BULK-7). \
-  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
-  Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`, `test_an_import_row_name_is_checked_for_a_nul_before_its_length`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
+  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_device_poll_cell`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
+  Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_template_poll_interval_with_a_fraction_is_cut_in_json_and_refused_as_text`, `test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_a_device_poll_interval_with_a_fraction_is_rejected_never_cut`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`, `test_an_import_row_name_is_checked_for_a_nul_before_its_length`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-BULK-21.** A device export, CSV or JSON, leaves out every dynamic-instance device
   (a device carrying a `request_id`); every other device is exported, except a device
   whose stored `field_data` nests past the depth bound (INV-BULK-29). An instance device

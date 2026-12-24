@@ -48,6 +48,7 @@ from _nats_helpers import (
     publish_raw,
 )
 
+from ._topology_teardown import delete_topology_checked
 from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
@@ -376,7 +377,7 @@ async def nan_field_data_template(base_url, admin_token, nan_field_data_driver, 
 # --- helpers ------------------------------------------------------------------
 
 
-async def _reserve_dynamic(client, device_id: str, template_id: str) -> dict:
+async def _reserve_dynamic(client, device_id: str, template_id: str, **fields) -> dict:
     now = datetime.now(timezone.utc)
     resp = await client.post(
         "/reservations/",
@@ -386,6 +387,7 @@ async def _reserve_dynamic(client, device_id: str, template_id: str) -> dict:
             "start_time": now.isoformat(),
             "end_time": (now + timedelta(hours=1)).isoformat(),
             "dynamic_requests": [{"template_id": template_id}],
+            **fields,
         },
     )
     resp.raise_for_status()
@@ -1590,6 +1592,75 @@ async def test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit(
         assert (await user_client.get(f"/inventory/devices/{instance_id}")).status_code == 200
     finally:
         await _cancel_and_drain(admin_client, reservation["id"], instance_id)
+
+
+@pytest.mark.timeout(180)
+async def test_an_instance_the_canvas_does_not_draw_stays_through_a_commit(
+    admin_client, dynamic_template, fresh_devices
+):
+    """Issue #2320 (TOPO-UIFORK-17): the requests a live-edit Commit sends for a
+    reservation whose topology draws its physical device alone. The fork holds no node for
+    the instance, a Commit that adds a device and one that takes it off name the instance
+    in the set, and it is never torn down."""
+    first, second = (d["id"] for d in await fresh_devices(2))
+
+    def canvas(*device_ids: str) -> dict:
+        nodes = [{"id": f"n-{d}", "data": {"device": {"id": d}}} for d in device_ids]
+        return {"nodes": nodes, "edges": []}
+
+    topology = await admin_client.post(
+        "/cabling/topologies", json={"name": f"int-dyn-commit-{uuid.uuid4().hex[:8]}"}
+    )
+    topology.raise_for_status()
+    topology_id = topology.json()["id"]
+    reservation_id = instance_id = None
+    try:
+        put = await admin_client.put(
+            f"/cabling/topologies/{topology_id}", json={"canvas_data": canvas(first)}
+        )
+        put.raise_for_status()
+        reservation = await _reserve_dynamic(
+            admin_client, first, dynamic_template["id"], topology_id=topology_id
+        )
+        reservation_id = reservation["id"]
+        active = await _poll_reservation_status(admin_client, reservation_id, "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        instance_id = _dynamic_device_id(active, first)
+        fork = (await admin_client.get(f"/reservations/{reservation_id}/fork")).json()
+        assert [n["data"]["device"]["id"] for n in fork["canvas_data"]["nodes"]] == [first]
+
+        async def patch(device_ids: list[str]) -> None:
+            resp = await admin_client.patch(
+                f"/reservations/{reservation_id}", json={"device_ids": device_ids}
+            )
+            assert resp.status_code == 200, resp.text
+            assert set(resp.json()["device_ids"]) == set(device_ids)
+
+        async def save(*device_ids: str) -> None:
+            resp = await admin_client.post(
+                f"/reservations/{reservation_id}/fork/save",
+                json={"canvas_data": canvas(*device_ids)},
+            )
+            assert resp.status_code == 200, resp.text
+
+        await save(first)
+        await patch([first, instance_id, second])
+        await save(first, second)
+        await save(first)
+        await patch([first, instance_id])
+
+        # A later booking's instance is up, so every event above has been consumed.
+        anchor = await _book_dynamic_anchor(admin_client, dynamic_template["id"])
+        try:
+            kept = await admin_client.get(f"/inventory/devices/{instance_id}")
+            assert kept.status_code == 200, kept.text
+            assert kept.json()["status"] == "RESERVED"
+        finally:
+            await _cancel_and_drain(admin_client, *anchor)
+    finally:
+        if reservation_id is not None:
+            await _cancel_and_drain(admin_client, reservation_id, instance_id)
+        await delete_topology_checked(admin_client, topology_id)
 
 
 @pytest.mark.timeout(120)

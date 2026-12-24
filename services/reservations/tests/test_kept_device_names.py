@@ -8,6 +8,8 @@
   a cancel of the sweep passes through it.
 - RES-VIEW-10: `device_names` is answered once the reservation has ended, to its owner and
   admins only.
+- RES-VIEW-11: `device_added_at`, the time each of those memberships was written, is
+  answered while the reservation is ACTIVE, to its owner and admins only.
 - OPS-REPORT-25: the report names a device row by inventory's current name, else by the
   kept one.
 
@@ -607,6 +609,50 @@ async def test_another_regular_user_is_answered_no_kept_name(status):
     want = {seen: {str(FW): "fw-01"}, gone: {str(VM): "vm-01"}}
     assert {i: r["device_names"] for i, r in rows.items()} == want
     assert {r["id"]: r["device_names"] for r in listed} == want
+
+
+# --- When each device joined (RES-VIEW-11, issue #2320) ---------------------------
+
+JOINED = datetime(2026, 6, 1, 8, 30, tzinfo=timezone.utc)
+
+
+def _times(answer: dict) -> dict[str, datetime]:
+    return {d: datetime.fromisoformat(at) for d, at in answer["device_added_at"].items()}
+
+
+@pytest.mark.parametrize("status", list(S))
+async def test_the_join_times_are_answered_only_while_the_reservation_is_active(status):
+    rid = str(await insert({FW: "fw-01", SW: None}, status, joined=JOINED))
+    async with as_user(OWNER) as client:
+        read = (await client.get(f"/{rid}")).json()
+        listed = (await client.get("/")).json()["items"][0]
+        shown = (await _calendar(client, [FW, SW]))[rid]
+    want = {str(FW): JOINED, str(SW): JOINED} if status == S.ACTIVE else {}
+    assert [_times(r) for r in (read, listed, shown)] == [want] * 3
+
+
+async def test_another_regular_user_is_answered_no_join_time():
+    rid = str(await insert({FW: "fw-01"}, joined=JOINED))
+    async with as_user(OTHER) as client:
+        assert (await _calendar(client, [FW]))[rid]["device_added_at"] == {}
+    async with as_user(ADMIN, "admin") as client:
+        shown = (await _calendar(client, []))[rid]
+        listed = (await client.get("/", params={"all": "true"})).json()["items"][0]
+    assert [_times(r) for r in (shown, listed)] == [{str(FW): JOINED}] * 2
+
+
+async def test_a_device_removed_and_added_again_joined_again():
+    """Its membership is a new row; the device kept meanwhile joined when it did."""
+    rid = await insert({FW: "fw-01", SW: "sw-01"}, joined=JOINED)
+    before = datetime.now(timezone.utc) - timedelta(seconds=2)  # SQLite keeps whole seconds.
+    await _edit(rid, OWNER, "user", record(FW, "fw-01"))
+    with _All(inventory(record(FW, "fw-01"), record(SW, "sw-01"))):
+        async with as_user(OWNER) as client:
+            answer = await client.patch(f"/{rid}", json={"device_ids": [str(FW), str(SW)]})
+    assert answer.status_code == 200, answer.text
+    times = _times(answer.json())
+    assert times[str(FW)] == JOINED
+    assert times[str(SW)] > before
 
 
 # --- The report (OPS-REPORT-14, 15, 25) -------------------------------------------
