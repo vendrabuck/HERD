@@ -229,6 +229,20 @@ class RefusalNamingIds(ValueError):
         self.beside = beside
 
 
+class DevicesNotAnswered(RefusalNamingIds):
+    """Inventory's batch answer left out devices that were asked for: each is gone, or
+    hidden from the caller, and the answer does not say which. `missing` and `answered`
+    are for a caller that can go on without some of them (`_fetch_devices_for_edit`)."""
+
+    def __init__(self, missing: list[uuid.UUID], answered: list[dict]):
+        super().__init__(
+            f"Device {missing[0]} not found in inventory",
+            missing_device_ids=[str(did) for did in missing],
+        )
+        self.missing = missing
+        self.answered = answered
+
+
 def _read_device_batch(resp) -> list[dict]:
     """The device list of inventory's `POST /devices/batch` answer, or
     UpstreamAnswerUnusable (503) for a body that is not an object holding an
@@ -270,12 +284,70 @@ async def _fetch_devices(device_ids: list[uuid.UUID], token: str) -> list[dict]:
     found_ids = {uuid.UUID(str(d["id"])) for d in devices}
     missing = [did for did in device_ids if did not in found_ids]
     if missing:
-        raise RefusalNamingIds(
-            f"Device {missing[0]} not found in inventory",
-            missing_device_ids=[str(did) for did in missing],
-        )
+        raise DevicesNotAnswered(missing, devices)
 
     return devices
+
+
+async def _fetch_devices_for_edit(
+    device_ids: list[uuid.UUID], held_ids: set[str], token: str
+) -> tuple[list[dict], list[dict]]:
+    """The device records an edit that adds devices is judged by (RES-PATCH-6): those the
+    caller's own read answers, and those of the devices the reservation already holds
+    that it left out, read as the system.
+
+    An added device the caller's read left out refuses the edit, naming the added ones
+    alone. A held one does not (RES-PATCH-7, issue #2281): it may stay whether or not
+    the caller can see it. Its record is needed for the type rule only and is answered
+    apart, since nothing in it is the caller's to read; one that no longer exists has no
+    type and is left out, and one that cannot be read refuses the edit.
+    """
+    try:
+        return await _fetch_devices(device_ids, token), []
+    except DevicesNotAnswered as exc:
+        added = [d for d in exc.missing if str(d) not in held_ids]
+        if added:
+            raise DevicesNotAnswered(added, exc.answered) from None
+        answered, hidden = exc.answered, exc.missing
+    kept: list[dict] = []
+    for result in await _fetch_devices_best_effort(hidden):
+        if isinstance(result, _DeviceGoneFromInventory):
+            continue
+        if isinstance(result, BaseException):
+            raise result
+        if not _usable_device_record(result):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        kept.append(result)
+    return answered, kept
+
+
+async def _names_for_nameless(
+    reservation: Reservation, kept_ids: list[uuid.UUID], token: str
+) -> dict[uuid.UUID, str]:
+    """The names of the devices in `kept_ids` that the reservation holds without one, as
+    its owner reads them now, for an edit of theirs that adds nothing and so reads no
+    other device (RES-CREATE-24). A device the read leaves out, and every device when it
+    fails, stays nameless. Nothing is read when none is nameless."""
+    nameless = [
+        m.device_id
+        for m in reservation.devices
+        if m.device_name is None and m.device_id in kept_ids
+    ]
+    try:
+        return _device_names(await _fetch_devices(nameless, token))
+    except DevicesNotAnswered as exc:
+        return _device_names(exc.answered)
+    except Exception as exc:
+        logger.warning(
+            "Reservation %s: the names its devices lack could not be read (%s)",
+            reservation.id,
+            failure_label(exc),
+            extra={
+                "action": "reservation_update_names_unread",
+                "reservation_id": str(reservation.id),
+            },
+        )
+        return {}
 
 
 class _DeviceGoneFromInventory(ValueError):
@@ -4386,6 +4458,16 @@ class AddedDevicesNotVisibleToOwner(Exception):
         super().__init__(OWNER_CANNOT_SEE_ADDED_DEVICES)
 
 
+# Reads the device ids the caller can see (the router's `_fetch_visible_device_ids`), None
+# when inventory cannot answer.
+CallerVisibleDeviceIds = Callable[[], Awaitable[set[str] | None]]
+
+
+class AddedDevicesNotVisible(Exception):
+    """A regular user's PATCH adds a device they cannot see, or that does not exist
+    (RES-PATCH-7); the router answers 403 without naming it."""
+
+
 class OwnerVisibilityUnavailable(Exception):
     """The owner's role or device visibility could not be read for an admin's edit of
     their reservation, so the add is refused (RES-PATCH-7, issue #2164) and the
@@ -4507,6 +4589,33 @@ async def _judge_added_devices_for_owner(
     visible = await owner_device_access(reservation, user_id, owner_visible_device_ids)
     if visible is not None and not added <= visible:
         raise AddedDevicesNotVisibleToOwner()
+
+
+async def _judge_added_devices_for_caller(
+    db: AsyncSession,
+    reservation: Reservation,
+    device_ids: list[uuid.UUID] | None,
+    caller_visible_device_ids: CallerVisibleDeviceIds | None,
+) -> None:
+    """Refuse a regular user's add to their own reservation of a device they cannot see
+    (RES-PATCH-7). Only the ADDED ids are judged (issue #2281): a device the reservation
+    already holds may stay, and any may leave, whatever the caller can see now, so an
+    edit that adds nothing asks nothing.
+
+    An unreadable visibility refuses nothing here: the device read that follows leaves
+    out a device the caller cannot see, and the edit is refused for it there. The read
+    transaction is ended first, since inventory asks this service for the caller's held
+    devices to answer, which takes a pooled connection of its own (RES-POOL-1).
+    """
+    if device_ids is None or caller_visible_device_ids is None:
+        return
+    added = {str(d) for d in device_ids} - {str(d) for d in reservation.device_ids}
+    if not added:
+        return
+    await db.commit()
+    visible = await caller_visible_device_ids()
+    if visible is not None and not added <= visible:
+        raise AddedDevicesNotVisible()
 
 
 def fork_canvas_device_ids(canvas_data: object) -> list[uuid.UUID]:
@@ -4815,6 +4924,7 @@ async def update_reservation(
     *,
     is_admin: bool = False,
     owner_visible_device_ids: OwnerVisibleDeviceIds | None = None,
+    caller_visible_device_ids: CallerVisibleDeviceIds | None = None,
 ) -> Reservation | None:
     """Update an ACTIVE or PENDING reservation (end_time, purpose, device_ids).
 
@@ -4824,7 +4934,10 @@ async def update_reservation(
     `reservation.updated` event names the owner, who is the one notified. An admin
     who adds devices to another user's reservation adds only devices the owner can
     see, read through `owner_visible_device_ids` right after the status check and
-    before any other call (`_judge_added_devices_for_owner`, RES-PATCH-7).
+    before any other call (`_judge_added_devices_for_owner`, RES-PATCH-7). A regular
+    user's own add is judged there too, by what they can see
+    (`_judge_added_devices_for_caller`); the router passes `caller_visible_device_ids`
+    for them alone.
 
     Hold rule (issues #897, #994): a PENDING row holds nothing, so an edit of it
     writes no inventory status. On an ACTIVE row the device-set change commits
@@ -4855,6 +4968,9 @@ async def update_reservation(
         raise ValueError(f"Cannot update a {reservation.status.value} reservation")
     await _judge_added_devices_for_owner(
         reservation, user_id, data.device_ids, owner_visible_device_ids
+    )
+    await _judge_added_devices_for_caller(
+        db, reservation, data.device_ids, caller_visible_device_ids
     )
     observed_status = reservation.status
     observed_end = to_utc_instant(reservation.end_time)
@@ -4908,6 +5024,7 @@ async def update_reservation(
     removed_ids: list[uuid.UUID] = []
     added_exclusive_uuids: list[uuid.UUID] = []
     new_devices: list[dict] = []
+    names: dict[uuid.UUID, str] = {}
     device_set_changed = False
 
     if data.device_ids is not None:
@@ -4919,29 +5036,43 @@ async def update_reservation(
 
         if added_ids or removed_ids:
             device_set_changed = True
-            # Fetch all new devices to validate
-            try:
-                new_devices = await _fetch_devices(data.device_ids, token)
-            except (ValueError, UpstreamAnswerUnusable):
-                raise
-            except Exception as exc:
-                raise unreachable("inventory", exc) from exc
+            if added_ids:
+                # Fetch all new devices to validate. Only an edit that adds needs them:
+                # taking devices off breaks no rule about the set, so an inventory
+                # that cannot answer refuses no removal (issue #2281).
+                try:
+                    new_devices, kept_unseen = await _fetch_devices_for_edit(
+                        data.device_ids, old_set, token
+                    )
+                except (ValueError, UpstreamAnswerUnusable):
+                    raise
+                except UpstreamBodyUnusable as exc:
+                    _log_unusable_answer("inventory_device_unusable", exc)
+                    raise UpstreamAnswerUnusable(INVENTORY_ANSWER_UNUSABLE) from None
+                except Exception as exc:
+                    raise unreachable("inventory", exc) from exc
+                # Never from the devices read as the system: a kept name is answered to
+                # the owner once the reservation ends, and these are hidden from them.
+                names = _device_names(new_devices)
 
-            # Validate topology_type uniformity over the booked set only (issue
-            # #1030, decision A(a)): an instance device this reservation already
-            # holds is CLOUD by construction, and a booking of physical devices
-            # plus instances is intended, so instance devices are left out of
-            # the check exactly as create derives the type from the booked
-            # devices alone.
-            instance_ids = _held_instance_device_ids(reservation, new_devices, old_set)
-            topology_types = {
-                d["topology_type"] for d in new_devices if str(d["id"]) not in instance_ids
-            }
-            if len(topology_types) > 1:
-                raise ValueError(
-                    f"All devices must share the same topology type. "
-                    f"Found: {', '.join(topology_types)}"
-                )
+                # Validate topology_type uniformity over the booked set only (issue
+                # #1030, decision A(a)): an instance device this reservation already
+                # holds is CLOUD by construction, and a booking of physical devices
+                # plus instances is intended, so instance devices are left out of
+                # the check exactly as create derives the type from the booked
+                # devices alone.
+                judged_devices = [*new_devices, *kept_unseen]
+                instance_ids = _held_instance_device_ids(reservation, judged_devices, old_set)
+                topology_types = {
+                    d["topology_type"] for d in judged_devices if str(d["id"]) not in instance_ids
+                }
+                if len(topology_types) > 1:
+                    raise ValueError(
+                        f"All devices must share the same topology type. "
+                        f"Found: {', '.join(topology_types)}"
+                    )
+            elif user_id == reservation.user_id:
+                names = await _names_for_nameless(reservation, data.device_ids, token)
 
             # Judge the new device set against the canvas that decides the wiring
             # (RES-PATCH-8), before any inventory write, so a refusal has nothing to
@@ -5047,7 +5178,7 @@ async def update_reservation(
         # the owner's own edit names a kept device that has no name (RES-CREATE-24).
         reservation.replace_devices(
             data.device_ids,
-            _device_names(new_devices),
+            names,
             name_kept=user_id == reservation.user_id,
         )
 
