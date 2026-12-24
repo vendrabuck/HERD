@@ -8,8 +8,8 @@ columns, through the production code over its own sessions:
     `uuid` order Postgres compares by, so every nameless membership is asked for once,
     each instance device among them is named, and the pass ends;
   - a device edit leaves a kept device's row as it was (its name and its `added_at`),
-    answers both devices' join times, deletes the departed one, and stores a name as wide as the column in a multi-byte
-    script.
+    answers both devices' join times, deletes the departed one, and stores a name as wide
+    as the column in a multi-byte script.
 
 Runs on the gate's used ledger (issue #819): the sweep reads every live reservation, so
 inventory is a stub that calls only this suite's devices instances, and every membership of
