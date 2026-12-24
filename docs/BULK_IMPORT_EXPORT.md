@@ -354,6 +354,7 @@ from, or none:
 | has an id | that topology, created by another user (you are not an admin) | rejected, `not_authorized` |
 | has an id | no topology with that id, and none with the name | creates it |
 | has an id | no topology with that id, but one you may update with the name | rejected: remove the id to update that one, or give the new one another name |
+| has an id | no topology with that id, and only other users' with the name (you are not an admin) | rejected, `not_authorized`: give the new one another name |
 | has no id | one topology you may update with exactly the name | updates it |
 | has no id | more than one you may update with the name; for a CSV, more than one at all | rejected: add the id |
 | has no id | only other users' with the name | rejected, `not_authorized` |
@@ -361,18 +362,24 @@ from, or none:
 | would create a topology | none with the name, but one with the name less the spaces at its ends | rejected: correct the name |
 
 And within one file, two rows with one id are both rejected, and so is a row with no id
-whose name another row has. Every rejection shows in the dry run, with its reason, and
-writes nothing. The name is taken exactly as the file writes it, spaces and upper and
-lower case included, and a created topology keeps it so. An import never renames a
-topology: rename it on its page.
+whose name another row has. In a CSV, a row with an id is rejected too when other lines of
+its name have no id, or one that is not a topology id: they may be lines of its topology,
+which would be written without them. Every rejection shows in the dry run, with its
+reason, and writes nothing. The name is taken exactly as the file writes it, spaces and
+upper and lower case included, and a created topology keeps it so. An import never renames
+a topology: rename it on its page.
 
 What this means for the usual files:
 
-- **HERD's own export, imported back here unchanged**, by anyone, changes no canvas,
-  creates no topology, and adds no version, whatever the topologies are called. Each row
+- **HERD's own export, imported back here unchanged**, by anyone, while no topology was
+  edited, renamed, or deleted since, changes no canvas, creates no topology, and adds no
+  version, whatever the topologies are called. Each row
   reports `update` or, for a topology you may not update, `reject`. (A device that was
   renamed since the canvas was last saved rejects the row, and when its old name now
-  belongs to another device, the topology is joined to that one, with a new version.)
+  belongs to another device, the topology is joined to that one, with a new version.) With
+  an older export, a topology that you may update and that was edited since gets what the
+  file holds, with a new version; one renamed since is rejected; and one deleted since is
+  created again and is yours, unless another topology has its name now.
 - **A file from another HERD** carries ids this one does not have. Each of its topologies
   is created, those that share a name too, and importing the file a second time rejects
   every row instead of overwriting or duplicating. To update the topologies here from it,
@@ -428,9 +435,9 @@ CSV is a flat edge list with the column order `topology_name, source_device,
 source_port, target_device, target_port, layer, topology_id`. Each line is one canvas
 edge, with the endpoint devices named; the lines with one `topology_id` and one
 `topology_name` are one topology, and one row of the report. A line you add to an exported
-file needs its topology's id too: without it, it is read as another topology of that name
-and rejected. A topology, device, or port name is read exactly as its cell writes it, so
-do not put a space after the commas. The port cells carry the ports chosen for that
+file needs its topology's id too: without it, that line and the other lines of its name
+are rejected, and none of them is written. A topology, device, or port name is read
+exactly as its cell writes it, so do not put a space after the commas. The port cells carry the ports chosen for that
 edge in the editor (`data.source_port_name` and `data.target_port_name`, the keys
 the fork save honors); a canvas saved before those keys existed falls back to the
 legacy `data.sourcePort` and `data.targetPort`, and an edge with no chosen port
@@ -441,8 +448,8 @@ assignments (issue #1006). CSV is a convenience view of the wiring graph:
 it does not carry isolated nodes (a device node with no edges) or where each device
 stands on the canvas, so use JSON when a topology has unconnected devices. A CSV whose
 lines are the topology's own edges, in any order, changes nothing, so those are kept; a
-CSV that changes any line of a topology replaces its whole canvas with what the file
-holds, and they are lost from it (the version before the import still has them).
+CSV that adds, removes, or changes a line between two devices replaces the topology's
+whole canvas with what the file holds, and they are lost from it (the version before the import still has them).
 
 CSV also does not carry network element nodes or their attachment edges (see
 [TOPOLOGY_EDITOR.md](TOPOLOGY_EDITOR.md#network-elements)): the CSV row shape
@@ -511,7 +518,8 @@ before any write, exactly as the interactive topology editor does. An edge whose
 two devices have no physical path through the cabling graph is rejected with a
 `topology validation failed` reason that names the two devices, and the topology
 is not created. A canvas node whose device name does not exist in the target
-instance's inventory is rejected with an `unresolved device names` reason.
+instance's inventory is rejected with an `unresolved device names` reason. Both reasons
+put a name with a space at either end in quotes.
 
 ## Device visibility on topology import
 
