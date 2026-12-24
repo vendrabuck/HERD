@@ -12,10 +12,18 @@ import {
 } from "@/api/notifications";
 import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
 
-// Notifications answers 503 also when user-profile stored the save and its answer was lost
-// (INTEG-PREFS-3), so only a 4xx says that nothing was stored.
-const SAVE_ANSWER_LOST_TEXT =
-  "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.";
+/**
+ * What a failed save of the notification settings says. Notifications answers 503 also when
+ * user-profile stored the save and its answer was lost (INTEG-PREFS-3), so only a 4xx says
+ * that nothing was stored.
+ */
+const saveFailureText = (err: unknown) =>
+  removalFailureText(
+    err,
+    "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.",
+    "Failed to save preferences",
+    REFUSES_WITH_4XX_ONLY,
+  );
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -111,14 +119,7 @@ export function SettingsPage() {
       saved();
       toast.success("Preferences saved");
     } catch (err) {
-      toast.error(
-        removalFailureText(
-          err,
-          SAVE_ANSWER_LOST_TEXT,
-          "Failed to save preferences",
-          REFUSES_WITH_4XX_ONLY,
-        ),
-      );
+      toast.error(saveFailureText(err));
     }
   };
 
