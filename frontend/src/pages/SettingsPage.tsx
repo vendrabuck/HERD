@@ -11,6 +11,7 @@ import {
   useUpdateNotificationPreferences,
 } from "@/api/notifications";
 import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
+import type { NotificationChanges } from "@/lib/notificationChanges";
 
 /**
  * What a failed save of the notification settings says. Notifications answers 503 also when
@@ -105,13 +106,9 @@ function ProfileSection() {
   );
 }
 
-export function SettingsPage() {
-  const prefsQuery = useNotificationPreferences();
-  const { data: prefs } = prefsQuery;
-  const prefsState = loadState(prefsQuery, undefined, isPlainObject);
+/** Save on the Notifications card: sends `changes`, says how it went, and calls `saved`. */
+function useSaveSwitches(changes: NotificationChanges, saved: () => void) {
   const update = useUpdateNotificationPreferences();
-
-  const { changes, shown, set, saved } = useUnsavedSwitches(prefs);
 
   const handleSave = async () => {
     try {
@@ -122,6 +119,16 @@ export function SettingsPage() {
       toast.error(saveFailureText(err));
     }
   };
+
+  return { handleSave, isSaving: update.isPending };
+}
+
+export function SettingsPage() {
+  const prefsQuery = useNotificationPreferences();
+  const { data: prefs } = prefsQuery;
+  const prefsState = loadState(prefsQuery, undefined, isPlainObject);
+  const { changes, shown, set, saved } = useUnsavedSwitches(prefs);
+  const { handleSave, isSaving } = useSaveSwitches(changes, saved);
 
   // The whole page waits for the preferences, as it did before the Profile
   // section existed: the Settings heading appearing means the Notifications
@@ -165,7 +172,7 @@ export function SettingsPage() {
                   <input
                     type="checkbox"
                     checked={shown("channels", "in_app")}
-                    disabled={update.isPending}
+                    disabled={isSaving}
                     onChange={(e) => set("channels", "in_app", e.target.checked)}
                   />
                   <span>Show in-app notifications</span>
@@ -190,7 +197,7 @@ export function SettingsPage() {
                         <input
                           type="checkbox"
                           checked={shown("channels", key)}
-                          disabled={update.isPending}
+                          disabled={isSaving}
                           onChange={(e) => set("channels", key, e.target.checked)}
                         />
                         <span>{label}</span>
@@ -209,7 +216,7 @@ export function SettingsPage() {
                       <input
                         type="checkbox"
                         checked={shown("events", key)}
-                        disabled={update.isPending}
+                        disabled={isSaving}
                         onChange={(e) => set("events", key, e.target.checked)}
                       />
                       <span>{label}</span>
@@ -221,10 +228,10 @@ export function SettingsPage() {
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={update.isPending}
+                disabled={isSaving}
                 className="text-sm px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                {update.isPending ? "Saving..." : "Save"}
+                {isSaving ? "Saving..." : "Save"}
               </button>
             </>
           )}
