@@ -211,8 +211,11 @@ async def list_devices(
             .where(DriverPackage.connection_type.in_(DUT_CONNECTION_TYPES))
         )
         query = query.where(Device.template_id.in_(dut_template_ids))
-    if search:
-        query = query.where(Device.name.ilike(f"%{search}%"))
+    # The text is trimmed, and autoescape makes `%`, `_`, and a backslash in it literal
+    # on Postgres and SQLite, as in cabling's and reservations' lists (issue #2291).
+    term = (search or "").strip()
+    if term:
+        query = query.where(Device.name.icontains(term, autoescape=True))
 
     from sqlalchemy import func
 

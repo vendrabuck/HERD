@@ -1551,6 +1551,64 @@ async def test_search_devices_no_match(client):
     assert data["items"] == []
 
 
+# Names that differ only in the one character a LIKE pattern could read as something
+# else: its two wildcards, the backslash (Postgres's default escape character), and the
+# slash (the escape character SQLAlchemy's autoescape names).
+_LITERAL_NAMES = ["T_x", "T%x", "T\\x", "T/x", "T-x", "T x", "other"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "search, expected",
+    [
+        ("T_x", ["T_x"]),
+        ("T%x", ["T%x"]),
+        ("T\\x", ["T\\x"]),
+        ("  T_x \t", ["T_x"]),
+        ("   ", _LITERAL_NAMES),
+        ("T/x", ["T/x"]),
+        ("_", ["T_x"]),
+        ("%", ["T%x"]),
+        ("T\\", ["T\\x"]),
+        ("t_X", ["T_x"]),
+        (" T x ", ["T x"]),
+        ("T__x", []),
+        ("", _LITERAL_NAMES),
+    ],
+    ids=[
+        "underscore",
+        "percent",
+        "backslash",
+        "outer-spaces",
+        "spaces-alone",
+        "slash",
+        "underscore-alone",
+        "percent-alone",
+        "backslash-last",
+        "case",
+        "inner-space",
+        "two-underscores",
+        "empty",
+    ],
+)
+async def test_the_search_is_trimmed_and_every_character_is_literal(client, search, expected):
+    """issue #2291: `_` and `%` matched as wildcards, a space at either end was part of
+    the search, and spaces alone listed nothing. The total is counted over the rows the
+    search keeps, so a page smaller than the answer still tells the right one."""
+    tid = await _create_template(client)
+    for name in _LITERAL_NAMES:
+        resp = await client.post("/devices", json={**_device_payload(tid), "name": name})
+        assert resp.status_code == 201, resp.text
+
+    resp = await client.get("/devices", params={"search": search})
+    assert resp.status_code == 200, resp.text
+    assert sorted(d["name"] for d in resp.json()["items"]) == sorted(expected)
+    assert resp.json()["total"] == len(expected)
+
+    page = (await client.get("/devices", params={"search": search, "limit": 1})).json()
+    assert (page["total"], len(page["items"])) == (len(expected), min(1, len(expected)))
+
+
 # --- Health endpoint ---
 
 

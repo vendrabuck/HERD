@@ -1200,9 +1200,12 @@ filter pages through the device templates instead of stopping at the first 500
   `status` when given, all combined with AND. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_filter_by_status`, `test_filter_by_template_id`, `test_combined_filters`)
-- **INV-LIST-2.** `search` matches a case-insensitive substring of the device name. \
+- **INV-LIST-2.** `search` keeps the devices whose name holds the trimmed text,
+  compared without case and with every character taken literally: `%`, `_`, and a
+  backslash match only themselves (issue #2291). A text of whitespace alone filters
+  nothing. The page's rows and `total` are read with the same filter. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`list_devices`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_search_devices_by_name`, `test_search_devices_no_match`, `test_the_search_is_trimmed_and_every_character_is_literal`); `services/inventory/tests/test_inventory_service_unit.py` (`test_a_literal_search_narrows_within_the_other_filters`)
 - **INV-LIST-3.** `dut_only=true` keeps only devices whose template's driver is a
   `Management` package: HERD's one definition of a device under test, which cabling's
   cable list judges by too (`topology.md`, TOPO-CONN-15). \
