@@ -1,4 +1,3 @@
-import { useState } from "react";
 import toast from "react-hot-toast";
 import { useCurrentUser, useUpdateMyProfile } from "@/api/auth";
 import { ProfileForm } from "@/components/profile/ProfileForm";
@@ -10,12 +9,7 @@ import {
   useNotificationPreferences,
   useUpdateNotificationPreferences,
 } from "@/api/notifications";
-import {
-  NO_NOTIFICATION_CHANGES,
-  realChanges,
-  storedSwitch,
-  type NotificationChanges,
-} from "@/lib/notificationChanges";
+import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -103,19 +97,12 @@ export function SettingsPage() {
   const prefsState = loadState(prefsQuery, undefined, isPlainObject);
   const update = useUpdateNotificationPreferences();
 
-  // The switches changed here and not saved yet, never a copy of the stored ones: a
-  // save names these alone, so it leaves what another tab stored (issue #2385).
-  const [changes, setChanges] = useState(NO_NOTIFICATION_CHANGES);
-
-  const shown = (group: keyof NotificationChanges, name: string) =>
-    changes[group][name] ?? storedSwitch(prefs, group, name);
-  const set = (group: keyof NotificationChanges, name: string, value: boolean) =>
-    setChanges((now) => realChanges({ ...now, [group]: { ...now[group], [name]: value } }, prefs));
+  const { changes, shown, set, saved } = useUnsavedSwitches(prefs);
 
   const handleSave = async () => {
     try {
-      await update.mutateAsync(realChanges(changes, prefs));
-      setChanges(NO_NOTIFICATION_CHANGES);
+      await update.mutateAsync(changes);
+      saved();
       toast.success("Preferences saved");
     } catch {
       toast.error("Failed to save preferences");
