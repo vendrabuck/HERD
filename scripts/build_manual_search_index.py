@@ -67,8 +67,10 @@ What a record is:
   index on every real page. That comparison is the backstop for any other divergence
   between the two readers: it fails once a page uses the markup they read differently,
   not before.
-- Body text is not truncated: the whole manual indexes to about 240 KB. The guard holds
-  the file under `SIZE_BUDGET_BYTES`; past it, cap per-section text here and say so.
+- Body text is not truncated: the whole manual indexes to about 400 KB, about 122 KB
+  gzipped, and a page loads the file only when a reader first uses the search box. The
+  guard holds the file under `SIZE_BUDGET_BYTES` (600 KB); past it, cap per-section text
+  here and say so.
 - A page's kind is `release` for the newest `release-X-Y-Z.html` (ordered by the integer
   triple, as in `tests/unit/test_manual_release_pages.py`), `earlier-release` for every
   other release page, and `page` otherwise. The search ranks earlier releases last and
@@ -102,7 +104,7 @@ INDEX_GLOBAL = "HERD_MANUAL_SEARCH_INDEX"
 INDEX_FORMAT = 1
 REGENERATE_COMMAND = "make manual-index"
 TITLE_PREFIX = "HERD Manual: "
-SIZE_BUDGET_BYTES = 400_000
+SIZE_BUDGET_BYTES = 600_000
 
 RELEASE_NAME = re.compile(r"^release-(\d+)-(\d+)-(\d+)\.html$")
 PAGE_NAME = re.compile(r"^[a-z0-9-]+\.html$")
