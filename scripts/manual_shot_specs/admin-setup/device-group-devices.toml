@@ -1,10 +1,11 @@
 # The Add or Remove Devices dialog of a device group (admin-setup.html, "Step 4, Device
-# groups and user groups"), with one available device ticked. Ticking is local state;
-# the figure never clicks an arrow, which would save the move.
+# groups and user groups"), with one available device ticked, so the upper button
+# reads "Move 1". Ticking is local state; the figure never clicks a Move button, which
+# would save the move.
 #
 # Needs only `make seed`: its Santa Clara ACL fixtures make the device group "Santa
 # Clara" with three devices, santa-clara-01 to 03.
-alt = "The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, the two arrow buttons in the middle, and the Group Devices list on the right holding the group's three devices, each list with its own search box and count."
+alt = "The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, two buttons in the middle, the upper one active and reading Move 1 with a right arrow, the lower one greyed out and reading Move with a left arrow, and the Group Devices list on the right holding the group's three devices, each list with its own search box and count."
 user = "admin1"
 route = "/admin/device-groups"
 clip = 'role=dialog[name="Add or Remove Devices" s]'
@@ -26,10 +27,15 @@ selector = 'role=button[name="Add or Remove Devices" s]'
 action = "expect"
 selector = 'role=dialog[name="Add or Remove Devices" s] >> text="santa-clara-01"'
 
-# Tick the first available device: local state, so the right arrow turns active.
+# Tick the first available device: local state, so the upper button turns active and
+# counts it.
 [[steps]]
 action = "click"
 selector = 'role=dialog[name="Add or Remove Devices" s] >> role=checkbox[name=/^AER-FW - 10\.0\.0\.100(?!\d)/]'
+
+[[steps]]
+action = "expect"
+selector = 'button[title="Move 1 to group devices"]:has-text("Move 1")'
 
 [[pins]]
 n = 1

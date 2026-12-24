@@ -196,24 +196,25 @@
       <div class="shot-frame">
         <!-- shot:admin-setup/device-group-devices:start -->
         <div class="shot-stage shot-real">
-          <img src="assets/shots/admin-setup/device-group-devices.png" width="896" height="488" alt="The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, the two arrow buttons in the middle, and the Group Devices list on the right holding the group&#x27;s three devices, each list with its own search box and count." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:48.21%;top:49.28%;width:3.57%;height:6.15%" data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:53.12%;top:23.36%;width:36.94%;height:65.78%" data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:87.87%;top:10.04%;width:2.2%;height:4.1%" data-anno="3" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <img src="assets/shots/admin-setup/device-group-devices.png" width="896" height="520" alt="The Add or Remove Devices dialog: the Available Devices list on the left with one device ticked, two buttons in the middle, the upper one active and reading Move 1 with a right arrow, the lower one greyed out and reading Move with a left arrow, and the Group Devices list on the right holding the group&#x27;s three devices, each list with its own search box and count." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:44.64%;top:49.33%;width:10.71%;height:5.77%" data-anno="1" data-anno-pin="t" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:56.7%;top:21.92%;width:33.37%;height:67.88%" data-anno="2" data-anno-pin="r" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:87.87%;top:9.42%;width:2.2%;height:3.85%" data-anno="3" data-anno-pin="l" data-anno-noring data-anno-pad="2" aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/admin-setup/device-group-devices.png">Open the full-size image</a>
         <!-- shot:admin-setup/device-group-devices:end -->
       </div>
-      <p class="shotcap"><b>Adding devices to a device group.</b> The group's devices are on the right; one available device is ticked, which makes the right arrow active.</p>
+      <p class="shotcap"><b>Adding devices to a device group.</b> The group's devices are on the right; one available device is ticked, so the upper button reads <b>Move 1</b>.</p>
     </figure>
 
     <ol class="legend">
-      <li><b>The arrows.</b> Click the right arrow to add the ticked devices to the group, or the left arrow to take ticked group devices out. Each click is saved at once.</li>
+      <li><b>The Move buttons.</b> The upper one adds the devices ticked on the left to the group; the lower one takes the devices ticked on the right out of it. Each says how many it moves, such as <b>Move 1</b> or <b>Move 2</b>, and with nothing ticked it reads <b>Move</b> and is disabled. Each click is saved at once.</li>
       <li><b>Group Devices.</b> The group's members, each with its template's name; each list has its own search box and a count.</li>
       <li><b>Close.</b> The dialog has no Save button, because every move is already stored.</li>
     </ol>
+    <p>A move takes only the devices that are listed and ticked. A search that hides a ticked device unticks it, and it stays unticked when you clear the search. The list says how many it unticked, under its search box: "1 ticked item left the list, so it was unticked." or, for more than one, "2 ticked items left the list, so they were unticked." So move what you ticked before you search for the next one.</p>
     <p>A toast reports each move, for example "2 device(s) added". Adding a device to any group takes it out of <code>No Pool</code>, and a device can live in several groups at once. A device taken out of its last group does not go back to <code>No Pool</code>: only admins see it until you add it to a group. Close the dialog when you are done: the group exists, and the next step grants access to it.</p>
-    <p>User groups work the same way: <b>Administration</b>, then <b>User Groups</b>, <b>Create User Group</b>, a name, <b>Create</b>; then move people between <b>Available Users</b> and <b>Members</b> on the group's page, where each move is saved at once. New registrations auto-join <code>Not Grouped</code> until you move them; a person taken out of their last group is not put back there. Anyone can list group names, which pickers and grants need, but opening a group to see its members and their emails is admin-only.</p>
+    <p>User groups work the same way: <b>Administration</b>, then <b>User Groups</b>, <b>Create User Group</b>, a name, <b>Create</b>; then move people between <b>Available Users</b> and <b>Members</b> on the group's page, where the <b>Move</b> buttons and the search work as in the dialog above and each move is saved at once. New registrations auto-join <code>Not Grouped</code> until you move them; a person taken out of their last group is not put back there. Anyone can list group names, which pickers and grants need, but opening a group to see its members and their emails is admin-only.</p>
 
     <p class="sectitle" id="users">Users and profiles</p>
     <p>Open <b>Administration</b>, then <b>Users</b>. The page is headed <b>User Management</b> and lists every account with the columns Name, Username, Email, Role, Created, Profile, and, for a superadmin only, Action. Name shows the account's display name, else its username. <b>Edit profile</b> in the Profile column opens a centred dialog titled <b>Edit profile</b> with the same form the account sees in Settings: <b>Name</b>, <b>Contact email</b>, <b>Phone</b>, then <b>Save profile</b> and <b>Cancel</b>. An admin or superadmin edits any account's profile this way, active or not; a save toasts "Profile saved" and closes the dialog. The sign-in email and username are shown read-only, and no screen changes them. Through the API a user who names any account but their own gets 404 <code>User not found</code>, the same answer as an unknown id. The Action column's <b>Promote to admin</b> and <b>Demote to user</b> follow the <a href="#roles">roles table</a> above.</p>
