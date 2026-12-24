@@ -25,6 +25,7 @@ from tests._json_depth import deep_array, past_the_parser_here
 CABLING_URL = config_module.settings.cabling_service_url.rstrip("/")
 RESERVATIONS_URL = config_module.settings.reservations_service_url.rstrip("/")
 EXECUTION_URL = config_module.settings.execution_service_url.rstrip("/")
+INVENTORY_URL = config_module.settings.inventory_service_url.rstrip("/")
 
 TOPOLOGY_ID = "11111111-1111-1111-1111-111111111111"
 RESERVATION_ID = "22222222-2222-2222-2222-222222222222"
@@ -46,6 +47,17 @@ def _mock_valid_validate(mock):
     failure, or a pre-topology 503).
     """
     return mock.post(VALIDATE_URL).respond(200, json={"valid": True, "invalid_edges": []})
+
+
+def _mock_devices_found(mock):
+    """Inventory's batch read answering every device it is asked for: a commit that
+    carries a configuration makes it before any other call (AI-COMMIT-22)."""
+
+    def _found(request: httpx.Request) -> httpx.Response:
+        ids = json.loads(request.content)["device_ids"]
+        return httpx.Response(200, json={"items": [{"id": device_id} for device_id in ids]})
+
+    return mock.post(f"{INVENTORY_URL}/devices/batch").mock(side_effect=_found)
 
 
 def _user_token() -> str:
@@ -810,6 +822,7 @@ async def test_a_refused_config_push_never_shows_an_id(async_client, status, det
     body = _commit_body(apply_configs=True)
     body["devices"][0].update(config={"vlan": 10}, connection_type="Management")
     with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
@@ -1087,6 +1100,7 @@ async def test_commit_apply_configs_calls_execution_per_device(async_client):
     )
 
     with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
@@ -1130,6 +1144,7 @@ async def test_commit_apply_configs_records_failure_without_rollback(async_clien
     )
 
     with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
@@ -1166,6 +1181,7 @@ async def test_commit_skips_execution_when_apply_configs_false(async_client):
     )
 
     with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
         mock.post(f"{CABLING_URL}/topologies").respond(201, json={"id": TOPOLOGY_ID})
         mock.put(f"{CABLING_URL}/topologies/{TOPOLOGY_ID}").respond(200, json={})
         _mock_valid_validate(mock)
@@ -1264,8 +1280,11 @@ async def test_commit_rejects_unknown_config_key(async_client):
         edges=[],
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
-    async with async_client as client:
-        resp = await client.post("/commit", json=body, headers=headers)
+    # Only the device read is registered: any other call fails the test.
+    with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
     assert resp.status_code == 422
     # jsonschema's additionalProperties error mentions the offending key.
     assert "admin_password" in resp.json()["detail"]
@@ -1285,8 +1304,11 @@ async def test_commit_rejects_out_of_range_vlan(async_client):
         edges=[],
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
-    async with async_client as client:
-        resp = await client.post("/commit", json=body, headers=headers)
+    # Only the device read is registered: any other call fails the test.
+    with respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
+        async with async_client as client:
+            resp = await client.post("/commit", json=body, headers=headers)
     assert resp.status_code == 422
 
 
@@ -1333,7 +1355,8 @@ async def test_commit_refusal_never_quotes_the_config(
         edges=[],
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
-    with caplog.at_level("DEBUG"):
+    with caplog.at_level("DEBUG"), respx.mock(assert_all_called=True) as mock:
+        _mock_devices_found(mock)
         async with async_client as client:
             resp = await client.post("/commit", json=body, headers=headers)
     assert resp.status_code == 422

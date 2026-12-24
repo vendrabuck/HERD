@@ -622,6 +622,14 @@ The commit waits 15 seconds for the booking. The request was sent and no answer 
 
 Another service refused a step with an answer that has no sentence for a person, or whose sentence names something by an id that is not one of the proposal's devices. The status is the service's own. ai-orchestrator logs one warning for it, `ai_commit_refusal_unreadable` (the answer could not be read) or `ai_commit_upstream_text_withheld` (it held an id), and the refusing service's own log says why.
 
+### `Failed to fetch devices` during AI commit
+
+The commit carries a device configuration, so before it judges one it reads the proposal's devices from inventory as you see them, and inventory gave no answer it could use. Nothing was written: check inventory's health and commit again. `Failed to create reservation: <roles> not found in inventory` means a device was deleted since the proposal was made, or you can no longer see it: generate the proposal again. ai-orchestrator logs one warning for the first, `ai_commit_devices_fetch_failed`.
+
+### `422` with `config holds more than one schema check covers`
+
+The configuration is larger than HERD checks against its own schema for the device's connection type (CFG-SCHEMA-17): the check holds about 11,000 routes, about 6,700 interfaces, or about 26,000 VLAN assignments in one configuration. Creating or restoring a configuration version, a `configure` run, and an AI commit all answer it. No version was stored and nothing was sent to the device; a `configure` run is recorded `FAILED` with the same text. A version stored earlier can still be read; applying one past this size reports `execution answered HTTP 422`, and the run's error holds the text above. Send a smaller configuration: leave out entries the device does not need HERD to hold. A driver that takes its configuration in a more compact form, such as a list of command lines, can publish a schema of its own (`config_schema()`, [DRIVERS.md](DRIVERS.md)); the same bounds hold there, for the form it takes.
+
 ### `422` during AI commit with a config-validation error
 
 The LLM produced a `config` key that isn't on the allowlist (`vlan`, `ip`, `hostname`, `description`), or put a config on a non-`Management` connection type. Either accept the proposal without `apply_configs`, or regenerate with a prompt that steers the LLM away from that config.
