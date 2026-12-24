@@ -90,24 +90,25 @@
             <div class="hd-modal wide">
               <div class="mhead"><h2>Reservation</h2><span class="x">&times;</span></div>
               <div class="mbody">
-                <div class="hd-mtabs">
-                  <span class="hd-mtab">Details</span>
-                  <span class="hd-mtab">Inventory</span>
-                  <span class="hd-mtab">Routes</span>
-                  <span class="hd-mtab">Wiring</span>
-                  <span class="hd-mtab">Schedule</span>
-                  <span class="hd-mtab active" data-anno="1" data-anno-pin="t" data-anno-arrow>AI Assistant</span>
+                <div class="hd-mtabs" style="align-items:center;margin:0 0 16px;padding:0 0 8px;">
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Details</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Inventory</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Routes</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Wiring</span>
+                  <span class="hd-mtab" style="border-bottom:0;border-radius:4px;padding:6px 11px;">Schedule</span>
+                  <span class="hd-mtab active" style="border-bottom:0;border-radius:4px;padding:6px 11px;background:var(--gray-900);color:#fff;" data-anno="1" data-anno-pin="t" data-anno-arrow>AI Assistant</span>
+                  <span class="hd-btn secondary sm" style="margin-left:auto;">Edit Resources</span>
                 </div>
                 <div class="hd-chat">
-                  <div class="hd-msg user"><span class="av">you</span><div class="hd-bub">What devices are reserved here, and how are they connected?</div></div>
-                  <div class="hd-msg ai"><span class="av"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M9 14h.01M15 14h.01"/></svg></span>
+                  <div class="hd-msg user"><div class="hd-bub" style="background:var(--gray-900);border-radius:8px;">What devices are reserved here, and how are they connected?</div></div>
+                  <div class="hd-msg ai" style="max-width:80%;">
                     <div style="min-width:0;">
-                      <div class="hd-bub" data-anno="2" data-anno-pin="l" data-anno-arrow>This reservation holds 3 devices: <span class="mono">fw-edge-01</span>, <span class="mono">spine-sw-01</span>, and <span class="mono">client-07</span>. <span class="mono">fw-edge-01</span> reaches <span class="mono">client-07</span> over an L2 path through <span class="mono">spine-sw-01</span> (3 hops, counting both ends). All ports on the path are cabled.</div>
-                      <div class="hd-toolpanel" data-anno="3" data-anno-pin="l" data-anno-arrow>
-                        <div class="tph"><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>Tool calls (3) <span style="background:var(--gray-200);color:var(--gray-700);padding:1px 6px;border-radius:4px;margin-left:8px;font-weight:400;">3 iterations</span></div>
-                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;"><span class="tn">get_device_ports</span><span class="td">61ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6...</span></div>
-                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;"><span class="tn">get_device_ports</span><span class="td">58ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=b81d04f7-52c6-4f1a-8e3b-60a9d...</span></div>
-                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;"><span class="tn">find_path</span><span class="td">112ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">source_device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6..., target_device_id=9c47e2a0-...</span></div>
+                      <div class="hd-bub" style="border-radius:8px;" data-anno="2" data-anno-pin="l" data-anno-arrow>This reservation holds 3 devices: <span class="mono">fw-edge-01</span>, <span class="mono">spine-sw-01</span>, and <span class="mono">client-07</span>. <span class="mono">fw-edge-01</span> reaches <span class="mono">client-07</span> over an L2 path through <span class="mono">spine-sw-01</span> (3 hops, counting both ends). All ports on the path are cabled.</div>
+                      <div class="hd-toolpanel" style="border:0;border-radius:0;background:none;overflow:visible;" data-anno="3" data-anno-pin="l" data-anno-arrow>
+                        <div class="tph" style="background:none;font-weight:400;padding:0 4px;"><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>Tool calls (3) <span style="background:var(--gray-200);color:var(--gray-700);padding:1px 6px;border-radius:4px;margin-left:8px;font-weight:400;">3 iterations</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">get_device_ports</span><span class="td">61ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6...</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">get_device_ports</span><span class="td">58ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">device_id=b81d04f7-52c6-4f1a-8e3b-60a9d...</span></div>
+                        <div class="hd-toolrow" style="flex-wrap:wrap;justify-content:space-between;gap:4px 9px;margin-top:8px;border:1px solid var(--gray-200);border-radius:4px;background:var(--gray-50);"><span class="tn">find_path</span><span class="td">112ms</span><span class="ta" style="flex:0 0 100%;white-space:normal;word-break:break-all;">source_device_id=3f2b9c1e-7a4d-4e0b-9c55-1d8e6..., target_device_id=9c47e2a0-...</span></div>
                       </div>
                     </div>
                   </div>
