@@ -4,15 +4,17 @@ import { FieldDataWithheldNotice } from "@/components/devices/FieldDataWithheldN
 
 // INV-DEV-20: the notice for a device inventory answered with field_data_withheld
 // true (INV-DEV-19). Its words are pinned whole, in order, and nothing else: each
-// sentence must stay exactly true of INV-DEV-19, CFG-EXEC-17, and what the device
-// page's Save sends. The assertions read the notice's text, never its markup, so
+// sentence must stay exactly true of INV-DEV-19, INV-RED-6, CFG-EXEC-17, and what the
+// device page's Save sends. The assertions read the notice's text, never its markup, so
 // splitting or joining its paragraphs changes nothing here.
 
 const HEADING = "Some stored field values are not shown";
 const LEFT_OUT =
   "Part of this device's stored field data is nested too deeply to show, so those values are left out here.";
 const ADMIN_DRIVER = "No driver runs against this device until its fields are saved again.";
-const USER_DRIVER = "No driver runs against this device until an admin saves its fields again.";
+const USER_LEFT_OUT =
+  "Some of this device's stored field values cannot be shown, so they are left out here.";
+const USER_ASK = "Ask an admin to check the device and its template.";
 const SAVE =
   "Saving this device replaces the stored field data with the values this page holds, so the values left out are deleted.";
 
@@ -33,11 +35,14 @@ describe("FieldDataWithheldNotice (INV-DEV-20)", () => {
     expectSays(screen.getByRole("status"), [HEADING, LEFT_OUT, ADMIN_DRIVER, SAVE]);
   });
 
-  it("tells a user who cannot save that an admin must, and says nothing about saving", () => {
+  // Two causes reach a role that cannot edit (INV-DEV-19, INV-RED-6), and the answer
+  // does not say which, so the notice names neither and claims nothing of drivers.
+  it("tells a user who cannot save to ask an admin, and names no cause, driver, or save", () => {
     render(<FieldDataWithheldNotice withheld={true} canSave={false} />);
     const notice = screen.getByRole("status");
-    expectSays(notice, [HEADING, LEFT_OUT, USER_DRIVER]);
+    expectSays(notice, [HEADING, USER_LEFT_OUT, USER_ASK]);
     expect(notice).not.toHaveTextContent(SAVE);
+    expect(notice).not.toHaveTextContent(ADMIN_DRIVER);
   });
 
   it.each([
