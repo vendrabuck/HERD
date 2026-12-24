@@ -1118,6 +1118,27 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
     return run
 
 
+async def _store_transcript(db: AsyncSession, run: ExecutionRun, transcript: list[dict]) -> None:
+    """Persist a run's per-command transcript. Observational; never fail a run on insert
+    errors: insert_command_log flushes its rows in a savepoint, so a refused row
+    leaves the session usable for the run's own writes after it (CFG-EXEC-12). Only
+    the class name is logged: a database error's text can quote a value of the row.
+    """
+    if not transcript:
+        return
+    try:
+        await insert_command_log(db, run.id, transcript)
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist command-log rows",
+            extra={
+                "run_id": str(run.id),
+                "error_class": type(exc).__name__,
+                "row_count": len(transcript),
+            },
+        )
+
+
 async def _drive_run(
     db: AsyncSession,
     run: ExecutionRun,
@@ -1278,23 +1299,7 @@ async def _drive_run(
         )
         return run
 
-    # Persist the per-command transcript. Observational; never fail a run on insert
-    # errors: insert_command_log flushes its rows in a savepoint, so a refused row
-    # leaves the session usable for the run's own writes below (CFG-EXEC-12). Only
-    # the class name is logged: a database error's text can quote a value of the row.
-    transcript = result.get("transcript") or []
-    if transcript:
-        try:
-            await insert_command_log(db, run.id, transcript)
-        except Exception as exc:
-            logger.warning(
-                "Failed to persist command-log rows",
-                extra={
-                    "run_id": str(run.id),
-                    "error_class": type(exc).__name__,
-                    "row_count": len(transcript),
-                },
-            )
+    await _store_transcript(db, run, result.get("transcript") or [])
 
     completed_at = datetime.now(timezone.utc)
     result_failed, result_error = driver_result_failed(result)
