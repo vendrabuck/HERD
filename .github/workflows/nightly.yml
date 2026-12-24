@@ -220,8 +220,8 @@ jobs:
           make nos-test-feature
 
       # Fails on a request error and, since issue #1305, on a row of
-      # tests/load/p95_budgets.json whose p95 is over its budget or that recorded no
-      # requests.
+      # tests/load/p95_budgets.json that recorded no requests, or at least 21 with a p95
+      # over its budget, or 5 to 20 with a median over it.
       - name: Load test (locust, headless)
         run: make test-load
 

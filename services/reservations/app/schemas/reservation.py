@@ -562,6 +562,10 @@ class ReservationResponse(BaseModel):
     # held may be deleted by then, and only for a device whose name is known. The
     # owner's and an admin's alone, as `wiring_refusal` is.
     device_names: dict[uuid.UUID, str] = {}
+    # When each device joined the reservation, by device id (issue #2320, RES-VIEW-11):
+    # filled only while it is ACTIVE. Live edit reads it to tell a device taken off the
+    # canvas from one added since the canvas was saved. The owner's and an admin's alone.
+    device_added_at: dict[uuid.UUID, datetime] = {}
 
     model_config = {"from_attributes": True}
 

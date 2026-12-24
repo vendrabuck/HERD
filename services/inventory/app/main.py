@@ -4,8 +4,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from herd_common.api_pages import add_api_pages
 from herd_common.background_tasks import await_stopped_task, log_task_crash
 from herd_common.cors import add_cors_middleware
+from herd_common.exact_paths import answer_exact_paths
 from herd_common.jetstream import connect_nats, ensure_stream
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.outbox import run_outbox_relay
@@ -201,7 +203,14 @@ app = FastAPI(
     description="Lab equipment inventory management for HERD",
     version=service_version("herd-inventory"),
     lifespan=lifespan,
+    openapi_url=None,
 )
+
+# The description and its pages, which work under the gateway's prefix (issue #2335).
+add_api_pages(app)
+
+# A route answers at its own path; any other path is a 404 (herd_common.exact_paths).
+answer_exact_paths(app)
 
 add_cors_middleware(app, settings.cors_origins)
 

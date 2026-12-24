@@ -2,11 +2,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from herd_common.api_pages import add_api_pages
 from herd_common.consumer_schema_gate import (
     start_consumer_when_schema_ready,
     stop_consumer_schema_gate,
 )
 from herd_common.cors import add_cors_middleware
+from herd_common.exact_paths import answer_exact_paths
 from herd_common.internal_client import internal_client_lifespan
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
@@ -69,7 +71,14 @@ app = FastAPI(
     # reason (issue #846).
     version="1.0.0",
     lifespan=lifespan,
+    openapi_url=None,
 )
+
+# The description and its pages, which work under the gateway's prefix (issue #2335).
+add_api_pages(app)
+
+# A route answers at its own path; any other path is a 404 (herd_common.exact_paths).
+answer_exact_paths(app)
 
 add_cors_middleware(app, settings.cors_origins)
 

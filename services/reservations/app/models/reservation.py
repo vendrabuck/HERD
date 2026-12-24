@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 
 from herd_common.enums import TopologyType
+from herd_common.timeutil import to_utc_instant
 from sqlalchemy import (
     JSON,
     DateTime,
@@ -311,6 +312,16 @@ class Reservation(Base):
         if self.status not in ENDED_STATUSES:
             return {}
         return {m.device_id: m.device_name for m in self.devices if m.device_name}
+
+    @property
+    def device_added_at(self) -> dict[uuid.UUID, datetime]:
+        """The `device_added_at` a reservation response carries (RES-VIEW-11): when each
+        device joined, only while the reservation is ACTIVE, the one status live edit
+        works in. A device removed and added again has the later time, since its
+        membership is a new row. It knows nothing of the caller, as `device_names`."""
+        if self.status != ReservationStatus.ACTIVE:
+            return {}
+        return {m.device_id: to_utc_instant(m.added_at) for m in self.devices if m.added_at}
 
     @property
     def wiring_refusal(self) -> dict | None:
