@@ -98,6 +98,8 @@ describe("bookingDiffers: a booking would hold something else (issue #2343)", ()
     // Its line still ends on the element.
     const lineOn = (id: string) => ({ ...withCarrier, edges: [AB, { ...AV, target: id }] });
     expectBothWays(lineOn("n-w"), lineOn("n-v"), true);
+    const carriesA = { ...V, data: { ...V.data, device: { id: "d-a" } } } as AnyNode;
+    expectBothWays(nodes(A, B, carriesA), SAVED, false);
     // The server reads its routes as that device's.
     const routed = { ...carrier, data: { ...carrier.data, l3: { routes: [ROUTE] } } } as AnyNode;
     expectBothWays({ ...SAVED, nodes: [...SAVED.nodes, routed] }, withCarrier, true);
