@@ -1751,7 +1751,7 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
   saved once, so a change of the owner alone never saves an empty search over the saved
   one; only an emptied search box (INV-LIST-8) and Clear filters do (OPS-PREF-12; issues
   #985 and #2253). \
-  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergePreLoadFilter`) \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `mergeUnsavedFilter`) \
   Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`a status change before the load keeps the saved search (the issue's observation)`, `a search typed before the load wins over the saved search`, `nothing is sent while the load is pending, however many writes are made`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`)
 - **TOPO-UILIST-4.** The selection covers the current page only and clears on any page,
   sort, search, or owner change; a search counts from its first keystroke. No selection,
