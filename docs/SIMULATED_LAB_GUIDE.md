@@ -108,8 +108,8 @@ one time.
 6. **Reserve it.** Click **Reserve Topology (2 devices)**. In the **Create
    Reservation** dialog, set **Start time** and **End time**, optionally fill in
    **Purpose**, and click **Create**.
-7. **Watch the route go in.** The reservation becomes `ACTIVE` as soon as its
-   devices are held; the wiring is applied after that, so an `ACTIVE` reservation
+7. **Watch the route go in.** At its start time the reservation becomes `ACTIVE` as
+   soon as its devices are held; the wiring is applied after that, so an `ACTIVE` reservation
    does not yet mean that the route is on the router. Open the reservation's detail
    modal and its **Wiring** tab: within a few seconds the `nos-lab-frr` row under
    **L3 route pins** reads status `ACTIVE`, "1 route". A route the router refused
@@ -144,8 +144,9 @@ The same shape works for a VLAN on the seeded SR Linux node, using the cabling
 the seed already created (no extra port or cable needed): build a topology with
 `nos-lab-dut-1` and `nos-lab-dut-2` as nodes and an edge directly between them
 (no switch node on the canvas; the pathfinder resolves the path through
-`nos-lab-srl`'s `ethernet-1/1` and `ethernet-1/2`). Reserve it, and once ACTIVE
-the Wiring tab's **L2 VLAN memberships** section shows the allocated VLAN.
+`nos-lab-srl`'s `ethernet-1/1` and `ethernet-1/2`). Reserve it; shortly after it
+becomes `ACTIVE`, the Wiring tab's **L2 VLAN memberships** section shows the allocated
+VLAN.
 Verify independently with:
 
 ```bash
@@ -184,12 +185,14 @@ Every mock driver reads the same three optional keys from the device's
 `field_data`, and `mock_l2` reads a fourth, `mock_present_vlans`. The execution
 service prefixes every field_data key with `HERD_` before it reaches the
 driver's context dict, so the driver's own docstring refers to them as
-`HERD_mock_fail_actions` etc; you set the bare, unprefixed key on the device.
+`HERD_mock_fail_actions` etc; you set the bare, unprefixed key on the device. A
+`mock_hypervisor` recipe creates its instance before any device exists, so its create and
+destroy calls read the knobs from the default values of the dynamic template's fields.
 
 | Knob | Effect | Worked example |
 |---|---|---|
 | `mock_fail_actions` | Comma-separated action names that return `success: False` instead of succeeding. Drives the FAILED-row path. | Set `field_data.mock_fail_actions` to `add_to_vlan` on an L2 switch device, then reconcile a fork that wires a port into a VLAN: the membership lands as a FAILED row (`tests/integration/test_l2_reconcile.py`'s `test_l2_failed_add_surfaces_and_manual_retry_recovers`). Clear the field back to an empty string and retry; it converges to ACTIVE. |
-| `mock_raise_actions` | Comma-separated action names that raise an exception instead of returning a result. On a switch the action is tried three times and then lands a FAILED row whose error is `driver raised RuntimeError`, the class name only; the event is not redelivered for it. On `mock_hypervisor` a raising `login` or `create_instance` fails the create, so the event is redelivered and, when its deliveries run out, sent to the DLQ. | Set `field_data.mock_raise_actions` to `connect_ports` on an L1 switch device, then reserve a pair cabled through it: the cross-connect lands as a FAILED row, and cancelling the reservation still drives `disconnect_ports` for that pair (`tests/integration/test_failed_teardown.py`). |
+| `mock_raise_actions` | Comma-separated action names that raise an exception instead of returning a result. On a switch the action is tried three times and then lands a FAILED row whose error ends in `driver raised RuntimeError`, the class name only (a `login` that raised reads `driver login failed: driver raised RuntimeError`); the event is not redelivered for it. On `mock_hypervisor` a raising `login` or `create_instance` fails the create, so the event is redelivered and, when its deliveries run out, sent to the DLQ. | Set `field_data.mock_raise_actions` to `connect_ports` on an L1 switch device, then reserve a pair cabled through it: the cross-connect lands as a FAILED row, and cancelling the reservation still drives `disconnect_ports` for that pair (`tests/integration/test_failed_teardown.py`). |
 | `mock_sleep_ms` | Per-call sleep, in milliseconds, before the driver call returns. Exercises the sandbox's own action timeout. | Set `field_data.mock_sleep_ms` to a value larger than the execution service's configured action timeout (`EXECUTION_TIMEOUT_SECONDS`, 30 seconds by default; 10 for `status`) on any mock driver's device to prove a slow driver call is killed and reported rather than hanging the consumer. |
 | `mock_present_vlans` (`mock_l2` only) | Comma-separated VLAN ids, or `*` for every id, that `create_vlan` treats as already on the switch: it answers `created: false` for them and `created: true` for any other id (a dry run answers neither). HERD deletes a VLAN at release only where `create_vlan` answered `created: true` (issue #1769). | Set `field_data.mock_present_vlans` to `*` on one switch of a two-switch chain and leave it empty on the other: cancelling the reservation drives `delete_vlan` only on the switch left empty (`tests/integration/test_vlan_assignment.py`'s `test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on`). |
 

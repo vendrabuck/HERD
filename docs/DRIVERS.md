@@ -247,8 +247,9 @@ When HERD wires a reservation, an action that fails is tried again at once, thre
 attempts in all, 0.2 and then 0.4 seconds apart, `login` and `logout` included; a later
 retry of the wiring starts over with `login`. So every method must be safe to repeat
 after an attempt that failed, timed out, or landed without HERD learning of it. When
-`login` fails all three times, none of the calls planned for that switch is made, and
-`logout` is not called. A health poll, a manual run, and a recipe step make one attempt.
+`login` fails all three times, none of the calls that were to follow it is made, `logout`
+included. A health poll, a configuration apply, a manual run, and a recipe step make one
+attempt.
 
 ---
 
@@ -564,7 +565,8 @@ class Driver:
         Returns:
             dict with at minimum {"success": bool}. On failure, put the
             device's own complaint in "error": that key alone becomes the
-            error HERD stores on the run and on the wiring row.
+            error HERD stores on the run, and on the wiring row after
+            "driver login failed: ".
         """
         ...
 
@@ -624,7 +626,7 @@ class Driver:
 
 | Event | Sequence |
 |---|---|
-| Wiring applied (activation, a saved wiring change of an active reservation, a retry) | login(), disconnect_ports(a, b) for each pair that left the wiring, connect_ports(a, b) for each pair of the wiring that is not connected yet, one whose earlier connect_ports failed included, logout(); at activation there are only connects |
+| Wiring applied (activation, a saved wiring change of an active reservation, a retry) | login(), disconnect_ports(a, b) for each pair that left the wiring, connect_ports(a, b) for each pair of the wiring that is not connected yet, one whose earlier connect_ports failed included until its attempts reach `WIRING_RETRY_MAX_ATTEMPTS` (10 by default; from then on only a manual retry drives it), logout(); at activation there are only connects |
 | Reservation cancelled, completed, or failed | login(), disconnect_ports(a, b) for each pair whose connect_ports succeeded, and for each pair whose connect_ports failed with a retryable reason (a call that timed out may still have landed, issue #1501), logout(); a switch with neither is not contacted. A disconnect_ports of a pair that is not connected must succeed |
 | Scheduled health poll of a device that has a poll interval (its own or its template's) | login(), status(), logout(); a failed login() ends the poll |
 
@@ -635,8 +637,10 @@ no session (see "One process and one instance per action" above).
 
 HERD takes a port of a Layer 1 switch to carry one cross-connect, and a successful
 connect_ports to have replaced whatever its two ports were connected to. So a pair gets no
-disconnect_ports call when another reservation has since connected one of its ports on
-that switch: HERD records the pair as released.
+disconnect_ports call while another reservation holds a connection it has made since on
+one of the pair's ports on that switch: HERD records the pair as released. When that
+later connection has already been released by the time the pair's own release is due,
+the disconnect_ports call is made.
 
 ### Port identity
 
@@ -655,9 +659,10 @@ variables in the driver code.
 
 ### Device field data
 
-Every field defined in the device's template sections is included with the `HERD_`
-prefix. For example, if the device template defines fields `ip_address`, `username`,
-and `password`, the context will contain:
+Every value stored on the device is included, its field's key prefixed with `HERD_`. A
+field left without a value on the device may have no key at all, so read an optional one
+with `context.get`. For example, if the device template defines fields `ip_address`,
+`username`, and `password`, the context will contain:
 
 ```python
 {
@@ -688,9 +693,12 @@ driver contract" instead):
 These keys are written after the template fields. The child's environment carries
 every context key upper-cased, except an entry whose key matches, in any case, the key of
 a password-typed field or of a secret (so `HERD_password`, `HERD_Password`, and
-`HERD_PASSWORD` are all kept out when any of them is a password field's), beside the
-sandbox's own `HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the
-context's. The password exclusion matches a field's entry in any case and never removes
+`HERD_PASSWORD` are all kept out when any of them is a password field's), an entry whose
+key a device template does not define as a field, and, when the stored template does not
+name its fields, every field entry (see "Credentials in returned field_data" below). The
+context itself holds every one of these values, so read a field from the context, never
+from the environment. The environment also carries the sandbox's own
+`HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the context's. The password exclusion matches a field's entry in any case and never removes
 a value the context builder wrote: the builder reports the keys it wrote on that call,
 and those entries are always carried, after every other entry, so a variable they share
 with a field holds the builder's value. A run's stored input masks the same entries.
@@ -778,7 +786,8 @@ driver in cleartext so the driver can authenticate with the device. These values
 - Not in any run an API answers, unless the driver itself returns one, puts one in an
   `error`, or passes one to `record_command`: do not. The device itself is another
   matter: inventory answers an admin the stored value and masks it for every other
-  account
+  account, which gets none of the device's field values when the template does not name
+  its fields
 
 A method's keyword arguments (for `configure`, the configuration itself) reach the child
 the same way, through a second temporary file whose path is the only thing on the
@@ -2215,8 +2224,10 @@ class Driver:
         return {"success": True, "output": {"session": "closed"}}
 
     def configure(self, **kwargs) -> dict:
-        # kwargs come from method_kwargs; expect keys from the AI allowlist
-        # (vlan, ip, hostname, description) for AI-driven calls.
+        # kwargs are the device configuration. A driver with no config_schema() of
+        # its own gets only the keys HERD's registry allows a Management device
+        # (vlan, ip, hostname, description); HERD refuses any other key before
+        # this method runs.
         return {"success": True, "output": {"applied": kwargs}}
 
     def backup(self) -> dict:
