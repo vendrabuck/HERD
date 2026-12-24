@@ -5221,6 +5221,56 @@ def _claim_for_added_devices(
     return claim, [d for d in added_ids if str(d) in added_exclusive]
 
 
+async def _write_prunes_owed_after_edit(
+    db: AsyncSession,
+    reservation: Reservation,
+    device_ids: list[uuid.UUID],
+    added_ids: list[uuid.UUID],
+    removed_ids: list[uuid.UUID],
+) -> tuple[str | None, int | None]:
+    """Write which fork prunes an ACTIVE reservation owes once this edit of its device set
+    commits: the marker and its stamp, on the row the caller has locked (RES-FORK-26).
+
+    The removed devices join the ids an earlier failed prune left pending (issue #462), in
+    the transaction of the edit, so a prune that fails or never runs stays visible and the
+    expiration sweep retries it until it converges. Every device the reservation holds
+    after the edit (`device_ids`) leaves them (issue #2379): its wires and its place on
+    the draft stay as they are.
+
+    Raises UpstreamUnavailable, with nothing kept, when a prune on its way could take a
+    device this edit adds and cabling does not void it. Returns what `_union_prune_marker`
+    discarded of a corrupt stored marker, for the caller to log once the edit stands.
+    """
+    held_ids = {uuid.UUID(str(d)) for d in device_ids}
+    # As committed under the row lock, never as first read.
+    await db.refresh(
+        reservation, ["pending_fork_prune_device_ids", "pending_fork_prune_attempted_at"]
+    )
+    marked = _marked_device_ids(reservation.pending_fork_prune_device_ids)
+    marked_and_held = held_ids & marked
+    if marked_and_held.intersection(added_ids):
+        # A prune that was sent and never answered must not land after the commit. For a
+        # device held already none can be on its way: an attempt names no held device.
+        try:
+            await _void_fork_prune_permits(reservation.id)
+        except Exception:
+            await db.rollback()
+            raise
+    if marked_and_held or marked.intersection(removed_ids):
+        # An attempt under way judged another set of devices, so it may settle nothing any
+        # more: its stamp stands no longer.
+        reservation.pending_fork_prune_attempted_at = _next_prune_stamp(
+            reservation.pending_fork_prune_attempted_at
+        )
+    if not (removed_ids or marked_and_held):
+        return None, None
+    marker, discarded_type, discarded_entries = _union_prune_marker(
+        reservation.pending_fork_prune_device_ids, removed_ids, held_ids
+    )
+    reservation.pending_fork_prune_device_ids = marker or None
+    return discarded_type, discarded_entries
+
+
 async def update_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -5437,32 +5487,15 @@ async def update_reservation(
             db, reservation_id, user_id, observed_status, observed_end, observed_device_ids
         )
 
-    # The devices this edit leaves on the row that a failed prune still names (issue
-    # #2379), read as committed under the row lock, never as first read. Their prune is
-    # no longer owed. For one this edit adds, a prune that was sent and never answered
-    # must not land after the commit, so cabling voids its permit first (RES-FORK-26). For
-    # one held already, no prune can be on its way: an attempt names no held device.
-    held_ids: set[uuid.UUID] = set()
-    marked_and_held: set[uuid.UUID] = set()
+    # The fork prunes the reservation owes after this edit, written with it. ACTIVE only,
+    # like the prune below: PENDING has no fork to prune. A discard is logged after the
+    # commit, so a lost status guard (which keeps nothing) logs nothing.
+    discarded_marker_type: str | None = None
+    discarded_marker_entries: int | None = None
     if device_set_changed and observed_status == ReservationStatus.ACTIVE:
-        held_ids = {uuid.UUID(str(d)) for d in data.device_ids}
-        await db.refresh(
-            reservation, ["pending_fork_prune_device_ids", "pending_fork_prune_attempted_at"]
+        discarded_marker_type, discarded_marker_entries = await _write_prunes_owed_after_edit(
+            db, reservation, data.device_ids, added_ids, removed_ids
         )
-        marked = _marked_device_ids(reservation.pending_fork_prune_device_ids)
-        marked_and_held = held_ids & marked
-        if marked_and_held.intersection(added_ids):
-            try:
-                await _void_fork_prune_permits(reservation_id)
-            except Exception:
-                await db.rollback()
-                raise
-        if marked_and_held or marked.intersection(removed_ids):
-            # An attempt under way judged another set of devices, so it may settle
-            # nothing any more: its stamp stands no longer.
-            reservation.pending_fork_prune_attempted_at = _next_prune_stamp(
-                reservation.pending_fork_prune_attempted_at
-            )
 
     if data.end_time is not None:
         reservation.end_time = data.end_time
@@ -5481,24 +5514,6 @@ async def update_reservation(
             names,
             name_kept=user_id == reservation.user_id,
         )
-
-    # Durable prune marker (issue #462): record the removed devices whose fork wiring
-    # must release in the SAME transaction as the edit, so a failed or crashed prune
-    # below stays visible and the expiration sweep's pending-prune reconciler retries
-    # it until it converges. Union with any ids a prior failed prune left pending, less
-    # the devices the reservation now holds: their wires and their place on the draft
-    # stay as they are.
-    # ACTIVE-only, matching the prune call below: PENDING has no fork to prune.
-    # A stored marker that is not a list of UUIDs is treated as empty, and stored
-    # ids are kept in canonical form (issue #1554); a discard is logged after the
-    # commit below, so a lost status guard (which keeps nothing) logs nothing.
-    discarded_marker_type: str | None = None
-    discarded_marker_entries: int | None = None
-    if observed_status == ReservationStatus.ACTIVE and (removed_ids or marked_and_held):
-        marker, discarded_marker_type, discarded_marker_entries = _union_prune_marker(
-            reservation.pending_fork_prune_device_ids, removed_ids, held_ids
-        )
-        reservation.pending_fork_prune_device_ids = marker or None
 
     reservation.modified_by = user_id
 
