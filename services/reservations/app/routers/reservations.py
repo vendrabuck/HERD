@@ -89,6 +89,7 @@ from app.services.reservation_service import (
     OWNER_CANNOT_SEE_ADDED_DEVICES,
     OWNER_VISIBILITY_UNAVAILABLE,
     PURPOSE_CATEGORY_NONE,
+    AddedDevicesNotVisible,
     AddedDevicesNotVisibleToOwner,
     LongRunningStatusRefused,
     OwnerVisibilityUnavailable,
@@ -395,8 +396,8 @@ async def get_calendar_reservations(
     the client wrote; a bound with no UTC equivalent is a 422 before any lookup.
 
     The only route that answers other users' reservations to a non-admin, so it
-    withholds each one's `wiring_refusal` (RES-FORK-21) and `device_names`
-    (RES-VIEW-10), through `_withhold_from_other_users`.
+    withholds each one's `wiring_refusal` (RES-FORK-21), `device_names` (RES-VIEW-10),
+    and `device_added_at` (RES-VIEW-11), through `_withhold_from_other_users`.
     """
     range_start = _as_utc(range_start, "range_start")
     range_end = _as_utc(range_end, "range_end")
@@ -434,14 +435,16 @@ def _withhold_from_other_users(
 ) -> list[ReservationResponse]:
     """Take out of every answer the caller does not own, unless the caller is an admin,
     what only the owner and an admin may read: the `wiring_refusal` (RES-FORK-21), like
-    the fork itself (RES-FORK-4), and the stored `device_names` (RES-VIEW-10), which the
-    owner could read when they booked and this caller perhaps never could. Every other
+    the fork itself (RES-FORK-4), the stored `device_names` (RES-VIEW-10), which the
+    owner could read when they booked and this caller perhaps never could, and
+    `device_added_at` (RES-VIEW-11), which only live edit needs. Every other
     route that answers a reservation answers only the owner or an admin."""
     if not is_admin:
         for answer in answers:
             if answer.user_id != caller_id:
                 answer.wiring_refusal = None
                 answer.device_names = {}
+                answer.device_added_at = {}
     return answers
 
 
@@ -1049,22 +1052,13 @@ async def update_reservation_by_id(
 ):
     """Update a reservation (end_time, purpose, device_ids). The owner, or an admin
     or superadmin on any owner's reservation (issue #2164, RES-PATCH-2); ACTIVE or
-    PENDING only. An admin's add to another user's reservation is judged against
-    the owner's visibility: 403 for a device the owner cannot see, 503 when that
-    cannot be read (RES-PATCH-7)."""
+    PENDING only. Only a device the edit adds must be visible to a regular user: 403
+    for one that is not; a device already on the reservation may stay or leave
+    whatever they can see now (issue #2281). An admin's add to another user's
+    reservation is judged against the owner's visibility: 403 for a device the owner
+    cannot see, 503 when that cannot be read (RES-PATCH-7)."""
     user_id = uuid.UUID(payload["sub"])
     role = payload.get("role", "user")
-
-    # Non-admin users can only add visible devices
-    if body.device_ids is not None and not _is_admin_role(role):
-        visible = await _fetch_visible_device_ids(user_id, credentials.credentials)
-        if visible is not None:
-            invisible = [str(d) for d in body.device_ids if str(d) not in visible]
-            if invisible:
-                raise HTTPException(
-                    status_code=403,
-                    detail="You do not have access to one or more requested devices",
-                )
 
     token = credentials.credentials
 
@@ -1077,7 +1071,15 @@ async def update_reservation_by_id(
             token=token,
             is_admin=_is_admin_role(role),
             owner_visible_device_ids=_owner_visible_device_ids_reader(token),
+            # A regular user adds only devices they can see; an admin sees every one.
+            caller_visible_device_ids=(
+                None if _is_admin_role(role) else lambda: _fetch_visible_device_ids(user_id, token)
+            ),
         )
+    except AddedDevicesNotVisible:
+        raise HTTPException(
+            status_code=403, detail="You do not have access to one or more requested devices"
+        ) from None
     except AddedDevicesNotVisibleToOwner:
         raise HTTPException(status_code=403, detail=OWNER_CANNOT_SEE_ADDED_DEVICES) from None
     except OwnerVisibilityUnavailable:
@@ -2094,9 +2096,9 @@ async def _fetch_visible_device_ids(user_id: uuid.UUID, token: str) -> set[str] 
     the 403 pre-check. That is safe on create and PATCH only because the device
     fetch that follows goes through inventory's POST /devices/batch with the
     caller's token, which omits every device outside a non-admin's visibility and
-    fails closed, so an invisible device is still refused as not found
-    (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations, or facts about
-    them, may use this lenient form: the calendar and POST /availability use
+    fails closed, so an invisible device being booked or added is still refused as
+    not found (RES-CREATE-8, RES-PATCH-7). Nothing that RETURNS reservations, or facts
+    about them, may use this lenient form: the calendar and POST /availability use
     `_fetch_visible_device_ids_strict` and fail closed (issues #1000, #1939).
     """
     try:

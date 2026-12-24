@@ -35,14 +35,19 @@ dry run sends none, so it has no turn. Its space:
     after a claim that the database refused with a statement error;
   - the places of a tick: applies that cannot go yet take none from another device's job.
 
+A third invariant (issue #2301, CFG-STATE-7): a claim that no longer holds its job at the
+moment before the send sends nothing. A scheduler paused after its last check meets, when
+it goes on, its job still held, swept and claimed by nobody, swept and cancelled, or swept
+and sent by another scheduler.
+
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
 its own, created and committed for the test and dropped after, whose tables are built from
 the models and which already holds another device's jobs in every status, asserted
 unchanged. The gate's own scheduler ticks over the inventory schema, so a due job seeded
 there could be fired by it in the middle of a test; the suite writes nothing to that
 schema (its only statements there are the scratch schemas' CREATE and DROP and the schema
-check). The call to execution is patched, and so is the creator check, except in the test of
-the account's state, which fakes the peers that check asks.
+check). The call to execution and the read of a run are patched, and so is the creator check,
+except in the test of the account's state, which fakes the peers that check asks.
 
 Env contract identical to the other inventory live-pg suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
@@ -210,8 +215,14 @@ async def lab(monkeypatch):
             lab.executed.append(job.id)
             return "success", uuid.uuid4(), None
 
+        async def no_such_run(client, run_id):
+            # Every send here is answered, so a job still `running` is one whose scheduler
+            # died before its send: execution never had its run (CFG-STATE-10).
+            return None
+
         monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
         monkeypatch.setattr(apply_scheduler, "_post_internal_execute", execute)
+        monkeypatch.setattr(apply_scheduler, "_read_run", no_such_run)
         monkeypatch.setattr(settings, "apply_job_check_retry_seconds", 600)
         yield lab
         assert await lab.foreign() == before
@@ -428,6 +439,60 @@ async def test_a_claim_another_scheduler_took_over_puts_nothing_back(lab, monkey
     job = await lab.row(job_id)
     assert (job.status, job.claimed_at) == ("running", theirs)
     assert (job.check_unanswered_since, job.check_unanswered_at) == (None, None)
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "swept", "cancelled", "sent by another"])
+async def test_a_scheduler_that_paused_before_its_send_sends_only_under_its_claim(
+    lab, monkeypatch, meanwhile
+):
+    """Scheduler 1 stops after its check of the earlier apply A, and goes on after what
+    happened `meanwhile`. Sent again it would leave the device on A, or after a cancel that
+    was answered 204."""
+    first = await lab.job(due=timedelta(seconds=-50))
+    second = await lab.job(due=timedelta(seconds=-40))
+    paused, go_on = asyncio.Event(), asyncio.Event()
+
+    async def creator_check(job):
+        if not paused.is_set():
+            paused.set()
+            await go_on.wait()
+        return True
+
+    monkeypatch.setattr(apply_scheduler, "_creator_still_authorized", creator_check)
+
+    async def scheduler_1():
+        async with lab.sf() as db:
+            job = await db.get(DeviceConfigApplyJob, first)
+            await apply_scheduler.fire_job(db, job, client=None, claimed_at=long_ago)
+
+    age = 0 if meanwhile == "nothing" else apply_scheduler.stale_running_after() + 1
+    long_ago = datetime.now(timezone.utc) - timedelta(seconds=age)
+    one = asyncio.create_task(scheduler_1())
+    await asyncio.wait_for(paused.wait(), WAIT_SECONDS)
+    async with lab.sf() as other:
+        swept = await apply_scheduler._resweep_stale_running(other, datetime.now(timezone.utc))
+        assert swept == (0 if meanwhile == "nothing" else 1)
+        if meanwhile == "cancelled":
+            await cancel_apply_job(first, ADMIN, other)
+    if meanwhile == "sent by another":
+        await apply_scheduler._fire_jobs(lab.sf, [first, second], client=None)
+        assert lab.executed == [first, second]
+    theirs = [(await lab.row(j)).run_id for j in (first, second)]
+    go_on.set()
+    await asyncio.wait_for(one, WAIT_SECONDS)
+
+    statuses = [(await lab.row(j)).status for j in (first, second)]
+    assert (statuses, lab.executed) == {
+        "nothing": (["success", "pending"], [first]),
+        "swept": (["pending", "pending"], []),
+        "cancelled": (["cancelled", "pending"], []),
+        "sent by another": (["success", "success"], [first, second]),
+    }[meanwhile]
+    if meanwhile == "sent by another":
+        assert [(await lab.row(j)).run_id for j in (first, second)] == theirs
+    due = await apply_scheduler._list_due_job_ids(lab.sf, datetime.now(timezone.utc))
+    await apply_scheduler._fire_jobs(lab.sf, due, client=None)
+    assert lab.executed == ([second] if meanwhile == "cancelled" else [first, second])
 
 
 async def test_the_listing_takes_untried_jobs_first_then_the_longest_waiting(lab):

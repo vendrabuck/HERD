@@ -34,6 +34,7 @@ import io
 import json
 import logging
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import HTTPException
@@ -135,6 +136,18 @@ JSON_CELL_UNREADABLE_REASON = "a JSON cell is nested too deeply or holds a numbe
 ROW_NOT_AN_OBJECT_REASON = "row is not an object"
 NAME_NOT_A_STRING_REASON = "name: must be a string"
 
+# A row whose own name names nothing the import may write (issue #2377). The second: no
+# stored device or template has the name as the row writes it, and one has it without
+# the spaces at its ends. Writing the row there would replace that one's values with
+# another's, so the row is refused; the reason names both, as an admin may list every
+# device and template and only an admin runs an import (INV-BULK-1).
+MISSING_NAME_REASON = "missing required field: name"
+NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+    "no {kind} is named {written!r}, but one is named {stored!r}, and the names differ "
+    "only by a space at the start or end; correct the name to update {stored!r}, or give "
+    "a new {kind} another name"
+)
+
 # A reference cell (`template_name`, `driver_name`, `hypervisor_name`) that is present,
 # not null, and not a string, in a JSON import; and a poll interval cell that is not
 # a whole number. `{field}` is the column's name, never its value.
@@ -143,6 +156,15 @@ POLL_NOT_A_WHOLE_NUMBER_REASON = "poll_interval_seconds: must be a whole number"
 # A JSON cell (`field_data`, `sections`) in a JSON import that is neither an object,
 # a list, nor JSON text (a number or a boolean).
 JSON_CELL_NOT_JSON_REASON = "a JSON cell must be an object, a list, or JSON text"
+
+# A row for an existing device that names another template (issue #2336): the update
+# route cannot move a device either, so the row is refused rather than reported as an
+# update that left the template as it was. The reason names both templates: only an
+# admin runs an import (INV-BULK-1), and an admin may list every template.
+DEVICE_ON_ANOTHER_TEMPLATE_REASON = (
+    "the device is on template {stored!r} and the row names {named!r}; "
+    "an import cannot move a device to another template"
+)
 
 # A row the database refuses. The reason names the refusal's class, read from the
 # SQLSTATE Postgres (asyncpg) gives, or the error code SQLite gives, never from the
@@ -242,6 +264,16 @@ def _text_cell(raw_row: dict[str, Any], field: str) -> str:
     return value.strip()
 
 
+def _reference_cell(raw_row: dict[str, Any], field: str, stored: Mapping[str, uuid.UUID]) -> str:
+    """The name a reference cell gives, "" when absent, null, or empty: as the row
+    writes it when a `stored` name is exactly that, else stripped. A stored name may have
+    an outer space, or be nothing but spaces (the API keeps both), and an export writes
+    it as stored, so beside `Twin` and `Twin ` each name finds its own."""
+    stripped = _text_cell(raw_row, field)
+    written = raw_row.get(field)
+    return written if written in stored else stripped
+
+
 class _RowName(BaseModel):
     """A row's name, checked before the importer looks it up by name: a name holding
     a NUL character is a schema error naming the field, the one the create and update
@@ -261,6 +293,27 @@ def _row_shape_reason(raw_row: Any) -> str | None:
     name = raw_row.get("name")
     if name is not None and not isinstance(name, str):
         return NAME_NOT_A_STRING_REASON
+    return None
+
+
+async def _name_refusal(
+    db: AsyncSession, model: type[Device] | type[DeviceTemplate], kind: str, name: str
+) -> str | None:
+    """Why the row may not be written under its own `name`, or None when it may: a
+    stored row has the name exactly as written, and is the one the row updates, or none
+    has it with or without its outer spaces, and the row creates one. Only a name with an
+    outer space costs a query here."""
+    trimmed = name.strip()
+    if name == trimmed:
+        return None if name else MISSING_NAME_REASON
+    rows = await db.execute(select(model.name).where(model.name.in_((name, trimmed))))
+    stored = set(rows.scalars())
+    if name in stored:
+        return None
+    if not trimmed:
+        return MISSING_NAME_REASON
+    if trimmed in stored:
+        return NAME_DIFFERS_BY_OUTER_SPACE_REASON.format(kind=kind, written=name, stored=trimmed)
     return None
 
 
@@ -557,6 +610,15 @@ def _coerce_int(value: Any) -> int | None:
         raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON) from None
 
 
+def _device_poll_cell(value: Any) -> int | None:
+    """A device row's poll interval cell: `_coerce_int`, with a JSON number that has a
+    fraction refused too. Cut to a whole number, the row would be reported as written
+    while the device held another value than the row says (issue #2336)."""
+    if isinstance(value, float) and not value.is_integer():
+        raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON)
+    return _coerce_int(value)
+
+
 def _coerce_bool(value: Any, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -632,16 +694,22 @@ async def _import_device_rows(
         if shape_reason is not None:
             report.rows.append(RowResult(row=index, action="reject", reason=shape_reason))
             continue
-        name = (raw_row.get("name") or "").strip()
+        name = raw_row.get("name") or ""
         try:
-            if not name:
+            _RowName(name=name)
+            refusal = await _name_refusal(db, Device, "device", name)
+            if refusal is not None:
                 report.rows.append(
-                    RowResult(row=index, action="reject", reason="missing required field: name")
+                    RowResult(
+                        row=index,
+                        action="reject",
+                        identity=name if name.strip() else None,
+                        reason=refusal,
+                    )
                 )
                 continue
-            _RowName(name=name)
 
-            template_name = _text_cell(raw_row, "template_name")
+            template_name = _reference_cell(raw_row, "template_name", template_ids_by_name)
             if not template_name:
                 report.rows.append(
                     RowResult(
@@ -665,7 +733,7 @@ async def _import_device_rows(
                 continue
 
             field_data = _coerce_json_cell(raw_row.get("field_data"), {})
-            poll = _coerce_int(raw_row.get("poll_interval_seconds"))
+            poll = _device_poll_cell(raw_row.get("poll_interval_seconds"))
 
             existing = (
                 await db.execute(select(Device).where(Device.name == name))
@@ -685,16 +753,30 @@ async def _import_device_rows(
                         )
                     )
                     continue
+                # Only an absent, null, or empty status is the default: any other value
+                # that is not a status, 0 and false included, is the schema's to refuse.
+                status = raw_row.get("status")
                 create = DeviceCreate(
                     name=name,
                     template_id=template_id,
                     topology_type=raw_row.get("topology_type"),
-                    status=raw_row.get("status") or "AVAILABLE",
+                    status="AVAILABLE" if status in (None, "") else status,
                     field_data=field_data,
                     poll_interval_seconds=poll,
                 )
                 await create_device(db, create, created_by=actor_id, created_by_name=actor_name)
                 report.rows.append(RowResult(row=index, action="create", identity=name))
+            elif existing.template_id != template_id:
+                report.rows.append(
+                    RowResult(
+                        row=index,
+                        action="reject",
+                        identity=name,
+                        reason=DEVICE_ON_ANOTHER_TEMPLATE_REASON.format(
+                            stored=existing.template.name, named=template_name
+                        ),
+                    )
+                )
             else:
                 # Build the update kwargs conditionally, as the template importer
                 # does (issue #283): a column the row omits, or leaves empty, is
@@ -712,9 +794,13 @@ async def _import_device_rows(
                 if poll is not None:
                     update_kwargs["poll_interval_seconds"] = poll
                 update = DeviceUpdate(**update_kwargs)
-                await update_device(
+                updated = await update_device(
                     db, existing.id, update, modified_by=actor_id, modified_by_name=actor_name
                 )
+                if updated is None:
+                    # Another request deleted the device after the lookup above: the row
+                    # is refused with the create path's detail for the same case.
+                    raise HTTPException(status_code=404, detail="Device not found")
                 report.rows.append(RowResult(row=index, action="update", identity=name))
         except HTTPException as exc:
             await db.rollback()
@@ -799,17 +885,23 @@ async def _import_template_rows(
         if shape_reason is not None:
             report.rows.append(RowResult(row=index, action="reject", reason=shape_reason))
             continue
-        name = (raw_row.get("name") or "").strip()
+        name = raw_row.get("name") or ""
         try:
-            if not name:
+            _RowName(name=name)
+            refusal = await _name_refusal(db, DeviceTemplate, "template", name)
+            if refusal is not None:
                 report.rows.append(
-                    RowResult(row=index, action="reject", reason="missing required field: name")
+                    RowResult(
+                        row=index,
+                        action="reject",
+                        identity=name if name.strip() else None,
+                        reason=refusal,
+                    )
                 )
                 continue
-            _RowName(name=name)
 
             driver_id: uuid.UUID | None = None
-            driver_name = _text_cell(raw_row, "driver_name")
+            driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
             if driver_name:
                 driver_id = driver_ids_by_name.get(driver_name)
                 if driver_id is None:
@@ -824,7 +916,7 @@ async def _import_template_rows(
                     continue
 
             hypervisor_id: uuid.UUID | None = None
-            hypervisor_name = _text_cell(raw_row, "hypervisor_name")
+            hypervisor_name = _reference_cell(raw_row, "hypervisor_name", hypervisor_ids_by_name)
             if hypervisor_name:
                 hypervisor_id = hypervisor_ids_by_name.get(hypervisor_name)
                 if hypervisor_id is None:

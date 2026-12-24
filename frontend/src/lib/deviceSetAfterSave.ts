@@ -10,10 +10,19 @@ import { deviceText } from "@/lib/reservationRefusal";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { namedRefusalText } from "@/lib/windowConflictToast";
 
-/** A Commit of a canvas with no device, refused before anything is sent: the PATCH that
- * follows the save refuses an empty device set (RES-PATCH-6). */
+/** A Commit that would leave the reservation with no device, refused before anything is
+ * sent: the PATCH that follows the save refuses an empty device set (RES-PATCH-6). */
 export const NO_DEVICE_COMMIT_TEXT =
   "A reservation needs at least one device. Keep one on the canvas, or end the reservation instead";
+
+/** A Commit whose reservation could not be read, or not read again: nothing was sent. */
+export const RESERVATION_UNREAD_COMMIT_TEXT =
+  "Could not load this reservation, so nothing was committed; reload the page to try again";
+/** A Commit that cannot tell a device taken off the canvas from one it never held, since
+ * the version the draft names, which may not be the last one, could not be read: nothing
+ * was sent (TOPO-UIFORK-17). */
+export const COMMITTED_CANVAS_UNREAD_TEXT =
+  "Could not read the saved version your draft was edited from, so nothing was committed. Commit again to retry.";
 
 /** The last line of an add refused for a line of the last committed canvas (RES-PATCH-8). */
 export const COMMIT_WITHOUT_NEW_DEVICES_TEXT =
@@ -26,9 +35,10 @@ export const TAKE_LINE_OFF_IN_LIVE_EDIT_TEXT =
 
 export const TAKE_REFUSED_OFF_TEXT =
   "Take each refused device off the canvas, or ask an admin for access to it, then commit.";
-/** After a 403, whose sentence does not say which device it is about. */
+/** After a 403, whose sentence does not say which device it is about: one that stays on
+ * the reservation, drawn on the canvas or not. */
 export const ASK_FOR_ACCESS_TEXT =
-  "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. Ask an admin for access to it, then commit.";
+  "One of the reservation's devices is no longer visible to you, or to the reservation's owner. Ask an admin for access to it and commit again before you leave this page, or ask the admin to make the change.";
 export const RELOAD_RESERVATION_TEXT = "Reload the page to see the reservation as it is now.";
 
 const TOAST_ID = "device-set-after-save";
@@ -47,7 +57,7 @@ const CHANGED_BY_ANOTHER_EDIT =
  * an answer the client could read, or with a 500 or a gateway's 502 or 504, the devices
  * may already be off.
  */
-function knownUnchanged(status: number | null): boolean {
+export function knownUnchanged(status: number | null): boolean {
   return status !== null && (status < 500 || status === 503);
 }
 
@@ -69,8 +79,8 @@ function nextStep(err: unknown): string {
 
 /**
  * The toast of a live-edit Commit whose canvas was stored and whose device set was not
- * (TOPO-UIFORK-2, issue #2240): what stands, with the devices the canvas no longer draws
- * and the reservation still holds; why, in the refusal's own names or the server's
+ * (TOPO-UIFORK-2, issue #2240): what stands, with the devices taken off the canvas that
+ * the reservation still holds; why, in the refusal's own names or the server's
  * sentence; and what to do. "Commit again" is said only where a second try can succeed.
  * Where the devices may already be off (`knownUnchanged`), the text does not say they
  * are still on.
@@ -83,17 +93,14 @@ export function deviceSetAfterSaveText(
   const count = removedIds.length;
   const devices = count === 1 ? "1 device" : `${count} devices`;
   const unchanged = knownUnchanged(responseStatus(err));
-  const stands =
-    count === 0
-      ? `Canvas saved, but the reservation's devices were not ${unchanged ? "updated" : "confirmed"}.`
-      : unchanged
-        ? `Canvas saved, but ${devices} ${count === 1 ? "is" : "are"} still on the reservation: `
-        : `Canvas saved, but taking ${devices} off the reservation was not confirmed: `;
+  const stands = unchanged
+    ? `Canvas saved, but ${devices} ${count === 1 ? "is" : "are"} still on the reservation: `
+    : `Canvas saved, but taking ${devices} off the reservation was not confirmed: `;
   const names = removedIds.slice(0, STILL_BOOKED_SHOWN).map((id) => deviceText(id, nameOf));
   if (count > STILL_BOOKED_SHOWN) names.push(`and ${count - STILL_BOOKED_SHOWN} more`);
   const reason = namedRefusalText(err, nameOf) ?? loadFailureDetail(err);
   return [
-    count === 0 ? stands : `${stands}${names.join(", ")}.`,
+    `${stands}${names.join(", ")}.`,
     /[.!?]$/.test(reason) ? reason : `${reason}.`,
     nextStep(err),
   ].join(" ");
