@@ -51,7 +51,12 @@ from herd_common.l3_validation import (
     usable_virtual_routers,
     validate_one_route,
 )
-from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 from app.schemas.topology import InvalidRoute
@@ -152,12 +157,9 @@ class L3InventoryContext:
         try:
             parsed: list[tuple[uuid.UUID, Any]] = []
             for item in read_json_body(resp, expect=list):
-                if not isinstance(item, dict) or "id" not in item:
+                if not isinstance(item, dict) or not is_uuid_text(item.get("id")):
                     raise UpstreamBodyUnusable(WRONG_FIELD)
-                try:
-                    parsed.append((uuid.UUID(str(item["id"])), item.get("connection_type")))
-                except ValueError:
-                    raise UpstreamBodyUnusable(WRONG_FIELD) from None
+                parsed.append((uuid.UUID(item["id"]), item.get("connection_type")))
         except UpstreamBodyUnusable as exc:
             raise L3ConfigUnavailable(
                 f"inventory device batch fetch answered an unusable body: {exc.reason}"
@@ -218,10 +220,9 @@ class L3InventoryContext:
             config = body.get("config")
             if config is not None and not isinstance(config, dict):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
-            try:
-                version_id = uuid.UUID(str(body["id"])) if body.get("id") else None
-            except ValueError:
-                raise UpstreamBodyUnusable(WRONG_FIELD) from None
+            if body.get("id") and not is_uuid_text(body["id"]):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            version_id = uuid.UUID(body["id"]) if body.get("id") else None
         except UpstreamBodyUnusable as exc:
             raise L3ConfigUnavailable(
                 f"inventory config fetch answered an unusable body: {exc.reason}"

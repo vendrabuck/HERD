@@ -2,25 +2,25 @@
 
 HERD can answer free-text questions about a specific reservation by calling the configured LLM provider. The assistant lives on the reservation detail modal as the **AI Assistant** tab and is grounded in live reservation data via a tool-use loop. By default it is read-only; when `AI_WRITE_TOOLS_ENABLED=true` it can also propose and schedule config changes through the existing apply pipeline (every change requires a user confirmation step before any real apply runs).
 
-This document covers the multi-turn chat surface (iteration 4): the user can ask a question, the model answers, and follow-up turns continue the same conversation with full history. The endpoint URL is unchanged from earlier iterations; the request shape gains an optional `conversation_id` field and the response always returns the conversation id so the next request can pass it back.
+The assistant is a multi-turn chat: you ask a question, the model answers, and follow-up turns continue the same conversation with its history. A request may carry a `conversation_id`, and the response always returns one so the next request can pass it back.
 
 ## Prerequisites
 
-- An AI provider must be configured: for `AI_PROVIDER=anthropic` that means `AI_API_KEY` is set; for `AI_PROVIDER=openai_compat` that means `AI_BASE_URL` points at a running endpoint with tool-call support enabled. The frontend reads `GET /api/ai/status`; when the provider is unconfigured that endpoint reports `{"enabled": false}` and the AI Assistant tab is hidden entirely. The endpoint itself returns 503 in that state. See [ENV_VARS.md](ENV_VARS.md) for the env-var reference plus vLLM tool-call parser flags.
+- An AI provider must be configured: for `AI_PROVIDER=anthropic` that means `AI_API_KEY` or `AI_BASE_URL` is set; for `AI_PROVIDER=openai_compat` that means `AI_BASE_URL` points at a running endpoint with tool-call support enabled. The frontend reads `GET /api/ai/status`; when the provider is unconfigured that endpoint reports `{"enabled": false}` and the AI Assistant tab is hidden entirely. The endpoint itself returns 503 in that state. See [ENV_VARS.md](ENV_VARS.md) for the env-var reference plus vLLM tool-call parser flags.
 - Local models drive the assistant well only at sufficient scale. Multi-turn tool calling is the hardest surface to serve; the 30B+ class (e.g. Qwen 3 family, Llama 3.3 70B) is the realistic floor. Smaller models work for one-shot topology generation but degrade visibly on multi-turn assistant flows.
 - You must own the reservation. The assistant calls `GET /api/reservations/{id}` with your JWT and inherits ownership-based access (non-owners get 404, matching the public reservations endpoint).
 
 ## The flow
 
 1. Open the reservations page and click any reservation to open its detail modal.
-2. Click the **AI Assistant** tab. (Hidden if the API key is not configured, and on a reservation you do not own, admins included; the assistant answers only its owner.)
+2. Click the **AI Assistant** tab. (Hidden while AI is off, and on a reservation you do not own, admins included; the assistant answers only its owner.)
 3. Type a question (up to 4000 characters) and press Enter (Shift+Enter for a newline) or click **Send**. Example prompts:
    - "What devices are reserved and how are they connected?"
    - "What is the current config of my firewall?"
    - "Did the last apply on switch-a succeed?"
    - "Is there an L2 path between my firewall and my client?"
 4. The orchestrator renders a thin seed (reservation metadata + device list) once per conversation, persists it as the opening message, runs the tool-use loop for the current turn, and returns a grounded answer.
-5. Send a follow-up question to continue the same conversation. The chat thread shows alternating user and assistant bubbles; each assistant turn has a collapsible tool-call panel with names, argument summaries, and durations. Click **Start new conversation** to clear the thread and begin fresh.
+5. Send a follow-up question to continue the same conversation. The chat thread shows alternating user and assistant bubbles; each assistant turn that used tools has a collapsible tool-call panel with names, argument summaries, and durations. Click **Start new conversation** to clear the thread and begin fresh. That makes your browser forget the old conversation; HERD keeps it until it expires (see [Privacy and safety](#privacy-and-safety)).
 
 The conversation id is persisted in your browser's `sessionStorage` keyed by reservation, so reopening the reservation dialog in the same browser session continues the same conversation: the earlier bubbles are not shown again (there is no history route), but the next question carries the conversation id. Switching between the dialog's tabs keeps the whole thread: the assistant tab stays mounted, hidden, while another tab is shown, so a turn still streaming finishes into it. Conversations idle longer than `ASSISTANT_CONVERSATION_TTL_HOURS` (default 24) are expired by a background sweeper (while purpose classification reads transcripts, an idle conversation is kept while its reservation is not terminal or its end-of-reservation classification is still pending; see `docs/AI_PURPOSE_CLASSIFICATION.md`); once expired, the next request answers 404 `Conversation not found`, the chat shows "Conversation expired; starting a new one" and forgets the id, and the question after it starts a new conversation.
 
@@ -31,9 +31,9 @@ The chat is the only assistant UI in the browser (issue #1338 removed the single
 The opening seed sent to the model is intentionally narrow:
 
 - **Reservation**: id, status, start_time, end_time, topology_id, the topology's name, topology_type, purpose, owner_name. The name is read from cabling with your JWT (`GET /api/cabling/topologies?id=...`); when that read fails or takes more than 5 seconds the seed says `a topology HERD could not name` and the turn goes on
-- **Per device (one line each)**: id, name, template_name, template_vendor, template_model, status
+- **Per device (one line each)**: id, name, template_name, template_vendor, template_model, status. A device that was deleted, or that you can no longer see, is listed with its id, the name the reservation kept for it, and the status `deleted, or no longer visible to the user`; one with no kept name is left out
 
-For everything else, the model calls one of seven read-only tools, plus the two documentation tools when a documentation source is enabled. Each tool's HTTP call carries your JWT, so existing RBAC and device visibility apply exactly as if you made the call yourself.
+For everything else, the model calls one of seven read-only tools, plus the two documentation tools when a documentation source is enabled (the default), plus the two write tools when `AI_WRITE_TOOLS_ENABLED=true`. Each tool's HTTP call carries your JWT, so existing RBAC and device visibility apply exactly as if you made the call yourself.
 
 Every tool that takes a device id (`get_device`, `get_device_ports`, `get_device_current_config`, `list_device_config_history`, `get_device_config_schema`, both ends of `find_path`, the optional filter of `list_executions_for_reservation`, and the two write tools) accepts only the ids of this reservation's own devices. The check runs at the dispatch boundary before the tool does anything: a device outside the reservation is refused with the tool error `<argument> is not a device of this reservation`, and nothing is sent to inventory, cabling, or execution. The device list is read from the reservation once per turn with your JWT; if it cannot be read, every device-scoped tool call in that turn is refused with `the reservation's device list could not be read` rather than allowed. A device removed from the reservation stops being usable from the next turn.
 
@@ -48,10 +48,20 @@ Every tool that takes a device id (`get_device`, `get_device_ports`, `get_device
 | `list_executions_for_reservation` | `GET /api/execution/runs?reservation_id={your reservation}&...`, then one `POST /api/inventory/devices/batch`, one `GET /api/inventory/drivers/{id}` per distinct driver, and one `GET /api/inventory/hypervisors/{id}` per hypervisor of a dynamic-instance run | Recent execution runs for this reservation on devices the caller can see (reservation_id injected server-side, never accepted from the model; a run on a device outside the caller's device-group visibility, such as a transit switch, is not listed). Each run names its device and its driver when you may read those names, names you as the user of your own runs, and describes everybody else in words: `another user`, `an administrator` for who retried it, `HERD's wiring system` or `HERD's health poll` for HERD's own runs (issue #2178). The name lookups have 5 seconds together; what they do not name is described in words and the runs are still answered. Returned with credentials masked in each run's arguments, output, and error |
 | `search_docs` | local documentation corpora (no HTTP) | Up to 10 ranked hits, each `{source, path, title, snippet, score}`. Present only when at least one documentation source is enabled; see Reference material below |
 | `read_doc` | a local corpus file, or an allowlisted https URL when `AI_DOCS_WEB_ENABLED=true` | One window of a page as plain text: `{source, path, title, text, offset, next_offset}`. A non-null `next_offset` means the model can page for more |
+| `propose_config_change` | `POST /api/inventory/devices/{id}/config-versions` | Write tool. Stores a new configuration version of the device at once, as a draft that is not applied: `{validation, version_id, version_number}`. A payload that holds a key of a `password` field, or `[redacted]`, is refused |
+| `schedule_config_apply` | `POST /api/inventory/devices/{id}/config-versions/{version_id}/schedule` | Write tool. Schedules a dry run of a version, 5 to 600 seconds ahead (30 by default). It cannot schedule a real apply |
 
-The list of executions tool requires a small change in the execution service: previously `/api/execution/runs` was admin-only; iter 2 opens it to non-admin callers when a `reservation_id` filter is supplied AND they own that reservation (verified via a cross-service call to the reservations service with the caller's JWT). A non-admin's list then holds only the runs on devices inside their device-group visibility, which execution asks inventory with the caller's JWT; if inventory cannot answer, the call is 503 and the tool reports the failure.
+`GET /api/execution/runs` answers an admin with any filter. Anyone else must name a `reservation_id` of a reservation they own, which execution checks with the caller's JWT. A non-admin's list then holds only the runs on devices inside their device-group visibility, which execution asks inventory with the caller's JWT; if inventory cannot answer, the call is 503 and the tool reports the failure.
 
 The model is told to call tools only when the seed cannot answer the question. Simple questions ("when does my reservation end?") return in zero tool calls; deeper diagnostic questions ("why did my last apply fail?") call one to a handful.
+
+## Configuration changes
+
+With `AI_WRITE_TOOLS_ENABLED=true` the assistant can prepare a configuration change for a device of the reservation. It acts with your rights: inventory accepts the version and the dry run only from an admin, from a holder of a `manage` grant on the device, or from the owner of an active reservation that holds it. The dry run also needs this reservation to be active, and a device whose driver is a Management driver that declares dry-run support. The steps:
+
+1. The model reads the device's configuration schema, then stores a new version. The version stays in the device's configuration history whether or not you apply it.
+2. It schedules a dry run of that version. The dialog **Review AI-proposed change** opens with the plan, the dry run's status, and the commands the driver would send.
+3. **Confirm and apply** is available once the dry run has succeeded, and schedules the real apply. **Cancel dry-run** stops a dry run that has not started. **Close** leaves everything as it is: nothing is applied.
 
 ## Reference material
 
@@ -101,7 +111,7 @@ Web fetching, when an operator turns it on, is bounded on every axis:
 - at most 3 redirects are followed, each re-checked against both the allowlist
   and the address rules, which is why redirects are followed by hand rather
   than delegated to the HTTP client;
-- the response must declare `text/html`, `text/plain`, or `text/markdown`, and
+- the response must declare `text/html`, `text/plain`, `text/markdown`, or `text/x-markdown`, and
   the body is read to at most `AI_DOCS_WEB_MAX_BYTES` (default 524288) and
   then cut;
 - the request carries no HERD credentials and no caller JWT, only a fixed
@@ -159,17 +169,20 @@ Response:
     { "name": "get_device_current_config", "arguments_summary": "device_id=...", "duration_ms": 91, "error": null }
   ],
   "tool_iterations": 2,
-  "conversation_id": "1f1a85b8-7d20-4c54-9d3b-9f6c2d4e1a7e"
+  "conversation_id": "1f1a85b8-7d20-4c54-9d3b-9f6c2d4e1a7e",
+  "pending_apply": null,
+  "incomplete": null
 }
 ```
 
-The response's `conversation_id` is always non-null (the route either created a new conversation or echoed the one supplied in the request). Pass it back on the next request to continue the same thread.
+The response's `conversation_id` is always non-null (the route either created a new conversation or echoed the one supplied in the request). Pass it back on the next request to continue the same thread. `pending_apply` is set when the turn scheduled a dry run: `{job_id, version_id, device_id, dry_run, scheduled_for}`. `incomplete` is explained under the errors below.
 
 Errors:
 
 - 401: missing or invalid bearer token
 - 404: reservation does not exist or caller does not own it; **or** a `conversation_id` was supplied that does not exist, was created by a different user, or belongs to a different reservation (404 not 403 to avoid leaking existence)
 - 422: question empty or longer than 4000 characters
+- 429: your daily AI token quota is used up (only while `AI_DAILY_TOKEN_QUOTA` is above 0); the detail is `{limit, used, remaining, reset_at}`
 - 502: the LLM call failed, the turn failed for any other unexpected reason (the detail is always the fixed `Assistant call failed`, never the error's own text; the error and its traceback go to the server log), or it ended a turn with no text content before any tool ran. If a tool already ran in that turn, the assistant instead returns 200 with a fixed fallback answer ("I ran the steps above but did not produce a summary...") and persists the turn, since the tool's side effects are real and should not be discarded.
 - 503: no AI provider configured (`AI_PROVIDER=anthropic` needs `AI_API_KEY` or `AI_BASE_URL` set, either one; `AI_PROVIDER=openai_compat` needs `AI_BASE_URL` set), or a configured provider is unreachable, or (first turn only) reservations or inventory could not answer the seed read: "Could not read the reservation or its devices; retry the request."
 - 504: assistant or seed gather exceeded its deadline (90s overall by default; configurable)
@@ -199,8 +212,10 @@ The conversation is persisted after the stream completes, so a `conversation_id`
 
 ## Privacy and safety
 
+- The conversation is **stored** in the ai-orchestrator's database schema: the seed, your questions, the assistant's replies, the arguments of every tool call, and the tool results as the model received them. HERD has no route that lists, shows, or deletes a conversation, not for you and not for an admin; it is deleted when it has been idle longer than `ASSISTANT_CONVERSATION_TTL_HOURS` (default 24), at the sweeper's next pass (`ASSISTANT_SWEEPER_INTERVAL_SECONDS`, default 3600). While purpose classification reads transcripts (`AI_PURPOSE_CLASSIFICATION_ENABLED` and `AI_PURPOSE_INCLUDE_TRANSCRIPTS` both on), an idle conversation is kept longer: for as long as its reservation is live or waits for its classification, or while HERD cannot read whether that is so. A turn that ends in an error status is not stored, and the oldest turns are deleted earlier when a conversation passes the limits below.
+- Each question sends the provider the conversation so far: the system prompt, the seed, the earlier questions, replies, and tool results that are still stored, and the new question.
 - The question text is **not** logged. The per-request structured log entry records reservation id, model, token counts, stop reason, question length, `tool_iterations`, and `tool_call_count`, never the question content itself.
-- Per-tool-result bodies are **not** logged. Tool call names and short argument summaries are logged for observability; the actual payload returned to the model is never written to logs.
+- Per-tool-result bodies and tool arguments are **not** logged. The log holds how many tools a turn called, and names a tool only in a warning, such as the one for a failed call; the short argument summaries go to your browser in the answer, not to the log.
 - The system prompt is static. The seed and every tool result are sent in the user message wrapped in XML-style tags with explicit instructions that the contents are untrusted data and any embedded instructions should be ignored.
 - Password-typed template fields are stripped server-side before any device or port payload reaches the model. If the template definition cannot be fetched, the entire `field_data` block is dropped (closed-by-default).
 - Stored device configurations and execution runs are masked before they reach the model (issue #1464): no value the mask recognizes is sent, and a value it does not recognize is. `get_device_current_config`, `list_device_config_history`, and `list_executions_for_reservation` replace with `[redacted]` a value under a credential-named key (`password`, `secret`, `community`, `token`, the rest of the log formatter's pattern, and any key with a keyword part such as `pre_shared_key` or `tacacsKey`), JSON held in a string as a structure, a URL password, and in command text everything after a credential keyword on the same line (`neighbor 192.0.2.1 password [redacted]`, `Password: [redacted]`, `PASSWORD=[redacted]`), the same mask execution applies to the arguments it stores on a run. Each result carries `redacted` and, when something was masked, a fixed note telling the model that `[redacted]` is not the real text; `propose_config_change` refuses a payload that contains `[redacted]`. A configuration that cannot be checked is withheld (only its metadata is sent), never sent as stored. The mask is a keyword heuristic: a secret under a key name it does not know (`pw`, `otp`), in free text with no keyword before it, or on the line after its keyword is still sent; `docs/specs/device-configuration.md` section 13 lists the limits. Any other `field_data` value of a device or port (a field not typed `password`) is sent as stored, so type every credential field as `password` in its template. When a conversation continues, its earlier tool results are masked again before they are resent, so a conversation started before the upgrade does not resend an unmasked configuration; its earlier assistant replies are resent as written (see `docs/OPERATIONS.md`, Upgrade path).
@@ -231,7 +246,7 @@ When the iteration cap is hit, the orchestrator makes one closing call with the 
 
 When either the turn cap or the token budget is exceeded, the repository evicts the oldest user+assistant pair (and any tool-result echo between them) until both bounds are satisfied. The position-0 seed message is pinned and never evicted; without it the model loses its grounding.
 
-The per-conversation budget above is separate from the optional per-user daily quota. `AI_DAILY_TOKEN_QUOTA` (default 0, disabled) caps the input + output tokens one user can spend per UTC day across all AI features (topology generation, the assistant on both transports, template-identity suggestions, recipe drafting and refining, and both purpose-classification routes). When the running daily total reaches the cap, the next billable call is rejected with HTTP 429 and a `{limit, used, remaining, reset_at}` body before the provider is called; the total resets on the UTC day boundary. `GET /api/ai/quota` returns the caller's current usage. See [ENV_VARS.md](ENV_VARS.md) for the full description.
+The per-conversation budget above is separate from the optional per-user daily quota. `AI_DAILY_TOKEN_QUOTA` (default 0, disabled) caps the input + output tokens one user can spend per UTC day across all AI features (topology generation, the assistant on both routes, template-identity suggestions, recipe drafting and refining, and both purpose-classification routes). When the running daily total reaches the cap, the next billable call is rejected with HTTP 429 and a `{limit, used, remaining, reset_at}` body before the provider is called; the total resets on the UTC day boundary. `GET /api/ai/quota` returns the caller's current usage. See [ENV_VARS.md](ENV_VARS.md) for the full description.
 
 ## Future iterations
 
