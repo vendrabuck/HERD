@@ -9,15 +9,20 @@ from pydantic import BaseModel
 
 from app import login_limits, restart_record
 from app.api_pages import add_api_pages
-from app.auth import create_session_token, require_config_session
+from app.auth import (
+    SESSION_ENDED_DETAIL,
+    create_session_token,
+    require_config_session,
+    session_holds,
+)
 from app.config_schema import CONFIG_SCHEMA, SCHEMA_KEYS
 from app.config_store import (
     DATA_DIR_NOT_WRITABLE_DETAIL,
     STORE_UNUSABLE_DETAIL,
     ConfigAuthError,
     InvalidPassword,
+    SessionEnded,
     bootstrap_from_env,
-    change_password,
     data_dir_remedy,
     data_dir_writable,
     is_configured,
@@ -26,7 +31,9 @@ from app.config_store import (
     load_env_values,
     refused_file_keys,
     save_config,
-    verify_password,
+    settle_stored_record,
+    signed_in_record,
+    store_chosen_record,
 )
 from app.docker_ctl import IN_PROGRESS_ERROR, restart_services
 from app.exact_paths import answer_exact_paths
@@ -44,6 +51,7 @@ async def lifespan(app: FastAPI):
     # starts and serves reads, and the first-boot bootstrap, which writes, is skipped.
     if data_dir_writable():
         bootstrap_from_env()
+        settle_stored_record()
     else:
         logger.error(data_dir_remedy())
     yield
@@ -102,7 +110,8 @@ async def data_dir_not_writable(_request: Request, exc: PermissionError) -> JSON
 async def config_store_unusable(_request: Request, exc: ConfigAuthError) -> JSONResponse:
     """A route that meets an unusable password store answers 503, never a 500.
 
-    Only change-password can: login and /status catch ConfigAuthError themselves.
+    Every route that needs a session can, since the session is held against the
+    stored record; login and /status catch ConfigAuthError themselves.
     load_auth already logged the cause; the body is a constant.
     """
     return JSONResponse(
@@ -120,7 +129,7 @@ class LoginRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     # Only the type is checked here. Which strings may become the password is
-    # config_store.new_password_problem, judged by change_password itself: a
+    # config_store.new_password_problem, judged by store_chosen_record itself: a
     # pydantic refusal would echo the password in the 422, and a lone surrogate
     # in that echo cannot be rendered at all (issue #1428).
     new_password: str
@@ -168,14 +177,16 @@ async def login(req: LoginRequest, request: Request):
             LOGIN_LOCKED_DETAIL,
             headers={"Retry-After": str(wait)},
         )
-    if not verify_password(req.password):
+    record = signed_in_record(req.password)
+    if record is None:
         limiter.record_failure(source)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid password")
     limiter.record_success(source)
-    token = create_session_token()
+    # Both from the record the password was checked against, so a change made
+    # meanwhile ends this session too.
     return {
-        "token": token,
-        "password_changed": is_password_changed(),
+        "token": create_session_token(record),
+        "password_changed": record.get("password_changed") is True,
     }
 
 
@@ -199,14 +210,18 @@ def require_password_rotated(_session: dict = Depends(require_config_session)) -
 @app.post("/change-password")
 async def change_password_endpoint(
     req: ChangePasswordRequest,
-    _session: dict = Depends(require_config_session),
+    session: dict = Depends(require_config_session),
 ):
     try:
-        change_password(req.new_password)
+        record = store_chosen_record(req.new_password, lambda auth: session_holds(session, auth))
     except InvalidPassword as exc:
         # A fixed detail, never the submitted value.
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
-    return {"message": "Password changed"}
+    except SessionEnded:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, SESSION_ENDED_DETAIL) from None
+    # The change ends every session opened before it; this token goes on in place of
+    # the one that made it.
+    return {"message": "Password changed", "token": create_session_token(record)}
 
 
 @app.get("/schema")

@@ -875,6 +875,25 @@ export function configChangePasswordErrorText(err: unknown): string {
 }
 
 /**
+ * The config service's 403 for a save or an apply while the password is one nobody
+ * chose (OPS-CONFIG-9), as `require_password_rotated` in `services/config/app/main.py`
+ * words it; `tests/unit/test_config_development_default.py` holds the two equal.
+ */
+export const CONFIG_CHANGE_FIRST_DETAIL =
+  "Change the config password before modifying or applying configuration";
+
+/** True for that 403 alone, so any other refusal leaves the editor open. */
+export function configChangeFirst(err: unknown): boolean {
+  const status = (err as { response?: { status?: number } } | null | undefined)?.response?.status;
+  return status === 403 && responseDetail(err) === CONFIG_CHANGE_FIRST_DETAIL;
+}
+
+/** True for a 401: the config session has ended, so the page signs in again. */
+export function configSessionEnded(err: unknown): boolean {
+  return (err as { response?: { status?: number } } | null | undefined)?.response?.status === 401;
+}
+
+/**
  * The toast for a refused config save: the page lists the refused settings
  * themselves in its own alert above the Save buttons, where they stay readable
  * until the next save or edit, so the toast only says that nothing was saved.
