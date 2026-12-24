@@ -3148,16 +3148,18 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   `Could not load the report's devices.` and the reason with Retry, in place of the table,
   when it failed with no earlier answer, when one request of a read of more than 500
   devices failed, or when the answer is not a list of devices each with an id, a
-  name, and a template name or null. The CSV button is disabled in each of these states. When a read
-  fails after a usable answer, the table and its CSV stay, under `Could not refresh the
-  report's devices.` with the reason and Retry. The answer holds every device that exists,
-  since only an admin reaches the page, so a device it leaves out was deleted: its hours
-  are under `Deleted devices`, whatever its template was, since no reservation keeps it.
+  name, and a template name or null. The CSV button is disabled in each of these states. When a
+  later read of the same devices fails after a usable answer, the table and its CSV stay,
+  under `Could not refresh the report's devices.` with the reason and Retry; a report that
+  has gained or lost a device asks anew, and the states above are that read's. The answer holds
+  every device asked for that still exists, since only an admin reaches the page, so a
+  device it leaves out was deleted: its hours are under `Deleted devices`, whatever its
+  template was, since a reservation keeps a device's name and not its template.
   A device answered with a null template name is under `No template`, and one whose
   template's name is empty or only white space under `Unnamed template`; By Device says
   the same two under the device's name. A template that has one of these words for its
-  name keeps a row of its own, which in the CSV reads alike. No row reads `Unknown`
-  (issue #2229). \
+  name keeps a row of its own, which in the CSV reads alike. A row reads `Unknown` only
+  for a template of that name (issue #2229). \
   Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `isDeviceList`); `frontend/src/lib/nameLabels.ts` (`deviceTemplateLabel`); `frontend/src/api/inventory.ts` (`fetchDevicesByIds`); `frontend/src/lib/loadState.ts` (`loadState`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
   Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`rolls up by-device hours into a by-template table`, `attributes device 501's hours to its real template, not Unknown (issue #703)`, `shows no row and hands out no CSV while the devices read is out`, `shows the load error in place of the table, and hands out no CSV, when the devices read failed`, `reads again on Retry and shows the templates once the read succeeds`, `shows the load error when one request of a large report's read fails`, `shows the load error when the answer has %s`, `keeps the table and its CSV under a refresh notice when a later read fails`, `tells a deleted device, one with no template, and a blank template name apart, on the page and in the CSV`, `puts every hour under Deleted devices when the read is answered with no device`, `says No data, not an error, when no device has hours, even if the activity rows' read fails`); `frontend/src/test/lib/nameLabels.test.ts` (`the template of a device in an answer that holds every device`); `frontend/src/test/pages/failedReadsUnderTheAppClient.test.tsx` (`waits through one failed request, and shows the answer of the next`, `says the read failed once the second request failed too, and recovers on Retry`); `tests/e2e/test_report_template_read_error_playwright.py` (`test_a_failed_devices_read_shows_an_error_and_retry_shows_the_templates`)
 
