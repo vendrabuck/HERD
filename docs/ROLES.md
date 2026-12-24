@@ -2220,7 +2220,9 @@ three `/api/auth/oidc/` routes (single sign-on, ADR 0016) answer 404 unless
 bearer token, and the callback and the exchange act only for a browser holding the
 one-time cookie the previous step set. `PATCH /api/reservations/{id}`
 applies to a reservation the caller owns, and for an admin or superadmin to any user's
-reservation (issue #2164); a regular user who does not own it gets 404. An admin or
+reservation (issue #2164); a regular user who does not own it gets 404. A device a
+regular user adds must be visible to them, else 403; a device already on the reservation
+may stay or be taken off whether or not they can still see it (issue #2281). An admin or
 superadmin who adds devices to another user's reservation may add only devices that
 user can see. An owner who is an active admin or superadmin sees every device by role,
 so nothing is judged. For any other owner, an added device outside their visibility is
