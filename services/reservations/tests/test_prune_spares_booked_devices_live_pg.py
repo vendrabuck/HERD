@@ -11,7 +11,7 @@ uses, takes no row lock, so only this suite shows who waits for whom:
   marker and has its permit, waits for that row and then finds the device held;
 - the sweep holds the row and has judged the device due a prune: the add waits, then voids
   the permit before it commits, and the prune, still on its way, changes nothing;
-- two sweeps of one marker, and many adds against sweeps at random moments.
+- two sweeps of one marker, and an add that commits at each step of a sweep.
 
 A wait is seen in `pg_stat_activity` under the connection's own application name, never
 assumed from a sleep. Every row is committed in a scratch schema of the test's own that
@@ -19,7 +19,7 @@ holds strangers' reservations first (issue #2245), compared after.
 """
 
 import asyncio
-import random
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -122,7 +122,7 @@ class _Actors:
             start_time=now - timedelta(hours=1),
             end_time=now + timedelta(hours=2),
             status=ReservationStatus.ACTIVE,
-            pending_fork_prune_device_ids=[str(d) for d in marker],
+            pending_fork_prune_device_ids=[str(d) for d in marker] or None,
         )
         async with self.ledger.sessions() as db:
             db.add(row)
@@ -245,10 +245,16 @@ async def test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_fol
     rid = await actors.book(a, marker=[b])
     fork = StandInFork([a, b])
     row_locked = _Gate()
+    real_judge = svc._devices_due_a_prune
 
-    with patch(f"{SVC}._cabling_fork_call", new=fork):
-        # The attempt's stamp is an UPDATE of its own; the judgment is the first FOR UPDATE.
+    async def judge(*args):
         _StopsHoldingTheRow.gate = row_locked
+        return await real_judge(*args)
+
+    with (
+        patch(f"{SVC}._cabling_fork_call", new=fork),
+        patch(f"{SVC}._devices_due_a_prune", new=judge),
+    ):
         sweep = actors.start(actors.sweep())
         await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
         add = actors.start(actors.add(rid, a, b))
@@ -266,6 +272,148 @@ async def test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_fol
     assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
 
 
+async def test_a_sweep_that_read_a_marker_another_settled_prunes_nothing(actors):
+    """The first sweep has read the marker and asked nothing yet; the second prunes the
+    device and clears the marker; a tab that still draws it stores its draft. An edit that
+    adds the device while the first sweep's prune would be on its way voids nothing."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    rid = await actors.book(a, marker=[b])
+    fork = StandInFork([a, b])
+    asking = _Gate()
+    real_ask = svc._ask_fork_prune_permit
+
+    async def ask(*args):
+        if not asking.reached.is_set():
+            await asking.stop()
+        return await real_ask(*args)
+
+    async def the_add_commits():
+        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+
+    with (
+        patch(f"{SVC}._cabling_fork_call", new=fork),
+        patch(f"{SVC}._ask_fork_prune_permit", new=ask),
+    ):
+        first = actors.start(actors.sweep())
+        await asyncio.wait_for(asking.reached.wait(), LIMIT)
+        await asyncio.wait_for(actors.sweep(), LIMIT)
+        assert (fork.asked, await actors.owed(rid)) == ([[str(b)]], "SQL NULL")
+        fork.draw(b)
+        fork.before_a_prune = the_add_commits
+        asking.go.set()
+        await asyncio.wait_for(first, LIMIT)
+        if fork.before_a_prune is not None:
+            await the_add_commits()
+    assert fork.drawn == {str(a), str(b)}, "a prune took a device the add had booked"
+    assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
+
+
+@pytest.mark.parametrize("first_prune", ["ok", "no_fork"])
+async def test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void(actors, first_prune):
+    """The first removal's prune is carried out, or finds no fork yet, and its end is held
+    open. The device is added, wired, and removed again; while the second prune is on its
+    way the first ends and the device is added once more."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    rid = await actors.book(a, b, marker=[])
+    fork = StandInFork([a, b])
+    fork.how = first_prune
+    ending, ended = _Gate(), asyncio.Event()
+    real_clear = svc._clear_pending_fork_prune
+
+    async def clear(*args):
+        if ending.reached.is_set():
+            return await real_clear(*args)
+        await ending.stop()
+        await real_clear(*args)
+        ended.set()
+
+    async def the_first_ends_then_the_add_commits():
+        ending.go.set()
+        await asyncio.wait_for(ended.wait(), LIMIT)
+        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+
+    with (
+        patch(f"{SVC}._cabling_fork_call", new=fork),
+        patch(f"{SVC}._clear_pending_fork_prune", new=clear),
+        patch("herd_common.retry.asyncio.sleep", new=AsyncMock()),
+    ):
+        first = actors.start(actors.add(rid, a))
+        await asyncio.wait_for(ending.reached.wait(), LIMIT)
+        assert fork.drawn == ({str(a)} if first_prune == "ok" else {str(a), str(b)})
+        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+        fork.how = "ok"
+        fork.draw(b)
+        fork.before_a_prune = the_first_ends_then_the_add_commits
+        await asyncio.wait_for(asyncio.gather(first, actors.add(rid, a)), LIMIT)
+
+    assert fork.drawn == {str(a), str(b)}, "a prune sent before the last add took its device"
+    assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
+
+
+async def test_a_sweep_waits_for_the_judgment_of_another_and_voids_its_prune(actors):
+    """The first holds the row as it judges; the second waits to begin, then takes a newer
+    permit and settles the marker while the first one's prune is on its way."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    rid = await actors.book(a, marker=[b])
+    fork = StandInFork([a, b])
+    row_locked = _Gate()
+    real_judge = svc._devices_due_a_prune
+
+    async def judge(*args):
+        if not row_locked.reached.is_set():
+            _StopsHoldingTheRow.gate = row_locked
+        return await real_judge(*args)
+
+    with (
+        patch(f"{SVC}._cabling_fork_call", new=fork),
+        patch(f"{SVC}._devices_due_a_prune", new=judge),
+    ):
+        first = actors.start(actors.sweep())
+        await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
+        second = actors.start(actors.sweep())
+        await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
+
+        async def the_second_settles_it():
+            await asyncio.wait_for(asyncio.shield(second), LIMIT)
+            assert await actors.owed(rid) == "SQL NULL"
+
+        fork.before_a_prune = the_second_settles_it
+        row_locked.go.set()
+        await asyncio.wait_for(first, LIMIT)
+
+    assert (fork.asked, fork.refused_as_void) == ([[str(b)], [str(b)]], 1)
+    assert (fork.drawn, await actors.owed(rid)) == ({str(a)}, "SQL NULL")
+
+
+async def test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_clears(actors):
+    """The clock stands still. The second waits for the row the first one holds as it
+    begins, and reads the stamp the first one stored."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    rid = await actors.book(a, marker=[b])
+    now = datetime.now(timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    begins = _Gate()
+    with patch(f"{SVC}.datetime", new=Clock):
+        _StopsHoldingTheRow.gate = begins
+        first = actors.start(svc._begin_prune_attempt(rid, [b]))
+        await asyncio.wait_for(begins.reached.wait(), LIMIT)
+        second = actors.start(svc._begin_prune_attempt(rid, [b]))
+        await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
+        begins.go.set()
+        (one, owed), (two, owed_too) = await asyncio.wait_for(asyncio.gather(first, second), LIMIT)
+    assert (owed, owed_too) == ([b], [b])
+    assert (one, two) == (now, now + timedelta(microseconds=1))
+    await svc._clear_pending_fork_prune(rid, [b], one)
+    assert await actors.owed(rid) == [str(b)]
+    await svc._clear_pending_fork_prune(rid, [b], two)
+    assert await actors.owed(rid) == "SQL NULL"
+
+
 async def test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held(actors):
     a, b, c = (uuid.uuid4() for _ in range(3))
     rid = await actors.book(a, b, marker=[b, c])
@@ -279,34 +427,49 @@ async def test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held(actor
     assert await actors.owed(rid) == "SQL NULL"
 
 
-async def test_adds_against_sweeps_at_random_moments_never_lose_a_held_device(actors):
-    outcomes = set()
-    for round_number in range(40):
-        a, b = uuid.uuid4(), uuid.uuid4()
-        rid = await actors.book(a, marker=[b])
-        fork = StandInFork([a, b])
-        held_before_the_prune: set[str] = set()
+# Where an add commits, from first to last: before the sweep stamps the row, before its
+# attempt begins, before it asks for a permit, before it judges, as the prune arrives at
+# cabling, and before its end is stored.
+STEPS = [
+    "_stamp_pending_prune_attempt",
+    "_begin_prune_attempt",
+    "_ask_fork_prune_permit",
+    "_devices_due_a_prune",
+    "the_prune_arrives",
+    "_clear_pending_fork_prune",
+]
 
-        async def read_what_is_held(rid=rid, into=held_before_the_prune):
-            into |= await actors.held(rid)
 
-        fork.before_a_prune = read_what_is_held
+@pytest.mark.parametrize("step", STEPS)
+async def test_an_add_that_commits_at_any_step_of_a_sweep_keeps_what_the_fork_holds(actors, step):
+    """The sweep has read the marker and stops before the step until the add committed.
+    Only the prune that was carried out before the add took the device out of the fork."""
+    a, b = uuid.uuid4(), uuid.uuid4()
+    rid = await actors.book(a, marker=[b])
+    fork = StandInFork([a, b])
+    at_the_step = _Gate()
 
-        async def after(seconds: float, call):
-            await asyncio.sleep(seconds)
-            await call
+    if step == "the_prune_arrives":
+        fork.before_a_prune = at_the_step.stop
+        stopping = contextlib.nullcontext()
+    else:
+        real = getattr(svc, step)
 
-        with patch(f"{SVC}._cabling_fork_call", new=fork):
-            await asyncio.wait_for(
-                asyncio.gather(
-                    after(random.uniform(0, 0.03), actors.add(rid, a, b)),
-                    after(random.uniform(0, 0.03), actors.sweep()),
-                ),
-                LIMIT,
-            )
-        taken = set().union(*fork.released)
-        assert not taken & held_before_the_prune, round_number
-        assert await actors.held(rid) == {str(a), str(b)}
-        assert await actors.owed(rid) == "SQL NULL"
-        outcomes.add("pruned first" if taken else "spared")
-    assert "spared" in outcomes
+        async def stop_first(*args, **kwargs):
+            if not at_the_step.reached.is_set():
+                await at_the_step.stop()
+            return await real(*args, **kwargs)
+
+        owner = "app.tasks.expiration" if step == STEPS[0] else SVC
+        stopping = patch(f"{owner}.{step}", new=stop_first)
+
+    with patch(f"{SVC}._cabling_fork_call", new=fork), stopping:
+        sweep = actors.start(actors.sweep())
+        await asyncio.wait_for(at_the_step.reached.wait(), LIMIT)
+        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+        at_the_step.go.set()
+        await asyncio.wait_for(sweep, LIMIT)
+
+    pruned_first = step == "_clear_pending_fork_prune"
+    assert fork.drawn == ({str(a)} if pruned_first else {str(a), str(b)})
+    assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")

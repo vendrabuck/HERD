@@ -45,7 +45,8 @@ class StandInFork:
     - "refused": answered 503, nothing changed;
     - "lost": carried out, and the answer never arrives;
     - "late": the caller gives up waiting, and `land()` carries it out, or not, later;
-    - "down": cabling answers nothing, a permit included.
+    - "down": cabling answers nothing, a permit included;
+    - "no_fork": the fork does not exist yet, a permit included.
 
     `asked` lists the devices each prune named, `released` those each one took out of the
     fork, and `before_a_prune`, when set, runs once between a prune's arrival and its
@@ -74,6 +75,11 @@ class StandInFork:
         answer = {"fork_id": str(uuid.uuid4()), "version_number": 1, "changed": False}
         return httpx.Response(200, json=answer)
 
+    def draw(self, *device_ids) -> None:
+        """A stored draft or a Commit that draws the devices, which voids the permit."""
+        self._permit = "void"
+        self.drawn |= {str(d) for d in device_ids}
+
     def land(self) -> None:
         late, self._late = self._late, []
         for body in late:
@@ -82,6 +88,8 @@ class StandInFork:
     async def __call__(self, method, path, json_body=None, **_kwargs):
         if self.how == "down":
             raise UpstreamUnavailable("cabling is down")
+        if self.how == "no_fork":
+            return httpx.Response(404, json={"detail": "Fork not found"})
         if path.endswith("/prune-permit"):
             self._permit = f"permit-{uuid.uuid4()}"
             return httpx.Response(200, json={"permit": self._permit})

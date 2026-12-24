@@ -1053,10 +1053,11 @@ async def _run_pending_prune_reconcile() -> None:
     idempotent, and success clears exactly the retried ids from the marker
     (set-difference under a row lock, so ids a concurrent PATCH unioned in survive).
 
-    An attempt leaves out every device the reservation holds when it judges them, under
-    the row lock, and cabling refuses a prune that an edit outran, so a device added again
-    is never pruned (RES-FORK-26, issue #2379); `_prune_removed_devices_from_fork` holds
-    the order of the steps.
+    An attempt leaves out every device that another attempt settled since the marker was
+    read here, and every one the reservation holds when it judges them, under the row
+    lock; cabling refuses a prune that an edit outran. So a device added again is never
+    pruned (RES-FORK-26, issue #2379); `_prune_removed_devices_from_fork` holds the order
+    of the steps.
 
     A reservation that went terminal meanwhile drops its marker without a prune:
     terminal teardown releases its wiring from execution's intended ledgers and the
@@ -1067,7 +1068,8 @@ async def _run_pending_prune_reconcile() -> None:
     A selected marker with nothing actionable (not a non-empty list) is healed to SQL
     NULL in any status, under its row lock, before the status branch (issue #1522).
 
-    Every selected row is stamped with this tick's time before anything else is done
+    Every selected row is stamped with this tick's time (unless its stamp is not earlier
+    already) before anything else is done
     with it (issue #1528), whichever branch follows: the attempt (which then fails,
     raises, or converges), the heal, the terminal clear, or the bad-entry clear. So the
     next tick's batch starts with the rows this one did not take, and a row whose

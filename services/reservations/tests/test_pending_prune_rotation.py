@@ -389,7 +389,8 @@ async def test_every_row_the_tick_takes_is_stamped_whatever_branch_follows(branc
 
 @pytest.mark.asyncio
 async def test_only_the_rows_the_tick_takes_are_stamped():
-    """25 marked rows and one unmarked: the 20 taken carry this tick's stamp; the five
+    """25 marked rows and one unmarked: the 20 taken carry a stamp of this tick, each no
+    earlier than the one before it (its attempt stamps it again); the five
     past the cap and the unmarked row are not written at all."""
     oldest = NOW - timedelta(days=1)
     marked = [
@@ -404,8 +405,8 @@ async def test_only_the_rows_the_tick_takes_are_stamped():
 
     stamps = {rid: (await _row(rid)).pending_fork_prune_attempted_at for rid in marked}
     assert ticks == [marked[:BATCH]]
-    assert all(stamps[rid] is not None for rid in marked[:BATCH])
-    assert len({stamps[rid] for rid in marked[:BATCH]}) == 1, "one stamp per tick"
+    taken = [stamps[rid] for rid in marked[:BATCH]]
+    assert None not in taken and taken == sorted(taken)
     assert [stamps[rid] for rid in marked[BATCH:]] == [None] * 5
     untouched = await _row(unmarked)
     assert untouched.pending_fork_prune_attempted_at is None
@@ -442,7 +443,8 @@ async def test_the_stamp_writes_its_column_alone_and_leaves_updated_at(status):
 @pytest.mark.asyncio
 async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
     """The statement the stamp sends: one UPDATE that sets the stamp and assigns
-    updated_at to itself (no new value), keyed by id alone, reading nothing first."""
+    updated_at to itself (no new value), keyed by id, reading nothing first. Only a stamp
+    that is not later already is written over (RES-FORK-26)."""
     rid = await _insert(pending=[str(uuid.uuid4())])
     sent: list[str] = []
 
@@ -457,8 +459,20 @@ async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
 
     assert sent == [
         "UPDATE reservations SET updated_at=reservations.updated_at,"
-        " pending_fork_prune_attempted_at=? WHERE reservations.id = ?"
+        " pending_fork_prune_attempted_at=? WHERE reservations.id = ? AND"
+        " (reservations.pending_fork_prune_attempted_at IS NULL OR"
+        " reservations.pending_fork_prune_attempted_at < ?)"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ahead", [timedelta(0), timedelta(microseconds=1), timedelta(days=1)])
+async def test_the_stamp_never_moves_back(ahead):
+    """An attempt that began after the tick did, or before the clock was set back, holds
+    a stamp no other attempt may ever be given (RES-FORK-26)."""
+    rid = await _insert(pending=[str(uuid.uuid4())], attempted_at=NOW + ahead)
+    assert await _stamp_pending_prune_attempt(rid, NOW) is False
+    assert _naive((await _row(rid)).pending_fork_prune_attempted_at) == _naive(NOW + ahead)
 
 
 @pytest.mark.asyncio

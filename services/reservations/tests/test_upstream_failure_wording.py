@@ -208,7 +208,7 @@ def _booking(**extra) -> dict:
     }
 
 
-async def _insert(status: ReservationStatus, *, topology_id=None, start=None, end=None):
+async def _insert(status: ReservationStatus, *, topology_id=None, start=None, end=None, owed=None):
     async with Session() as s:
         res = Reservation(
             user_id=OWNER,
@@ -220,6 +220,7 @@ async def _insert(status: ReservationStatus, *, topology_id=None, start=None, en
             start_time=start or NOW - timedelta(hours=1),
             end_time=end or NOW + timedelta(hours=2),
             status=status,
+            pending_fork_prune_device_ids=owed,
         )
         s.add(res)
         await s.commit()
@@ -658,13 +659,14 @@ async def test_a_failed_fork_archive_logs_only_the_status(network, caplog):
 
 @pytest.mark.asyncio
 async def test_a_failed_fork_prune_logs_only_the_status(network, caplog):
-    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
+    removed = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY, owed=[str(removed)])
     network.post(f"{CAB}/internal/forks/{rid}/prune-permit").respond(json={"permit": "p"})
     prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").mock(
         return_value=_error_status(503)
     )
     caplog.set_level(logging.DEBUG)
-    await _prune_removed_devices_from_fork_best_effort(rid, [uuid.uuid4()], attempts=2)
+    await _prune_removed_devices_from_fork_best_effort(rid, [removed], attempts=2)
     assert prune.call_count == 2
     assert "Cabling fork prune returned 503" in caplog.text
     _assert_absent(caplog)

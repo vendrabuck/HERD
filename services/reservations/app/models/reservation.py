@@ -206,7 +206,10 @@ class Reservation(Base):
     # selects, before it handles the row, by _stamp_pending_prune_attempt: a narrow
     # UPDATE of this column alone that leaves updated_at where it is. The reconciler
     # orders by it, never-stamped rows first, so a row whose prune keeps failing goes
-    # to the back of the queue instead of holding the batch. Never cleared: a stamp
+    # to the back of the queue instead of holding the batch. Every attempt stamps the row
+    # as it begins, and so does an edit that adds or removes a device whose prune is owed
+    # (_next_prune_stamp, always later than the stored one): an attempt settles only while
+    # its own stamp stands (RES-FORK-26). Never moved back and never cleared: a stamp
     # left from an earlier marker only sorts that row earlier among the stamped ones.
     pending_fork_prune_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
