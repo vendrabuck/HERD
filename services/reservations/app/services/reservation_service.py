@@ -15,7 +15,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -2903,25 +2903,41 @@ async def _check_conflicts(
 class JudgedDevices:
     """What a window judgement needs to know about its devices from inventory: which
     are exclusive (RES-CONFLICT-3) and the dynamic-request id of each instance device
-    (RES-CONFLICT-9)."""
+    (RES-CONFLICT-9); which the caller's own read answered, whose entries in a
+    refusal have booked times for any caller (RES-CONFLICT-6); and which no read
+    answered, each judged exclusive."""
 
     exclusive_device_ids: set[str]
     instance_request_ids: dict[str, uuid.UUID]
+    answered_device_ids: set[str]
+    unread_device_ids: set[str]
 
 
 async def judged_devices_or_all_exclusive(device_ids: list[uuid.UUID], token: str) -> JudgedDevices:
     """The exclusive devices among `device_ids` and the instance devices' request ids,
-    read from inventory with the caller's token. When inventory cannot say (any
-    failure of the read, a device missing from its answer included) every device is
-    judged exclusive, so a device is never judged non-exclusive on a guess (RES-PATCH-4,
-    issue #1939), and no request id is known (RES-CONFLICT-9)."""
+    each device judged by its own record (RES-PATCH-4): the one inventory's batch
+    answers with the caller's token, and for a device that answer leaves out the one
+    read as the system (`_judged_as_system`). A device neither read answers, and every
+    device when the batch itself fails, is judged exclusive with no request id known, so
+    none is judged non-exclusive on a guess (issue #1939).
+
+    Up to two rounds of inventory calls: the caller ends its read transaction first."""
+    asked = {str(d) for d in device_ids}
+    left_out: list[uuid.UUID] = []
     try:
         devices = await _fetch_devices(device_ids, token)
+    except DevicesNotAnswered as exc:
+        devices, left_out = exc.answered, exc.missing
     except Exception:
-        return JudgedDevices({str(d) for d in device_ids}, {})
+        return JudgedDevices(asked, {}, set(), asked)
+    exclusive, unread, request_ids = set(), set(), {}
+    if left_out:
+        exclusive, unread, request_ids, _ = await _judged_as_system(left_out)
     return JudgedDevices(
-        {str(d["id"]) for d in devices if d.get("exclusive", True)},
-        _instance_request_ids(devices),
+        {str(d["id"]) for d in devices if d.get("exclusive", True)} | exclusive | unread,
+        {**_instance_request_ids(devices), **request_ids},
+        asked - {str(d) for d in left_out},
+        unread,
     )
 
 
@@ -3101,7 +3117,8 @@ class WindowClaim:
     """One hold a booking writer is about to create or widen: `device_ids` over the
     half-open [start_time, end_time), judged as `_assert_no_window_conflicts` judges
     it (issue #1952), with the instance devices' request ids inventory answered
-    (RES-CONFLICT-9, issue #1964)."""
+    (RES-CONFLICT-9, issue #1964). `answered_device_ids` are those of its devices that
+    the acting user's own read of inventory answered (RES-CONFLICT-6)."""
 
     device_ids: list[uuid.UUID]
     start_time: datetime
@@ -3110,6 +3127,7 @@ class WindowClaim:
     exclude_id: uuid.UUID | None = None
     window_label: str = "requested window"
     instance_request_ids: Mapping[str, uuid.UUID] | None = None
+    answered_device_ids: set[str] = field(kw_only=True)
 
 
 async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> None:
@@ -3141,6 +3159,7 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
             exclude_id=claim.exclude_id,
             window_label=claim.window_label,
             instance_request_ids=claim.instance_request_ids,
+            answered_device_ids=claim.answered_device_ids,
         )
 
 
@@ -3314,15 +3333,13 @@ def _exclusive_read_with_token(
     token: str,
 ) -> Callable[[list[uuid.UUID]], Awaitable[tuple[set[str], set[str]]]]:
     """The read again of `_report_overlaps_after_exclusive_flip` for a writer acting
-    for a user: inventory's device batch with the caller's token. Any failure of the
-    batch leaves every asked device unread."""
+    for a user, each device by its own record as the writer judged it
+    (`judged_devices_or_all_exclusive`). A failed batch leaves every asked device
+    unread."""
 
     async def read(device_ids: list[uuid.UUID]) -> tuple[set[str], set[str]]:
-        try:
-            devices = await _fetch_devices(device_ids, token)
-        except Exception:
-            return set(), {str(d) for d in device_ids}
-        return {str(d["id"]) for d in devices if d.get("exclusive", True)}, set()
+        judged = await judged_devices_or_all_exclusive(device_ids, token)
+        return judged.exclusive_device_ids - judged.unread_device_ids, judged.unread_device_ids
 
     return read
 
@@ -3828,6 +3845,8 @@ async def create_reservation(
             data.end_time,
             exclusive_ids,
             instance_request_ids=_instance_request_ids(devices),
+            # The read above refuses a create that names a device it did not answer.
+            answered_device_ids={str(d) for d in data.device_ids},
         )
     ]
     await _claim_device_windows(db, claims)
@@ -4235,6 +4254,7 @@ async def apply_provision_result(
                 exclude_id=reservation.id,
                 window_label="reservation's window",
                 instance_request_ids=request_ids,
+                answered_device_ids=set(),  # read as the system; no user is answered
             )
         ]
         try:
@@ -4918,12 +4938,16 @@ class WindowConflict(LookupError):
 
     Its text is the refusal sentence every reader of the 409's `detail` has always
     read; `conflicts` carries what holds each refused device (`DeviceHolds`, in
-    request order), which the routes answer beside it as `conflicts`. A LookupError,
-    so any caller that catches LookupError still catches it.
+    request order), which the routes answer beside it as `conflicts`, each entry built
+    with `answered_device_ids` (RES-CONFLICT-6). A LookupError, so any caller that
+    catches LookupError still catches it.
     """
 
-    def __init__(self, conflicts: list[DeviceHolds], window_label: str):
+    def __init__(
+        self, conflicts: list[DeviceHolds], window_label: str, answered_device_ids: set[str]
+    ):
         self.conflicts = conflicts
+        self.answered_device_ids = answered_device_ids
         # The refusal sentence, built here from device ids and a fixed label; the routes
         # answer this attribute as the 409's `detail`.
         self.detail = (
@@ -4943,6 +4967,7 @@ async def _assert_no_window_conflicts(
     exclude_id: uuid.UUID | None = None,
     window_label: str = "requested window",
     instance_request_ids: Mapping[str, uuid.UUID] | None = None,
+    answered_device_ids: set[str],
 ) -> None:
     """Refuse with WindowConflict (409) when an exclusive device is booked over the window.
 
@@ -4965,7 +4990,7 @@ async def _assert_no_window_conflicts(
     )
     conflicting = [h for h in holds if not h.free]
     if conflicting:
-        raise WindowConflict(conflicting, window_label)
+        raise WindowConflict(conflicting, window_label, answered_device_ids)
 
 
 async def _hold_added_devices_after_edit(
@@ -5240,6 +5265,9 @@ async def update_reservation(
         # If extending, the extended window is claimed for the booked devices
         if new_end > old_end:
             device_ids = [uuid.UUID(str(d)) for d in reservation.device_ids]
+            # Nothing is written yet, so this commit only ends the reads' transaction: no
+            # pooled connection waits on inventory (RES-POOL-1).
+            await db.commit()
             judged = await judged_devices_or_all_exclusive(device_ids, token)
             claims.append(
                 WindowClaim(
@@ -5250,6 +5278,7 @@ async def update_reservation(
                     exclude_id=reservation.id,
                     window_label="extended window",
                     instance_request_ids=judged.instance_request_ids,
+                    answered_device_ids=judged.answered_device_ids,
                 )
             )
 
@@ -5378,6 +5407,8 @@ async def update_reservation(
                         added_exclusive,
                         exclude_id=reservation.id,
                         instance_request_ids=_instance_request_ids(added_devices),
+                        # An added device the caller's read left out was refused above.
+                        answered_device_ids={str(a) for a in added_ids},
                     )
                 )
 

@@ -1616,7 +1616,9 @@ reservation (any reservation for an admin), else 404 `Reservation not found`. On
 admin's answer names the reservations that hold a busy span (`reservation_ids`); a
 non-admin's names no reservation, user, owner, or purpose. A booking refused for a
 time conflict (409) carries the same per-device facts as `conflicts`, beside the
-unchanged `detail` sentence, with no holder named for anyone.
+unchanged `detail` sentence, with no holder named for anyone. A non-admin's
+entry has those facts when their own read of inventory answered the device, and is the
+device's id alone otherwise.
 
 The web UI asks this before saving in the create dialog, the Edit devices dialog, the
 end-time edit, and the AI commit dialog, and shows each busy device with when it is
