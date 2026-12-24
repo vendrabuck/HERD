@@ -138,6 +138,9 @@ a retry without an exclusive device can book a second reservation. The `{id}` in
 `/api/v1/reservations/{id}` path must be a UUID; any other value is answered `422`
 by the facade itself and never reaches reservations.
 
+Write each path exactly as it is given here: `/api/v1/reservations/`, with a slash at its
+end, is not a route and answers `404` `Not Found`.
+
 A request body, path, or query that does not have the documented shape (a field
 missing, a value of the wrong type, a body that is not JSON) is answered `422` with a
 validation list, by the facade or by the reservations service behind it:
