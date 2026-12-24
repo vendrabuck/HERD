@@ -262,6 +262,31 @@ async def test_a_long_reason_is_cut_and_never_the_statement():
     assert detail.endswith(f"x... {LEFT}")
 
 
+@pytest.mark.parametrize("over", [-1, 0, 1])
+@pytest.mark.parametrize("end", ["x", "."])
+async def test_the_limit_holds_for_a_reason_that_just_fits(over, end):
+    """A reason one character short of the room beside the statement, one that fills it, and
+    one too long, with and without a full stop of its own: the statement is whole and the
+    two never pass the limit."""
+    what = "Failed to create reservation: "
+    room = SENTENCE_MAX_LENGTH - len(LEFT) - 2 - len(what)
+    reason = "x" * (room + over - 1) + end
+    _status, detail, _called = await _ended(
+        {"book": (403, {"detail": reason}), "rollback": (503, None)}
+    )
+    assert len(detail) <= SENTENCE_MAX_LENGTH
+    assert detail.endswith(f" {LEFT}")
+    assert (reason in detail) == (over <= 0)
+
+
+@pytest.mark.parametrize("end", [".", "!", "?"])
+async def test_a_reason_that_ends_its_sentence_gets_no_other_stop(end):
+    _status, detail, _called = await _ended(
+        {"book": (403, {"detail": f"Not yours{end}"}), "rollback": (503, None)}
+    )
+    assert detail == f"Failed to create reservation: Not yours{end} {LEFT}"
+
+
 async def test_the_topologys_name_is_not_logged(caplog):
     with caplog.at_level("DEBUG"):
         await _ended({"book": (403, {"detail": "no"}), "rollback": (503, None)})

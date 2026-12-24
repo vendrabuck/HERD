@@ -390,10 +390,16 @@ describe("AICommitDialog", () => {
     expect(toast.text.split("\n").at(-1)).toBe(`\u2068${LEFT}\u2069`);
   });
 
-  it("reads a structured refusal whose topology_left is not text as one that left nothing (issue #2322)", async () => {
+  // The dialog lists one line per device and per edge, and holds names with no place to break.
+  it("shows the lines of a failure as lines, breakable anywhere, in the dialog (issue #2321)", async () => {
+    await commitNamed("Lab A", () => HttpResponse.error());
+    expect(screen.getByRole("alert")).toHaveClass("whitespace-pre-line", "[overflow-wrap:anywhere]");
+  });
+
+  it.each([7, " "])("reads a structured refusal whose topology_left is %j as one that left nothing (issue #2322)", async (left) => {
     const { toast } = await commitNamed("Lab A", () =>
       HttpResponse.json(
-        { detail: { error: "topology_unwireable", message: "m", invalid_edges: [], topology_left: 7 } },
+        { detail: { error: "topology_unwireable", message: "m", invalid_edges: [], topology_left: left } },
         { status: 422 },
       ),
     );
