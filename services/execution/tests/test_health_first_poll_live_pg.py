@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pytest
 from app.config import settings
@@ -68,7 +68,6 @@ def _fail_when_pg_live_cannot_run():
 EXECUTION_SCHEMA = "execution"
 WAIT_SECONDS = 30.0
 REFRESH = timedelta(seconds=300)
-FAR = datetime(2099, 1, 1, tzinfo=timezone.utc)
 
 
 def _engine(schema: str, application_name: str = "herd_first_poll"):
@@ -146,12 +145,15 @@ async def world(monkeypatch):
         monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", 0)
         monkeypatch.setattr(settings, "health_poll_idle_interval_seconds", 0)
         Clock.current = START
-        others = await world.add([FAR + timedelta(days=n) for n in range(4)], interval=DAY_SECONDS)
+        # Not due in any test, and not further away than the interval (OPS-POLL-17).
+        others = await world.add(
+            [START + timedelta(days=1, hours=-n) for n in range(4)], interval=DAY_SECONDS
+        )
         async with world.sf() as s:
             await s.execute(
                 update(DeviceHealthStatus)
                 .where(DeviceHealthStatus.device_id.in_(others[2:]))
-                .values(last_status="UNREACHABLE", poll_tier=TIER_IN_USE)
+                .values(last_status="UNREACHABLE", consecutive_failures=2)
             )
             await s.commit()
         before = await world.rows()

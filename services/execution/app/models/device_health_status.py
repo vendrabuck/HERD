@@ -32,6 +32,10 @@ class DeviceHealthStatus(Base):
         server_default=func.now(),
         index=True,
     )
+    # The claim of the poll that is running (issue #2276): the time `_claim_row` also
+    # writes to next_poll_at, cleared when the poll writes its outcome. A poll that dies
+    # leaves it to pass by itself, as `claimed_until` of the wiring ledgers does.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Polling tier (issue #24): "idle" or "in_use", flipped by consumed
     # reservation lifecycle events. Persisted (not derived at poll time)
     # because the events are acked exactly once and never replay, so an
