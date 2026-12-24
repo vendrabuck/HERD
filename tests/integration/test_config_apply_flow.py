@@ -374,6 +374,9 @@ class Driver:
     def status(self):
         return {"reachable": True}
 
+    def backup(self):
+        return {"success": True}
+
     def configure(self, **config):
         time.sleep(10)
         return {"success": True}
@@ -394,40 +397,44 @@ async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
     configure of a device runs, an immediate apply of another version is answered that
     nothing was sent, writes no run, and leaves the current version to the first."""
     suffix = uuid.uuid4().hex[:8]
-    driver = await admin_client.post(
-        "/inventory/drivers",
-        files={"file": ("slow.tar.gz", _slow_tarball(), "application/gzip")},
-        data={"name": f"int-slow-{suffix}", "connection_type": "Management"},
-    )
-    assert driver.status_code == 201, driver.text
-    driver_id = driver.json()["id"]
-    template = await admin_client.post(
-        "/inventory/templates",
-        json={
-            "name": f"int-slow-tpl-{suffix}",
-            "template_type": "device",
-            "driver_id": driver_id,
-            "sections": [],
-        },
-    )
-    assert template.status_code == 201, template.text
-    template_id = template.json()["id"]
-    created = await admin_client.post(
-        "/inventory/devices",
-        json={
-            "name": f"int-slow-dev-{suffix}",
-            "template_id": template_id,
-            "topology_type": "PHYSICAL",
-            "status": "AVAILABLE",
-            "field_data": {},
-        },
-    )
-    assert created.status_code == 201, created.text
-    device_id = created.json()["id"]
-    versions = f"/inventory/devices/{device_id}/config-versions"
-    runs_of_device = {"device_id": device_id}
+    driver_id = template_id = device_id = None
     first: asyncio.Task | None = None
     try:
+        driver = await admin_client.post(
+            "/inventory/drivers",
+            files={"file": ("slow.tar.gz", _slow_tarball(), "application/gzip")},
+            data={"name": f"int-slow-{suffix}", "connection_type": "Management"},
+        )
+        assert driver.status_code == 201, driver.text
+        driver_id = driver.json()["id"]
+        field = {"key": "model", "label": "Model", "type": "string"}
+        template = await admin_client.post(
+            "/inventory/templates",
+            json={
+                "name": f"int-slow-tpl-{suffix}",
+                "template_type": "device",
+                "driver_id": driver_id,
+                "vendor": "Integration",
+                "model": "Slow",
+                "sections": [{"name": "General", "fields": [field]}],
+            },
+        )
+        assert template.status_code == 201, template.text
+        template_id = template.json()["id"]
+        created = await admin_client.post(
+            "/inventory/devices",
+            json={
+                "name": f"int-slow-dev-{suffix}",
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "field_data": {"model": "test"},
+            },
+        )
+        assert created.status_code == 201, created.text
+        device_id = created.json()["id"]
+        versions = f"/inventory/devices/{device_id}/config-versions"
+        runs_of_device = {"device_id": device_id}
         ids = []
         for name in ("a", "b"):
             version = await admin_client.post(
@@ -459,6 +466,9 @@ async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
     finally:
         if first is not None and not first.done():
             await asyncio.wait([first])
-        await delete_device_checked(admin_client, device_id)
-        await admin_client.delete(f"/inventory/templates/{template_id}")
-        await admin_client.delete(f"/inventory/drivers/{driver_id}")
+        if device_id is not None:
+            await delete_device_checked(admin_client, device_id)
+        if template_id is not None:
+            await admin_client.delete(f"/inventory/templates/{template_id}")
+        if driver_id is not None:
+            await admin_client.delete(f"/inventory/drivers/{driver_id}")
