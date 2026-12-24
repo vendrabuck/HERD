@@ -710,3 +710,270 @@ describe("ReportingPage failed refresh (issue #1320 review)", () => {
     );
   });
 });
+
+// Issue #2229 (OPS-REPORT-26): the By Template card is the report joined with a
+// read of its devices, so it has rows only once that read was answered, and one
+// label never stands for "not read", "no longer there", and "has none".
+describe("ReportingPage By Template and the read of the report's devices (issue #2229)", () => {
+  const BATCH_PATH = "/api/inventory/devices/batch";
+  const REASON = "inventory is restarting";
+  const FAILED_TEXT = `Could not load the report's devices. ${REASON}`;
+  const RETRY_NAME = "Retry loading the report's devices";
+
+  let batchReads: string[][];
+  let report: typeof REPORT & { activity?: unknown };
+
+  beforeEach(() => {
+    batchReads = [];
+    report = REPORT;
+    server.use(http.get("/api/reservations/reports/utilization", () => HttpResponse.json(report)));
+  });
+
+  /** The next answers of the devices read, from the ids it asked for. */
+  function answerBatch(answer: (ids: string[]) => Response | Promise<Response>) {
+    server.use(
+      http.post(BATCH_PATH, async ({ request }) => {
+        const { device_ids } = (await request.json()) as { device_ids: string[] };
+        batchReads.push(device_ids);
+        return answer(device_ids);
+      }),
+    );
+  }
+  const refuse = () => HttpResponse.json({ detail: REASON }, { status: 503 });
+  const items = (...devices: unknown[]) => HttpResponse.json({ items: devices });
+
+  function renderPage() {
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ReportingPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  async function templateCard() {
+    const heading = await screen.findByRole("heading", { name: "By Template" });
+    return heading.closest("div")?.parentElement as HTMLElement;
+  }
+  const csvButton = (card: HTMLElement) =>
+    within(card).getByRole("button", { name: "Download CSV" });
+  /** The table's body rows, each as its cells' text. */
+  const rowsOf = (card: HTMLElement) =>
+    within(card)
+      .getAllByRole("row")
+      .slice(1)
+      .map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent));
+
+  /** The rows of the CSV the card's button saves, header first. */
+  async function downloadedCsv(card: HTMLElement) {
+    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-url");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    fireEvent.click(csvButton(card));
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+    const body = await (createObjectURL.mock.calls[0][0] as Blob).text();
+    return body.trimEnd().split("\n");
+  }
+
+  it("shows no row and hands out no CSV while the devices read is out", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    answerBatch(async () => {
+      await held;
+      return items(DEVICE_FW1, DEVICE_FW2);
+    });
+    renderPage();
+    const card = await templateCard();
+    await waitFor(() => expect(batchReads).toHaveLength(1));
+    expect(within(card).queryByRole("table")).not.toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeDisabled();
+    release();
+    await waitFor(() => expect(csvButton(card)).toBeEnabled());
+    expect(rowsOf(card)).toEqual([["FW-3200", "42.5", "7"]]);
+  });
+
+  it("shows the load error in place of the table, and hands out no CSV, when the devices read failed", async () => {
+    answerBatch(refuse);
+    renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByRole("alert")).toHaveTextContent(FAILED_TEXT);
+    expect(within(card).queryByRole("table")).not.toBeInTheDocument();
+    expect(card).not.toHaveTextContent(/Unknown|Deleted devices|No template|No data/);
+    expect(csvButton(card)).toBeDisabled();
+    // Only this card needs the read: the rest of the report stands.
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("alice")).toBeInTheDocument();
+  });
+
+  it("reads again on Retry and shows the templates once the read succeeds", async () => {
+    answerBatch(refuse);
+    renderPage();
+    const card = await templateCard();
+    const retry = await within(card).findByRole("button", { name: RETRY_NAME });
+    answerBatch(() => items(DEVICE_FW1, DEVICE_FW2));
+    fireEvent.click(retry);
+    expect(await within(card).findByText("FW-3200")).toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeEnabled();
+    expect(batchReads).toHaveLength(2);
+  });
+
+  it("shows the load error when one request of a large report's read fails", async () => {
+    // 501 ids travel in two requests; the second, of one id, is refused.
+    report = {
+      ...REPORT,
+      by_device: Array.from({ length: 501 }, (_, i) => ({
+        device_id: `dev-${i}`,
+        reservation_count: 1,
+        hours: 1,
+      })),
+    };
+    answerBatch((ids) =>
+      ids.length === 500
+        ? items(...ids.map((id) => ({ id, name: id, template_name: "FW-3200" })))
+        : refuse(),
+    );
+    renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByRole("alert")).toHaveTextContent(FAILED_TEXT);
+    expect(batchReads.map((ids) => ids.length).sort()).toEqual([1, 500]);
+    expect(within(card).queryByRole("table")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeDisabled();
+  });
+
+  it.each([
+    ["no items list", {}],
+    ["an items list of null", { items: [null] }],
+    ["a device with no template field", { items: [{ id: "dev-fw-1", name: "fw-edge-01" }] }],
+    ["a device name that is not text", { items: [{ ...DEVICE_FW1, name: 7 }] }],
+    ["a template name that is not text", { items: [{ ...DEVICE_FW1, template_name: 7 }] }],
+  ])("shows the load error when the answer has %s", async (_shape, body) => {
+    answerBatch(() => HttpResponse.json(body));
+    renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByRole("alert")).toHaveTextContent(
+      "Could not load the report's devices. The server's answer could not be read.",
+    );
+    expect(within(card).queryByRole("table")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeDisabled();
+  });
+
+  it("keeps the table and its CSV under a refresh notice when a later read fails", async () => {
+    answerBatch(() => items(DEVICE_FW1, DEVICE_FW2));
+    const client = renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByText("FW-3200")).toBeInTheDocument();
+
+    answerBatch(refuse);
+    await act(async () => {
+      await client.refetchQueries();
+    });
+    expect(await within(card).findByRole("status")).toHaveTextContent(
+      `Could not refresh the report's devices. ${REASON}`,
+    );
+    expect(rowsOf(card)).toEqual([["FW-3200", "42.5", "7"]]);
+    expect(csvButton(card)).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    answerBatch(() => items(DEVICE_FW1, DEVICE_FW2));
+    fireEvent.click(within(card).getByRole("button", { name: RETRY_NAME }));
+    await waitFor(() => expect(within(card).queryByRole("status")).not.toBeInTheDocument());
+    expect(rowsOf(card)).toEqual([["FW-3200", "42.5", "7"]]);
+  });
+
+  it("tells a deleted device, one with no template, and a blank template name apart, on the page and in the CSV", async () => {
+    report = {
+      ...REPORT,
+      by_device: [
+        { device_id: "dev-fw-1", reservation_count: 1, hours: 50 },
+        { device_id: "dev-gone-1", reservation_count: 2, hours: 20 },
+        { device_id: "dev-gone-2", reservation_count: 1, hours: 20 },
+        { device_id: "dev-none", reservation_count: 3, hours: 30 },
+        { device_id: "dev-blank", reservation_count: 4, hours: 10 },
+        { device_id: "dev-namesake", reservation_count: 5, hours: 5 },
+      ],
+    };
+    answerBatch(() =>
+      items(
+        DEVICE_FW1,
+        { id: "dev-none", name: "n", template_name: null },
+        { id: "dev-blank", name: "b", template_name: " " },
+        // A template that happens to be named like the words keeps its own row.
+        { id: "dev-namesake", name: "s", template_name: "Deleted devices" },
+      ),
+    );
+    renderPage();
+    const card = await templateCard();
+    await within(card).findByText("FW-3200");
+    expect(rowsOf(card)).toEqual([
+      ["FW-3200", "50.0", "1"],
+      ["Deleted devices", "40.0", "3"],
+      ["No template", "30.0", "3"],
+      ["Unnamed template", "10.0", "4"],
+      ["Deleted devices", "5.0", "5"],
+    ]);
+    // The words are gray, a name is not.
+    const [words, name] = within(card).getAllByText("Deleted devices");
+    expect(words).toHaveClass("text-gray-500");
+    expect(name).not.toHaveClass("text-gray-500");
+    expect(await downloadedCsv(card)).toEqual([
+      "template_name,hours,reservation_count",
+      "FW-3200,50.0000,1",
+      "Deleted devices,40.0000,3",
+      "No template,30.0000,3",
+      "Unnamed template,10.0000,4",
+      "Deleted devices,5.0000,5",
+    ]);
+    // By Device says the same of the two devices inventory still has.
+    const byDevice = screen.getByRole("heading", { name: "By Device" }).closest("div")
+      ?.parentElement as HTMLElement;
+    expect(within(byDevice).getByText("No template")).toBeInTheDocument();
+    expect(within(byDevice).getByText("Unnamed template")).toBeInTheDocument();
+  });
+
+  it("puts every hour under Deleted devices when the read is answered with no device", async () => {
+    answerBatch(() => items());
+    renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByText("Deleted devices")).toBeInTheDocument();
+    expect(rowsOf(card)).toEqual([["Deleted devices", "42.5", "7"]]);
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("says No data, not an error, when no device has hours, even if the activity rows' read fails", async () => {
+    report = {
+      ...REPORT,
+      by_device: [],
+      activity: {
+        since: null,
+        scope: "",
+        by_user: [],
+        by_group: [],
+        by_device: [
+          {
+            id: "dev-fw-1",
+            name: "fw-edge-01",
+            active_device_hours: 0,
+            reserved_device_hours: 1,
+            declared_long_running_device_hours: 0,
+            cancelled_device_hours: 1,
+          },
+        ],
+      },
+    };
+    answerBatch(refuse);
+    const client = renderPage();
+    const card = await templateCard();
+    await waitFor(() => expect(batchReads).toHaveLength(1));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(await within(card).findByText("No data in this window")).toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeDisabled();
+  });
+});

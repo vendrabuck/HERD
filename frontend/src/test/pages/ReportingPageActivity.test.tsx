@@ -253,10 +253,14 @@ describe("the report's device rows, never by an id", () => {
     };
   });
 
-  /** The first cell of every row naming one of the three devices, table by table. */
+  /**
+   * The first cell of every row naming one of the three devices, table by table;
+   * the By Template table's rows are templates, not devices.
+   */
   function deviceCells(): string[][] {
     return screen
       .getAllByRole("table")
+      .filter((table) => within(table).queryByRole("columnheader", { name: "Template" }) === null)
       .map((table) =>
         [...table.querySelectorAll("tbody tr td:first-child")].map(
           (cell) => cell.querySelector("span")?.textContent ?? "",
