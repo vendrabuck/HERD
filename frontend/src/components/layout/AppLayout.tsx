@@ -6,7 +6,7 @@ import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
-import { PreferencesLoadNotice } from "@/components/layout/PreferencesLoadNotice";
+import { PreferencesNotice } from "@/components/layout/PreferencesNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
@@ -208,7 +208,7 @@ export function AppLayout() {
         </div>
       </header>
 
-      <PreferencesLoadNotice key={account} />
+      <PreferencesNotice key={account} />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
         {/* Issue #2253: a page holds filters and typed text of its own, so it

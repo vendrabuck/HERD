@@ -12,7 +12,8 @@ import { createQueryClient } from "@/lib/createQueryClient";
 // OPS-PREF-14), so what a save destroys on the server is what these tests see.
 // Every page that saves filters is one row of PAGES and runs every test below.
 // Issue #2273: an emptied search box is such a change too. Issue #2271: nor is
-// anything saved over a value another tab stored since this one read.
+// anything saved over a value another tab stored since this one read. Issues #2272
+// and #2274: a change is saved, or the page says that it is not, whatever failed.
 
 vi.mock("react-hot-toast", () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
@@ -32,6 +33,11 @@ const NOTE =
   "Lists open with the default filters, sorting, and rows per page. " +
   "Changes you make now are kept for this visit and saved once your settings load.";
 const RETRY = { name: "Retry loading your saved list settings" };
+const SAVE_NOTICE = "Could not save your list settings.";
+const SAVE_NOTE =
+  "Your latest changes to filters, sorting, or rows per page are kept for this visit " +
+  "but are not saved yet. HERD tries again when you make another change or open another page.";
+const RETRY_SAVE = { name: "Retry saving your list settings" };
 
 interface FilterPage {
   name: string;
@@ -139,11 +145,15 @@ type Stored = {
 /** How the next preferences read ends; "held" waits for `release`. */
 type ReadMode = "ok" | "failed" | "held" | "misshapen";
 
+/** How a PATCH ends; "held" never answers. */
+type SaveMode = "ok" | "failed" | "held";
+
 /** The preferences service in memory: what is stored, every PATCH body, every read. */
 function servePreferences(stored: Stored, mode: ReadMode) {
   const prefs = {
     stored,
     mode,
+    saveMode: "ok" as SaveMode,
     reads: 0,
     patches: [] as Record<string, unknown>[],
     release: () => {},
@@ -167,6 +177,10 @@ function servePreferences(stored: Stored, mode: ReadMode) {
         saved_filter_fields?: Record<string, string[]>;
       };
       prefs.patches.push(body);
+      if (prefs.saveMode === "held") await new Promise(() => {});
+      if (prefs.saveMode === "failed") {
+        return HttpResponse.json({ detail: "saving is down" }, { status: 503 });
+      }
       const filters = { ...body.saved_filters };
       for (const [key, names] of Object.entries(body.saved_filter_fields ?? {})) {
         const sent = filters[key] as Record<string, unknown>;
@@ -892,10 +906,199 @@ describe.each(PAGES)("$name: another tab saved newer filters since this one read
     expect(storedNow(prefs)).toEqual({ ...newer, search: text });
   });
 
+  it("a change whose save failed replaces the newer value of its filter, and nothing else", async () => {
+    const prefs = await openThenStoreNewer();
+    const [label, value, field] = page.change;
+    prefs.saveMode = "failed";
+    pick(label, value);
+    await settle();
+    expect(storedNow(prefs)).toEqual(newer);
+    prefs.saveMode = "ok";
+    fireEvent.click(screen.getByRole("button", RETRY_SAVE));
+    await waitFor(() => expect(storedNow(prefs)).toEqual({ ...newer, [field]: value }));
+  });
+
   it("Clear filters clears the newer values too", async () => {
     const prefs = await openThenStoreNewer();
     fireEvent.click((await screen.findAllByRole("button", { name: "Clear filters" }))[0]);
     await settle();
     expect(storedNow(prefs)).toEqual({ search: "" });
+  });
+});
+
+/** Hides the browser tab and shows it again, as the query library is told of it. */
+const comeBackToTheTab = () =>
+  act(async () => {
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+  });
+const alerts = () => screen.queryAllByRole("alert").map((alert) => alert.textContent);
+const saveNotice = (reason: string) => `${SAVE_NOTICE} ${reason}${SAVE_NOTE}Retry`;
+
+describe("a change is saved, or the page says that it is not (issues #2272 and #2274)", () => {
+  const inventory = PAGES[0];
+  const merged = { ...inventory.saved, status: "OFFLINE" };
+  type Prefs = ReturnType<typeof servePreferences>;
+
+  /** Where the two reads stand when the change is made. `me` is how `/auth/me` ends. */
+  const READS: { reads: string; me: "ok" | "failed" | "held"; mode: ReadMode; letRead?: boolean }[] = [
+    { reads: "both answered", me: "ok", mode: "ok" },
+    { reads: "the preferences are out", me: "ok", mode: "held", letRead: true },
+    { reads: "the preferences failed", me: "ok", mode: "failed", letRead: true },
+    { reads: "/auth/me failed", me: "failed", mode: "ok" },
+    { reads: "/auth/me never answers", me: "held", mode: "ok" },
+    { reads: "both failed", me: "failed", mode: "failed", letRead: true },
+  ];
+  const SAVES = [
+    { save: "is refused", saveMode: "failed", reason: "saving is down" },
+    { save: "gets no answer in 15 s", saveMode: "held", reason: "The server did not answer." },
+  ] as const;
+  const AGAIN: Record<string, () => void | Promise<void>> = {
+    Retry: () => void fireEvent.click(screen.getByRole("button", RETRY_SAVE)),
+    "a page change": () => void goTo("Settings"),
+    "a return to the hidden tab": comeBackToTheTab,
+    "another change": () =>
+      void fireEvent.change(screen.getByLabelText("Rows per page"), { target: { value: "100" } }),
+  };
+
+  const READS_AND_AGAIN = READS.flatMap((reads) =>
+    Object.keys(AGAIN).map((again) => ({ ...reads, again })),
+  );
+
+  function serveMe(how: "ok" | "failed" | "held") {
+    if (how === "ok") return;
+    server.use(
+      http.get("/api/auth/me", async () => {
+        if (how === "held") await new Promise(() => {});
+        return HttpResponse.json({ detail: "auth is down" }, { status: 503 });
+      }),
+    );
+  }
+
+  /** Opens the Inventory list, changes Status with the reads as given, and lets the read end well. */
+  async function changeWith(reads: (typeof READS)[number], saveMode: SaveMode): Promise<Prefs> {
+    const prefs = servePreferences(storedFor(inventory), reads.mode);
+    prefs.saveMode = saveMode;
+    serveLists(inventory);
+    serveMe(reads.me);
+    open(inventory);
+    await waitFor(() => expect(prefs.reads).toBe(1));
+    await settle();
+    await screen.findByLabelText("Rows per page");
+    pick("Status", "OFFLINE");
+    await settle();
+    if (reads.letRead) {
+      expect(prefs.patches).toEqual([]);
+      expect(alerts()).toHaveLength(reads.mode === "held" ? 0 : 1);
+      await letReadSucceed(prefs);
+      await settle();
+    }
+    return prefs;
+  }
+
+  it.each(READS)("$reads: the change is saved, and nothing is said", async (reads) => {
+    const prefs = await changeWith(reads, "ok");
+    expect(prefs.patches).toHaveLength(1);
+    expect(prefs.stored.saved_filters.inventory).toEqual(merged);
+    expect(prefs.reads).toBe(reads.mode === "failed" ? 2 : 1);
+    expect(alerts()).toEqual([]);
+  });
+
+  describe.each(SAVES)("the save $save", ({ saveMode, reason }) => {
+    it.each(READS_AND_AGAIN)(
+      "$reads: said, kept, and saved on $again",
+      async ({ again, ...reads }) => {
+        const prefs = await changeWith(reads, saveMode);
+        // Held for its answer, the save has failed 15 s after it was sent.
+        await act(async () => void (await vi.advanceTimersByTimeAsync(15_000)));
+        expect(alerts()).toEqual([saveNotice(reason)]);
+        expect(prefs.patches).toHaveLength(1);
+        expect(prefs.stored.saved_filters.inventory).toEqual(inventory.saved);
+        expect(control("Status").value).toBe("OFFLINE");
+
+        prefs.saveMode = "ok";
+        await AGAIN[again]();
+        await waitFor(() => expect(prefs.patches).toHaveLength(2));
+        await waitFor(() => expect(alerts()).toEqual([]));
+        await settle();
+        expect(prefs.patches).toHaveLength(2);
+        expect(prefs.patches[1]).toEqual({
+          saved_filters: { inventory: merged },
+          saved_filter_fields: { inventory: ["status"] },
+          page_sizes: again === "another change" ? { inventory: 100 } : {},
+          extras: {},
+        });
+        expect(prefs.stored.saved_filters.inventory).toEqual(merged);
+      },
+    );
+  });
+
+  it("the notice stays, with the focus of its Retry, until a save succeeds", async () => {
+    const prefs = await changeWith(READS[0], "failed");
+    const button = screen.getByRole("button", RETRY_SAVE);
+    button.focus();
+    prefs.saveMode = "held";
+    fireEvent.click(button);
+    await waitFor(() => expect(prefs.patches).toHaveLength(2));
+    expect(button).toHaveTextContent("Retrying...");
+    expect(button).toHaveFocus();
+    // A page change while the save is out sends no second one.
+    goTo("Settings");
+    await settle();
+    expect(prefs.patches).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(SAVE_NOTICE);
+
+    await act(async () => void (await vi.advanceTimersByTimeAsync(15_000)));
+    expect(alerts()).toEqual([saveNotice("The server did not answer.")]);
+    expect(button).toHaveFocus();
+    prefs.saveMode = "ok";
+    fireEvent.click(button);
+    await waitFor(() => expect(alerts()).toEqual([]));
+  });
+
+  it("a save tried again on a page change says nothing new, and fails quietly", async () => {
+    const prefs = await changeWith(READS[0], "failed");
+    goTo("Settings");
+    await waitFor(() => expect(prefs.patches).toHaveLength(2));
+    expect(screen.getByRole("button", RETRY_SAVE)).toHaveTextContent(/^Retry$/);
+    await settle();
+    expect(alerts()).toEqual([saveNotice("saving is down")]);
+  });
+
+  it("never repeats a failed save by itself", async () => {
+    const prefs = await changeWith(READS[0], "failed");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(10 * 60_000)));
+    expect(prefs.patches).toHaveLength(1);
+    expect(alerts()).toEqual([saveNotice("saving is down")]);
+  });
+
+  it("with /auth/me and the preferences failing, the page says so, and a page change asks again", async () => {
+    const prefs = servePreferences(storedFor(inventory), "failed");
+    serveLists(inventory);
+    serveMe("failed");
+    open(inventory);
+    await waitFor(() => expect(alerts()).toEqual([`${NOTICE} preferences are down${NOTE}Retry`]));
+    goTo("Settings");
+    await waitFor(() => expect(prefs.reads).toBe(2));
+    await settle();
+    // Not by a timer.
+    await act(async () => void (await vi.advanceTimersByTimeAsync(10 * 60_000)));
+    expect(prefs.reads).toBe(2);
+    expect(alerts()).toHaveLength(1);
+  });
+
+  it.each(["/auth/me failed", "both answered"])("%s: after a sign-out nothing is asked or saved", async (reads) => {
+    const prefs = await changeWith(READS.find((r) => r.reads === reads)!, "failed");
+    const readsBefore = prefs.reads;
+    act(() => {
+      useAuthStore.setState({ isAuthenticated: false } as never);
+      usePreferencesStore.getState().clear();
+    });
+    expect(alerts()).toEqual([]);
+    goTo("Settings");
+    await comeBackToTheTab();
+    await settle();
+    expect(prefs.reads).toBe(readsBefore);
+    expect(prefs.patches).toHaveLength(1);
   });
 });

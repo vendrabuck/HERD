@@ -1,6 +1,6 @@
 """Inventory saved filters that load after mount (issues #982 and #985) or do not load
-(issues #2253 and #2273), and a change of them while `/auth/me` fails (issue #2274), in
-a real browser.
+(issues #2253 and #2273), and changes of them while a save or `/auth/me` fails (issues
+#2272 and #2274), in a real browser.
 
 On a full load of /inventory the page renders before the user's preferences
 arrive. A saved search that then arrives must apply to the list at once, and a
@@ -420,6 +420,77 @@ def _restore_inventory_pref(page, baseline: dict) -> None:
     restored = _read_inventory_pref(page)
     if restored != baseline:
         pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+def test_a_change_whose_save_failed_is_said_and_saved_by_retry(pw_page):
+    """Issue #2272: the preferences are read at the second try, then the save fails.
+
+    The Status change was made while the preferences were not read, so the page said it
+    would be saved. Its save is refused once: the page says so and keeps the change, and
+    Retry saves it together with every saved field.
+    """
+    pw_login(pw_page)
+    saved = {"search": f"e2e-2272-{uuid.uuid4().hex[:10]}", "topology_type": "CLOUD"}
+    both = {**saved, "status": "MAINTENANCE"}
+    baseline = _read_inventory_pref(pw_page)
+    down = {"GET": True, "PATCH": True}
+    patches: list = []
+
+    def misdirect_prefs(route):
+        # As in the tests above, user-profile's own 404 is the failure, for a write too.
+        if down.get(route.request.method):
+            route.continue_(url=f"{HOST_BASE_URL}/api/user-profile/no-such-route-2272")
+        else:
+            route.continue_()
+
+    try:
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": saved}},
+        )
+        assert _read_inventory_pref(pw_page) == saved
+
+        pw_page.on("request", lambda r: patches.append(r) if _is_prefs_patch(r) else None)
+        pw_page.route(PREFS_GLOB, misdirect_prefs)
+        pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        unread = pw_page.get_by_role("alert").filter(
+            has_text="Could not load your saved list settings."
+        )
+        unsaved = pw_page.get_by_role("alert").filter(has_text="Could not save your list settings.")
+        expect(unread).to_be_visible()
+        status_select = pw_page.get_by_label("Status", exact=True)
+        status_select.select_option("MAINTENANCE")
+
+        down["GET"] = False
+        with pw_page.expect_response(lambda r: _is_prefs_patch(r.request) and r.status == 404):
+            unread.get_by_role("button", name="Retry loading your saved list settings").click()
+        expect(unsaved).to_contain_text("Not Found")
+        expect(unsaved).to_contain_text("are kept for this visit but are not saved yet.")
+        expect(unread).to_have_count(0)
+        expect(status_select).to_have_value("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == saved
+
+        down["PATCH"] = False
+        with pw_page.expect_response(
+            lambda r: pw_prefs_patch_carries(r, "inventory", both) and r.status == 200
+        ):
+            unsaved.get_by_role("button", name="Retry saving your list settings").click()
+        expect(unsaved).to_have_count(0)
+        assert _read_inventory_pref(pw_page) == both
+
+        pw_page.reload()
+        expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(
+            saved["search"]
+        )
+        expect(status_select).to_have_value("MAINTENANCE")
+        sent = [json.loads(r.post_data or "{}")["saved_filters"].get("inventory") for r in patches]
+        assert sent == [both, both]
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
+        _restore_inventory_pref(pw_page, baseline)
 
 
 def test_a_filter_change_is_saved_while_auth_me_fails(pw_page):

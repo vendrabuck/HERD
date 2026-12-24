@@ -2631,7 +2631,7 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12, OPS-PREF-13, and OPS-PREF-15), its use
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12, OPS-PREF-13, OPS-PREF-15, and OPS-PREF-16), its use
 specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
@@ -2750,10 +2750,11 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   (INV-LIST-9): a text still waiting when the read succeeds, or erased before it
   applied, is applied and saved after the read (INV-LIST-8). The page that is open takes
   the stored value of every control the user has not changed, and goes back to its first
-  page when that changes what its list shows. Changes not yet sent are lost on a reload and on a
-  sign-out. The preferences store belongs to one account: it is cleared, and read again,
-  when the signed-in account changes (IAM-UI-15). Changes not yet sent are then dropped,
-  the open page starts anew, and an answer to a read begun before the change, or before
+  page when that changes what its list shows. A change is held until a save of it has
+  succeeded, and a save that fails is said (OPS-PREF-16). Changes not saved yet are lost on a
+  reload and on a sign-out. The preferences store belongs to one account: it is cleared, and read again,
+  when the signed-in account changes (IAM-UI-15). Changes not saved yet are then dropped,
+  the open page starts anew, and an answer to a read or a save begun before the change, or before
   a sign-out, is ignored. New tokens of the same account change nothing. The browser
   knows who is signed in from the access token, which is also where the service reads the
   account (OPS-PREF-1), so the read does not wait for `GET /auth/me`: one that fails, or
@@ -2771,7 +2772,7 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   Changes you make now are kept for this visit and saved once your settings load.`, and
   Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
   tried again on a page change is not announced. \
-  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
+  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesNotice.tsx` (`PreferencesNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
   Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
 - **OPS-PREF-14.** A PATCH may name, in `saved_filter_fields`, the fields of a page's
   filter object that it changes: `{"inventory": ["status"]}`. Of a page named there only
@@ -2793,10 +2794,10 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   change different filters of one list both keep their change, and of two that change the
   same filter the later save stands. The PATCH carries the page's whole filter object as
   the tab shows it and names the changed fields in `saved_filter_fields`: each field
-  changed since the last save of it that succeeded, so a field whose save failed, or is
-  not answered yet, is named again by that page's next filter change, and by nothing
-  sooner. That save then stores this tab's value of the field, or removes it, even over
-  a value another tab saved in between. Clear filters chooses every field: its PATCH names
+  changed since the last save of it that succeeded, so a field whose save failed is named
+  again by the tab's next save, whatever starts it (OPS-PREF-16). That save then stores
+  this tab's value of the field, or removes it, even over a value another tab saved in
+  between. Clear filters chooses every field: its PATCH names
   none and replaces the page's object, and so does each later PATCH of that page until one
   of them has succeeded, whatever another tab saved in between. A tab does not show
   what another one stored until it reads the preferences again, on a reload or a new
@@ -2804,8 +2805,28 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   `saved_filter_fields`: it ignores the field and replaces the page's object, as it did
   for every tab. A tab opened before the field existed still replaces the object. Rows per
   page and a sort are one value under their own key, so their save replaces nothing else. \
-  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `settleFilterChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
-  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the page's next change when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `unsavedPatch`, `settleChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the next change, of any page, when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `a change whose save failed replaces the newer value of its filter, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
+- **OPS-PREF-16.** A change of a filter, a sort, or the rows per page is saved, or the
+  page says that it is not (issue #2272). The browser lets go of a change only when a
+  PATCH that carries it has succeeded. Until then it stays unsaved in that browser tab, and
+  every PATCH carries every unsaved change, of every page, with the value the tab holds
+  when the PATCH is sent. A PATCH that fails, or that has no answer after 15 s
+  (`PREFERENCES_TIMEOUT_MS`), leaves all of them unsaved. From then until one succeeds the
+  strip under the header (OPS-PREF-13) says `Could not save your list settings.` with the
+  reason, `Your latest changes to filters, sorting, or rows per page are kept for this visit but
+  are not saved yet. HERD tries again when you make another change or open another page.`, and
+  Retry. It says so of every save, whether or not the page had said before that the
+  change would be saved. The PATCH is sent again on Retry, on a change of page, when the
+  hidden browser tab becomes visible again, and with the next change, never on a timer.
+  The button reads `Retrying...` only for a Retry the user asked for. One PATCH is out at
+  a time, so two saves of one tab are stored in the order of its changes, unless one was
+  given up after 15 s and reaches the service later; a change made while one is out is
+  sent when that one has ended, with that one's changes if it failed. A PATCH the service
+  refuses because of one change (OPS-PREF-4) saves none of those it carries; the strip shows
+  the reason, and the next PATCH after that change is corrected saves them all. \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `unsavedPatch`, `save`, `saveWhenFree`, `settleChanges`); `frontend/src/api/userProfile.ts` (`patchPreferences`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesNotice.tsx` (`PreferencesNotice`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`changes made %s stay unsaved when their save fails, and the next try saves each once`, `any later change carries what a failed save left, with the value it has by then`, `never sends a failed save again by itself`, `a sign-out drops the failure and the changes left unsaved`, `trying again does nothing while no save has failed: a waiting change keeps its wait`, `trying again joins a save already out, and takes along a change still waiting`, `sends one save at a time: changes made while one is out follow once it %s`, `a save begun before a sign-out that %s after it is not the next account's`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`$reads: the change is saved, and nothing is said`, `$reads: said, kept, and saved on $again`, `the notice stays, with the focus of its Retry, until a save succeeds`, `a save tried again on a page change says nothing new, and fails quietly`, `never repeats a failed save by itself`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`a change whose save failed is dropped, with its notice, on %s (issue #2272)`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_a_change_whose_save_failed_is_said_and_saved_by_retry`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
