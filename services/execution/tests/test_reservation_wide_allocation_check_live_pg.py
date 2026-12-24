@@ -72,6 +72,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tests._upstream_stub import StubUpstreamReader, always
+from tests._wiring_state_row import give_state_row
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -718,6 +719,7 @@ async def test_a_first_join_holding_its_lock_makes_the_check_wait_and_lose(
     join_engine = check_engine = None
     try:
         alloc = await _seed(session_factory, h)
+        await give_state_row(session_factory, h.reservation)
         before = await _foreign_snapshot(session_factory, h)
         gate = _CommitGate()
         join_engine, _ = _tagged_engine("join")

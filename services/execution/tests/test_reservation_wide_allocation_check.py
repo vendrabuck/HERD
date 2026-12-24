@@ -1013,9 +1013,8 @@ async def test_a_held_build_ending_after_the_teardown_releases_the_other_allocat
     """Review finding 3. A retry pass holds a live claim on build row H when R ends:
     the teardown leaves H alone and keeps every memberless allocation of R (O here).
     The holder's own pass then ends on the frozen reservation and runs the check: O is
-    released. H's allocation Ah is kept while H names it: a failed join stays FAILED
-    intended ACTIVE (its add may have landed, and no pass drives it on a frozen
-    reservation), and a landed join is parked for removal, after which the next pass
+    released. H's allocation Ah is kept while H names it: a failed join (its add may have
+    landed) and a landed one are both recorded as a pending release, and the next pass
     removes the port and releases Ah."""
     from app.services.wiring_claim import WiringRowClaims
     from app.services.wiring_retry_service import _reattempt_l2_rows
@@ -1056,9 +1055,6 @@ async def test_a_held_build_ending_after_the_teardown_releases_the_other_allocat
         h = (
             await s.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
         ).scalar_one()
-    if ending == "join_fails":
-        assert (h.status, h.intended, h.vlan_assignment_id) == ("FAILED", "ACTIVE", ah)
-        return
     assert (h.status, h.intended, h.vlan_assignment_id) == ("FAILED", "RELEASED", ah)
     up._execute = _Upstreams._execute.__get__(up)
     await _tick(up)

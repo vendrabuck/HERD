@@ -42,6 +42,8 @@ from app.services.l2_membership_service import (
     record_l2_membership_active,
 )
 
+from tests._wiring_state_row import give_state_row
+
 CA, CB = "1/1", "1/2"
 PORT = "0/0/7"
 LAYERS = ("l1", "l2")
@@ -190,8 +192,12 @@ async def _freeze_if_needed(session_factory, key, loser, winner) -> None:
 async def race(session_factory, key: Key, loser: str, winner: str):
     """Run `loser`; the first time it commits, `winner` first runs to its commit in a
     session of its own: the winner's row lands between the loser's reads and its insert.
-    Answer (the loser's answer, what each of the loser's inserts answered)."""
+    Answer (the loser's answer, what each of the loser's inserts answered). The freeze of
+    "active-then-frozen" waits for the loser's round, which holds the wiring state, so it
+    runs once that round is rolled back."""
+    await give_state_row(session_factory, key.res)
     await _freeze_if_needed(session_factory, key, loser, winner)
+    freezes_after = winner == "active-then-frozen"
     service = SERVICES[key.layer]
     real_insert = service.insert_live_row
     inserts: list[bool] = []
@@ -211,11 +217,21 @@ async def race(session_factory, key: Key, loser: str, winner: str):
             if not ran:
                 ran.append(1)
                 async with session_factory() as other:
-                    await WINNERS[winner](key, other)
+                    await WINNERS["build" if freezes_after else winner](key, other)
             await real_commit()
+
+        real_rollback = s.rollback
+
+        async def rollback_then_freeze():
+            await real_rollback()
+            if freezes_after and len(ran) == 1:
+                ran.append(2)
+                async with session_factory() as other:
+                    await freeze_reservation_wiring(other, key.res)
 
         with (
             patch.object(s, "commit", new=commit_after_the_winner),
+            patch.object(s, "rollback", new=rollback_then_freeze),
             patch.object(service, "insert_live_row", new=recorded_insert),
         ):
             row = await WRITERS[loser](key, s)

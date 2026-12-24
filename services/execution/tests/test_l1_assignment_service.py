@@ -980,7 +980,7 @@ async def test_record_connect_frozen_reuses_failed_row_and_keeps_attempts(db):
     failed = await record_l1_failed(
         db, rid, switch, "0/0/1", "0/0/2", attempts=2, last_error="boom", intended="ACTIVE"
     )
-    db.add(ReservationWiringState(reservation_id=rid, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
     await db.commit()
 
     row = await record_l1_connect(db, rid, switch, "0/0/1", "0/0/2")
@@ -999,7 +999,7 @@ async def test_record_connect_frozen_short_circuits_own_active_row_unchanged(db)
     rid = uuid.uuid4()
     switch = uuid.uuid4()
     first = await record_l1_connect(db, rid, switch, "0/0/1", "0/0/2")
-    db.add(ReservationWiringState(reservation_id=rid, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
     await db.commit()
 
     again = await record_l1_connect(db, rid, switch, "0/0/1", "0/0/2")
