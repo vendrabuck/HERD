@@ -6,11 +6,16 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
 import { describe, it, expect, beforeEach } from "vitest";
 import { server } from "../mocks/server";
+import { fakeJwt } from "../fixtures/jwt";
 import apiClient from "@/api/client";
 import { bodyAsBuilt, copiedByAxios } from "@/api/sendAsBuilt";
 import { useSaveConfigSettings } from "@/api/config";
 import { useAuthStore } from "@/stores/authStore";
 import { useConfigStore } from "@/stores/configStore";
+
+// Two access tokens of one account: a refresh keeps the account (IAM-UI-2).
+const OLD_ACCESS = fakeJwt("user-1", "old");
+const NEW_ACCESS = fakeJwt("user-1", "new");
 
 // Every HERD JSON client sends a request body exactly as the caller built it
 // (sendAsBuilt.ts): every own key with its value, keys named __proto__,
@@ -143,22 +148,22 @@ describe("apiClient sends every body exactly as built", () => {
   });
 
   it("the token-refresh replay sends the same body as the first attempt", async () => {
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
     const seen: { text: string; authorization: string | null }[] = [];
     server.use(
       http.post(URL, async ({ request }) => {
         seen.push({ text: await request.text(), authorization: request.headers.get("authorization") });
-        return request.headers.get("authorization") === "Bearer old-access"
+        return request.headers.get("authorization") === `Bearer ${OLD_ACCESS}`
           ? HttpResponse.json({ detail: "Unauthorized" }, { status: 401 })
           : HttpResponse.json({ ok: true });
       }),
-      http.post("/api/auth/refresh", () => HttpResponse.json({ access_token: "new-access", refresh_token: "r2" })),
+      http.post("/api/auth/refresh", () => HttpResponse.json({ access_token: NEW_ACCESS, refresh_token: "r2" })),
     );
     const body = { data: built(USER_KEYS) };
 
     await apiClient.post(PATH, body);
 
-    expect(seen.map((s) => s.authorization)).toEqual(["Bearer old-access", "Bearer new-access"]);
+    expect(seen.map((s) => s.authorization)).toEqual([`Bearer ${OLD_ACCESS}`, `Bearer ${NEW_ACCESS}`]);
     expect(seen[1].text).toBe(seen[0].text);
     expect(seen[0].text).toBe(JSON.stringify(body));
   });

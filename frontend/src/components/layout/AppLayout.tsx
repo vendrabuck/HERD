@@ -62,7 +62,8 @@ export function AppLayout() {
     } catch {
       // The server call failed; the local sign-out above already happened.
     }
-    navigate("/login");
+    // Another account's session may be this tab's by now; its page stays.
+    if (!useAuthStore.getState().isAuthenticated) navigate("/login");
   };
 
   // Both lists are filtered by the role GET /me reported; while it is still
@@ -181,7 +182,7 @@ export function AppLayout() {
         </div>
         <div className="flex items-center gap-3">
           <HeaderHelpLink />
-          <NotificationBell />
+          <NotificationBell key={account} />
           <NavLink
             to="/settings"
             className={({ isActive }) =>
@@ -209,7 +210,7 @@ export function AppLayout() {
         </div>
       </header>
 
-      <PreferencesLoadNotice />
+      <PreferencesLoadNotice key={account} />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
         {/* Issue #2253: a page holds filters and typed text of its own, so it

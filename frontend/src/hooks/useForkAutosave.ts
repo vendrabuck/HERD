@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { putForkCanvas } from "@/api/reservations";
 import { errorDetail, responseStatus } from "@/lib/errors";
+import { isSignedInAs } from "@/lib/signedInAccount";
+import { useAuthStore } from "@/stores/authStore";
 import type { ForkCanvasDraftResult } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
 
@@ -95,6 +97,11 @@ function canvasSignature(canvas: CanvasData): string {
  * on screen (TOPO-UIFORK-14): the page passes the draft kept for Exit meanwhile.
  * While `enabled` is false nothing is sent, on leaving included, and the baseline is
  * kept, so an edit whose PUT failed is still owed once autosave is enabled again.
+ *
+ * A draft is an edit of the account signed in when the editor opened, and is
+ * sent only while that account is signed in (IAM-UI-19): one still unsent when
+ * the account changes is dropped. The editor is mounted anew for each account
+ * (`AppLayout` keys the page on it).
  */
 export function useForkAutosave(params: {
   reservationId: string | null;
@@ -113,6 +120,7 @@ export function useForkAutosave(params: {
     params;
   const [status, setStatus] = useState<ForkAutosaveStatus>("idle");
   const [refused, setRefused] = useState<{ signature: string; text: string } | null>(null);
+  const [editedAs] = useState(() => useAuthStore.getState().accessToken);
 
   // The newest PUT's sequence number and the latest callback, both read when
   // a PUT settles (an async moment, outside any render).
@@ -151,6 +159,7 @@ export function useForkAutosave(params: {
   // flush(); the unmount flush stays fire-and-forget.
   const inFlightRef = useRef(new Set<Promise<void>>());
   const putDraft = useCallback((target: { id: string; signature: string; canvas: CanvasData }) => {
+    if (!isSignedInAs(editedAs)) return;
     const seq = ++putSeqRef.current;
     setStatus("saving");
     const settled: Promise<void> = putForkCanvas(target.id, target.canvas)
@@ -178,7 +187,7 @@ export function useForkAutosave(params: {
         inFlightRef.current.delete(settled);
       });
     inFlightRef.current.add(settled);
-  }, []);
+  }, [editedAs]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
@@ -225,6 +234,7 @@ export function useForkAutosave(params: {
   // cannot await, but the loose PUT is idempotent and never appends a version.
   useEffect(() => {
     return () => {
+      if (!isSignedInAs(editedAs)) return;
       const target = latestRef.current;
       if (!target.id || !enabledRef.current) return;
       if (lastSavedRef.current === null) return;
@@ -232,7 +242,7 @@ export function useForkAutosave(params: {
       void putForkCanvas(target.id, target.canvas).catch(() => undefined);
       lastSavedRef.current = target.signature;
     };
-  }, []);
+  }, [editedAs]);
 
   const markClean = () => {
     if (!enabledRef.current) return;

@@ -11,8 +11,13 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 import { server } from "../mocks/server";
+import { fakeJwt } from "../fixtures/jwt";
 import { useAuthStore } from "@/stores/authStore";
 import { AIAssistantTab } from "@/components/reservations/AIAssistantTab";
+
+// Two access tokens of one account: a refresh keeps the account (IAM-UI-2).
+const OLD_ACCESS = fakeJwt("user-1", "old");
+const NEW_ACCESS = fakeJwt("user-1", "new");
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -648,28 +653,28 @@ describe("AIAssistantTab (streaming chat)", () => {
 
   it("refreshes an expired session once and shows the answer", async () => {
     localStorage.clear();
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
     let refreshes = 0;
     const seen: string[] = [];
     server.use(
       http.post(STREAM_URL, ({ request }) => {
         const auth = request.headers.get("Authorization") ?? "";
         seen.push(auth);
-        if (auth === "Bearer old-access") {
+        if (auth === `Bearer ${OLD_ACCESS}`) {
           return HttpResponse.json({ detail: "Could not validate credentials" }, { status: 401 });
         }
         return sseStream([doneFrame({ answer: "answered after refresh" })]);
       }),
       http.post("/api/auth/refresh", () => {
         refreshes += 1;
-        return HttpResponse.json({ access_token: "new-access", refresh_token: "new-refresh" });
+        return HttpResponse.json({ access_token: NEW_ACCESS, refresh_token: "new-refresh" });
       }),
     );
     renderWithProviders(<ChatHarness />);
     ask("still signed in?");
     expect(await screen.findByText("answered after refresh")).toBeInTheDocument();
     expect(refreshes).toBe(1);
-    expect(seen).toEqual(["Bearer old-access", "Bearer new-access"]);
+    expect(seen).toEqual([`Bearer ${OLD_ACCESS}`, `Bearer ${NEW_ACCESS}`]);
     expect(toastError).not.toHaveBeenCalled();
   });
 
