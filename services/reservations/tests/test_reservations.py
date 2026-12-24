@@ -4472,17 +4472,17 @@ _PATCH_VISIBLE_SETS = {
 @pytest.mark.parametrize("status", _EDITABLE, ids=lambda s: s.value)
 @pytest.mark.parametrize("role", _ROLES)
 @pytest.mark.parametrize("visible_case", sorted(_PATCH_VISIBLE_SETS))
-async def test_patch_device_ids_precheck_runs_for_a_non_admin_only(visible_case, role, status):
-    """RES-PATCH-7: a non-admin's new device_ids must ALL be visible to them. The
+async def test_patch_judges_the_added_device_for_a_non_admin_only(visible_case, role, status):
+    """RES-PATCH-7: a device a non-admin's PATCH adds must be visible to them. The
     owner's row holds DEVICE_A and the PATCH asks for DEVICE_A plus DEVICE_B, so
-    the new device_ids are both devices, the one already held included.
+    DEVICE_B alone is judged (issue #2281).
 
     A non-admin is checked once, for their own user id with their own token. They
-    get 200 only when both devices are visible; when the added DEVICE_B is not
-    visible, when the already-held DEVICE_A is not visible, or when the lookup
-    answers that nothing is visible, they get the 403 with the pinned wording, the
-    device fetch is never awaited, and the stored device set is unchanged. An
-    admin or superadmin is never checked and gets 200 in every case."""
+    get 200 when DEVICE_B is visible, whether or not the already-held DEVICE_A is;
+    when it is not, or the lookup answers that nothing is visible, they get the 403
+    with the pinned wording, the device fetch is never awaited, and the stored device
+    set is unchanged. An admin or superadmin is never checked and gets 200 in every
+    case."""
     rid = await _insert_editable_row(status, [DEVICE_A])
     visible = _PATCH_VISIBLE_SETS[visible_case]
     visible_mock, fetch, validate, statuses = _patch_mocks(visible=visible)
@@ -4498,7 +4498,7 @@ async def test_patch_device_ids_precheck_runs_for_a_non_admin_only(visible_case,
         lookup.assert_not_awaited()
     else:
         lookup.assert_awaited_once_with(uuid.UUID(CALLER_ID), CALLER_TOKEN)
-    if role not in _ADMIN_ROLES and visible_case != "both_visible":
+    if role not in _ADMIN_ROLES and DEVICE_B not in visible:
         assert resp.status_code == 403
         assert resp.json() == {"detail": "You do not have access to one or more requested devices"}
         fetch_mock.assert_not_awaited()
@@ -4508,7 +4508,7 @@ async def test_patch_device_ids_precheck_runs_for_a_non_admin_only(visible_case,
     assert stored == {DEVICE_A, DEVICE_B}
 
 
-# --- PATCH check order: visibility before owner and status (issue #1551) ---
+# --- PATCH check order: owner, then status, then visibility (issues #1551, #2281) ---
 
 # The PATCH target: a reservation id that does not exist, or a row holding DEVICE_A
 # owned by the caller or by another user, in every status.
@@ -4532,12 +4532,10 @@ def _admin_add_is_judged_for_the_owner(role, body_case, owner, status) -> bool:
 
 
 def _expected_order_answer(role, body_case, owner, status) -> tuple[int, str | None]:
-    """The spec's order for PATCH /{id}: RES-PATCH-7 (non-admin visibility), then
-    RES-PATCH-2 (the caller: the owner, or an admin on any owner's row since issue
-    #2164; anyone else 404), then RES-PATCH-1 (status, 400), then RES-PATCH-7's
-    owner rule for an admin's add to another user's row (403)."""
-    if role not in _ADMIN_ROLES and body_case == "invisible":
-        return 403, "You do not have access to one or more requested devices"
+    """The spec's order for PATCH /{id}: RES-PATCH-2 (the caller: the owner, or an
+    admin on any owner's row since issue #2164; anyone else 404), then RES-PATCH-1
+    (status, 400), then RES-PATCH-7 (403): a non-admin's add by their own visibility,
+    an admin's add to another user's row by its owner's."""
     if owner == "missing" or (owner == "other" and role not in _ADMIN_ROLES):
         return 404, "Reservation not found"
     if status not in _EDITABLE:
@@ -4550,6 +4548,8 @@ def _expected_order_answer(role, body_case, owner, status) -> tuple[int, str | N
             "The reservation's owner does not have access to one or more of the devices "
             "being added",
         )
+    if role not in _ADMIN_ROLES and body_case == "invisible":
+        return 403, "You do not have access to one or more requested devices"
     return 200, None
 
 
@@ -4563,29 +4563,23 @@ def _expected_order_answer(role, body_case, owner, status) -> tuple[int, str | N
 )
 @pytest.mark.parametrize("role", _ROLES)
 @pytest.mark.parametrize("body_case", sorted(_ORDER_BODIES))
-async def test_patch_visibility_precheck_answers_before_the_owner_and_status_checks(
+async def test_patch_judges_an_added_device_after_the_owner_and_status_checks(
     body_case, role, owner, status
 ):
-    """RES-PATCH-7, RES-PATCH-1, RES-PATCH-2 (issue #1551): the router's visibility
-    pre-check runs before update_reservation's owner and status checks.
+    """RES-PATCH-2, RES-PATCH-1, RES-PATCH-7 (issues #1551, #2281): the visibility of an
+    added device is asked after the owner and status checks.
 
-    For a non-admin the 403 is a function of the body and the caller's visibility
-    only: naming the invisible DEVICE_B answers the same 403 for an id that does
-    not exist, for another user's row, and for the caller's own row, in every
-    status, and the visibility lookup is awaited exactly once, for the caller with
-    the caller's token. Naming only visible devices, the non-admin meets the owner
-    check (404 for a missing id or another user's row) and then the status check
-    (400 with the status named). An admin or superadmin is not looked up for
-    themselves, so the same invisible body meets the caller and status checks
-    instead: 404 only for a missing id, the edit on their own row, and on another
-    user's editable row the owner's visibility, looked up once for the owner with
-    the admin's token, which refuses the added DEVICE_B with 403 (issue #2164).
-    Every refusal leaves the stored device set unchanged and never reaches the
-    device fetch.
-
-    The issue's eight-row table is the cases `missing`, `other-ACTIVE`, and
-    `own-COMPLETED` for role `user` with both bodies, plus `other-ACTIVE` and
-    `own-COMPLETED` for role `admin` with the invisible body."""
+    A non-admin meets the owner check first, 404 for a missing id or another user's
+    row, and then the status check, 400 with the status named; both are the same
+    whichever devices the body names, so neither tells what a row they do not own
+    holds. Only on their own editable row does adding the invisible DEVICE_B answer
+    403, after one lookup, for the caller with the caller's token. The body that adds
+    nothing is never looked up. An admin or superadmin is not looked up for
+    themselves: 404 only for a missing id, the edit on their own row, and on another
+    user's editable row the owner's visibility, looked up once for the owner with the
+    admin's token, which refuses the added DEVICE_B with 403 (issue #2164). Every
+    refusal leaves the stored device set unchanged and never reaches the device
+    fetch."""
     if owner == "missing":
         rid = str(uuid.uuid4())
     else:
@@ -4619,7 +4613,10 @@ async def test_patch_visibility_precheck_answers_before_the_owner_and_status_che
         lookup.assert_not_awaited()
     else:
         rr.assert_not_awaited()
-        lookup.assert_awaited_once_with(uuid.UUID(CALLER_ID), CALLER_TOKEN)
+        if code == 403:
+            lookup.assert_awaited_once_with(uuid.UUID(CALLER_ID), CALLER_TOKEN)
+        else:
+            lookup.assert_not_awaited()
     stored = None if owner == "missing" else {str(d) for d in (await _stored(rid)).device_ids}
     if code != 200:
         assert resp.json() == {"detail": detail}
