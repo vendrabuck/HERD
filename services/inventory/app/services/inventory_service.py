@@ -211,8 +211,11 @@ async def list_devices(
             .where(DriverPackage.connection_type.in_(DUT_CONNECTION_TYPES))
         )
         query = query.where(Device.template_id.in_(dut_template_ids))
-    if search:
-        query = query.where(Device.name.ilike(f"%{search}%"))
+    # The text is trimmed, and autoescape makes `%`, `_`, and a backslash in it literal
+    # on Postgres and SQLite, as in cabling's and reservations' lists (issue #2291).
+    term = (search or "").strip()
+    if term:
+        query = query.where(Device.name.icontains(term, autoescape=True))
 
     from sqlalchemy import func
 
@@ -317,11 +320,11 @@ async def update_device(
     if not device:
         return None
     update_data = data.model_dump(exclude_unset=True)
-    if modified_by is not None:
-        device.modified_by = modified_by
-        device.modified_by_name = modified_by_name
 
-    # Validate field_data if provided
+    # Validate field_data if provided. Nothing is set on the device before this read: a
+    # change set earlier is flushed by it, outside the `try` below, and a device another
+    # request deleted then raises StaleDataError here instead of the unknown device's
+    # answer.
     if "field_data" in update_data and update_data["field_data"] is not None:
         result = await db.execute(
             select(DeviceTemplate).where(DeviceTemplate.id == device.template_id)
@@ -330,6 +333,9 @@ async def update_device(
         if template:
             validate_field_data(template, update_data["field_data"], stored=device.field_data)
 
+    if modified_by is not None:
+        device.modified_by = modified_by
+        device.modified_by_name = modified_by_name
     device_name = update_data.get("name", device.name)
     for field, value in update_data.items():
         setattr(device, field, value)
