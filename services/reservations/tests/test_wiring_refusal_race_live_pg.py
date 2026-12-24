@@ -23,11 +23,10 @@ alone makes the second fail. The clear's locked read and its UPDATE's conditions
 close the third race on their own as well.
 
 Env contract identical to test_reservation_status_cas_live_pg.py (HERD_TEST_PG_DSN,
-HERD_TEST_PG_REQUIRED). Gate-ledger scoping (issue #819): the gate runs this against
-its ALREADY-USED database, so every row belongs to a random owner, every OTHER
-reservation row is snapshotted before and after and must be unchanged, and the test's
-rows and outbox events are deleted in a finally. Each row has no topology, so the
-gate's live sweeper never asks cabling for it.
+HERD_TEST_PG_REQUIRED). Every test runs in a scratch schema of its own that already
+holds strangers' reservations (`tests/_scratch_ledger.py`, issues #2245 and #819), so no
+sweep or relay of a running stack selects its rows or events; every reservation of
+another owner is snapshotted before and after and must be unchanged.
 """
 
 from __future__ import annotations
@@ -42,19 +41,13 @@ from app.models.outbox import OutboxEvent
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.services import reservation_service
 from app.services.reservation_service import _claim_status_transition, _record_wiring_refusal
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -78,30 +71,23 @@ RECORD = {
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "wiring_refusal") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    with patch.object(
-        reservation_service,
-        "AsyncSessionLocal",
-        async_sessionmaker(pg_engine, expire_on_commit=False),
-    ):
-        yield async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    with patch.object(reservation_service, "AsyncSessionLocal", ledger.sessions):
+        yield ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """A random owner; foreign rows snapshotted; own rows and events deleted after."""
+    """A random owner; foreign rows snapshotted."""
 
     class Scope:
         user_id = uuid.uuid4()
-        mine: list[uuid.UUID] = []
 
         async def foreign_snapshot(self):
             async with session_factory() as s:
@@ -131,25 +117,7 @@ async def scope(session_factory):
             return [r.payload for r in rows]
 
     sc = Scope()
-    sc.mine = []
-    before = await sc.foreign_snapshot()
-    try:
-        yield sc, before
-    finally:
-        async with session_factory() as s:
-            if sc.mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": sc.mine},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": [str(i) for i in sc.mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"), {"ids": sc.mine}
-                )
-            await s.commit()
+    yield sc, await sc.foreign_snapshot()
 
 
 async def _insert_active(session_factory, sc, record: dict | None = None) -> uuid.UUID:
@@ -171,7 +139,6 @@ async def _insert_active(session_factory, sc, record: dict | None = None) -> uui
             )
         )
         await s.commit()
-    sc.mine.append(rid)
     return rid
 
 

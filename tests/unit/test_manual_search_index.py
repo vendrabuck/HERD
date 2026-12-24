@@ -311,8 +311,9 @@ def check_size(index_path: Path) -> list[str]:
     size = index_path.stat().st_size
     if size > gen.SIZE_BUDGET_BYTES:
         return [
-            f"{index_path.name} is {size} bytes, over the {gen.SIZE_BUDGET_BYTES} budget; cap "
-            "per-section text in the generator (and say so in its docstring)"
+            f"{index_path.name} is {size} bytes, over the {gen.SIZE_BUDGET_BYTES} budget; "
+            "measure the search and raise the limit, or index less text (the choice is "
+            "described in the generator's docstring)"
         ]
     return []
 

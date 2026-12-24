@@ -2076,7 +2076,7 @@ check one device now, through the same login, status, and logout sequence a poll
   Enforced in: `services/execution/app/routers/health.py` (`list_device_health`, `HEALTH_STATUSES`); `services/common/herd_common/error_details.py` (`unknown_value_detail`) \
   Pinned by: `services/execution/tests/test_health_endpoints.py` (`test_list_health_invalid_status_filter_returns_422`)
 - **OPS-HEALTH-5.** The badge shows Healthy, Degraded, Unreachable, or Unknown, with the
-  last poll time (or Never polled) as its tooltip, and a placeholder while loading. \
+  last poll time (or Never polled) as its tooltip, and `...` while loading (OPS-HEALTH-12). \
   Enforced in: `frontend/src/components/inventory/DeviceHealthBadge.tsx` (`DeviceHealthBadge`); `frontend/src/api/health.ts` (`useDeviceHealth`) \
   Pinned by: `frontend/src/test/components/DeviceHealthBadge.test.tsx` (`renders Healthy in green when status is HEALTHY`, `renders Unknown in gray when device hasn't been polled`, `renders a placeholder while loading`, `renders 'Never polled' tooltip when last_polled_at is null`); `frontend/src/test/api/health.test.tsx` (`useDeviceHealth fetches a snapshot for a device`)
 - **OPS-HEALTH-6.** `POST /device-check` takes a body of `device_id` and `user_id` and
@@ -2134,6 +2134,17 @@ check one device now, through the same login, status, and logout sequence a poll
   in (SQLSTATE 22021), so before issue #1764 it answered 500. \
   Enforced in: `services/execution/app/routers/health.py` (`list_device_health`); `services/common/herd_common/column_text.py` (`ColumnText`) \
   Pinned by: `services/execution/tests/test_request_text_nul.py` (`test_a_filter_holding_a_nul_is_a_422_naming_it`)
+- **OPS-HEALTH-12.** The badge's `...` stands only while the health read, or a Retry of
+  it, is out. A read that failed with no earlier answer, or an answer the badge cannot use
+  (not an object, a status other than the four, a last poll time that is neither null nor
+  a time), shows `Could not load this device's health.` and the reason with Retry in place
+  of the badge, and no status: `Unknown` is said only when the answer's status is
+  `UNKNOWN`. The reason is the server's own, so execution's 503 for a caller whose
+  visibility could not be read (OPS-HEALTH-1) says that and nothing about the device. When
+  a read fails after a usable answer, that answer's status stays, under `Could not refresh
+  this device's health.` with the reason and Retry (issue #2227). \
+  Enforced in: `frontend/src/components/inventory/DeviceHealthBadge.tsx` (`DeviceHealthBadge`, `isSnapshot`); `frontend/src/lib/loadState.ts` (`loadState`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/components/DeviceHealthBadge.test.tsx` (`renders a placeholder while loading`, `shows the load error with Retry, no placeholder and no status, after a %i`, `reads again on Retry, with the placeholder while that read is out`, `shows the load error when the answer is %s`, `keeps the status under a refresh notice when a later read fails`, `shows one error strip, and no refresh notice, when the Retry of an unreadable answer fails`); `frontend/src/test/pages/failedReadsUnderTheAppClient.test.tsx` (`waits through one failed request, and shows the answer of the next`, `says the read failed once the second request failed too, and recovers on Retry`); `tests/e2e/test_device_panel_groups_load_error_playwright.py` (`test_a_failed_health_read_shows_an_error_and_retry_shows_the_badge`)
 
 **Out of scope.** Health history: each poll's driver runs are the history
 (`device-configuration.md`).
@@ -2631,7 +2642,7 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12 and OPS-PREF-13), its use
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12, OPS-PREF-13, and OPS-PREF-15), its use
 specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
@@ -2649,10 +2660,14 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   Enforced in: `services/user-profile/app/routers/preferences.py` (`put_preferences_endpoint`); `services/user-profile/app/services/preferences_service.py` (`replace`) \
   Pinned by: `services/user-profile/tests/test_preferences.py` (`test_put_preferences_replaces_all`, `test_put_preferences_clobbers_existing`, `test_put_preferences_defaults`); `services/user-profile/tests/test_preferences_edge.py` (`test_put_unknown_field_is_ignored`)
 - **OPS-PREF-3.** `PATCH /preferences` merges each given object one level deep into the
-  stored one; an omitted or null object is left alone, an empty object changes nothing in
-  it, and no PATCH can remove a key (only `PUT` and `DELETE` can). \
-  Enforced in: `services/user-profile/app/services/preferences_service.py` (`patch`, `_merge`) \
-  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_patch_merges_page_sizes_without_clobbering_filters`, `test_patch_shallow_merge_overwrites_same_key`, `test_patch_empty_body_is_noop`); `services/user-profile/tests/test_preferences_edge.py` (`test_patch_explicit_null_does_not_clear`, `test_patch_partial_updates_only_named_keys`, `test_patch_empty_dict_for_key_replaces_with_empty`)
+  stored one, but for a page of `saved_filters` it names in `saved_filter_fields`
+  (OPS-PREF-14); an omitted or null object is left alone, an empty object changes nothing in
+  it, and no PATCH can remove a key of the three objects (only `PUT` and `DELETE` can).
+  Writes of one user's row (`PUT`, `PATCH`, `DELETE`) take turns: each reads the row under
+  a lock it holds until it has committed, so of two sent at the same moment the later one
+  starts from what the earlier one stored (issue #2271). \
+  Enforced in: `services/user-profile/app/services/preferences_service.py` (`patch`, `_merge`, `_get_for_write`) \
+  Pinned by: `services/user-profile/tests/test_preferences.py` (`test_patch_merges_page_sizes_without_clobbering_filters`, `test_patch_shallow_merge_overwrites_same_key`, `test_patch_empty_body_is_noop`); `services/user-profile/tests/test_preferences_edge.py` (`test_patch_explicit_null_does_not_clear`, `test_patch_partial_updates_only_named_keys`, `test_patch_empty_dict_for_key_replaces_with_empty`); `services/user-profile/tests/test_preferences_concurrent_live_pg.py` (`test_patches_at_once_each_keep_what_the_others_changed`, `test_a_put_or_a_delete_queued_behind_a_patch_stands_whole`, `test_first_writes_at_once_converge_on_one_row`); `tests/integration/test_saved_filters_two_sessions.py` (`test_saves_sent_at_the_same_moment_all_land`)
 - **OPS-PREF-4.** Each object holds at most 200 keys, `saved_filters` and `extras` at most
   64 KB serialized, and every page size is an integer from 1 to 500 (a boolean is
   refused); a request over a cap is 422. A `page_sizes` object that OPS-PREF-8 and
@@ -2700,8 +2715,10 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   serialize an object nested past 255 levels: before issue #1842 such a PUT stored the
   row and answered 500, and so did every later read of it. The bound is
   `herd_common.json_depth`'s, the one inventory holds `field_data` to (INV-COL-7). A
-  PATCH's merged result is not judged by it: the merge is one level deep, so it is
-  deeper only when the stored object already was (OPS-PREF-10). \
+  PATCH's merged result is not judged by it: the merge puts each value at the level the
+  request had it, so the result is
+  deeper only when the stored object already was (OPS-PREF-10). `saved_filter_fields`
+  (OPS-PREF-14) needs no bound: it holds lists of names only, and is not stored. \
   Enforced in: `services/user-profile/app/schemas/preferences.py` (`JsonbObject`, `PreferencesReplaceRequest`, `PreferencesPatchRequest`); `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_the_response_serializes_an_object_at_the_bound`, `test_an_object_one_level_past_the_bound_is_a_422_and_writes_nothing`, `test_an_object_at_the_bound_is_stored_and_answered_back`)
 - **OPS-PREF-10.** Every preferences route (`GET`, `PUT`, `PATCH`, `DELETE`, and the
@@ -2717,7 +2734,9 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   no field for one, and the objects are free-form. Only a row stored before issue
   #1842 can hold such an object, and past 255 levels every answer for it was a 500.
   The stored row is not changed by a read; a PUT or a DELETE replaces the stored
-  object, and a PATCH merges into it and keeps the deep keys (OPS-PREF-3). Another
+  object, and a PATCH merges into it and keeps the deep keys it does not replace
+  (OPS-PREF-3); a deep page it names in `saved_filter_fields` becomes the fields named
+  (OPS-PREF-14). Another
   user's row is not affected. \
   Enforced in: `services/user-profile/app/routers/preferences.py` (`_answer`); `services/common/herd_common/json_depth.py` (`answerable_object`, `nested_deeper_than`) \
   Pinned by: `services/user-profile/tests/test_preferences_depth.py` (`test_every_route_answers_a_row_stored_past_the_bound_without_its_deep_keys`, `test_a_put_or_a_delete_replaces_a_stored_object_past_the_bound`, `test_only_the_keys_that_nest_past_the_bound_are_left_out_of_each_object`, `test_a_stored_notifications_opt_out_beside_a_deep_key_is_still_read`)
@@ -2734,8 +2753,9 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   out, after a read that failed, and after an answer that lacks any of the three objects
   (OPS-PREF-1). In that state the pages work with their defaults and every change shows
   at once, but none is sent. The first read that succeeds sends one PATCH with all of
-  them: a page's filter object, which a PATCH replaces whole (OPS-PREF-3), is the stored
-  one with only the fields the user changed put over it, or the user's alone after Clear
+  them: a page's filter object is the stored
+  one with only the fields the user changed put over it, and the PATCH names those fields
+  (OPS-PREF-15), or it is the user's alone after Clear
   filters, which chooses every field; a page size or a sort is one value under its own
   key and wins over the stored one. A typed search is a change once it applies
   (INV-LIST-9): a text still waiting when the read succeeds, or erased before it
@@ -2746,7 +2766,7 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   when the signed-in account changes (IAM-UI-15). Changes not yet sent are then dropped,
   the open page starts anew, and an answer to a read begun before the change, or before
   a sign-out, is ignored. New tokens of the same account change nothing. \
-  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergePreLoadFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
+  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergeUnsavedFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
   Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`, `is no search, applied and saved, when the first read answers $when`, `is no search, applied and saved, when the first read ends in $how and $again reads again`, `a text $what ends as the last one, applied and saved once`, `another filter changed meanwhile is saved by the read, and the emptied search 300 ms after it`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`when the first account's read was %s`, `starts anew with the new account's stored filters`, `keeps what the person typed when the same account gets new tokens`); `frontend/src/test/components/AppLayout.test.tsx` (`reads the preferences again when the signed-in user becomes another one`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`, `test_a_search_erased_after_a_failed_preferences_read_stays_erased`)
 - **OPS-PREF-13.** After a failed read the browser reads the preferences again on each
   change of page and each time the browser tab, having been hidden, becomes visible
@@ -2761,6 +2781,39 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   tried again on a page change is not announced. \
   Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
   Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
+- **OPS-PREF-14.** A PATCH may name, in `saved_filter_fields`, the fields of a page's
+  filter object that it changes: `{"inventory": ["status"]}`. Of a page named there only
+  those fields change (issue #2271): a named field that the page's object in
+  `saved_filters` holds is stored with its value, null included, a named field it lacks is
+  removed, and every other field keeps the value the row holds at that moment, whatever
+  the request holds for it. A page not named is replaced whole (OPS-PREF-3), so a caller
+  that sends no `saved_filter_fields` is answered as before the field existed. A stored
+  value that is no object, or that no read answers (OPS-PREF-10), counts as an empty
+  object. Each page named must have an object in the request's `saved_filters`, else the
+  PATCH is 422 with one item of type `value_error` at `["body", "saved_filter_fields"]`,
+  `Value error, every page named must hold an object in saved_filters`; a page named with
+  no field is 422 too. A refused PATCH writes nothing. OPS-PREF-5 judges the result. \
+  Enforced in: `services/user-profile/app/services/preferences_service.py` (`_merge_filters`); `services/user-profile/app/schemas/preferences.py` (`PreferencesPatchRequest`) \
+  Pinned by: `services/user-profile/tests/test_preferences_named_fields.py` (`test_only_the_named_fields_of_a_page_change`, `test_a_page_not_named_is_replaced_whole`, `test_a_page_with_no_usable_stored_object_takes_the_named_fields`, `test_a_named_page_without_an_object_is_a_422_and_changes_nothing`, `test_a_page_named_with_no_field_is_a_422`, `test_a_refused_saved_filters_is_the_only_item`, `test_named_fields_that_grow_the_row_past_its_cap_are_refused`); `tests/integration/test_saved_filters_two_sessions.py` (`test_a_session_that_read_earlier_keeps_what_the_other_saved`)
+- **OPS-PREF-15.** A filter change on a list page saves only what the person changed in
+  that browser tab (issue #2271). A tab reads the preferences once (OPS-PREF-13), so
+  another tab or browser of the account may have stored newer values since: two tabs that
+  change different filters of one list both keep their change, and of two that change the
+  same filter the later save stands. The PATCH carries the page's whole filter object as
+  the tab shows it and names the changed fields in `saved_filter_fields`: each field
+  changed since the last save of it that succeeded, so a field whose save failed, or is
+  not answered yet, is named again by that page's next filter change, and by nothing
+  sooner. That save then stores this tab's value of the field, or removes it, even over
+  a value another tab saved in between. Clear filters chooses every field: its PATCH names
+  none and replaces the page's object, and so does each later PATCH of that page until one
+  of them has succeeded, whatever another tab saved in between. A tab does not show
+  what another one stored until it reads the preferences again, on a reload or a new
+  sign-in. The object is sent whole for a service that does not know
+  `saved_filter_fields`: it ignores the field and replaces the page's object, as it did
+  for every tab. A tab opened before the field existed still replaces the object. Rows per
+  page and a sort are one value under their own key, so their save replaces nothing else. \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `settleFilterChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the page's next change when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
@@ -2966,7 +3019,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   Enforced in: `services/reservations/app/services/reporting_service.py` (`report_to_csv`); `frontend/src/pages/ReportingPage.tsx` (`csvSafeCell`) \
   Pinned by: `services/reservations/tests/test_reporting_service.py` (`test_report_to_csv_user_section_neutralizes_formula_trigger_in_owner_name`); `services/reservations/tests/test_fleet_report.py` (`test_report_to_csv_fleet_section_neutralizes_formula_trigger_in_device_name`); `services/reservations/tests/test_activity_surfaces.py` (`test_the_csv_section_lists_users_then_groups_then_devices_with_neutralized_names`); `frontend/src/test/pages/ReportingPage.test.tsx` (`neutralizes a by-template CSV row whose template name opens as a formula (issue #910)`); `services/reservations/tests/test_kept_device_names.py` (`test_the_new_name_columns_are_last_and_neutralized`)
 - **OPS-REPORT-16.** The page shows headline numbers, the per-user, per-device, and
-  per-template tables (the template rollup built in the browser), the fleet section with
+  per-template tables (the last built in the browser, OPS-REPORT-26), the fleet section with
   an idle-only toggle, a notice when the fleet is null, and an error strip when the
   report fails; presets request a fresh 7 or 30 day window and an end before the start is
   refused. The "Activity through HERD" section (issue #1946) shows the user, group, and
@@ -3086,6 +3139,29 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   id in the tooltip, and never any part of the id as text. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`build_utilization_report`, `_kept_device_names`); `services/reservations/app/schemas/reservation.py` (`DeviceBucket`, `DevicePurposeBucket`, `UserPurposeBucket`); `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `ActivityReportCard`) \
   Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_report_names_a_device_by_its_current_name_else_the_kept_one`, `test_a_blank_current_name_does_not_hide_the_kept_one`); `frontend/src/test/pages/ReportingPageActivity.test.tsx` (`names them in the by-device, purpose, and activity tables`, `keeps the server's names when the page's own read of inventory fails`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`); `tests/e2e/test_deleted_device_names_playwright.py` (`test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report`)
+- **OPS-REPORT-26.** The By Template card, and the CSV its button saves, add up the
+  report's `by_device` rows by the template inventory gives each device now, in the page's
+  batch read of the report's devices. The rows exist only once that read was answered: a
+  window with no `by_device` row says `No data in this window` whatever became of the read;
+  with one, the card shows its loading bars while the read, or a Retry of a read that
+  gave no answer, is out, and
+  `Could not load the report's devices.` and the reason with Retry, in place of the table,
+  when it failed with no earlier answer, when one request of a read of more than 500
+  devices failed, or when the answer is not a list of devices each with an id, a
+  name, and a template name or null. The CSV button is disabled in each of these states. When a
+  later read of the same devices fails after a usable answer, the table and its CSV stay,
+  under `Could not refresh the report's devices.` with the reason and Retry; a report that
+  has gained or lost a device asks anew, and the states above are that read's. The answer holds
+  every device asked for that still exists, since only an admin reaches the page, so a
+  device it leaves out was deleted: its hours are under `Deleted devices`, whatever its
+  template was, since a reservation keeps a device's name and not its template.
+  A device answered with a null template name is under `No template`, and one whose
+  template's name is empty or only white space under `Unnamed template`; By Device says
+  the same two under the device's name. A template that has one of these words for its
+  name keeps a row of its own, which in the CSV reads alike. A row reads `Unknown` only
+  for a template of that name (issue #2229). \
+  Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `isDeviceList`); `frontend/src/lib/nameLabels.ts` (`deviceTemplateLabel`); `frontend/src/api/inventory.ts` (`fetchDevicesByIds`); `frontend/src/lib/loadState.ts` (`loadState`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
+  Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`rolls up by-device hours into a by-template table`, `attributes device 501's hours to its real template, not Unknown (issue #703)`, `shows no row and hands out no CSV while the devices read is out`, `shows the load error in place of the table, and hands out no CSV, when the devices read failed`, `reads again on Retry and shows the templates once the read succeeds`, `shows the load error when one request of a large report's read fails`, `shows the load error when the answer has %s`, `keeps the table and its CSV under a refresh notice when a later read fails`, `tells a deleted device, one with no template, and a blank template name apart, on the page and in the CSV`, `puts every hour under Deleted devices when the read is answered with no device`, `says No data, not an error, when no device has hours, even if the activity rows' read fails`); `frontend/src/test/lib/nameLabels.test.ts` (`the template of a device in an answer that holds every device`); `frontend/src/test/pages/failedReadsUnderTheAppClient.test.tsx` (`waits through one failed request, and shows the answer of the next`, `says the read failed once the second request failed too, and recovers on Retry`); `tests/e2e/test_report_template_read_error_playwright.py` (`test_a_failed_devices_read_shows_an_error_and_retry_shows_the_templates`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 
@@ -4223,9 +4299,9 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 |---|---|---|
 | Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`, `test_health_row_removal.py`, `test_health_first_poll.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`, `test_crypto_format.py`, `test_keyring_rules.py`, `test_secret_row.py`, `test_schema_at_start.py` (the service's own lifespan against an in-memory database), `test_service_wiring_as_deployed.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `services/user-profile/tests/test_schema_at_start.py` (the service's own start, in a process of its own, against a SQLite file), `test_service_wiring_as_deployed.py`, `test_preferences_route_contract.py`, `test_preferences_row.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_gateway_security_headers.py`, `test_smoke_csp_probe.py`, `test_compose_settings_wiring.py`, `test_env_vars_default_column.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
 | Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`, `test_route_contract.py`, `test_reference_check_status.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py`; `services/reservations/tests/test_service_wiring_as_deployed.py` and `services/acl/tests/test_service_wiring_as_deployed.py` (`app.main` imported in a subprocess with what compose passes: the JSON log, the access log, and CORS, and for acl the pool); `services/acl/tests/test_schema_start_as_deployed.py` (acl's start through its own lifespan in a subprocess, on a fresh schema and on one a newer build stamped) | httpx against the app |
-| Integration (running stack) | `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_health_row_of_deleted_device.py`, `test_health_first_poll.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py`, and `services/execution/tests/test_health_row_removal_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
+| Integration (running stack) | `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_saved_filters_two_sessions.py`, `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_health_row_of_deleted_device.py`, `test_health_first_poll.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py`, and `services/execution/tests/test_health_row_removal_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
 | Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
-| Browser end-to-end | `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | No browser test covers the health badge or the help link |
+| Browser end-to-end | `tests/e2e/test_two_tabs_saved_filters_playwright.py`, `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_report_template_read_error_playwright.py` (OPS-REPORT-26), `tests/e2e/test_device_panel_groups_load_error_playwright.py` (OPS-HEALTH-12), `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | The health badge is covered only by its failed read and its Unknown (OPS-HEALTH-12); no browser test covers the help link |
 
 Not run for this document: nothing was checked against a running stack. The
 integration, live-Postgres, load, and browser suites were read, not run; `tests/unit/`

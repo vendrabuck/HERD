@@ -17,7 +17,7 @@ Please do **not** open a public issue for suspected security vulnerabilities.
 
 Use GitHub's private vulnerability reporting (the "Report a vulnerability" button under the repository's Security tab) to send a description of the issue and reproduction steps to the maintainer privately. If that is unavailable, open a GitHub issue titled "Security contact request" (no details) and the maintainer will reach out privately to take the report off the public tracker.
 
-You can expect an acknowledgment within one week. We aim to triage and provide an initial assessment within two weeks. Accepted issues will be patched on `main`; a write-up is published after the fix ships. Published advisories are listed at <https://github.com/vendrabuck/HERD/security/advisories>; ten are published: three with v0.6.0, two for issues fixed in v0.7.0, published on 2026-11-11, three for issues fixed in v0.8.0, published on 2026-12-14, and two for issues fixed on `main` for v0.10.0, published on 2026-12-23.
+You can expect an acknowledgment within one week. We aim to triage and provide an initial assessment within two weeks. Accepted issues will be patched on `main`; a write-up is published after the fix ships. Published advisories are listed at <https://github.com/vendrabuck/HERD/security/advisories>; eleven are published: three with v0.6.0, two for issues fixed in v0.7.0, published on 2026-11-11, three for issues fixed in v0.8.0, published on 2026-12-14, and three for issues fixed on `main` for v0.10.0, two published on 2026-12-23 and one on 2026-12-24.
 
 ## What counts as a security issue
 

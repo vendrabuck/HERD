@@ -1978,7 +1978,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (sixty-nine today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-three today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2055,13 +2055,12 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # one of its own account rows FOR UPDATE, for well under a second per race.
 # The reservations suite added for issue #1522 (the pending fork-prune marker's
 # SQL NULL, the reconciler's heal, and migration 0018's rewrite) needs the
-# migrated reservations schema. Three of its tests commit nothing: each inserts
-# its rows, runs the production clear, the heal, or the migration's upgrade
-# inside one REPEATABLE READ transaction, and rolls it back; the upgrade
-# row-locks any foreign row holding an empty marker until then. The heal's
-# row-lock test commits one reservation of its own under a random id, holds its
-# row lock for about one second, writes no other row, and deletes it in a
-# finally.
+# migrated reservations schema. Four of its tests commit nothing: each inserts
+# its rows, runs the production clear, the heal, the reconciler, or the migration's
+# upgrade inside one REPEATABLE READ transaction, and rolls it back; the upgrade
+# row-locks any foreign row holding an empty marker until then. The other two (the
+# heal's row lock and the attempt stamp's wait) commit one reservation each, in a
+# scratch schema.
 # The reservations suite added for issue #1543 (migration 0019's reset of
 # stored purpose suggestions that are not usable) needs the migrated
 # reservations schema. It commits nothing: it inserts its rows, runs the
@@ -2112,6 +2111,12 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # writes nothing to the gate's database: each test creates a database of its own
 # (herd_upgrade_<random>), runs init.sql and a real or a test chain there, and drops
 # it WITH (FORCE) after, so it needs CREATEDB too.
+# The other reservations suites but the activity ledger's, two inventory suites (the
+# config apply races and the reference overlaps), and execution's driver text suite
+# commit only in scratch schemas they drop after (issue #2245,
+# herd_common.pg_live_suite.scratch_schema), so the stack's own sweep, relays, and
+# schedulers select none of their rows. tests/unit/test_pg_live_service_schemas.py
+# lists every suite that works in a service's schema, and why.
 # tests/unit/test_pg_live_gate_wiring.py fails if a new *_live_pg.py file is
 # written and then wired into nothing.
 _gate-pg-live-tests:
@@ -2131,6 +2136,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_advisory_lock_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_outbox_wake_live_pg.py -v -p no:randomly) && \
+	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_scratch_schema_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_migration_model_parity_live_pg.py -v -p no:randomly) && \
 	(cd services/common && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -2262,7 +2269,9 @@ _gate-pg-live-tests:
 	(cd services/integration && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_request_text_nul_live_pg.py -v -p no:randomly) && \
 	(cd services/user-profile && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_request_text_nul_live_pg.py -v -p no:randomly)
+		uv run pytest tests/test_request_text_nul_live_pg.py -v -p no:randomly) && \
+	(cd services/user-profile && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_preferences_concurrent_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.

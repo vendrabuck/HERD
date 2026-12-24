@@ -18,13 +18,12 @@ Env contract identical to test_reservation_sort_live_pg.py:
     HERD_TEST_PG_REQUIRED   "1" (or any value not in ("", "0")) turns either skip
                             into an error at setup (herd_common.pg_live_suite).
 
-Gate-ledger scoping (issue #819). The gate runs this suite against its ALREADY-USED
-database. Every row here belongs to a random user_id, the production list path is called
-scoped to that user (so foreign rows cannot appear), the purposes carry a per-run token,
-no total count of the table is asserted, every other reservation row's purpose fields
-are snapshotted before and after and must be unchanged, and the rows are deleted in a
-finally. The rows sit around a fixed pivot instant decades ahead of now, so a live
-sweeper never touches them.
+Every test runs in a scratch schema of its own that already holds strangers' reservations
+(`tests/_scratch_ledger.py`, issues #2245 and #819). Every row here belongs to a random
+user_id, the production list path is called scoped to that user (so foreign rows cannot
+appear), the purposes carry a per-run token, no total count of the table is asserted, and
+every other reservation row's purpose fields are snapshotted before and after and must be
+unchanged.
 """
 
 from __future__ import annotations
@@ -39,23 +38,17 @@ from app.services.reservation_service import (
     list_all_reservations,
     list_user_reservations,
 )
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from herd_common.pg_live_suite import pg_live_target
+from sqlalchemy import select
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-# A fixed instant far from the present: the period views below are computed against it,
-# not against the wall clock, so the sweeper's ACTIVE/PENDING handling never sees a row
-# whose window is live.
+# A fixed instant: the period views below are computed against it, not against the wall
+# clock.
 PIVOT = datetime(2099, 6, 1, 12, 0, tzinfo=timezone.utc)
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
 
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
@@ -68,16 +61,14 @@ def _fail_when_pg_live_cannot_run():
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "list_filters") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 async def _foreign_snapshot(session_factory, user_id):
@@ -93,7 +84,7 @@ async def _foreign_snapshot(session_factory, user_id):
 @pytest.fixture
 async def rows(session_factory):
     """Seven rows owned by a random user; yields (user_id, token, ids by name, the
-    foreign snapshot taken before insert). Deleted in the finally."""
+    foreign snapshot taken before insert)."""
     user_id = uuid.uuid4()
     token = uuid.uuid4().hex[:10]
     before = await _foreign_snapshot(session_factory, user_id)
@@ -116,36 +107,27 @@ async def rows(session_factory):
                   PIVOT - 2 * h, PIVOT - h, uuid.uuid4()),
     }  # fmt: skip
     ids: dict[str, uuid.UUID] = {}
-    try:
-        async with session_factory() as s:
-            for name, (purpose, st, cat, start, end, rid) in specs.items():
-                rid = rid or uuid.uuid4()
-                ids[name] = rid
-                s.add(
-                    Reservation(
-                        id=rid,
-                        user_id=user_id,
-                        device_ids=[],
-                        topology_type=TopologyType.PHYSICAL,
-                        purpose=purpose,
-                        purpose_category=cat,
-                        start_time=start,
-                        end_time=end,
-                        status=st,
-                    )
+    async with session_factory() as s:
+        for name, (purpose, st, cat, start, end, rid) in specs.items():
+            rid = rid or uuid.uuid4()
+            ids[name] = rid
+            s.add(
+                Reservation(
+                    id=rid,
+                    user_id=user_id,
+                    device_ids=[],
+                    topology_type=TopologyType.PHYSICAL,
+                    purpose=purpose,
+                    purpose_category=cat,
+                    start_time=start,
+                    end_time=end,
+                    status=st,
                 )
-            await s.commit()
-        yield user_id, token, ids, before
-    finally:
-        async with session_factory() as s:
-            await s.execute(text("DELETE FROM reservations WHERE user_id = :u"), {"u": user_id})
-            await s.commit()
-    # The suite only reads, so every foreign row that existed before is still there with
-    # the same purpose fields. Status is left out on purpose: on a live stack the sweeper
-    # legitimately moves foreign rows while this runs, and rows other sessions create
-    # meanwhile are ignored.
-    after = await _foreign_snapshot(session_factory, user_id)
-    assert {k: after.get(k) for k in before} == before
+            )
+        await s.commit()
+    yield user_id, token, ids, before
+    # The suite only reads, so every foreign row is as it was.
+    assert await _foreign_snapshot(session_factory, user_id) == before
 
 
 async def _list(session_factory, user_id, **kw) -> tuple[set[uuid.UUID], int]:

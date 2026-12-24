@@ -2,16 +2,10 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { loadState, noEntries } from "@/lib/loadState";
 import { resolvedGroupLabel } from "@/lib/nameLabels";
-import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { useDeviceGroupsForDevice } from "@/api/deviceGroups";
 import type { Device } from "@/types/device.types";
 import { DeviceHealthBadge } from "./DeviceHealthBadge";
-
-// The panel is a narrow column, so its two load strips stack the text over
-// Retry. The width bound keeps them inside the Device page's 240px card and
-// keeps a long reason from widening the panel in the Inventory list's row; a
-// reason with a long unbroken word breaks inside the strip.
-const STRIP_CLASS = `flex-col items-start gap-2 max-w-52 px-3 py-2 text-xs ${BREAK_ANYWHERE_CLASS}`;
+import { PANEL_STRIP_CLASS } from "./panelStrip";
 
 function formatDate(iso: string): string {
   const d = new Date(iso);
@@ -42,7 +36,7 @@ export function DeviceInfoPanel({ device }: { device: Device }) {
       )}
       <div>
         <h4 className="text-xs font-medium text-gray-500 uppercase mb-1">Health</h4>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <DeviceHealthBadge deviceId={device.id} />
           {device.resolved_poll_interval_seconds !== null && (
             <span className="text-xs text-gray-500">
@@ -83,7 +77,7 @@ export function DeviceInfoPanel({ device }: { device: Device }) {
           what="this device's groups"
           query={groupsQuery}
           isEmpty={noEntries}
-          className={`${STRIP_CLASS} mb-2`}
+          className={`${PANEL_STRIP_CLASS} mb-2`}
         />
         {groupsState === "error" && (
           <LoadError
@@ -91,7 +85,7 @@ export function DeviceInfoPanel({ device }: { device: Device }) {
             error={groupsQuery.error}
             onRetry={() => void groupsQuery.refetch()}
             retrying={groupsQuery.isFetching}
-            className={STRIP_CLASS}
+            className={PANEL_STRIP_CLASS}
           />
         )}
         {groupsState === "loading" && <p className="text-gray-400">Loading...</p>}

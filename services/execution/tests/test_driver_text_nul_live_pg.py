@@ -28,11 +28,13 @@ Here each column's real verdict is shown on PostgreSQL:
   true and one warning per answer, beside a shallow run answered as stored, never a
   500, and neither stored value changes (CFG-RUN-9, issue #1861).
 
-Used ledger (docs/specs/TESTING.md): each test seeds a FOREIGN run with two transcript
-rows under another random device, snapshots every `execution_runs` and
-`execution_command_log` row it does not own before and after, asserts nothing changed,
-and deletes its own and its seeded rows in a finally. Inventory, the template read,
-the driver load, the published schema, and the driver metadata are stubs.
+Used ledger (docs/specs/TESTING.md): the suite runs in a scratch schema of its own
+(issue #2245), so the running stack's outbox relay never sees the activity events its
+runs stage. Each test seeds a FOREIGN run with two transcript rows under another random
+device, snapshots every `execution_runs` and `execution_command_log` row it does not own
+before and after, the rows of the tests before it included, and asserts nothing changed.
+Inventory, the template read, the driver load, the published schema, and the driver
+metadata are stubs.
 
 Env contract identical to the other execution live-pg suites:
     HERD_TEST_PG_DSN        SQLAlchemy asyncpg DSN of the database to use. Unset or
@@ -53,7 +55,8 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import pytest
-from app.database import get_db
+import pytest_asyncio
+from app.database import Base, get_db
 from app.main import app
 from app.models.dynamic_instance import DynamicInstance
 from app.models.execution_command import ExecutionCommand
@@ -63,9 +66,9 @@ from app.routers.executions import _require_internal_token, get_current_user_pay
 from app.services import execution_service as ex_service
 from app.services.driver_sandbox import storable_driver_value
 from app.services.recipe_result import created_instance_ref
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import Integer, delete, select, text
+from sqlalchemy import Integer, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -84,9 +87,6 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-# The unit-suite conftest sets DB_SCHEMA="", so the mapped tables carry no schema; the
-# live database keeps them under "execution".
-EXECUTION_SCHEMA = "execution"
 ADMIN_PAYLOAD = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
 # Past PostgreSQL's `integer`, which `execution_command_log.duration_ms` is.
 PAST_INTEGER = 2**31
@@ -147,12 +147,19 @@ COMMANDS_SCHEMA = {
 }
 
 
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def scratch():
+    """One scratch schema for the module: making one takes longer than most tests here."""
+    if _PG.failure is not None:
+        pytest.fail(_PG.failure)
+    async with scratch_schema(PG_DSN, Base.metadata, "driver_text") as schema:
+        yield schema
+
+
 @pytest.fixture
-async def session_factory():
-    engine = create_async_engine(
-        PG_DSN, connect_args={"server_settings": {"search_path": EXECUTION_SCHEMA}}
-    )
-    await assert_connected_schema(engine, EXECUTION_SCHEMA)
+async def session_factory(scratch):
+    engine = create_async_engine(PG_DSN, connect_args={"server_settings": {"search_path": scratch}})
+    await assert_connected_schema(engine, scratch)
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 
@@ -220,24 +227,6 @@ class _Ledger:
             ).all()
         return runs, commands
 
-    async def cleanup(self) -> None:
-        async with self.session_factory() as session:
-            runs = [self.foreign_run]
-            runs += (
-                (
-                    await session.execute(
-                        select(ExecutionRun.id).where(
-                            ExecutionRun.device_id == uuid.UUID(self.device)
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            await session.execute(delete(ExecutionCommand).where(ExecutionCommand.run_id.in_(runs)))
-            await session.execute(delete(ExecutionRun).where(ExecutionRun.id.in_(runs)))
-            await session.commit()
-
 
 @pytest.fixture
 async def ledger(session_factory):
@@ -245,11 +234,8 @@ async def ledger(session_factory):
     await ledger.seed()
     before = await ledger.foreign_rows()
     assert any(row.id == ledger.foreign_run for row in before[0])
-    try:
-        yield ledger
-        assert await ledger.foreign_rows() == before
-    finally:
-        await ledger.cleanup()
+    yield ledger
+    assert await ledger.foreign_rows() == before
 
 
 @pytest.fixture
