@@ -480,25 +480,25 @@ def test_a_switch_over_the_route_limit_shows_the_refusal_after_save(pw_page, l3_
         pw_api(page, "DELETE", f"/cabling/topologies/{topology['id']}", allow_errors=True)
 
 
-_UNSAVED_ROUTING = "Unsaved routing changes are not checked until you save"
+_RESERVE_QUESTION = "Save before you reserve?"
 
 
-def test_reserve_on_an_untouched_canvas_with_an_untyped_switch_does_not_warn(
+def test_reserve_on_an_untouched_canvas_with_an_untyped_switch_does_not_ask(
     pw_page, l3_switch_setup
 ):
     """Issue #1653: a switch stored with routes and no `type` (an import, a raw
     PUT, a save older than the seed fix) is typed `deviceNode` by the load, and
-    the Reserve warning about unsaved routing must read its routes the same way
-    before and after that. Untouched, Reserve opens without the warning; after a
-    route is added in the Routing panel, it warns. No reservation is created:
-    the dialog is cancelled each time."""
+    the question Reserve asks about an unsaved canvas (TOPO-UI-9) must read its
+    routes the same way before and after that. Untouched, Reserve opens the form
+    with no question; after a route is added in the Routing panel, it asks. No
+    reservation is created: each dialog is cancelled."""
     page = pw_page
     setup = l3_switch_setup
     switch_name = setup["switch"]["name"]
 
     canvas = _canvas_with_switch_and_dut(setup["dut"]["id"], setup["switch"]["id"])
     # No line: Reserve is disabled while a line is invalid, and this test is
-    # about the routing warning only.
+    # about the routes only.
     canvas["edges"] = []
     for node in canvas["nodes"]:
         if node["id"] == "n-switch":
@@ -539,17 +539,18 @@ def test_reserve_on_an_untouched_canvas_with_an_untyped_switch_does_not_warn(
         reserve.click()
         dialog = page.locator("dialog[open]")
         expect(dialog.get_by_label("Purpose (optional)")).to_be_visible(timeout=15_000)
-        expect(page.get_by_text(_UNSAVED_ROUTING, exact=True)).to_have_count(0)
         dialog.get_by_role("button", name="Cancel", exact=True).click()
         expect(page.locator("dialog[open]")).to_have_count(0, timeout=10_000)
 
-        # The control: a real routing edit warns.
+        # The control: a real routing edit asks.
         switch_node.click()
         page.get_by_label("New destination", exact=True).fill("10.20.2.0/24")
         page.get_by_label("New interface", exact=True).fill("eth0")
         page.get_by_role("button", name="Add route", exact=True).click()
         reserve.click()
-        expect(page.get_by_text(_UNSAVED_ROUTING, exact=True)).to_be_visible(timeout=10_000)
-        page.locator("dialog[open]").get_by_role("button", name="Cancel", exact=True).click()
+        question = page.get_by_role("dialog", name=_RESERVE_QUESTION, exact=True)
+        expect(question).to_be_visible(timeout=10_000)
+        question.get_by_role("button", name="Keep editing", exact=True).click()
+        expect(page.locator("dialog[open]")).to_have_count(0, timeout=10_000)
     finally:
         pw_api(page, "DELETE", f"/cabling/topologies/{topology['id']}", allow_errors=True)

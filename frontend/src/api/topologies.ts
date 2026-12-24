@@ -17,8 +17,10 @@ import apiClient from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
 import {
+  detailText,
   errorDetail,
   formatTopologyInUse,
+  restoreBlockedDetail,
   topologyChangedDetail,
   topologyInUseDetail,
 } from "@/lib/errors";
@@ -229,7 +231,10 @@ export function useUpdateTopology() {
     // show: it opens the dialog that offers Reload or Overwrite, so no toast.
     onError: (err) => {
       if (topologyChangedDetail(err)) return;
-      toast.error(errorDetail(err, "Failed to save topology"));
+      // The edit lock's 409 (TOPO-EDIT-4) carries its sentence beside the reservations.
+      toast.error(
+        detailText(restoreBlockedDetail(err)?.message, errorDetail(err, "Failed to save topology")),
+      );
     },
   });
 }
