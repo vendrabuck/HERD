@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import tempfile
 import types
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1348,9 +1349,10 @@ async def test_a_run_no_connection_can_be_had_for_leaves_its_outcome_in_the_log(
 
 
 class _Wire:
-    """A TCP relay in front of Postgres. `drop_the_pool()` is a network drop that neither
-    side has noticed: what the pooled connections open by then send is lost, nothing
-    comes back, and the server keeps their sessions. New connections work."""
+    """A relay in front of Postgres, on a Unix socket of its own. `drop_the_pool()` is a
+    network drop that neither side has noticed: what the pooled connections open by then
+    send is lost, nothing comes back, and the server keeps their sessions. New connections
+    work."""
 
     def __init__(self, url) -> None:
         self._url = url
@@ -1358,9 +1360,10 @@ class _Wire:
         self._tasks: set[asyncio.Task] = set()
 
     async def __aenter__(self) -> "_Wire":
-        self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
-        port = self._server.sockets[0].getsockname()[1]
-        self.url = self._url.set(host="127.0.0.1", port=port)
+        self._directory = tempfile.TemporaryDirectory(prefix="herd-wire-")
+        folder = self._directory.name
+        self._server = await asyncio.start_unix_server(self._accept, f"{folder}/.s.PGSQL.5432")
+        self.url = self._url.set(host=None, port=5432, query={"host": folder})
         return self
 
     async def __aexit__(self, *_exc) -> None:
@@ -1370,6 +1373,7 @@ class _Wire:
             link.server.close()
         async with asyncio.timeout(COORDINATION_TIMEOUT):
             await asyncio.gather(*self._tasks)
+        self._directory.cleanup()
 
     def drop_the_pool(self) -> int:
         dropped = [link for link in self._links if link.pooled and not link.dropped]
