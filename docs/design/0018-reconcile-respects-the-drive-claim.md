@@ -1,6 +1,11 @@
 # Decision: The Wiring Reconcile Respects the Drive Claim, Issue #1481
 
-Status: Proposed 2026-11-20, revision 3, after two adversarial reviews (of revision 1,
+Status: Partly built, then stopped by the owner on 2026-11-25 (issue #1481). Built: phase 1
+(PR #1500), and from phase 2 the reservation-wide allocation check (D11, issue #1497) and
+the driver-load, download, and internal-read bounds (issue #1498). Not built: phases 3 to 6,
+the drive lease and the settle step, which stay a design to pick up if the remaining races
+are seen in practice.
+Proposed 2026-11-20, revision 3, after two adversarial reviews (of revision 1,
 commit `6a6b912e`, and of revision 2, commit `9f443621`). The owner chose option 2 of
 issue #1481: the reconcile takes a drive claim, skips what a retry pass holds instead of
 waiting, and what it skipped is settled later. Since revision 2 the claim is one drive

@@ -4,8 +4,9 @@ Status: Accepted, superseded for P3 by ADR 0006
 (`0006-fork-reconcile-and-as-built.md`), the successor design that resolves this
 doc's open risks. P1-P2 shipped (fork models, tables, and creation in the cabling
 service); ADR 0006's P3a (fork reconcile-on-save and the as-built archive)
-delivered in phases 1 to 5 (PRs #349, #353, #359, #360), with P3b (execution
-consumes fork wiring deltas, issue #345) remaining. No code in this doc.
+delivered in phases 1 to 5 (PRs #349, #353, #359, #360), and P3b (execution
+wires the hardware from the fork, issues #345 and #416) is delivered by ADR 0007
+and ADR 0009, so every phase is built. No code in this doc.
 Context verified against the live HERD-public tree on 2026-06-09.
 
 ## Context

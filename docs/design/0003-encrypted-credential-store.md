@@ -3,7 +3,8 @@
 Status: Accepted 2026-07-03; implemented the same day as the `secrets` service
 (thirteenth `services/` directory). The four decision points below were
 resolved to their recommended defaults: manage-only reveal, one encrypted blob,
-refuse-to-boot on missing key material, API-only v1. No code in this doc.
+refuse-to-boot on missing key material, API-only v1 (an administration page for
+secrets followed later, issue #1330). No code in this doc.
 Context verified against the live HERD-public tree on 2026-07-03.
 
 ## Context

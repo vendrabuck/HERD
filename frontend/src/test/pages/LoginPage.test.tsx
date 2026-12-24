@@ -25,14 +25,16 @@ vi.mock("react-hot-toast", () => ({
 import { server } from "../mocks/server";
 import { LoginPage } from "@/pages/LoginPage";
 import { APP_VERSION } from "@/lib/appVersion";
+import { useAuthStore } from "@/stores/authStore";
 import { fakeJwt } from "../fixtures/jwt";
+import { flushPending } from "../flushPending";
 import {
   expectAuthorCredit,
   expectCreditStackedUnderCard,
   tabToAuthorCredit,
 } from "../authorCredit";
 
-function renderWithProviders(node: ReactNode) {
+function renderWithProviders(node: ReactNode, options: { reactStrictMode?: boolean } = {}) {
   const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -40,6 +42,7 @@ function renderWithProviders(node: ReactNode) {
     <QueryClientProvider client={client}>
       <MemoryRouter>{node}</MemoryRouter>
     </QueryClientProvider>,
+    options,
   );
 }
 
@@ -397,5 +400,61 @@ describe("LoginPage author credit", () => {
     await screen.findByLabelText("Email");
     expectAuthorCredit();
     expect(screen.queryByRole("link", { name: "Register" })).toBeNull();
+  });
+});
+
+describe("a sign-in belongs to the page that sent it", () => {
+  const ANSWERS = {
+    "an accepted sign-in": () => HttpResponse.json({ access_token: fakeJwt("carol"), refresh_token: "RC" }),
+    "a refused sign-in": () => HttpResponse.json({ detail: "bad creds" }, { status: 401 }),
+  };
+
+  async function submitHeld(answer: () => Response) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let requests = 0;
+    server.use(
+      http.get("/api/config/status", () => HttpResponse.json({ configured: true })),
+      http.post("/api/auth/login", async () => {
+        requests += 1;
+        await held;
+        return answer();
+      }),
+    );
+    // React runs effects twice only when StrictMode is at the root, as in main.tsx.
+    const view = renderWithProviders(<LoginPage />, { reactStrictMode: true });
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "carol@x" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(requests).toBe(1));
+    return { view, release };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    useAuthStore.getState().clearAuth();
+  });
+
+  it.each(Object.entries(ANSWERS))(
+    "%s answered after the page is gone stores nothing, navigates nowhere, and says nothing",
+    async (_name, answer) => {
+      const { view, release } = await submitHeld(answer);
+      view.unmount();
+      release();
+      await flushPending();
+      expect(useAuthStore.getState().accessToken).toBeNull();
+      expect(localStorage.getItem("access_token")).toBeNull();
+      expect(localStorage.getItem("refresh_token")).toBeNull();
+      expect(mockNavigate).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("an accepted sign-in answered while the page is there signs the tab in, under StrictMode too", async () => {
+    const { release } = await submitHeld(ANSWERS["an accepted sign-in"]);
+    release();
+    await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/topology", { replace: true }));
+    expect(useAuthStore.getState().accessToken).toBe(fakeJwt("carol"));
+    expect(localStorage.getItem("refresh_token")).toBe("RC");
   });
 });

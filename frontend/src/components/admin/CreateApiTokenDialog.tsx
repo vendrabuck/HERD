@@ -50,7 +50,8 @@ const FIELD_CLASS =
  * no answer, an unreadable or unusable one, a 500, 502, or 504, any status
  * that is neither a 4xx nor a 503) says the token may have been created, and
  * the list is refetched either way. That toast and the late answer's stay
- * until the admin dismisses them. A navigation the guard cannot hold (the
+ * until the admin dismisses them. An answer that lands after a sign-out is
+ * dropped (IAM-UI-2). A navigation the guard cannot hold (the
  * signed-out redirect, a closed tab) can still leave such a token, which the
  * list then shows as Active.
  */
