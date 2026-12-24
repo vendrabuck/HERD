@@ -74,9 +74,10 @@ row whose newest THIN_RUNS_LIMIT runs are all thin fails the unit test on the ta
 are counted, so a run without it neither ends the row of thin runs nor adds to it. Two
 ways out: raise the weight of its task, or give the budget up. Stored runs do not
 change, so either way the row goes into BUDGETS_GIVEN_UP with the reason, unless a run
-stored since is full. An entry there is stale, and fails the unit tests, once the row's
-newest THIN_RUNS_LIMIT runs are all full: the entry goes and the budget is back, from
-all the row's full runs.
+stored since is full, and the table is derived again. An entry there holds only for a row
+that stayed thin (`stayed_thin`): one that never had THIN_RUNS_LIMIT thin runs in a row,
+or has had that many full ones in a row since, fails the unit tests. The entry then goes
+and the budget is back, from all the row's full runs.
 
 A row whose request was removed. A stored run counts for good, so its rows stay in the
 data, and the unit tests fail on a row of the table the locustfile does not send, since
@@ -264,8 +265,9 @@ RETIRED_ROWS: dict[str, str] = {}
 # with the reason: the row is meant to be rare, or its weight was raised in a named
 # issue and the stored runs do not show it yet (issue #2304, module docstring). The unit
 # tests fail on an entry whose row the locustfile does not send, that has fewer than
-# MIN_RUNS full runs (it has no budget to give up), whose newest THIN_RUNS_LIMIT runs are
-# all full, that RETIRED_ROWS names too, or that has no reason.
+# MIN_RUNS full runs (it has no budget to give up), that did not stay thin or is full
+# again (`stayed_thin`), that RETIRED_ROWS names too, or that has no reason. Derive the
+# table again (`--offline`) after a change here.
 BUDGETS_GIVEN_UP: dict[str, str] = {}
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
@@ -499,6 +501,17 @@ def runs_in_a_row(requests: Sequence[int], *, thin: bool) -> int:
             break
         count += bool(n)
     return count
+
+
+def stayed_thin(requests: Sequence[int]) -> bool:
+    """Whether the row's newest THIN_RUNS_LIMIT runs in a row that are alike, all thin or
+    all full, are thin ones, given its requests in each run, oldest first. False when no
+    THIN_RUNS_LIMIT runs in a row are alike."""
+    for end in range(len(requests), 0, -1):
+        for thin in (True, False):
+            if runs_in_a_row(requests[:end], thin=thin) >= THIN_RUNS_LIMIT:
+                return thin
+    return False
 
 
 def rows_that_stay_thin(table: Mapping) -> dict[str, int]:
@@ -952,7 +965,8 @@ def change_lines(
         lines.append(
             f"  STAYS THIN: {key}: its newest {count} runs recorded fewer than {MIN_REQUESTS} "
             f"requests of it, and {THIN_RUNS_LIMIT} in a row fail the unit tests: raise its "
-            "weight or give its budget up, and name it in BUDGETS_GIVEN_UP with the reason"
+            "weight or give its budget up, name it in BUDGETS_GIVEN_UP with the reason, and "
+            "derive the table again (--offline)"
         )
     for key, entry in table["budgets"].items():
         if entry.get("missed_runs"):

@@ -711,9 +711,9 @@ def test_no_budgeted_row_of_the_checked_in_table_stays_thin():
     assert thin == {}, (
         f"the newest runs of these budgeted rows (row: how many) all recorded fewer than "
         f"{pb.MIN_REQUESTS} requests: {thin}. Their budgets judge nothing: raise the weight "
-        "of each task or give the budget up, and name the row in BUDGETS_GIVEN_UP in "
-        'tests/load/p95_budgets.py with the reason (docs/LOAD_TESTING.md, "Refreshing the '
-        'data")'
+        "of each task or give the budget up, name the row in BUDGETS_GIVEN_UP in "
+        "tests/load/p95_budgets.py with the reason, and derive the table again with --offline "
+        '(docs/LOAD_TESTING.md, "How the table is derived")'
     )
 
 
@@ -813,8 +813,8 @@ def test_the_refresh_keeps_a_budget_through_thin_runs_and_says_when_the_row_stay
     assert KEY in json.loads(out.read_text())["budgets"]
     assert (
         f"  STAYS THIN: {KEY}: its newest 5 runs recorded fewer than 21 requests of it, and 5 "
-        "in a row fail the unit tests: raise its weight or give its budget up, and name it in "
-        "BUDGETS_GIVEN_UP with the reason\n"
+        "in a row fail the unit tests: raise its weight or give its budget up, name it in "
+        "BUDGETS_GIVEN_UP with the reason, and derive the table again (--offline)\n"
     ) in printed
 
 
@@ -2600,11 +2600,16 @@ def _stale_given_up(source: str, table: dict, given_up, retired) -> list[str]:
         if key in retired:
             stale.append(f"{key}: in RETIRED_ROWS too")
             continue
+        if key in table["budgets"]:
+            stale.append(f"{key}: the table still budgets it, derive the table again")
+            continue
         requests = table["too_few_requests"].get(key, {}).get("requests", [])
         if sum(count >= pb.MIN_REQUESTS for count in requests) < pb.MIN_RUNS:
             stale.append(f"{key}: it has no budget to give up")
         elif pb.runs_in_a_row(requests, thin=False) >= pb.THIN_RUNS_LIMIT:
             stale.append(f"{key}: its newest runs are full, remove it from BUDGETS_GIVEN_UP")
+        elif not pb.stayed_thin(requests):
+            stale.append(f"{key}: its runs did not stay thin, remove it from BUDGETS_GIVEN_UP")
     return stale
 
 
@@ -2640,6 +2645,11 @@ _THIN = [30] * 5 + [20] * 5
         (True, [*_THIN, 30], "", _WHY, "too_few_requests", []),
         (True, [*_THIN, 30, 30, 30, 30], "", _WHY, "too_few_requests", []),
         (True, [*_THIN, 30, 30, 30, 30, 30], "", _WHY, "too_few_requests", ["its newest runs"]),
+        # A row that is thin now and then does not stay thin, so its budget stands.
+        (True, [30] * 9 + [20], "", _WHY, "too_few_requests", ["its runs did not stay thin"]),
+        (True, [30] * 5 + [20] * 4, "", _WHY, "too_few_requests", ["its runs did not stay"]),
+        (True, [*_THIN, *[30] * 5, 20], "", _WHY, "too_few_requests", ["its runs did not stay"]),
+        (True, [30, 30, 30, 20] * 3, "", _WHY, "too_few_requests", ["its runs did not stay thin"]),
         (True, [30] * 4 + [20] * 5, "", _WHY, "too_few_requests", ["it has no budget"]),
         (True, [0] * 5, "", _WHY, None, ["not in the data", "it has no budget"]),
         (True, _THIN, "", " ", "too_few_requests", ["no reason given"]),
@@ -2685,6 +2695,13 @@ def test_the_states_of_a_row(sent, counts, retired, given_up, place, problems):
     assert len(found) == len(problems), found
     for line, start in zip(found, problems, strict=True):
         assert line.startswith(start), found
+
+
+def test_a_budget_given_up_before_the_table_is_derived_again_says_so():
+    table = _derive([_rows(count, 300) for count in _THIN])
+    assert _stale_given_up(_ROW_SENT, table, {ROW: _WHY}, {}) == [
+        f"{ROW}: the table still budgets it, derive the table again"
+    ]
 
 
 def test_a_stale_retired_entry_is_caught_every_way_on_the_real_locustfile():

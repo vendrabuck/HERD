@@ -360,10 +360,15 @@ on the table, and the refresh prints it as `STAYS THIN`. Only the runs that reco
 row count: a run without it neither ends the thin runs in a row nor adds to them. Then a
 person either raises the weight of the row's task or gives the budget up. Stored runs do
 not change, so in both cases the row goes into `BUDGETS_GIVEN_UP` in
-`tests/load/p95_budgets.py` with the reason, unless a run stored since is full. The table
-then lists the row under `too_few_requests` with that reason. Once the row's newest five
+`tests/load/p95_budgets.py` with the reason, unless a run stored since is full, and the
+table is derived again (`--offline` is enough). The table
+then lists the row under `too_few_requests` with that reason. After a weight was raised,
+prefer to store one green nightly first: one full run ends the thin runs in a row, and
+the budget stays. Once the row's newest five
 runs are all full, the unit tests ask for the entry to be removed, and the budget is
-back, from all the row's full runs. They also fail on an entry whose row the locustfile
+back, from all the row's full runs. A row that never had five thin runs in a row since its
+last five full ones did not stay thin, and an entry that names it fails, so a budget
+cannot be given up for one thin run. They also fail on an entry whose row the locustfile
 does not send, that has fewer than five full runs (it has no budget to give up), that is
 retired too, or that has no reason.
 
