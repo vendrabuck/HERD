@@ -38,6 +38,7 @@ from app.config import settings
 from app.models.driver_cache import DriverCache
 from app.services.driver_structure import REQUIRED_METHODS as REQUIRED_METHODS
 from app.services.driver_structure import DriverSourceError, driver_structure_errors
+from app.services.read_transaction import end_read_transaction
 
 # Capability declarations are opt-in and closed by default: a package whose
 # driver_metadata.json is missing, unreadable, or silent on a flag declares
@@ -697,6 +698,9 @@ async def load_driver(
         logger.info("Driver cache hit", extra={"driver_id": str(driver_id)})
         return cached_path
 
+    # The cache read is over: a download, and the child that asks the driver for its config
+    # schema, hold no pooled connection (issue #2386, CFG-EXEC-24).
+    await end_read_transaction(db)
     logger.info("Driver cache miss, downloading", extra={"driver_id": str(driver_id)})
 
     # Download

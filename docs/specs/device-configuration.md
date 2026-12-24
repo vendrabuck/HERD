@@ -113,9 +113,9 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | job `running` | job `failed` | the scheduler loop after `fire_job` raised | conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-8 |
 | (none) | run `PENDING` | `run_driver_action` | the action gate passed | nothing | CFG-RUNSTATE-1 |
 | run `PENDING` | run `FAILED` | `run_driver_action` | driver load failed, or `configure` input refused | nothing | CFG-RUNSTATE-2 |
-| run `PENDING` | run `RUNNING` | `run_driver_action` | none | nothing | CFG-RUNSTATE-3 |
+| run `PENDING` | run `RUNNING` | `run_driver_action` | conditional update on `PENDING` or `RUNNING` | nothing | CFG-RUNSTATE-3 |
 | run `RUNNING` | run `FAILED` | `run_driver_action` | dry run refused | nothing | CFG-RUNSTATE-3 |
-| run `RUNNING` | run `SUCCESS`, `FAILED`, or `TIMEOUT` | `run_driver_action` | the sandbox result | nothing | CFG-RUNSTATE-4 |
+| run `RUNNING` | run `SUCCESS`, `FAILED`, or `TIMEOUT` | `run_driver_action` | the sandbox result; conditional update on `PENDING` or `RUNNING` | nothing | CFG-RUNSTATE-4, CFG-EXEC-25 |
 | run `PENDING` or `RUNNING` | run `FAILED` | `run_driver_action` (`_fail_run_unexpected`) | an unexpected exception; conditional update on `PENDING` or `RUNNING` | nothing | CFG-RUNSTATE-5 |
 
 **Concurrency.** Every write of a job's status is a compare-and-swap on the status it
@@ -129,9 +129,8 @@ leaves when it re-queues a job whose fire is still out: that claim's outcome is 
 stored, and the job is not fired again. So a claim never writes a job another scheduler
 claimed since, or one that already has an outcome (issue #1834). `_due_jobs` also selects with `FOR UPDATE SKIP LOCKED` on Postgres, but
 the listing's session ends before any claim, so the claim is what keeps two schedulers
-off one job. Every run write reads the row and overwrites it, except the final `FAILED`
-write after an unexpected exception (CFG-RUNSTATE-5), which is conditional on `PENDING`
-or `RUNNING`.
+off one job. Every write of a run's status is a compare-and-swap on `PENDING` or
+`RUNNING`, so a run that ended keeps its outcome (CFG-EXEC-25).
 
 **Rules.**
 
@@ -272,9 +271,11 @@ or `RUNNING`.
   keyword arguments, the dry-run flag (false unless the caller asks), the driver's
   cached metadata, and the template's password keys, and nothing else (no timeout of
   its own, the sandbox's dependency install left on); a dry run the sandbox refuses
-  (CFG-DRY-1) ends `FAILED` with `dry-run refused: <reason>` and `completed_at`. \
+  (CFG-DRY-1) ends `FAILED` with `dry-run refused: <reason>` and `completed_at`. A run
+  another writer finished before that write is answered as it is stored and one whose row
+  is gone raises, with no driver call either way. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`, `test_dry_run_refused_run_carries_both_timestamps`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`, `test_dry_run_refused_run_carries_both_timestamps`); `services/execution/tests/test_run_result_write.py` (`test_a_run_that_is_no_longer_there_to_run_starts_no_driver`)
 - **CFG-RUNSTATE-4.** When the child exited cleanly the run is `SUCCESS`, or `FAILED`
   when the driver's own result reports failure (the rule of WIRE-DRIVER-3 in
   `provisioning-and-wiring.md`), with the output stored either way; when the child did
@@ -289,7 +290,8 @@ or `RUNNING`.
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`, `driver_result_failed`) \
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_run_driver_action_success`, `test_run_driver_action_execution_timeout`, `test_run_driver_action_execution_failure`); `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_driver_result_failure_records_failed`, `test_run_driver_action_bare_data_output_stays_success`, `test_run_driver_action_falsy_success_value_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`); `services/execution/tests/test_api_endpoints.py` (`test_manual_status_run_with_unreachable_answer_stays_success`, `test_retry_of_status_run_with_unreachable_answer_stays_success`, `test_manual_non_status_action_with_unreachable_answer_stays_success`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`)
 - **CFG-RUNSTATE-5.** An exception nothing else handles that escapes the work after
-  the row is written (a database error, a sandbox call that raises) ends the run
+  the row is written (a database error before the driver call, a sandbox call that raises;
+  never a failure to store the result of a call that returned, CFG-EXEC-25) ends the run
   `FAILED` with `execution failed: <ClassName>` and `completed_at`, through a
   compare-and-swap on `PENDING` or `RUNNING` after a session rollback, so a run already
   in a final status keeps it; the exception text goes to the log message only, and the
@@ -1877,10 +1879,58 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   may differ by 30 seconds (CFG-STATE-5). `POST /execute` has no such field. \
   Enforced in: `services/execution/app/schemas/execution.py` (`InternalExecuteRequest`); `services/execution/app/services/configure_lease.py` (`refuse_late`, `CONFIGURE_SENT_TOO_LATE_DETAIL`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
   Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_send_past_its_start_by_starts_nothing`, `test_a_process_that_stopped_before_its_driver_call_starts_nothing`, `test_a_manual_execute_names_no_run_id`); `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`)
+- **CFG-EXEC-24.** No connection of execution's pool is held while a driver runs, while a
+  driver's child runs for execution (a dependency install, the read of a package's config
+  schema), while such a call waits for a worker thread or between two attempts of one, or
+  while a package is downloaded, whatever the action and whoever started it (issue #2386):
+  an on-demand action, real or a dry run, and a retry of one; the health poll's and the
+  device check's three calls; every wiring call of the Layer 1, 2, and 3 reconciles, the
+  teardown, and both retry channels; every recipe call. So the calls that are out at once
+  are not bounded by `DB_POOL_SIZE` and `DB_MAX_OVERFLOW`, and slow devices leave the pool
+  to the service's other requests. The two writers of a run's row,
+  `create_execution_run` and `update_execution_run`, commit and read nothing after it, so
+  they leave their session in no transaction, and each driver call follows one of them;
+  any other read before a wait is ended by the ONE helper `end_read_transaction` (the
+  configure lease's read, the judgment of a configuration, a driver cache miss, a run
+  retry before it reads other services). What is meant to be held across a driver call is in no such
+  transaction and is held as before: the configure lease (CFG-EXEC-22), a wiring row's
+  drive claim, and a health row's claim are rows, committed before the call, and the wiring
+  pass slot is a lock on a connection of its own outside the pool. Limits: a session may
+  still hold its connection while execution waits on another service and no driver runs
+  (the read of the switch names of a wiring status, of who may see a run, and of a
+  switch's fabric when a VLAN allocation's scope is refreshed or its release is judged);
+  and how many driver calls run at once is bounded only by the worker threads, which also
+  look up host names (CFG-SBX-12), so while slow calls hold them all, a request that must
+  open a new connection or call another service waits for one of them.
+  `calls_made_in_a_transaction` in `services/execution/tests/conftest.py` judges every
+  driver call that suite makes. \
+  Enforced in: `services/execution/app/services/read_transaction.py` (`end_read_transaction`); `services/execution/app/services/execution_service.py` (`create_execution_run`, `update_execution_run`, `_drive_run`); `services/execution/app/services/driver_loader.py` (`load_driver`); `services/execution/app/services/configure_lease.py` (`latest_start`); `services/execution/app/routers/executions.py` (`retry_run`) \
+  Pinned by: `services/execution/tests/test_no_connection_held_while_a_driver_runs.py` (`test_the_pools_one_connection_is_free_while_a_driver_call_is_out`, `test_no_driver_call_in_the_source_follows_an_open_transaction`, `test_the_scan_sees_a_call_after_an_open_transaction_and_no_other`); `services/execution/tests/test_run_result_write.py` (`test_a_new_run_is_whole_with_no_read_after_its_commit`, `test_an_unfinished_run_moves_and_the_session_is_free`, `test_a_run_an_exception_ended_leaves_its_session_free`); `services/execution/tests/test_driver_call_connection_live_pg.py` (`test_a_connection_lost_during_the_call_changes_nothing`, `test_more_slow_calls_than_connections_leave_the_pool_free`); `tests/integration/test_slow_driver_calls.py` (`test_a_run_list_answers_while_more_calls_are_out_than_the_pool_holds`)
+- **CFG-EXEC-25.** The result of a driver call that returned is stored by the ONE writer
+  `store_run_result`, on a connection taken after the call, so a connection lost during the
+  call changes nothing (issue #2386). A write that fails is made again, on a connection
+  taken from the pool again, at once and then after 0.5, 1, 2, 4, and 8 seconds, no try
+  beginning more than 60 seconds after the first. The write moves only a run that is
+  `PENDING` or `RUNNING`: a run another writer finished meanwhile keeps what is stored,
+  logged at WARNING (`run_already_finished`), and an on-demand call answers that stored run.
+  When every try failed, or the row is gone, the result is logged at ERROR
+  (`run_result_not_stored`, with `run_id` and `error_class`, the class name alone) and the
+  caller goes on with the driver's own answer: `POST /execute` answers 201 with it, a poll
+  judges the device by it, and a wiring or recipe step does its next write by it. The row is
+  then left as it was, `RUNNING` for an on-demand action or a poll and `PENDING` for a
+  wiring or recipe call, and is never recorded as failed for the database's sake. Limits:
+  nothing settles such a row later, and a run retry refuses it (CFG-RUN-5); the
+  same holds for a run whose process died or whose request was cancelled during
+  its call; its command transcript is not tried again (CFG-EXEC-12); and a wiring row or an
+  instance row is written once, after the run, so a database still gone then fails the event,
+  which is delivered again and drives its idempotent action again. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`store_run_result`, `update_execution_run`, `RESULT_WRITE_DELAYS_SECONDS`, `RESULT_WRITE_WINDOW_SECONDS`, `_drive_run`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`, `_apply_one_port_action`, `_apply_one_vlan_action`, `_drive_l3_route`, `_run_vlan_definition_op`) \
+  Pinned by: `services/execution/tests/test_run_result_write.py` (`test_a_run_that_ended_keeps_its_outcome`, `test_a_status_write_changes_no_other_run`, `test_a_result_write_that_fails_is_made_again`, `test_the_tries_wait_as_long_as_the_database_may_take_to_come_back`, `test_no_try_begins_after_the_window`, `test_a_result_that_cannot_be_stored_is_answered_and_the_row_stays_unfinished`, `test_a_result_whose_row_is_gone_is_answered_at_once`, `test_a_write_that_landed_and_lost_its_answer_is_not_made_twice`, `test_a_session_that_cannot_be_rolled_back_drops_its_connection`, `test_a_cancelled_result_write_stays_cancelled`, `test_a_database_lost_for_good_during_the_call_never_changes_what_the_driver_did`, `test_a_transcript_that_cannot_be_stored_costs_the_result_nothing`); `services/execution/tests/test_driver_call_connection_live_pg.py` (`test_a_connection_lost_during_the_call_changes_nothing`, `test_a_run_another_writer_finished_during_the_call_keeps_its_outcome`, `test_a_run_removed_during_the_call_is_answered_with_what_the_driver_did`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
-WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
-health checks (`operations-and-observability.md`).
+WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`),
+beyond CFG-EXEC-24 and CFG-EXEC-25; device health checks
+(`operations-and-observability.md`).
 
 ### 8.9 Execution run history
 
@@ -3172,7 +3222,7 @@ See [ENV_VARS.md](../ENV_VARS.md) for the rest.
 | Unit | `services/common/tests/test_device_config.py`, `services/common/tests/test_acl.py`, `services/common/tests/test_bounded_tar.py`, `services/common/tests/test_bounded_tar_walk.py`; `services/inventory/tests/test_published_schema.py`, `test_apply_scheduler.py`; `services/execution/tests/test_driver_loader*.py`, `test_driver_archive_ceilings.py`, `test_driver_sandbox*.py`, `test_driver_structure.py`, `test_driver_load_sanitize_run.py`, `test_driver_load_off_loop.py`, `test_upstream_total_deadlines.py`, `test_runner.py`, `test_sandbox_isolation.py`, `test_dry_run.py`, `test_driver_transcript.py`, `test_config_schema_extraction.py`, `test_configure_capability_parity.py`, `test_package_validator.py`; `tests/unit/test_checked_in_drivers_structure.py`; frontend `frontend/src/test/components/DeviceConfigSection.test.tsx`, `ApplyJobsPanel.test.tsx`, `AIApplyConfirmModal.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/api/deviceConfig.test.tsx`, `deviceConfigJobs.test.tsx` | SQLite in memory; the sandbox suites start real child processes |
 | Functional (through the service API) | `services/inventory/tests/test_device_configs.py`, `test_device_configs_rbac.py`, `test_apply_jobs_reservation_owner.py`, `test_apply_jobs_reservation_scope.py`, `test_device_config_write_rules.py`, `test_dry_run_gate.py`, `test_confirm_dry_run.py`, `test_configure_capability_gate.py`, `test_device_config_restore_reservation_guard.py`, `test_device_read_visibility_gate.py`, `test_apply_jobs_internal_summary.py`, `test_router_edge_cases.py`; `services/execution/tests/test_router_endpoints.py`, `test_router_direct.py`, `test_api_endpoints.py`, `test_command_log*.py`, `test_config_schema_endpoint.py`, `test_config_schema_depth.py`, `test_configure_capability_gate.py`, `test_execution_service_edges.py`, `test_manual_execute_reservation_scope.py`, `test_method_kwargs_depth.py` | acl, reservations, and execution are patched |
 | Integration (running stack) | `tests/integration/test_config_apply_flow.py` (a config version validated through the schema proxy, a scheduled dry run fired by the scheduler on `drivers/frr_mgmt`, its transcript, the confirm, and the schedule's reservation check), `test_execution_configure_gate.py`, `test_execution_result_gating.py`, `test_execution_device_scope.py`, `test_package_validation.py`, `test_deep_values.py` (the execute depth refusal through the gateway, and a driver publishing a schema past the bound answered the registry by inventory's proxy); the NOS lab tiers under `tests/nos_lab/` (`test_frr_mgmt_driver_live.py` drives the Management driver's `configure`) | The immediate apply and a real (not dry-run) scheduled push are not driven by this suite; the browser tests below drive both, to a device with no host; the dev and gate stacks run the scheduler every 2 seconds (`docker-compose.override.yml`) |
-| Stress and load | `tests/load/locustfile.py` (`DeviceConfigUser`: version list, create, detail, and diff, the driver config-schema proxy, and the apply-job list, on one device of its own) | No load task applies, schedules, cancels, or confirms: a push would reach execution and a driver |
+| Stress and load | `tests/load/locustfile.py` (`DeviceConfigUser`: version list, create, detail, and diff, the driver config-schema proxy, and the apply-job list, on one device of its own) | No load task of the default mix applies, schedules, cancels, or confirms: a push would reach execution and a driver. `make test-load-slow-drivers` runs `SlowDriverCaller` alone: 30 `status` calls at once to a slow driver, with the run list beside them (CFG-EXEC-24); no gate runs it |
 | Browser end-to-end | `tests/e2e/test_flows_effects_playwright.py` (`test_device_config_version_cycle`: create, view, diff, restore), `tests/e2e/test_device_config_apply.py` (the section and panel render), `tests/e2e/test_device_config_apply_playwright.py` (Apply now, Schedule watched until the scheduler fires it, Cancel from the panel, and the dry-run review's Confirm, each read back through the API) | Both pushes from the device page are real applies to a device with no `HERD_ip`, refused by netmiko before any socket opens; the dry-run review is reached through the reservation assistant with its two calls answered in the page; nightly and the gates only |
 
 Run while writing this document: the inventory suite (985 passed), the common suite
@@ -3202,8 +3252,8 @@ None at present. (#1279 is resolved by CFG-LOAD-3.)
   which nothing settles, so the pointer stays on the version before it even when the run
   succeeded; a manual execute, an AI commit, or a run retry that configures a device, which
   never moves the pointer; a run whose driver call ended and whose result could not be
-  stored, which reads `FAILED` with `execution failed: <ClassName>` although the
-  configuration may be applied, or stays `RUNNING` when that could not be stored either; and
+  stored for 60 seconds, which stays `RUNNING` although its caller was answered with the
+  result (CFG-EXEC-25); and
   a scheduled apply that is out while inventory or execution is upgraded to the release with
   these rules, which can be sent a second time (CFG-STATE-5).
 - The credential mask is a heuristic (the `config_redaction.py` module docstring,

@@ -769,13 +769,14 @@ async def _run_recipe_step(
     A sandbox call that raises ends the run FAILED with `driver raised <ClassName>`
     (`driver_sandbox.driver_raised_text`) and its start and end times, the message
     going to the log only, and the exception is then raised to the caller as before,
-    so the event's NAK, dead-letter, and provision-result handling are unchanged. If
-    that write itself fails, it is logged and the original exception is raised.
+    so the event's NAK, dead-letter, and provision-result handling are unchanged. A run
+    whose result cannot be stored is logged (`store_run_result`) and changes neither the
+    answer nor the exception the caller gets.
     """
     from datetime import datetime, timezone
 
     from app.services.driver_sandbox import driver_raised_text
-    from app.services.execution_service import create_execution_run, update_execution_run
+    from app.services.execution_service import create_execution_run, store_run_result
 
     run = await create_execution_run(
         db,
@@ -817,17 +818,14 @@ async def _run_recipe_step(
                 "error_class": type(exc).__name__,
             },
         )
-        try:
-            await update_execution_run(
-                db,
-                run,
-                "FAILED",
-                error=driver_raised_text(type(exc).__name__),
-                started_at=started,
-                completed_at=datetime.now(timezone.utc),
-            )
-        except Exception:
-            logger.exception("Could not record recipe run %s as FAILED", run.id)
+        await store_run_result(
+            db,
+            run,
+            "FAILED",
+            error=driver_raised_text(type(exc).__name__),
+            started_at=started,
+            completed_at=datetime.now(timezone.utc),
+        )
         raise
     result_failed, result_error = driver_result_failed(result)
     if result["success"]:
@@ -835,7 +833,7 @@ async def _run_recipe_step(
         error = result_error if result_failed else result.get("error")
     else:
         status, error = "FAILED", result.get("error")
-    await update_execution_run(
+    await store_run_result(
         db,
         run,
         status,
@@ -2531,7 +2529,7 @@ async def _apply_wiring_pairs(
         create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l1_assignment_service import (
         canonical_port_pair,
@@ -2734,7 +2732,7 @@ async def _apply_wiring_pairs(
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
                 driver_path, "login", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 login_run,
                 "SUCCESS" if login_ok else "FAILED",
@@ -2852,7 +2850,7 @@ async def _apply_wiring_pairs(
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
                 driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 logout_run,
                 "SUCCESS" if logout_ok else "FAILED",
@@ -2940,7 +2938,7 @@ async def _apply_one_port_action(
     from app.services.execution_service import (
         create_execution_run,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l1_assignment_service import (
         record_l1_connect,
@@ -2992,7 +2990,7 @@ async def _apply_one_port_action(
         clearance=clearance,
     )
     if ok:
-        await update_execution_run(
+        await store_run_result(
             db,
             run,
             "SUCCESS",
@@ -3005,7 +3003,7 @@ async def _apply_one_port_action(
         else:
             await release_l1_connection(db, res_uuid, switch_uuid, port_a, port_b)
     else:
-        await update_execution_run(
+        await store_run_result(
             db,
             run,
             "FAILED",
@@ -3169,7 +3167,7 @@ async def _run_vlan_definition_op(
         create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
         vlan_create_reported_created,
     )
 
@@ -3218,7 +3216,7 @@ async def _run_vlan_definition_op(
         )
         if not login_ok:
             err = f"driver login failed: {login_err}"
-            await update_execution_run(
+            await store_run_result(
                 db,
                 run,
                 "FAILED",
@@ -3235,7 +3233,7 @@ async def _run_vlan_definition_op(
             method_kwargs=method_kwargs,
             device_id=switch_uuid,
         )
-        await update_execution_run(
+        await store_run_result(
             db,
             run,
             "SUCCESS" if ok else "FAILED",
@@ -3997,7 +3995,7 @@ async def _apply_l2_memberships(
         create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l2_membership_service import (
         JOIN_LOST_ALLOCATION_RELEASED,
@@ -4212,7 +4210,7 @@ async def _apply_l2_memberships(
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
                 driver_path, "login", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 login_run,
                 "SUCCESS" if login_ok else "FAILED",
@@ -4336,7 +4334,7 @@ async def _apply_l2_memberships(
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
                 driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 logout_run,
                 "SUCCESS" if logout_ok else "FAILED",
@@ -4396,7 +4394,7 @@ async def _undo_lost_join(
     from app.services.execution_service import (
         create_execution_run,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l2_membership_service import port_holds_number_live
 
@@ -4437,7 +4435,7 @@ async def _undo_lost_join(
         # The join this removes was just recorded on the row it undoes (BB-PROT-4).
         clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
     )
-    await update_execution_run(
+    await store_run_result(
         db,
         run,
         "SUCCESS" if ok else "FAILED",
@@ -4514,7 +4512,7 @@ async def _apply_one_vlan_action(
     from app.services.execution_service import (
         create_execution_run,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l2_membership_service import (
         record_l2_failed,
@@ -4578,7 +4576,7 @@ async def _apply_one_vlan_action(
         clearance=clearance,
     )
     if ok:
-        await update_execution_run(
+        await store_run_result(
             db,
             run,
             "SUCCESS",
@@ -4628,7 +4626,7 @@ async def _apply_one_vlan_action(
                 expected_vlan_assignment_id=vlan_assignment_id,
             )
     else:
-        await update_execution_run(
+        await store_run_result(
             db,
             run,
             "FAILED",
@@ -5322,7 +5320,7 @@ async def _drive_l3_route(
     """
     from datetime import datetime, timezone
 
-    from app.services.execution_service import create_execution_run, update_execution_run
+    from app.services.execution_service import create_execution_run, store_run_result
 
     destination = route.get("destination")
     next_hop = route.get("next_hop")
@@ -5355,7 +5353,7 @@ async def _drive_l3_route(
         method_kwargs=route_kwargs,
         device_id=switch_uuid,
     )
-    await update_execution_run(
+    await store_run_result(
         db,
         run,
         "SUCCESS" if ok else "FAILED",
@@ -5498,7 +5496,7 @@ async def _apply_l3_adjacency(
         create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        update_execution_run,
+        store_run_result,
     )
     from app.services.l1_assignment_service import get_wiring_state
     from app.services.route_service import (
@@ -5750,7 +5748,7 @@ async def _apply_l3_adjacency(
             login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
                 driver_path, "login", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 login_run,
                 "SUCCESS" if login_ok else "FAILED",
@@ -5831,7 +5829,7 @@ async def _apply_l3_adjacency(
             logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
                 driver_path, "logout", context, password_keys, device_id=switch_uuid
             )
-            await update_execution_run(
+            await store_run_result(
                 db,
                 logout_run,
                 "SUCCESS" if logout_ok else "FAILED",

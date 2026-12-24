@@ -3189,8 +3189,11 @@ async def test_a_row_a_retry_builds_between_the_two_reads_of_a_pass_is_seen(
     outcomes: list[str] = []
 
     async def _retry():
-        done = await reattempt_reservation(
-            reservation_id, _session_ctx(session_factory), reader=retry_reader
+        # Another replica's, so a task of its own (tests/conftest.py).
+        done = await asyncio.create_task(
+            reattempt_reservation(
+                reservation_id, _session_ctx(session_factory), reader=retry_reader
+            )
         )
         outcomes.extend(result["outcome"] for result in done["results"])
 

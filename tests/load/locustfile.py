@@ -53,11 +53,13 @@ the preferences read/write proxy that the /settings channel toggles drive.
 """
 
 import functools
+import io
 import json
 import logging
 import os
 import random
 import sys
+import tarfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1580,6 +1582,176 @@ class LargeCanvasSaver(HerdUser):
                 if refused_at is not None:
                     self._revision = refused_at
                 resp.failure(f"HTTP {resp.status_code}, expected 200 for a large canvas save")
+
+
+# --- slow driver calls (issue #2386) ---------------------------------------------
+#
+# A run of its own, `make test-load-slow-drivers`, and never part of the default mix: its
+# one user keeps execution's worker threads busy for the whole run, which would move the
+# times the p95 budgets of `make test-load` were derived from. Its rows therefore have no
+# budget; `_slow_drivers_quitting` judges the one that matters against a fixed limit.
+
+SLOW_DRIVERS_SELECTOR_ENV = "HERD_LOAD_SLOW_DRIVERS"
+SLOW_DRIVERS_LOAD = os.getenv(SLOW_DRIVERS_SELECTOR_ENV) == "1"
+# More at once than execution's pool holds (DB_POOL_SIZE 5 + DB_MAX_OVERFLOW 10).
+SLOW_CALLS_AT_ONCE = 30
+SLOW_CALL_SECONDS = 2
+SLOW_CALL_ROW = "/api/execution/execute [slow driver call]"
+BESIDE_SLOW_CALLS_ROW = "/api/execution/runs [beside slow driver calls]"
+# Under the length of one call, which a list that waited for a connection would take.
+BESIDE_SLOW_CALLS_P95_MS = 1000
+
+_SLOW_DRIVER = f"""import time
+
+
+class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def login(self):
+        return {{"success": True}}
+
+    def logout(self):
+        return {{"success": True}}
+
+    def status(self):
+        time.sleep({SLOW_CALL_SECONDS})
+        return {{"reachable": True}}
+
+    def backup(self):
+        return {{"success": True}}
+
+    def configure(self, **config):
+        return {{"success": True}}
+""".encode()
+
+
+def _slow_driver_package() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("driver.py")
+        info.size = len(_SLOW_DRIVER)
+        tf.addfile(info, io.BytesIO(_SLOW_DRIVER))
+    return buf.getvalue()
+
+
+class SlowDriverCaller(HerdUser):
+    """Sends SLOW_CALLS_AT_ONCE `status` calls at once to one device of its own, whose
+    driver takes SLOW_CALL_SECONDS to answer, and lists runs until all have answered.
+
+    Abstract unless HERD_LOAD_SLOW_DRIVERS=1 (see the section comment above). on_start
+    creates the driver, a template, and the device; on_stop deletes them. A call that does
+    not end `SUCCESS` fails the run: its result was lost.
+    """
+
+    abstract = not SLOW_DRIVERS_LOAD
+    fixed_count = 1
+    wait_time = constant(0)
+
+    def _create(self, path: str, **kwargs) -> str | None:
+        resp = self._auth_post(path, name=f"{path} [slow driver setup]", **kwargs)
+        return resp.json()["id"] if resp.status_code == 201 else None
+
+    def on_start(self):
+        self._made = []
+        self._device_id = None
+        self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
+        suffix = uuid.uuid4().hex[:8]
+        driver_id = self._create(
+            "/api/inventory/drivers",
+            files={"file": ("slow.tar.gz", _slow_driver_package(), "application/gzip")},
+            data={"name": f"load-slow-{suffix}", "connection_type": "Management"},
+        )
+        if driver_id is None:
+            return
+        self._made.append(f"/api/inventory/drivers/{driver_id}")
+        field = {"key": "model", "label": "Model", "type": "string"}
+        template_id = self._create(
+            "/api/inventory/templates",
+            json={
+                "name": f"load-slow-tpl-{suffix}",
+                "template_type": "device",
+                "driver_id": driver_id,
+                "vendor": "Load",
+                "model": "Slow",
+                "sections": [{"name": "General", "fields": [field]}],
+            },
+        )
+        if template_id is None:
+            return
+        self._made.append(f"/api/inventory/templates/{template_id}")
+        self._device_id = self._create(
+            "/api/inventory/devices",
+            json={
+                "name": f"load-slow-dev-{suffix}",
+                "template_id": template_id,
+                "topology_type": "PHYSICAL",
+                "status": "AVAILABLE",
+                "field_data": {"model": "load"},
+            },
+        )
+        if self._device_id is not None:
+            self._made.append(f"/api/inventory/devices/{self._device_id}")
+
+    def on_stop(self):
+        for path in reversed(self._made):
+            name = path.rsplit("/", 1)[0] + "/[id] [slow driver setup]"
+            self._auth_delete(path, name=name)
+
+    def _slow_call(self):
+        with self._auth_post(
+            "/api/execution/execute",
+            name=SLOW_CALL_ROW,
+            catch_response=True,
+            json={
+                "device_id": self._device_id,
+                "action": "status",
+                "user_id": str(uuid.uuid4()),
+            },
+        ) as resp:
+            if resp.status_code == 201 and resp.json()["status"] == "SUCCESS":
+                resp.success()
+            else:
+                resp.failure(f"HTTP {resp.status_code}, expected 201 SUCCESS: {resp.text[:200]}")
+
+    @task
+    @finish_when_stopped
+    def list_runs_beside_slow_calls(self):
+        if self._device_id is None:
+            gevent.sleep(1)
+            return
+        calls = [gevent.spawn(self._slow_call) for _ in range(SLOW_CALLS_AT_ONCE)]
+        while not all(call.ready() for call in calls):
+            self._auth_get(
+                "/api/execution/runs",
+                params={"device_id": self._device_id},
+                name=BESIDE_SLOW_CALLS_ROW,
+            )
+            gevent.sleep(0.2)
+
+
+def slow_drivers_problem(stats) -> str | None:
+    """Why a slow-driver run failed beyond its request failures, or None."""
+    calls, lists = stats.get(SLOW_CALL_ROW, "POST"), stats.get(BESIDE_SLOW_CALLS_ROW, "GET")
+    if calls.num_requests < SLOW_CALLS_AT_ONCE or not lists.num_requests:
+        return f"{calls.num_requests} slow calls and {lists.num_requests} run lists: none judged"
+    p95 = lists.get_response_time_percentile(0.95)
+    if p95 > BESIDE_SLOW_CALLS_P95_MS:
+        return (
+            f"{BESIDE_SLOW_CALLS_ROW}: p95 {p95:.0f} ms over {lists.num_requests} requests, "
+            f"limit {BESIDE_SLOW_CALLS_P95_MS} ms"
+        )
+    return None
+
+
+@events.quitting.add_listener
+def _slow_drivers_quitting(environment, **kwargs):
+    if not SLOW_DRIVERS_LOAD:
+        return
+    problem = slow_drivers_problem(environment.stats)
+    if problem is not None:
+        logger.error("Slow driver load failed: %s", problem)
+        environment.process_exit_code = 1
 
 
 # --- p95 latency budgets (issue #1305) ------------------------------------------
