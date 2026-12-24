@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app import login_limits, restart_record
+from app.api_pages import add_api_pages
 from app.auth import create_session_token, require_config_session
 from app.config_schema import CONFIG_SCHEMA, SCHEMA_KEYS
 from app.config_store import (
@@ -51,7 +52,11 @@ app = FastAPI(
     title="HERD Config Service",
     version=service_version(),
     lifespan=lifespan,
+    openapi_url=None,
 )
+
+# The description and its pages, which work under the gateway's prefix (issue #2335).
+add_api_pages(app)
 
 # Every 422 is rendered as {type, loc, msg}: never pydantic's input or ctx, so never
 # a submitted password, and never a 500 on a lone surrogate (app/validation_errors.py).

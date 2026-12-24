@@ -287,7 +287,7 @@ Forgotten passwords: there is no self-serve or admin reset flow today; ask your 
 
 - Badge you don't understand: see [Reservation lifecycle](#reservation-lifecycle) above.
 - Empty device list or error toast: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
-- Question about the API: every backend service answers its OpenAPI description at `https://<your-host>/api/<service>/openapi.json` (for example `/api/inventory/openapi.json`; the AI service is at `/api/ai` and the versioned API at `/api/v1`), without a sign-in; most of the routes it describes need a bearer token. For automation, use the versioned API in [EXTERNAL_API.md](EXTERNAL_API.md).
+- Question about the API: every backend service answers its OpenAPI description at `https://<your-host>/api/<service>/openapi.json` (for example `/api/inventory/openapi.json`; the AI service is at `/api/ai` and the versioned API at `/api/v1`), without a sign-in; most of the routes it describes need a bearer token. The page at `https://<your-host>/api/<service>/docs` shows the same description and lets you try a route; your browser needs internet access for it, because the page loads its script from a public host. For automation, use the versioned API in [EXTERNAL_API.md](EXTERNAL_API.md).
 - Help: the **?** icon in the header, beside the notification bell, opens the published [user manual](https://vendrabuck.github.io/HERD/manual/) in a new tab.
 - Feature reference: [FEATURES.md](../FEATURES.md) has the full feature list, and [ARCHITECTURE.md](ARCHITECTURE.md) the architecture overview.
 

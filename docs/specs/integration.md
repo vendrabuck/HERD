@@ -362,14 +362,15 @@ contract.
   `openapi` release, `info.version`, every operation (operation id, summary, tags,
   parameters, request body, each response with its status, description, and schema, and
   security), and every component, field descriptions and FastAPI's validation error
-  schemas included. The file is in the form a refresh writes (two-space indent, sorted
-  keys, a final newline). A refresh, `cd services/integration &&
-  HERD_UPDATE_OPENAPI_SNAPSHOTS=1 uv run pytest tests/test_published_contract.py`,
-  rewrites the file from the generated document, keeping the published operation
-  descriptions, `info.title`, and `info.description` (an operation the file does not
-  hold yet takes its generated description), and then runs the comparison; any run of
-  the integration unit suite with that variable set refreshes it the same way. Each
-  failed comparison names the command. \
+  schemas included. The document served at `/api/v1/openapi.json` adds one `servers`
+  entry to the generated one (OPS-DOCS-1), which the published file does not hold. The
+  file is in the form a refresh writes (two-space indent, sorted keys, a final newline).
+  A refresh, `cd services/integration && HERD_UPDATE_OPENAPI_SNAPSHOTS=1 uv run pytest
+  tests/test_published_contract.py`, rewrites the file from the generated document,
+  keeping the published operation descriptions, `info.title`, and `info.description` (an
+  operation the file does not hold yet takes its generated description), and then runs
+  the comparison; any run of the integration unit suite with that variable set refreshes
+  it the same way. Each failed comparison names the command. \
   Enforced in: `docs/api/v1-openapi.json` (`HERD External API`); `services/integration/tests/test_published_contract.py` (`refreshed`, `serialized`) \
   Pinned by: `services/integration/tests/test_published_contract.py` (`test_the_published_document_differs_from_the_generated_one_only_in_its_prose`, `test_the_published_document_names_the_served_openapi_release_and_contract_version`, `test_both_documents_hold_the_same_operations`, `test_every_operation_is_published_exactly_as_the_service_serves_it`, `test_every_component_schema_is_published`, `test_the_published_file_is_in_the_form_a_refresh_writes`, `test_a_refresh_keeps_the_published_prose_and_takes_everything_else_from_the_service`, `test_each_operation_promises_its_success_status_and_shape`)
 
