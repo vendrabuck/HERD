@@ -315,17 +315,16 @@ def _answer(content: str) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_a_body_fault_in_either_lookup_logs_its_traceback(caplog):
-    """A failure that is not the call's own, here an item without an `id`, is logged
-    with its class and its traceback; a transport failure has no traceback."""
+async def test_a_fault_that_is_not_the_calls_own_logs_its_traceback(caplog):
+    """In either lookup a failure that is neither a transport error nor a body that
+    cannot be used is logged with its class and its traceback."""
     from app.services import device_group_guard, reservation_guard
 
     caplog.set_level(logging.INFO)
-    with patch.object(
-        device_group_guard.httpx, "AsyncClient", _answering_client(_answer('[{"x": 1}]'))
-    ):
+    factory = _failing_client(RuntimeError("a defect"))
+    with patch.object(device_group_guard.httpx, "AsyncClient", factory):
         assert await device_group_guard.fetch_device_group_ids(uuid.uuid4(), "t") is None
-    with patch.object(reservation_guard.httpx, "AsyncClient", _answering_client(_answer("[1]"))):
+    with patch.object(reservation_guard.httpx, "AsyncClient", factory):
         assert await reservation_guard.find_blocking_reservations(uuid.uuid4()) == []
     records = [
         r
@@ -333,8 +332,8 @@ async def test_a_body_fault_in_either_lookup_logs_its_traceback(caplog):
         if r.getMessage() in ("device_group_guard_unreachable", "reservation_guard_unreachable")
     ]
     assert [(r.getMessage(), r.error) for r in records] == [
-        ("device_group_guard_unreachable", "KeyError"),
-        ("reservation_guard_unreachable", "AttributeError"),
+        ("device_group_guard_unreachable", "RuntimeError"),
+        ("reservation_guard_unreachable", "RuntimeError"),
     ]
     assert all(r.exc_info is not None and r.exc_info[1] is not None for r in records)
 
@@ -399,6 +398,7 @@ _UNUSABLE_DEVICE_BATCH = {
     "an_item_not_an_object": "[1]",
     "an_item_without_an_id": '[{"connection_type": "x"}]',
     "an_id_not_a_uuid": '[{"id": "not-a-uuid"}]',
+    "an_id_a_number_of_32_digits": '[{"id": ' + "1" * 32 + "}]",
     "too_deep": "[" * 100_000 + "]" * 100_000,
 }
 _UNUSABLE_CONFIG = {
@@ -406,6 +406,7 @@ _UNUSABLE_CONFIG = {
     "a_list": "[1]",
     "a_config_not_an_object": '{"config": "x"}',
     "an_id_not_a_uuid": '{"id": "not-a-uuid", "config": {}}',
+    "an_id_a_number_of_32_digits": '{"id": ' + "1" * 32 + ', "config": {}}',
     "too_deep": "[" * 100_000 + "]" * 100_000,
 }
 

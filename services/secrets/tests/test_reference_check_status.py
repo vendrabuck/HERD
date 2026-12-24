@@ -34,10 +34,11 @@ from sqlalchemy.pool import StaticPool
 
 INTERNAL = {"X-Internal-Token": "test-token"}  # conftest.py's INTERNAL_API_TOKEN
 STATUSES = [201, 204, 301, 403, 404, 409, 500, 503]
+HV_1, HV_2 = str(uuid.uuid4()), str(uuid.uuid4())
 BODIES = {
     "empty-list": [],
-    "one-hypervisor": [{"id": "hv-1", "name": "Proxmox A"}],
-    "two-hypervisors": [{"id": "hv-1", "name": "A"}, {"id": "hv-2", "name": "B"}],
+    "one-hypervisor": [{"id": HV_1, "name": "Proxmox A"}],
+    "two-hypervisors": [{"id": HV_1, "name": "A"}, {"id": HV_2, "name": "B"}],
 }
 
 

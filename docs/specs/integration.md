@@ -1124,22 +1124,24 @@ everyone with a live reservation on it is told.
   Enforced in: `services/notifications/app/services/event_router.py` (`_build_health_messages`) \
   Pinned by: `services/notifications/tests/test_event_router_health.py` (`test_event_missing_device_id_is_skipped`, `test_event_invalid_device_id_is_skipped`)
 - **INTEG-HEALTH-4.** Only an answer from auth is cached, for
-  `HEALTH_NOTIFY_ADMIN_CACHE_TTL_SECONDS`: a 200 with a list, an empty one included.
+  `HEALTH_NOTIFY_ADMIN_CACHE_TTL_SECONDS`: a 200 whose body is a JSON list, an empty one included.
   The empty list a failed fetch answers (INTEG-HEALTH-5) covers only the event that hit
   the failure; it is returned as `Uncached`, nothing is stored, and the next event asks
   auth again. \
   Enforced in: `services/notifications/app/services/health_recipients.py` (`AdminListClient`); `services/common/herd_common/ttl_cache.py` (`SingletonTTLCache`, `Uncached`) \
   Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_admin_list_failure_is_not_cached`, `test_admin_list_missing_token_is_not_cached`, `test_admin_list_empty_answer_is_cached`); `services/common/tests/test_ttl_cache.py` (`test_singleton_uncached_fallback_is_returned_but_not_stored`)
 - **INTEG-HEALTH-5.** The admin-list fetch answers an empty list, fail open, on a missing
-  internal token, a transport error, a non-200, a body that is not JSON, or a JSON body
-  that is not a list; entries that
-  are not UUIDs are skipped. \
+  internal token, a transport error, a non-200, or a body that is not a JSON list (not
+  JSON, nested too deep, or of another type), logged with the reader's fixed reason
+  (issue #2256); an entry that is not a UUID string in the canonical spelling, a number
+  included, is skipped and the others are kept. \
   Enforced in: `services/notifications/app/services/health_recipients.py` (`AdminListClient`) \
-  Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_admin_list_returns_empty_when_token_missing`, `test_admin_list_returns_empty_on_http_error`, `test_admin_list_returns_empty_on_non_200`, `test_admin_list_returns_empty_on_malformed_json`, `test_admin_list_skips_unparseable_ids`)
+  Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_admin_list_returns_empty_when_token_missing`, `test_admin_list_returns_empty_on_http_error`, `test_admin_list_returns_empty_on_non_200`, `test_admin_list_returns_empty_on_malformed_json`, `test_admin_list_skips_unparseable_ids`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_an_admin_list_that_cannot_be_used_is_empty_and_asked_again`, `test_an_entry_that_is_no_uuid_string_is_skipped_and_the_rest_kept`)
 - **INTEG-HEALTH-6.** The active-holder lookup is made per event, uncached, and answers
-  an empty list on the same failures. \
+  an empty list on the same failures, with the same reading of the entries; the admins
+  are still told. \
   Enforced in: `services/notifications/app/services/health_recipients.py` (`_fetch_active_reservation_holders`, `HOLDERS_FETCH_TIMEOUT_SECONDS`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_holders_returns_empty_when_token_missing`, `test_holders_returns_empty_on_http_error`, `test_holders_returns_empty_on_non_200`, `test_holders_returns_empty_on_malformed_json`, `test_holders_skips_unparseable_ids`)
+  Pinned by: `services/notifications/tests/test_health_recipients.py` (`test_holders_returns_empty_when_token_missing`, `test_holders_returns_empty_on_http_error`, `test_holders_returns_empty_on_non_200`, `test_holders_returns_empty_on_malformed_json`, `test_holders_skips_unparseable_ids`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_holder_list_that_cannot_be_used_costs_only_the_holders`, `test_an_entry_that_is_no_uuid_string_is_skipped_and_the_rest_kept`)
 - **INTEG-HEALTH-7.** With no recipient the event produces nothing and is acked: when
   both lookups fail, the notification is lost, fail open. By decision; see the
   docstring of `services/notifications/app/services/health_recipients.py`. \
@@ -1239,10 +1241,14 @@ they hear about; everything is on in the app by default and off everywhere else.
   Enforced in: `services/notifications/app/schemas/preferences.py` (`with_defaults`) \
   Pinned by: `services/notifications/tests/test_preferences.py` (`test_non_dict_string_falls_back`, `test_non_dict_list_falls_back`, `test_malformed_channels_falls_back`, `test_malformed_events_falls_back`)
 - **INTEG-PREFS-3.** The read and write proxy fail closed: a transport error answers 503
-  `user-profile unreachable`, and any user-profile status of 400 or above answers 503
-  `user-profile error: <status>`. \
-  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/notifications/tests/test_router.py` (`test_get_preferences_returns_503_on_transport_error`, `test_get_preferences_returns_503_on_upstream_4xx`, `test_put_preferences_returns_503_on_transport_error`, `test_put_preferences_returns_503_on_upstream_4xx`)
+  `user-profile unreachable`, any user-profile status of 400 or above answers 503
+  `user-profile error: <status>`, and a read whose body cannot be used answers 503
+  `user-profile answer could not be read` (issue #2256). A body is usable only when it is a
+  JSON object whose `extras` is an object, which user-profile always answers; any other,
+  one without `extras` included, is never read as nothing stored, so a write after such a
+  read sends nothing and the stored choices stay. \
+  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`, `PREFERENCES_UNREADABLE_DETAIL`); `services/notifications/app/services/preferences_client.py` (`read_stored_preferences`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/notifications/tests/test_router.py` (`test_get_preferences_returns_503_on_transport_error`, `test_get_preferences_returns_503_on_upstream_4xx`, `test_put_preferences_returns_503_on_transport_error`, `test_put_preferences_returns_503_on_upstream_4xx`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_the_proxy_answers_503_and_writes_nothing`, `test_a_user_with_nothing_stored_still_reads_the_defaults`)
 - **INTEG-PREFS-4.** A write reads the current preferences, merges the body's `events`
   key by key, sends the result to user-profile as a `PATCH` of
   `extras.notifications`, drops the caller's cached entry, and answers the merged
@@ -1253,7 +1259,7 @@ they hear about; everything is on in the app by default and off everywhere else.
   a whole object, so a channel the body omits is reset to its default rather than kept. \
   Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`); `services/notifications/app/schemas/preferences.py` (`NotificationPreferencesUpdate`) \
   Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_channels_replace_the_stored_object_whole`, `test_put_preferences_without_channels_keeps_stored_channels`)
-- **INTEG-PREFS-6.** Only a 200 from user-profile is cached, for
+- **INTEG-PREFS-6.** Only a usable 200 (INTEG-PREFS-3) from user-profile is cached, for
   `PREFERENCES_CACHE_TTL_SECONDS`. The defaults a failed consumer-side fetch answers
   (INTEG-PREFS-7) cover only the event that hit the failure; they are returned as
   `Uncached`, nothing is stored, and the next event reads the stored preferences again,
@@ -1261,10 +1267,12 @@ they hear about; everything is on in the app by default and off everywhere else.
   Enforced in: `services/notifications/app/services/preferences_client.py` (`PreferencesClient`); `services/common/herd_common/ttl_cache.py` (`TTLCache`, `Uncached`) \
   Pinned by: `services/notifications/tests/test_preferences_client.py` (`test_failed_fetch_is_not_cached_so_an_opt_out_applies_next_call`); `services/common/tests/test_ttl_cache.py` (`test_uncached_fallback_is_returned_but_not_stored`)
 - **INTEG-PREFS-7.** The consumer reads preferences through user-profile's internal route
-  with the internal token and answers the defaults, fail open, on a transport error or a
-  non-200. \
-  Enforced in: `services/notifications/app/services/preferences_client.py` (`PreferencesClient`) \
-  Pinned by: `services/notifications/tests/test_preferences_client.py` (`test_fetch_falls_back_on_http_error`, `test_fetch_falls_back_on_non_200`, `test_get_returns_stored_prefs`)
+  with the internal token and answers the defaults, fail open, on a transport error, a
+  non-200, or a body that cannot be used (INTEG-PREFS-3), so the event is delivered and
+  acked rather than retried. The defaults have only the in-app channel on, so a user's
+  own email, chat, and webhook choices are not applied to that event. \
+  Enforced in: `services/notifications/app/services/preferences_client.py` (`PreferencesClient`, `read_stored_preferences`) \
+  Pinned by: `services/notifications/tests/test_preferences_client.py` (`test_fetch_falls_back_on_http_error`, `test_fetch_falls_back_on_non_200`, `test_get_returns_stored_prefs`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_the_consumer_reads_the_defaults_once_and_asks_again`, `test_an_event_is_delivered_in_app_and_acked_on_such_preferences`)
 - **INTEG-PREFS-8.** Consumer-side preferences are cached per user for
   `PREFERENCES_CACHE_TTL_SECONDS`, and concurrent misses make one fetch. \
   Enforced in: `services/notifications/app/services/preferences_client.py` (`PreferencesClient`); `services/common/herd_common/ttl_cache.py` (`TTLCache`) \
@@ -1338,10 +1346,12 @@ others or the bell.
   Enforced in: `services/notifications/app/services/contact_client.py` (`ContactClient`); `services/common/herd_common/ttl_cache.py` (`TTLCache`, `Uncached`) \
   Pinned by: `services/notifications/tests/test_contact_client.py` (`test_failed_lookup_is_not_cached`, `test_not_found_is_an_answer_and_is_cached`, `test_missing_token_is_not_cached`)
 - **INTEG-OUT-6.** The contact lookup (auth, internal token) answers `None` on a missing
-  token, a transport error, a non-200, or a malformed body; email is then skipped,
+  token, a transport error, a non-200, or a malformed body: one that is not a JSON
+  object, is nested too deep, or has no string `email` and string `username` (a null or a
+  number is no address; issue #2256). Email is then skipped,
   logged `email_no_recipient`, and chat names the user by id. \
   Enforced in: `services/notifications/app/services/contact_client.py` (`ContactClient`); `services/notifications/app/services/dispatchers/email.py` (`EmailDispatcher`); `services/notifications/app/services/dispatchers/chat.py` (`ChatDispatcher`) \
-  Pinned by: `services/notifications/tests/test_contact_client.py` (`test_returns_none_on_transport_error`, `test_returns_none_on_404`, `test_no_token_returns_none`, `test_returns_none_on_malformed_json`); `services/notifications/tests/test_email_dispatcher.py` (`test_send_skips_when_contact_is_none`, `test_send_skips_when_contact_has_no_email`)
+  Pinned by: `services/notifications/tests/test_contact_client.py` (`test_returns_none_on_transport_error`, `test_returns_none_on_404`, `test_no_token_returns_none`, `test_returns_none_on_malformed_json`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_contact_that_cannot_be_used_is_none_and_asked_again`); `services/notifications/tests/test_email_dispatcher.py` (`test_send_skips_when_contact_is_none`, `test_send_skips_when_contact_has_no_email`)
 - **INTEG-OUT-7.** Email is plain text to the user's address, with the title as subject,
   sent on a worker thread; STARTTLS when `SMTP_USE_TLS`, and a login only when
   `SMTP_USERNAME` is set. \
@@ -1640,6 +1650,7 @@ page's Webhook toggle, which is the unrelated notification channel (section 8.13
 | 503 | `Reservations service unavailable` | reservations unreachable or slower than 10 seconds, or a 2xx body the facade cannot use | INTEG-FACADE-14, INTEG-FACADE-16 |
 | 503 | `user-profile unreachable` | user-profile unreachable on a preferences read or write | INTEG-PREFS-3 |
 | 503 | `user-profile error: <status>` | user-profile answered 400 or above | INTEG-PREFS-3 |
+| 503 | `user-profile answer could not be read` | user-profile answered a preferences read, a write's own read included, with a body that cannot be used | INTEG-PREFS-3 |
 
 Event outcomes. Neither consumer answers a caller; the outcome is the acknowledgement and
 the log action.
