@@ -5,7 +5,8 @@ import type { Node } from "@xyflow/react";
 import { server } from "../mocks/server";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
 import { persistableCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
-import { canvasHasChanges, canvasHasUnsavedEdits, diffForkCanvases } from "@/lib/forkDiff";
+import { bookingDiffers } from "@/lib/bookedCanvas";
+import { canvasHasUnsavedEdits, diffForkCanvases } from "@/lib/forkDiff";
 import type { CanvasData, CanvasNodeData, L3RouteIntent } from "@/types/topology.types";
 
 /**
@@ -120,8 +121,8 @@ function sendOf(loaded: CanvasData): CanvasData {
 }
 
 function expectNoChange(stored: CanvasData, other: CanvasData) {
-  expect(canvasHasChanges(stored, other)).toBe(false);
-  expect(canvasHasChanges(other, stored)).toBe(false);
+  expect(bookingDiffers(stored, other)).toBe(false);
+  expect(bookingDiffers(other, stored)).toBe(false);
   for (const diff of [diffForkCanvases(stored, other), diffForkCanvases(other, stored)]) {
     expect(diff.addedNodes).toEqual([]);
     expect(diff.removedNodes).toEqual([]);
@@ -179,7 +180,7 @@ describe("a stored canvas and its loaded form read as the same canvas (issue #16
     if (hasDevice) {
       const edited = withSubjectRoutes(loaded, [{ ...ROUTE, interface: "eth9" }]);
       for (const after of [edited, sendOf(edited)]) {
-        expect(canvasHasChanges(stored, after)).toBe(true);
+        expect(bookingDiffers(stored, after)).toBe(true);
         expect(diffForkCanvases(stored, after).routingChangedNodes.map((c) => c.node.id)).toEqual(["s"]);
         expect(canvasHasUnsavedEdits(stored, after)).toBe(true);
       }
@@ -204,6 +205,6 @@ describe("a stored canvas and its loaded form read as the same canvas (issue #16
     // Its stray routes are not a device's routes, so no comparison of routes
     // reads them on either side.
     const edited = withSubjectRoutes(loaded, [{ ...ROUTE, interface: "eth9" }]);
-    expect(canvasHasChanges(stored, edited)).toBe(false);
+    expect(bookingDiffers(stored, edited)).toBe(false);
   });
 });

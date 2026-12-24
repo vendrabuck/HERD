@@ -218,12 +218,9 @@ three points, each surfacing the same kind of problem list:
   of booking; a problem refuses the reservation with a "Reservation refused: routing intent
   has N problems" toast and the same badge/reason-line treatment, so you can fix the routes
   (or the switch's config) and try again. This gate validates the topology's PERSISTED
-  canvas, not the editor's live draft: a routing edit made but never saved is invisible to
-  it. Opening the Reserve dialog (**Reserve Topology**, not a reservation's
-  live-edit fork) with unsaved edits that touched routing intent shows a one-time
-  "Unsaved routing changes are not checked until you save" toast rather than blocking Reserve
-  outright, since the gate itself is the real authority and you may prefer to fix the switch's
-  config instead of saving first.
+  canvas, not the editor's live draft, so **Reserve Topology** asks you to save first when
+  the canvas on screen is not the saved one: a route, a line, or a device you changed (see
+  "Reserving a canvas you have not saved").
 
 One reason, `l3_duplicate_route`, is informational rather than a problem: it never counts
 toward the "N problems" total, never turns a switch's badge red, and never refuses a save
@@ -276,6 +273,10 @@ The canvas is persisted by the cabling service under `/cabling/topologies/{id}`;
 Save never replaces a canvas that was stored after yours was loaded (issue #1813). If the topology was saved from another tab, restored, renamed, or imported since the editor loaded it, Save stores nothing and a **Topology changed** dialog offers **Reload** (show the stored canvas and drop the changes on your screen), **Overwrite** (save your canvas in place of the stored one), or **Keep editing**. If you had opened an older version with **View** in the meantime, that view ends as the dialog opens, so the canvas behind it, and the one Overwrite saves, is yours.
 
 **Clear canvas** removes every device and connection from the canvas after one confirmation. Nothing is stored until you save; in [live-edit mode](#live-edit-mode-editing-a-reservations-topology) the empty canvas is autosaved as the draft, and a commit refuses a canvas with no device, so the wiring stays as it is.
+
+### Reserving a canvas you have not saved
+
+A reservation gets the devices, lines, and routes of the topology as last saved. When the canvas on screen differs from it in one of them, **Reserve Topology** asks **Save before you reserve?**: **Save and reserve** saves the canvas and opens the reservation form, and **Keep editing** goes back with nothing reserved. On a topology you may not save it says **You cannot save this topology** and offers **Clone topology**, which puts the canvas on screen in a topology of your own and opens it. A moved device, a renamed network element, one with no line, or a dynamic placeholder does not ask. **Create** reads the saved topology once more, so one that somebody else saved while the form was open is not reserved without asking.
 
 ## Topology templates
 

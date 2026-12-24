@@ -27,6 +27,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   fetchTopology,
   fetchVersion,
+  useCloneTopology,
   useTopology,
   useUpdateTopology,
   useRestoreVersion,
@@ -116,7 +117,14 @@ import {
   selectRoutingPanelNode,
   type ResolvedRouteProblem,
 } from "@/lib/l3";
-import { canvasHasChanges, canvasHasUnsavedEdits } from "@/lib/forkDiff";
+import { bookingDiffers } from "@/lib/bookedCanvas";
+import { canvasHasUnsavedEdits } from "@/lib/forkDiff";
+import {
+  SAVED_TOPOLOGY_UNREAD_TEXT,
+  cloneNameOf,
+  clonedToReserveText,
+  clonedWithoutCanvasText,
+} from "@/lib/reserveQuestion";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { UNSAVED_TOPOLOGY_TEXT } from "@/lib/unsavedChanges";
@@ -167,6 +175,7 @@ import {
   type BlockingReservation,
 } from "@/components/topology-editor/RestoreConfirmDialog";
 import { TopologyChangedDialog } from "@/components/topology-editor/TopologyChangedDialog";
+import { ReserveQuestionDialog } from "@/components/topology-editor/ReserveQuestionDialog";
 import { RoutingPanel } from "@/components/topology-editor/RoutingPanel";
 import { Modal } from "@/components/ui/Modal";
 import { useCreateTemplateFromTopology } from "@/api/topologyTemplates";
@@ -334,6 +343,7 @@ function TopologyEditorInner() {
   const viewChosenRef = useRef(false);
   const { data: topology, isLoading, isError, error: topologyError } = useTopology(id);
   const updateTopology = useUpdateTopology();
+  const cloneTopology = useCloneTopology();
   const queryClient = useQueryClient();
 
   // Reservation-bound ("live edit") mode: entered via
@@ -850,24 +860,10 @@ function TopologyEditorInner() {
     [nodes, blockingRouteProblemNodeIds, labelledNodeCache],
   );
 
-  // ADR 0014 phase 2 (issue #34) review fix F5: the reservations gate
-  // validates the PERSISTED topology at create time, so a routing edit made
-  // in this editor but never saved is invisible to it (and, symmetrically, a
-  // route that WAS saved and has since been removed on the canvas can still
-  // refuse a create against the stale persisted copy). Rather than block
-  // Reserve (the brief's rule: the gate is the authority, and the user may
-  // fix the device config instead), warn once, right when the modal opens.
-  // Reuses `diffForkCanvases` (the same machinery the fork-history diff
-  // panel uses) as a general "does the live canvas differ from the
-  // persisted one at all" check, ANDed with `canvasHasL3Intent` on the live
-  // canvas so an edit that never touched routing never warns.
-  const hasUnsavedRoutingChanges = useMemo(() => {
-    if (!canvasHasL3Intent(persistableCanvas.nodes)) return false;
-    return canvasHasChanges(topology?.canvas_data ?? null, persistableCanvas);
-  }, [topology, persistableCanvas]);
-
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  const [showReserveModal, setShowReserveModal] = useState(false);
+  // Reserve Topology: the question first when the canvas on screen is not the one a
+  // booking would take, then the reservation form (TOPO-UI-9, issue #2343).
+  const [reserveStep, setReserveStep] = useState<"closed" | "question" | "form">("closed");
   const [showAIDialog, setShowAIDialog] = useState(false);
   const [showAICommit, setShowAICommit] = useState(false);
   const [pendingConnection, setPendingConnection] = useState<PendingConnection | null>(null);
@@ -1783,8 +1779,10 @@ function TopologyEditorInner() {
   // revision the canvas on screen was read at, or, from the refused Save's
   // Overwrite, the revision cabling answered as stored. Every landing that sets
   // canvasReady sets baseRevisionRef first, so a ready canvas always has one.
-  const saveNaming = async (expectedRevision: number | null) => {
-    if (!id || !canvasReady || expectedRevision === null) return;
+  // Answers whether the canvas this Save sent is the stored one and still the one on
+  // screen; a failure has been said by then.
+  const saveNaming = async (expectedRevision: number | null): Promise<boolean> => {
+    if (!id || !canvasReady || expectedRevision === null) return false;
     const trimmed = description.trim();
     // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
     // changes the editor and the cached topology only when no landing (a
@@ -1834,13 +1832,13 @@ function TopologyEditorInner() {
             setTopologyChanged({ currentRevision: changed.current_revision });
           });
         } else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
-        return;
+        return false;
       }
       // Any other failure: the mutation's onError already surfaced it as a
       // toast. Swallow here so the success path below does not run and the
       // rejection does not dangle as an unhandled promise. A refused Save's
       // dialog stays open after a failed Overwrite, offering it again.
-      return;
+      return false;
     }
     // The Save was stored with this description either way, so it is reported,
     // and the field is cleared only while it still holds the text this Save
@@ -1857,7 +1855,7 @@ function TopologyEditorInner() {
     // Issue #1887: the routing check below reads the stored topology and names
     // the nodes of the canvas this Save sent; after a landing neither is the
     // canvas on screen, so the route problems are left as the landing set them.
-    if (!adopted) return;
+    if (!adopted) return false;
 
     // ADR 0014 phase 2 (issue #34), E5: a plain topology save never gates on
     // routing intent (only a fork save/create does), so this is the only
@@ -1900,6 +1898,77 @@ function TopologyEditorInner() {
     } else {
       setRouteProblems([]);
     }
+    return true;
+  };
+
+  // Issue #2343 (TOPO-UI-9): a booking takes its devices from the form and its lines and
+  // routes from the topology as stored, so the form opens only while the person's canvas
+  // and the stored one agree on all of them (`bookingDiffers`). Compared with the stored
+  // canvas itself, not `unsavedBaseline`: while a Restore is in flight a booking already
+  // gets the restored one.
+  const canvasIsBookable = () => !bookingDiffers(topology?.canvas_data, persistableCanvas);
+
+  // TOPO-EDIT-1, so no save is offered that cabling would refuse. While the account is
+  // not read yet the save is offered, and cabling judges it.
+  const maySaveTopology =
+    !editorUser || editorUser.id === topology?.created_by || isAdminRole(editorUser.role);
+
+  const handleSaveAndReserve = async () => {
+    // A Save that was out when the question opened may have settled it.
+    const stored = canvasIsBookable() || (await saveNaming(baseRevisionRef.current));
+    setReserveStep(stored ? "form" : "closed");
+  };
+
+  // The way on for a person who may not save: a topology of their own holding this
+  // canvas. Cabling's clone copies the stored canvas, so this one is saved over it.
+  const handleCloneToReserve = async () => {
+    if (!id || !topology) return;
+    const name = cloneNameOf(topology.name);
+    let clone: TopologyDetail;
+    try {
+      clone = await cloneTopology.mutateAsync({ id, name });
+    } catch {
+      // The mutation's onError said why.
+      setReserveStep("closed");
+      return;
+    }
+    try {
+      await updateTopology.mutateAsync({
+        id: clone.id,
+        canvas_data: persistableCanvas,
+        expected_revision: clone.revision,
+      });
+    } catch {
+      setReserveStep("closed");
+      toastErrorUntilDismissed(clonedWithoutCanvasText(name), { className: BREAK_ANYWHERE_CLASS });
+      return;
+    }
+    if (!ownsCanvas()) return;
+    toast.success(clonedToReserveText(name, dynamicPrefill.length > 0), {
+      className: BREAK_ANYWHERE_CLASS,
+    });
+    // Nothing is at stake: the clone holds this canvas.
+    unsavedGuard.allowNextNavigation();
+    navigate(`/topology/${clone.id}`);
+  };
+
+  // Asked by the form right before it books: the topology may have been saved elsewhere
+  // since this page read it, so it is read again, past the cache and any read already
+  // out. A canvas that differs goes back to the question, and an unread one books
+  // nothing. A save that lands between this read and the booking is not seen.
+  const savedTopologyIsBookable = async (): Promise<boolean> => {
+    if (!id) return true;
+    let saved: TopologyDetail;
+    try {
+      saved = await forTheAccountSignedIn(() => fetchTopology(id));
+    } catch {
+      toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
+      return false;
+    }
+    if (!bookingDiffers(saved.canvas_data, persistableCanvas)) return true;
+    queryClient.setQueryData(["topologies", id], saved);
+    setReserveStep((step) => (step === "form" ? "question" : step));
+    return false;
   };
 
   // Live-edit commit (ADR 0006 Decision 6): re-point the reservation's device
@@ -2765,12 +2834,7 @@ function TopologyEditorInner() {
                 {...heldByVersion}
                 onClick={() => {
                   if (!canvasReady || previewVersion !== null) return;
-                  // Review fix F5: a warning, never a block (the gate is the
-                  // authority; the brief's rule).
-                  if (hasUnsavedRoutingChanges) {
-                    toast("Unsaved routing changes are not checked until you save");
-                  }
-                  setShowReserveModal(true);
+                  setReserveStep(canvasIsBookable() ? "form" : "question");
                 }}
                 disabled={
                   !canvasReady ||
@@ -3021,17 +3085,25 @@ function TopologyEditorInner() {
           onCancel={() => setShowClearConfirm(false)}
         />
 
-        {showReserveModal && (
+        <ReserveQuestionDialog
+          open={reserveStep === "question"}
+          maySave={maySaveTopology}
+          saving={updateTopology.isPending}
+          onSave={handleSaveAndReserve}
+          onClone={handleCloneToReserve}
+          onKeepEditing={() => setReserveStep("closed")}
+        />
+
+        {reserveStep === "form" && (
           <CreateReservationModal
-            open={showReserveModal}
+            open
             deviceIds={allDeviceIds}
             topologyId={id}
             initialDynamicEntries={dynamicPrefill}
             onRoutingIntentInvalid={(invalidRoutes) =>
               // Review fix F4: the reservations gate validates the
-              // PERSISTED topology, not whatever the store currently holds
-              // (which may carry unsaved edits, see review fix F5), so this
-              // resolves against `topology.canvas_data`, not `nodes`.
+              // PERSISTED topology, not whatever the store currently holds,
+              // so this resolves against `topology.canvas_data`, not `nodes`.
               setRouteProblems(resolveRouteProblems(invalidRoutes, topology?.canvas_data?.nodes ?? []))
             }
             topologyDeviceName={(deviceId) =>
@@ -3049,7 +3121,8 @@ function TopologyEditorInner() {
                 { id: RESERVATION_CREATED_TOAST_ID },
               )
             }
-            onClose={() => setShowReserveModal(false)}
+            beforeCreate={savedTopologyIsBookable}
+            onClose={() => setReserveStep("closed")}
           />
         )}
 

@@ -1336,3 +1336,60 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     expect(screen.queryByRole("list", { name: "Not created: booked in this window" })).not.toBeInTheDocument();
   });
 });
+
+describe("CreateReservationModal beforeCreate: the caller's check before a booking is sent (issue #2343)", () => {
+  function openWithCheck(beforeCreate: () => Promise<boolean>) {
+    const sent: unknown[] = [];
+    server.use(
+      http.post("/api/reservations/", async ({ request }) => {
+        sent.push(await request.json());
+        return HttpResponse.json({ id: "r-1" });
+      }),
+    );
+    const onClose = vi.fn();
+    const view = renderWithProviders(
+      <CreateReservationModal open deviceIds={DEVICE_IDS} prefillWindow beforeCreate={beforeCreate} onClose={onClose} />,
+    );
+    return { sent, onClose, view, create: screen.getByRole("button", { name: "Create" }) };
+  }
+
+  it("waits for it, asks once for two presses, and then books once", async () => {
+    let answer!: (go: boolean) => void;
+    const check = vi.fn(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    const { sent, onClose, create } = openWithCheck(check);
+    act(() => {
+      create.click();
+      create.click();
+    });
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(create).toBeDisabled();
+    expect(create).toHaveAttribute("aria-busy", "true");
+    expect(create).toHaveTextContent("Creating...");
+    expect(sent).toEqual([]);
+    await act(async () => answer(true));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent).toHaveLength(1);
+  });
+
+  it("books nothing when it answers false, and may be pressed again", async () => {
+    const check = vi.fn().mockResolvedValue(false);
+    const { sent, onClose, create } = openWithCheck(check);
+    fireEvent.click(create);
+    await waitFor(() => expect(create).toBeEnabled());
+    fireEvent.click(create);
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(sent).toEqual([]);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("books nothing when the dialog is gone before it answers", async () => {
+    let answer!: (go: boolean) => void;
+    const { sent, view, create } = openWithCheck(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    fireEvent.click(create);
+    view.unmount();
+    await act(async () => answer(true));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(sent).toEqual([]);
+  });
+});

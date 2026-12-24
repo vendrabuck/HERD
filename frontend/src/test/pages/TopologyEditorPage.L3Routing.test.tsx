@@ -507,33 +507,6 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     expect(renderedNode?.data.l3ValidationInvalid).toBeUndefined();
   });
 
-  // Review fix F5 (issue #34): the reservations gate validates the
-  // PERSISTED canvas, so unsaved routing edits are invisible to it; rather
-  // than block Reserve, the modal opening warns once when the canvas is
-  // dirty and carries L3 intent.
-  it("warns on opening the Reserve modal when the canvas has unsaved routing changes", async () => {
-    await renderPageWithCanvas([l3Node("n1", "d-1", [route()])]);
-
-    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
-
-    await waitFor(() =>
-      expect(toastSuccess).toHaveBeenCalledWith(
-        "Unsaved routing changes are not checked until you save",
-      ),
-    );
-  });
-
-  it("does not warn on opening the Reserve modal when the canvas has no L3 intent", async () => {
-    await renderPageWithCanvas([deviceNode("n1", "d-1")]);
-
-    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
-
-    await waitFor(() => expect(screen.getByLabelText("Purpose (optional)")).toBeTruthy());
-    expect(toastSuccess).not.toHaveBeenCalledWith(
-      "Unsaved routing changes are not checked until you save",
-    );
-  });
-
   // Round-2 review G2 (issue #34): routeProblems (and the red badge it
   // drives) must not survive a topology id navigation. This page does NOT
   // remount on a param-only route change (both routes match the same

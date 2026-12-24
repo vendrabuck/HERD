@@ -1,0 +1,600 @@
+import { http, HttpResponse } from "msw";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { Route, Routes, useLocation } from "react-router-dom";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { NodeChangeset, type Node } from "@xyflow/react";
+import { createQueryClient } from "@/lib/createQueryClient";
+import type { AIGenerateResponse } from "@/types/ai.types";
+import type { User } from "@/types/auth.types";
+import type { CanvasData, CanvasNodeData } from "@/types/topology.types";
+
+// Issue #2343 (TOPO-UI-9): a booking made from the editor holds what the saved topology
+// holds. Through the real page, store, reservation form, and hooks, with every request
+// read at the network.
+
+const { toastError, toastSuccess } = vi.hoisted(() => ({ toastError: vi.fn(), toastSuccess: vi.fn() }));
+vi.mock("react-hot-toast", () => ({
+  default: Object.assign((msg: string) => toastSuccess(msg), {
+    error: toastError,
+    success: toastSuccess,
+    custom: vi.fn(),
+    dismiss: vi.fn(),
+    remove: vi.fn(),
+  }),
+}));
+
+vi.mock("@xyflow/react", async () => {
+  const actual = await vi.importActual<typeof import("@xyflow/react")>("@xyflow/react");
+  return {
+    ...actual,
+    ReactFlow: (props: { children?: React.ReactNode }) => <div data-testid="react-flow">{props.children}</div>,
+    Background: () => null,
+    Controls: () => null,
+    MiniMap: () => null,
+  };
+});
+vi.mock("@/api/inventory", async () => {
+  const actual = await vi.importActual<typeof import("@/api/inventory")>("@/api/inventory");
+  return { ...actual, hydrateCanvasNodes: (canvas: CanvasData) => Promise.resolve(canvas) };
+});
+vi.mock("@/components/equipment-browser/EquipmentBrowser", () => ({ EquipmentBrowser: () => null }));
+const aiDialogProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
+vi.mock("@/components/topology-editor/AIDialog", () => ({
+  AIDialog: (props: Record<string, unknown>) => {
+    aiDialogProps.current = props;
+    return null;
+  },
+}));
+
+import { server } from "../mocks/server";
+import { MemoryDataRouter } from "../dataRouter";
+import { waitForCanvasReady } from "../canvasReady";
+import { toastText } from "../toastText";
+import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
+import { useAuthStore } from "@/stores/authStore";
+import { useTopologyStore } from "@/stores/topologyStore";
+
+const TOPO_ID = "topo-2343";
+const CLONE_ID = "topo-2343-clone";
+const OWNER = "u-owner";
+const ROUTE = { destination: "10.0.0.0/24", interface: "eth1", next_hop: null, virtual_router: null };
+const LOCK_TEXT =
+  "Topology is in use by an active reservation owned by another user; editing its wiring is blocked";
+const UNREAD_TEXT = "Nothing was reserved, because the saved topology could not be read. Try again.";
+
+function deviceNode(id: string, deviceId: string, data: object = {}): Node<CanvasNodeData> {
+  return {
+    id,
+    type: "deviceNode",
+    position: { x: 0, y: 0 },
+    data: {
+      device: { id: deviceId, name: `name-${deviceId}`, topology_type: "PHYSICAL", status: "AVAILABLE" },
+      label: `name-${deviceId}`,
+      topologyType: "PHYSICAL",
+      ...data,
+    } as unknown as CanvasNodeData,
+  };
+}
+const elementNode = (id: string, label: string) =>
+  ({
+    id,
+    type: "networkElementNode",
+    position: { x: 0, y: 200 },
+    data: { element: { id: `el-${id}`, element_type: "vlan_segment", label, attrs: {} } },
+  }) as Node<CanvasNodeData>;
+const placeholder = (count: number) =>
+  ({
+    id: "n-plan",
+    type: "dynamicPlaceholderNode",
+    position: { x: 0, y: 90 },
+    data: { templateId: "tpl-1", templateName: "vm", templateIcon: null, count },
+  }) as Node<CanvasNodeData>;
+const line = (id: string, source: string, target: string, data: object) =>
+  ({ id, source, target, type: "layerEdge", data: { layer: "L1", ...data } }) as CanvasData["edges"][number];
+
+const STORED: CanvasData = {
+  nodes: [deviceNode("n-a", "d-a"), deviceNode("n-b", "d-b", { l3: { routes: [ROUTE] } }), elementNode("n-v", "VLAN 10")],
+  edges: [line("e-ab", "n-a", "n-b", { source_port_name: "eth1", target_port_name: "eth2" })],
+  selectedEdgeLayer: "L1",
+};
+const THEIRS: CanvasData = { ...STORED, edges: [] };
+
+interface Put {
+  id: string;
+  canvas_data: CanvasData;
+  expected_revision: number;
+}
+
+function held() {
+  let release!: () => void;
+  const until = new Promise<void>((resolve) => (release = resolve));
+  return { until, release };
+}
+
+function serve(stored: CanvasData | null = STORED) {
+  const row = (id: string, name: string, canvas: CanvasData | null, revision: number, owner: string) => ({
+    id,
+    name,
+    created_by: owner,
+    owner_name: owner,
+    created_at: "2026-05-01T00:00:00Z",
+    updated_at: "2026-05-01T00:00:00Z",
+    modified_by: null,
+    revision,
+    canvas_data: canvas,
+  });
+  const topologies: Record<string, ReturnType<typeof row>> = { [TOPO_ID]: row(TOPO_ID, "Shared lab", stored, 1, OWNER) };
+  const sent = { puts: [] as Put[], bookings: [] as Record<string, unknown>[], clones: [] as { name: string }[], reads: 0 };
+  // Settled before each answer; a Response is the answer. Replaced by the tests.
+  const answer = {
+    put: async (): Promise<Response | void> => {},
+    read: async (): Promise<Response | void> => {},
+    clone: async (): Promise<Response | void> => {},
+  };
+  server.use(
+    http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })),
+    http.get("/api/inventory/templates", () => HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 })),
+    http.post("/api/cabling/pathfind/batch", async ({ request }) => {
+      const { pairs } = (await request.json()) as { pairs: unknown[] };
+      return HttpResponse.json({ results: pairs.map(() => ({ reachable: true, hop_count: 1, paths: [] })) });
+    }),
+    http.get("/api/cabling/topologies/:id/versions", () =>
+      HttpResponse.json({ items: [], total: 0, skip: 0, limit: 200 }),
+    ),
+    http.get("/api/cabling/topologies/:id", async ({ params }) => {
+      sent.reads += 1;
+      return (await answer.read()) ?? HttpResponse.json(topologies[params.id as string]);
+    }),
+    http.put("/api/cabling/topologies/:id", async ({ params, request }) => {
+      const id = params.id as string;
+      const body = (await request.json()) as Omit<Put, "id">;
+      sent.puts.push({ id, ...body });
+      const other = await answer.put();
+      if (other) return other;
+      const now = topologies[id];
+      if (body.expected_revision !== now.revision) {
+        return HttpResponse.json(
+          { detail: { error: "topology_changed", message: "changed", current_revision: now.revision } },
+          { status: 409 },
+        );
+      }
+      topologies[id] = { ...now, revision: now.revision + 1, canvas_data: body.canvas_data };
+      return HttpResponse.json(topologies[id]);
+    }),
+    http.post("/api/cabling/topologies/:id/validate", () =>
+      HttpResponse.json({ valid: true, invalid_edges: [], device_ids: [], invalid_routes: [] }),
+    ),
+    http.post("/api/cabling/topologies/:id/clone", async ({ params, request }) => {
+      const body = (await request.json()) as { name: string };
+      sent.clones.push(body);
+      const other = await answer.clone();
+      if (other) return other;
+      topologies[CLONE_ID] = row(CLONE_ID, body.name, topologies[params.id as string].canvas_data, 7, "u-other");
+      return HttpResponse.json(topologies[CLONE_ID], { status: 201 });
+    }),
+    http.post("/api/reservations/", async ({ request }) => {
+      sent.bookings.push((await request.json()) as Record<string, unknown>);
+      return HttpResponse.json({ id: "res-new", device_ids: [], status: "PENDING" });
+    }),
+  );
+  return {
+    sent,
+    answer,
+    stored: (id = TOPO_ID) => topologies[id],
+    // Another tab or person saves the topology.
+    savedElsewhere: (canvas: CanvasData) => {
+      const now = topologies[TOPO_ID];
+      topologies[TOPO_ID] = { ...now, revision: now.revision + 1, canvas_data: canvas };
+    },
+  };
+}
+
+function Path() {
+  return <p data-testid="path">{useLocation().pathname}</p>;
+}
+
+async function open() {
+  const client = createQueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 30_000 }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
+        <Path />
+        <Routes>
+          <Route path="/topology/:id" element={<TopologyEditorPage />} />
+          <Route path="*" element={<div>another page</div>} />
+        </Routes>
+      </MemoryDataRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByText("Shared lab");
+  await waitForCanvasReady();
+}
+
+const store = () => useTopologyStore.getState();
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const pressReserve = () => fireEvent.click(button(/^Reserve Topology/));
+const question = () => screen.queryByRole("dialog", { name: "Save before you reserve?" });
+const cloneQuestion = () => screen.queryByRole("dialog", { name: "You cannot save this topology" });
+// By role: the closed AI commit dialog holds a start time of its own.
+const form = () => screen.queryByRole("dialog", { name: "Create Reservation" });
+const errors = () => toastError.mock.calls.map(([message]) => toastText(message));
+const deviceIdsOf = (canvas: CanvasData | null) =>
+  (canvas?.nodes ?? []).flatMap((n) => (n.data as { device?: { id: string } }).device?.id ?? []);
+const signInAs = (id: string, role = "user") =>
+  act(() => useAuthStore.setState({ isAuthenticated: true, user: { id, role } as User }));
+
+const addDevice = () => act(() => store().addDeviceNode(deviceNode("n-c", "d-c")));
+
+function propose() {
+  act(() =>
+    (aiDialogProps.current?.onProposal as (r: AIGenerateResponse) => void)({
+      purpose: "Lab from AI",
+      devices: [{ role: "r", device: { id: "d-ai", name: "ai", topology_type: "PHYSICAL", status: "AVAILABLE" } }],
+      edges: [],
+      notes: "",
+      file_summaries: [],
+    } as unknown as AIGenerateResponse),
+  );
+}
+
+beforeAll(() => {
+  HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+    this.open = true;
+  });
+  HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+    this.open = false;
+  });
+});
+
+beforeEach(() => {
+  useAuthStore.setState({ isAuthenticated: true, user: { id: OWNER, role: "user" } as User });
+  useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+  useAuthStore.setState({ isAuthenticated: false, user: null });
+  useTopologyStore.setState({ nodes: [], edges: [], selectedEdgeLayer: "L2" });
+});
+
+describe("Reserve Topology asks before it books a canvas that is not the saved one (issue #2343)", () => {
+  it.each<[string, () => void, (() => void)?]>([
+    ["a device added", () => store().addDeviceNode(deviceNode("n-c", "d-c"))],
+    ["a device removed", () => useTopologyStore.setState((s) => ({ nodes: s.nodes.filter((n) => n.id !== "n-a"), edges: [] }))],
+    [
+      "a device swapped for another",
+      () => useTopologyStore.setState((s) => ({ nodes: s.nodes.map((n) => (n.id === "n-a" ? deviceNode("n-a", "d-c") : n)) })),
+    ],
+    [
+      "a line added",
+      () =>
+        store().addEnrichedEdge(
+          { source: "n-a", target: "n-b", sourceHandle: null, targetHandle: null },
+          { layer: "L1", source_port_name: "eth7", target_port_name: "eth8" },
+        ),
+    ],
+    [
+      "a line drawn to a network element",
+      () =>
+        store().addEnrichedEdge(
+          { source: "n-a", target: "n-v", sourceHandle: null, targetHandle: null },
+          { layer: "L2", source_port_name: "eth5" },
+        ),
+    ],
+    ["a line removed", () => store().removeEdge("e-ab")],
+    [
+      "a line redrawn on another port",
+      () => useTopologyStore.setState({ edges: [line("e-2", "n-a", "n-b", { source_port_name: "eth9", target_port_name: "eth2" })] }),
+    ],
+    [
+      "a line redrawn on another layer",
+      () =>
+        useTopologyStore.setState({
+          edges: [line("e-2", "n-a", "n-b", { layer: "L2", source_port_name: "eth1", target_port_name: "eth2" })],
+        }),
+    ],
+    ["a route changed", () => store().setNodeL3Routes("n-b", [{ ...ROUTE, interface: "eth9" }])],
+    ["an AI proposal kept with Modify", propose, () => fireEvent.click(button("Modify"))],
+  ])("%s: asks, and sends nothing until answered; Keep editing books nothing", async (_label, edit, then) => {
+    const { sent } = serve();
+    await open();
+    act(edit);
+    then?.();
+    pressReserve();
+    expect(question()).toHaveAccessibleDescription(
+      "The canvas on screen is not the saved topology. A reservation gets the devices, lines, and routes of the saved one.",
+    );
+    expect(form()).toBeNull();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Keep editing" }));
+    expect(question()).toBeNull();
+    expect(form()).toBeNull();
+    expect(sent.puts).toEqual([]);
+    expect(sent.bookings).toEqual([]);
+  });
+
+  it.each<[string, () => void, string[]]>([
+    ["nothing changed", () => {}, ["d-a", "d-b"]],
+    [
+      "a node moved",
+      () =>
+        store().onNodesChange(
+          new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-a", type: "position", position: { x: 400, y: 9 }, dragging: false }]),
+        ),
+      ["d-a", "d-b"],
+    ],
+    ["a network element renamed", () => store().setNetworkElementLabel("n-v", "VLAN 20"), ["d-a", "d-b"]],
+    ["a network element added with no line", () => store().addDeviceNode(elementNode("n-w", "VLAN 30")), ["d-a", "d-b"]],
+    ["the layer tool", () => store().setSelectedEdgeLayer("L3"), ["d-a", "d-b"]],
+    [
+      "a selection",
+      () => store().onNodesChange(new NodeChangeset<Node<CanvasNodeData>>([{ id: "n-a", type: "select", selected: true }])),
+      ["d-a", "d-b"],
+    ],
+    ["a dynamic placeholder added", () => store().addDeviceNode(placeholder(2)), ["d-a", "d-b"]],
+    ["an AI proposal under review", propose, ["d-a", "d-b"]],
+    [
+      "a device added and taken off again",
+      () => {
+        store().addDeviceNode(deviceNode("n-c", "d-c"));
+        useTopologyStore.setState((s) => ({ nodes: s.nodes.filter((n) => n.id !== "n-c") }));
+      },
+      ["d-a", "d-b"],
+    ],
+  ])("%s: does not ask, and books the saved devices", async (_label, edit, booked) => {
+    const { sent } = serve();
+    await open();
+    act(edit);
+    pressReserve();
+    expect(question()).toBeNull();
+    expect(form()).toBeInTheDocument();
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(sent.bookings).toHaveLength(1));
+    expect(sent.bookings[0]).toMatchObject({ device_ids: booked, topology_id: TOPO_ID });
+    expect(sent.puts).toEqual([]);
+  });
+
+  it("Save and reserve stores the canvas, then opens the form, which books what was stored", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    pressReserve();
+    const put = held();
+    lab.answer.put = () => put.until;
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(lab.sent.puts).toHaveLength(1));
+    // Both buttons wait for the save, and the form is not there yet.
+    for (const name of ["Save and reserve", "Keep editing"]) {
+      expect(within(question()!).getByRole("button", { name })).toBeDisabled();
+    }
+    expect(form()).toBeNull();
+    put.release();
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    expect(question()).toBeNull();
+    expect(lab.sent.bookings).toEqual([]);
+
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.bookings).toHaveLength(1));
+    expect(lab.sent.bookings[0].device_ids).toEqual(["d-a", "d-b", "d-c"]);
+    expect(deviceIdsOf(lab.stored().canvas_data)).toEqual(["d-a", "d-b", "d-c"]);
+    expect(lab.sent.puts).toHaveLength(1);
+  });
+
+  it.each([
+    ["the edit lock", () => HttpResponse.json({ detail: { message: LOCK_TEXT, reservations: [{ status: "ACTIVE" }] } }, { status: 409 }), LOCK_TEXT],
+    ["a refusal", () => HttpResponse.json({ detail: "Not authorized to update this topology" }, { status: 403 }), "Not authorized to update this topology"],
+    ["no answer", () => HttpResponse.error(), "Failed to save topology"],
+  ])("a save that fails (%s) says why, opens no form, and books nothing", async (_label, respond, text) => {
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.answer.put = async () => respond();
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(errors()).toEqual([text]));
+    await waitFor(() => expect(question()).toBeNull());
+    expect(form()).toBeNull();
+    expect(lab.sent.bookings).toEqual([]);
+    expect(store().nodes.map((n) => n.id)).toContain("n-c");
+  });
+
+  it("a save refused because the topology changed opens that dialog, not the form", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.savedElsewhere(THEIRS);
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    expect(await screen.findByRole("dialog", { name: "Topology changed" })).toBeInTheDocument();
+    await waitFor(() => expect(question()).toBeNull());
+    expect(form()).toBeNull();
+    expect(lab.sent.bookings).toEqual([]);
+  });
+
+  it("a Save already out when the question opens settles it: no second save is sent", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    const put = held();
+    lab.answer.put = () => put.until;
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(lab.sent.puts).toHaveLength(1));
+    pressReserve();
+    const save = within(question()!).getByRole("button", { name: "Save and reserve" });
+    await waitFor(() => expect(save).toBeDisabled());
+    put.release();
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    expect(lab.sent.puts).toHaveLength(1);
+  });
+
+  it("planned instances are kept through Save and reserve", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    act(() => store().addDeviceNode(placeholder(2)));
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    expect(await screen.findByLabelText("Instance count 1")).toHaveValue(2);
+    expect(lab.sent.puts[0].canvas_data.nodes.map((n) => n.id)).not.toContain("n-plan");
+  });
+
+  it("a stored device still marked as proposed, which the load leaves off the canvas, is asked about", async () => {
+    const lab = serve({ ...STORED, nodes: [...STORED.nodes, deviceNode("n-p", "d-p", { isProposal: true })] });
+    await open();
+    expect(deviceIdsOf({ nodes: store().nodes, edges: [] })).toEqual(["d-a", "d-b"]);
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    expect(deviceIdsOf(lab.stored().canvas_data)).toEqual(["d-a", "d-b"]);
+  });
+});
+
+describe("the topology saved elsewhere while the reservation form is open (issue #2343)", () => {
+  it("Create reads the topology again, books nothing, and asks", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.savedElsewhere(THEIRS);
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(form()).toBeNull();
+    expect(lab.sent.bookings).toEqual([]);
+    // Saving would replace the other change, so the editor says so.
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    expect(await screen.findByRole("dialog", { name: "Topology changed" })).toBeInTheDocument();
+    expect(lab.sent.bookings).toEqual([]);
+  });
+
+  it("a save elsewhere that only moved a node does not stop the booking", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.savedElsewhere({ ...STORED, nodes: STORED.nodes.map((n) => ({ ...n, position: { x: 7, y: 7 } })) });
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.bookings).toHaveLength(1));
+  });
+
+  it.each([
+    ["no answer", () => HttpResponse.error()],
+    ["the topology is gone", () => HttpResponse.json({ detail: "Topology not found" }, { status: 404 })],
+  ])("a topology that cannot be read (%s) books nothing, says so, and keeps the form", async (_label, respond) => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.answer.read = async () => respond();
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(errors()).toEqual([UNREAD_TEXT]));
+    expect(form()).toBeInTheDocument();
+    expect(lab.sent.bookings).toEqual([]);
+    lab.answer.read = async () => {};
+    await waitFor(() => expect(button("Create")).toBeEnabled());
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.bookings).toHaveLength(1));
+  });
+
+  it("Cancel while the topology is read again books nothing and asks nothing", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    const read = held();
+    const reads = lab.sent.reads;
+    lab.savedElsewhere(THEIRS);
+    lab.answer.read = () => read.until;
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.reads).toBe(reads + 1));
+    fireEvent.click(button("Cancel"));
+    expect(form()).toBeNull();
+    read.release();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(question()).toBeNull();
+    expect(form()).toBeNull();
+    expect(lab.sent.bookings).toEqual([]);
+  });
+});
+
+describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", () => {
+  it("is told so and offered Clone, never a save; the clone holds the canvas on screen and opens", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    pressReserve();
+    expect(question()).toBeNull();
+    expect(cloneQuestion()).toHaveAccessibleDescription(
+      "The canvas on screen is not the saved topology, and a reservation gets the devices, lines, and routes of the saved one. " +
+        "Only the person who created this topology or an admin can save it. " +
+        "Clone it to keep this canvas as a topology of your own, then reserve the clone.",
+    );
+    expect(within(cloneQuestion()!).queryByRole("button", { name: /save/i })).toBeNull();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+
+    // It opens without the question about unsaved changes: the clone holds them.
+    await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${CLONE_ID}`));
+    expect(lab.sent.clones).toEqual([{ name: "Shared lab (copy)" }]);
+    expect(lab.sent.puts.map((p) => [p.id, p.expected_revision])).toEqual([[CLONE_ID, 7]]);
+    expect(deviceIdsOf(lab.stored(CLONE_ID).canvas_data)).toEqual(["d-a", "d-b", "d-c"]);
+    expect(lab.stored().revision).toBe(1);
+    expect(lab.sent.bookings).toEqual([]);
+
+    await waitForCanvasReady();
+    await waitFor(() => expect(store().nodes.map((n) => n.id)).toContain("n-c"));
+    pressReserve();
+    expect(form()).toBeInTheDocument();
+  });
+
+  it("reserves an unchanged canvas with no question", async () => {
+    signInAs("u-other");
+    serve();
+    await open();
+    pressReserve();
+    expect(cloneQuestion()).toBeNull();
+    expect(form()).toBeInTheDocument();
+  });
+
+  it.each(["admin", "superadmin"])("an %s may save it, and is asked to", async (role) => {
+    signInAs("u-other", role);
+    serve();
+    await open();
+    addDevice();
+    pressReserve();
+    expect(cloneQuestion()).toBeNull();
+    expect(question()).not.toBeNull();
+  });
+
+  it("a clone that fails says why and changes nothing", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.answer.clone = async () => HttpResponse.json({ detail: "Topology not found" }, { status: 404 });
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() => expect(errors()).toEqual(["Topology not found"]));
+    await waitFor(() => expect(cloneQuestion()).toBeNull());
+    expect(lab.sent.puts).toEqual([]);
+    expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${TOPO_ID}`);
+  });
+
+  it("a clone that could not take the canvas says what it holds, and the canvas stays", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.answer.put = async () => HttpResponse.error();
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() =>
+      expect(errors()).toEqual([
+        "Failed to save topology",
+        "Topology cloned as \u2068Shared lab (copy)\u2069, but this canvas could not be saved in it. The clone holds the topology as it was last saved. Your changes are still on this canvas.",
+      ]),
+    );
+    expect(cloneQuestion()).toBeNull();
+    expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${TOPO_ID}`);
+    expect(store().nodes.map((n) => n.id)).toContain("n-c");
+  });
+});

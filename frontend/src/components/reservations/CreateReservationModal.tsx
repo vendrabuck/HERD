@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   useCreateReservation,
@@ -85,6 +85,10 @@ interface CreateReservationModalProps {
   // created" toast, so the caller can offer a way to it (the topology editor's
   // toast with Open reservation).
   onCreated?: (reservation: Reservation) => void;
+  // Asked right before the booking is sent; false sends nothing, and the caller has said
+  // why (the topology editor's check that the saved topology is the canvas on screen,
+  // TOPO-UI-9). Cancel while it is out sends nothing either.
+  beforeCreate?: () => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -97,9 +101,20 @@ export function CreateReservationModal({
   topologyDeviceName,
   prefillWindow = false,
   onCreated,
+  beforeCreate,
   onClose,
 }: CreateReservationModalProps) {
   const create = useCreateReservation();
+  // The check asked by `beforeCreate` that is out, if any. The ref refuses a second
+  // submit before the button has re-rendered, and is dropped when the dialog closes.
+  const checkRef = useRef<object | null>(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(
+    () => () => {
+      checkRef.current = null;
+    },
+    [],
+  );
   const [initialWindow] = useState(() =>
     prefillWindow ? defaultWindowInputs(new Date()) : { start: "", end: "" },
   );
@@ -179,6 +194,7 @@ export function CreateReservationModal({
 
   const totalDynamic = dynamicEntries.reduce((sum, e) => sum + e.count, 0);
   const overCap = totalDynamic > MAX_DYNAMIC_REQUESTS;
+  const creating = checking || create.isPending;
   const hasResources = deviceIds.length > 0 || totalDynamic > 0;
 
   const addEntry = () => {
@@ -198,6 +214,7 @@ export function CreateReservationModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (checkRef.current !== null) return;
 
     if (new Date(endTime) <= new Date(startTime)) {
       toast.error("End time must be after start time");
@@ -219,6 +236,17 @@ export function CreateReservationModal({
     const dynamicRequests: DynamicRequestSpec[] = dynamicEntries.flatMap((entry) =>
       Array.from({ length: entry.count }, () => ({ template_id: entry.templateId })),
     );
+
+    if (beforeCreate) {
+      const check = {};
+      checkRef.current = check;
+      setChecking(true);
+      const go = await beforeCreate();
+      if (checkRef.current !== check) return;
+      checkRef.current = null;
+      setChecking(false);
+      if (!go) return;
+    }
 
     try {
       const created = await create.mutateAsync({
@@ -474,11 +502,11 @@ export function CreateReservationModal({
           </button>
           <button
             type="submit"
-            disabled={create.isPending || !hasResources || overCap}
-            aria-busy={create.isPending}
+            disabled={creating || !hasResources || overCap}
+            aria-busy={creating}
             className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
           >
-            {create.isPending ? "Creating..." : "Create"}
+            {creating ? "Creating..." : "Create"}
           </button>
         </div>
       </form>

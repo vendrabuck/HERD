@@ -1,0 +1,3 @@
+- Fixed: Reserve Topology asks before it books when the canvas on screen is not the saved topology, with Save and reserve or Keep editing, so a reservation and its drawing hold the same devices, lines, and routes. Create checks the saved topology once more, and books nothing when it was changed elsewhere meanwhile or cannot be read. The question replaces the message about unsaved routing changes (#2343).
+- Added: On a topology you may not save, Reserve Topology offers to clone it with the canvas on screen when you changed it (#2343).
+- Fixed: A topology save refused because another person's reservation uses the topology says so, instead of "Failed to save topology" (#2343).
