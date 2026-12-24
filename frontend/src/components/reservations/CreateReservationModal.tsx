@@ -43,9 +43,10 @@ function refusedAsBusy(conflict: WindowConflictDetail): DeviceAvailability[] {
     device_id: c.device_id,
     exclusive: true,
     free: false,
-    free_at: c.free_at,
-    free_at_is_lower_bound: c.free_at_is_lower_bound,
-    busy: c.busy,
+    // The row of an entry with no times shows the Busy badge alone.
+    free_at: c.free_at ?? null,
+    free_at_is_lower_bound: c.free_at_is_lower_bound ?? false,
+    busy: c.busy ?? [],
   }));
 }
 

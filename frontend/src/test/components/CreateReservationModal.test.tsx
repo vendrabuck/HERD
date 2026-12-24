@@ -958,6 +958,25 @@ describe("CreateReservationModal availability (issue #1939)", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
+  it("lists a refused device whose entry has no times as busy, with no free time", async () => {
+    server.use(
+      names(),
+      availability({}),
+      http.post("/api/reservations/", () =>
+        HttpResponse.json(
+          { detail: "Time conflict", conflicts: [{ device_id: D2 }] },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderWithProviders(<CreateReservationModal open deviceIds={[D1, D2]} onClose={() => {}} />);
+    fillTimes("2030-03-01T10:00", "2030-03-01T12:00");
+    await screen.findByText("None of the 2 devices is booked in this window.");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const rows = within(await screen.findByRole("alert")).getAllByRole("listitem");
+    expect(rows.map((li) => li.textContent)).toEqual(["switch-betaBusy"]);
+  });
+
   // Issue #2140: a device the names read does not hold is named in words in
   // both busy lists, the window check's and a refused create's, never by its id.
   it("names a busy device the names read lacks Unknown device, never by its id", async () => {

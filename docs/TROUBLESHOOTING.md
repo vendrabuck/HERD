@@ -1048,7 +1048,8 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   is never built for an ended reservation, so these rows stay as they are. A build that
   did not confirm may still have landed (a driver call that timed out); since issue #1501
   the teardown removes what such a row may have left, except on a row another retry pass
-  held while the teardown ran and whose holder then failed or died (WIRE-TEARDOWN-6 in
+  held while the teardown ran and whose holder ended without recording a pending release,
+  such as a process that died (WIRE-TEARDOWN-6 in
   `docs/specs/provisioning-and-wiring.md`). For such a row, check the switch as described
   for `excluded_not_retryable` above.
 

@@ -75,6 +75,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from tests import _route_pin_fold_cases as fold
 from tests import _route_pin_races as races
 from tests._route_pin_index import restore_pre_2007_index
+from tests._wiring_state_row import give_state_row
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -357,6 +358,7 @@ async def test_a_lost_round_holds_the_winners_pin_under_its_row_lock(scratch, lo
     waits: list[bool] = []
     probes: list[asyncio.Task] = []
     real_insert = route_service._insert_live_pin
+    await give_state_row(scratch.sf, scratch.res)
     async with scratch.sf() as s:
         real_execute, real_commit = s.execute, s.commit
 
