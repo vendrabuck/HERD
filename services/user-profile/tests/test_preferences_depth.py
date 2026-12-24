@@ -58,7 +58,10 @@ def test_every_request_object_field_is_guarded_by_the_depth_bound():
         for field in _FIELDS
     } | {
         # Lists of field names by page: typed, so it cannot nest deeper, and not stored.
-        "PreferencesPatchRequest.saved_filter_fields": False
+        "PreferencesPatchRequest.saved_filter_fields": False,
+        # One boolean by name.
+        "NotificationSwitches.channels": False,
+        "NotificationSwitches.events": False,
     }
 
 
