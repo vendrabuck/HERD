@@ -8,18 +8,18 @@ HERD can propose a lab topology from a natural-language prompt by calling the co
 
 ## Prerequisites
 
-- Your admin must have configured an AI provider. For `AI_PROVIDER=anthropic` that means `AI_API_KEY` is set; for `AI_PROVIDER=openai_compat` that means `AI_BASE_URL` points at a running endpoint. The frontend checks `GET /api/ai/status` on load; when the provider is unconfigured that endpoint reports `{"enabled": false}`, the **Use AI** button is shown disabled with the reason on hover (an admin reads which settings turn AI on, anyone else to ask an administrator), and `/api/ai/generate` returns 503.
+- Your admin must have configured an AI provider. For `AI_PROVIDER=anthropic` that means `AI_API_KEY` or `AI_BASE_URL` is set (a base URL alone is enough for a local endpoint that takes no key); for `AI_PROVIDER=openai_compat` that means `AI_BASE_URL` points at a running endpoint. The frontend checks `GET /api/ai/status` on load; when the provider is unconfigured that endpoint reports `{"enabled": false}`, the **Use AI** button is shown disabled with the reason on hover (an admin reads which settings turn AI on, anyone else to ask an administrator), and `/api/ai/generate` returns 503.
 - You need device visibility: the AI can only propose devices your account can see. If no visible template has an available device (for example, your user group has no device group access), `/api/ai/generate` answers 409 "No device templates with available devices that you can see. An administrator can add devices or give you access to a device group." before any provider call.
-- The route checks its own gates first, in this order: the provider is configured (503), your daily token quota (429), and the uploaded files (400). Only then does it read the inventory summary, so a refused request costs inventory nothing. If inventory cannot answer, while reading the summary or the resolver's candidates below, the request fails with 503 "Could not read inventory; no topology was generated. Retry the request." and no proposal is returned.
+- The route checks its own gates first, in this order: the window you asked for (422), the provider is configured (503), your daily token quota (429), and the uploaded files (400). Only then does it read the inventory summary, so a refused request costs inventory nothing. If inventory cannot answer, while reading the summary or the resolver's candidates below, the request fails with 503 "Could not read inventory; no topology was generated. Retry the request." and no proposal is returned.
 
 ## The flow, step by step
 
 1. Open the topology editor.
-2. Click **Use AI** in the toolbar. A dialog opens with a prompt field, an optional file picker, and a start and end time: the window you will book (default now + 1 hour to now + 5 hours).
+2. Click **Use AI** in the toolbar. A dialog opens with a prompt field, a start and end time, and an optional file picker. The times are the window you will book (default now + 1 hour to now + 5 hours).
 3. Write a prompt. Example:
    > Build a high-availability firewall pair with a pair of downstream switches, each switch on its own VLAN.
 4. Optionally attach reference files (see [File uploads](#file-uploads) below).
-5. Submit. The orchestrator calls the LLM with the inventory free for your window, validates the response, and resolves device ids. You'll see a loading state for a few seconds.
+5. Click **Generate**. The orchestrator calls the LLM with the inventory free for your window, validates the response, and resolves device ids. You'll see a loading state for a few seconds.
 6. The canvas renders the proposal as **ghost nodes** (dashed border, reduced opacity, "PROPOSED" badge). A floating **AI Proposal Bar** appears above the canvas showing the proposal's purpose, device count, edge count, and notes. Until you choose **Modify**, Save, a live edit's draft, and the Reserve button leave the ghosts out, with any line you drew to one. A topology or draft saved before HERD worked this way can still hold ghosts nobody accepted: the editor opens it without them and names them in a message. A device your reservation already holds is the exception: in live edit and in the as-built record it opens as an ordinary device, with the lines you drew to it.
 7. Pick an action from the proposal bar:
    - **Accept**: opens the commit dialog for topology and reservation creation. On a successful commit the ghosts are removed and the editor navigates to the new topology; closing the dialog without committing leaves the proposal on the canvas.
@@ -89,7 +89,7 @@ Physical and cloud devices never mix in one topology or reservation, so after re
 }
 ```
 
-The AI dialog shows the message with one line per type listing its templates. A uniform proposal comes back with each device's `topology_type` set to its resolved device's type. The commit still writes `topologyType: "PHYSICAL"` on every canvas node it builds; the reservation create's own check remains the second line of defense.
+The AI dialog shows the message with one line per type listing its templates. A uniform proposal comes back with each device's `topology_type` set to its resolved device's type. The commit still writes `topologyType: "PHYSICAL"` on every canvas node it builds, a label that the editor replaces with the device's real type when it opens the topology; the reservation create's own check remains the second line of defense.
 
 ## File uploads
 
@@ -133,19 +133,19 @@ This is deliberate: the allowlist prevents an LLM from surfacing arbitrary kwarg
 On **Accept**, a modal opens with:
 
 - **Topology name** (at most 100 characters; defaulted to `AI: <purpose> (<timestamp>)`, with a long purpose shortened to fit)
-- **Start time** (default: now + 1 hour)
-- **End time** (default: now + 5 hours)
-- **Purpose** (defaulted to the AI's proposed purpose, editable)
+- **Start time** and **End time**: the window you generated for. When you change either, the dialog says `Devices were chosen for the earlier window; the new window is checked when you commit.`
+- A line that says whether another booking holds any of the devices in that window, and when each is free again. It is advice; the commit does its own check.
+- **Purpose** (defaulted to the AI's proposed purpose, editable; at most 500 characters)
 - **Apply device configs** checkbox (only shown if the proposal contains at least one non-empty `config`)
 
 Click **Commit**. The orchestrator:
 
-1. Checks what the reservation would refuse for the request alone (a start too far in the past or ahead, a window over the longest duration, a device id that is not one), and validates every device's config against the allowlist. Either fails with 422 here; nothing is written.
+1. Checks what the reservation would refuse for the request alone (a start too far in the past or ahead, a window over the longest duration, a device id that is not one, more than 200 devices), and validates every device's config against the allowlist. Either fails with 422 here; nothing is written. It then reads the ports of each device attached to a network element and builds the canvas: a port list that cannot be read fails with 503, and a canvas over the request size limit with 413, also before anything is written.
 2. Creates the topology in the cabling service.
 3. Saves the canvas data.
 4. Checks the saved canvas is actually wireable (see [Commit-time wireability check](#commit-time-wireability-check) below).
 5. Creates a reservation.
-6. If **Apply device configs** is checked, calls the execution service's `POST /execute` per configured device.
+6. If **Apply device configs** is checked, calls the execution service's `POST /execute` per configured device. This happens right after the booking, also when the reservation starts later: the configuration reaches the device at commit time, not at the start of the window.
 
 On success, you're navigated to the new topology's page. The toast summarizes anything that went wrong (e.g., "Topology created, but 2 device configs failed to apply") and then lists the devices by their proposal role with the reason, five at most. A config push that got no answer from execution, or one that could not be read, is counted as "could not be confirmed and may have been applied, so check it", not as failed, and a device the commit's configuration time limit (`AI_COMMIT_CONFIG_DEADLINE_S`, 300 seconds) left unattempted as "not attempted before the time limit".
 
@@ -155,10 +155,18 @@ Before creating the reservation, the orchestrator calls cabling's own `POST /top
 
 ### What "Apply device configs" actually does
 
-- The execute endpoint requires either admin or a device `manage` grant. If you are not an admin and lack a `manage` grant on a device, that device comes back with `status: failed` and an error of `Admin access or device manage grant required` (or `Admin access required` for a non-`configure` action). The topology and reservation are still created; only the config step fails.
+- The execute endpoint requires either admin or a device `manage` grant. If you are not an admin and lack a `manage` grant on a device, that device comes back with `status: failed` and an error of `Admin access or device manage grant required`. The topology and reservation are still created; only the config step fails.
 - The pushes run one device after another. Each waits for execution's answer up to `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, since execution answers only when the configure has ended; a push with no answer by then records `status: unknown`, because execution may still be configuring the device, and only a push that never reached execution records `status: failed` for a transport error. An answer that cannot be read records `status: unknown` too. All pushes together end by `AI_COMMIT_CONFIG_DEADLINE_S`; a device not reached by then records `status: skipped` with an `error` saying it was not attempted.
-- Per-device failures are recorded in the response as `config_results` but are not persisted in the UI after you navigate away. If you need to see them later, check execution-runs in the execution service's `/runs` endpoint.
+- Per-device failures are recorded in the response as `config_results` but are not persisted in the UI after you navigate away. If you need to see them later, list the reservation's runs with `GET /api/execution/runs?reservation_id=<id>` (the reservation's owner, or an admin). A push that was refused before it ran, for example for a missing grant, has no run.
 - L1/L2 fabric wiring and L3 static routes are provisioned by the NATS flow automatically on reservation lifecycle events (L3 routes come from the fork's Layer 3 routing intent when the topology carries it, otherwise from the switch's latest config version; see [DRIVERS.md](DRIVERS.md)); `configure` on Management devices is the only thing the `apply_configs` commit step triggers directly.
+
+## What is sent, stored, and logged
+
+**Sent to the provider**, on every model request of a generation: your prompt, the names of your files and the text extracted from them, and for each device template you can see its name, its vendor and model when they are known, and how many of its devices are available, with the start and end of your window. A re-prompt adds the reason the last proposal was refused, which names templates and roles. Device names, device ids, ports, cables, stored field values, and device configurations are not sent.
+
+**Stored**: HERD does not keep the prompt, the files, or the proposal. What a commit creates is kept like any other topology and reservation: the canvas, with the elements' labels and attributes, the reservation's purpose, and, when you apply configs, an execution run per device with its arguments masked as every run's are. While `AI_DAILY_TOKEN_QUOTA` is above 0, HERD also adds the request's token counts to your total for the UTC day; at 0, the default, it writes no usage rows.
+
+**Logged**: the model name, token counts, and device, line, and file counts, and the reason a proposal was refused. HERD does not write the prompt or the files' text to its log. When the provider answers with an error, the error is logged as the provider worded it.
 
 ## Rollback behavior
 
