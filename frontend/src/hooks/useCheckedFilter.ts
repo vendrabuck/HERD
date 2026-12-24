@@ -3,7 +3,10 @@ import { loadState, type LoadableQuery } from "@/lib/loadState";
 
 /** What a page does with one filter value that is checked against a list it loads. */
 export interface CheckedFilter {
-  /** What to save: the value itself until a loaded list says it is gone, then "". */
+  /**
+   * What the filter object of a save carries and the select shows: the value itself
+   * until a loaded list says it is gone, then "".
+   */
   keep: string;
   /** What to send: the value once a loaded list has it, "" (All) before that and otherwise. */
   applied: string;
@@ -27,8 +30,10 @@ export interface FilterCheck<T> {
 
 /**
  * The ONE rule for a saved filter value that names an entry of a loaded list
- * (issue #2226): it is dropped, from the request and from what is saved, only
- * after a successful read shows the list does not have it. A list that is
+ * (issue #2226): it is dropped, from the request and from the filter object a save
+ * carries, only after a successful read shows the list does not have it. The stored
+ * value stays even then, since a save of another filter does not name this one
+ * (OPS-PREF-15). A list that is
  * loading or failed says nothing about the value, so `keep` holds it while
  * `applied` leaves it out. "" (All) needs no check, so an explicit All and
  * Clear filters erase the value whatever state the list is in.
