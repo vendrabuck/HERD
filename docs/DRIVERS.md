@@ -2,8 +2,8 @@
 
 This document defines the contract between user-authored driver packages and the HERD
 execution service. Drivers are Python packages that the execution service calls at
-specific lifecycle events (reservations, device health checks) to interact with
-infrastructure devices.
+specific events (a reservation's wiring, a configuration apply, a device health poll, a
+manual run) to interact with infrastructure devices.
 
 ## Connection types and their driver contracts
 
@@ -19,8 +19,10 @@ driver.
 | Management | DUT session management | login, logout, configure, backup, status |
 | Hypervisor | Dynamic-resource service recipe (materialize/destroy an instance) | login, logout, create_instance, destroy_instance, status |
 
-The four physical-device contracts (Layer 1/2/3 Switch, Management) are implemented and
-invoked by the execution service at reservation lifecycle events. The fifth, Hypervisor,
+The execution service calls the three switch contracts (Layer 1, 2, and 3 Switch) to
+apply and remove a reservation's wiring. It calls a Management driver for a configuration
+apply, never because a reservation starts or ends. All four also answer health polls and
+manual runs. The fifth, Hypervisor,
 is the service-recipe contract for dynamic resources (ADR 0004, issue #32): it rides a
 dynamic template's `driver_id` instead of a device's, and it is invoked by a dedicated
 create/teardown flow rather than the L1/L2/L3 reservation lifecycle. See the dedicated
@@ -99,7 +101,8 @@ target, and the two can disagree. The archive must contain the following at its 
 ```
 driver.py             # REQUIRED: must contain a class named Driver
 driver_metadata.json  # OPTIONAL: capability declarations (see "Dry-run support" below)
-requirements.txt      # OPTIONAL: pip dependencies installed before execution
+_deps/                # OPTIONAL: vendored third-party packages (see "Dependencies" below)
+requirements.txt      # OPTIONAL: installed only when the operator sets ALLOW_DRIVER_PIP_INSTALL=true
 lib/                  # OPTIONAL: supporting Python modules, imported as lib.<module>
 ```
 
@@ -144,9 +147,10 @@ Because the load no longer imports `driver.py`, top-level code that raises (a mi
 dependency, for example) fails the first sandboxed call rather than the load. For a
 dynamic-resource recipe that call is `login`, so its `provision_requested` event is
 retried like any failed login and dead-lettered at the fifth delivery, not on the first
-as a package that fails the load is (issue #279). The
-service then optionally installs dependencies from `requirements.txt`, and each call
-loads `driver.py` in the sandbox and instantiates the `Driver` class. The
+as a package that fails the load is (issue #279). When `ALLOW_DRIVER_PIP_INSTALL` is
+`true` (it is off by default), the service installs the dependencies `requirements.txt`
+names before the first call. Each call loads `driver.py` in the sandbox and instantiates
+the `Driver` class. The
 package root is put on the child's `sys.path` by the runner after the resource limits are
 applied (a vendored `_deps/` directory, when present, is added as the next entry); `lib/`
 itself is never added as its own path entry, so its contents are importable only as the subpackage
@@ -238,6 +242,14 @@ not a cached read, not a list of what an earlier call did.
 
 The tables below give the order of the calls. Where they show several calls between one
 `login()` and one `logout()`, those are separate actions in separate processes.
+
+When HERD wires a reservation, an action that fails is tried again at once, three
+attempts in all, 0.2 and then 0.4 seconds apart, `login` and `logout` included; a later
+retry of the wiring starts over with `login`. So every method must be safe to repeat
+after an attempt that failed, timed out, or landed without HERD learning of it. When
+`login` fails all three times, none of the calls that were to follow it is made, `logout`
+included. A health poll, a configuration apply, a manual run, and a recipe step make one
+attempt.
 
 ---
 
@@ -416,7 +428,8 @@ What the execution service does with the answer:
   present falsy `success` key, or a raise, fails the run as it does for any method. A
   manual `status` run through `POST /api/execution/execute` reports the run as it is:
   `SUCCESS`, with your `{"reachable": false, ...}` as its output. The internal device
-  check (`POST /device-check`, which runs `login`, `status`, and `logout` on demand)
+  check (`POST /device-check`, which runs `login`, `status`, and `logout` on demand for a
+  caller holding the internal token; no HERD service or page calls it today)
   reads your answer the way the health poll below does and answers `status` `FAILED`
   with the error `device reported unreachable`, while its `status` run stays `SUCCESS`.
 - The health poll. The scheduled health poll (`login`, `status`, `logout`, which sets the
@@ -516,8 +529,9 @@ and not part of any default test run.
 ## Layer 1 Switch driver contract
 
 Layer 1 switches make physical (electrical or optical) connections between two ports
-within their chassis. The execution service calls L1 drivers when reservations are
-created or ended, connecting or disconnecting the switch ports that link DUT devices.
+within their chassis. The execution service calls L1 drivers when a reservation becomes
+active, when its wiring is changed while it is active, and when it ends, connecting or
+disconnecting the switch ports that link DUT devices.
 
 ### Class definition
 
@@ -549,8 +563,10 @@ class Driver:
         were defined in the device template) to authenticate.
 
         Returns:
-            dict with at minimum {"success": bool}. Include "message" for
-            details on failure.
+            dict with at minimum {"success": bool}. On failure, put the
+            device's own complaint in "error": that key alone becomes the
+            error HERD stores on the run, and on the wiring row after
+            "driver login failed: ".
         """
         ...
 
@@ -573,8 +589,9 @@ class Driver:
             port_b: name of the second switch port (e.g. "1/1/2")
 
         Returns:
-            dict with at minimum {"success": bool}. Include "message" for
-            details on failure.
+            dict with at minimum {"success": bool}. On failure, put the
+            device's own complaint in "error": that key alone becomes the
+            error HERD stores on the run and on the wiring row.
         """
         ...
 
@@ -586,16 +603,17 @@ class Driver:
             port_b: name of the second switch port (e.g. "1/1/2")
 
         Returns:
-            dict with at minimum {"success": bool}. Include "message" for
-            details on failure.
+            dict with at minimum {"success": bool}. On failure, put the
+            device's own complaint in "error": that key alone becomes the
+            error HERD stores on the run and on the wiring row.
         """
         ...
 
     def status(self) -> dict:
         """Health check: verify the switch is reachable and operational.
 
-        Called when a device is first added to HERD or on admin-triggered
-        checks. No ports are involved.
+        Called by the scheduled health poll of a device that has a poll
+        interval, and by an admin's manual run. No ports are involved.
 
         Returns:
             dict with at minimum {"reachable": bool}. Include additional
@@ -608,14 +626,21 @@ class Driver:
 
 | Event | Sequence |
 |---|---|
-| Reservation created (DUTs connected through L1 switch) | login(), connect_ports(a, b) for each port pair, logout() |
+| Wiring applied (activation, a saved wiring change of an active reservation, a retry) | login(), disconnect_ports(a, b) for each pair that left the wiring, connect_ports(a, b) for each pair of the wiring that is not connected yet, one whose earlier connect_ports failed included until its attempts reach `WIRING_RETRY_MAX_ATTEMPTS` (10 by default; from then on only a manual retry drives it), logout(); at activation there are only connects |
 | Reservation cancelled, completed, or failed | login(), disconnect_ports(a, b) for each pair whose connect_ports succeeded, and for each pair whose connect_ports failed with a retryable reason (a call that timed out may still have landed, issue #1501), logout(); a switch with neither is not contacted. A disconnect_ports of a pair that is not connected must succeed |
-| Device added to HERD or admin health check | login(), status(), logout() |
+| Scheduled health poll of a device that has a poll interval (its own or its template's) | login(), status(), logout(); a failed login() ends the poll |
 
 When multiple port pairs go through the same L1 switch in a single reservation, the
-execution service groups them: one login() call, every connect_ports or disconnect_ports
-call, then one logout() call. Each is an action of its own, so they share no session (see
-"One process and one instance per action" above).
+execution service groups them: one login() call, every disconnect_ports call, every
+connect_ports call, then one logout() call. Each is an action of its own, so they share
+no session (see "One process and one instance per action" above).
+
+HERD takes a port of a Layer 1 switch to carry one cross-connect, and a successful
+connect_ports to have replaced whatever its two ports were connected to. So a pair gets no
+disconnect_ports call while another reservation holds a connection it has made since on
+one of the pair's ports on that switch: HERD records the pair as released. When that
+later connection has already been released by the time the pair's own release is due,
+the disconnect_ports call is made.
 
 ### Port identity
 
@@ -634,9 +659,10 @@ variables in the driver code.
 
 ### Device field data
 
-Every field defined in the device's template sections is included with the `HERD_`
-prefix. For example, if the device template defines fields `ip_address`, `username`,
-and `password`, the context will contain:
+Every value stored on the device is included, its field's key prefixed with `HERD_`. A
+field left without a value on the device may have no key at all, so read an optional one
+with `context.get`. For example, if the device template defines fields `ip_address`,
+`username`, and `password`, the context will contain:
 
 ```python
 {
@@ -652,22 +678,27 @@ fields, numbers for number fields, booleans for boolean fields.
 
 ### Execution metadata
 
-These keys are always present regardless of the device template:
+These keys are always present in the context of a call on a device, regardless of its
+template (a recipe's create and destroy calls get the keys listed under "Hypervisor
+driver contract" instead):
 
 | Key | Type | Description |
 |---|---|---|
 | HERD_device_id | str (UUID) | The infrastructure device being driven |
 | HERD_device_name | str | Name of the infrastructure device |
-| HERD_connection_type | str | "Layer 1 Switch", "Layer 2 Switch", "Layer 3 Switch", or "Management" |
+| HERD_connection_type | str | "Layer 1 Switch", "Layer 2 Switch", "Layer 3 Switch", or "Management"; "Hypervisor" for a call on an instance a recipe created |
 | HERD_reservation_id | str (UUID) or None | The reservation that triggered execution; None for status checks |
-| HERD_user_id | str (UUID) | The user who initiated the action |
+| HERD_user_id | str (UUID) | The user who started a manual run or a configuration apply; the all-zero UUID for wiring and for the scheduled health poll, which no user starts |
 
 These keys are written after the template fields. The child's environment carries
 every context key upper-cased, except an entry whose key matches, in any case, the key of
 a password-typed field or of a secret (so `HERD_password`, `HERD_Password`, and
-`HERD_PASSWORD` are all kept out when any of them is a password field's), beside the
-sandbox's own `HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the
-context's. The password exclusion matches a field's entry in any case and never removes
+`HERD_PASSWORD` are all kept out when any of them is a password field's), an entry whose
+key a device template does not define as a field, and, when the stored template does not
+name its fields, every field entry (see "Credentials in returned field_data" below). The
+context itself holds every one of these values, so read a field from the context, never
+from the environment. The environment also carries the sandbox's own
+`HERD_TRANSCRIPT_PATH` and `HERD_SANDBOX_RLIMITS`, which it sets after the context's. The password exclusion matches a field's entry in any case and never removes
 a value the context builder wrote: the builder reports the keys it wrote on that call,
 and those entries are always carried, after every other entry, so a variable they share
 with a field holds the builder's value. A run's stored input masks the same entries.
@@ -752,7 +783,11 @@ driver in cleartext so the driver can authenticate with the device. These values
   unlinked in a `finally` block after the subprocess returns (so the file exists for the
   full duration of the driver run, not just until the driver's first read)
 - Redacted as `***REDACTED***` in all execution logs and stored execution run records
-- Never exposed in API responses beyond the execution service
+- Not in any run an API answers, unless the driver itself returns one, puts one in an
+  `error`, or passes one to `record_command`: do not. The device itself is another
+  matter: inventory answers an admin the stored value and masks it for every other
+  account, which gets none of the device's field values when the template does not name
+  its fields
 
 A method's keyword arguments (for `configure`, the configuration itself) reach the child
 the same way, through a second temporary file whose path is the only thing on the
@@ -765,8 +800,10 @@ configuration back from the config version it came from.
 
 Driver code runs in a separate subprocess with these limits enforced:
 
-- Timeout: 30 seconds for connect/disconnect, 10 seconds for status (configurable via
-  `EXECUTION_TIMEOUT_SECONDS` and `STATUS_CHECK_TIMEOUT_SECONDS`).
+- Timeout for each call: 10 seconds for `status` (`STATUS_CHECK_TIMEOUT_SECONDS`), 300
+  seconds for a recipe's create and destroy steps, their `login` and `logout` included
+  (`RECIPE_TIMEOUT_SECONDS`), and 30 seconds for every other method, `login` and `logout`
+  included (`EXECUTION_TIMEOUT_SECONDS`).
 - POSIX resource limits applied to the child via `setrlimit`, each individually
   configurable, with 0 meaning that limit is left unlimited:
   - Address space (`RLIMIT_AS`): 256 MB default (`DRIVER_RLIMIT_AS_BYTES`). This bounds
@@ -837,7 +874,8 @@ What the sandbox does NOT provide: there is no Linux namespace, seccomp, filesys
 network isolation, and the child runs as the same user as the execution service. A driver
 can therefore open network connections and read files the service user can read. Driver
 upload is restricted to admins for this reason; treat driver packages as trusted code.
-The resource limits are POSIX-only and are not applied on platforms without `os.fork`.
+The resource limits need Python's `resource` module, so they are not applied on Windows;
+a limit the operating system refuses to set is skipped, and the driver runs without it.
 
 ### Dependencies
 
@@ -925,7 +963,7 @@ class Driver:
             with self._session():
                 return {"success": True}
         except Exception as e:
-            return {"success": False, "message": str(e)}
+            return {"success": False, "error": str(e)}
 
     def logout(self) -> dict:
         return {"success": True}  # each call closed the session it opened
@@ -941,15 +979,17 @@ class Driver:
             with self._session() as sock:
                 return {"reachable": True, "info": self._ask(sock, "show system")}
         except Exception as e:
-            return {"reachable": False, "message": str(e)}
+            return {"reachable": False, "error": str(e)}
 
     def _change(self, command: str) -> dict:
         try:
             with self._session() as sock:
                 response = self._ask(sock, command)
-            return {"success": "OK" in response, "message": response}
         except Exception as e:
-            return {"success": False, "message": str(e)}
+            return {"success": False, "error": str(e)}
+        if "OK" not in response:
+            return {"success": False, "error": response}
+        return {"success": True}
 
     @contextlib.contextmanager
     def _session(self):
@@ -972,8 +1012,9 @@ class Driver:
 ## Layer 2 Switch driver contract
 
 Layer 2 switches manage VLAN membership on access ports connected to DUT devices. The
-execution service calls L2 drivers when reservations are created or ended, provisioning
-or deprovisioning VLANs that isolate reserved devices at Layer 2.
+execution service calls L2 drivers when a reservation becomes active, when its wiring is
+changed while it is active, and when it ends, provisioning or deprovisioning VLANs that
+isolate reserved devices at Layer 2.
 
 ### Class definition
 
@@ -1046,7 +1087,8 @@ class Driver:
         Args:
             port: switch port name (e.g. "eth1")
             vlan_id: VLAN ID to assign
-            tag: "tagged" or "untagged"
+            tag: "tagged" or "untagged". HERD's wiring always passes "tagged";
+                "untagged" reaches a driver only from a manual run that names it.
 
         Returns:
             dict with at minimum {"success": bool}.
@@ -1061,9 +1103,10 @@ class Driver:
         VLAN.
 
         MUST act only on the VLAN it names: the port's membership in any other
-        VLAN, and the port's own settings, stay exactly as they were. MUST succeed, changing nothing, when the port
-        is not in that VLAN: in another one, in none, or already removed. See "A
-        removal touches only the VLAN it names" below (issue #2202).
+        VLAN, and the port's own settings, stay exactly as they were. MUST
+        succeed, changing nothing, when the port is not in that VLAN: in another
+        one, in none, or already removed. See "A removal touches only the VLAN
+        it names" below (issue #2202).
 
         Args:
             port: switch port name
@@ -1115,7 +1158,7 @@ VLAN definition lifecycle is coupled to the per-fabric allocation (issue #442, d
 | VLAN definition (a fabric allocation's first built membership, or a scope growth) | login(), create_vlan(vlan_id), logout(), once per switch in the definition scope, before the first add_to_vlan on that switch |
 | Membership reconcile (activation, fork save, heal, retry) | login(), remove_from_vlan(port, vlan_id) for each departed port, add_to_vlan(port, vlan_id, tag) for each joined port, logout() |
 | Reservation ended (cancelled, completed, failed) | membership removes as above, driven strictly from the stored ledger, for each ACTIVE membership and for each join that failed with a retryable reason (a call that timed out may still have landed, issue #1501; a remove_from_vlan of a port that is not a member must succeed); then login(), delete_vlan(vlan_id), logout() per switch the VLAN was defined on whose create_vlan answered `created: true` (never on a switch where it answered anything else, issue #1769; skipped when the number was re-allocated in the switch's current cabling component; skipped, with the definition left in place and a `vlan_delete_unjudged` log line, when cabling cannot answer that question; and stopped for that allocation, with the definition left in place on the switches not reached and a `vlan_delete_upstream_failed` log line, when the switch or template read fails because inventory answered anything but the record or a 404 (a 5xx, a 401 or 403 during an `INTERNAL_API_TOKEN` rotation, a malformed body) or could not be reached) |
-| Device added to HERD or admin health check | login(), status(), logout() |
+| Scheduled health poll of a device that has a poll interval (its own or its template's) | login(), status(), logout(); a failed login() ends the poll |
 
 The definition scope is transit-inclusive: it covers every L2 switch the reservation's
 recorded wiring touches, including switches crossed only by inter-switch trunk hops,
@@ -1344,8 +1387,9 @@ See `docs/NOS_LAB.md` for the live lab this driver is verified against, includin
 ## Layer 3 Switch driver contract
 
 Layer 3 switches provide routed forwarding between reserved segments. The execution
-service calls L3 drivers when reservations are created or ended, installing or removing
-the static routes the switch's stored configuration declares.
+service calls L3 drivers when a reservation becomes active, when its wiring or routing
+intent is changed while it is active, and when it ends, installing or removing the static
+routes that "Route derivation" below settles.
 
 ### Class definition
 
@@ -1439,10 +1483,10 @@ class Driver:
 
 | Event | Sequence |
 |---|---|
-| Reservation created (DUTs connected through L3 switch) | login(), configure_route(destination, next_hop, interface[, virtual_router]) for each route, logout() |
+| Routes applied (activation, a saved change of an active reservation, a retry) | login(), remove_route(destination, next_hop, interface[, virtual_router]) for each route that left the set or that a failed attempt may have left behind, configure_route(destination, next_hop, interface[, virtual_router]) for each route to install, logout(); at most 1,000 distinct routes a switch, past which the switch is recorded FAILED `l3_too_many_routes` and nothing is called |
 | Reservation cancelled or completed | login(), remove_route(destination, next_hop, interface[, virtual_router]) for each route, logout() |
 | Reservation failed | same as cancelled: remove_route for each pinned route; a switch with no pinned assignment is skipped |
-| Device added to HERD or admin health check | login(), status(), logout() |
+| Scheduled health poll of a device that has a poll interval (its own or its template's) | login(), status(), logout(); a failed login() ends the poll |
 
 When multiple reserved devices connect through the same L3 switch, the execution service
 groups them: one login() call, every per-route call for that switch, then one logout()
@@ -1518,7 +1562,7 @@ apply entry points (`POST /devices/{id}/config-versions/{vid}/apply` and
 `.../schedule`) now refuse to invoke it against a Layer 3 Switch device at all: a
 config APPLY is only ever attempted against a driver whose connection type's contract
 includes `configure`, which today is Management alone (see "Apply versus config
-versions: which contract runs `configure`" below). Implementing `configure` on an L3
+versions: which contract runs `configure`" above). Implementing `configure` on an L3
 driver, as `mock_l3` still does for test coverage, no longer makes it reachable
 through either apply route; the gate is judged by connection type, not by inspecting
 what the driver class happens to define.
@@ -1644,7 +1688,12 @@ class Driver:
 
 A device that rejects `configure` (or a `backup` read) is a failure, not a
 success: see "A driver must report a device rejection as a failure" above.
-`drivers/frr_mgmt/driver.py` is the worked example (issue #771). `status` reports a
+`drivers/frr_mgmt/driver.py` is the worked example (issue #771).
+
+A configuration apply (immediate, scheduled, or part of an AI commit) is one action:
+`configure(**config)` alone, with no `login` before it and no `logout` after it, so
+`configure` opens and closes its own session. `backup` is called only by a manual run
+that names it. A health poll runs `login`, `status`, and `logout`. `status` reports a
 top-level `reachable` like every other connection type's (see "The `status` contract"
 above); `drivers/frr_mgmt` answers `{"reachable": bool, ...}` in every branch.
 
@@ -1964,6 +2013,12 @@ assembled differently from the other four contracts
 | `HERD_user_id` | the booking user |
 | `HERD_secret_<key>` | one entry per key in the hypervisor's resolved secret value (fetched from the secrets service at `GET /internal/secrets/{id}/value`). Password-typed: these keys travel only in the sandbox's context temp file, never the child process environment, the same exclusion mechanism used for template password fields. |
 
+These keys are for the calls that create and destroy an instance. A call on the device a
+recipe created is a call like any other device's: a scheduled health poll, which such a
+device gets when its dynamic template sets a poll interval, runs the recipe's `login`,
+`status`, and `logout` with the keys of "Execution metadata" above and the instance's own
+`field_data`, and with no `HERD_hypervisor_*`, `HERD_request_id`, or `HERD_secret_*` key.
+
 Every key after the first row is written after the template fields. Inventory refuses a
 dynamic template that adds a field named like one of them, and what a recipe receives for a
 field stored with one before that rule is stated under "Execution metadata" above.
@@ -2150,7 +2205,7 @@ End-to-end: write a trivial `Management` driver, package it, upload it, wire it 
 my-driver/
   driver.py          # required, contains class Driver
   README.md          # optional
-  requirements.txt   # optional; not installed by HERD, purely informational
+  requirements.txt   # optional; ignored unless the operator sets ALLOW_DRIVER_PIP_INSTALL=true
 ```
 
 Only `driver.py` at the package root is required; the Driver class must be defined there, as a plain top-level `class Driver` statement.
@@ -2161,9 +2216,10 @@ Only `driver.py` at the package root is required; the Driver class must be defin
 # driver.py
 class Driver:
     def __init__(self, context: dict):
-        self.ip = context.get("ip")
-        self.login_name = context.get("login")
-        self.password = context.get("password")
+        # Each template field arrives as HERD_<key>.
+        self.ip = context.get("HERD_ip")
+        self.login_name = context.get("HERD_login")
+        self.password = context.get("HERD_password")
 
     def login(self) -> dict:
         # Connect and authenticate, to prove the device answers. The next call runs in a
@@ -2174,8 +2230,10 @@ class Driver:
         return {"success": True, "output": {"session": "closed"}}
 
     def configure(self, **kwargs) -> dict:
-        # kwargs come from method_kwargs; expect keys from the AI allowlist
-        # (vlan, ip, hostname, description) for AI-driven calls.
+        # kwargs are the device configuration. A driver with no config_schema() of
+        # its own gets only the keys HERD's registry allows a Management device
+        # (vlan, ip, hostname, description); HERD refuses any other key before
+        # this method runs.
         return {"success": True, "output": {"applied": kwargs}}
 
     def backup(self) -> dict:
@@ -2200,11 +2258,11 @@ zip -r my-driver.zip .
 tar czf my-driver.tar.gz .
 ```
 
-Size cap: 10 MB.
+Size cap: 10 MB by default (`DRIVER_MAX_SIZE_BYTES`).
 
 ### 4. Upload
 
-In the admin UI: **Administration > Drivers > Upload**. Fill in name (unique), description, connection type (`Management` for this example), and the archive file.
+In the admin UI: **Administration > Drivers > Upload Driver**. Fill in name (unique), description, connection type (`Management` for this example), and the archive file.
 
 Or via API:
 
@@ -2219,11 +2277,11 @@ curl -sS -X POST "https://<host>/api/inventory/drivers" \
 
 ### 5. Create a template pointing at the driver
 
-**Inventory > Templates > New template**, pick `device` type, select your new driver from the dropdown, add any field sections (`ip`, `login`, `password`, etc.), save.
+**Templates > Create Template**, keep the type **Device**, fill in the vendor and model, which a device template needs, select your new driver from the **Driver** dropdown, add the field sections (`ip`, `login`, and `password` for the example above), save.
 
 ### 6. Create a device
 
-**Inventory > Add device**, pick the template, fill in field data, save.
+**Administration > Add Device**, click **Add Device** to open the form, pick the template, fill in the field data, save.
 
 ### 7. Test-run a method
 
@@ -2238,6 +2296,8 @@ curl -sS -X POST "https://<host>/api/execution/execute" \
     "reservation_id": null
   }'
 ```
+
+Only an admin or superadmin may run an action this way; the one exception is `configure`, which a user with a `manage` grant on the device may run too. `user_id` is a required field that this route ignores: the run is recorded under the account the token belongs to.
 
 You should get back a run record with `status: SUCCESS` and your `{"success": true, "reachable": true}` output. Find it later via `GET /api/execution/runs/<run-id>`.
 
@@ -2265,6 +2325,6 @@ After a replace, the execution service sees the new SHA256 on the next call, dow
 - **`FAILED` with `error` reading `driver load failed: <ExceptionClassName>`**: loading the driver package itself failed (bad archive, an archive past the extraction ceilings (`PackageLimitError`), a `driver.py` that does not parse, a missing `Driver` class or required method), not a method call. An import error inside the package is not a load failure: the load only parses `driver.py`, so it surfaces as `driver raised <ExceptionClassName>` on the first call. The class name is the wrapped cause's class when the load error chains one via `__cause__`, else the load error's own class. Same sanitizing rule as above: the full text is in the execution service log, keyed by the run id, never on the row or in an API response.
 - **`FAILED` with `error` reading `driver load failed: DriverDigestMismatchError`**: the downloaded package did not hash to the SHA256 the device's template names, so nothing was extracted, cached, or run. The usual cause is a driver file replaced between execution's read of the device and its download; the next call reads the new SHA256 and loads. If it persists, the stored archive and the driver's recorded SHA256 disagree (storage edited by hand, a restored backup): replace the file again through `PUT /api/inventory/drivers/{id}/file` (see step 8 of the Packaging quickstart). The execution service log line names both digests. `driver load failed: DriverDigestInvalidError` means the record execution read carried no SHA256, or a value that is not 64 lowercase hexadecimal characters; the load is refused before anything is downloaded.
 - **`FAILED` with `error` reading `execution failed: <ExceptionClassName>`**: something outside the driver failed while the run was in progress (for example a database error while recording the driver cache), so the run was closed as `FAILED` rather than left `PENDING` or `RUNNING`. The full text is in the execution service log line `Run <id> interrupted by <ExceptionClassName>`; retrying the run is safe.
-- **`FAILED` with `error` reading `driver process exited with status N`**: the driver's child process failed without reporting a structured exception (for example it called `sys.exit`, or died before the runner's handler ran). The child's raw output is never stored either; it is in the same execution service log line, keyed by the run id.
-- **Debugging locally**: run `python -c "from driver import Driver; d = Driver({...}); print(d.status())"` from the package dir. The execution service uses the same import path; if it works locally it will work in the sandbox.
+- **`FAILED` with `error` reading `driver process exited with status N`**: the driver's child process failed without reporting a structured exception (for example it called `sys.exit(1)`, or died before the runner's handler ran). A child ended by a signal reads `driver killed by signal N (likely a resource limit)` instead, and one that ended itself with status 0 before it answered reads `driver process exited 0 without an answer`. The child's raw output is never stored either; it is in the same execution service log line, keyed by the run id.
+- **Debugging locally**: run `python -c "from driver import Driver; d = Driver({...}); print(d.status())"` from the package dir, with `HERD_`-prefixed keys in the dict. Two things differ in the sandbox: `driver_transcript` is importable only there, so guard its import with a fallback `record_command` as the checked-in drivers do, and the resource limits, the timeout, and the container's network apply only there.
 

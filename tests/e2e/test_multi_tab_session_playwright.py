@@ -23,16 +23,27 @@ The effect is read back from the backend: the refresh token both tabs started
 with is refused by auth afterwards (the rotation really happened), and each
 tab's stored access token answers `GET /api/auth/me`. Nothing is mutated
 beyond the admin's refresh-token rows, which auth owns and expires.
+
+The second test (IAM-UI-2) holds one request of a tab, changes the signed-in
+account, and checks that the page shows and stores the signed-in account's own
+values. The held request is answered by the test and never reaches the backend.
 """
 
+import json
 import re
+import uuid
 
 import httpx
+import pytest
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_api, pw_login
 
 WAIT_MS = 15000
+
+# The seeded non-admin account (`make seed`).
+USER1 = {"email": "user1@herd.dev", "password": "user1user1xx"}
+PROFILE_ROUTE = "**/api/auth/me/profile"
 
 _PASS_THROUGH = ("/api/auth/refresh", "/api/auth/login", "/api/auth/logout")
 
@@ -135,6 +146,73 @@ def test_refresh_in_one_tab_keeps_the_other_tab_signed_in(pw_contexts):
     # refresh tokens, which are random, prove the two rotations.
 
     # Log the test's session out: revoke the live refresh token.
+    _, live_refresh = _stored_tokens(page_a)
+    with httpx.Client(verify=False, timeout=30.0) as client:
+        client.post(f"{HOST_BASE_URL}/api/auth/logout", json={"refresh_token": live_refresh})
+
+
+@pytest.mark.parametrize("status", [200, 401], ids=["saved", "refused with 401"])
+def test_a_save_belongs_to_the_account_it_was_sent_for(pw_contexts, status):
+    context = pw_contexts.new(ignore_https_errors=True)
+    page_a = context.new_page()
+    pw_login(page_a)
+    admin = pw_api(page_a, "GET", "/auth/me").json()
+
+    # Tab A sends a profile save as the admin; the test holds its answer.
+    held = []
+    page_a.route(PROFILE_ROUTE, held.append)
+    page_a.goto(f"{HOST_BASE_URL}/settings")
+    name_a = page_a.get_by_label("Name", exact=True)
+    expect(name_a).to_have_value(admin["full_name"], timeout=WAIT_MS)
+    new_name = f"E2E held {uuid.uuid4().hex[:8]}"
+    name_a.fill(new_name)
+    page_a.get_by_role("button", name="Save profile", exact=True).click()
+    for _ in range(WAIT_MS // 100):
+        if held:
+            break
+        page_a.wait_for_timeout(100)
+    assert len(held) == 1, "the profile save was not sent"
+
+    # Tab B signs the browser out and in again as another account; tab A follows.
+    page_b = context.new_page()
+    page_b.goto(f"{HOST_BASE_URL}/topology")
+    page_b.get_by_role("button", name="Logout", exact=True).click()
+    expect(page_a).to_have_url(re.compile(r"/login"), timeout=WAIT_MS)
+    page_b.locator("#login-email").fill(USER1["email"])
+    page_b.locator("#login-password").fill(USER1["password"])
+    with page_b.expect_response(
+        lambda r: r.request.method == "POST" and r.url.endswith("/api/auth/login")
+    ) as login:
+        page_b.get_by_role("button", name="Sign in", exact=True).click()
+    if login.value.status == 401:
+        pytest.skip("seeded user1 cannot log in: run `make seed`")
+    assert login.value.status == 200, login.value.status
+    expect(page_a).to_have_url(re.compile(r"/topology"), timeout=WAIT_MS)
+    user = pw_api(page_a, "GET", "/auth/me").json()
+    assert user["id"] != admin["id"]
+    header_a = page_a.locator("header")
+    expect(header_a.get_by_text(user["full_name"], exact=True)).to_be_visible(timeout=WAIT_MS)
+
+    # Now the held save is answered.
+    body = {**admin, "full_name": new_name} if status == 200 else {"detail": "expired"}
+    with page_a.expect_response(
+        lambda r: r.url.split("?", 1)[0].endswith("/api/auth/me/profile"), timeout=WAIT_MS
+    ):
+        held[0].fulfill(status=status, content_type="application/json", body=json.dumps(body))
+
+    # The page reads and shows the signed-in account, and sent nothing more for the save.
+    header_a.get_by_role("link", name="Settings", exact=True).click()
+    expect(page_a.get_by_label("Name", exact=True)).to_have_value(
+        user["full_name"], timeout=WAIT_MS
+    )
+    expect(header_a.get_by_text(user["full_name"], exact=True)).to_be_visible()
+    expect(page_a.get_by_text(new_name)).to_have_count(0)
+    expect(page_a.get_by_text("Profile saved", exact=True)).to_have_count(0)
+    expect(page_a.get_by_text("Failed to save profile", exact=True)).to_have_count(0)
+    assert len(held) == 1, "the save was sent again"
+    assert pw_api(page_a, "GET", "/auth/me").json()["full_name"] == user["full_name"]
+
+    # Sign the test's session out.
     _, live_refresh = _stored_tokens(page_a)
     with httpx.Client(verify=False, timeout=30.0) as client:
         client.post(f"{HOST_BASE_URL}/api/auth/logout", json={"refresh_token": live_refresh})

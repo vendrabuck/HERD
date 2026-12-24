@@ -9,7 +9,7 @@ with the steps that were called, in order.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -112,27 +112,28 @@ def answer(status: int, body: Any) -> httpx.Response:
 
 
 async def commit(
-    answers: Mapping[str, tuple[int, Any] | Exception] | None = None,
+    answers: Mapping[str, tuple[int, Any] | Exception | Callable[[], tuple[int, Any]]]
+    | None = None,
     body: dict[str, Any] | None = None,
 ) -> tuple[httpx.Response, list[str]]:
     """(the commit's answer, the steps called in order). A call to no step fails. A step
-    given an exception raises it in place of an answer."""
+    given an exception raises it in place of an answer, and one given a function answers
+    what the function returns, or raises, when the step is called."""
     called: list[str] = []
 
-    def _faked(step: str, response: httpx.Response | Exception):
+    def _faked(step: str, given: Any):
         def _answer(_request: httpx.Request) -> httpx.Response:
             called.append(step)
-            if isinstance(response, Exception):
-                raise response
-            return response
+            if isinstance(given, Exception):
+                raise given
+            return answer(*(given() if callable(given) else given))
 
         return _answer
 
     with respx.mock(assert_all_called=False) as mock:
         for step, (method, url, status, good) in STEPS.items():
             given = (answers or {}).get(step, (status, good))
-            response = given if isinstance(given, Exception) else answer(*given)
-            mock.request(method, url).mock(side_effect=_faked(step, response))
+            mock.request(method, url).mock(side_effect=_faked(step, given))
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/commit", json=body or commit_body(), headers=headers())
     return resp, called

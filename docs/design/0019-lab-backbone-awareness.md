@@ -1,6 +1,7 @@
 # Decision: Lab Backbone Awareness
 
-Status: Accepted 2026-12-15. The owner decided D1 to D6 that day: all as recommended except D5,
+Status: Accepted 2026-12-15; phase 1 is built (released in 0.9.0), phases 2 to 6 are not.
+The owner decided D1 to D6 that day: all as recommended except D5,
 where the choice is to warn only. No code in this document.
 
 Built so far: the cabling half of phase 1. `sharing` on connections with its chain and its
