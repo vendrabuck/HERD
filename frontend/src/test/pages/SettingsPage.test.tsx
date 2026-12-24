@@ -20,6 +20,7 @@ vi.mock("@/lib/toastUntilDismissed", () => ({
   toastErrorUntilDismissed: (text: string) => toastKept(text),
 }));
 
+import { fakeJwt } from "../fixtures/jwt";
 import { server } from "../mocks/server";
 import { PREFERENCES_TIMEOUT_MS } from "@/api/userProfile";
 import { SettingsPage } from "@/pages/SettingsPage";
@@ -672,7 +673,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
   });
 
   it("gives up a save that waits on a token refresh at the same bound", async () => {
-    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    useAuthStore.getState().setTokens(fakeJwt("ada", 1), "refresh-1");
     let refreshes = 0;
     let answerRefresh!: () => void;
     const refreshed = new Promise<void>((resolve) => (answerRefresh = resolve));
@@ -680,7 +681,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
       http.post("/api/auth/refresh", async () => {
         refreshes += 1;
         await refreshed;
-        return HttpResponse.json({ access_token: "access-2", refresh_token: "refresh-2" });
+        return HttpResponse.json({ access_token: fakeJwt("ada", 2), refresh_token: "refresh-2" });
       }),
     );
     let expire!: () => void;
@@ -707,7 +708,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
       expect(screen.getByLabelText("Email")).toBeChecked();
       // A token that comes after the save was given up does not send it again.
       answerRefresh();
-      await vi.waitFor(() => expect(useAuthStore.getState().accessToken).toBe("access-2"));
+      await vi.waitFor(() => expect(useAuthStore.getState().accessToken).toBe(fakeJwt("ada", 2)));
       await act(() => vi.advanceTimersByTimeAsync(100));
     } finally {
       vi.useRealTimers();
