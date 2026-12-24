@@ -192,6 +192,19 @@ describe("topology mutation error toasts (#135)", () => {
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
+  it("useUpdateTopology toasts the edit lock's sentence, which stands beside its reservations (issue #2343)", async () => {
+    server.use(
+      http.put("/api/cabling/topologies/t1", () =>
+        HttpResponse.json({ detail: { message: "in use by another user", reservations: [] } }, { status: 409 }),
+      ),
+    );
+    const { result } = renderHook(() => useUpdateTopology(), { wrapper });
+    await act(async () => {
+      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+    });
+    expect(toastError.mock.calls).toEqual([["in use by another user"]]);
+  });
+
   it("useUpdateTopology falls back to a generic save error message", async () => {
     server.use(
       http.put("/api/cabling/topologies/t1", () => HttpResponse.json({}, { status: 500 })),

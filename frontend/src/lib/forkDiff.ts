@@ -121,7 +121,9 @@ function diffRoutingChangedNodes(
  * removed), never throwing. Items of an AI proposal nobody accepted, which a canvas
  * stored before issue #2228 can hold, are on neither side: the editor neither loads
  * nor saves them. A marked device in `heldDeviceIds`, the reservation's device set, is
- * ordinary, as the load opens it.
+ * ordinary, as the load opens it. It does not compare a node's position, a label, a
+ * line's layer, or how many times one route is listed; the editor's unsaved-changes
+ * guard (issue #1342) uses `canvasHasUnsavedEdits` below, which does.
  */
 export function diffForkCanvases(
   before: CanvasData | null | undefined,
@@ -142,28 +144,6 @@ export function diffForkCanvases(
   const routingChangedNodes = diffRoutingChangedNodes(beforeNodes, afterNodes);
 
   return { addedNodes, removedNodes, addedEdges, removedEdges, routingChangedNodes };
-}
-
-/**
- * Whether `after` differs from `before` by the diff above: a node added or
- * removed by id, a line added or removed by identity, or a device's route set
- * changed (read by the node's shape, whatever its `type`). The test behind the topology editor's unsaved-routing warning on
- * Reserve. It does not compare a node's position, a label, a line's layer, or
- * how many times one route is listed; the editor's unsaved-changes guard
- * (issue #1342) uses `canvasHasUnsavedEdits` below, which does.
- */
-export function canvasHasChanges(
-  before: CanvasData | null | undefined,
-  after: CanvasData | null | undefined,
-): boolean {
-  const diff = diffForkCanvases(before, after);
-  return (
-    diff.addedNodes.length > 0 ||
-    diff.removedNodes.length > 0 ||
-    diff.addedEdges.length > 0 ||
-    diff.removedEdges.length > 0 ||
-    diff.routingChangedNodes.length > 0
-  );
 }
 
 // The smallest position difference the guard counts, in flow units. A user's

@@ -11,7 +11,16 @@ import type { NetworkElementNode as NetworkElementNodeType } from "@/types/topol
 // kinds must not be confusable, since one persists (this) and one does not
 // (the placeholder). Gray is also the herd-design neutral, reserving color
 // (blue/purple) for what it already means elsewhere on the canvas.
-export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElementNodeType>) {
+export function NetworkElementNode({
+  id,
+  data,
+  selected,
+  isConnectable,
+}: NodeProps<NetworkElementNodeType>) {
+  // False while the page's canvas takes no edit (its `nodesConnectable`). Live edit ends an
+  // open rename before a Commit, a version's preview, or a diff begins (TOPO-UIFORK-18); one
+  // open all the same must not write into the canvas on screen then.
+  const isHeld = isConnectable === false;
   // Issue #1784: the stored `data` and `data.element` can be null or absent
   // (canvasRecord): one that is not an object draws as an element of unknown
   // type, and a label that is not text draws as UNNAMED_ELEMENT_LABEL (a
@@ -51,6 +60,8 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
 
   const commit = () => {
     if (editEndedRef.current) return;
+    // Kept open with its text, to be stored once the canvas takes edits again.
+    if (isHeld) return;
     editEndedRef.current = true;
     const trimmed = draft.trim();
     // An empty draft keeps the stored label, whatever it is, and so does a
@@ -96,6 +107,7 @@ export function NetworkElementNode({ id, data, selected }: NodeProps<NetworkElem
             ref={inputRef}
             type="text"
             value={draft}
+            readOnly={isHeld}
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commit}
             onKeyDown={(e) => {

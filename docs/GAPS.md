@@ -115,8 +115,7 @@ suites (`TopologyEditorPage.HistoryAndSave`, `TopologyEditorPage.ElementAttachAn
 to call out as missing: device drop, element attach, AI-proposal edge mapping,
 version-history preview/restore, save-as-template, and pathfind-status reconcile.
 ADR 0014 phase 2 (issue #34) added a fourth, `TopologyEditorPage.L3Routing`,
-covering the Routing panel's editor-level wiring (badge, validation toasts, the
-unsaved-routing-changes warning). `TopologyEditorPage.tsx` itself was at 98.2% lines at the v0.9.2 gate.
+covering the Routing panel's editor-level wiring (badge, validation toasts). `TopologyEditorPage.tsx` itself was at 98.2% lines at the v0.9.2 gate.
 
 Measured frontend coverage at the v0.9.2 release gate is 97.66% lines (96.37% statements, 93.77% branches, 95.45% functions; 9,942 tests, 297 test files).
 Measured backend line coverage at the same gate is 96.9% over the 13 backend suites, with every service at 91.6% or higher; the coverage target is 85% or more per backend service, and `make coverage` prints the current per-service report.
@@ -168,8 +167,9 @@ the whole suite (docs/specs/TESTING.md). Remaining UI gaps:
 
 - [MEDIUM] AI Generate: the commit itself. `tests/e2e/test_ai_generate_window_playwright.py`
   submits a prompt on the AI mock stack, accepts the proposal, and reads the commit dialog,
-  then cancels it. No browser test presses the dialog's commit button and reads back the
-  topology and the reservation it creates.
+  then cancels it. `tests/e2e/test_ai_commit_outcome_playwright.py` presses the dialog's
+  commit button and reads back the topology and the reservation, but drops the answer. No
+  browser test sees the page after a commit that is answered.
 - [LOW] Device-config apply UI flow, remainder. `tests/e2e/test_device_config_apply_playwright.py`
   (issue #1100) drives Apply now, Schedule (watched in the Scheduled applies panel
   until the scheduler fires it), Cancel from the panel, and the dry-run review's

@@ -105,7 +105,8 @@ one time.
    `198.51.100.0/24` address), **Next hop** (an address on the FRR node's own
    `eth0` subnet), and **Interface** (`eth0`), then click **Add route**. Leave
    **Virtual router** blank for a default-table route.
-6. **Reserve it.** Click **Reserve Topology (2 devices)**. In the **Create
+6. **Reserve it.** Click **Reserve Topology (2 devices)**. If the canvas is not saved
+   yet, it asks **Save before you reserve?**; click **Save and reserve**. In the **Create
    Reservation** dialog, set **Start time** and **End time**, optionally fill in
    **Purpose**, and click **Create**.
 7. **Watch the route go in.** At its start time the reservation becomes `ACTIVE` as

@@ -19,7 +19,7 @@ import { NodeChangeset, type Node } from "@xyflow/react";
  *
  * Issues #1653 and #1655 on the same real load path: a version Restore puts
  * the canvas a reload would show on screen and leaves the page clean, the
- * Reserve warning reads an untyped stored switch's routes the same way before
+ * Reserve question reads an untyped stored switch's routes the same way before
  * and after the load, a Save sends no React Flow view state, and a stored row
  * that holds some opens without it.
  *
@@ -578,14 +578,14 @@ function storeNodesWithoutViewState() {
     .nodes.map(({ selected: _s, dragging: _d, measured: _m, width: _w, height: _h, resizing: _r, ...rest }) => rest);
 }
 
-const UNSAVED_ROUTING = "Unsaved routing changes are not checked until you save";
+const RESERVE_QUESTION = { name: "Save before you reserve?" };
 
 function reserve() {
   fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
 }
 
 describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded form are the same canvas (issue #1653)", () => {
-  it("Reserve on an untouched canvas with an untyped switch that carries routes does not warn; after a route edit it does", async () => {
+  it("Reserve on an untouched canvas with an untyped switch that carries routes does not ask; after a route edit it does", async () => {
     pathsFound();
     await openLoaded(true);
     expect(STORED.nodes[1].type).toBeUndefined();
@@ -593,7 +593,7 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
 
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(screen.queryByRole("heading", RESERVE_QUESTION)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByLabelText("Purpose (optional)")).not.toBeInTheDocument());
 
@@ -603,10 +603,11 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
         .setNodeL3Routes("n-b", [{ destination: "10.0.0.0/24", interface: "eth9", next_hop: null, virtual_router: null }]),
     );
     reserve();
-    await waitFor(() => expect(toastPlain).toHaveBeenCalledWith(UNSAVED_ROUTING));
+    expect(await screen.findByRole("heading", RESERVE_QUESTION)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Purpose (optional)")).toBeNull();
   });
 
-  it("a Restore puts on screen the canvas a reload shows, and leaves the page clean with no routing warning", async () => {
+  it("a Restore puts on screen the canvas a reload shows, and leaves the page clean, with no question on Reserve", async () => {
     pathsFound();
     // The version: the switch saved with no type and the names the devices had.
     restoreAnswer = {
@@ -629,11 +630,11 @@ describe("TopologyEditorPage on the real canvas: a stored canvas and its loaded 
     expect(storeNode("n-a").data).toMatchObject({ label: "leaf-a" });
     const afterRestore = storeNodesWithoutViewState();
 
-    // Clean: no unsaved edit, and Reserve does not warn about routing.
+    // Clean: no unsaved edit, and Reserve does not ask.
     expect(beforeUnloadPrevented()).toBe(false);
     reserve();
     expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
-    expect(toastPlain).not.toHaveBeenCalledWith(UNSAVED_ROUTING);
+    expect(screen.queryByRole("heading", RESERVE_QUESTION)).toBeNull();
 
     // The same canvas opened fresh (a reload) loads to the same nodes.
     first.unmount();
@@ -767,6 +768,57 @@ describe("TopologyEditorPage version Restore on the real canvas: one restore per
     fireEvent.click(again);
     await waitFor(() => expect(restoredToasts()).toBe(2));
     expect(restores).toBe(2);
+  });
+
+  // A booking made in the window already gets the restored topology, so Reserve compares
+  // the canvas on screen with that one, not with the canvas from before the Restore
+  // (issue #2343, TOPO-UI-9).
+  async function reserveInTheWindow(): Promise<HTMLElement> {
+    pathsFound();
+    await openLoaded(true);
+    holdRestoreLoad();
+    restoreAnswer = { ...restoreAnswer, edges: STORED.edges.slice(1) };
+    const dialog = await confirmIntoTheWindow();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    reserve();
+    expect(screen.queryByLabelText("Purpose (optional)")).toBeNull();
+    return screen.findByRole("dialog", RESERVE_QUESTION);
+  }
+
+  it("Reserve in the window asks, and with the restored canvas on screen opens the form and saves nothing", async () => {
+    const question = await reserveInTheWindow();
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    fireEvent.click(within(question).getByRole("button", { name: "Save and reserve" }));
+    expect(await screen.findByLabelText("Purpose (optional)")).toBeInTheDocument();
+    expect(puts).toEqual([]);
+  });
+
+  it("Save and reserve in the window opens no form once the restored canvas landed before the save was answered", async () => {
+    const question = await reserveInTheWindow();
+    let answerSave: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answerSave = resolve;
+    });
+    let saves = 0;
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, async () => {
+        saves += 1;
+        await answered;
+        return HttpResponse.json({ ...TOPOLOGY, revision: 9, canvas_data: STORED });
+      }),
+    );
+    fireEvent.click(within(question).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(saves).toBe(1));
+    await act(async () => {
+      releaseBatch();
+    });
+    await waitFor(() => expect(storeNode("n-a").position).toEqual(RESTORED_AT));
+    await act(async () => answerSave());
+    await waitFor(() => expect(screen.queryByRole("dialog", RESERVE_QUESTION)).toBeNull());
+    expect(screen.queryByLabelText("Purpose (optional)")).toBeNull();
   });
 
   it("an editor unmounted in the window writes nothing when the load lands and logs no React error", async () => {
