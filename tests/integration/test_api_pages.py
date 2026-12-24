@@ -34,7 +34,7 @@ TITLES = {
     "v1": "HERD API v1",
 }
 
-PAGES = {"docs": r"""\burl:\s*['"]([^'"]*)['"]""", "redoc": r'\bspec-url="([^"]*)"'}
+PAGES = {"/docs": r"""\burl:\s*['"]([^'"]*)['"]""", "/redoc": r'\bspec-url="([^"]*)"'}
 
 
 @pytest.mark.asyncio
@@ -42,7 +42,7 @@ PAGES = {"docs": r"""\burl:\s*['"]([^'"]*)['"]""", "redoc": r'\bspec-url="([^"]*
 @pytest.mark.parametrize("page", sorted(PAGES))
 async def test_the_page_loads_its_services_description(base_url, prefix, page):
     async with httpx.AsyncClient(verify=False, timeout=10.0, follow_redirects=False) as client:
-        html = await client.get(f"{base_url}/{prefix}/{page}")
+        html = await client.get(f"{base_url}/{prefix}{page}")
         assert html.status_code == 200, html.text[:200]
         assert html.headers["content-type"].startswith("text/html")
         addresses = re.findall(PAGES[page], html.text)

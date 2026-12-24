@@ -23,11 +23,13 @@ Both directions of the pairing are checked: a service directory with no router, 
 API router whose compose service is no service directory, each fail, so a new service
 is covered without a change here.
 
-Limits: a router rule other than one bare PathPrefix, and a router without exactly one
-strip-prefix middleware for the same prefix, are refused rather than modelled. The page
-is read as text, its script is not run; `tests/e2e/test_api_page_playwright.py` runs one
-in a browser. What Traefik does is read from its labels here, and asked of a running
-gateway by `tests/integration/test_api_pages.py`.
+Limits: a router rule other than one bare PathPrefix, a router without exactly one
+strip-prefix middleware for the same prefix, a router with a `service` option, and a
+router on a container without `traefik.enable=true` are refused rather than modelled; a
+router's priority and entry points are not read. The page is read as text, its script is
+not run; `tests/e2e/test_api_page_playwright.py` runs one in a browser. What Traefik does
+is read from its labels here, and asked of a running gateway by
+`tests/integration/test_api_pages.py`.
 """
 
 from __future__ import annotations
@@ -109,6 +111,10 @@ class Gateway:
             if service in self.prefixes:
                 self.problems.append(f"service {service!r} has more than one router")
             self.prefixes[service] = prefix
+            if "service" in router:
+                self.problems.append(f"router {name!r} names the Traefik service it sends to")
+            if str(services[service]["labels"].get("traefik.enable")).lower() != "true":
+                self.problems.append(f"router {name!r} is on a container Traefik does not read")
             if service == CSP_SERVICE:
                 continue
             strips = [

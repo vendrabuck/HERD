@@ -187,7 +187,7 @@ READER_EXEMPTIONS: dict[tuple[str, str], str] = {
     ),
     ("services/common/tests/test_logging.py", "process"): "a log record attribute name",
     ("tests/e2e/test_api_page_playwright.py", "/docs"): "the address of a service's API page",
-    ("tests/integration/test_api_pages.py", "docs"): "the address of a service's API page",
+    ("tests/integration/test_api_pages.py", "/docs"): "the address of a service's API page",
     # The changelog fragment script reads the fragments and writes CHANGELOG.md, but
     # CI runs it only from tests/unit/test_changelog_fragments.py, which docs-only
     # mode runs too; no heavy step and no image runs it.
