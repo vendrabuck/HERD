@@ -292,6 +292,27 @@ describe("RoutingPanel", () => {
       ]);
     });
 
+    it("changes nothing and says so when the canvas takes no edit by the time it has loaded, the panel gone or not (issue #2288)", async () => {
+      versionsQueryMock.mockReturnValue({ data: { items: [{ id: "cv-1" }] }, isFetching: false });
+      mockVersionDetail({
+        data: { config: { routes: [{ destination: "10.9.9.0/24", interface: "eth2" }] } },
+      });
+      for (const routes of [undefined, [route({ interface: "eth0" })]]) {
+        toastError.mockClear();
+        const node = makeNode(routes);
+        act(() => useTopologyStore.setState({ nodes: [node], edges: [], selectedEdgeLayer: "L2" }));
+        const view = render(<RoutingPanel node={node} problems={[]} takesEdits={() => false} />);
+        fireEvent.click(screen.getByRole("button", { name: "Import from device config" }));
+        view.unmount();
+        await waitFor(() =>
+          expect(toastError).toHaveBeenCalledWith(
+            "The routes were not imported, because the canvas is read-only. Import them again once it is editable.",
+          ),
+        );
+        expect(storeRoutes()).toEqual(routes);
+      }
+    });
+
     it("cancel leaves the existing table untouched", async () => {
       versionsQueryMock.mockReturnValue({ data: { items: [{ id: "cv-1" }] }, isFetching: false });
       mockVersionDetail({
