@@ -43,7 +43,11 @@ import {
   reservationListFilters,
   serializeReservationFilter,
 } from "@/lib/reservationFilters";
-import type { ReservationFilterState, ReservationPeriod } from "@/lib/reservationFilters";
+import type {
+  ReservationFilterState,
+  ReservationPeriod,
+  ReservationSavedFilter,
+} from "@/lib/reservationFilters";
 import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import {
   CANCELLED_HELD_SHORT,
@@ -471,7 +475,8 @@ export function ReservationsPage() {
   const purposeCategory = category.applied;
   const categoryPending = category.pending;
 
-  // Every write carries the WHOLE object, so the last write holds all fields.
+  // Every write names the one stored field the person changed: a save changes no
+  // other (issue #2271).
   const latestRef = useRef<ReservationFilterState>({
     search: debouncedSearch,
     status,
@@ -486,9 +491,12 @@ export function ReservationsPage() {
       period,
     };
   }, [debouncedSearch, status, category.keep, period]);
-  const persistFilters = (patch: Partial<ReservationFilterState>) => {
+  const persistFilters = (
+    patch: Partial<ReservationFilterState>,
+    changed: keyof ReservationSavedFilter,
+  ) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current));
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), [changed]);
   };
   useEffect(() => {
     // Only typing arms the timer, and only when the text differs from what is
@@ -498,7 +506,7 @@ export function ReservationsPage() {
     const timer = setTimeout(() => {
       setDebouncedUserSearch(userSearch);
       restartView();
-      persistFilters({ search: userSearch });
+      persistFilters({ search: userSearch }, "search");
     }, 300);
     return () => clearTimeout(timer);
     // persistFilters is excluded: it is a new function at every render.
@@ -509,18 +517,18 @@ export function ReservationsPage() {
     const next = RESERVATION_STATUSES.find((v) => v === value) ?? "";
     setUserStatus(next);
     restartView();
-    persistFilters({ status: next });
+    persistFilters({ status: next }, "status");
   };
   const changeCategory = (value: string) => {
     setUserCategory(value);
     restartView();
-    persistFilters({ purposeCategory: value });
+    persistFilters({ purposeCategory: value }, "purpose_category");
   };
   const changePeriod = (value: string) => {
     const next = RESERVATION_PERIODS.find((v) => v === value) ?? "";
     setUserPeriod(next);
     restartView();
-    persistFilters({ period: next });
+    persistFilters({ period: next }, "period");
   };
   const clearFilters = () => {
     setUserSearch("");
@@ -531,7 +539,7 @@ export function ReservationsPage() {
     restartView();
     // Every field is the person's choice, also over preferences not read yet.
     latestRef.current = { ...EMPTY_RESERVATION_FILTER };
-    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), true);
+    setSavedFilter(FILTER_PAGE_KEY, serializeReservationFilter(latestRef.current), "all");
   };
 
   const filters = reservationListFilters(
