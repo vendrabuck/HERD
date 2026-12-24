@@ -186,6 +186,25 @@ describe("useForkAutosave", () => {
     expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("c"));
   });
 
+  it("an older draft answered while the next edit's timer runs does not put that one off", async () => {
+    let answer!: () => void;
+    putForkCanvasMock.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = () => resolve({ id: "f-1", valid: true, invalid_edges: [] }))),
+    );
+    const { rerender } = renderHook(
+      (props: { canvas: CanvasData }) =>
+        useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+      { initialProps: { canvas: canvasWith("a") } },
+    );
+    rerender({ canvas: canvasWith("b") });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+    rerender({ canvas: canvasWith("c") });
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1500)));
+    await act(async () => answer());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(500)));
+    expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("c"));
+  });
+
   // The editor stores each line's pathfind answer on the line after every
   // load; that is not an edit, so opening live edit writes nothing. Every
   // other line field still counts, and a PUT sent for an edit carries the

@@ -4,12 +4,17 @@ TOPO-UIFORK-18).
 
 - The Commit waits on its device change, held in the browser. The page says that the canvas
   is read-only, and React Flow's lock button is gone. A drag, the Delete key, a double click
-  on an element's label, and an edge layer button change nothing, and no draft is sent past
-  the autosave's delay. After the answer the page is left at once: the stored draft is the
-  canvas the Commit carried. Back in the editor a drag is an edit again, and is stored.
+  on an element's label, and an edge layer button change nothing, no control of the toolbar
+  moves, and no draft is sent past the autosave's delay. After the answer the page is left at
+  once: the stored draft is the canvas the Commit carried. Back in the editor a drag is an
+  edit again, and is stored.
 - The Commit is pressed from the keyboard with a drag under way, and waits on its fork save,
   held in the browser. The node stays where the click found it while the pointer goes on.
   After the answer the page is left at once, with the same outcome.
+- The Commit is pressed by a click that moves no focus, with a rename still open. The canvas
+  it carries has the new name, and so has the stored draft.
+- The Commit is pressed with the browser offline. The page says that nothing was committed,
+  nothing is sent, and the canvas takes edits. Pressed again online, it stores them.
 
 Each held request is waited for before anything is tried, and the draft is read back through
 the API. The tests create what they need (`editor_lab.py`) and take it down with its checked
@@ -99,6 +104,14 @@ def _grab(page, node_id: str) -> tuple[float, float]:
     return x, y
 
 
+def _toolbar(page) -> list[float]:
+    """Where the controls on both sides of "Connect selected" are."""
+    names = (re.compile(r"^L1:"), "Quick connect", "Connect selected", "History", "Clear canvas")
+    boxes = [page.get_by_role("button", name=name, exact=True).bounding_box() for name in names]
+    assert None not in boxes, boxes
+    return [box["x"] for box in boxes]
+
+
 def _is_draft_put(request) -> bool:
     return request.method == "PUT" and request.url.endswith("/fork/canvas")
 
@@ -180,6 +193,7 @@ def test_no_edit_can_be_made_while_a_commit_waits_on_its_device_change(pw_page, 
     lock = page.locator(".react-flow__controls-interactive")
     expect(lock).to_have_count(1)
     layer = page.get_by_role("button", name=re.compile(r"^L1:"))
+    toolbar = _toolbar(page)
 
     with _Held(page, "PATCH", re.compile(rf".*/api/reservations/{rid}$")) as change:
         with page.expect_request(change.matches, timeout=WAIT_MS):
@@ -187,6 +201,7 @@ def test_no_edit_can_be_made_while_a_commit_waits_on_its_device_change(pw_page, 
         expect(page.get_by_text(NOTICE, exact=True)).to_be_visible(timeout=WAIT_MS)
         # React Flow's own lock button would make the canvas interactive again.
         expect(lock).to_have_count(0)
+        assert _toolbar(page) == pytest.approx(toolbar, abs=0.5)
         apart = _apart(page)
         x, y = _grab(page, "n-own")
         page.mouse.move(x + 90, y + 70, steps=8)
@@ -267,3 +282,65 @@ def test_a_drag_under_way_when_commit_is_pressed_stops_where_the_commit_found_it
     _leave(page)
     stored = _stored(lab, rid)
     assert _placed(stored) == _placed(carried), stored
+
+
+def test_a_rename_still_open_is_in_the_commit_when_the_click_moves_no_focus(pw_page, lab, cleanup):
+    page = pw_page
+    nodes = [device_node("n-own", lab.a, 0, 0), SEGMENT]
+    rid, commit, _ = _open_live_edit(page, lab, cleanup, nodes)
+    page.get_by_role("button", name="Edit label for held segment").dblclick()
+    field = page.get_by_role("textbox", name=re.compile(r"^Label for "))
+    field.fill("renamed segment")
+    expect(field).to_be_focused()
+
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url.endswith(f"{rid}/fork/save"),
+        timeout=WAIT_MS,
+    ) as saved:
+        # A mouse click would take the focus from the field, which stores its text.
+        commit.evaluate("button => button.click()")
+    assert saved.value.status == 200, saved.value.text()
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    expect(page.get_by_role("button", name="Edit label for renamed segment")).to_be_visible()
+    _leave(page)
+    for canvas in (saved.value.request.post_data_json["canvas_data"], _stored(lab, rid)):
+        labels = {
+            node["id"]: node["data"].get("element", {}).get("label") for node in canvas["nodes"]
+        }
+        assert labels["n-seg"] == "renamed segment", labels
+
+
+def test_a_commit_pressed_offline_is_not_sent_and_holds_nothing(pw_page, lab, cleanup):
+    page = pw_page
+    nodes = [device_node("n-own", lab.a, 0, 0), SEGMENT]
+    rid, commit, _ = _open_live_edit(page, lab, cleanup, nodes)
+    saves: list = []
+    page.on("request", lambda r: saves.append(r) if r.url.endswith("/fork/save") else None)
+    refusal = page.get_by_text("Nothing was committed, because the browser is offline.")
+
+    page.context.set_offline(True)
+    try:
+        commit.click()
+        expect(refusal).to_be_visible(timeout=WAIT_MS)
+        expect(page.get_by_text(NOTICE, exact=True)).to_have_count(0)
+        expect(commit).to_be_enabled()
+        before = _box(page, "n-own")
+        x, y = _grab(page, "n-own")
+        page.mouse.move(x + 90, y + 70, steps=8)
+        page.mouse.up()
+        assert _box(page, "n-own") != before
+    finally:
+        page.context.set_offline(False)
+    page.wait_for_function("navigator.onLine")
+    # The refused Commit is not sent now either: the only save is the second press's.
+    assert saves == []
+    with page.expect_response(lambda r: r.url.endswith("/fork/save"), timeout=WAIT_MS) as saved:
+        commit.click()
+    assert saved.value.status == 200, saved.value.text()
+    expect(refusal).to_have_count(0, timeout=WAIT_MS)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    _leave(page)
+    assert len(saves) == 1
+    carried = _placed(saves[0].post_data_json["canvas_data"])
+    assert carried["n-own"] != {"x": 0, "y": 0}, carried
+    assert _placed(_stored(lab, rid)) == carried

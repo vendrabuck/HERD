@@ -3,7 +3,7 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@te
 import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { EdgeChangeset, NodeChangeset, type Edge, type Node, type NodeChange } from "@xyflow/react";
+import { EdgeChangeset, NodeChangeset, ReactFlowProvider, type Edge, type Node, type NodeChange } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryDataRouter } from "../dataRouter";
 import type { AIGenerateResponse } from "@/types/ai.types";
@@ -13,13 +13,17 @@ import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology
 // no booking the editor can make acts on it. Through the real page, store, and hooks,
 // with every request read at the network.
 
-const { toastError, toastSuccess } = vi.hoisted(() => ({ toastError: vi.fn(), toastSuccess: vi.fn() }));
+const { toastError, toastSuccess, toastDismiss } = vi.hoisted(() => ({
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastDismiss: vi.fn(),
+}));
 vi.mock("react-hot-toast", () => ({
   default: Object.assign((msg: string) => toastSuccess(msg), {
     error: toastError,
     success: toastSuccess,
     custom: vi.fn(),
-    dismiss: vi.fn(),
+    dismiss: toastDismiss,
     remove: vi.fn(),
   }),
 }));
@@ -80,6 +84,7 @@ import { server } from "../mocks/server";
 import { ALICE, ALICE_NEXT, CAROL, changeAccount, sentBy, signIn, startSignedOut } from "../fixtures/accountChange";
 import { waitForCanvasReady } from "../canvasReady";
 import { toastText } from "../toastText";
+import { NetworkElementNode } from "@/components/topology-editor/nodes/NetworkElementNode";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { FORK_RESTORE_TIMEOUT_MS, releaseForkWrites, trackForkWrite, useReservationForkToEdit } from "@/api/reservations";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
@@ -143,6 +148,7 @@ function serve() {
     version: async (): Promise<Response | void> => {},
     forkRead: async (): Promise<Response | void> => {},
     patch: async (): Promise<Response | void> => {},
+    reservationRead: async (): Promise<Response | void> => {},
   };
   // The stored draft of the fork. A write stores its canvas as it is answered.
   const fork = { canvas: OWN };
@@ -217,7 +223,7 @@ function serve() {
       HttpResponse.json({ items: versions, total: 2, skip: 0, limit: 200 }),
     ),
     http.get(`/api/cabling/topologies/${TOPO_ID}/versions/:version`, readVersion),
-    http.get(`/api/reservations/${RES_ID}`, () => HttpResponse.json(reservation)),
+    http.get(`/api/reservations/${RES_ID}`, async () => (await answer.reservationRead()) ?? HttpResponse.json(reservation)),
     http.patch(`/api/reservations/${RES_ID}`, async ({ request }) => {
       sent.patches.push((await request.json()) as { device_ids: string[] });
       const other = await answer.patch();
@@ -711,6 +717,11 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
       expect(useAI).toHaveAccessibleDescription(reason);
       expect(useAI).toHaveAttribute("title", reason);
       fireEvent.click(useAI);
+      const layer = button(/^L1:/);
+      expect(layer).toHaveAttribute("aria-disabled", "true");
+      expect(layer).toHaveAttribute("title", reason);
+      fireEvent.click(layer);
+      expect(store().selectedEdgeLayer).toBe("L2");
       expect(aiDialogProps.current).toMatchObject({ open: false });
       propose(generated);
       expect(onScreen()).toEqual(["n-own"]);
@@ -1189,6 +1200,30 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 90, y: 0 });
   }, PAST_THE_DELAY_TIMEOUT_MS);
 
+  it("a line selected or let go during the Commit is one afterwards", async () => {
+    const { answered } = await commitWaitingOn("the fork save");
+    const select = (selected: boolean) =>
+      act(() =>
+        flow<EdgeChangeset<Edge<LayerEdgeData>>>("onEdgesChange")(
+          new EdgeChangeset<Edge<LayerEdgeData>>([{ id: "e-1", type: "select", selected }]),
+        ),
+      );
+    select(true);
+    expect(store().edges[0].selected).toBe(true);
+    select(false);
+    expect(store().edges[0].selected).toBe(false);
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+  });
+
+  it("React Flow's lock button is not offered over a previewed version either", async () => {
+    serve();
+    await open("live");
+    expect(controlsProps.current).toMatchObject({ showInteractive: true });
+    await previewForkVersion(1);
+    expect(controlsProps.current).toMatchObject({ showInteractive: false });
+  });
+
   it("a drag let go during the Commit is not left as one under way", async () => {
     const { answered } = await commitWaitingOn("the fork save", () => drag(40));
     expect(store().nodes[0].dragging).toBe(true);
@@ -1199,7 +1234,13 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
   });
 
   it("the page says the canvas is read-only and why, and takes edits again once the Commit has ended", async () => {
-    const { answered } = await commitWaitingOn("the device change");
+    // Two nodes selected, so "Connect selected" would open a dialog.
+    const { answered } = await commitWaitingOn("the device change", () =>
+      reported(
+        { id: "n-own", type: "select", selected: true },
+        { id: "n-seg", type: "select", selected: true },
+      ),
+    );
     expect(screen.getByText(NOTICE).parentElement).toHaveAttribute("aria-live", "polite");
     expect(flowProps.current).toMatchObject({
       nodesDraggable: false,
@@ -1215,11 +1256,15 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(document.querySelector("dialog[open]")).toBeNull();
     const layer = button(/^L1:/);
     const useAI = await screen.findByRole("button", { name: "Use AI" });
-    for (const control of [layer, useAI]) {
+    // In place, not taken away: the toolbar beside it would move (TOPO-UIFORK-18).
+    const connect = button("Connect selected");
+    for (const control of [layer, useAI, connect]) {
       expect(control).toHaveAttribute("aria-disabled", "true");
       expect(control).toHaveAccessibleDescription(REASON);
+      expect(control).toHaveAttribute("title", REASON);
       fireEvent.click(control);
     }
+    expect(document.querySelector("dialog[open]")).toBeNull();
     expect(aiDialogProps.current).toMatchObject({ open: false });
     propose();
     expect(toastText(toastError.mock.calls[toastError.mock.calls.length - 1][0])).toBe(
@@ -1235,6 +1280,10 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(store().selectedEdgeLayer).toBe("L1");
     drag(12, false);
     expect(store().nodes[0].position).toEqual({ x: 12, y: 0 });
+    expect(connect).not.toHaveAttribute("title");
+    expect(connect).not.toHaveAccessibleDescription(REASON);
+    fireEvent.click(connect);
+    expect(document.querySelector("dialog[open]")).not.toBeNull();
   });
 
   it("a Commit that takes a device off holds the canvas until that has answered too", async () => {
@@ -1328,6 +1377,114 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     await wait(100);
     expect(lab.sent.drafts).toEqual([]);
     expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 40, y: 0 });
+  });
+
+  // A mouse click on Commit takes the focus from an open field, which stores its text. A
+  // click that moves no focus (`fireEvent.click` here) must store it all the same.
+  describe("a click on Commit that moves no focus sends the text of a field still open", () => {
+    const TYPED = "typed and not left";
+
+    it("a rename", async () => {
+      const lab = serve();
+      lab.fork.canvas = BOOKED_ONLY;
+      const view = await open("live");
+      const props = { id: "n-seg", data: SEGMENT.data, selected: false, isConnectable: true };
+      // React Flow is mocked, so the node is drawn by hand where it would be.
+      const container = screen.getByTestId("react-flow").appendChild(document.createElement("div"));
+      render(
+        <ReactFlowProvider>
+          <NetworkElementNode {...(props as unknown as Parameters<typeof NetworkElementNode>[0])} />
+        </ReactFlowProvider>,
+        { container },
+      );
+      fireEvent.doubleClick(button("Edit label for seg"));
+      const input = screen.getByRole("textbox", { name: /^Label for/ });
+      expect(input).toHaveFocus();
+      fireEvent.change(input, { target: { value: TYPED } });
+      fireEvent.click(button("Commit to reservation"));
+      await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+      expect(lab.sent.forkSaves[0].nodes[1].data).toMatchObject({ element: { label: TYPED } });
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      view.unmount();
+      await wait(100);
+      expect(lab.sent.drafts).toEqual([]);
+      expect(lab.fork.canvas.nodes[1].data).toMatchObject({ element: { label: TYPED } });
+    });
+
+    it.each([
+      ["a route's interface", TYPED, TYPED],
+      ["a route's interface emptied, which the panel refuses", "", "e1"],
+    ])("%s", async (_name, typed, sent) => {
+      const lab = serve();
+      const router = deviceNode("n-own", "d-own");
+      const data = router.data as unknown as { device: Record<string, unknown>; l3: unknown };
+      data.device.connection_type = "Layer 3 Switch";
+      data.l3 = { routes: [{ destination: "10.0.0.0/24", interface: "e1", next_hop: null, virtual_router: null }] };
+      lab.fork.canvas = canvasOf([router]);
+      server.use(
+        http.get("/api/inventory/devices/d-own/config-versions", () =>
+          HttpResponse.json({ items: [], total: 0, skip: 0, limit: 1 }),
+        ),
+      );
+      await open("live");
+      reported({ id: "n-own", type: "select", selected: true });
+      const input = screen.getByLabelText("Interface");
+      act(() => input.focus());
+      fireEvent.change(input, { target: { value: typed } });
+      fireEvent.click(button("Commit to reservation"));
+      await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+      expect(lab.sent.forkSaves[0].nodes[0].data).toMatchObject({ l3: { routes: [{ interface: sent }] } });
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      expect(screen.getByLabelText("Interface")).toHaveValue(typed);
+      expect(screen.queryAllByText("Destination and interface are required")).toHaveLength(typed === "" ? 1 : 0);
+    });
+  });
+
+  it("a Commit pressed offline sends nothing, says so, and holds nothing, then or once online again", async () => {
+    const lab = serve();
+    await open("live");
+    try {
+      act(() => onlineManager.setOnline(false));
+      fireEvent.click(button("Commit to reservation"));
+      expect(toastText(toastError.mock.calls[0][0])).toContain(
+        "Nothing was committed, because the browser is offline. Your canvas is unchanged. Commit again once you are back online.",
+      );
+      expect(screen.queryByText(NOTICE)).toBeNull();
+      drag(12, false);
+      expect(store().nodes[0].position).toEqual({ x: 12, y: 0 });
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+    await wait(100);
+    expect(lab.sent.forkSaves).toEqual([]);
+    expect(lab.sent.patches).toEqual([]);
+    // Pressed again online, it takes the message down: that one says how it went.
+    const { id } = toastError.mock.calls[0][1] as { id: string };
+    expect(toastDismiss).not.toHaveBeenCalledWith(id);
+    fireEvent.click(button("Commit to reservation"));
+    expect(toastDismiss).toHaveBeenCalledWith(id);
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(lab.sent.forkSaves.map((canvas) => canvas.nodes[0].position)).toEqual([{ x: 12, y: 0 }]);
+  });
+
+  it("the network lost after the device change was sent: the canvas is held until it is back, and the Commit then stores it", async () => {
+    const { lab, answered, atClick } = await commitWaitingOn("the device change");
+    try {
+      act(() => onlineManager.setOnline(false));
+      answered.release();
+      await wait(100);
+      button("Committing...");
+      screen.getByText(NOTICE);
+      drag(77, false);
+      expect(drawn(store())).toEqual(atClick);
+      expect(lab.sent.forkSaves).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(lab.sent.forkSaves).toHaveLength(1);
+    expect(drawn(lab.fork.canvas)).toEqual(atClick);
   });
 
   it("a route typed and not added stays, held, through the Commit, and an import that loads meanwhile changes nothing", async () => {
@@ -1777,13 +1934,28 @@ describe("the live editor's writes belong to the account that made them (IAM-UI-
       },
       sent: ["alice POST /fork/save"],
     },
-    "a Commit waiting for the network": {
-      start: async () => {
-        onlineManager.setOnline(false);
+    // The network lost while the Commit still reads: no write of it is out yet.
+    "a Commit waiting for the network with its device change": {
+      start: async (lab) => {
+        act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
+        lab.answer.reservationRead = async () => void onlineManager.setOnline(false);
         commit();
-        await screen.findByRole("button", { name: "Committing..." });
+        await waitFor(() => expect(onlineManager.isOnline()).toBe(false));
+        await wait(100);
+        button("Committing...");
       },
       sent: [],
+    },
+    "a Commit waiting for the network with its fork save": {
+      start: async (lab) => {
+        act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
+        lab.answer.patch = async () => void onlineManager.setOnline(false);
+        commit();
+        await waitFor(() => expect(onlineManager.isOnline()).toBe(false));
+        await wait(100);
+        button("Committing...");
+      },
+      sent: ["alice PATCH "],
     },
     "a Restore": {
       start: async (lab, until) => {

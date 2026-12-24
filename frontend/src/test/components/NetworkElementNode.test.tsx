@@ -30,12 +30,14 @@ function elementData(overrides: Partial<NetworkElementNodeData["element"]> = {})
   };
 }
 
-function renderNode(data: NetworkElementNodeData) {
-  const props = { id: NODE_ID, data, selected: false } as unknown as Parameters<
+function nodeOf(data: NetworkElementNodeData, isConnectable = true) {
+  const props = { id: NODE_ID, data, selected: false, isConnectable } as unknown as Parameters<
     typeof NetworkElementNode
   >[0];
-  return render(<NetworkElementNode {...props} />);
+  return <NetworkElementNode {...props} />;
 }
+
+const renderNode = (data: NetworkElementNodeData) => render(nodeOf(data));
 
 function seedStore(data: NetworkElementNodeData) {
   useTopologyStore.setState({
@@ -67,6 +69,24 @@ describe("NetworkElementNode", () => {
     // Never the placeholder's purple palette: the two ephemeral-looking node
     // kinds must not be confusable (ADR 0012 "Canvas shape").
     expect(node.className).not.toContain("purple");
+  });
+
+  it("a rename left open when the canvas becomes read-only writes nothing until it takes edits again (issue #2288)", () => {
+    const data = elementData({ label: "Old" });
+    seedStore(data);
+    const { rerender } = renderNode(data);
+    fireEvent.doubleClick(screen.getByRole("button", { name: "Edit label for Old" }));
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "New" } });
+    rerender(nodeOf(data, false));
+    expect(input).toHaveAttribute("readonly");
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.blur(input);
+    expect(storeLabel()).toBe("Old");
+    rerender(nodeOf(data));
+    expect(input).toHaveValue("New");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(storeLabel()).toBe("New");
   });
 
   it("renders exactly one target handle and no source handle", () => {
