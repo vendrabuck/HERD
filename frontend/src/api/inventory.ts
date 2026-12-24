@@ -15,6 +15,7 @@ import { readAgainWithoutWaiting } from "./readAgain";
 import { reservationLabel, sentReservationName } from "@/lib/connectionSharing";
 import { detailText, hasFields, responseDetail, RESTORE_BLOCKED_LIST_LIMIT } from "@/lib/errors";
 import { isNetworkElement } from "@/lib/canvasNodes";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
 // all-names, all filtered, by ids) and detail queries (per-id). Mutations invalidate
@@ -143,14 +144,18 @@ export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> 
   // never sent, as its signal has fired. The race subscribes to both promises, so the one that loses never
   // rejects unhandled; once the batch settles, the timer is cleared and the
   // abort listener is dropped with its signal.
-  const fetched = await withClientTimeout(HYDRATION_TIMEOUT_MS, (signal) =>
-    Promise.race([
-      fetchDevicesByIds(ids, signal),
-      new Promise<never>((_, reject) => {
-        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-      }),
-    ]),
-  ).catch((): Device[] => []);
+  // The bound also ends the wait for a dropped answer, so the outcome is passed
+  // on only for the account that asked (IAM-UI-19).
+  const fetched = await forTheAccountSignedIn(() =>
+    withClientTimeout(HYDRATION_TIMEOUT_MS, (signal) =>
+      Promise.race([
+        fetchDevicesByIds(ids, signal),
+        new Promise<never>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+      ]),
+    ).catch((): Device[] => []),
+  );
   const fresh = new Map<string, Device>();
   for (const device of fetched) fresh.set(device.id, device);
 

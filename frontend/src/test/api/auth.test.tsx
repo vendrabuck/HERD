@@ -26,7 +26,7 @@ describe("auth api hooks", () => {
     });
   });
 
-  it("useLogin stores tokens from the response", async () => {
+  it("useLogin answers the pair and stores nothing: the page that sent it adopts it", async () => {
     server.use(
       http.post("/api/auth/login", () =>
         HttpResponse.json({
@@ -39,8 +39,12 @@ describe("auth api hooks", () => {
     const { result } = renderHook(() => useLogin(), { wrapper });
     result.current.mutate({ email: "u@test.com", password: "password" });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(useAuthStore.getState().accessToken).toBe("access-123");
-    expect(useAuthStore.getState().refreshToken).toBe("refresh-456");
+    expect(result.current.data).toMatchObject({
+      access_token: "access-123",
+      refresh_token: "refresh-456",
+    });
+    expect(useAuthStore.getState().accessToken).toBeNull();
+    expect(useAuthStore.getState().refreshToken).toBeNull();
   });
 
   it("useLogin surfaces server errors and leaves tokens untouched", async () => {
