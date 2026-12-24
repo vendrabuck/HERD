@@ -202,9 +202,10 @@ describe("a stored canvas and its loaded form read as the same canvas (issue #16
     expect(subject(loaded)).toStrictEqual(subject(stored));
     expectNoChange(stored, loaded);
     expectNoChange(stored, sendOf(loaded));
-    // Its stray routes are not a device's routes, so no comparison of routes
-    // reads them on either side.
+    // The editor's diff never reads routes on an element as a device's. A booking
+    // does when the element carries a device, as cabling's `walk_l3_nodes` does.
     const edited = withSubjectRoutes(loaded, [{ ...ROUTE, interface: "eth9" }]);
-    expect(bookingDiffers(stored, edited)).toBe(false);
+    expect(diffForkCanvases(stored, edited).routingChangedNodes).toEqual([]);
+    expect(bookingDiffers(stored, edited)).toBe(strayDevice);
   });
 });

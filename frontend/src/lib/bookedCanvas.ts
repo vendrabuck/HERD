@@ -5,12 +5,14 @@ import type { CanvasData } from "@/types/topology.types";
 /**
  * What a reservation takes from a topology's canvas, read as the server reads it
  * (TOPO-UI-9, issue #2343): cabling's `node_to_device_map`, `classify_element_edge`,
- * `edge_port_constraints`, and `walk_l3_nodes`. Two canvases that agree on it give the
- * same booking and the same wiring.
+ * `edge_port_constraints`, and `walk_l3_nodes`. Two canvases that agree on it book the
+ * same devices, lines, and routes. The cables under a line can still differ between them:
+ * path choice takes the lines in canvas order, and a line from its first end
+ * (TOPO-PCHOICE-1, TOPO-PCHOICE-4). The reservation gets those of the stored canvas.
  *
  * - The devices: each device id once, whatever node holds it and whatever that node's
- *   `type`. A stored device still marked as part of an AI proposal counts, because the
- *   server counts it.
+ *   `type`, a network element that carries one included (issue #1005). A stored device
+ *   still marked as part of an AI proposal counts, because the server counts it.
  * - The lines, each as often as it is drawn: the two ends (a device or a network element
  *   by its own id, not its node's), the port named on each, and the layer, the same
  *   whichever way round the line was drawn. A line marked as proposed is left out, as the
@@ -27,16 +29,15 @@ function bookedContent(canvas: Partial<CanvasData> | null | undefined): string {
   const routes = new Set<string>();
   for (const node of canvas?.nodes ?? []) {
     const data = canvasRecord(node.data);
-    if (isNetworkElement(node)) {
-      ends.set(node.id, `element ${canvasRecord(data.element).id || node.id}`);
-      continue;
-    }
     const deviceId = hasDeviceObject(data) ? canvasRecord(data.device).id : undefined;
-    if (!deviceId) continue;
-    const device = `device ${deviceId}`;
-    ends.set(node.id, device);
-    devices.add(device);
-    for (const route of routeKeys(data.l3)) routes.add(JSON.stringify([device, route]));
+    if (deviceId) {
+      const device = `device ${deviceId}`;
+      ends.set(node.id, device);
+      devices.add(device);
+      for (const route of routeKeys(data.l3)) routes.add(JSON.stringify([device, route]));
+    }
+    // A line on an element ends on the element, also when the element carries a device.
+    if (isNetworkElement(node)) ends.set(node.id, `element ${canvasRecord(data.element).id || node.id}`);
   }
   const lines: string[] = [];
   for (const edge of canvas?.edges ?? []) {

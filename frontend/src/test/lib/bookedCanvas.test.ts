@@ -89,6 +89,22 @@ describe("bookingDiffers: a booking would hold something else (issue #2343)", ()
     const ghost = device("n-p", "d-p", { isProposal: true });
     expectBothWays(SAVED, { ...SAVED, nodes: [...SAVED.nodes, ghost] }, true);
   });
+
+  it("a network element that carries a device (an old template save, issue #1005): the server counts the device", () => {
+    const carrier = { ...element("n-w", "el-w"), data: { ...element("n-w", "el-w").data, device: { id: "d-w" } } } as AnyNode;
+    const withCarrier = { ...SAVED, nodes: [...SAVED.nodes, carrier] };
+    expectBothWays(SAVED, withCarrier, true);
+    expectBothWays(withCarrier, JSON.parse(JSON.stringify(withCarrier)) as CanvasData, false);
+    // Its line still ends on the element.
+    const lineOn = (id: string) => ({ ...withCarrier, edges: [AB, { ...AV, target: id }] });
+    expectBothWays(lineOn("n-w"), lineOn("n-v"), true);
+    // The server reads its routes as that device's.
+    const routed = { ...carrier, data: { ...carrier.data, l3: { routes: [ROUTE] } } } as AnyNode;
+    expectBothWays({ ...SAVED, nodes: [...SAVED.nodes, routed] }, withCarrier, true);
+    // One that names a template's role and no device books nothing.
+    const role = { ...carrier, data: { ...element("n-w", "el-w").data, device: { role: "Switch 1" } } } as unknown as AnyNode;
+    expectBothWays({ ...SAVED, nodes: [...SAVED.nodes, role] }, SAVED, false);
+  });
 });
 
 describe("bookingDiffers: a booking would hold the same", () => {
