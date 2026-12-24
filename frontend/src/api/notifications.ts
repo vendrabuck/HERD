@@ -30,8 +30,9 @@ export interface NotificationPreferences {
   events: Record<string, boolean>;
 }
 
+/** A save changes the channels and events it names and no others (INTEG-PREFS-5). */
 export interface NotificationPreferencesUpdate {
-  channels?: NotificationChannels;
+  channels?: Partial<NotificationChannels>;
   events?: Record<string, boolean>;
 }
 
@@ -169,9 +170,11 @@ export function useDeleteNotification() {
   });
 }
 
+const PREFERENCES_KEY = ["notifications", "preferences"];
+
 export function useNotificationPreferences() {
   return useQuery({
-    queryKey: ["notifications", "preferences"],
+    queryKey: PREFERENCES_KEY,
     queryFn: fetchNotificationPreferences,
   });
 }
@@ -180,8 +183,15 @@ export function useUpdateNotificationPreferences() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateNotificationPreferences,
-    onSuccess: (data) => {
-      queryClient.setQueryData(["notifications", "preferences"], data);
+    onSuccess: async (data) => {
+      // A read still out may have been answered before the save: it must not replace
+      // what the save says is stored.
+      await queryClient.cancelQueries({ queryKey: PREFERENCES_KEY });
+      queryClient.setQueryData(PREFERENCES_KEY, data);
+    },
+    // A failure with no usable answer may follow a save that was stored.
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: PREFERENCES_KEY });
     },
   });
 }

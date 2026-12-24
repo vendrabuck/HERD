@@ -9,8 +9,13 @@ import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
   useUpdateNotificationPreferences,
-  type NotificationChannels,
 } from "@/api/notifications";
+import {
+  NO_NOTIFICATION_CHANGES,
+  realChanges,
+  storedSwitch,
+  type NotificationChanges,
+} from "@/lib/notificationChanges";
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -36,13 +41,6 @@ const OUTBOUND_CHANNELS: Array<{
   { key: "chat", label: "Chat", hint: "Post notifications to the configured chat channel." },
   { key: "webhook", label: "Webhook", hint: "POST notifications to the configured webhook." },
 ];
-
-const DEFAULT_CHANNELS: NotificationChannels = {
-  in_app: true,
-  email: false,
-  chat: false,
-  webhook: false,
-};
 
 /**
  * The caller's own profile (issue #1252): name, contact email, phone. A save
@@ -105,31 +103,19 @@ export function SettingsPage() {
   const prefsState = loadState(prefsQuery, undefined, isPlainObject);
   const update = useUpdateNotificationPreferences();
 
-  const [overrides, setOverrides] = useState<{
-    channels?: Partial<NotificationChannels>;
-    events?: Record<string, boolean>;
-  }>({});
+  // The switches changed here and not saved yet, never a copy of the stored ones: a
+  // save names these alone, so it leaves what another tab stored (issue #2385).
+  const [changes, setChanges] = useState(NO_NOTIFICATION_CHANGES);
 
-  const channels: NotificationChannels = {
-    ...DEFAULT_CHANNELS,
-    ...(prefs?.channels ?? {}),
-    ...(overrides.channels ?? {}),
-  };
-  const events = overrides.events ?? prefs?.events ?? {};
-
-  const setChannel = (key: keyof NotificationChannels, value: boolean) =>
-    setOverrides((prev) => ({
-      ...prev,
-      channels: { ...(prev.channels ?? {}), [key]: value },
-    }));
+  const shown = (group: keyof NotificationChanges, name: string) =>
+    changes[group][name] ?? storedSwitch(prefs, group, name);
+  const set = (group: keyof NotificationChanges, name: string, value: boolean) =>
+    setChanges((now) => realChanges({ ...now, [group]: { ...now[group], [name]: value } }, prefs));
 
   const handleSave = async () => {
     try {
-      await update.mutateAsync({
-        channels,
-        events,
-      });
-      setOverrides({});
+      await update.mutateAsync(realChanges(changes, prefs));
+      setChanges(NO_NOTIFICATION_CHANGES);
       toast.success("Preferences saved");
     } catch {
       toast.error("Failed to save preferences");
@@ -177,8 +163,9 @@ export function SettingsPage() {
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={channels.in_app}
-                    onChange={(e) => setChannel("in_app", e.target.checked)}
+                    checked={shown("channels", "in_app")}
+                    disabled={update.isPending}
+                    onChange={(e) => set("channels", "in_app", e.target.checked)}
                   />
                   <span>Show in-app notifications</span>
                 </label>
@@ -201,8 +188,9 @@ export function SettingsPage() {
                       <label className="flex items-center gap-2 text-sm">
                         <input
                           type="checkbox"
-                          checked={channels[key]}
-                          onChange={(e) => setChannel(key, e.target.checked)}
+                          checked={shown("channels", key)}
+                          disabled={update.isPending}
+                          onChange={(e) => set("channels", key, e.target.checked)}
                         />
                         <span>{label}</span>
                       </label>
@@ -219,13 +207,9 @@ export function SettingsPage() {
                     <label key={key} className="flex items-center gap-2 text-sm">
                       <input
                         type="checkbox"
-                        checked={events[key] ?? true}
-                        onChange={(e) =>
-                          setOverrides((prev) => ({
-                            ...prev,
-                            events: { ...(prev.events ?? events), [key]: e.target.checked },
-                          }))
-                        }
+                        checked={shown("events", key)}
+                        disabled={update.isPending}
+                        onChange={(e) => set("events", key, e.target.checked)}
                       />
                       <span>{label}</span>
                     </label>
