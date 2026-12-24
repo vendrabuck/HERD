@@ -64,26 +64,6 @@ describe("deviceSetAfterSaveText", () => {
     expect(long).not.toContain("d-10");
   });
 
-  it("names no device when the canvas took none off, and says what is known of the set", () => {
-    const none = (status: number) => deviceSetAfterSaveText(answered(status), [], nameOf);
-    for (const [status, next] of [
-      [503, COMMIT_AGAIN_TEXT],
-      [429, COMMIT_AGAIN_TEXT],
-      [403, ASK_FOR_ACCESS_TEXT],
-      [409, RELOAD_RESERVATION_TEXT],
-      [400, RELOAD_RESERVATION_TEXT],
-    ] as const) {
-      expect(none(status)).toBe(
-        `Canvas saved, but the reservation's devices were not updated. The server answered with HTTP ${status}. ${next}`,
-      );
-    }
-    for (const status of [500, 502, 504]) {
-      expect(none(status)).toBe(
-        `Canvas saved, but the reservation's devices were not confirmed. The server answered with HTTP ${status}. ${COMMIT_AGAIN_TEXT}`,
-      );
-    }
-  });
-
   it("tells a person refused access what they can do, though the answer names no device", () => {
     expect(ASK_FOR_ACCESS_TEXT).toBe(
       "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. " +

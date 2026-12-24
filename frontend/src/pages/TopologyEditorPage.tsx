@@ -56,9 +56,12 @@ import {
 } from "@/lib/errors";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import {
+  COMMITTED_CANVAS_UNREAD_TEXT,
   COMMIT_WITHOUT_NEW_DEVICES_TEXT,
   NO_DEVICE_COMMIT_TEXT,
+  RESERVATION_UNREAD_COMMIT_TEXT,
   dismissDeviceSetAfterSave,
+  knownUnchanged,
   toastDeviceSetAfterSave,
 } from "@/lib/deviceSetAfterSave";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
@@ -129,6 +132,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { NOT_OWNER_COMMIT_TEXT, reservationReadAs } from "@/lib/reservationStatus";
 import { isAdminRole } from "@/lib/roles";
 import { aiUnavailableReason } from "@/lib/aiUnavailable";
+import { useCanvasDevicesHeld } from "@/hooks/useCanvasDevicesHeld";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
 import { FloatingPanel } from "@/components/ui/FloatingPanel";
@@ -548,7 +552,15 @@ function TopologyEditorInner() {
   const flushAutosaveRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const flushAutosave = useCallback(() => flushAutosaveRef.current(), []);
   const forgetDraftBaselineRef = useRef<() => void>(() => {});
-  const forgetDraftBaseline = useCallback(() => forgetDraftBaselineRef.current(), []);
+  // Which booked devices a Commit takes off the reservation (TOPO-UIFORK-17).
+  const canvasDevicesHeld = useCanvasDevicesHeld(reservationId);
+  const handleDraftReplaced = useCallback(
+    (restored: Node<CanvasNodeData>[]) => {
+      canvasDevicesHeld.restored(restored);
+      forgetDraftBaselineRef.current();
+    },
+    [canvasDevicesHeld],
+  );
 
   // Fork version preview/diff/restore state (issue #622, ADR 0006 addendum).
   // Inert outside live-edit mode (reservationId null keeps every query
@@ -563,7 +575,7 @@ function TopologyEditorInner() {
     readHeldDeviceIds,
     isCommitting,
     flushAutosave,
-    onDraftReplaced: forgetDraftBaseline,
+    onDraftReplaced: handleDraftReplaced,
   });
   const isHistoryViewActive = forkPreview.isActive;
   // A restore is replacing the stored draft, or may have replaced it and no answer said
@@ -1081,6 +1093,7 @@ function TopologyEditorInner() {
                 persisted,
                 (canvas) => {
                   if (!isCurrent()) return;
+                  canvasDevicesHeld.opened(canvas.nodes, fork.versions);
                   loadCanvas(canvas);
                   toastLeftOutProposal(
                     persisted,
@@ -1091,7 +1104,9 @@ function TopologyEditorInner() {
                 held,
               )
             : Promise.resolve().then(() => {
-                if (isCurrent()) clearTopology();
+                if (!isCurrent()) return;
+                canvasDevicesHeld.opened(null, fork.versions);
+                clearTopology();
               });
         void readHeldDeviceIds(persisted).then(
           (held) =>
@@ -1140,7 +1155,7 @@ function TopologyEditorInner() {
         });
       }
     }
-  }, [isLiveEdit, fork, topology, loadCanvas, clearTopology, readHeldDeviceIds, heldReadFailure]);
+  }, [isLiveEdit, fork, topology, loadCanvas, clearTopology, readHeldDeviceIds, heldReadFailure, canvasDevicesHeld]);
 
   // Debounced fork-draft autosave: PUTs the loose canvas a couple of seconds
   // after edits pause and flushes on unmount. Enabled only for an editable
@@ -1926,22 +1941,13 @@ function TopologyEditorInner() {
         reservationStatus === "not-owner"
           ? NOT_OWNER_COMMIT_TEXT
           : reservationStatus === "failed"
-            ? "Could not load this reservation, so nothing was committed; reload the page to try again"
+            ? RESERVATION_UNREAD_COMMIT_TEXT
             : "The reservation is still loading; try again in a moment",
       );
       return;
     }
     const currentDeviceIds = liveReservation.device_ids;
     const addedDeviceIds = allDeviceIds.filter((deviceId) => !currentDeviceIds.includes(deviceId));
-    const removedDeviceIds = currentDeviceIds.filter(
-      (deviceId) => !allDeviceIds.includes(deviceId),
-    );
-    // The set the reservation ends with is the canvas's, and an empty one is refused
-    // (RES-PATCH-6): said before the save, so the canvas is not stored without it.
-    if (allDeviceIds.length === 0) {
-      toast.error(NO_DEVICE_COMMIT_TEXT);
-      return;
-    }
     // Each device of this canvas as the canvas draws it: a refusal that names
     // devices by id is written with these (issues #1939, #2152).
     const canvasLabels = new Map(
@@ -1954,17 +1960,50 @@ function TopologyEditorInner() {
       canvasLabels.get(deviceId) ?? takenOffNames.nameOf(deviceId);
     dismissDeviceSetAfterSave();
     setIsCommitting(true);
+    // The PATCH names the whole set, so each one starts from the set as it is booked
+    // now: a device added elsewhere since the page read the reservation stays (#2320).
+    const readBooked = () =>
+      readReservationDeviceIds(queryClient, reservationId, reservationReadAs(editorUser) ?? undefined);
     try {
+      // Only what the person took off the canvas leaves the reservation, never a booked
+      // device the canvas did not hold (TOPO-UIFORK-17, issue #2320).
+      let removedDeviceIds: string[];
+      try {
+        removedDeviceIds = await canvasDevicesHeld.takenOff(liveReservation, allDeviceIds);
+      } catch {
+        toast.error(COMMITTED_CANVAS_UNREAD_TEXT);
+        return;
+      }
+      // An empty device set is refused (RES-PATCH-6): said before the save, so the
+      // canvas is not stored without it.
+      if (allDeviceIds.length === 0 && removedDeviceIds.length === currentDeviceIds.length) {
+        toast.error(NO_DEVICE_COMMIT_TEXT);
+        return;
+      }
       if (addedDeviceIds.length > 0) {
         // A pure add: union with the current set so a device the user has not
         // yet removed from the canvas is never dropped early. A PATCH failure
         // here must block the save outright, since saving now would still 409.
+        let booked: string[];
+        try {
+          booked = await readBooked();
+        } catch {
+          toast.error(RESERVATION_UNREAD_COMMIT_TEXT);
+          return;
+        }
         try {
           await updateReservation.mutateAsync({
             id: reservationId,
-            data: { device_ids: [...new Set([...currentDeviceIds, ...allDeviceIds])] },
+            data: { device_ids: [...new Set([...booked, ...allDeviceIds])] },
           });
+          canvasDevicesHeld.added(addedDeviceIds);
         } catch (err) {
+          // They may be booked all the same: taking one off the canvas again takes it off
+          // the reservation, whose set is read again for that.
+          if (!knownUnchanged(responseStatus(err))) {
+            canvasDevicesHeld.added(addedDeviceIds);
+            void readBooked().catch(() => undefined);
+          }
           // A window conflict names each refused device, as the canvas draws
           // it, and when it is free again (issue #1939); for one the canvas does
           // not hold the lookup answers nothing and the toast says so in words,
@@ -2054,6 +2093,7 @@ function TopologyEditorInner() {
 
       // The reconcile captured this canvas, so cancel any pending draft flush.
       autosave.markClean();
+      canvasDevicesHeld.committed(allDeviceIds, removedDeviceIds);
       // A successful save means any prior routing-intent refusal no longer
       // applies to what is now on the fork (issue #34): clear rather than
       // leave a stale red badge/reason line from before this commit.
@@ -2095,18 +2135,17 @@ function TopologyEditorInner() {
         ),
         hasSkippedLines ? { duration: Infinity } : undefined,
       );
-      // Settle the device set to exactly the canvas's, dropping any removed
-      // device now that the save is durable. Skipped when the pre-save add
-      // above already left the set at exactly allDeviceIds (no removal
-      // pending), so a pure addition does not PATCH twice. A failure here
+      // Take the removed devices off now that the save is durable. A failure here
       // must not be reported as a failed save, it gets its own message: the
       // devices still on the reservation, why, and what to do (issue #2240).
-      if (removedDeviceIds.length > 0 || addedDeviceIds.length === 0) {
+      if (removedDeviceIds.length > 0) {
         try {
-          await updateReservation.mutateAsync({
-            id: reservationId,
-            data: { device_ids: allDeviceIds },
-          });
+          const booked = await readBooked();
+          const kept = booked.filter((deviceId) => !removedDeviceIds.includes(deviceId));
+          if (kept.length < booked.length) {
+            await updateReservation.mutateAsync({ id: reservationId, data: { device_ids: kept } });
+          }
+          canvasDevicesHeld.committed(allDeviceIds, []);
         } catch (err) {
           toastDeviceSetAfterSave(err, removedDeviceIds, nameOf);
         }
@@ -2129,6 +2168,9 @@ function TopologyEditorInner() {
     allDeviceIds,
     fork,
     takenOffNames,
+    canvasDevicesHeld,
+    queryClient,
+    editorUser,
   ]);
 
   const handleCancelLiveEdit = useCallback(() => {

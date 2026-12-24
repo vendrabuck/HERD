@@ -729,6 +729,7 @@
         "activity": "anyOf",
         "cancelled_by": "anyOf",
         "created_at": "string",
+        "device_added_at": "object",
         "device_ids": "array",
         "device_names": "object",
         "dynamic_requests": "array",

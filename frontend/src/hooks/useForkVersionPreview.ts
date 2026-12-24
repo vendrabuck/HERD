@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { onlineManager, useQueryClient } from "@tanstack/react-query";
+import type { Node } from "@xyflow/react";
 import { isCancel } from "axios";
 import toast from "react-hot-toast";
 
@@ -14,9 +15,10 @@ import {
   useRestoreForkVersion,
 } from "@/api/reservations";
 import type { ForkVersionDetail, ForkVersionSummary } from "@/types/reservation.types";
-import type { CanvasData } from "@/types/topology.types";
+import type { CanvasData, CanvasNodeData } from "@/types/topology.types";
 import { buildForkDiffOverlayCanvas, diffForkCanvases, type ForkCanvasDiff } from "@/lib/forkDiff";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
+import { splitProposalItems } from "@/lib/canvasNodes";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
@@ -70,8 +72,8 @@ interface UseForkVersionPreviewParams {
   // for it before it is sent (issue #2241).
   flushAutosave: () => void | Promise<void>;
   // Called as soon as a restore has replaced the stored draft, before its canvas
-  // is on screen: the draft held here is no longer owed to the server.
-  onDraftReplaced?: () => void;
+  // is on screen, with its nodes: the draft held here is no longer owed to the server.
+  onDraftReplaced?: (restored: Node<CanvasNodeData>[]) => void;
 }
 
 export interface UseForkVersionPreviewResult {
@@ -343,7 +345,7 @@ export function useForkVersionPreview({
         if (REFUSES_WITH_4XX_ONLY(err)) setUnsettledRestore(version.version_number);
         return;
       }
-      onDraftReplaced?.();
+      onDraftReplaced?.(splitProposalItems(detail.canvas_data, held).nodes);
       // Clear the history-view state directly (not via exit(), which would
       // load the stale preserved canvas onto the store first) so the ONLY
       // visible canvas write here is the restored version itself; a null
