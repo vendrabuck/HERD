@@ -19,7 +19,7 @@ NOW = datetime(2030, 3, 1, 9, 0, tzinfo=timezone.utc)
 US = timedelta(microseconds=1)
 HOUR = timedelta(hours=1)
 
-ALL_STEPS = ["ports", "create", "save", "validate", "book", "push"]
+ALL_STEPS = ["devices", "ports", "create", "save", "validate", "book", "push"]
 
 
 @pytest.fixture
@@ -192,4 +192,4 @@ async def test_a_device_id_is_forwarded_as_written():
     body["devices"][0]["device_id"] = DEVICE_A.upper()
     resp, called = await commit(body=body)
     assert resp.status_code == 200, resp.text
-    assert called == ["create", "save", "validate", "book"]
+    assert called == ["devices", "create", "save", "validate", "book"]

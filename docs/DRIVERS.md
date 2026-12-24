@@ -1728,6 +1728,12 @@ each physical interface. The fields are HERD's own bookkeeping: they are never
 sent to a driver, which still receives the interface `name` on
 `configure_route`/`remove_route`.
 
+The registry's schemas are judged within the bounds of a published schema's judgment
+(CFG-SCHEMA-15, CFG-SCHEMA-17; below). A config that needs more is refused with 422 and
+`device '<name>': config holds more than one schema check covers; send one with fewer or
+shorter values`; the budget holds about 11,000 routes, about 6,700 interfaces, or about
+26,000 VLAN assignments.
+
 The schema registry lives in
 `services/common/herd_common/device_config.py` (the `config_validator` module
 in the ai-orchestrator service is a thin re-export of it). Adding a new
@@ -1821,7 +1827,7 @@ What a published schema may use, and what judging a config with it may cost
   which also costs the size of the config value and of the keyword's value it can
   show (`herd_common.device_config` has the exact count). A config whose judgment
   passes the step budget, the cap on one match, the cap on errors, or the time bound
-  is judged by the registry instead, with the WARNING
+  is judged by the registry instead, within the same bounds, with the WARNING
   `published schema could not judge the config within 400000 steps`,
   `published schema could not judge the config within 32768 steps for one pattern
   match`, `published schema could not judge the config within 16384 errors`, or

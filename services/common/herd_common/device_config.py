@@ -7,13 +7,14 @@ depending on the AI orchestrator. The orchestrator re-exports these symbols
 from its old module to keep import paths stable for tests.
 
 The schemas here are HERD's view of safe driver inputs for the `configure`
-action. A future follow-up can let each driver publish its own method schema
-via the execution service; until then this registry is the single source of
-truth.
+action. A driver can publish its own schema through the execution service, which
+is then used in place of the registry's. Either kind is judged by the one
+budgeted judgment below.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import functools
 import itertools
@@ -23,9 +24,10 @@ import operator
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 import jsonschema
@@ -884,6 +886,11 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 
 # --- Judging a published schema within a fixed budget of steps -----------------
 #
+# The registry's schemas are judged by the same judgment, within the same budget
+# (`_registry_best_match`, CFG-SCHEMA-17): what follows about a judgment holds for them,
+# but for the engine that matches their pattern (`_registry_pattern`), and they are not
+# read first, since HERD wrote them.
+#
 # A published schema is a program a driver wrote, and the schema library runs it
 # against a config inside the inventory and execution processes. One call of
 # `validate_device_config_with_schema` is a read of the schema, a judgment, the
@@ -1031,7 +1038,7 @@ def _clean_published_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], lis
 # seconds of processor time, the sum of these. Typical for the measured schemas, not
 # bounds: the FRR management driver's schema (`drivers/frr_mgmt`) judges its largest
 # config (100 commands of 512 characters) in 819 steps and refuses 100 commands of
-# 513 characters in 2,119; the registry's schemas, judged as published ones, take 35
+# 513 characters in 2,119; the registry's schemas, judged the same way, take 35
 # steps (Management, every field at its longest), 3,020 (Layer 2, 200 assignments
 # and a 500-character description), and 4,778 (Layer 3, 50 interfaces and 50
 # routes with every field set), the configs of
@@ -1096,6 +1103,28 @@ def _published_pattern(pattern: str) -> Any:
     return _RE2_PATTERN_CLASS(pattern, _RE2_OPTIONS)
 
 
+class _RegistryPattern(NamedTuple):
+    """A pattern of a registry schema as a judgment uses one: `search` is Python's `re`,
+    whose meaning the registry's patterns are written in, and `programsize` the size of
+    the same pattern's RE2 program, so a match is priced, and held to
+    PATTERN_MATCH_STEP_CAP, as a published pattern's is."""
+
+    search: Callable[[str], Any]
+    programsize: int
+
+
+@functools.lru_cache(maxsize=_PATTERN_CACHE_ENTRIES)
+def _registry_pattern(pattern: str) -> _RegistryPattern:
+    """A registry pattern compiled. HERD wrote each one, and each is matched in time
+    linear in the text (`test_the_registrys_patterns_are_the_ones_known_to_be_linear`):
+    the price of a match is no bound on a pattern that backtracks. Python's `re` is kept
+    because the two engines differ: `$` also matches before a final newline there, and a
+    text holding a lone surrogate can be matched."""
+    return _RegistryPattern(
+        re.compile(pattern).search, _RE2_PATTERN_CLASS(pattern, _RE2_OPTIONS).programsize
+    )
+
+
 class _StepBudgetSpent(Exception):
     """A judgment spent its step budget, or a step was counted outside a judgment."""
 
@@ -1128,12 +1157,14 @@ _read_cpu_clock: Callable[[], float] = time.thread_time
 class _Judgment:
     """The steps one judgment may spend and has spent, when it next reads its clock,
     the clock reading past which it stops, how many `true` subschemas it has entered
-    since `_enter_true` last read the clock, its memo of each schema's keywords, the
-    errors it has made, and those of them that hold other errors (`parents`, whose
+    since `_enter_true` last read the clock, its memo of each schema's keywords, what
+    compiles its patterns (`compile_pattern`) and those it has compiled, the errors it
+    has made, and those of them that hold other errors (`parents`, whose
     links `_release_errors` undoes once the call is done with them)."""
 
     __slots__ = (
         "clock",
+        "compile_pattern",
         "deadline",
         "errors",
         "keywords",
@@ -1151,6 +1182,7 @@ class _Judgment:
         clock: Callable[[], float],
         cpu_seconds: float,
         parents: list[Any],
+        compile_pattern: Callable[[str], Any] | None = None,
     ) -> None:
         self.limit = limit
         self.spent = 0
@@ -1159,6 +1191,7 @@ class _Judgment:
         self.next_check = _CLOCK_CHECK_STEPS
         self.trues = 0
         self.keywords: dict[int, tuple[Any, list[tuple[str, Any]]]] = {}
+        self.compile_pattern = compile_pattern or _published_pattern
         self.patterns: dict[str, Any] = {}
         self.errors = 0
         self.parents = parents
@@ -1266,7 +1299,7 @@ def _counted_match(pattern: str, text: str) -> bool:
     # cache has dropped it.
     compiled = judgment.patterns.get(pattern)
     if compiled is None:
-        compiled = judgment.patterns[pattern] = _published_pattern(pattern)
+        compiled = judgment.patterns[pattern] = judgment.compile_pattern(pattern)
         _read_clock()
     units = (1 + len(text.encode("utf-8", "surrogatepass"))) * compiled.programsize
     steps = _MATCH_BASE_STEPS + units // _MATCH_UNITS_PER_STEP
@@ -1956,9 +1989,10 @@ def _published_judgment(
     cpu_seconds: float = PUBLISHED_SCHEMA_CPU_SECONDS,
     clock: Callable[[], float] | None = None,
     parents: list[Any] | None = None,
+    compile_pattern: Callable[[str], Any] | None = None,
 ) -> tuple[jsonschema.ValidationError | None, int]:
-    """The library's best match for `config` against a cleaned published schema,
-    and the steps it spent; raises _StepBudgetSpent past `budget`,
+    """The library's best match for `config` against a cleaned published schema or a
+    registry schema, and the steps it spent; raises _StepBudgetSpent past `budget`,
     _ErrorsPastTheCap past PUBLISHED_SCHEMA_MAX_ERRORS errors made, and
     _CpuCeilingPassed once `clock` (the thread's processor time, `_cpu_clock`, unless
     given) has passed `cpu_seconds` since the judgment began, read every
@@ -1966,9 +2000,14 @@ def _published_judgment(
     the library's walk (`iter_errors`) and the choice among its errors (`best_match`,
     which drives the walk) run inside the one judgment. The errors made that hold others
     are appended to `parents` when it is given, for the caller to release
-    (`_release_errors`)."""
+    (`_release_errors`). The schema's patterns are compiled by `compile_pattern`:
+    `_published_pattern` (RE2) unless given, `_registry_pattern` for the registry's."""
     judgment = _Judgment(
-        budget, clock or _cpu_clock, cpu_seconds, [] if parents is None else parents
+        budget,
+        clock or _cpu_clock,
+        cpu_seconds,
+        [] if parents is None else parents,
+        compile_pattern,
     )
     token = _JUDGMENT.set(judgment)
     try:
@@ -2141,12 +2180,12 @@ def _bound_rule(keyword: str, bound: Any) -> str | None:
 def _disallowed_keys(error: jsonschema.ValidationError, *, published: bool) -> list[Any]:
     """The keys an `additionalProperties: false` refused, in the config object's
     order. An error the published validator made carries them (`_FieldsRefused`), so
-    a published schema's refusal text matches no pattern. Any other error's are
-    computed the way a validator judges: not in `properties`, matching no
-    `patternProperties`, each pattern matched by the engine of its path (RE2 when
-    `published`, uncounted, which only an error made outside the published validator
-    reaches, such as the library's own validator's error a test reads with
-    `show_schema_values` false; Python's `re` for the registry's)."""
+    a refusal text matches no pattern, of a published schema or the registry's. Any
+    other error's, which only an error made outside that validator reaches (the
+    library's own validator's, which the tests compare with), are computed the way a
+    validator judges: not in `properties`, matching no `patternProperties`, each pattern
+    matched, uncounted, by the engine of its path (RE2 when `published`, Python's `re`
+    for the registry's)."""
     if isinstance(error, _FieldsRefused):
         return error.fields
     instance = error.instance
@@ -2324,16 +2363,46 @@ def _refusal(
     the context of the ConfigValidationError, and no traceback a logger prints
     can carry it. A registry refusal may quote the schema's own free text
     (HERD wrote it); a published schema's refusal may not (a driver wrote it).
+
+    Both kinds of schema are judged by the one budgeted judgment
+    (`_published_judgment`). A config a published schema cannot judge raises
+    PublishedSchemaError, and the caller goes on to the registry; behind the registry
+    there is no other schema, so a config it cannot judge within the judgment's bounds
+    is refused, with CONFIG_NOT_JUDGED_TEXT whichever bound it was.
     """
     if published:
         error = _published_best_match(config, schema)
     else:
-        validator = jsonschema.Draft202012Validator(schema)
-        error = jsonschema.exceptions.best_match(validator.iter_errors(config))
+        try:
+            error = _registry_best_match(config, schema)
+        except _StepBudgetSpent:
+            return ConfigValidationError(prefix, CONFIG_NOT_JUDGED_TEXT)
     if error is None:
         return None
     text = schema_error_text(error, show_schema_values=not published)
     return ConfigValidationError(prefix, f"config failed schema validation {text}")
+
+
+def _registry_best_match(
+    config: dict[str, Any], schema: dict[str, Any]
+) -> jsonschema.ValidationError | None:
+    """The library's best match for `config` against a registry schema, by the judgment
+    and within the bounds of a published schema's (`_published_best_match`); raises
+    _StepBudgetSpent, or the subclass of the bound that ended it, when the config needs
+    more. The schema is HERD's own and within the structural bounds, so it is not read
+    first. The errors the judgment made are released as there."""
+    parents: list[Any] = []
+    try:
+        error, _ = _published_judgment(
+            config,
+            schema,
+            budget=PUBLISHED_SCHEMA_STEP_BUDGET,
+            parents=parents,
+            compile_pattern=_registry_pattern,
+        )
+        return None if error is None else _detached(error)
+    finally:
+        _release_errors(parents)
 
 
 def _published_best_match(
@@ -2416,6 +2485,51 @@ MATCH_PAST_THE_CAP_TEXT = (
     "published schema could not judge the config within "
     f"{PATTERN_MATCH_STEP_CAP} steps for one pattern match"
 )
+# The one refusal of a config the registry's schema cannot judge within the bounds of a
+# judgment, whichever of them ended it.
+CONFIG_NOT_JUDGED_TEXT = (
+    "config holds more than one schema check covers; send one with fewer or shorter values"
+)
+
+
+def registry_schema_for(connection_type: str | None, *, role: str | None = None) -> dict[str, Any]:
+    """The registry's schema for `connection_type`, or the ConfigValidationError of a
+    non-empty config on a connection type that has none. It judges nothing, so a caller
+    can ask it before a check that costs more."""
+    prefix = _refusal_prefix(role)
+    if connection_type is None:
+        raise ConfigValidationError(
+            prefix,
+            "config was provided but connection_type is missing; "
+            "cannot validate against any driver schema",
+        )
+    schema = CONFIG_SCHEMAS.get(connection_type)
+    if schema is None:
+        raise ConfigValidationError(
+            prefix,
+            f"connection_type {connection_type!r} does not accept "
+            "a configure action; remove `config` from this device",
+        )
+    return schema
+
+
+def _refusal_prefix(role: str | None) -> str:
+    return f"device {role!r}" if role else "device"
+
+
+def _judge(
+    config: dict[str, Any], schema: dict[str, Any], *, role: str | None, published: bool
+) -> None:
+    """Raise the refusal of `config` against `schema`, if there is one."""
+    refusal = _refusal(_refusal_prefix(role), config, schema, published=published)
+    if refusal is not None:
+        # Unbound as it leaves: the error's traceback holds this frame, so a frame
+        # still holding the error would make a reference cycle that keeps the
+        # frame's locals (the config, the schema) until the cycle collector runs.
+        try:
+            raise refusal
+        finally:
+            del refusal
 
 
 def validate_device_config(
@@ -2427,39 +2541,24 @@ def validate_device_config(
     """Validate a single device's config against the registry.
 
     No config (None or empty) is always allowed; it means no-op. Configs on
-    a connection_type without a schema are rejected. Known connection types
-    are validated via jsonschema.
+    a connection_type without a schema are rejected (`registry_schema_for`). Known
+    connection types are judged by the one budgeted judgment, a published schema's
+    (`_registry_best_match`).
 
     Raises ConfigValidationError with a role-prefixed message on failure so
     the caller can surface a useful 422 detail to the client. A schema refusal
     reads `<prefix>: config failed schema validation at <path>: <rule>`
     (`schema_error_text`): it names where the config is wrong and which rule it
     broke, with the registry's own allowed values, and never a value taken from
-    the config.
+    the config. A config the judgment cannot finish within its bounds (the step
+    budget, the cap on errors, the cap on one pattern match, the processor-time
+    ceiling) is refused as `<prefix>: ` and CONFIG_NOT_JUDGED_TEXT.
+
+    Synchronous: a coroutine calls it through `judge_on_a_worker`.
     """
     if not config:
         return
-
-    prefix = f"device {role!r}" if role else "device"
-
-    if connection_type is None:
-        raise ConfigValidationError(
-            prefix,
-            "config was provided but connection_type is missing; "
-            "cannot validate against any driver schema",
-        )
-
-    schema = CONFIG_SCHEMAS.get(connection_type)
-    if schema is None:
-        raise ConfigValidationError(
-            prefix,
-            f"connection_type {connection_type!r} does not accept "
-            "a configure action; remove `config` from this device",
-        )
-
-    refusal = _refusal(prefix, config, schema, published=False)
-    if refusal is not None:
-        raise refusal
+    _judge(config, registry_schema_for(connection_type, role=role), role=role, published=False)
 
 
 def validate_device_config_with_schema(
@@ -2506,15 +2605,29 @@ def validate_device_config_with_schema(
     if not config:
         return
 
-    prefix = f"device {role!r}" if role else "device"
-    cleaned = _sanitize_published_schema(schema)
+    _judge(config, _sanitize_published_schema(schema), role=role, published=True)
 
-    refusal = _refusal(prefix, config, cleaned, published=True)
-    if refusal is not None:
-        # Unbound as it leaves: the error's traceback holds this frame, so a frame
-        # still holding the error would make a reference cycle that keeps the
-        # frame's locals (the config, the schema) until the cycle collector runs.
-        try:
-            raise refusal
-        finally:
-            del refusal
+
+# One lock per event loop: asyncio primitives bind to the loop that first waits on
+# them, and the tests run many loops in one process. A service runs one loop, so there
+# it is one lock for the service.
+_WORKER_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def judge_on_a_worker(validate: Callable[..., None], *args: Any, **kwargs: Any) -> None:
+    """`validate(*args, **kwargs)`, one of the two validators above, on a worker thread
+    (`asyncio.to_thread`): THE way a coroutine validates a config.
+
+    One judgment at a time per event loop, the others waiting in turn. A caller gives its
+    database connection back before it calls this, so none is held while it waits. A
+    caller that is cancelled leaves its judgment to end by its own bounds, and the next
+    one begins.
+    """
+    loop = asyncio.get_running_loop()
+    lock = _WORKER_LOCKS.get(loop)
+    if lock is None:
+        lock = _WORKER_LOCKS[loop] = asyncio.Lock()
+    async with lock:
+        await asyncio.to_thread(validate, *args, **kwargs)

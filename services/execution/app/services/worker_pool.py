@@ -4,7 +4,8 @@ Every blocking call the service hands to a thread with `asyncio.to_thread` runs 
 the event loop's default executor: each sandbox call
 (`driver_sandbox.execute_driver_method`, through `execution_service.run_driver_action`,
 the NATS consumer, the package validator, and the health scheduler), the driver
-package extraction, the dependency install, and the loop's own `getaddrinfo`. The
+package extraction, the dependency install, the judgment of a `configure` call's
+arguments (`device_config.judge_on_a_worker`), and the loop's own `getaddrinfo`. The
 request dependencies written as plain functions (the token checks) do not: FastAPI
 runs them on anyio's own thread pool, which this module does not start (CFG-SBX-12).
 
