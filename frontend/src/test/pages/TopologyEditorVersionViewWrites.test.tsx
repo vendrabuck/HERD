@@ -1381,6 +1381,23 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 40, y: 0 });
   });
 
+  /** Opens the segment's rename and types, without leaving the field. */
+  function typeOpenName(name: string) {
+    const props = { id: "n-seg", data: SEGMENT.data, selected: false, isConnectable: true };
+    // React Flow is mocked, so the node is drawn by hand where it would be.
+    const container = screen.getByTestId("react-flow").appendChild(document.createElement("div"));
+    render(
+      <ReactFlowProvider>
+        <NetworkElementNode {...(props as unknown as Parameters<typeof NetworkElementNode>[0])} />
+      </ReactFlowProvider>,
+      { container },
+    );
+    fireEvent.doubleClick(button("Edit label for seg"));
+    const input = screen.getByRole("textbox", { name: /^Label for/ });
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: name } });
+  }
+
   // A mouse click on Commit takes the focus from an open field, which stores its text. A
   // click that moves no focus (`fireEvent.click` here) must store it all the same.
   describe("a click on Commit that moves no focus sends the text of a field still open", () => {
@@ -1390,19 +1407,7 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
       const lab = serve();
       lab.fork.canvas = BOOKED_ONLY;
       const view = await open("live");
-      const props = { id: "n-seg", data: SEGMENT.data, selected: false, isConnectable: true };
-      // React Flow is mocked, so the node is drawn by hand where it would be.
-      const container = screen.getByTestId("react-flow").appendChild(document.createElement("div"));
-      render(
-        <ReactFlowProvider>
-          <NetworkElementNode {...(props as unknown as Parameters<typeof NetworkElementNode>[0])} />
-        </ReactFlowProvider>,
-        { container },
-      );
-      fireEvent.doubleClick(button("Edit label for seg"));
-      const input = screen.getByRole("textbox", { name: /^Label for/ });
-      expect(input).toHaveFocus();
-      fireEvent.change(input, { target: { value: TYPED } });
+      typeOpenName(TYPED);
       fireEvent.click(button("Commit to reservation"));
       await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
       expect(lab.sent.forkSaves[0].nodes[1].data).toMatchObject({ element: { label: TYPED } });
@@ -1492,6 +1497,30 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(lab.sent.forkSaves).toHaveLength(1);
     expect(drawn(lab.fork.canvas)).toEqual(atClick);
   });
+
+  it.each(["Preview", "Diff"] as const)(
+    "a name still open when a click that moves no focus opens a version's %s is in the draft, back on Exit, and in the next Commit",
+    async (view) => {
+      const lab = serve();
+      lab.fork.canvas = BOOKED_ONLY;
+      await open("live");
+      fireEvent.click(button("History"));
+      await screen.findByText("v1", { selector: "span" });
+      typeOpenName("typed and not left");
+      await clickInHistory(view);
+      if (view === "Diff") fireEvent.click(button("Compare"));
+      fireEvent.click((await screen.findAllByRole("button", { name: /^Exit/ }))[0]);
+      expect(screen.queryByRole("textbox", { name: /^Label for/ })).toBeNull();
+      const named = { element: { label: "typed and not left" } };
+      expect(store().nodes[1].data).toMatchObject(named);
+      await waitFor(() => expect(lab.fork.canvas.nodes[1].data).toMatchObject(named));
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+      fireEvent.click(button("Commit to reservation"));
+      await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+      expect(lab.sent.forkSaves[0].nodes[1].data).toMatchObject(named);
+      await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    },
+  );
 
   it("a route typed and not added stays, held, through the Commit, and an import that loads meanwhile changes nothing", async () => {
     const lab = serve();

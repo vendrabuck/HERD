@@ -2237,23 +2237,43 @@ function TopologyEditorInner() {
     editorUser,
   ]);
 
-  const commitRef = useRef(handleCommitToReservation);
-  useLayoutEffect(() => {
-    commitRef.current = handleCommitToReservation;
-  }, [handleCommitToReservation]);
   // A rename and a route's row write to the canvas when their field loses the focus. A
-  // click that moves none (`element.click()`) leaves the field open, and the canvas takes
-  // no edit from here on, so the field is left first, and the Commit is the one of the
-  // render that follows, whose canvas has the text (TOPO-UIFORK-18).
-  const handleCommitPressed = useCallback(() => {
+  // click that moves none (`element.click()`) leaves the field open, so a Commit, a fork
+  // version's preview, and a diff leave it first, and then act in the render that follows,
+  // whose canvas has the text (TOPO-UIFORK-18): the refs below hold that render's handlers.
+  // A Restore needs no such call: its confirm dialog takes the focus.
+  const leaveOpenField = useCallback(() => {
     const field = document.activeElement;
     if (field instanceof HTMLInputElement && canvasAreaRef.current?.contains(field)) {
       flushSync(() => field.blur());
     }
+  }, []);
+  const commitRef = useRef(handleCommitToReservation);
+  const forkPreviewRef = useRef(forkPreview);
+  useLayoutEffect(() => {
+    commitRef.current = handleCommitToReservation;
+    forkPreviewRef.current = forkPreview;
+  });
+  const handleCommitPressed = useCallback(() => {
+    leaveOpenField();
     // Counted until its last request is answered, leaving the page included, so
     // the editor opened again reads the fork as the Commit left it.
     void trackForkWrite(reservationId!, commitRef.current());
-  }, [reservationId]);
+  }, [leaveOpenField, reservationId]);
+  const startForkPreview = useCallback<typeof forkPreview.startPreview>(
+    (version) => {
+      leaveOpenField();
+      forkPreviewRef.current.startPreview(version);
+    },
+    [leaveOpenField],
+  );
+  const startForkDiff = useCallback<typeof forkPreview.startDiff>(
+    (base, compare) => {
+      leaveOpenField();
+      forkPreviewRef.current.startDiff(base, compare);
+    },
+    [leaveOpenField],
+  );
 
   const handleCancelLiveEdit = useCallback(() => {
     navigate("/reservations");
@@ -3062,7 +3082,7 @@ function TopologyEditorInner() {
               versions={fork?.versions ?? []}
               isActiveReservation={liveReservation?.status === "ACTIVE"}
               draftRestoredFromId={fork?.draft_restored_from_id ?? null}
-              preview={forkPreview}
+              preview={{ ...forkPreview, startPreview: startForkPreview, startDiff: startForkDiff }}
               isCommitting={isCommitting}
               onClose={closeForkHistory}
             />

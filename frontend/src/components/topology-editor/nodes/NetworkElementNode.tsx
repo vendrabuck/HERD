@@ -17,9 +17,9 @@ export function NetworkElementNode({
   selected,
   isConnectable,
 }: NodeProps<NetworkElementNodeType>) {
-  // False while the page's canvas takes no edit (its `nodesConnectable`). A Commit ends an
-  // open rename before it holds the canvas (TOPO-UIFORK-18); a version preview opened by a
-  // click that moves no focus does not, and what is typed then must not go into its canvas.
+  // False while the page's canvas takes no edit (its `nodesConnectable`). Live edit ends an
+  // open rename before a Commit, a version's preview, or a diff begins (TOPO-UIFORK-18); one
+  // open all the same must not write into the canvas on screen then.
   const isHeld = isConnectable === false;
   // Issue #1784: the stored `data` and `data.element` can be null or absent
   // (canvasRecord): one that is not an object draws as an element of unknown
