@@ -57,12 +57,13 @@ deactivated_by_sync=False, admin intent outranking the directory.
 import asyncio
 import contextlib
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from herd_common import advisory_lock
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -348,17 +349,16 @@ class _Tally:
     def detail(self) -> dict:
         return {name: cat.dump() for name, cat in self._categories.items() if cat.records}
 
-    def apply_to(self, run: LdapSyncRun) -> None:
-        """Write the counters and detail onto the run row. Status, error,
-        and finished_at are run-level machinery outcomes, not tally state,
-        and stay the caller's responsibility."""
-        run.users_provisioned = self.users_provisioned
-        run.members_added = self.members_added
-        run.members_removed = self.members_removed
-        run.members_skipped = self.members_skipped
-        run.users_deactivated = self.users_deactivated
-        run.users_reactivated = self.users_reactivated
-        run.detail = self.detail()
+    def counts(self) -> dict[str, int]:
+        """The run row's counter columns, by name."""
+        return {
+            "users_provisioned": self.users_provisioned,
+            "members_added": self.members_added,
+            "members_removed": self.members_removed,
+            "members_skipped": self.members_skipped,
+            "users_deactivated": self.users_deactivated,
+            "users_reactivated": self.users_reactivated,
+        }
 
 
 def _classify_auth_source_and_active(
@@ -1152,6 +1152,174 @@ async def _apply_sweep_flips(
     return applied_deactivated, applied_reactivated
 
 
+# The last write of a run's row (IAM-RUN-7). A connection that is gone may take any time
+# to say so, so each try is bounded (the value of LOCK_HELD_READ_DEADLINE_SECONDS below:
+# no answer in that time counts as none). The window bounds the tries together, since the
+# run still holds its slot, and a cancelled run its process: long enough for a try cut off
+# at its bound and one more on a new connection, and for a Postgres that restarts.
+OUTCOME_TRY_SECONDS = 5
+OUTCOME_WINDOW_SECONDS = 10
+OUTCOME_PAUSE_SECONDS = 1
+# How long Postgres lets the transaction of one try sit idle before it ends that session
+# itself. A network that drops between the write and its commit, unnoticed by the server,
+# would otherwise leave the old session holding the row's lock, and every later try would
+# wait for it. The write is answered, or given up and cancelled, at most
+# OUTCOME_TRY_SECONDS after its try began, so a first try's lock is gone after
+# 5 + 3 = 8 of the window's 10 seconds, and the second try, which waits for it by then,
+# still has 2 to write the row. No step of a try waits for anything but Postgres, so only
+# a process that stalls this long between two statements loses a live transaction to it,
+# and that is a failed try like any other.
+OUTCOME_IDLE_SECONDS = 3
+
+# What no Postgres text column takes: a NUL, and a surrogate code point, which no UTF-8
+# text can hold (the characters execution's storable_driver_value replaces, #1804).
+_UNSTORABLE_CHARACTER = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable_text(value: str) -> str:
+    """`value` with each character a text column refuses as its JSON escape (`\\u0000`).
+    An exception's text can quote one a directory sent; every try at the run's row would
+    be refused for it, and the run's outcome lost with the text."""
+    return _UNSTORABLE_CHARACTER.sub(lambda found: f"\\u{ord(found[0]):04x}", value)
+
+
+async def _drop_uncommitted_work(db: AsyncSession) -> asyncio.CancelledError | None:
+    """Roll back what the run had not committed. A failure is dropped: it means the
+    run's connection is gone, and the uncommitted work with it. Bounded, since a
+    connection that is gone may not answer. A cancellation that arrives here is
+    returned, to be raised once the run's outcome is written."""
+    try:
+        async with asyncio.timeout(OUTCOME_TRY_SECONDS):
+            await db.rollback()
+    except asyncio.CancelledError as exc:
+        return exc
+    except Exception:
+        pass
+    return None
+
+
+async def _write_outcome(db: AsyncSession, run_id: uuid.UUID, outcome: dict) -> str | None:
+    """One try at the run row's last write, and its commit.
+
+    A compare-and-swap like the reaper's: it changes this run's row only while it is
+    `running`, so a row the reaper has ended keeps what the reaper wrote. A row that
+    already has this outcome's own finished_at counts as a match: an earlier try was
+    committed and its answer lost. Returns None when the row holds the outcome, else the
+    status the row has ("missing" without a row). RETURNING, and the read when nothing
+    matched, also reload the caller's run object, which a rollback expires.
+
+    On Postgres the transaction first bounds its own idle time (OUTCOME_IDLE_SECONDS), on
+    the connection that then writes the row and before it takes the row's lock. SET LOCAL
+    ends with the transaction, so the connection goes back to the pool without it.
+    """
+    reload = {"populate_existing": True}
+    if advisory_lock.is_postgres_dialect(db.get_bind().dialect.name):
+        idle_ms = int(OUTCOME_IDLE_SECONDS * 1000)
+        await db.execute(text(f"SET LOCAL idle_in_transaction_session_timeout = '{idle_ms}ms'"))
+    written = await db.execute(
+        update(LdapSyncRun)
+        .where(
+            LdapSyncRun.id == run_id,
+            or_(
+                LdapSyncRun.status == "running",
+                LdapSyncRun.finished_at == outcome["finished_at"],
+            ),
+        )
+        .values(**outcome)
+        .returning(LdapSyncRun)
+        .execution_options(synchronize_session=False, **reload)
+    )
+    kept = None
+    if written.scalar_one_or_none() is None:
+        row = await db.get(LdapSyncRun, run_id, **reload)
+        kept = "missing" if row is None else row.status
+    await db.commit()
+    return kept
+
+
+async def _finish_run(
+    db: AsyncSession,
+    run_id: uuid.UUID,
+    *,
+    status: str,
+    error: str | None,
+    tally: _Tally,
+    cancelled: asyncio.CancelledError | None,
+) -> None:
+    """Record how the run ended: in the log first, then in its row (IAM-RUN-7).
+
+    The log line comes before the first try, so the status and the counts are in the
+    log whatever becomes of the write. A try that fails is rolled back, which gives a dead
+    connection up, so the next one takes a new one and a pool of one is enough
+    (IAM-SERIAL-4). The second follows at once and the later ones after a pause, until
+    the window is over. Then the failure is logged and raised, and the row stays
+    `running` for the reaper (IAM-RUN-6).
+
+    A cancellation during the write does not end the tries, or it would cost the row an
+    outcome the run already has; it is raised when they are over. So is `cancelled`, the
+    one the run was stopped by, and always instead of the write's own failure: the
+    shutdown in main.py waits for a CancelledError and nothing else.
+    """
+    fields = {"run_id": str(run_id), "status": status, **tally.counts()}
+    logger.info(
+        "LDAP sync run finished: %s",
+        status,
+        extra={"action": "ldap_sync_run_finished", **fields},
+    )
+    outcome = {
+        "status": status,
+        "error": error,
+        "finished_at": datetime.now(timezone.utc),
+        "detail": tally.detail(),
+        **tally.counts(),
+    }
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + OUTCOME_WINDOW_SECONDS
+    tries, pause = 0, 0
+    while True:
+        tries += 1
+        try:
+            if pause:
+                await asyncio.sleep(pause)
+            async with asyncio.timeout_at(min(deadline, clock() + OUTCOME_TRY_SECONDS)):
+                kept = await _write_outcome(db, run_id, outcome)
+            break
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            failure = exc
+        except Exception as exc:
+            failure = exc
+        cancelled = await _drop_uncommitted_work(db) or cancelled
+        pause = 0 if tries == 1 else OUTCOME_PAUSE_SECONDS
+        if clock() + pause >= deadline:
+            logger.error(
+                "LDAP sync run finalize commit failed",
+                exc_info=failure,
+                extra={
+                    "action": "ldap_sync_run_finalize_commit_failed",
+                    "tries": tries,
+                    **fields,
+                },
+            )
+            raise (cancelled or failure) from None
+        logger.warning(
+            "LDAP sync run could not write its outcome; it tries again on a new connection",
+            extra={
+                "action": "ldap_sync_run_outcome_retry",
+                "run_id": str(run_id),
+                "tries": tries,
+                "error_class": type(failure).__name__,
+            },
+        )
+    if kept is not None:
+        logger.warning(
+            "LDAP sync run's row was already ended; its outcome is only in this log",
+            extra={"action": "ldap_sync_run_already_ended", "row_status": kept, **fields},
+        )
+    if cancelled is not None:
+        raise cancelled
+
+
 async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
     """Execute the reconcile pass against an already-committed run row.
 
@@ -1182,16 +1350,8 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
     recorded error. No new status value: the five-valued vocabulary
     (running/success/partial/aborted/failed) is unchanged.
 
-    A second cancellation edge case: the shutdown interruption that raised
-    CancelledError can leave the session broken enough that the finally's
-    own finalize commit ALSO raises. Left unguarded, that would replace the
-    propagating CancelledError with the commit's exception (an exception
-    raised in a finally always supersedes the try's active exception),
-    which main.py's shutdown handler does not match, stranding the run row
-    at status "running" forever. The finally wraps that commit in its own
-    try/except: it logs the failure and, if a cancellation was in flight,
-    re-raises that CancelledError explicitly so the caller still observes
-    it.
+    The finally is _finish_run, which writes the outcome on a new connection when
+    the session's own is gone, and lets a cancellation win over a write that fails.
     """
     run_id = run.id
     logger.info(
@@ -1201,11 +1361,9 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
     tally = _Tally()
     status = "failed"
     error: str | None = None
-    # Set only by the CancelledError arm below, and read only by the
-    # finally's commit-failure handler: captures the original cancellation
-    # so a finalize-commit failure during shutdown re-raises IT, not the
-    # commit's own exception (see the finally block for why).
-    pending_cancel: asyncio.CancelledError | None = None
+    # The cancellation the caller still has to see: the one that stopped the run, or
+    # one that arrived in the rollback of an arm below.
+    cancelled: asyncio.CancelledError | None = None
     try:
         mappings = (
             await db.execute(
@@ -1277,14 +1435,12 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
         # finally's commit would flush that partial write together with the
         # run-row finalization, silently landing a half-applied membership
         # change alongside a "failed" run. In this arm and the next two the
-        # cause is recorded first: the rollback raises when the run's own
-        # connection is gone (a Postgres restart), and the finally's commit,
-        # on this same session, then takes a new connection.
+        # cause is recorded first, and the rollback may fail: the run's own
+        # connection can be gone (a Postgres restart), and the finally's
+        # write, on this same session, then takes a new one.
         error = "cancelled during service shutdown"
-        pending_cancel = exc
-        # suppress(Exception) lets a cancellation through, here and below.
-        with contextlib.suppress(Exception):
-            await db.rollback()
+        cancelled = exc
+        await _drop_uncommitted_work(db)
         raise
     except SyncLockLost as exc:
         error = LOCK_LOST_ERROR
@@ -1297,63 +1453,16 @@ async def execute_run(db: AsyncSession, run: LdapSyncRun) -> LdapSyncRun:
                 "error_class": exc.error_class,
             },
         )
-        with contextlib.suppress(Exception):
-            await db.rollback()
+        cancelled = await _drop_uncommitted_work(db)
     except Exception as exc:
-        error = str(exc)
+        error = _storable_text(str(exc))
         logger.exception(
             "LDAP sync run failed",
             extra={"action": "ldap_sync_run_failed", "run_id": str(run_id)},
         )
-        with contextlib.suppress(Exception):
-            await db.rollback()
+        cancelled = await _drop_uncommitted_work(db)
     finally:
-        tally.apply_to(run)
-        run.status = status
-        run.error = error
-        run.finished_at = datetime.now(timezone.utc)
-        try:
-            await db.commit()
-        except Exception:
-            # The session can be broken by the very interruption that
-            # raised CancelledError above (e.g. a cancelled await mid
-            # asyncpg call), so this finalize commit can itself raise. Log
-            # it (it means the run row never reached its terminal status,
-            # left showing "running"): a silent swallow here would hide a
-            # corpse row with no trace. Then decide what propagates: raising
-            # bare from inside this except would normally REPLACE whichever
-            # exception was already active when the finally started
-            # (Python's finally-supersedes-try rule, not specific to any
-            # version) with this commit failure, which is exactly the bug
-            # this branch exists to close. When the try block was already
-            # unwinding for cancellation, the caller must still observe
-            # CancelledError (main.py's shutdown handling only matches on
-            # that type; anything else strands the row uncleaned AND misses
-            # shutdown's own except), so pending_cancel is re-raised
-            # explicitly instead. Any other path (no pending cancel) keeps
-            # today's behavior: the commit failure itself propagates.
-            logger.exception(
-                "LDAP sync run finalize commit failed",
-                extra={"action": "ldap_sync_run_finalize_commit_failed", "run_id": str(run_id)},
-            )
-            if pending_cancel is not None:
-                raise pending_cancel from None
-            raise
-        logger.info(
-            "LDAP sync run finished: %s",
-            status,
-            extra={
-                "action": "ldap_sync_run_finished",
-                "run_id": str(run_id),
-                "status": status,
-                "users_provisioned": tally.users_provisioned,
-                "members_added": tally.members_added,
-                "members_removed": tally.members_removed,
-                "members_skipped": tally.members_skipped,
-                "users_deactivated": tally.users_deactivated,
-                "users_reactivated": tally.users_reactivated,
-            },
-        )
+        await _finish_run(db, run_id, status=status, error=error, tally=tally, cancelled=cancelled)
     return run
 
 
