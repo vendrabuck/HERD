@@ -276,7 +276,7 @@ Save never replaces a canvas that was stored after yours was loaded (issue #1813
 
 ### Reserving a canvas you have not saved
 
-A reservation gets the devices, lines, and routes of the topology as last saved. When the canvas on screen differs from it in one of them, **Reserve Topology** asks **Save before you reserve?**: **Save and reserve** saves the canvas and opens the reservation form, and **Keep editing** goes back with nothing reserved. On a topology you may not save it says **You cannot save this topology** and offers **Clone topology**, which puts the canvas on screen in a topology of your own and opens it. A moved device, a renamed network element, one with no line, or a dynamic placeholder does not ask. **Create** reads the saved topology once more, so one that somebody else saved while the form was open is not reserved without asking.
+A reservation gets the devices, lines, and routes of the topology as last saved. When the canvas on screen differs from it in one of them, **Reserve Topology** asks **Save before you reserve?**: **Save and reserve** saves the canvas and opens the reservation form, and **Keep editing** goes back with nothing reserved. On a topology you may not save it says **You cannot save this topology** and offers **Clone topology**, which puts the canvas on screen in a topology of your own and opens it; to reserve the saved one instead, reload the page first. A moved device, a renamed network element, one with no line, or a dynamic placeholder does not ask. **Create** reads the saved topology once more, so when somebody else saved other devices, lines, or routes while the form was open, it asks again and reserves nothing.
 
 ## Topology templates
 

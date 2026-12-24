@@ -2080,8 +2080,9 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   counting every blocking problem and the list naming the first three; with no intent it
   does not validate. Each problem is labelled `<device>[<index>] <reason>`, the device's
   name through `isolated` (`containedText` of it between U+2068 and U+2069; CONVENTIONS,
-  Toasts), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleSave`); `frontend/src/lib/l3.ts` (`routeProblemLabel`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Toasts), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). The Save is done
+  without waiting for this check (issue #2343). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`saveNaming`, `checkSavedRoutes`); `frontend/src/lib/l3.ts` (`routeProblemLabel`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.L3Routing.test.tsx` (`does not call validate after a save when the canvas carries no data.l3`, `calls validate after a save when the canvas carries data.l3, and toasts the problem count with device[index] reason labels`, `does not toast an error or mark the badge invalid for a duplicate-only validate result`, `names the first three problems of four and counts all four in the toast (issue #1854)`, `the problem toast holds a device name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`); `frontend/src/test/lib/l3.test.ts` (`holds a device name with %s inside its isolate, the label around it exact (issue #1854)`)
 - **TOPO-UI-9.** Reserve is enabled for a canvas with devices or placeholders and
   disabled while any line is invalid; it sends placeholders as dynamic requests, count
@@ -2090,40 +2091,58 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   its dynamic requests are the person's own canvas's, never the version's, also in a
   reservation dialog opened before the version landed (issue #2242). \
   A booking takes its devices from the form and its lines and routes from the topology as
-  stored (RES-TOPO-1, TOPO-FORK-2), so the form opens at once only when the person's canvas
-  (`persistableCanvas`) and the stored one give the same booking (issue #2343). One
-  comparison decides, `bookingDiffers`: the devices, each id once, whatever node holds it;
+  stored (RES-TOPO-1, TOPO-FORK-2), so the form opens at once only when the person's
+  canvas (`persistableCanvas`) and the stored one give the same booking (issue #2343). One
+  comparison decides, `bookingDiffers`: the devices, each id once, whatever node holds it,
+  a network element that carries one included, since the server counts it (issue #1005);
   the lines, each as often as it is drawn, by the device or network element at each end,
   the port named on each, and the layer, whichever way round the line was drawn; and the
   distinct routes of each device. The wiring does not read the layer, but the
-  reservation's drawing shows it. Nothing else counts: a moved node, a renamed network
-  element or one with no line, a dynamic placeholder, a proposal under review, a
-  selection, the selected layer. A stored device still marked as proposed counts, since
-  the server counts it and the load leaves it off the canvas (TOPO-UI-40). \
+  reservation's drawing shows it. The order of the lines and the way round one was drawn
+  are not compared, though the cables chosen under a line can depend on them
+  (TOPO-PCHOICE-1, TOPO-PCHOICE-4); the reservation gets the stored canvas's. Nothing else
+  counts: a moved node, a renamed network element or one with no line, a dynamic
+  placeholder, a proposal under review, a selection, the selected layer. A stored device
+  still marked as proposed counts, since the server counts it and the load leaves it off
+  the canvas (TOPO-UI-40). \
   When they differ, Reserve Topology asks first and nothing is sent until it is answered:
   `Save before you reserve?`, `The canvas on screen is not the saved topology. A
   reservation gets the devices, lines, and routes of the saved one.`, with `Save and
   reserve` and `Keep editing`. Save and reserve is a plain Save (TOPO-UI-37), then the
-  form; when a Save already out has settled the difference, it sends none. A save that
-  fails opens no form and says why; one refused because the topology changed opens that
-  dialog instead. A person who may not save the topology (TOPO-EDIT-1) is asked `You
-  cannot save this topology`, `The canvas on screen is not the saved topology, and a
-  reservation gets the devices, lines, and routes of the saved one. Only the person who
-  created this topology or an admin can save it. Clone it to keep this canvas as a topology
-  of your own, then reserve the clone.`, with `Clone topology` and `Keep editing`. Clone
-  topology clones it as `<name> (copy)`, the name cut so that the whole is at most 100
-  characters, saves the canvas on screen in the clone, and opens the clone; when that save
-  fails the editor stays, and a message that stays until dismissed says what the clone
-  holds. While the account is not read yet the save is offered, and cabling judges it. \
+  form, which does not wait for the check of the saved routes (TOPO-UI-8); when a Save
+  already out has settled the difference, it sends none. A save that fails opens no form
+  and says why; one refused because the topology changed opens that dialog instead. A
+  person who may not save the topology (TOPO-EDIT-1) is asked `You cannot save this
+  topology`, `The canvas on screen is not the saved topology, and a reservation gets the
+  devices, lines, and routes of the saved one. Only the person who created this topology
+  or an admin can save it. Clone it to keep this canvas as a topology of your own, then
+  reserve the clone.`, with `Clone topology` and `Keep editing`. `To reserve the saved one
+  instead, reload the page first.` follows unless the saved canvas this page last read
+  shows that a reload would not help (`isReservableAsSaved`): it holds no device, or the
+  load or the form leaves out something of it that the server counts, as a device still
+  marked as proposed or one a network element carries. Clone topology clones it as `<name>
+  (copy)`, the name cut so that the whole is at most 100 characters, saves the canvas on
+  screen in the clone with the version description typed, if any, and opens the clone.
+  When that save fails the editor stays, and a message that stays until dismissed names
+  the clone and says that it holds either that canvas or the topology as last saved, since
+  a lost answer can hide a save that was stored; pressing Clone topology again makes
+  another clone. While the account is not read yet the save is offered, and cabling judges
+  it. \
   Create reads the topology again before it books: when it no longer gives the booking on
   screen the form closes and the question is asked, and when it cannot be read, or is
-  gone, nothing is booked, the form stays, and a toast reads `Nothing was reserved, because
-  the saved topology could not be read. Try again.` Cancel while that read is out books
-  nothing. Limit: a save by another tab or person that lands between that read and the
-  booking is not seen, since a booking names no topology revision; and a reservation that
-  starts later takes the topology as stored at its start. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allDeviceIds`, `dynamicPrefill`, `heldByVersion`, `canvasIsBookable`, `maySaveTopology`, `handleSaveAndReserve`, `handleCloneToReserve`, `savedTopologyIsBookable`); `frontend/src/lib/bookedCanvas.ts` (`bookingDiffers`); `frontend/src/lib/reserveQuestion.ts` (`SAVE_TO_RESERVE_TEXT`, `CLONE_TO_RESERVE_TEXT`, `SAVED_TOPOLOGY_UNREAD_TEXT`, `cloneNameOf`, `clonedToReserveText`, `clonedWithoutCanvasText`); `frontend/src/components/topology-editor/ReserveQuestionDialog.tsx` (`ReserveQuestionDialog`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`beforeCreate`) \
-  Pinned by: `frontend/src/test/lib/bookedCanvas.test.ts` (`bookingDiffers: a booking would hold something else (issue #2343)`, `bookingDiffers: a booking would hold the same`); `frontend/src/test/lib/canvasLoadComparisons.test.ts` (`a stored canvas and its loaded form read as the same canvas (issue #1653)`); `frontend/src/test/lib/reserveQuestion.test.ts` (`names %s so that cabling takes it`, `says what the clone holds, with the name isolated, and which planned instances it does not`); `frontend/src/test/pages/TopologyEditorReserveAsks.test.tsx` (`Reserve Topology asks before it books a canvas that is not the saved one (issue #2343)`, `Save and reserve stores the canvas, then opens the form, which books what was stored`, `a save that fails (%s) says why, opens no form, and books nothing`, `a save refused because the topology changed opens that dialog, not the form`, `a Save already out when the question opens settles it: no second save is sent`, `planned instances are kept through Save and reserve`, `a stored device still marked as proposed, which the load leaves off the canvas, is asked about`, `Create reads the topology again, books nothing, and asks`, `a save elsewhere that only moved a node does not stop the booking`, `a topology that cannot be read (%s) books nothing, says so, and keeps the form`, `Cancel while the topology is read again books nothing and asks nothing`, `is told so and offered Clone, never a save; the clone holds the canvas on screen and opens`, `reserves an unchanged canvas with no question`, `an %s may save it, and is asked to`, `a clone that fails says why and changes nothing`, `a clone that could not take the canvas says what it holds, and the canvas stays`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`waits for it, asks once for two presses, and then books once`, `books nothing when it answers false, and may be pressed again`, `books nothing when the dialog is gone before it answers`); `tests/e2e/test_reserve_books_the_saved_canvas_playwright.py` (`test_a_device_added_and_not_saved_is_saved_before_it_is_booked`, `test_a_topology_saved_elsewhere_while_the_form_is_open_is_not_booked`, `test_a_person_who_may_not_save_is_offered_a_clone_of_the_canvas_on_screen`); `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a reservation dialog opened before the version lands books the person's devices and planned instances`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`enables Reserve for a placeholder-only canvas (dynamic-only booking)`, `reserving sends device_ids plus dynamic_requests expanded count-per-template`)
+  gone, nothing is booked, the form stays, and a toast reads `Nothing was reserved,
+  because the saved topology could not be read. Try again.` Cancel while that read is out
+  books nothing, and its answer then says and changes nothing. Limit: a booking names no
+  topology revision, so nothing compares the form with a save by another tab or person
+  that lands after that read. The topology is judged as stored when the booking arrives: a
+  saved device the booking leaves out, a line with no path, or an invalid route refuses it
+  (RES-TOPO-2 to RES-TOPO-4), while a device taken off, or a line or route taken off,
+  added, or changed to another valid one, goes through without a word, and so does the
+  topology deleted, whose reservation has an empty drawing (RES-TOPO-5). The drawing and
+  the lines are then copied from the topology as stored when the reservation turns
+  `ACTIVE` (TOPO-FORK-2), which for one that starts later is at its start. \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allDeviceIds`, `dynamicPrefill`, `heldByVersion`, `canvasIsBookable`, `maySaveTopology`, `handleSaveAndReserve`, `handleCloneToReserve`, `savedTopologyIsBookable`); `frontend/src/lib/bookedCanvas.ts` (`bookingDiffers`, `isReservableAsSaved`); `frontend/src/lib/reserveQuestion.ts` (`SAVE_TO_RESERVE_TEXT`, `CLONE_TO_RESERVE_TEXT`, `RELOAD_TO_RESERVE_TEXT`, `SAVED_TOPOLOGY_UNREAD_TEXT`, `cloneNameOf`, `clonedToReserveText`, `clonedWithoutCanvasText`); `frontend/src/components/topology-editor/ReserveQuestionDialog.tsx` (`ReserveQuestionDialog`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`beforeCreate`) \
+  Pinned by: `frontend/src/test/lib/bookedCanvas.test.ts` (`bookingDiffers: a booking would hold something else (issue #2343)`, `bookingDiffers: a booking would hold the same`, `isReservableAsSaved: the topology, read again, can be reserved with no save (issue #2343)`); `frontend/src/test/lib/canvasLoadComparisons.test.ts` (`a stored canvas and its loaded form read as the same canvas (issue #1653)`); `frontend/src/test/lib/reserveQuestion.test.ts` (`names %s so that cabling takes it`, `says what the clone holds, with the name isolated, and which planned instances it does not`); `frontend/src/test/pages/TopologyEditorReserveAsks.test.tsx` (`Reserve Topology asks before it books a canvas that is not the saved one (issue #2343)`, `Save and reserve stores the canvas, then opens the form, which books what was stored`, `Save and reserve does not wait for the check of the saved routes, which still names a bad one`, `a save that fails (%s) says why, opens no form, and books nothing`, `a save refused because the topology changed opens that dialog, not the form`, `a Save already out when the question opens settles it: no second save is sent`, `planned instances are kept through Save and reserve`, `a stored device still marked as proposed, which the load leaves off the canvas, is asked about`, `Create reads the topology again, books nothing, and asks`, `a save elsewhere that only moved a node does not stop the booking`, `a topology that cannot be read (%s) books nothing, says so, and keeps the form`, `Cancel while the topology is read again books nothing and asks nothing`, `a read that fails after Cancel says nothing`, `a read answered after Cancel does not replace the topology saved from here since`, `is told so and offered Clone, never a save; the clone holds the canvas on screen and opens`, `is asked when only the owner changed the topology, and told how to reserve it as saved`, `is not told to reload when that would not help: the saved topology %s`, `the clone opens with a message that names it: with an edit %s`, `a person who left the editor while the clone was being saved is not taken to it`, `reserves an unchanged canvas with no question`, `an %s may save it, and is asked to`, `a clone that fails says why and changes nothing`, `a clone whose save failed is named, with what it may hold, and the canvas stays: %s`, `a person who left the editor before the clone's save failed is told of the clone, not of a page they left`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`waits for it, asks once for two presses, and then books once`, `books nothing when it answers false, and may be pressed again`, `books nothing when the dialog is gone before it answers`); `tests/e2e/test_reserve_books_the_saved_canvas_playwright.py` (`test_a_device_added_and_not_saved_is_saved_before_it_is_booked`, `test_a_topology_saved_elsewhere_while_the_form_is_open_is_not_booked`, `test_a_person_who_may_not_save_is_offered_a_clone_of_the_canvas_on_screen`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`Reserve in the window asks, and with the restored canvas on screen opens the form and saves nothing`, `Save and reserve in the window opens no form once the restored canvas landed before the save was answered`); `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a reservation dialog opened before the version lands books the person's devices and planned instances`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`enables Reserve for a placeholder-only canvas (dynamic-only booking)`, `reserving sends device_ids plus dynamic_requests expanded count-per-template`)
 - **TOPO-UI-10.** Save as Template sends the topology id and name; a failure shows the
   server's detail and keeps the dialog open. \
   Enforced in: `frontend/src/api/topologyTemplates.ts` (`useCreateTemplateFromTopology`) \
@@ -2371,11 +2390,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
 - **TOPO-UI-27.** A navigation the editor performs itself after a success does not ask:
   after an AI commit it opens the new topology without asking unless edits other than the
   committed proposal are unsaved on this one, and then it asks. The page needs no check of
-  its own for that: a proposal is no unsaved edit (TOPO-UI-24), so the guard's last render,
-  made while the proposal was on the canvas, already judged the other edits alone, against
-  the canvas from before the Restore while one is in flight (`unsavedBaseline`, issue
-  #1659). Save, Save as Template, and Reserve navigate nowhere; the editor has
-  no Delete (issue #1342). \
+  its own for that: a proposal is no unsaved edit (TOPO-UI-24), so the guard's last
+  render, made while the proposal was on the canvas, already judged the other edits alone,
+  against the canvas from before the Restore while one is in flight (`unsavedBaseline`,
+  issue #1659). Save and Save as Template navigate nowhere, and Reserve only through Clone
+  topology, which opens the clone without asking once the clone holds the canvas
+  (TOPO-UI-9); a proposal under review and placeholders are not in it. The editor has no
+  Delete (issue #1342). \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`hasUnsavedChanges`, `unsavedBaseline`); `frontend/src/lib/forkDiff.ts` (`canvasHasUnsavedEdits`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorPage.UnsavedChanges.test.tsx` (`after an AI commit it opens the new topology without asking, though the proposal made the canvas dirty`, `after an AI commit it still asks when other edits are unsaved here`, `after an AI commit it still asks when a node was moved here`, `an AI commit while a Restore's canvas is held, with nothing else edited, opens the new topology without asking`)
 - **TOPO-UI-28.** Signing out is never held behind the confirm, by decision (issue #1342):

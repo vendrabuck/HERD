@@ -635,10 +635,10 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     expect(lab.sent.bookings).toEqual([]);
   });
 
-  it.each<[string, CanvasData]>([
+  it.each([
     ["holds a device still marked as proposed", { ...STORED, nodes: [...STORED.nodes, deviceNode("n-p", "d-p", { isProposal: true })] }],
     ["was emptied", { nodes: [], edges: [] }],
-  ])("is not told to reload when that would not help: the saved topology %s", async (_label, canvas) => {
+  ])("is not told to reload when that would not help: the saved topology %s", async (_label, canvas: CanvasData) => {
     signInAs("u-other");
     const lab = serve();
     await open();
