@@ -2232,7 +2232,8 @@ removes exactly that when the switch is no longer needed.
   check, TOPO-L3-12; #1493), counted by the WIRE-L3-8 identity so a duplicate counts
   once. This bounds what a drive configures, not what a switch holds: a pin stored
   before the limit keeps its routes, a FAILED pin's record can grow past it
-  (WIRE-L3-19), and inventory's config schema and config-apply jobs are not limited.
+  (WIRE-L3-19), and inventory's config schema and config-apply jobs hold no route limit
+  (a config is held to the bounds of its schema check alone, CFG-SCHEMA-17).
   Execution refuses a route set over the limit before any driver call, with the fixed
   reason `l3_too_many_routes`, in two places. The drive gate checks it first, before the
   VRF check and any inventory read, so intent stored before the limit existed is refused

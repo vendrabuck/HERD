@@ -11,6 +11,7 @@ from herd_common.device_config import (
     ConfigValidationError,
     PublishedSchemaError,
     connection_type_supports_configure,
+    judge_on_a_worker,
     validate_device_config,
     validate_device_config_with_schema,
 )
@@ -1031,9 +1032,14 @@ async def _drive_run(
     if action == "configure":
         try:
             published_schema = await get_driver_config_schema(db, driver_id)
+            # Nothing is pending: the commit ends the read, so a run waiting for its turn
+            # to be judged holds no pooled connection. A commit, not close(): the run is
+            # written again below through this session.
+            await db.commit()
             judged = False
             try:
-                validate_device_config_with_schema(
+                await judge_on_a_worker(
+                    validate_device_config_with_schema,
                     connection_type or None,
                     method_kwargs,
                     schema=published_schema,
@@ -1053,7 +1059,8 @@ async def _drive_run(
             if not judged:
                 # Past the handling of the PublishedSchemaError, as inventory does: a
                 # registry refusal carries no published-schema error as its context.
-                validate_device_config(
+                await judge_on_a_worker(
+                    validate_device_config,
                     connection_type or None,
                     method_kwargs,
                     role=device_data.get("name") or None,
