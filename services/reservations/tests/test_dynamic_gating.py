@@ -23,6 +23,7 @@ import respx
 from app.database import Base, engine, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.outbox import OutboxEvent
 from app.models.reservation import (
     Reservation,
     ReservationDynamicRequest,
@@ -526,6 +527,38 @@ async def test_mixed_patch_through_the_route_is_200(client, patch_seams):
             f"/{rid}", json={"device_ids": [str(PHYS_A), str(PHYS_B), str(INSTANCE)]}
         )
     assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    ("asked", "removed"),
+    [
+        ([PHYS_A, INSTANCE], []),
+        ([PHYS_A, PHYS_B, INSTANCE], []),
+        ([PHYS_B, INSTANCE], [PHYS_A]),
+        ([PHYS_A], [INSTANCE]),
+    ],
+    ids=["unchanged", "one-added", "one-replaced", "instance-left-out"],
+)
+async def test_the_event_names_an_instance_as_removed_only_when_the_patch_leaves_it_out(
+    client, patch_seams, asked, removed
+):
+    """Issue #2320: execution destroys the instance whose device `removed_device_ids`
+    names (DYN-DESTROY-2), so a caller that means to keep it has to name it."""
+    rid = await _insert_mixed()
+    with (
+        patch(f"{SVC}._fetch_devices", new=_inventory(DEVICES)),
+        patch(
+            "app.routers.reservations._fetch_visible_device_ids",
+            new=AsyncMock(return_value={str(PHYS_A), str(PHYS_B), str(INSTANCE)}),
+        ),
+    ):
+        resp = await client.patch(f"/{rid}", json={"device_ids": [str(d) for d in asked]})
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()["device_ids"]) == {str(d) for d in asked}
+    async with Session() as s:
+        (event,) = (await s.execute(select(OutboxEvent))).scalars().all()
+    assert event.subject == "herd.reservations.updated"
+    assert event.payload["removed_device_ids"] == [str(d) for d in removed]
 
 
 # --- issue #1030 B(a): the held-devices internal route ---

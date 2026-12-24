@@ -109,6 +109,75 @@ async def test_device_import_commit_and_per_row_report(admin_client, dut_templat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_device_import_row_that_names_another_template_is_rejected(
+    admin_client, fresh_devices, dut_template, mgmt_driver, fmt
+):
+    """Issue #2336 through the gateway: one file with a device whose row names another
+    template and a device whose row names its own. The first is rejected with both
+    template names and stays as it was, the second is updated, and the dry run reports
+    the same rows."""
+    moved, kept = await fresh_devices(2)
+    resp = await admin_client.post(
+        "/inventory/templates",
+        json={
+            "name": f"int-bulk-other-{uuid.uuid4().hex[:8]}",
+            "template_type": "device",
+            "driver_id": mgmt_driver["id"],
+            "vendor": "IntegrationVendor",
+            "model": "IntegrationModel",
+            "sections": [{"name": "General", "fields": []}],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    other = resp.json()
+    rows = [
+        {"name": moved["name"], "template_name": other["name"], "status": "MAINTENANCE"},
+        {"name": kept["name"], "template_name": dut_template["name"], "status": "MAINTENANCE"},
+    ]
+    if fmt == "json":
+        body = json.dumps(rows).encode()
+    else:
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=["name", "template_name", "status"])
+        writer.writeheader()
+        writer.writerows(rows)
+        body = out.getvalue().encode()
+    reason = (
+        f"the device is on template {dut_template['name']!r} and the row names "
+        f"{other['name']!r}; an import cannot move a device to another template"
+    )
+    try:
+        before = {}
+        for device in (moved, kept):
+            got = await admin_client.get(f"/inventory/devices/{device['id']}")
+            assert got.status_code == 200, got.text
+            before[device["id"]] = got.json()
+        for dry_run in ("true", "false"):
+            resp = await admin_client.post(
+                "/inventory/devices/import",
+                params={"format": fmt, "dry_run": dry_run},
+                files={"file": (f"d.{fmt}", io.BytesIO(body), "text/plain")},
+            )
+            assert resp.status_code == 200, resp.text
+            assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+                (moved["name"], "reject", reason),
+                (kept["name"], "update", None),
+            ]
+            after_moved = await admin_client.get(f"/inventory/devices/{moved['id']}")
+            assert after_moved.json() == before[moved["id"]]
+            after_kept = (await admin_client.get(f"/inventory/devices/{kept['id']}")).json()
+            assert after_kept["template_id"] == dut_template["id"]
+            if dry_run == "true":
+                assert after_kept == before[kept["id"]]
+            else:
+                assert after_kept["status"] == "MAINTENANCE"
+    finally:
+        gone = await admin_client.delete(f"/inventory/templates/{other['id']}")
+        assert gone.status_code == 204, gone.text
+
+
+@pytest.mark.asyncio
 async def test_resolve_by_name_internal_requires_token(base_url):
     """The internal resolve-by-name endpoint is token-guarded (no JWT path)."""
     async with httpx.AsyncClient(verify=False, timeout=10.0) as client:

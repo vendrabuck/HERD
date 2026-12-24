@@ -114,7 +114,9 @@ Every import returns a `BulkImportReport`:
 ```
 
 - `create`: a new resource would be (dry-run) or was (commit) created.
-- `update`: a resource matched by identity would be or was updated.
+- `update`: a resource matched by identity would be or was updated. A device row that
+  names another template than the device's is a `reject`, never an `update` (see
+  [Devices](#devices)).
 - `skip`: reserved for byte-identical matches; not currently emitted by any
   importer, which all report `update` on an identity match (the topology
   importer treats a re-import that changes nothing as a no-op update rather than a
@@ -212,7 +214,8 @@ CSV uses the column order `name, template_name, topology_type, status,
 field_data, poll_interval_seconds`. `field_data` is a JSON object encoded into a
 single cell. `topology_type` is `PHYSICAL` or `CLOUD`; `status` is one of
 `AVAILABLE`, `RESERVED`, `OFFLINE`, `MAINTENANCE`, and a new device whose row has no
-`status` is `AVAILABLE`. `poll_interval_seconds` is a whole number, 30 or more.
+`status` is `AVAILABLE`. `poll_interval_seconds` is a whole number, 30 or more; one
+with a fraction rejects the row.
 
 A row whose `name` matches an existing device updates it in place, and only the
 columns the row carries with a value are written: an omitted or empty
@@ -221,8 +224,17 @@ stored value, so a file with only `name, template_name, status` changes the
 status and nothing else. A `field_data` cell that is present replaces the whole
 object. An import cannot clear a poll interval override; use the device update
 route for that. Nor can it move a device to another template: every row must carry a
-`template_name` that resolves, but on an update row it is only checked, never applied,
-and the row still reports `update`. A row for a new device must carry
+`template_name` that resolves, and a row that names another template than the device's
+is rejected, in a dry run too, with none of its values written: `the device is on
+template 'Arista 7050' and the row names 'Arista 7280'; an import cannot move a device
+to another template`. A row reports `update` only when the device then holds every
+value the row carries in the columns above, except that a `field_data` key sent null or
+empty takes its field's default when the template sets one; a CSV column or a JSON key
+that is none of the columns is not read. The import looks for the template with the
+name exactly as the row writes it, upper and lower case and spaces included, and only
+when there is none, for the one with the name trimmed; so beside templates `Twin` and
+`Twin ` (with a space at the end, which only the API stores) a row names each of them as
+the export writes it. A row for a new device must carry
 `topology_type`, or it is rejected with `missing required field: topology_type`.
 
 ### Templates

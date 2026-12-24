@@ -105,7 +105,7 @@ Health status row (`last_status`):
 | outbox unpublished | outbox published | `run_outbox_relay` (`_publish_pending`) | row unclaimed (`FOR UPDATE SKIP LOCKED`); JetStream acknowledged | nothing | OPS-OUTBOX-4, OPS-OUTBOX-5 |
 | outbox published | (deleted) | `run_outbox_relay` (`prune_published`) | `published_at` older than the retention window | nothing | OPS-OUTBOX-8 |
 | (none) | health `UNKNOWN` | scheduler registry refresh (`_seed_missing_status_rows`) or a tier transition (`apply_tier_transition`) | no row for the device | nothing | OPS-POLL-3, OPS-TIER-3 |
-| any health status | `HEALTHY`, `DEGRADED`, or `UNREACHABLE` | `fire_poll` | the scheduler won the row's claim | `herd.health.status_changed` when the failure count crosses the threshold or recovers | OPS-POLL-7, OPS-POLL-8, OPS-POLL-11 |
+| any health status | `HEALTHY`, `DEGRADED`, or `UNREACHABLE` | `fire_poll` | the scheduler won the row's claim | `herd.health.status_changed` when the failure count reaches the threshold, or when a reported failure ends | OPS-POLL-7, OPS-POLL-8, OPS-POLL-11 |
 | any health status | (deleted) | `run_tick` (`_remove_rows_of_absent_devices`) | inventory says the device does not exist, and `next_poll_at` is still the value the tick wrote when it took the row | nothing | OPS-POLL-15 |
 
 **Concurrency.** Outbox rows are claimed one at a time with `FOR UPDATE SKIP LOCKED`, so
@@ -115,9 +115,10 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 (OPS-POLL-5). The removal of a deleted device's row is one statement guarded on that same
 `next_poll_at` value, so it never acts on a row another writer rescheduled since
 (OPS-POLL-15). A row whose due time a tick gives back is guarded so that a peer's poll
-stands, and a peer's claim within the limit OPS-POLL-4 states. The registry refresh makes
-far-off rows of devices outside the registry due under `FOR UPDATE SKIP LOCKED`, so it
-never waits for a tier write's row locks (OPS-POLL-16). Tier writes are absolute updates
+and a peer's claim stand (OPS-POLL-4). The registry refresh makes
+far-off rows of devices outside the registry due, and pulls closer the rows of listed
+devices that are further away than their interval allows, under `FOR UPDATE SKIP LOCKED`,
+so it never waits for a tier write's row locks (OPS-POLL-16, OPS-POLL-17). Tier writes are absolute updates
 and are idempotent on redelivery (OPS-TIER-4).
 
 **Rules.** The state rules are in sections 8.8 and 8.10.
@@ -128,6 +129,7 @@ and are idempotent on redelivery (OPS-TIER-4).
 |---|---|---|---|---|
 | GET | `/health` (every service) | anyone | 200 | OPS-LIVE-1, OPS-LIVE-2 |
 | GET | `/version` (every service) | anyone | 200 | OPS-VER-1 to OPS-VER-6 |
+| GET | `/docs`, `/redoc`, `/openapi.json` (every service) | anyone | 200 | OPS-DOCS-1 to OPS-DOCS-3 |
 | GET | `/device-health/{device_id}` (execution) | any signed-in user (non-admins: devices they can see) | 200 | OPS-HEALTH-1, OPS-HEALTH-2 |
 | GET | `/device-health` (execution) | admin | 200 | OPS-HEALTH-3, OPS-HEALTH-4 |
 | GET | `/status` (config) | anyone | 200 | OPS-CONFIG-4 |
@@ -156,7 +158,7 @@ and are idempotent on redelivery (OPS-TIER-4).
 
 | Subject | Producer | Staged when | Consumers | Payload keys | Rules |
 |---|---|---|---|---|---|
-| `herd.health.status_changed` | execution health scheduler, through its outbox | a poll moves `consecutive_failures` from below the threshold to at or above it (`bad_news`), or from above zero to zero (`recovery`), while `HEALTH_POLL_NOTIFY_ENABLED` is on | notifications and integration (`integration.md`) | `event` (`device.health_transition`), `device_id`, `device_name`, `old_status`, `new_status`, `transition_kind`, `consecutive_failures`, `last_run_id`, `timestamp`, `event_id` | OPS-POLL-11, OPS-POLL-12, OPS-OUTBOX-2 |
+| `herd.health.status_changed` | execution health scheduler, through its outbox | a poll moves `consecutive_failures` from below the threshold to at or above it (`bad_news`), or a poll succeeds after a failure whose `bad_news` was staged (`recovery`), while `HEALTH_POLL_NOTIFY_ENABLED` is on | notifications and integration (`integration.md`) | `event` (`device.health_transition`), `device_id`, `device_name`, `old_status`, `new_status`, `transition_kind`, `consecutive_failures`, `last_run_id`, `timestamp`, `event_id` | OPS-POLL-11, OPS-POLL-12, OPS-OUTBOX-2 |
 
 Every outbox-published event, on any subject, carries the `Nats-Msg-Id` header and the
 payload `event_id` (OPS-OUTBOX-2, OPS-OUTBOX-5).
@@ -191,14 +193,17 @@ there.
 
 ## 8. Features
 
-### 8.1 Liveness and version routes
+### 8.1 Liveness, version, and API page routes
 
 **What it does.** Every service answers two unauthenticated questions: is the process
-up, and which version and build is it running.
+up, and which version and build is it running. Every service also serves its OpenAPI
+description and two pages that show it, Swagger UI at `/docs` and ReDoc at `/redoc`.
 
 **Surfaces.** `GET /health` and `GET /version` on all twelve services (section 5); the
 shared helper `services/common/herd_common/version.py` and the config service's own copy
-`services/config/app/version.py`.
+`services/config/app/version.py`. `GET /docs`, `GET /redoc`, and `GET /openapi.json` on
+all twelve; the shared helper `services/common/herd_common/api_pages.py` and the config
+service's own copy `services/config/app/api_pages.py`.
 
 **Rules.**
 
@@ -238,9 +243,33 @@ shared helper `services/common/herd_common/version.py` and the config service's 
 - **OPS-VER-6.** Every one of the twelve services registers `/version`. \
   Enforced in: `services/common/herd_common/version.py` (`add_version_route`) \
   Pinned by: `services/acl/tests/test_version.py` (`test_version`); `services/auth/tests/test_version.py` (`test_version`); `services/cabling/tests/test_version.py` (`test_version`); `services/ai-orchestrator/tests/test_version.py` (`test_version`); `services/config/tests/test_version.py` (`test_version`); `services/execution/tests/test_version.py` (`test_version`); `services/inventory/tests/test_version.py` (`test_version`); `services/notifications/tests/test_version.py` (`test_version`); `services/reservations/tests/test_version.py` (`test_version`); `services/secrets/tests/test_version.py` (`test_version`); `services/user-profile/tests/test_version.py` (`test_version`); `services/integration/tests/test_version.py` (`test_version_answers_200`)
+- **OPS-DOCS-1.** For every service with a route through the gateway, `/docs` and
+  `/redoc` under its public prefix load that service's own description. The gateway cuts
+  the prefix off before the service sees the request, so each page names the description
+  relative to its own address (`openapi.json`), and no service is told its prefix; a page
+  read from the container directly works the same way. The served description carries one
+  `servers` entry, `.`, which is the service's public prefix once a client resolves it
+  against the description's address, so "Try it out" on the Swagger UI page calls the
+  route under that prefix. Issue #2335. \
+  Enforced in: `services/common/herd_common/api_pages.py` (`add_api_pages`, `DESCRIPTION_FROM_A_PAGE`, `SERVER_FROM_THE_DESCRIPTION`); `services/config/app/api_pages.py` (`add_api_pages`) \
+  Pinned by: `tests/unit/test_api_pages_wiring.py` (`test_every_service_has_one_plain_router_and_every_api_router_a_service`, `test_the_page_loads_the_services_own_description`, `test_the_described_server_is_the_services_public_prefix`, `test_the_check_refuses_an_address_that_misses_the_description`); `services/common/tests/test_api_pages.py` (`test_a_page_names_a_description_that_answers_under_any_prefix`); `tests/integration/test_api_pages.py` (`test_the_page_loads_its_services_description`); `tests/e2e/test_api_page_playwright.py` (`test_the_api_page_lists_routes_and_calls_them_at_the_public_prefix`)
+- **OPS-DOCS-2.** The config service registers the same pages from a copy of the helper,
+  because its image holds no `herd_common`; the two modules' code is the same, module
+  docstrings aside. \
+  Enforced in: `services/config/app/api_pages.py` (`add_api_pages`) \
+  Pinned by: `services/config/tests/test_api_pages.py` (`test_the_copy_is_the_shared_code`)
+- **OPS-DOCS-3.** The description and its pages need no sign-in; the routes they describe
+  keep their own checks. The `servers` entry is added only to the served answer: the
+  document the application generates has none, so the published `/api/v1` contract
+  (INTEG-VERSION-4) holds none either. An application that already registered FastAPI's
+  own pages is refused when it starts, since those would answer first. \
+  Enforced in: `services/common/herd_common/api_pages.py` (`add_api_pages`) \
+  Pinned by: `services/common/tests/test_api_pages.py` (`test_only_the_served_description_carries_the_server_entry`, `test_the_same_paths_answer_as_on_a_plain_fastapi_app`, `test_an_app_that_registered_fastapis_own_pages_is_refused`)
 
 **Out of scope.** Readiness checks: no route reports whether a dependency is reachable.
-The AI provider status route (`ai-features.md`).
+The AI provider status route (`ai-features.md`). Serving the pages' scripts from the
+stack: both load them from a public host (`cdn.jsdelivr.net`), so a browser that cannot
+reach it shows an empty page.
 
 ### 8.2 Build identifier stamping
 
@@ -1804,9 +1833,12 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_registry`, `_refresh_registry_if_due`, `_usable_registry_row`, `_readable_registry_row`, `_usable_interval`, `MIN_REGISTRY_INTERVAL_SECONDS`) \
   Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_fetch_registry_no_token_returns_none`, `test_fetch_registry_transport_error_returns_none`, `test_fetch_registry_non_200_returns_none`, `test_fetch_registry_malformed_json_returns_none`, `test_fetch_registry_parses_rows_and_skips_bad_ones`, `test_refresh_registry_skips_when_not_due`, `test_refresh_registry_fetch_failure_leaves_cache`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_registry_answer_keeps_the_previous_registry`, `test_an_empty_list_is_an_honest_empty_registry`, `test_rows_all_below_the_floor_are_an_honest_answer_with_nothing_to_poll`, `test_a_row_without_a_usable_id_or_interval_is_skipped`, `test_a_refused_registry_read_logs_the_status_only`); `services/execution/tests/test_health_row_removal.py` (`test_a_registry_answer_with_no_usable_row_puts_off_no_due_row`); `services/execution/tests/test_health_first_poll.py` (`test_a_usable_interval_registers_the_device_and_polls_it_in_the_same_tick`, `test_the_next_registry_read_wins_over_what_an_answer_named`)
 - **OPS-POLL-3.** A refreshed registry seeds an `UNKNOWN` status row, due now, for every
-  device that has none, and leaves existing rows as they are. \
+  device that has none. The insert names only those devices: one that named a device with
+  a row would wait for any transaction that is updating the row, `ON CONFLICT DO NOTHING`
+  or not. What the refresh does with the rows that exist is OPS-POLL-16 for devices the
+  registry does not list and OPS-POLL-17 for those it does. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_seed_missing_status_rows`) \
-  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_refresh_registry_success_updates_cache_and_seeds`, `test_seed_missing_status_rows_inserts_new_and_skips_existing`, `test_seed_missing_status_rows_falls_back_to_per_row`)
+  Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_refresh_registry_success_updates_cache_and_seeds`, `test_seed_missing_status_rows_inserts_new_and_skips_existing`, `test_seed_missing_status_rows_falls_back_to_per_row`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_never_waits_for_a_booking_that_holds_a_row`)
 - **OPS-POLL-4.** A tick has two shares, so a row of a device outside the registry never
   takes a poll's place (issue #2189). The tick reads the ids of all due rows, oldest due
   first, without a lock and sorts them by its registry. It takes up to 500 rows of
@@ -1836,20 +1868,16 @@ INV-POLL-3); the event in section 6.
   So no poller puts off a device that has a usable interval, whenever each of them last
   read the registry, while inventory answers that question and names the field. A row
   that is put off before its device gets an interval keeps that time, at most one refresh
-  period ahead. When inventory does not answer (OPS-POLL-15), when giving the due time
+  period ahead, unless a registry read that lists the device finds it further away than
+  the interval (OPS-POLL-17). When inventory does not answer (OPS-POLL-15), when giving the due time
   back fails (OPS-POLL-14), or when the poller stops in between, the row stays one
-  refresh period ahead. The row of a device booked and released again while inventory is
-  asked keeps the time the booking wrote, if it wrote one: one in-use interval after the
-  booking, and sooner than that refresh period. \
+  refresh period ahead. \
   The due time is given back by one statement and one commit per device, only to a row
-  that was not polled since, whose time is later than that due time, and that still holds
-  the time the tick wrote or, on the `in_use` tier, one at most one in-use interval
-  ahead, as a booking writes it (OPS-TIER-3). So a row a peer has polled is left to it,
-  and so is an `idle` row a peer has claimed (OPS-POLL-5). An `in_use` row a peer has
-  claimed is left to it while `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` is less than what
-  remains of the claim, which ends five minutes after the peer's tick began. At 300 or
-  more it is not: the row gets its due time back, and the device can be polled a second
-  time beside the peer's poll (issue #2278). \
+  that was not polled since, whose time is later than that due time, and whose poll is
+  not running (OPS-POLL-5). The row may hold the time the tick wrote or an earlier one
+  that a booking (OPS-TIER-3) or another poller's registry refresh (OPS-POLL-17) pulled it
+  to meanwhile: both saw the tick's time and not the due one. A row a peer has polled, or
+  has claimed, is left to it, whatever the tier and the in-use interval (issue #2278). \
   Until the registry has been read once since the service started, a tick takes no row
   outside it and polls nothing: the empty registry lacks every device, and the tick
   would ask about the whole fleet. While later registry reads fail and the batch read
@@ -1864,19 +1892,25 @@ INV-POLL-3); the event in section 6.
   registry due no later than it, so in the first one while u is below 500. A tick follows
   the one before it by `HEALTH_POLL_SCHEDULER_TICK_SECONDS` plus that tick's own work, of
   which the rows outside the registry are at most one request (10 seconds at worst) and
-  one statement for each of up to 500 rows, plus the updates of OPS-POLL-16 in a tick
-  that refreshes the registry. A row whose lock another writer holds just then, or that
+  one statement for each of up to 500 rows, plus the updates of OPS-POLL-16 and
+  OPS-POLL-17 in a tick that refreshes the registry. A row whose lock another writer holds just then, or that
   another poller is asking about, is left for the first tick that finds it free. \
   The other share keeps up with 500 rows for each tick of a refresh period, about 5000
   rows at the defaults. Past that each row waits its turn, so it is asked about less than
   once a refresh; polls of registered devices do not wait. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_due_ids`, `_due_rows`, `UNREGISTERED_ROWS_PER_TICK`, `run_tick`, `_usable_intervals`, `_make_due_again`); `services/execution/app/services/device_absence.py` (`ask_inventory_about`, `DevicesAnswer`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_a_tick_leaves_the_rows_a_peer_took_after_its_read`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`); `services/execution/tests/test_health_first_poll.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_a_row_put_off_before_the_device_got_its_interval_is_put_off_no_further`, `test_an_older_registry_puts_off_no_later_poll_either`, `test_a_device_with_no_interval_is_asked_about_at_most_once_a_refresh`, `test_a_usable_interval_registers_the_device_and_polls_it_in_the_same_tick`, `test_an_interval_a_registry_read_would_not_keep_puts_the_row_off`, `test_an_inventory_that_predates_the_field_changes_nothing`, `test_polls_go_on_while_the_registry_route_fails_and_the_batch_route_answers`, `test_before_the_first_registry_read_no_row_is_asked_about`, `test_a_learned_row_keeps_its_place_among_the_due_rows`, `test_a_new_device_waits_for_the_rows_asked_about_before_it_and_no_longer`, `test_a_booking_while_inventory_answers_does_not_delay_the_first_poll`, `test_a_row_another_poller_has_meanwhile_is_left_to_it`, `test_a_claimed_idle_row_is_left_to_the_peer_whatever_the_in_use_interval`, `test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time`); `services/execution/tests/test_health_first_poll_live_pg.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_two_pollers_at_once_poll_each_new_device_once_and_lose_no_row`, `test_a_due_time_given_back_behind_a_booking_leaves_the_row_due`, `test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking`, `test_no_row_lock_is_held_while_inventory_is_asked`); `tests/integration/test_health_first_poll.py` (`test_a_booked_device_with_a_new_interval_is_polled_in_the_next_tick`)
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_due_ids_returns_only_rows_in_the_past`); `services/execution/tests/test_health_scheduler_scale.py` (`test_run_tick_claims_at_most_batch_size`, `test_run_tick_skips_device_dropped_from_registry`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_pushes_forward_device_dropped_from_registry`); `services/execution/tests/test_health_row_removal.py` (`test_one_tick_asks_once_for_every_row_that_left_the_registry`, `test_a_tick_polls_the_registered_row_beside_the_unregistered_ones`, `test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number_of_other_rows`, `test_polls_past_the_batch_start_in_due_order_whatever_else_is_due`, `test_an_existing_device_outside_the_registry_is_asked_about_once_a_refresh`, `test_before_the_registry_is_read_once_a_tick_defers_no_row`, `test_a_tick_asks_inventory_one_request_at_most`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_tick_passes_over_a_bookings_locked_rows_and_fills_both_shares`, `test_two_ticks_at_once_ask_about_different_rows_a_full_share_each`, `test_a_tick_leaves_the_rows_a_peer_took_after_its_read`, `test_ticks_refreshes_and_bookings_at_once_lose_no_row_and_poll_no_device_twice`); `services/execution/tests/test_health_first_poll.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_a_row_put_off_before_the_device_got_its_interval_is_put_off_no_further`, `test_an_older_registry_puts_off_no_later_poll_either`, `test_a_device_with_no_interval_is_asked_about_at_most_once_a_refresh`, `test_a_usable_interval_registers_the_device_and_polls_it_in_the_same_tick`, `test_an_interval_a_registry_read_would_not_keep_puts_the_row_off`, `test_an_inventory_that_predates_the_field_changes_nothing`, `test_polls_go_on_while_the_registry_route_fails_and_the_batch_route_answers`, `test_before_the_first_registry_read_no_row_is_asked_about`, `test_a_learned_row_keeps_its_place_among_the_due_rows`, `test_a_new_device_waits_for_the_rows_asked_about_before_it_and_no_longer`, `test_a_booking_while_inventory_answers_does_not_delay_the_first_poll`, `test_a_row_another_poller_has_meanwhile_is_left_to_it`, `test_a_claimed_row_is_left_to_the_peer_whatever_the_in_use_interval`, `test_a_refresh_by_a_peer_while_inventory_answers_does_not_delay_the_first_poll`, `test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time`); `services/execution/tests/test_health_first_poll_live_pg.py` (`test_a_second_poller_with_an_older_registry_makes_no_first_poll_late`, `test_a_device_booked_before_the_next_registry_read_is_polled_in_the_next_tick`, `test_two_pollers_at_once_poll_each_new_device_once_and_lose_no_row`, `test_a_due_time_given_back_behind_a_booking_leaves_the_row_due`, `test_a_tick_that_gives_due_times_back_never_deadlocks_with_a_booking`, `test_no_row_lock_is_held_while_inventory_is_asked`); `tests/integration/test_health_first_poll.py` (`test_a_booked_device_with_a_new_interval_is_polled_in_the_next_tick`)
 - **OPS-POLL-5.** A poll first claims its row with a conditional update that moves
   `next_poll_at` five minutes ahead only while the row is still due; a lost claim skips
-  the poll, so concurrent ticks and replicas poll each device once. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`_claim_row`, `CLAIM_WINDOW`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_claim_row_wins_when_still_due`, `test_claim_row_loses_when_already_claimed`); `services/execution/tests/test_health_scheduler_scale.py` (`test_sequential_ticks_do_not_double_poll`, `test_concurrent_ticks_claim_each_row_exactly_once`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_skips_when_claim_lost`)
+  the poll, so concurrent ticks and replicas poll each device once. The claim writes the
+  same time to `claimed_until`, and the poll clears it when it writes its outcome. A row
+  whose `claimed_until` is in the future is one whose poll is running, or died: its
+  `next_poll_at` alone looks like the schedule of any device polled every five minutes.
+  OPS-POLL-4 and OPS-POLL-17 leave such a row alone. A poller of a release without the
+  column claims without writing it, so beside one a row it is polling can still be pulled
+  closer. \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`_claim_row`, `_not_claimed`, `fire_poll`, `CLAIM_WINDOW`); `services/execution/app/models/device_health_status.py` (`DeviceHealthStatus`); `services/execution/migrations/versions/0032_health_row_claimed_until.py` (`upgrade`) \
+  Pinned by: `services/execution/tests/test_health_shortened_interval.py` (`test_a_read_during_a_poll_leaves_the_device_to_that_poll`, `test_a_poll_that_ends_clears_its_claim_whatever_its_outcome`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_during_a_poll_leaves_the_device_to_it`); `services/execution/tests/test_health_scheduler.py` (`test_claim_row_wins_when_still_due`, `test_claim_row_loses_when_already_claimed`); `services/execution/tests/test_health_scheduler_scale.py` (`test_sequential_ticks_do_not_double_poll`, `test_concurrent_ticks_claim_each_row_exactly_once`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_skips_when_claim_lost`)
 - **OPS-POLL-6.** At most `HEALTH_POLL_MAX_CONCURRENCY` polls run at once in a replica,
   the claim is taken only after a slot is free, and the tick waits for all its polls; a
   setting above the default thread pool size logs a warning at start. \
@@ -1920,12 +1954,30 @@ INV-POLL-3); the event in section 6.
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_fetch_template_cached`) \
   Pinned by: `services/execution/tests/test_health_scheduler_template_cache.py` (`test_two_calls_within_ttl_fetch_once`, `test_call_after_ttl_expiry_refetches`, `test_different_template_ids_are_cached_independently`, `test_failed_fetch_is_not_cached_as_permanent_negative`, `test_fire_poll_shares_template_cache_across_devices`)
 - **OPS-POLL-11.** When the failure count rises from below the threshold to at or above it
-  (`bad_news`), or falls from above zero to zero (`recovery`), the poll stages
-  `herd.health.status_changed` in the same transaction as the status update; a device
-  that stays above the threshold, a first failure below it, and a healthy repeat stage
-  nothing, and lowering the threshold at runtime does not fire again. \
-  Enforced in: `services/execution/app/services/health_scheduler.py` (`_decide_transition`, `fire_poll`, `HEALTH_NATS_SUBJECT`) \
-  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_enqueue_on_threshold_crossing`, `test_enqueue_shares_transaction_with_status_update`, `test_no_enqueue_below_threshold`, `test_no_re_enqueue_on_continued_failure`, `test_enqueue_on_recovery`, `test_no_enqueue_healthy_to_healthy`, `test_decide_transition_threshold_lowered_at_runtime`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`)
+  (`bad_news`), or a poll succeeds after a failure that was reported (`recovery`), the poll
+  stages `herd.health.status_changed` in the same transaction as the status update. So a
+  recovery is sent exactly when the failure it ends was reported (issue #2329), except
+  that nothing is sent while notifications are off (OPS-POLL-12): a reported failure that
+  ends then ends without one, and none is sent later. A device
+  that stays above the threshold, a failure that ends below it, and a healthy repeat stage
+  nothing, and lowering the threshold at runtime does not fire again: a device whose count
+  passed the new threshold before is reported neither as failed nor as recovered, if its
+  failure was not reported under the old one. A threshold raised above the count of a
+  reported failure is reached again, and `bad_news` staged again, when the failure goes on. \
+  Whether the failure was reported is stored on the row (`failure_reported`): the poll that
+  stages `bad_news` sets it in that same transaction, and a successful poll clears it. The
+  count does not say it, since the threshold can have changed and notifications can have
+  been off in between. A row that no poll has written since execution migration 0033 holds
+  NULL, and its next poll settles it once: reported when the count is at or above the
+  threshold and notifications are on, by the settings in force then. That is wrong only
+  for a failure that was going on during the upgrade and whose threshold or notification
+  setting was changed while it lasted. A poller of a release without the column reports a
+  failure and does not record it, so when one still runs beside a new one, a failure it
+  reported on a row that no longer holds NULL ends without a recovery. A record is read
+  only while the failure count is above zero, so one that such a poller left behind
+  reports no second recovery. \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`_decide_transition`, `fire_poll`, `HEALTH_NATS_SUBJECT`); `services/execution/app/models/device_health_status.py` (`DeviceHealthStatus`); `services/execution/migrations/versions/0033_health_row_failure_reported.py` (`upgrade`) \
+  Pinned by: `services/execution/tests/test_health_scheduler.py` (`test_enqueue_on_threshold_crossing`, `test_enqueue_shares_transaction_with_status_update`, `test_no_enqueue_below_threshold`, `test_no_re_enqueue_on_continued_failure`, `test_enqueue_on_recovery`, `test_no_enqueue_healthy_to_healthy`, `test_decide_transition_over_every_old_count`, `test_decide_transition_bad_news_crossing_above_threshold`, `test_decide_transition_threshold_lowered_at_runtime`, `test_fire_poll_status_reachable_false_stages_bad_news_then_recovery`); `services/execution/tests/test_health_recovery_notice.py` (`test_a_failure_nobody_was_told_about_ends_in_silence`, `test_a_reported_failure_ends_in_one_recovery`, `test_a_recovery_is_staged_exactly_when_its_failure_was`, `test_a_failure_from_before_the_upgrade_is_judged_once_by_its_count`, `test_a_record_an_earlier_release_left_behind_reports_no_second_recovery`, `test_a_threshold_of_zero_reports_nothing_and_recovers_nothing`, `test_a_degraded_device_is_judged_the_same_way`, `test_a_notice_that_is_not_staged_is_not_recorded`, `test_polls_that_come_closer_together_keep_the_rule`); `services/execution/tests/test_health_row_columns_migration_live_pg.py` (`test_the_upgrade_keeps_what_was_reported_and_round_trips`); `tests/integration/test_health_alerting_flow.py` (`test_a_device_that_fails_once_and_recovers_sends_no_notification`)
 - **OPS-POLL-12.** `HEALTH_POLL_NOTIFY_ENABLED` off stages no health event while polling
   continues. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`fire_poll`) \
@@ -1987,8 +2039,9 @@ INV-POLL-3); the event in section 6.
   `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` ahead (issue #2134): normally a row scheduled
   while its device was polled, whose device was deleted or lost its interval since. The
   tick that takes it asks inventory about the device, then removes the row, keeps it one
-  refresh ahead, or polls a device that got an interval since (OPS-POLL-4). A row of a registered device keeps its schedule,
-  and so does a row outside the registry that is at most one refresh ahead: a booked
+  refresh ahead, or polls a device that got an interval since (OPS-POLL-4). A row of a registered device is
+  OPS-POLL-17's, and a row outside the registry that is at most one refresh ahead keeps
+  its schedule: a booked
   device with no interval is outside the registry on purpose and is asked about once per
   refresh already. A refresh that fails changes no row. \
   The rows are locked with `FOR UPDATE SKIP LOCKED`, up to 500 in one transaction, so the
@@ -2003,6 +2056,33 @@ INV-POLL-3); the event in section 6.
   ceil(N / 500) ticks, and no poll waits behind them (OPS-POLL-4). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_refresh_registry_if_due`, `_make_unregistered_rows_due`, `MAKE_DUE_CHUNK`) \
   Pinned by: `services/execution/tests/test_health_row_removal.py` (`test_a_refresh_takes_the_far_off_rows_outside_the_registry_and_no_other`, `test_without_a_successful_refresh_no_row_is_made_due`, `test_a_failure_to_make_rows_due_stops_neither_the_refresh_nor_the_tick`, `test_rows_past_one_chunk_are_made_due_too_and_a_tick_takes_its_share`, `test_a_row_outlives_its_device_by_at_most_two_refreshes_and_two_ticks`); `services/execution/tests/test_health_row_removal_live_pg.py` (`test_a_refresh_never_waits_for_a_bookings_row_lock`, `test_a_row_a_booking_pulled_closer_during_the_refresh_keeps_that_schedule`)
+- **OPS-POLL-17.** After a successful registry refresh the next poll of a device in the
+  new registry is no further away than a poll that ended then could put it (issue #2276):
+  one interval (OPS-TIER-2, so a tier override counts), or, past the failure threshold,
+  the longest backoff for the row's failure count and that interval (OPS-POLL-9). A row
+  that is further away is given the time a poll that ended then would give it. It is
+  pulled earlier and never later: a lengthened interval counts from the next poll, which
+  keeps its time. So a shortened interval, on the device or on its template, by a move to
+  another template, by a tier override, or by a move to the other tier, takes effect
+  within one `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` plus that interval, whatever the old
+  one was, plus the wait for a tick and for the polls due before it (OPS-POLL-4). \
+  The rule reads the row, the new interval, and the settings in force, never what the
+  registry held before. So the first read after a start finds a change made while the
+  poller was down, and each read corrects a row that another poller scheduled with an
+  older registry. A row scheduled with the interval and the settings in force is never
+  too far away: a refresh does not undo a backoff, and one with nothing changed adds one
+  read of the health rows and writes nothing. \
+  A row whose poll is running keeps its claim (OPS-POLL-5). Its outcome schedules the next
+  poll with the interval that poll was started with, and the refresh after it pulls that
+  closer. Locks and chunks are as in OPS-POLL-16: `FOR UPDATE SKIP LOCKED`, up to 500 rows
+  in one transaction, each judged again as it is under its lock, so the refresh never
+  waits for a row lock and cannot deadlock with a tier write. A row it skips because
+  another writer holds it keeps its time until the next refresh. A failure logs one ERROR
+  `health_polls_not_pulled_closer` with the exception class and stops neither the refresh
+  nor the tick; the rows it left are taken at the next refresh. A refresh that fails
+  changes no row. \
+  Enforced in: `services/execution/app/services/health_scheduler.py` (`_refresh_registry_if_due`, `_pull_polls_closer`, `_poll_wait`, `_not_claimed`, `MAKE_DUE_CHUNK`) \
+  Pinned by: `services/execution/tests/test_health_shortened_interval.py` (`test_each_change_of_an_interval_counts_from_the_next_registry_read`, `test_a_change_made_while_the_poller_was_down_is_found_at_its_first_read`, `test_a_peer_with_an_older_registry_does_not_bring_the_old_interval_back`, `test_a_registry_read_leaves_each_row_at_most_one_interval_away`, `test_a_device_outside_the_registry_is_not_pulled`, `test_a_backoff_is_recomputed_from_the_new_interval_and_never_dropped`, `test_devices_in_backoff_pulled_by_one_read_are_spread_out`, `test_a_device_in_backoff_is_polled_no_more_often_for_the_registry_reads`, `test_a_raised_threshold_ends_a_backoff_at_the_next_read`, `test_a_read_during_a_poll_leaves_the_device_to_that_poll`, `test_the_interval_in_force_is_the_tiers`, `test_a_booking_that_shortens_the_interval_without_an_override_counts_too`, `test_a_put_off_row_waits_one_interval_after_the_read_at_most`, `test_a_read_with_nothing_changed_adds_one_select_and_no_write`, `test_rows_past_one_chunk_are_pulled_too`, `test_a_failure_to_pull_stops_neither_the_refresh_nor_the_tick`, `test_a_failed_registry_read_pulls_nothing`, `test_the_device_health_list_shows_the_closer_poll`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_never_waits_for_a_booking_that_holds_a_row`, `test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is`, `test_the_step_before_that_fails_in_the_database_does_not_stop_the_pull`, `test_refreshes_and_bookings_at_once_never_deadlock_and_move_no_poll_later`, `test_more_rows_than_one_chunk_are_pulled_in_one_refresh`, `test_a_refresh_during_a_poll_leaves_the_device_to_it`)
 - **OPS-TIER-1.** A corroborated `reservation.created` moves its devices to `in_use`; a
   terminal event moves them to `idle`; `reservation.updated` moves `device_ids` to
   `in_use` and `removed_device_ids` to `idle`; any other event changes nothing. \
@@ -4267,7 +4347,7 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | `NATS_ACK_WAIT_SECONDS` (execution, notifications, integration, reservations) | `30` | Consumer ack wait; heartbeat at half; minimum 2 (OPS-NATS-10) |
 | `HEALTH_POLL_SCHEDULER_ENABLED` (execution) | `true` | Run the scheduler (OPS-POLL-1) |
 | `HEALTH_POLL_SCHEDULER_TICK_SECONDS` | `30` | Tick length; the poll floor (`inventory.md`, INV-POLL-2) |
-| `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` | `300` | Registry refresh period (OPS-POLL-2); half of the longest a deleted device's health row stays, ticks aside (OPS-POLL-15) |
+| `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` | `300` | Registry refresh period (OPS-POLL-2), so also the longest a shortened interval waits before it counts (OPS-POLL-17); half of the longest a deleted device's health row stays, ticks aside (OPS-POLL-15) |
 | `HEALTH_POLL_MAX_CONSECUTIVE_FAILURES` | `3` | Backoff and `bad_news` threshold (OPS-POLL-9, OPS-POLL-11) |
 | `HEALTH_POLL_BACKOFF_CAP_SECONDS` | `3600` | Longest backed-off interval (OPS-POLL-9) |
 | `HEALTH_POLL_NOTIFY_ENABLED` | `true` | Stage health events (OPS-POLL-12) |
@@ -4297,11 +4377,11 @@ to 500; the 10 MiB import file bound of the inventory and cabling import routes
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/common/tests/` (`test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`, `test_health_row_removal.py`, `test_health_first_poll.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`, `test_crypto_format.py`, `test_keyring_rules.py`, `test_secret_row.py`, `test_schema_at_start.py` (the service's own lifespan against an in-memory database), `test_service_wiring_as_deployed.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `services/user-profile/tests/test_schema_at_start.py` (the service's own start, in a process of its own, against a SQLite file), `test_service_wiring_as_deployed.py`, `test_preferences_route_contract.py`, `test_preferences_row.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_gateway_security_headers.py`, `test_smoke_csp_probe.py`, `test_compose_settings_wiring.py`, `test_env_vars_default_column.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
+| Unit | `tests/unit/test_api_pages_wiring.py` (each real app's API pages under its prefix from `docker-compose.yml`, OPS-DOCS-1); `services/common/tests/` (`test_api_pages.py`, `test_logging.py`, `test_config_loader.py`, `test_base_settings.py`, `test_schema_init.py`, `test_schema_upgrade_on_start.py`, `test_consumer_schema_gate.py`, `test_outbox.py`, `test_jetstream.py`, `test_version.py`, `test_validation_errors.py`, `test_request_body_limit.py`, `test_error_details.py`, `test_database.py`, `test_cors.py`); `services/execution/tests/test_health_scheduler*.py`, `test_health_row_removal.py`, `test_health_first_poll.py`, `test_health_shortened_interval.py`, `test_health_recovery_notice.py`; `services/config/tests/`; `services/secrets/tests/test_crypto.py`, `test_keyring.py`, `test_crypto_format.py`, `test_keyring_rules.py`, `test_secret_row.py`, `test_schema_at_start.py` (the service's own lifespan against an in-memory database), `test_service_wiring_as_deployed.py`; `services/reservations/tests/test_reporting_*.py`, `test_fleet_report.py`, `test_transit_gear_rollup.py`; `services/user-profile/tests/test_schema_at_start.py` (the service's own start, in a process of its own, against a SQLite file), `test_service_wiring_as_deployed.py`, `test_preferences_route_contract.py`, `test_preferences_row.py`; `infra/restarter/tests/` (the restarter against a fake Docker daemon on a Unix socket, and its HTTP surface in process); the `tests/unit/` guards (`test_schema_upgrade_wiring.py`, `test_validation_errors_wiring.py`, `test_request_body_limit_wiring.py`, `test_restarter_compose_guard.py`, `test_dockerfile_users.py`, `test_gateway_security_headers.py`, `test_smoke_csp_probe.py`, `test_compose_settings_wiring.py`, `test_env_vars_default_column.py`, `test_compose_ports.py`, `test_build_args_wiring.py`, `test_consumer_heartbeat_wiring.py`, `test_docs_nats_cli_form.py`, `test_check_image_matches_lock.py`, `test_compose_capacity.py`, `test_schema_placement_and_logging_wiring.py`); the frontend tests named in sections 8.3, 8.6, 8.11, 8.14, and 8.15 | SQLite in memory; the scheduler's concurrency is driven within one process |
 | Functional (through the service API) | `services/common/tests/test_schema_upgrade_on_start_socket.py` (uvicorn on a real socket: `/health` unanswered during and after a failed upgrade at start); each service's `test_version.py`, `test_validation_errors.py`, and `test_request_body_limit.py`; `services/execution/tests/test_health_endpoints.py`; the device check tests in `services/execution/tests/test_api_endpoints.py`, `test_router_endpoints.py`, and `test_router_direct.py`; `services/config/tests/test_config.py`, `test_config_passwords.py`; `services/secrets/tests/test_api.py`, `test_unencodable_data.py`, `test_route_contract.py`, `test_reference_check_status.py`; `services/user-profile/tests/test_preferences*.py`; the report route tests in `test_fleet_report.py`; `services/reservations/tests/test_service_wiring_as_deployed.py` and `services/acl/tests/test_service_wiring_as_deployed.py` (`app.main` imported in a subprocess with what compose passes: the JSON log, the access log, and CORS, and for acl the pool); `services/acl/tests/test_schema_start_as_deployed.py` (acl's start through its own lifespan in a subprocess, on a fresh schema and on one a newer build stamped) | httpx against the app |
-| Integration (running stack) | `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_saved_filters_two_sessions.py`, `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_health_row_of_deleted_device.py`, `test_health_first_poll.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py`, and `services/execution/tests/test_health_row_removal_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
-| Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` has a p95 over its budget or recorded no requests ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
-| Browser end-to-end | `tests/e2e/test_two_tabs_saved_filters_playwright.py`, `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_report_template_read_error_playwright.py` (OPS-REPORT-26), `tests/e2e/test_device_panel_groups_load_error_playwright.py` (OPS-HEALTH-12), `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | The health badge is covered only by its failed read and its Unknown (OPS-HEALTH-12); no browser test covers the help link |
+| Integration (running stack) | `tests/integration/test_api_pages.py` (every service's two API pages, followed through the gateway), `tests/integration/test_socket_proxy.py` (every router answers through the gateway, no socket in Traefik, the proxy answering the discovery reads from Traefik and refusing a container's contents, another read, and a POST, and unresolvable from `herd-net`), `tests/integration/test_restarter_isolation.py` (no socket in config, config not root, the restarter answering on `herd-ctl` and unresolvable from `herd-net`; it never restarts; the absence of a gateway route is pinned statically by OPS-GUARD-6, since Traefik could not reach `herd-ctl` even with labels), `tests/integration/test_saved_filters_two_sessions.py`, `tests/integration/test_device_check_internal_fetch.py`, `test_outbox_durability.py`, `test_nats_consumer_configs_live.py`, `test_health_alerting_flow.py`, `test_health_row_of_deleted_device.py`, `test_health_first_poll.py`, `test_secrets_flow.py`, `test_reporting.py`, `test_dlq_and_idempotency.py`, `test_request_body_limit.py` (the 413 through the gateway, without signing in, a canvas save at the large-JSON limit and one byte over it, and a 1 MiB fork canvas saved through reservations to cabling, signed in), `test_schema_heads_after_start.py` (every schema at its chain's head), `test_gateway_security_headers.py` (the headers each router sends, read through the gateway without signing in); the live-Postgres suites `services/common/tests/test_outbox_wake_live_pg.py` and `test_schema_upgrade_on_start_live_pg.py`, and `services/execution/tests/test_health_row_removal_live_pg.py` | No running-stack integration test sends a restart (the nightly browser step does), covers a scheduler poll end to end (the alerting test publishes its own events), or covers a JetStream store surviving a recreate |
+| Stress and load | `tests/load/locustfile.py` ([LOAD_TESTING.md](../LOAD_TESTING.md)) | The load test drives reservations, inventory, ACL, export, validation, notifications, and bulk cabling, and `OversizedBodySender` sends bodies over the limit to one route of every service beside them (OPS-VALID-9) while `LargeCanvasSaver` saves a canvas over the default to a large-JSON route (OPS-VALID-10); since issue #1305 the run also fails when a row of `tests/load/p95_budgets.json` recorded no requests, or recorded at least 21 with a p95 over its budget, or 5 to 20 with a median over it ([LOAD_TESTING.md](../LOAD_TESTING.md), "p95 latency budgets"); none of its users polls health, reads reports, or touches secrets or the config service. Save and Restart cannot be load tested, since a restart bounces the stack under test; its concurrency property (one pass at a time under twenty concurrent calls) is pinned at the unit level (OPS-CONFIG-27). Scheduler fleet scale is covered only by the unit bounds in section 8.10 |
+| Browser end-to-end | `tests/e2e/test_api_page_playwright.py` (one service's Swagger UI page lists its routes and calls one; it skips where the script's public host cannot be reached), `tests/e2e/test_two_tabs_saved_filters_playwright.py`, `tests/e2e/test_about_page_playwright.py`, `tests/e2e/test_config_playwright.py` (Save and Restart runs only with `HERD_E2E_RESTART=1`, which nightly.yml sets in its last test step), `tests/e2e/test_config.py`, `tests/e2e/test_reporting_page.py`, `tests/e2e/test_report_template_read_error_playwright.py` (OPS-REPORT-26), `tests/e2e/test_device_panel_groups_load_error_playwright.py` (OPS-HEALTH-12), `tests/e2e/test_large_canvas_save_playwright.py` (the editor's Save of a canvas over the default, OPS-VALID-10); the author credit's placement under its card (OPS-CREDIT-1) in `tests/e2e/test_login.py`, `tests/e2e/test_register_and_roles.py`, and `tests/e2e/test_config.py`; the Content-Security-Policy in `tests/e2e/test_smoke_checks_playwright.py` (the policy itself, stack-free) and `tests/e2e/test_smoke_playwright.py` (every routed page, OPS-GUARD-17) | The health badge is covered only by its failed read and its Unknown (OPS-HEALTH-12); no browser test covers the help link |
 
 Not run for this document: nothing was checked against a running stack. The
 integration, live-Postgres, load, and browser suites were read, not run; `tests/unit/`
@@ -4388,19 +4468,27 @@ processes no longer set `DB_SCHEMA`, run against a throwaway PostgreSQL 16. No s
 started for it. Functional, load, and browser tests do not apply: no route or request
 path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes there.
 
+OPS-POLL-17 (issue #2276) and the recovery rule of OPS-POLL-11 (issue #2329) were
+written with their unit and functional suites run, and their live-Postgres suites run
+against a throwaway PostgreSQL 16. The stack test
+`test_a_device_that_fails_once_and_recovers_sends_no_notification` runs in CI's
+`integration` job.
+No load run was made: per `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` in each poller the refresh
+adds two reads of the health rows without a lock, no longer inserts for devices that have
+a row, and makes one lock statement and one batch of updates for each 500 rows it pulls.
+The ticks between two refreshes are unchanged. No page changes, so no browser test applies.
+
 ## 13. Known limits and gaps
 
 ### Open defects
 
-- Issue #2276: a shortened poll interval has no effect before the device's next poll,
-  which keeps the time it had (OPS-POLL-3).
 - Issue #2277: a health row put off before its device got a poll interval keeps that
-  time, although a registry read lists the device sooner (OPS-POLL-4).
-- Issue #2278: with `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` at 300 or more, a tick can poll
-  a device a peer has just claimed (OPS-POLL-4).
+  time, although a registry read lists the device sooner (OPS-POLL-4). It waits at most
+  one interval after that read (OPS-POLL-17), so this is left for intervals longer than
+  what remains of the refresh period the row was put off by.
 
-(#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 by
-OPS-POLL-4.)
+(#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 and
+#2278 by OPS-POLL-4; #2276 by OPS-POLL-17.)
 
 ### Limits by decision
 

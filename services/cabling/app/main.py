@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from herd_common.api_pages import add_api_pages
 from herd_common.cors import add_cors_middleware
 from herd_common.logging import RequestLoggingMiddleware, setup_logging
 from herd_common.schema_init import create_all_and_stamp
@@ -53,7 +54,11 @@ app = FastAPI(
     description="Backend connection management between lab devices",
     version=service_version("herd-cabling"),
     lifespan=lifespan,
+    openapi_url=None,
 )
+
+# The description and its pages, which work under the gateway's prefix (issue #2335).
+add_api_pages(app)
 
 add_cors_middleware(app, settings.cors_origins)
 

@@ -336,12 +336,12 @@ function moveOwnNode() {
 const draftSent = (sent: Sent, count = 1) =>
   waitFor(() => expect(sent.drafts).toHaveLength(count), { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 });
 
-// A Commit, up to the answer to its last request, the device set PATCH.
+// A Commit that changes no device, up to the answer to its one request, the fork save.
 async function commitAndWait(sent: Sent) {
   const commit = await screen.findByRole("button", { name: "Commit to reservation" });
   await waitFor(() => expect(commit).toBeEnabled());
   fireEvent.click(commit);
-  await waitFor(() => expect(sent.patches).toHaveLength(1));
+  await waitFor(() => expect(sent.forkSaves).toHaveLength(1));
   await waitFor(() => expect(commit).toBeEnabled());
 }
 
@@ -475,8 +475,9 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     await waitFor(() => expect(commit).toBeEnabled());
     expect(sent.drafts).toEqual([]);
     fireEvent.click(commit);
-    await waitFor(() => expect(sent.patches).toHaveLength(1));
-    expect(sent.patches).toEqual([{ device_ids: ["d-own"] }]);
+    await waitFor(() => expect(sent.forkSaves).toHaveLength(1));
+    await waitFor(() => expect(commit).toBeEnabled());
+    expect(sent.patches).toEqual([]);
     expect(sent.forkSaves.map(idsOf)).toEqual([["n-own"]]);
     expect(sent.forkSaves[0].edges).toEqual([]);
   });
@@ -488,7 +489,7 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     expect(idsOf(sent.forkSaves[0])).toEqual(["n-own", "n-ai"]);
     expect(sent.forkSaves[0].edges.map((e) => e.id)).toEqual(["e-drawn"]);
     expect(sent.forkSaves[0].nodes.filter((n) => n.data.isProposal)).toEqual([]);
-    expect(sent.patches).toEqual([{ device_ids: ["d-own", "d-ai"] }]);
+    expect(sent.patches).toEqual([]);
     // Nothing was left out and nothing refused.
     expect(toastError).not.toHaveBeenCalled();
   });
@@ -637,7 +638,7 @@ describe("live edit saves nothing of a proposal under review (issue #2228)", () 
     await waitFor(() => expect(store().nodes.map((n) => n.id)).toEqual(["n-own", "n-ai"]));
     await commitAndWait(sent);
     expect(sent.forkSaves[0].edges.map((e) => e.id)).toEqual(["e-drawn"]);
-    expect(sent.patches).toEqual([{ device_ids: BOTH }]);
+    expect(sent.patches).toEqual([]);
     expect(leftOutToasts()).toEqual([]);
   });
 
