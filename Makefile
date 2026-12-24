@@ -2121,7 +2121,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # PostgreSQL refuses.
 # The execution suite added for issue #2134 (the removal of a deleted device's health
 # row) writes nothing to the gate's execution schema: each test creates a scratch schema
-# of its own, builds the tables there from the models, and drops it after.
+# of its own, builds the tables there from the models, and drops it after. So does the
+# execution suite for the one apply of each live reservation's wiring after an upgrade
+# (WIRE-LEDGER-22, WIRE-LAG-5).
 # The common suite added for issue #1348 (migration chain versus model parity)
 # writes nothing to the gate's database: for each service with an Alembic chain
 # it creates two databases of its own on the same server
@@ -2221,6 +2223,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_route_pin_one_live_per_key_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_ledger_one_live_row_per_key_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_wiring_applied_once_after_upgrade_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_l2_owed_removal_keeps_its_row_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

@@ -96,6 +96,7 @@ Four small state machines live here. Only this section states their transitions.
 | `ACTIVE` or `FAILED` (L3: every other live pin of that key) | `RELEASED` | migration 0029's settle step | the key holds more than one live pin | nothing | WIRE-LEDGER-20 |
 | `ACTIVE` or `FAILED` (L1 and L2: the row kept of a key holding more than one live row, by the rule of WIRE-LEDGER-21) | its own status, intent, and reason; attempts the largest of the rows of its direction; claim cleared; L1: an unset physical connection filled | migration 0030's settle step | the key holds more than one live row | nothing | WIRE-LEDGER-21 |
 | `ACTIVE` or `FAILED` (L1 and L2: every other live row of that key) | `RELEASED` | migration 0030's settle step | the key holds more than one live row | nothing | WIRE-LEDGER-21 |
+| `ACTIVE` (L1) | `RELEASED` | the ledger step of an upgrade | the reservation's wiring is not frozen; a connect of another pair is recorded on one of the row's ports after the row's time | nothing | WIRE-LEDGER-22 |
 | `FAILED`, intended `RELEASED`; L1 in the reconcile and the terminal teardown (`settle_release_if_port_held`): also `ACTIVE` | `RELEASED` | `supersede_release_if_reclaimed`, `supersede_l2_release_if_reclaimed` | another reservation holds an ACTIVE row on the port, on L1 one recorded no earlier than this row; L2, for a row parked for an add that landed on its own number (`FROZEN_JOIN_PENDING_REMOVAL` or `JOIN_UNDO_PENDING_REMOVAL`) or for a landed join (`LANDED_JOIN_PENDING_REMOVAL`), read from the locked row: instead an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the row's own number | nothing | WIRE-LEDGER-16 |
 | `FAILED` (L2: at terminal teardown, owing a lost join's removal or intended `ACTIVE` with a resolvable allocation; in the reconcile, a row it read as a stale join, also when moved into the release direction since that read; in a retry pass, a release row it claimed) | `RELEASED` | `settle_removal_if_number_held` at terminal teardown, in a retry pass once it holds the row's claim, before the removal's call (`_claimed_release_is_due`), and, through `park_stale_l2_build_unless_number_held`, in the wiring_changed reconcile's stale settlement, through `release_l2_membership` with no driver call | an ACTIVE row of any reservation on the port sits on an ACTIVE allocation holding the number of the allocation the pass read the row on; the row locked and under no live claim (the teardown: inside `write_guard` with an empty claim ledger, before the park; the reconcile: read `FOR UPDATE` at the row's own step, before the park; a retry pass: inside `write_guard`, under its own claim); the release matches the row's id and requires it still `FAILED` on that allocation | nothing | WIRE-TEARDOWN-6, WIRE-STALE-2, WIRE-LEDGER-16 |
 
@@ -120,6 +121,7 @@ These are the only two status writes on an allocation; no transition leaves `REL
 | (none) | row not frozen, with no version, which reads as a missing row does | `hold_wiring_state`, at the first record of a build | none | nothing | WIRE-LEDGER-4 |
 | (none) | row with `last_applied_fork_version` set | `stamp_last_applied` after an apply | none | nothing | WIRE-ORDER-1 |
 | `last_applied_fork_version` = v | larger value | `stamp_last_applied` | new version greater than v | nothing | WIRE-ORDER-1 |
+| `last_applied_fork_version` = v | v - 1 | the version step of an upgrade | `frozen` false | nothing | WIRE-LAG-5 |
 | (none) or `frozen` false | `frozen` true, `frozen_at` the current time | `freeze_reservation_wiring` on a terminal event | none | nothing | WIRE-FREEZE-1 |
 | `frozen` true | unchanged (`frozen_at` kept, NULL included) | `freeze_reservation_wiring` on a redelivered terminal event | none | nothing | WIRE-FREEZE-1 |
 
@@ -820,6 +822,28 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   does not undo a settlement. \
   Enforced in: `services/execution/migrations/versions/0030_one_live_l1_l2_row_per_key.py` (`settle_live_rows`, `settle_table`, `settle_key`, `owes_removal`, `L2_REMOVAL_REASON_RANK`, `FOLDED_REASON`, `upgrade`, `downgrade`) \
   Pinned by: `services/execution/tests/test_ledger_one_live_row_per_key.py` (`test_migration_0030_settles_every_layout_runs_twice_and_downgrades`, `test_the_settle_rule_on_its_own`, `test_the_frozen_reasons_are_the_services`, `test_the_migrations_tables_and_keys_are_the_models`); `services/execution/tests/test_ledger_one_live_row_per_key_live_pg.py` (`test_migration_0030_settles_every_layout_twice_and_round_trips`, `test_migration_0030_waits_for_a_writer_holding_a_row_of_a_duplicated_key`)
+- **WIRE-LEDGER-22.** On an upgrade past the migration named below, the L1 rows of every
+  reservation whose wiring is not frozen (one with no wiring state row included) follow the
+  connects execution recorded, since WIRE-LEDGER-16 orders two rows on a port by
+  `created_at`. A recorded connect is an `execution_runs` row of action `connect_ports`,
+  status `SUCCESS`, and initiator `wiring`, at its `completed_at` (`created_at` when that
+  is null). A row that is not `RELEASED` takes the time of its reservation's latest
+  recorded connect of its pair when that is later than its `created_at`, the time a
+  connect of a `FAILED` row records (WIRE-LEDGER-2). A port is in one cross-connect at a
+  time (WIRE-LEDGER-16), so an `ACTIVE` row stays `ACTIVE` when no connect of another pair,
+  by any reservation, is recorded on one of its ports after the row's time. Otherwise it is
+  `RELEASED`, intended `RELEASED`, with `released_at` the transaction's time,
+  `claimed_until` cleared, and `last_error` `SETTLED_REASON`; when the fork asks for the
+  pair, the apply of WIRE-LAG-5 connects it. Every other column of these rows, every row of
+  a frozen reservation, and the L2 and L3 ledgers are left as they are. The step runs under
+  `LOCK TABLE reservation_wiring_state, l1_connection_assignments IN EXCLUSIVE MODE` on
+  PostgreSQL, taken in that order, the order of a record of a build (WIRE-LEDGER-4), before
+  any row is read, so every such record and every write of the two tables waits for it and
+  plain reads go on; it reads the runs in one statement and calls no driver. A second run
+  finds nothing to write, and the downgrade undoes nothing. Only stored runs are read: a connect made by hand, or one whose
+  run was deleted, counts for neither rule. \
+  Enforced in: `services/execution/migrations/versions/0035_each_live_wiring_applied_once.py` (`upgrade`, `settle_rows`, `SETTLED_REASON`) \
+  Pinned by: `services/execution/tests/test_wiring_applied_once_after_upgrade.py` (`test_the_ledger_step_follows_the_recorded_connects`, `test_a_frozen_reservation_is_left_as_it_is`, `test_a_row_with_no_wiring_state_counts_as_live`, `test_the_migrations_tables_are_the_models`); `services/execution/tests/test_wiring_applied_once_after_upgrade_live_pg.py` (`test_the_apply_after_the_upgrade_follows_the_forks`, `test_the_migration_reads_the_connects_a_pass_records`, `test_the_ledger_takes_no_write_while_the_upgrade_runs`, `test_the_upgrade_waits_for_a_writer_that_holds_a_row`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one
@@ -3666,6 +3690,26 @@ upstream answers again, with no save, replay, or operator step (issue #2107).
   On a database that is not Postgres the advisory lock and the checks are no-ops. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`wiring_pass_slot`, `_replica_pass_lock`, `_wiring_pass_lock`, `_pass_slot_key`, `wiring_pass_running`, `WiringPassSlot`, `WiringPassLockLost`, `handle_wiring_changed`, `_apply_wiring_changed`, `reconcile_lagging_wiring`, `WIRING_PASS_LOCK_PREFIX`, `WIRING_PASS_HELD_READ_DEADLINE_SECONDS`, `WIRING_PASS_BUSY`); `services/execution/app/services/wiring_lag_sweep.py` (`_sweep_one`); `services/common/herd_common/advisory_lock.py` (`dedicated_connection`, `session_lock_held`) \
   Pinned by: `services/execution/tests/test_wiring_lag_sweep.py` (`test_a_reservation_whose_pass_is_running_here_is_left_to_that_pass`, `test_a_taken_pass_slot_answers_busy_with_nothing_read`, `test_the_consumers_pass_waits_for_the_slot_and_runs_in_it`, `test_the_sweeps_pass_is_the_consumers_gate_then_a_heal_pass_in_the_slot`, `test_a_pass_that_lost_its_pass_lock_is_counted_failed_and_backs_off`); `services/execution/tests/test_wiring_pass_lock.py` (`test_every_form_of_one_id_meets_the_same_in_process_lock_and_running_check`, `test_an_id_that_is_not_a_uuid_takes_no_lock`, `test_every_form_of_one_id_takes_the_same_advisory_key`, `test_the_lock_is_taken_on_a_dedicated_connection_never_a_pooled_one`, `test_the_pass_checks_its_lock_before_each_layer_and_right_before_its_stamp`, `test_a_pass_that_lost_its_lock_drives_and_stamps_nothing_after_the_check`, `test_ensure_held_counts_a_read_with_no_answer_within_its_bound_as_lost`, `test_a_cancellation_from_outside_during_the_held_read_stays_a_cancellation`, `test_a_pass_whose_held_read_never_answers_drives_and_stamps_nothing_after_it`, `test_the_consumer_naks_an_event_whose_pass_lost_its_lock`); `services/execution/tests/test_wiring_lag_sweep_live_pg.py` (`test_a_consumer_pass_inside_the_sweeps_pass_waits_and_then_applies_on_top`, `test_a_sweep_that_finds_the_consumers_pass_running_leaves_the_reservation_to_it`, `test_two_replicas_sweeps_never_reconcile_one_reservation_at_once`, `test_another_replicas_consumer_pass_waits_for_the_sweeps_pass_and_keeps_its_build`, `test_a_sweep_leaves_a_reservation_whose_pass_runs_on_another_replica`, `test_a_pass_whose_lock_backend_is_terminated_before_l1_drives_nothing`, `test_a_pass_whose_lock_backend_is_terminated_inside_l1_stops_before_l2`, `test_the_consumers_and_the_sweeps_passes_complete_on_a_two_connection_pool`, `test_a_pass_ends_its_lock_session_when_it_ends`, `test_an_unlock_that_raises_on_a_live_connection_still_frees_the_lock`); `services/common/tests/test_advisory_lock_live_pg.py` (`test_session_lock_held_follows_the_lock_on_this_backend_only`, `test_session_lock_held_raises_once_the_backend_is_terminated`, `test_a_dedicated_connection_takes_no_pool_slot_and_holds_no_transaction`, `test_a_dedicated_connection_is_closed_when_its_block_ends`, `test_a_block_that_raises_ends_the_session_and_its_lock`, `test_a_close_that_raises_is_followed_by_an_invalidate_that_ends_the_session`); `services/common/tests/test_advisory_lock.py` (`test_the_dedicated_engine_is_a_nullpool_autocommit_engine_on_the_same_url`, `test_every_option_of_the_service_engine_is_one_the_lock_engine_handles`)
+- **WIRE-LAG-5.** After an upgrade past the migration named below, each live reservation's
+  current wiring is applied once. The migration lowers `last_applied_fork_version` by one on
+  every wiring state row that is not frozen and has a version (a row with none is due
+  already) and drives nothing. The sweep then finds each version due (WIRE-LAG-1) and
+  applies it as any other (WIRE-LAG-2 to WIRE-LAG-4): at most `LAG_RECONCILES_PER_TICK` a
+  tick on each replica that runs the retry channel, the oldest saved first, each stamped
+  with its version again, which ends its lag. With the default interval that is five
+  reservations a minute on one replica, 100 in about 20 minutes and 1,000 in about three
+  and a half hours; a version whose own event was lost waits in the same order meanwhile,
+  while the consumer applies every new save at once. An apply on ledgers that are as the
+  fork asks calls no driver on any layer. A `FAILED` pair the fork asks for is tried as at any
+  new version, up to the retry cap (WIRE-STALE-5), and a `FAILED` removal stays with the
+  retry channel (WIRE-RETRY-13). A fork read with no answer defers that
+  reservation to the next tick with nothing driven or stamped (WIRE-ORDER-6). Until its
+  apply the Wiring tab shows the version one lower and goes on refreshing (WIRE-STATUS-9).
+  Where the retry channel runs on no replica, the reservation's next save applies it. A
+  fresh database runs no migration, and of two processes that start at once one runs it
+  (OPS-SCHEMA-12). \
+  Enforced in: `services/execution/migrations/versions/0035_each_live_wiring_applied_once.py` (`upgrade`); `services/execution/app/services/wiring_lag_sweep.py` (`run_wiring_lag_sweep`, `lag_due`) \
+  Pinned by: `services/execution/tests/test_wiring_applied_once_after_upgrade.py` (`test_each_live_version_is_due_once`, `test_a_frozen_reservation_is_left_as_it_is`, `test_an_empty_schema_is_left_empty`); `services/execution/tests/test_wiring_applied_once_after_upgrade_live_pg.py` (`test_the_apply_after_the_upgrade_follows_the_forks`, `test_wiring_that_is_as_the_fork_asks_gets_no_driver_call`, `test_a_fork_read_with_no_answer_defers_the_apply`, `test_the_sweep_keeps_its_pace_over_many_reservations`)
 
 **Out of scope.** Keeping a removed connection's port claim in cabling until execution
 has applied the pass (option 3 of issue #2107, not built): during the redelivery window
@@ -3820,6 +3864,12 @@ ACTIVE row and a pending removal, an L2 key with a pending build and an owed und
 allocation, and rows of another reservation and another allocation, which it left
 unchanged. Since #2029 the #2009 layouts of `test_wiring_ledger_key_writes_live_pg.py`
 run in a scratch schema too, below the index.
+The one apply after an upgrade (WIRE-LEDGER-22, WIRE-LAG-5) has the unit suite
+`test_wiring_applied_once_after_upgrade.py` and the live-Postgres suite
+`test_wiring_applied_once_after_upgrade_live_pg.py`, which runs the migration and the
+real sweep after it in a scratch schema of its own, on the cases both suites share
+(`services/execution/tests/_wiring_applied_once.py`), against a simulated switch that keeps
+its connections.
 An owed L2 removal keeping its own row beside a later row of its port (issues #2132 and
 #2125) has the unit suite `test_l2_owed_removal_keeps_its_row.py` (each writer, a release
 failure by key beside an `ACTIVE` row of another allocation, the supersession rule, the retry channels, the teardown, the admin re-drive, the reconcile's

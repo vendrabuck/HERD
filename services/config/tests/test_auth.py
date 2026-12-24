@@ -12,16 +12,19 @@ from fastapi import HTTPException
 # (issue #246). It must never verify against the runtime secret again.
 _OLD_FORGEABLE_SECRET = "herd-config-session-internal-key"
 
+# The stored password record a session is opened with; only its hash counts here.
+_RECORD = {"password_hash": "stored-hash", "password_changed": True}
+
 
 def test_create_session_token_round_trips():
     # Signed with the service's actual runtime secret; verify must pass.
-    token = create_session_token()
+    token = create_session_token(_RECORD)
     decoded = jwt.decode(token, _CONFIG_SESSION_SECRET, algorithms=[_ALGORITHM])
     assert decoded["sub"] == "config-admin"
 
 
 def test_verify_token_accepts_valid_token():
-    token = create_session_token()
+    token = create_session_token(_RECORD)
     assert _verify_token(token)["sub"] == "config-admin"
 
 
@@ -87,7 +90,7 @@ def test_config_session_secret_env_var_is_honored(monkeypatch):
     reloaded = importlib.reload(auth_module)
     try:
         assert reloaded._CONFIG_SESSION_SECRET == pinned
-        token = reloaded.create_session_token()
+        token = reloaded.create_session_token(_RECORD)
         assert jwt.decode(token, pinned, algorithms=[reloaded._ALGORITHM])["sub"] == "config-admin"
         assert reloaded._verify_token(token)["sub"] == "config-admin"
     finally:
@@ -98,5 +101,5 @@ def test_config_session_secret_env_var_is_honored(monkeypatch):
         monkeypatch.delenv("CONFIG_SESSION_SECRET", raising=False)
         importlib.reload(auth_module)
         auth_module._CONFIG_SESSION_SECRET = original
-    assert _verify_token(create_session_token())["sub"] == "config-admin"
+    assert _verify_token(create_session_token(_RECORD))["sub"] == "config-admin"
     assert _CONFIG_SESSION_SECRET == auth_module._CONFIG_SESSION_SECRET
