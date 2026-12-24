@@ -478,7 +478,8 @@ class ReservationEditor(HerdUser):
 
     - `[edit devices]` swaps one device for another, so every such edit does the same
       work: the checks, the locks, the commit, one hold, one release in inventory, and a
-      prune call to cabling, which finds no fork because the booking has no topology;
+      call to cabling for the prune's permit, which finds no fork because the booking has
+      no topology;
     - `[edit end time]` moves the end one minute later;
     - the reservations list, which the page reads again after a save.
 
