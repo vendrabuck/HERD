@@ -33,6 +33,14 @@ export const UNKNOWN_USER_LABEL = "Unknown user";
 export const UNKNOWN_ACCOUNT_LABEL = "Unknown account";
 /** A secret whose list could not be read; one the list no longer holds is `deletedSecretText`. */
 export const UNKNOWN_SECRET_LABEL = "Unknown secret";
+/**
+ * Where a report groups devices by template (issue #2229): the devices inventory
+ * no longer has, whose template went with them; a device inventory answers with
+ * no template; and one whose template's name is blank.
+ */
+export const DELETED_DEVICES_LABEL = "Deleted devices";
+export const NO_TEMPLATE_LABEL = "No template";
+export const UNNAMED_TEMPLATE_LABEL = "Unnamed template";
 /** What a viewer who is not an admin reads for a template the list does not give them. */
 export const HIDDEN_TEMPLATE_LABEL = "Hidden template";
 /** Any of the things above that a read returned with a blank name. */
@@ -186,6 +194,22 @@ export function templateLabel(
     missing: isAdmin ? UNKNOWN_TEMPLATE_LABEL : HIDDEN_TEMPLATE_LABEL,
     failed: UNKNOWN_TEMPLATE_LABEL,
   });
+}
+
+/**
+ * The template of a device in an answer that holds every device that exists
+ * (an admin's batch read): `device` is undefined for one the answer left out.
+ * Call it only with an answer: a read that is out or failed is not a label.
+ */
+export function deviceTemplateLabel(
+  device: { template_name: string | null } | undefined,
+): NameLabel {
+  if (!device) return { text: DELETED_DEVICES_LABEL, named: false };
+  if (device.template_name === null) return { text: NO_TEMPLATE_LABEL, named: false };
+  const name = usableName(device.template_name);
+  return name === undefined
+    ? { text: UNNAMED_TEMPLATE_LABEL, named: false }
+    : { text: name, named: true };
 }
 
 /** A reservation's purpose and owner, either one alone when the other is blank; null when both are. */

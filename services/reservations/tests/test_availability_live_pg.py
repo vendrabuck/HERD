@@ -24,11 +24,10 @@ advisory locks:
     inside the read span and bounded at its edges;
   - the route answers on a Postgres session with UTC instants.
 
-Gate-ledger scoping follows test_reservation_patch_race_live_pg.py (issue #819):
-every test owns random users and random device ids, so no foreign row can match its
-queries; it snapshots every other reservation (status and window) before and after,
-and deletes its own rows and outbox events in a finally. Rows start 30 hours ahead so
-a live sweeper never activates or completes them.
+Scoping follows test_reservation_patch_race_live_pg.py: every test runs in a scratch
+schema of its own that already holds strangers' reservations (issues #2245 and #819),
+owns random users and random device ids, and compares every other reservation (status and
+window) before and after.
 """
 
 from __future__ import annotations
@@ -56,23 +55,15 @@ from app.services.reservation_service import (
     device_holds,
 )
 from fastapi.security import HTTPAuthorizationCredentials
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine(application_name: str | None = None):
-    settings = dict(_CONNECT_ARGS["server_settings"])
-    if application_name:
-        settings["application_name"] = application_name
-    return create_async_engine(PG_DSN, connect_args={"server_settings": settings})
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -90,22 +81,19 @@ WAIT_SECONDS = 10.0
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "availability") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    # expire_on_commit=False mirrors herd_common.database.make_database.
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """Random owners and devices; their rows are removed in the finally."""
+    """Random owners and devices."""
 
     class Scope:
         owners = [uuid.uuid4() for _ in range(8)]
@@ -156,25 +144,8 @@ async def scope(session_factory):
 
     sc = Scope()
     before = await sc.foreign_snapshot()
-    try:
-        yield sc
-    finally:
-        mine = list(await sc.my_ids())
-        async with session_factory() as s:
-            if mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": mine},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": [str(i) for i in mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"), {"ids": mine}
-                )
-            await s.commit()
-        assert await sc.foreign_snapshot() == before
+    yield sc
+    assert await sc.foreign_snapshot() == before
 
 
 def _inventory(ids, token):
@@ -206,12 +177,12 @@ async def _wait_for(predicate, what: str):
         await asyncio.sleep(0.02)
 
 
-async def test_a_booking_holding_its_lock_is_judged_once_it_commits(scope, session_factory):
+async def test_a_booking_holding_its_lock_is_judged_once_it_commits(ledger, scope, session_factory):
     device = scope.devices[0]
     first = (scope.base, scope.base + 2 * H)
     second = (scope.base + H, scope.base + 3 * H)
     tag = uuid.uuid4().hex
-    loser_engine = _make_engine(application_name=f"availability-loser-{tag}")
+    loser_engine = ledger.engine(application_name=f"availability-loser-{tag}")
     loser_sessions = async_sessionmaker(loser_engine, expire_on_commit=False)
 
     real_assert = svc._assert_no_window_conflicts

@@ -20,14 +20,12 @@ Asserted in both: the row ends CANCELLED (never a zombie PENDING_PROVISION), exa
 reservation.cancelled is staged, and no reservation.created exists.
 
 Env contract identical to test_reservation_status_cas_live_pg.py (HERD_TEST_PG_DSN,
-HERD_TEST_PG_REQUIRED). Gate-ledger scoping (issue #819): the gate runs this against
-its ALREADY-USED database, so the claim runs the REAL query (`_due_pending_stmt`)
-narrowed to this test's own row, every OTHER reservation row is snapshotted before and
-after and must be unchanged, and the test's rows and outbox events are deleted in a
-finally. The gate stack runs a live reservations sweeper every few seconds, so each
-row starts an hour ahead (never due on the real clock) and the test's claim passes a
-`now` just past that start to the real query; the live sweeper never claims, fails, or
-completes the row.
+HERD_TEST_PG_REQUIRED). Every test runs in a scratch schema of its own that already
+holds strangers' reservations (`tests/_scratch_ledger.py`, issues #2245 and #819), so no
+sweep of a running stack claims the test's row and no relay publishes its events. The
+claim runs the REAL query (`_due_pending_stmt`) narrowed to the test's own row, which
+starts an hour ahead, with a `now` just past that start; every reservation of another
+owner is snapshotted before and after and must be unchanged.
 """
 
 from __future__ import annotations
@@ -47,19 +45,13 @@ from app.tasks.expiration import (
     _claim_due_pending_rows,
     _due_pending_stmt,
 )
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from herd_common.pg_live_suite import pg_live_target
+from sqlalchemy import select
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -77,26 +69,24 @@ CANCELLED = ReservationStatus.CANCELLED
 
 # How long a blocked task is given to prove it is blocked.
 BLOCK_SECONDS = 0.5
-# How far ahead each row starts, so the gate's live sweeper never finds it due.
+# How far ahead each row starts; the claim is given a `now` just past it.
 LEAD = timedelta(hours=1)
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "sweep_claim") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """A random owner; foreign rows snapshotted; own rows and events deleted after."""
+    """A random owner; foreign rows snapshotted."""
 
     class Scope:
         user_id = uuid.uuid4()
@@ -141,25 +131,7 @@ async def scope(session_factory):
             return [r for r in rows if r.payload.get("reservation_id") in mine]
 
     sc = Scope()
-    before = await sc.foreign_snapshot()
-    try:
-        yield sc, before
-    finally:
-        mine = list(await sc.my_ids())
-        async with session_factory() as s:
-            if mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": mine},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": [str(i) for i in mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"), {"ids": mine}
-                )
-            await s.commit()
+    yield sc, await sc.foreign_snapshot()
 
 
 @pytest.fixture
@@ -208,7 +180,7 @@ async def _status_of(session_factory, rid):
 
 
 def _claim_now() -> datetime:
-    # Just past the rows' start: due for this test's claim, never for the live sweeper.
+    # Just past the rows' start, so they are due.
     return datetime.now(timezone.utc) + LEAD + timedelta(seconds=1)
 
 

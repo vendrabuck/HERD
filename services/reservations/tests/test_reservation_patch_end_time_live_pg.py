@@ -15,11 +15,10 @@ through the real PATCH route with its session bound to Postgres, that:
     whatever the process time zone (asyncpg reads a naive datetime bound to a
     `timestamptz` in the process's local zone, so the service binds only aware ones).
 
-Env contract and gate-ledger scoping follow test_reservation_patch_race_live_pg.py
-(issue #819): every test owns two random users and a random device, snapshots every
-other reservation (status and window) before and after, and deletes its own rows
-and outbox events in a finally. Rows start 30 hours ahead so a live sweeper never
-activates or completes them.
+Env contract and scoping follow test_reservation_patch_race_live_pg.py: every test runs
+in a scratch schema of its own that already holds strangers' reservations (issues #2245
+and #819), owns two random users and two random devices, and compares every other
+reservation (status and window) before and after.
 """
 
 from __future__ import annotations
@@ -44,21 +43,15 @@ from app.routers.reservations import bearer_scheme
 from app.schemas.reservation import ReservationUpdate
 from app.services.reservation_service import update_reservation
 from fastapi.security import HTTPAuthorizationCredentials
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import pg_live_target
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import and_, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import aliased
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -98,22 +91,19 @@ def render(instant: datetime, form: str) -> str:
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "patch_end_time") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    # expire_on_commit=False mirrors herd_common.database.make_database.
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """Two random owners and a random device; their rows are removed in the finally.
+    """Two random owners and a random device.
 
     Yields the scope and the snapshot of every other reservation taken before the
     test, for the untouched-rows assertion.
@@ -125,20 +115,6 @@ async def scope(session_factory):
         device = uuid.uuid4()
         device_b = uuid.uuid4()
         now = datetime.now(UTC).replace(microsecond=0)
-
-        async def my_ids(self):
-            async with session_factory() as s:
-                return set(
-                    (
-                        await s.execute(
-                            select(Reservation.id).where(
-                                Reservation.user_id.in_([self.owner, self.other_owner])
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
 
         async def foreign_snapshot(self):
             async with session_factory() as s:
@@ -153,26 +129,7 @@ async def scope(session_factory):
                 return {r.id: (r.status, r.start_time, r.end_time) for r in rows}
 
     sc = Scope()
-    before = await sc.foreign_snapshot()
-    try:
-        yield sc, before
-    finally:
-        mine = list(await sc.my_ids())
-        async with session_factory() as s:
-            if mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": mine},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": [str(i) for i in mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"),
-                    {"ids": mine},
-                )
-            await s.commit()
+    yield sc, await sc.foreign_snapshot()
 
 
 async def _insert(
@@ -481,8 +438,7 @@ async def test_added_device_free_from_now_is_accepted_in_any_process_zone(
         status=ReservationStatus.ACTIVE,
     )
     # Ended ten minutes ago and not yet completed by a sweep: still a live row, but
-    # it ends before `mine` starts, so the two never overlap. A stack's sweeper may
-    # complete it first, which leaves the expected answer unchanged.
+    # it ends before `mine` starts, so the two never overlap.
     await _insert(
         session_factory,
         sc.other_owner,
