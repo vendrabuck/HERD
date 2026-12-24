@@ -8,7 +8,8 @@ export interface Port {
   exclusive: boolean;
   field_data: Record<string, unknown>;
   /** True when the stored field_data nests too deeply to answer and `field_data`
-   * leaves out the values that make it so (INV-PORT-12). */
+   * leaves out the values that make it so (INV-PORT-12), or, for a non-admin, when the
+   * port's template does not name its fields and every value is left out (INV-RED-6). */
   field_data_withheld: boolean;
   created_at: string;
   updated_at: string;

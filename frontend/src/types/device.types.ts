@@ -19,7 +19,8 @@ export interface Device {
   status: DeviceStatus;
   field_data: Record<string, unknown>;
   // True when inventory left out the top-level field_data keys of a stored value
-  // nested past its depth bound (INV-DEV-19); false for every other device.
+  // nested past its depth bound (INV-DEV-19), or, for a non-admin, all of them when the
+  // template does not name its fields (INV-RED-6); false for every other device.
   field_data_withheld: boolean;
   exclusive: boolean;
   driver_id: string | null;

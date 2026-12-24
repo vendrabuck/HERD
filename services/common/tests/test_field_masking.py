@@ -9,6 +9,7 @@ port, and a dynamic template, and over malformed templates.
 
 import pytest
 from herd_common.field_masking import (
+    FIELDS_UNKNOWN,
     NON_PASSWORD_FIELD_TYPES,
     any_case_match,
     defined_field_types,
@@ -17,6 +18,7 @@ from herd_common.field_masking import (
     keys_treated_as_password,
     password_field_keys,
     password_keys_not_kept,
+    sections_name_their_fields,
 )
 
 SECTIONS = [
@@ -86,10 +88,94 @@ def test_on_a_dynamic_template_an_undefined_key_is_kept_as_stored_unless_it_spel
     }
 
 
-@pytest.mark.parametrize("sections", [None, [], "text", 7, {"fields": []}])
-def test_a_template_that_defines_no_field_treats_every_key_as_password(sections):
-    assert keys_treated_as_password(sections, "device", ["a", "b"]) == {"a", "b"}
-    assert keys_treated_as_password(sections, "dynamic", ["a", "b"]) == set()
+GOOD_FIELD = {"key": "host", "type": "string"}
+GOOD_SECTION = {"name": "S", "fields": [GOOD_FIELD]}
+
+# Every shape of `sections` that does not name the template's fields. A template read
+# that carries no `sections` key reaches the rule as None, like a stored null.
+UNNAMED_SECTIONS = {
+    "null or missing": None,
+    "empty list": [],
+    "text": "text",
+    "number": 7,
+    "boolean": True,
+    "object": {"fields": [GOOD_FIELD]},
+    "a section that is not an object": ["not a section"],
+    "a null section": [None],
+    "a section without fields": [{"name": "S"}],
+    "fields null": [{"name": "S", "fields": None}],
+    "fields an object": [{"name": "S", "fields": {"key": "x", "type": "string"}}],
+    "fields text": [{"name": "S", "fields": "x"}],
+    "a field that is not an object": [{"name": "S", "fields": ["not a field"]}],
+    "a field without a key": [{"name": "S", "fields": [{"type": "password"}]}],
+    "a field with an empty key": [{"name": "S", "fields": [{"key": "", "type": "string"}]}],
+    "a field whose key is no text": [{"name": "S", "fields": [{"key": 7, "type": "string"}]}],
+    "a good section beside a bad one": [GOOD_SECTION, {"name": "T"}],
+    "a good field beside a bad one": [{"name": "S", "fields": [GOOD_FIELD, {"key": None}]}],
+}
+TEMPLATE_TYPES = ["device", "port", "dynamic", None, "another"]
+
+
+@pytest.mark.parametrize("template_type", TEMPLATE_TYPES)
+@pytest.mark.parametrize("shape", list(UNNAMED_SECTIONS))
+def test_sections_that_do_not_name_their_fields_are_the_third_answer(shape, template_type):
+    """`FIELDS_UNKNOWN`, on every template type and for any keys, no key included, and
+    never a set."""
+    sections = UNNAMED_SECTIONS[shape]
+    assert not sections_name_their_fields(sections)
+    for keys in (["admin_password", "host"], []):
+        assert keys_treated_as_password(sections, template_type, keys) is FIELDS_UNKNOWN
+
+
+# Every shape that does name them, a template with no password field and one with no
+# field at all included.
+NAMED_SECTIONS = {
+    "one text field": [GOOD_SECTION],
+    "a section with an empty list of fields": [{"name": "S", "fields": []}],
+    "a field without a type": [{"name": "S", "fields": [{"key": "host"}]}],
+    "a field of an unknown type": [{"name": "S", "fields": [{"key": "host", "type": "x"}]}],
+    "a section without a name": [{"fields": [GOOD_FIELD]}],
+    "two sections": [GOOD_SECTION, {"name": "T", "fields": [{"key": "p", "type": "password"}]}],
+}
+
+
+@pytest.mark.parametrize("template_type", TEMPLATE_TYPES)
+@pytest.mark.parametrize("shape", list(NAMED_SECTIONS))
+def test_sections_that_name_their_fields_are_answered_with_a_set(shape, template_type):
+    sections = NAMED_SECTIONS[shape]
+    assert sections_name_their_fields(sections)
+    assert isinstance(keys_treated_as_password(sections, template_type, ["host", "p"]), set)
+    assert keys_treated_as_password(sections, template_type, []) == set()
+
+
+def test_no_password_field_is_an_empty_set_and_not_the_third_answer():
+    """An honest template with one section and no password field treats its field's
+    value as shown, on every template type."""
+    for template_type in TEMPLATE_TYPES:
+        assert keys_treated_as_password([GOOD_SECTION], template_type, ["host"]) == set()
+    no_fields = [{"name": "S", "fields": []}]
+    assert keys_treated_as_password(no_fields, "dynamic", ["mgmt"]) == set()
+    assert keys_treated_as_password(no_fields, "device", ["mgmt"]) == {"mgmt"}
+
+
+def test_the_third_answer_cannot_be_used_as_a_set():
+    """`in`, iteration, and the set operations raise on it, and it is truthy."""
+    assert FIELDS_UNKNOWN
+    assert FIELDS_UNKNOWN != set()
+    with pytest.raises(TypeError):
+        "k" in FIELDS_UNKNOWN  # noqa: B015
+    with pytest.raises(TypeError):
+        list(FIELDS_UNKNOWN)
+    with pytest.raises(TypeError):
+        {"k"} - FIELDS_UNKNOWN
+    with pytest.raises(TypeError):
+        {"k"} | FIELDS_UNKNOWN
+
+
+@pytest.mark.parametrize("shape", ["null or missing", "empty list", "text"])
+def test_stored_sections_that_name_no_field_hold_no_password_key_to_keep(shape):
+    """An admin's update can replace them (INV-TPL-34)."""
+    assert password_keys_not_kept(UNNAMED_SECTIONS[shape], [GOOD_SECTION]) == []
 
 
 def test_malformed_sections_and_fields_define_nothing():
@@ -109,7 +195,6 @@ def test_malformed_sections_and_fields_define_nothing():
         },
     ]
     assert defined_field_types(sections) == {"kept": "string"}
-    assert keys_treated_as_password(sections, "device", ["kept", "x", "7", ""]) == {"x", "7", ""}
 
 
 def test_a_key_defined_twice_is_password_if_either_definition_is():
