@@ -857,7 +857,8 @@ both services.
   `published schema could not judge the config within 32768 steps for one pattern
   match`, `published schema could not judge the config within 16384 errors`, or
   `published schema could not judge the config within 2000 milliseconds of
-  processor time`, and the registry judges it. The step count is deterministic (the
+  processor time`, and the registry judges it, within the same bounds (CFG-SCHEMA-17).
+  The step count is deterministic (the
   same schema and config spend the same steps on any host): entering a subschema
   costs 1 step, wherever the library enters one, `true` none and `false` 1, whose
   error has a fixed message; every keyword the library evaluates costs 1 step plus 1
@@ -917,7 +918,8 @@ both services.
   the measured schemas, not bounds: the
   FRR management driver's largest config, 100 commands of 512 characters, costs 819
   steps (its refusal of 100 commands of 513 characters, 2,119); the registry's own
-  schemas judged as published ones cost 35 steps (Management, every field at its
+  schemas, judged the same way (CFG-SCHEMA-17), cost 35 steps (Management, every field
+  at its
   longest), 3,020 (Layer 2, 200 assignments and a 500-character description), and
   4,778 (Layer 3, 50 interfaces and 50 routes with every field set), each on the
   config `test_the_stated_step_counts_of_the_driver_and_registry_schemas` holds;
@@ -939,7 +941,8 @@ both services.
   `patternProperties` names) are compiled with RE2 when the schema is read and matched
   with RE2, never with Python's `re`; the schema check compiles every pattern it reads
   with RE2 too, through the same count, so Python's `re` compiles no published
-  pattern; the registry's own patterns stay on Python's `re`. RE2 is asked only
+  pattern; the registry's own pattern stays on Python's `re` (CFG-SCHEMA-17). RE2 is
+  asked only
   whether a pattern matches (no capture groups), each compiled program may use at
   most 1 MiB, and programs are held only in HERD's own cache of 64 (never in the RE2
   module's). A pattern RE2 cannot compile (a backreference, lookahead or lookbehind,
@@ -1053,6 +1056,40 @@ both services.
   its own (CFG-SCHEMA-15). \
   Enforced in: `services/common/herd_common/device_config.py` (`PUBLISHED_SCHEMA_MAX_BYTES`, `PUBLISHED_SCHEMA_MAX_OBJECTS`, `PUBLISHED_SCHEMA_MAX_VALUES`, `PUBLISHED_SCHEMA_MAX_ARRAY_ITEMS`, `PUBLISHED_SCHEMA_MAX_STRING_CHARS`, `PUBLISHED_SCHEMA_MAX_INTEGER_BITS`, `PUBLISHED_SCHEMA_MAX_PATTERNS`, `PUBLISHED_SCHEMA_MAX_PATTERN_CHARS`, `PUBLISHED_SCHEMA_MAX_DEPTH`, `_structural_problem`, `_member_place`, `_checked_place`, `published_schema_text`, `_read_published_text`, `_read_published_uncached`, `_sanitize_published_schema`); `services/execution/app/services/driver_loader.py` (`extract_config_schema_json`, `get_driver_config_schema`); `services/execution/app/services/package_validator.py` (`_extract_schema_section`); `services/inventory/app/services/published_schema.py` (`_fetch_published_schema`) \
   Pinned by: `services/common/tests/test_published_schema_bounds.py` (`test_the_bounds_and_their_texts_are_the_documented_ones`, `test_a_schema_of_the_largest_size_reads_and_one_byte_more_is_unusable`, `test_the_size_counts_the_json_text_with_its_escapes`, `test_a_schema_nested_to_the_bound_reads_and_one_level_more_is_unusable`, `test_the_nesting_bound_counts_containers_only`, `test_the_most_objects_read_and_one_more_is_unusable`, `test_every_object_counts_wherever_it_sits`, `test_a_boolean_subschema_counts_as_an_object`, `test_a_boolean_that_is_data_is_not_a_subschema`, `test_a_list_where_a_subschema_map_member_sits_counts_as_an_object`, `test_a_list_anywhere_else_counts_as_values_only`, `test_lists_under_dependencies_below_deep_nesting_count_toward_the_object_bound`, `test_data_under_a_subschema_keywords_name_counts_as_values_only`, `test_a_boolean_or_a_list_counts_at_every_place_the_check_reads`, `test_the_places_that_count_are_the_ones_the_schema_check_enters`, `test_a_tuple_of_subschemas_counts_as_the_list_its_json_text_holds`, `test_the_count_equals_a_plain_recursion_over_generated_schemas`, `test_booleans_a_ref_makes_subschemas_are_held_by_the_judgments_bounds`, `test_a_ref_to_a_boolean_or_a_list_in_data`, `test_the_most_values_read_and_one_more_is_unusable`, `test_the_walk_stops_at_a_container_past_the_bound_without_reading_it`, `test_the_longest_array_reads_and_one_item_more_is_unusable`, `test_an_array_past_its_bound_is_refused_for_its_length_whatever_it_holds`, `test_an_enum_keyword_holds_up_to_the_values_bound`, `test_an_enum_of_the_most_items_judges_its_config`, `test_an_array_inside_an_enum_value_keeps_the_array_bound`, `test_an_enum_key_that_is_data_keeps_the_array_bound`, `test_the_longest_string_reads_and_one_character_more_is_unusable`, `test_the_largest_integer_reads_and_one_bit_more_is_unusable`, `test_a_number_that_is_not_finite_is_unusable`, `test_the_most_patterns_read_and_one_more_is_unusable`, `test_the_longest_pattern_reads_and_one_character_more_is_unusable`, `test_the_real_schemas_are_far_inside_every_bound`, `test_a_schema_past_a_bound_is_refused_before_any_other_work`, `test_the_json_text_is_written_only_for_a_schema_the_walk_passed`, `test_a_schema_text_is_read_once`, `test_texts_of_the_same_length_are_read_apart`, `test_a_refusal_is_read_once`, `test_the_memo_holds_the_most_recent_texts`, `test_each_read_returns_a_schema_of_its_own`); `services/common/tests/test_published_schema_unusable.py` (`test_a_pattern_only_python_re_refuses_is_read_and_judged_with_re2`, `test_an_invalid_schema_is_refused_with_fixed_text`, `test_a_schema_too_deep_to_read_is_unusable`); `services/execution/tests/test_config_schema_bounds.py` (`test_a_schema_at_the_bounds_is_captured_whole`, `test_a_schema_past_a_bound_is_not_captured_and_logs_one_warning`, `test_the_reader_answers_a_stored_schema_at_the_bounds_whole`, `test_the_reader_answers_a_stored_schema_past_a_bound_as_none_with_one_warning`, `test_a_stored_text_past_the_size_bound_is_not_parsed`, `test_the_route_answers_a_stored_schema_at_the_bounds_whole`, `test_the_route_answers_a_stored_schema_past_a_bound_as_no_schema`); `services/execution/tests/test_package_validator.py` (`test_a_config_schema_is_reported_only_within_the_structural_bounds`); `services/execution/tests/test_config_schema_depth.py` (`test_the_capture_bound_is_the_published_schemas_nesting_bound`); `services/inventory/tests/test_published_schema.py` (`test_a_schema_past_a_bound_is_refused_once_where_it_is_received`, `test_a_schema_at_the_bounds_is_received_whole`); `services/inventory/tests/test_device_configs.py` (`test_create_is_judged_by_a_schema_at_the_object_bound_with_keyword_named_data`)
+- **CFG-SCHEMA-17.** A registry schema is judged by the judgment of a published schema
+  (CFG-SCHEMA-15): the same count of steps, the same caps on one match and on errors, and
+  the same processor-time ceiling. It answers what the schema library answers for the
+  registry's schemas, the refusal's text and the choice among several errors included,
+  with these particulars: the refusal shows the registry's own values (CFG-SCHEMA-13), and
+  the registry's one pattern (`^.+$`, the port names of `vlan_assignments`) is matched by
+  Python's `re`, not RE2, so a name ending in one newline or holding a lone surrogate is
+  matched, and a match is priced by the size of the pattern's RE2 program as any other is.
+  The registry's schemas are within the structural bounds of CFG-SCHEMA-16 and unchanged
+  by the cleaning of CFG-SCHEMA-5. A config the judgment cannot finish within the step
+  budget, either cap, or the ceiling is refused, since there is no other schema to go on
+  to, with one text whichever bound it was: `device '<name>': config holds more than one
+  schema check covers; send one with fewer or shorter values`. That holds too for a config
+  the published schema could not judge and the registry then cannot either. It is a
+  refusal like any other: 422 from inventory's create and restore (CFG-VER-3), from a
+  `configure` run (CFG-EXEC-10), and from the AI commit (AI-COMMIT-3). By the step count,
+  the budget holds about 11,000 routes with all three fields, about 6,700 interfaces with
+  all five, or about 26,000 VLAN assignments; a config of 1,000 interfaces, 1,000 virtual
+  router members, and 1,000 routes (WIRE-L3-20's limit) costs under a third of it. A
+  version already stored is judged when it is restored or applied, not when it is read: one
+  past these bounds still reads, compares, and is read for a provision's routes, its restore
+  answers the 422, and its apply is a `configure` run that ends FAILED with this text, which
+  inventory reports as `execution answered HTTP 422` (CFG-APPLY-2), unless the driver
+  publishes a schema that takes it. \
+  Every caller in a service judges, against either kind of schema, through
+  `judge_on_a_worker`: on a worker thread, one judgment at a time in a process, the others
+  waiting in turn. A create, a restore, and a `configure` run give their database
+  connection back before they judge. A caller judges only once the checks that need no
+  judgment have passed: inventory after the device, the caller's right to configure it,
+  and its connection type (and, on a restore, the version and the reservations);
+  execution after the caller's right, the reservation, the device, and the driver's load;
+  the AI commit as AI-COMMIT-22 says. \
+  Enforced in: `services/common/herd_common/device_config.py` (`_registry_best_match`, `_registry_pattern`, `_published_judgment`, `_refusal`, `CONFIG_NOT_JUDGED_TEXT`, `registry_schema_for`, `validate_device_config`, `judge_on_a_worker`); `services/inventory/app/routers/device_configs.py` (`_validate_config_for_device`, `create_config_version`, `restore_config_version`); `services/execution/app/services/execution_service.py` (`_drive_run`); `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`) \
+  Pinned by: `services/common/tests/test_registry_judgment.py` (`test_the_text_of_a_config_not_judged_is_the_documented_one`, `test_a_config_that_costs_exactly_the_budget_is_judged_and_one_step_less_is_not`, `test_a_config_with_more_items_than_a_judgment_covers_is_refused`, `test_a_judgment_ends_within_one_charge_of_the_budget`, `test_a_config_past_the_cap_on_errors_is_refused`, `test_a_name_past_the_cap_on_one_match_is_refused_before_it_is_matched`, `test_a_config_past_the_processor_time_ceiling_is_refused`, `test_the_registry_after_a_published_schema_is_held_to_its_own_bounds`, `test_a_large_switch_is_judged_well_inside_the_budget`, `test_a_registry_schema_answers_as_the_library_does`, `test_the_registrys_patterns_are_the_ones_known_to_be_linear`, `test_a_port_name_is_matched_as_pythons_re_matches_it`, `test_a_registry_schema_is_within_a_published_schemas_bounds`, `test_a_config_is_judged_on_a_worker_thread`, `test_one_config_is_judged_at_a_time`); `services/inventory/tests/test_config_not_judged.py` (`test_a_create_past_the_budget_is_a_422_that_quotes_nothing`, `test_a_restore_past_the_budget_is_a_422_and_writes_no_version`, `test_a_config_neither_schema_can_judge_is_refused_by_the_registry`, `test_a_device_the_caller_may_not_configure_is_refused_with_nothing_judged`, `test_a_create_judges_its_config_on_a_worker_thread`, `test_a_config_being_judged_holds_no_database_connection`); `services/execution/tests/test_config_not_judged.py` (`test_a_configure_past_the_budget_ends_failed_with_the_fixed_text`, `test_a_configure_with_more_fields_than_a_judgment_covers_is_refused`, `test_a_configure_is_judged_on_a_worker_thread`, `test_a_configure_being_judged_holds_no_database_connection`); `services/ai-orchestrator/tests/test_commit_judgment.py` (`test_a_config_past_the_budget_is_a_422_that_quotes_nothing_and_writes_nothing`, `test_a_commit_judges_its_config_on_a_worker_thread`); `tests/unit/test_config_judgment_wiring.py` (`test_a_service_judges_a_configuration_only_on_a_worker`, `test_the_services_that_judge_hand_a_validator_to_the_worker`)
 
 **Out of scope.** The assistant's schema tool (`ai-features.md`, AI-TOOL-7) and the AI
 commit's own config check (AI-COMMIT-3), both built on the registry here. What the
@@ -1561,7 +1598,8 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Pinned by: `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_download_failure_stores_class_name_only`, `test_run_driver_action_extraction_failure_stores_class_name_only`, `test_run_driver_action_validate_parse_failure_stores_class_name_only`); `services/execution/tests/test_api_endpoints.py` (`test_execute_driver_load_failure_never_returns_foreign_text`); `services/execution/tests/test_execution_service_edges.py` (`test_driver_load_failure_log_names_the_cause_class`)
 - **CFG-EXEC-10.** A `configure` call's `method_kwargs` is validated as 8.3 says; a
   refusal ends the run `FAILED` with the validator's message and answers 422 with the
-  same text, which holds no value from the configuration (CFG-SCHEMA-4), in the row,
+  same text, which holds no value from the configuration (CFG-SCHEMA-4, and CFG-SCHEMA-17
+  for one the schema check does not cover), in the row,
   the answer, the run list, or a log line. Before it is stored, the message's reason
   is masked as CFG-EXEC-8 masks a string (`redact_command_text`); its prefix, which
   holds the device's name, is kept as written, so a name such as `core key switch`
@@ -2749,8 +2787,9 @@ the child entry point `services/execution/app/services/_runner.py`;
   Enforced in: `services/execution/app/services/process_bound.py` (`TASK_LIMIT_FILES`, `read_task_limit`, `process_bound_gap`, `log_process_bound`); `services/execution/app/main.py` (`lifespan`); `services/execution/app/config.py` (`execution_pids_limit`) \
   Pinned by: `services/execution/tests/test_process_bound.py` (`test_the_files_read_are_cgroup_v2_then_v1`, `test_the_first_file_that_reads_as_a_limit_wins`, `test_no_file_that_reads_as_a_limit_answers_none`, `test_a_bound_is_in_force_only_at_or_below_the_setting_or_with_nproc_set`, `test_the_startup_line_logs_the_limit_and_warns_once_without_a_bound`); `services/execution/tests/test_main.py` (`test_lifespan_starts_the_worker_pool_and_says_the_process_bound_first`)
 - **CFG-SBX-12.** Every call the service hands to a thread (`asyncio.to_thread`, so
-  every sandbox call, the package extraction, the dependency install, and the event
-  loop's own `getaddrinfo`) runs on one worker pool of `min(32, os.cpu_count() + 4)`
+  every sandbox call, the package extraction, the dependency install, the judgment of a
+  `configure` call's arguments (CFG-SCHEMA-17), and the event loop's own `getaddrinfo`)
+  runs on one worker pool of `min(32, os.cpu_count() + 4)`
   threads that the lifespan starts first and whole, then installs as the event loop's
   default executor (issue #1747). A `ThreadPoolExecutor` queues a work item before it
   starts the thread for it, so a start the container's process limit refuses raised
@@ -2959,6 +2998,7 @@ status.
 | 422 | `reservation_id must reference an active reservation you own that includes this device`, `reservation_id must reference an active reservation that includes this device` (an admin) | a schedule naming a reservation that fails CFG-JOB-4 or CFG-JOB-5 | CFG-JOB-4, CFG-JOB-5 |
 | 422 | `reservation_id must reference a reservation you own that includes this device`, `reservation_id must reference a reservation that includes this device` (an admin) | a `POST /execute` naming a reservation that fails CFG-EXEC-3 | CFG-EXEC-3 |
 | 422 | `this driver does not advertise dry-run support; refuse to fire a dry-run that would hit the wire` | a dry-run schedule for a driver without dry-run support | CFG-JOB-6 |
+| 422 | `device '<name>': config holds more than one schema check covers; send one with fewer or shorter values` | a config the registry's schema cannot judge within a judgment's bounds | CFG-SCHEMA-17, CFG-VER-3, CFG-EXEC-10 |
 | 422 | `internal execute is restricted to action='configure'` | `POST /execute/internal` of another action | CFG-EXEC-6 |
 | 422 | `This device has a protected port, so a port action on it must name its ports only as port, port_a, or port_b, each a string, beside vlan_id and tag; these arguments cannot be checked for protected ports, so nothing was run` | a port action whose arguments the protected-port check cannot read, on a device with at least one protected port | CFG-EXEC-20 |
 | 422 | validation list, one item of type `string_too_long` | a `POST /execute` or `POST /execute/internal` whose `action` is past 50 characters or whose `port_a` or `port_b` is past 255 | CFG-EXEC-16 |
