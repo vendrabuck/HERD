@@ -50,8 +50,8 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Fork wiring ledger | The last fork version for which this service staged a `reservation.wiring_changed` event | reservations | `fork_wiring_ledger` (`ForkWiringLedger`) |
 | Outbox event | A lifecycle event written in the same transaction as the state change, published to NATS later | reservations | `outbox` (`OutboxEvent`) |
 | Purpose suggestion | The AI orchestrator's classification of a finished reservation, stored verbatim and reviewed by an admin | reservations (produced by ai-orchestrator) | `reservations.purpose_suggestion` |
-| Pending prune marker | Device ids removed from an ACTIVE reservation whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
-| Pending prune attempt stamp | When the pending-prune reconciler last took the row in a batch, stamped before it handles the row and never cleared; the batch is ordered by it, never-stamped rows first (RES-FORK-17). Null on rows the reconciler has never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
+| Pending prune marker | Device ids removed from an ACTIVE reservation, and not added again since (RES-FORK-26), whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
+| Pending prune attempt stamp | When the row was last taken for a prune of its fork: by the pending-prune reconciler, before it handles the row, and by every attempt as it begins; an edit that adds or removes a device whose prune is owed moves it too. It never moves back and is never cleared. The reconciler's batch is ordered by it, never-stamped rows first (RES-FORK-17), and it tells an attempt whether a newer one, or such an edit, came after it (RES-FORK-26). Null on rows never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
 | Long-running declaration | The holder's statement that the reservation is running a long unattended test: when it was first declared and an optional note of at most 200 characters, both null when not declared (RES-LONGRUN-3). Written only by the holder's two routes (section 5); nothing else writes it, and no other logic (the sweep, holds, expiry) reads it | reservations | `reservations.long_running_declared_at`, `reservations.long_running_note` |
 | Activity ledger | One row per (reservation, device, UTC hour) in which at least one counted `device.activity` event was attributed to the reservation, with the earliest (`first_at`) and the latest (`last_at`) event of that hour; no counter (RES-ACTIVITY-5). `reservation_id` is a foreign key to `reservations.id` in this schema, ON DELETE CASCADE; `device_id` a bare inventory id | reservations (written from the `device.activity` events of execution and inventory, and from the fork saves this service relays) | `device_activity_hours` (`DeviceActivityHour`, migration 0024) |
 | Activity ledger start | One row, id 1, the instant the ledger began: the time migration 0024 ran, or the time `create_all` built the table on a fresh install. Every activity answer gives it as `since` | reservations | `activity_ledger_start` (`ActivityLedgerStart`) |
@@ -633,7 +633,8 @@ check ahead of a booking (section 8.18).
   (every device the reservation holds over the added span, RES-PATCH-4), and a
   successful provision result attaching a dynamic booking's instance devices (the
   reported devices over the reservation's whole window, RES-DYN-11). Each passes one
-  gate, `_claim_device_windows`, after every inventory and cabling call it makes and
+  gate, `_claim_device_windows`, after every inventory and cabling call it makes (but
+  the one of RES-FORK-26, by an edit that adds a device back whose prune is owed) and
   before its first conflict read: one transaction-scoped Postgres advisory lock per
   distinct device that any of its claims names, all taken in one pass in ascending
   order of the device id's text, then each claim's conflict check, then the write, and
@@ -1428,7 +1429,8 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Pinned by: `services/reservations/tests/test_reservation_patch_hold.py` (`test_active_add_reserves_only_after_the_edit_committed`, `test_active_add_inventory_failure_is_retried_logged_and_the_edit_stands`, `test_active_remove_inventory_failure_is_retried_logged_and_the_edit_stands`, `test_commit_failure_writes_nothing_to_inventory`, `test_patch_losing_its_status_guard_keeps_nothing`, `test_cancel_committing_after_the_edit_reverts_the_added_hold`, `test_patch_route_answers_409_when_the_status_guard_loses`); `services/reservations/tests/test_reservation_patch_race_live_pg.py` (`test_cancel_during_the_patch_checks_keeps_nothing_of_the_patch`, `test_cancel_during_the_post_commit_flip_leaves_the_added_device_released`, `test_patch_versus_cancel_jittered_around_the_patch_commit`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_add_exclusive_device_marks_reserved`, `test_update_reservation_remove_exclusive_device_marks_available`)
 - **RES-PATCH-11.** Removing devices from an `ACTIVE` reservation records them in
   `pending_fork_prune_device_ids` in the edit's transaction, unioned with any ids still
-  pending, then asks cabling to prune them from the fork (RES-FORK-16). The union
+  pending, less every device the reservation holds after the edit (RES-FORK-26), then
+  asks cabling to prune the removed ones from the fork (RES-FORK-16). The union
   compares ids, not spellings: a stored marker counts only when it is a non-empty list,
   and then only its entries whose text parses as a UUID, written back in canonical form,
   each id once; any other stored value (a number, a boolean, a string, an object) is
@@ -1487,7 +1489,8 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   Enforced in: `frontend/src/components/reservations/EditDevicesModal.tsx` (`EditDevicesModal`, `EDIT_DEVICES_PAGE_SIZE`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerDeviceAccess`, `ownerCannotSeeLabel`); `frontend/src/lib/nameLabels.ts` (`ownerLabel`); `frontend/src/hooks/useOwnerDeviceAccess.ts` (`useOwnerDeviceAccess`); `frontend/src/api/reservations.ts` (`useOwnerDeviceAnswer`, `fetchOwnerDeviceAnswer`); `frontend/src/lib/reservationStatus.ts` (`addsForAnotherOwnerAs`); `frontend/src/components/devices/OwnerDeviceAccess.tsx` (`OwnerCannotSee`, `OwnerAccessNotice`); `frontend/src/components/ui/MoreMatchesNotice.tsx` (`MoreMatchesNotice`) \
   Pinned by: `frontend/src/test/components/EditDevicesModal.test.tsx` (`lists the page and says how many more match, asking for one page of 50`, `counts past the page the server returned, not the rows left after hiding selected ones`, `while a new search is on its way, the previous rows stay and the notice is hidden`, `says nothing more when the page holds every match`, `a failed read shows the load error and no notice`, `a failed refresh keeps the rows under a refresh notice, with no alert`, `shows an empty state when no available devices are returned`, `for an %s, marks exactly the candidates outside the answer`, `leaves the count of further matches as the server gave it`, `never marks a device already on the reservation, taken off the list and offered again`, `marks nothing and says nothing when nothing is judged (an admin owner)`, `asks nothing for %s`, `while the answer loads, marks nothing and says nothing; then marks`, `after %s, marks nothing and shows the line`, `drops its marks when a later read of the answer fails`, `does not keep the answer once the dialog closes: reopened, it asks again and marks nothing until told`, `asks again when the window regains focus, and marks by the new answer`, `uses the fixed words when the owner's name is blank, and never part of an id`, `writes the fixed words in the line too`, `gives the owner's reason, not the busy one, for a device that is both`); `frontend/src/test/lib/ownerDeviceAccess.test.ts` (`marks exactly the devices outside the answer that are not on the reservation`, `marks nothing when %s`); `frontend/src/test/lib/reservationStatus.test.ts` (`the edit helpers by caller and status (issue #2164)`); `tests/e2e/test_admin_edits_any_reservation_playwright.py` (`test_an_admin_edits_a_regular_users_active_reservation_and_another_user_cannot`); `frontend/src/test/pages/pageLoadFailureFollowUp.test.tsx` (`a %s failure shows the load error with its reason, never the empty text`)
 - **RES-PATCH-15.** Every PATCH that sets the end time or changes the device set,
-  widening or not, after every inventory and cabling call and, when it extends or adds,
+  widening or not, after every inventory and cabling call but the one of RES-FORK-26 and,
+  when it extends or adds,
   once its conflict checks under the device locks passed (RES-CONFLICT-4), locks its own
   reservation row with a `SELECT ... FOR UPDATE` and reads it again before it changes
   anything: unless its status, end time, and device set are still those the PATCH read,
@@ -2340,31 +2343,37 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_prune_removed_devices_from_fork`, `_says_no_fork`, `_prune_removed_devices_from_fork_best_effort`, `_fork_may_still_appear`) \
   Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_action`); `services/reservations/tests/test_pending_fork_prune.py` (`test_a_404_that_does_not_say_no_fork_keeps_the_marker_for_the_sweep`, `test_wrapper_no_fork_keeps_marker_while_fork_may_appear`, `test_wrapper_archived_409_clears_marker`, `test_wrapper_failure_keeps_marker`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_patch_remove_calls_prune_devices_and_stages_released_delta`)
 - **RES-FORK-17.** Each tick takes up to 20 reservations with a pending prune marker,
-  one attempt each, in a rotation (#1528): ordered by `pending_fork_prune_attempted_at`
-  ascending with NULLS FIRST (a row never taken comes first), then `updated_at`, then
-  `id`, and every row the tick takes is stamped with the tick's time before it is
-  handled, whatever follows (an attempt that fails, raises, or converges; the heal; the
-  terminal clear; the bad-entry clear). The stamp is one UPDATE of that column keyed by
-  id: it never moves `updated_at`, the status, or the marker, so a status
-  compare-and-swap committed meanwhile survives it. The bound, with M marked rows and
-  no new marker arriving: a row at place p in the order is taken no later than tick
-  ceil(p / 20) (on it exactly while no row ahead of it leaves), because each tick's 20
-  rejoin behind every row it did not take; so every marked row is
-  taken at least once in every ceil(M / 20) consecutive ticks, and S rows whose prune
-  keeps failing delay any other marked row by at most ceil(S / 20) ticks (each holds one
-  place per round, never the batch). A row never taken is ahead of every row already
-  taken, so rows that have already failed delay it by zero ticks; in #1528's case, 20
-  failing rows older than a 21st, the 21st is taken on tick 2 at the latest (under the
-  old order, `updated_at` alone, which a failed prune never moves, it was never taken).
-  A marker that arrives meanwhile on a row never taken goes ahead of every stamped row;
-  a marker written again on a row whose earlier marker was taken keeps that row's old
-  stamp and goes ahead only of the rows stamped after it. Either costs each waiting row
-  at most one place, once. The bound assumes the stamps are written (a stamp that fails
-  is logged at ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the
-  row is still handled, keeping its place) and that the service's clock does not step
-  back between ticks and, with more than one reservations instance, that their clocks
-  agree; the ticks counted are those of any one instance. An attempt that raises out of the tick ends that tick for the rows
-  after it, which keep their places; it was stamped first, so it cannot end the next one.
+  one attempt each, at the marker's devices that the reservation does not hold when the
+  attempt judges them (RES-FORK-26), in a rotation (#1528): ordered by
+  `pending_fork_prune_attempted_at` ascending with NULLS FIRST (a row never taken comes
+  first), then `updated_at`, then `id`, and every row the tick takes is stamped with the
+  tick's time before it is handled, whatever follows (an attempt that fails, raises, or
+  converges; the heal; the terminal clear; the bad-entry clear), unless its stamp is not
+  earlier already. The stamp is one UPDATE of that column keyed by id: it never moves
+  `updated_at`, the status, or the marker, so a status compare-and-swap committed meanwhile
+  survives it. An attempt stamps its row once more as it begins (RES-FORK-26). The bound,
+  with M marked rows and no edit of a marked row and no new marker meanwhile: a row at place
+  p in the order is taken no later than tick ceil(p / 20) (on it exactly while no row ahead
+  of it leaves), because each tick's 20 rejoin behind every row it did not take; so every
+  marked row is taken at least once in every ceil(M / 20) consecutive ticks, and S rows
+  whose prune keeps failing delay any other marked row by at most ceil(S / 20) ticks (each
+  holds one place per round, never the batch). A row never taken is ahead of every row
+  already taken, so rows that have already failed delay it by zero ticks; in #1528's case,
+  20 failing rows older than a 21st, the 21st is taken on tick 2 at the latest (under the
+  old order, `updated_at` alone, which a failed prune never moves, it was never taken). An
+  edit that takes devices off tries their prune itself and stamps the row as it does, so its
+  marker, new or written again, waits behind every row stamped before; so does the row of an
+  edit that adds a device back whose prune is owed. Only a marker whose own prune never
+  began (the process ended after the commit, for example) keeps the row's old stamp, or
+  none, and goes ahead of the rows stamped after it, which costs each of them at most one
+  place, once. The bound assumes the stamps are written (a stamp that fails is logged at
+  ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the row is still
+  handled, keeping its place) and that the service's clock does not step back between ticks
+  (a row stamped before it did waits behind the others until the clock has passed its stamp)
+  and, with more than one reservations instance, that their clocks agree; the ticks counted
+  are those of any one instance. An attempt that raises out of the tick ends that tick for
+  the rows after it, which keep their places; it was stamped first, so it cannot end the
+  next one.
   A marker on a non-ACTIVE reservation is
   cleared without a prune, and one holding nothing actionable is healed (RES-FORK-20).
   On an `ACTIVE` row, marker entries that do not parse as a UUID are cleared in the
@@ -2373,11 +2382,54 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   spelling the stdlib `uuid.UUID` parser accepts (case, braces, the `urn:uuid:`, `urn:`,
   and `uuid:` prefixes, 32 hex digits, dashes in any place) is pruned as its canonical
   id, and the clear after a converged prune removes every stored entry whose text parses
-  to a pruned id, so the row leaves the batch; an entry that does not parse is cleared
+  to an id that prune settled, so the row leaves the batch; an entry that does not parse is cleared
   by its text. The clear rewrites only a non-empty list: any other stored value is left
   exactly as stored, for the heal (RES-FORK-20) (issue #1554). \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_pending_prune_reconcile`, `_pending_prune_stmt`, `_PENDING_PRUNE_BATCH`); `services/reservations/app/services/reservation_service.py` (`_clear_pending_fork_prune`, `_parse_prune_marker_entry`, `_stamp_pending_prune_attempt`); `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/migrations/versions/0020_pending_fork_prune_attempted_at.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_revises_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
+  Pinned by: `services/reservations/tests/test_pending_fork_prune.py` (`test_sweep_retries_pending_prune_and_clears_on_success`, `test_sweep_terminal_reservation_clears_marker_without_prune`, `test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next_tick`, `test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pruned`, `test_a_spelled_entry_is_pruned_once_then_cleared_and_leaves_the_batch`, `test_the_clear_matches_entries_by_uuid_and_keeps_the_rest`, `test_a_terminal_row_with_spelled_entries_clears_to_sql_null`, `test_the_clear_leaves_a_marker_that_is_not_a_list_for_the_heal`); `services/reservations/tests/test_pending_prune_rotation.py` (`test_twenty_rows_that_keep_failing_cannot_hold_the_batch_from_a_newer_marker`, `test_rows_that_keep_failing_delay_another_marker_by_at_most_ceil_s_over_20_ticks`, `test_every_marked_row_is_taken_at_least_once_in_every_ceil_m_over_20_ticks`, `test_every_row_the_tick_takes_is_stamped_whatever_branch_follows`, `test_only_the_rows_the_tick_takes_are_stamped`, `test_the_stamp_writes_its_column_alone_and_leaves_updated_at`, `test_the_stamp_is_one_update_of_its_column_keyed_by_id`, `test_the_stamp_never_moves_back`, `test_a_status_cas_committed_between_the_select_and_the_stamp_survives_it`, `test_a_failed_stamp_is_logged_and_the_row_is_still_attempted`, `test_the_order_is_attempt_time_nulls_first_then_updated_at_then_id`, `test_the_statement_spells_nulls_first_for_postgres`); `services/reservations/tests/test_pending_prune_attempt_time_migration.py` (`test_upgrade_adds_a_nullable_column_every_existing_row_reads_as_null`, `test_downgrade_drops_the_column_and_keeps_the_rows`, `test_offline_sql_on_postgres_is_one_add_and_one_drop_of_a_timestamptz`, `test_the_migration_adds_the_column_the_model_declares`, `test_reservations_chain_is_linear_and_0021_revises_0020`); `services/reservations/tests/test_pending_fork_prune_live_pg.py` (`test_the_rotation_order_and_the_starvation_case_on_postgres`, `test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`)
+- **RES-FORK-26.** A prune never touches a device the reservation holds at the moment the
+  prune is carried out: not its wires, not its node on the stored draft, and no version is
+  saved without it (issue #2379). This holds for the prune an edit sends and the one the
+  sweep retries, also when it is carried out after its caller stopped waiting for it.
+  - An attempt takes five steps, in this order. It begins: it stamps
+    `pending_fork_prune_attempted_at` and leaves out every device the marker no longer
+    names; with none left there is no attempt, and nothing is written. Cabling gives a
+    permit, which voids every earlier one (TOPO-PRUNE-5). The devices the reservation holds
+    are left out and taken out of the marker. The prune names the permit and the devices
+    left; with none left, none is sent. What the attempt settled is cleared from the marker.
+    The first, third, and last step each hold the reservation's row lock (`FOR UPDATE`) for
+    a transaction of their own; an attempt holds no lock across a call. A
+    permit, a read, or a prune that fails fails the attempt, and the marker stays.
+  - Each stamp is later than the one it replaces, also within one microsecond and after the
+    clock was set back, so no two attempts at one reservation hold the same. An edit writes
+    one when it adds or removes a device the marker names, or finds a device there that the
+    reservation holds. An attempt takes its third step only while its own stamp stands, and
+    fails otherwise. Its last step clears nothing once the stamp was replaced, also when it
+    ended because cabling answered that there is no fork.
+  - So the marker names every device a prune that can still be carried out names, and a
+    device removed once more stays owed its new prune. What an attempt that was outrun
+    leaves in the marker is settled by the next one, with a prune that changes nothing
+    when it was carried out already.
+  - An edit that changes the device set of an `ACTIVE` reservation takes every device the
+    reservation holds after it out of the marker, in its own transaction. The marker is
+    read under the row lock of RES-PATCH-15, not as first read. When it names a device the
+    edit adds, the edit first asks cabling for a permit under that lock, for the voiding
+    alone.
+  - So an edit that committed before the attempt read the devices is seen there, and one
+    that commits after found the device in the marker and voided the attempt's permit
+    before it committed, and cabling refuses the prune (412), which changes nothing. What
+    else that prune named stays in the marker for the next attempt.
+  - When cabling does not give that permit within 5 seconds, answers an error, or
+    answers a body with no permit (`Cabling prune permit returned an answer that could not
+    be read`), the edit is 503 and changes nothing. A reservation without a fork or with
+    an archived one (cabling's 404 `Fork not found`, its 409) has no prune to void.
+    An edit that adds only devices the marker does not name asks for no permit.
+  - What a failed prune still owed for a device added again is kept, not released: its
+    wires stay ACTIVE and its node stays on the draft, as if it had not been removed. A
+    prune that was carried out before the device was added again stands, and the device
+    is then like any other added one (RES-PATCH-12). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_union_prune_marker`, `_void_fork_prune_permits`, `_ask_fork_prune_permit`, `_next_prune_stamp`, `_begin_prune_attempt`, `_devices_due_a_prune`, `_prune_removed_devices_from_fork`, `_clear_pending_fork_prune`); `services/cabling/app/routes/forks.py` (`prune_fork_devices_internal`) \
+  Pinned by: `services/reservations/tests/test_prune_spares_booked_devices.py` (`test_a_device_added_again_is_never_pruned`, `test_the_other_device_still_owed_is_pruned_and_the_one_added_again_is_not`, `test_a_second_removal_does_not_prune_a_device_added_back_before_it`, `test_one_edit_that_adds_the_owed_device_and_removes_another`, `test_a_device_removed_again_after_it_was_added_again_is_pruned`, `test_a_dynamic_instance_stays_owed_when_another_device_is_added_again`, `test_an_add_that_cannot_void_the_permits_changes_nothing`, `test_an_add_whose_permit_answer_cannot_be_read_changes_nothing`, `test_an_add_that_is_answered_an_error_for_its_permit_changes_nothing`, `test_a_sweep_that_is_answered_an_error_for_its_permit_prunes_nothing`, `test_an_add_that_loses_its_status_guard_leaves_the_prune_owed`, `test_an_add_stands_when_cabling_says_there_is_nothing_to_prune`, `test_an_add_of_a_device_nothing_is_owed_for_asks_cabling_nothing`, `test_an_add_waits_for_cabling_no_longer_than_its_bound`, `test_a_removal_takes_a_device_held_all_along_out_of_the_marker_and_asks_nothing`, `test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was`, `test_the_add_judges_the_marker_under_its_lock_not_as_first_read`, `test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen`, `test_an_add_that_commits_while_the_prune_is_on_its_way_voids_it`, `test_a_swap_that_adds_the_owed_device_voids_the_prune_on_its_way`, `test_a_device_removed_again_during_the_prune_that_left_it_out_stays_owed`, `test_a_debt_another_attempt_settled_is_not_pruned_again`, `test_a_stamp_is_later_than_the_stored_one_whatever_the_clock_says`, `test_an_end_of_a_prune_that_a_newer_one_outran_clears_nothing`, `test_a_device_removed_again_before_its_first_prune_ended_stays_owed`, `test_a_device_removed_again_after_there_was_no_fork_yet_stays_owed`, `test_a_held_device_an_old_marker_names_is_owed_its_prune_once_removed`, `test_an_attempt_that_a_newer_one_outran_sends_no_prune`, `test_a_removal_outrun_by_a_sweep_begins_again`, `test_of_two_attempts_under_way_only_the_last_to_begin_clears`, `test_the_sweep_settles_a_marker_that_names_a_held_device`, `test_a_device_another_reservation_holds_is_still_pruned_from_this_one`, `test_a_prune_that_cannot_read_what_is_held_is_not_sent`, `test_no_sequence_of_edits_and_ticks_prunes_a_held_device`); `services/reservations/tests/test_prune_spares_booked_devices_live_pg.py` (`test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the_device`, `test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows`, `test_a_sweep_that_read_a_marker_another_settled_prunes_nothing`, `test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void`, `test_a_sweep_waits_for_the_judgment_of_another_and_voids_its_prune`, `test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_clears`, `test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held`, `test_an_add_that_commits_at_any_step_of_a_sweep_keeps_what_the_fork_holds`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
@@ -2737,12 +2789,13 @@ provision-result callback.
   <service> service: <label>` for a call that raised, where the label is `HTTP
   <status>` for an error status raised by `raise_for_status` and the exception's class
   name otherwise; `<call> returned <status>` for an error status (`Cabling validation`,
-  `Cabling fork-create`); `Failed to reserve devices in inventory after retries`; or
+  `Cabling fork-create`, `Cabling prune permit`); `Failed to reserve devices in inventory after retries`; or
   one of the fixed constants (the hypervisor check, the unusable answers of issue
   #1577, a missing internal token). The detail never holds the body the service
   answered or the exception's own text. The background fork create, archive, and
   prune raise the same messages (`Cabling fork-create returned <status>`, `Cabling
-  fork-archive returned <status>`, `Cabling fork prune returned <status>`) for an
+  fork-archive returned <status>`, `Cabling prune permit returned <status>`, `Cabling
+  fork prune returned <status>`) for an
   error status, so the traceback their failure lines attach starts with that
   message. For a call that raised, the archive and the prune raise `Failed to
   contact cabling service: <label>`, whose traceback also holds the httpx exception
@@ -3367,6 +3420,8 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH, or fork validation on PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
+| 503 | `Cabling prune permit returned <status>` or `Failed to contact cabling service: <class>` | a PATCH that adds back a device whose prune is owed, when cabling answers the permit with an error other than its 404 `Fork not found` or a 409, cannot be reached, or does not answer within 5 seconds | RES-FORK-26, RES-UPSTREAM-1 |
+| 503 | `Cabling prune permit returned an answer that could not be read` | the same PATCH, when cabling answers a 200 whose body does not parse or holds no permit | RES-FORK-26 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
 | 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
 | 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
@@ -3407,6 +3462,7 @@ the row's other failures unless the row says otherwise.
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
 | Out | cabling | `POST /internal/forks/{id}/archive` (internal token) | freeze the as-built record | Three attempts, logged; the sweep retries every tick while cabling reports the fork `ACTIVE` |
+| Out | cabling | `POST /internal/forks/{id}/prune-permit` (internal token; 5 s for an edit) | the permit a prune names, before each prune and by an edit that adds a device back whose prune is owed | For a prune: as the prune itself, next row. For an edit: 503 and nothing changed, but a 404 `Fork not found` or a 409 lets it go on (RES-FORK-26) |
 | Out | cabling | `POST /internal/forks/{id}/prune-devices` (internal token) | release removed devices' wiring | Retried by the pending-prune marker every tick until converged or terminal; a 2xx that cannot be read, or a 404 other than `Fork not found`, keeps the marker (RES-FORK-16) |
 | Out | cabling | `GET /internal/forks` (internal token, paged by 200, at most 200 pages, 60 seconds in all) | sweep's active-fork listing | The tick's archive, heal, and missing-fork steps are skipped, a 200 that cannot be read, a repeated fork, a listing not ended within 200 pages, and one past 60 seconds included (RES-FORK-15) |
 | Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 63 levels 503, any other 2xx relayed (RES-FORK-18) |

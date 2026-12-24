@@ -62,6 +62,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Text, literal, select, type_coerce, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._fork_prune_permits import GivingPermits
 from tests._upstream_bodies import OTHER_404S
 
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -275,7 +276,7 @@ async def test_wrapper_success_clears_marker():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(200, _changed_false_body())),
+        new=GivingPermits(AsyncMock(return_value=_prune_resp(200, _changed_false_body()))),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
@@ -289,7 +290,7 @@ async def test_wrapper_failure_keeps_marker():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=RuntimeError("cabling down")),
+        new=GivingPermits(AsyncMock(side_effect=RuntimeError("cabling down"))),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
@@ -305,7 +306,7 @@ async def test_wrapper_partial_clear_keeps_concurrently_added_ids():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(200, _changed_false_body())),
+        new=GivingPermits(AsyncMock(return_value=_prune_resp(200, _changed_false_body()))),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [pruned], attempts=1)
 
@@ -320,8 +321,10 @@ async def test_wrapper_archived_409_clears_marker():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(
-            return_value=_prune_resp(409, {"detail": "Fork is archived and cannot be edited"})
+        new=GivingPermits(
+            AsyncMock(
+                return_value=_prune_resp(409, {"detail": "Fork is archived and cannot be edited"})
+            )
         ),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
@@ -339,7 +342,7 @@ async def test_wrapper_no_fork_keeps_marker_while_fork_may_appear():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(404, NO_FORK)),
+        new=GivingPermits(AsyncMock(return_value=_prune_resp(404, NO_FORK))),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
@@ -355,7 +358,7 @@ async def test_wrapper_no_fork_clears_marker_without_topology():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(404, NO_FORK)),
+        new=GivingPermits(AsyncMock(return_value=_prune_resp(404, NO_FORK))),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [dut], attempts=1)
 
@@ -374,7 +377,7 @@ async def test_a_404_that_does_not_say_no_fork_keeps_the_marker_for_the_sweep(bo
     def _answering(response):
         return patch(
             "app.services.reservation_service._cabling_fork_call",
-            new=AsyncMock(return_value=response),
+            new=GivingPermits(AsyncMock(return_value=response)),
         )
 
     with _answering(httpx.Response(404, **body)) as asked:
@@ -403,7 +406,7 @@ async def test_sweep_retries_pending_prune_and_clears_on_success():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     ):
         await _run_pending_prune_reconcile()
 
@@ -419,7 +422,7 @@ async def test_sweep_repeated_failure_keeps_marker_and_retries_each_tick():
     rid = await _insert(ReservationStatus.ACTIVE, pending=[str(dut)])
     mock_call = AsyncMock(side_effect=RuntimeError("cabling down"))
 
-    with patch("app.services.reservation_service._cabling_fork_call", new=mock_call):
+    with patch("app.services.reservation_service._cabling_fork_call", new=GivingPermits(mock_call)):
         await _run_pending_prune_reconcile()
         await _run_pending_prune_reconcile()
 
@@ -436,7 +439,7 @@ async def test_sweep_terminal_reservation_clears_marker_without_prune():
     rid = await _insert(ReservationStatus.COMPLETED, pending=[str(dut)])
     mock_call = AsyncMock()
 
-    with patch("app.services.reservation_service._cabling_fork_call", new=mock_call):
+    with patch("app.services.reservation_service._cabling_fork_call", new=GivingPermits(mock_call)):
         await _run_pending_prune_reconcile()
 
     mock_call.assert_not_awaited()
@@ -482,7 +485,7 @@ async def _set_updated_at(reservation_id: uuid.UUID, when: datetime) -> None:
 def _cabling_answers(status_code: int, body: dict | None = None):
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_prune_resp(status_code, body)),
+        new=GivingPermits(AsyncMock(return_value=_prune_resp(status_code, body))),
     )
 
 
@@ -636,7 +639,7 @@ async def test_union_during_an_inflight_prune_keeps_a_list_then_clears_to_sql_nu
         patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
         patch(
             "app.services.reservation_service._cabling_fork_call",
-            new=AsyncMock(side_effect=fork_call),
+            new=GivingPermits(AsyncMock(side_effect=fork_call)),
         ),
         # The PATCH's own fast-path prune of `newer` is held back, as if it had
         # failed, so the sweep is what converges it.
@@ -681,7 +684,7 @@ async def test_a_new_marker_is_pruned_behind_more_than_a_batch_of_emptied_rows()
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     ):
         await _run_pending_prune_reconcile()
 
@@ -713,7 +716,7 @@ async def test_each_tick_retries_the_oldest_batch_oldest_first_and_the_rest_next
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     ):
         for _ in range(2):
             ticks.append([])
@@ -748,7 +751,7 @@ async def test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pr
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=cabling_down),
+        new=GivingPermits(AsyncMock(side_effect=cabling_down)),
     ):
         await _run_pending_prune_reconcile()
 
@@ -806,7 +809,7 @@ def _recording_cabling(calls: list):
 
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     )
 
 

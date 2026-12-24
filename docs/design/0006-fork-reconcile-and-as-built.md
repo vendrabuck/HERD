@@ -382,8 +382,8 @@ Issue #626 closed this with a row lock rather than a version column:
 that issues `SELECT ... FOR UPDATE` (a no-op on SQLite, since SQLAlchemy
 only emits it on dialects that support it). Every route that mutates the
 fork row loads it locked and holds that lock from the load through its own
-final commit or rollback: restore, the loose canvas PUT, save, and
-prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
+final commit or rollback: restore, the loose canvas PUT, save,
+prune-permit, and prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
 last-writer-wins by design; the lock's job is only to stop the marker field
 from being lost mid-flight, not to change that.
 
@@ -391,7 +391,7 @@ Tests: `services/cabling/tests/test_fork_restore_save_race_live_pg.py`
 proves the lock genuinely serializes two independent Postgres sessions in
 both commit orders (a live database is required, since SQLite cannot
 exercise real blocking); `test_fork_mutating_routes_load_the_fork_row_for_update`
-in `test_forks.py` is a source-level guard pinning that each of the four
+in `test_forks.py` is a source-level guard pinning that each of the five
 mutating routes actually passes `for_update=True`, closing the gap a live
 concurrency test alone would leave (it drives the loader directly and would
 keep passing even if a route's own call site regressed).

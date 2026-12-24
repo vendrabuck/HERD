@@ -69,11 +69,13 @@ import heapq
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
-from sqlalchemy import or_, select
+from herd_common.timeutil import to_utc_instant
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.connection import SHARING_SHARED, Connection
@@ -1848,6 +1850,40 @@ def _link_paths_after_prune(
     )
 
 
+async def fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
+    """The permit that lets a prune act on the fork as it stands (TOPO-PRUNE-5): the
+    fork row's `updated_at` and its latest version number. A write that changes the
+    draft moves the first, a save or a prune that appends a version moves the second."""
+    latest = (
+        await db.execute(
+            select(func.max(ForkVersion.version_number)).where(ForkVersion.fork_id == fork.id)
+        )
+    ).scalar_one()
+    return f"{to_utc_instant(fork.updated_at).isoformat()}/{latest or 0}"
+
+
+async def issue_fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
+    """Make every permit given for this fork before void, commit, and return a new one
+    (TOPO-PRUNE-5, issue #2379).
+
+    A prune can reach the fork long after its caller stopped waiting for it, for
+    example when it waited here for the row lock. By then the reservation may hold the
+    device again. So reservations takes a permit before it reads which devices are
+    booked, and an edit that books a device whose prune is still owed takes one too,
+    which voids the permit of any prune still on its way.
+
+    The caller holds the fork's row lock. `updated_at` only ever moves forward here,
+    also when this host's clock is behind the stored value, and in every other write of the
+    row (`ReservationFork`), so no two permits are equal and a void one stays void.
+    """
+    fork.updated_at = max(
+        datetime.now(timezone.utc), to_utc_instant(fork.updated_at) + timedelta(microseconds=1)
+    )
+    permit = await fork_prune_permit(db, fork)
+    await db.commit()
+    return permit
+
+
 async def prune_fork_devices(
     db: AsyncSession,
     fork: ReservationFork,
@@ -2065,7 +2101,9 @@ __all__ = [
     "assert_no_port_claims",
     "classify_element_edge",
     "connection_identity",
+    "fork_prune_permit",
     "gate_l3_intent",
+    "issue_fork_prune_permit",
     "l3_intent_changed",
     "l3_row_from_spec",
     "line_keys",

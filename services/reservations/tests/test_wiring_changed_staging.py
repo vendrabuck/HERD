@@ -51,6 +51,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._fork_prune_permits import GivingPermits
+
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 USER_ID = uuid.uuid4()
@@ -78,6 +80,7 @@ async def _insert(
     user_id: uuid.UUID = USER_ID,
     topology_id: uuid.UUID | None = None,
     purpose: str = "t",
+    owed: list[uuid.UUID] | None = None,
 ) -> uuid.UUID:
     res = Reservation(
         user_id=user_id,
@@ -89,6 +92,7 @@ async def _insert(
         start_time=NOW - timedelta(hours=1),
         end_time=NOW + timedelta(hours=2),
         status=status,
+        pending_fork_prune_device_ids=[str(d) for d in owed] if owed else None,
     )
     async with TestSessionLocal() as db:
         db.add(res)
@@ -763,8 +767,8 @@ def _fork_resp(status_code, body=None, text=""):
 async def test_patch_remove_calls_prune_devices_and_stages_released_delta():
     """The prune posts the removed ids to prune-devices EXACTLY once and stages the
     returned released delta (built empty) atomically with the ledger (Decision 6)."""
-    rid = uuid.uuid4()
     dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
     released = [_wire()]
     prune_body = {
         "fork_id": str(uuid.uuid4()),
@@ -780,9 +784,9 @@ async def test_patch_remove_calls_prune_devices_and_stages_released_delta():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     ):
-        outcome = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert calls == [
@@ -803,7 +807,8 @@ async def test_patch_remove_calls_prune_devices_and_stages_released_delta():
 async def test_patch_remove_unchanged_prune_stages_nothing():
     """A changed-false prune (idempotent replay, or no saved wiring for the devices)
     converges without staging: no event, no ledger row, no spurious version."""
-    rid = uuid.uuid4()
+    dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
     prune_body = {
         "fork_id": str(uuid.uuid4()),
         "version_number": 3,
@@ -813,9 +818,9 @@ async def test_patch_remove_unchanged_prune_stages_nothing():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_fork_resp(200, prune_body)),
+        new=GivingPermits(AsyncMock(return_value=_fork_resp(200, prune_body))),
     ):
-        outcome = await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []
@@ -826,13 +831,14 @@ async def test_patch_remove_unchanged_prune_stages_nothing():
 async def test_patch_remove_no_fork_reports_no_fork_outcome():
     """Cabling's "no fork" (PENDING, Case A before lazy-create, or a failed activation fork create)
     stages nothing and reports NO_FORK so the marker logic can decide convergence."""
-    rid = uuid.uuid4()
+    dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"})),
+        new=GivingPermits(AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"}))),
     ):
-        outcome = await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert outcome == _PRUNE_OUTCOME_NO_FORK
     assert await _wiring_rows() == []
@@ -843,15 +849,18 @@ async def test_patch_remove_archived_409_converges_without_staging():
     """The prune endpoint's only 409 is an ARCHIVED fork (a pure release checks no
     port claims, issue #462): the reservation ended, terminal teardown owns the
     release, so the outcome converges and nothing is staged."""
-    rid = uuid.uuid4()
+    dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(
-            return_value=_fork_resp(409, {"detail": "Fork is archived and cannot be edited"})
+        new=GivingPermits(
+            AsyncMock(
+                return_value=_fork_resp(409, {"detail": "Fork is archived and cannot be edited"})
+            )
         ),
     ):
-        outcome = await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []
@@ -862,14 +871,15 @@ async def test_patch_remove_archived_409_converges_without_staging():
 async def test_patch_remove_5xx_raises_for_retry():
     """A cabling 5xx raises so the best-effort wrapper's retry loop (and the sweep's
     next tick) can see it; nothing is staged."""
-    rid = uuid.uuid4()
+    dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(return_value=_fork_resp(503, text="upstream down")),
+        new=GivingPermits(AsyncMock(return_value=_fork_resp(503, text="upstream down"))),
     ):
         with pytest.raises(RuntimeError):
-            await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
+            await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert await _wiring_rows() == []
 
@@ -879,7 +889,8 @@ async def test_patch_remove_staging_failure_still_converges():
     """A staging failure after a committed prune converges anyway: cabling's version
     now outruns the ledger, so the sweep's delta-less heal covers it, and the marker
     may clear (the prune itself landed)."""
-    rid = uuid.uuid4()
+    dut_id = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, owed=[dut_id])
     prune_body = {
         "fork_id": str(uuid.uuid4()),
         "version_number": 2,
@@ -890,7 +901,7 @@ async def test_patch_remove_staging_failure_still_converges():
     with (
         patch(
             "app.services.reservation_service._cabling_fork_call",
-            new=AsyncMock(return_value=_fork_resp(200, prune_body)),
+            new=GivingPermits(AsyncMock(return_value=_fork_resp(200, prune_body))),
         ),
         patch.object(
             reservation_service,
@@ -898,7 +909,7 @@ async def test_patch_remove_staging_failure_still_converges():
             new=AsyncMock(side_effect=RuntimeError("stage boom")),
         ),
     ):
-        outcome = await _prune_removed_devices_from_fork(rid, [uuid.uuid4()])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []

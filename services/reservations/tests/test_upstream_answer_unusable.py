@@ -82,6 +82,8 @@ INV = settings.inventory_service_url
 CAB = settings.cabling_service_url
 OWNER = uuid.uuid4()
 DEVICE = uuid.uuid4()
+# A device an edit took off, so no reservation here holds it.
+REMOVED = uuid.uuid4()
 TEMPLATE = uuid.uuid4()
 HYPERVISOR = uuid.uuid4()
 TOPOLOGY = uuid.uuid4()
@@ -678,19 +680,47 @@ async def test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_ac
 ):
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     async with Session() as s:
-        (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(DEVICE)]
+        (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(REMOVED)]
         await s.commit()
+    network.post(f"{CAB}/internal/forks/{rid}/prune-permit").respond(json={"permit": "p"})
     prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").mock(
         return_value=answer(200, body)
     )
     caplog.set_level(logging.DEBUG)
-    await _prune_removed_devices_from_fork_best_effort(rid, [DEVICE], attempts=1)
+    await _prune_removed_devices_from_fork_best_effort(rid, [REMOVED], attempts=1)
     assert prune.call_count == 1
     async with Session() as s:
-        assert (await s.get(Reservation, rid)).pending_fork_prune_device_ids == [str(DEVICE)]
+        assert (await s.get(Reservation, rid)).pending_fork_prune_device_ids == [str(REMOVED)]
     actions = [r.__dict__.get("action") for r in caplog.records]
     assert "reservation_fork_prune_answer_unusable" in actions
     assert "reservation_fork_prune_failed" not in actions
+    assert_nothing_leaked(caplog.text)
+
+
+BAD_PERMITS = {**EVERY_BAD_BODY, **objects({}, {"permit": ""}, {"permit": 5}, {"permit": None})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", BAD_PERMITS.values(), ids=BAD_PERMITS.keys())
+async def test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker(
+    network, caplog, body
+):
+    """RES-FORK-26: with no permit read, no prune is sent."""
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
+    async with Session() as s:
+        (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(REMOVED)]
+        await s.commit()
+    permit = network.post(f"{CAB}/internal/forks/{rid}/prune-permit").mock(
+        return_value=answer(200, body)
+    )
+    prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").respond(503)
+    caplog.set_level(logging.DEBUG)
+    await _prune_removed_devices_from_fork_best_effort(rid, [REMOVED], attempts=1)
+    assert (permit.call_count, prune.call_count) == (1, 0)
+    async with Session() as s:
+        assert (await s.get(Reservation, rid)).pending_fork_prune_device_ids == [str(REMOVED)]
+    actions = [r.__dict__.get("action") for r in caplog.records]
+    assert "reservation_fork_prune_answer_unusable" in actions
     assert_nothing_leaked(caplog.text)
 
 
