@@ -57,7 +57,9 @@ TOKEN = "health-row-token"
 # Text of an upstream body that must reach no row, no answer, and no log line.
 BODY_TEXT = "UPSTREAM-BODY-TEXT"
 OTHER_DEVICE = uuid.uuid4()
-OTHER_NEXT_POLL = datetime(2099, 1, 1, tzinfo=timezone.utc)
+# Not due in any test, and not further away than the device's interval (OPS-POLL-17).
+OTHER_NEXT_POLL = datetime(2090, 1, 1, tzinfo=timezone.utc)
+OTHER_INTERVAL = 2147483647
 DEVICE_NOT_FOUND = httpx.Response(404, json={"detail": "Device not found"})
 REFRESH = timedelta(seconds=120)
 TICK = timedelta(seconds=30)
@@ -82,7 +84,7 @@ class Inventory:
         self.existing: set[uuid.UUID] = {OTHER_DEVICE}
         self.device_reads: list[str] = []
         self.batches: list[list[str]] = []
-        self.intervals: dict[uuid.UUID, int] | None = {OTHER_DEVICE: DAY_SECONDS}
+        self.intervals: dict[uuid.UUID, int] | None = {OTHER_DEVICE: OTHER_INTERVAL}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["x-internal-token"] == TOKEN

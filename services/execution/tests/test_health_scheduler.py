@@ -178,6 +178,7 @@ async def _existing_row(
     *,
     consecutive_failures: int = 0,
     last_status: str = "UNKNOWN",
+    failure_reported: bool = False,
 ) -> DeviceHealthStatus:
     async with TestSessionLocal() as db:
         row = DeviceHealthStatus(
@@ -185,6 +186,7 @@ async def _existing_row(
             next_poll_at=now,
             consecutive_failures=consecutive_failures,
             last_status=last_status,
+            failure_reported=failure_reported,
         )
         db.add(row)
         await db.commit()
@@ -494,10 +496,13 @@ async def test_no_re_enqueue_on_continued_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_enqueue_on_recovery(monkeypatch):
-    """consecutive_failures resets from 5 to 0: one recovery OutboxEvent."""
+    """consecutive_failures resets from 5 to 0 after a reported failure: one recovery
+    OutboxEvent."""
     now = datetime.now(timezone.utc)
     device_id = _setup_driver_outcomes(monkeypatch, login_status="SUCCESS", status_status="SUCCESS")
-    await _existing_row(device_id, now, consecutive_failures=5, last_status="UNREACHABLE")
+    await _existing_row(
+        device_id, now, consecutive_failures=5, last_status="UNREACHABLE", failure_reported=True
+    )
 
     await fire_poll(TestSessionLocal, device_id, 60)
 
@@ -566,45 +571,40 @@ async def test_notify_disabled_knob_suppresses_enqueue(monkeypatch):
 # --- _decide_transition unit tests ---
 
 
-def test_decide_transition_bad_news_at_threshold():
-    assert (
-        health_scheduler._decide_transition(old_failures=2, new_failures=3, threshold=3)
-        == "bad_news"
-    )
+@pytest.mark.parametrize("reported", [False, True])
+def test_decide_transition_over_every_old_count(reported):
+    """Threshold 3, each old count from 0 to above it. A failed poll is bad news only when
+    it reaches the threshold, whatever was reported before; a good one is a recovery only
+    after a reported failure, whatever the count (issue #2329)."""
+
+    def _next(old, new):
+        return health_scheduler._decide_transition(
+            old_failures=old, new_failures=new, threshold=3, failure_reported=reported
+        )
+
+    assert [_next(old, old + 1) for old in range(6)] == [None, None, "bad_news", None, None, None]
+    assert [_next(old, 0) for old in range(6)] == ["recovery" if reported else None] * 6
 
 
 def test_decide_transition_bad_news_crossing_above_threshold():
-    """First poll past the threshold also fires (e.g. 2 to 4 via a big jump)."""
+    """First poll past the threshold also fires (e.g. 2 to 5 via a big jump)."""
     assert (
-        health_scheduler._decide_transition(old_failures=2, new_failures=5, threshold=3)
+        health_scheduler._decide_transition(
+            old_failures=2, new_failures=5, threshold=3, failure_reported=False
+        )
         == "bad_news"
     )
-
-
-def test_decide_transition_no_re_fire_above_threshold():
-    """3 to 4: silent. The threshold-crossing has already fired."""
-    assert health_scheduler._decide_transition(old_failures=3, new_failures=4, threshold=3) is None
-
-
-def test_decide_transition_recovery():
-    assert (
-        health_scheduler._decide_transition(old_failures=5, new_failures=0, threshold=3)
-        == "recovery"
-    )
-
-
-def test_decide_transition_first_failure_silent():
-    assert health_scheduler._decide_transition(old_failures=0, new_failures=1, threshold=3) is None
-
-
-def test_decide_transition_healthy_to_healthy():
-    assert health_scheduler._decide_transition(old_failures=0, new_failures=0, threshold=3) is None
 
 
 def test_decide_transition_threshold_lowered_at_runtime():
     """If threshold lowers past a device already over it, no re-fire."""
     # Old failures (4) and new failures (5) both >= new threshold (3): no bad_news.
-    assert health_scheduler._decide_transition(old_failures=4, new_failures=5, threshold=3) is None
+    assert (
+        health_scheduler._decide_transition(
+            old_failures=4, new_failures=5, threshold=3, failure_reported=False
+        )
+        is None
+    )
 
 
 # --- fire_poll through the REAL run_driver_action gate (issue #370) ---

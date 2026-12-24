@@ -7,8 +7,8 @@ and `device_absence` are shared, as they hold nothing of a poller's own.
 
 Inventory answers at the HTTP level (`FakeInventory`), so the registry read, the batch
 read, and their checks are the production ones. The device read, the template read, and
-the driver are stubs: each poll succeeds, is written down as (device, time, poller), and
-puts its row one interval ahead.
+the driver are stubs: each poll is written down as (device, time, poller), succeeds unless
+the device is in the poller's `failing`, and puts its row one interval ahead.
 """
 
 from __future__ import annotations
@@ -102,6 +102,9 @@ class Poller:
 
     def __init__(self, session_factory, starts: list):
         self.sf = session_factory
+        self.failing: set[uuid.UUID] = set()  # devices whose login fails
+        # Awaited with the device id while its poll runs, the row claimed.
+        self.during_poll: Callable[[uuid.UUID], Awaitable[None]] | None = None
         name = f"health_scheduler_copy_{next(_copies)}"
         spec = importlib.util.spec_from_file_location(name, health_scheduler.__file__)
         self.module = importlib.util.module_from_spec(spec)
@@ -109,13 +112,16 @@ class Poller:
 
         async def _fetch_device(device_id):
             starts.append((device_id, Clock.current, self))
-            return {"template_id": str(uuid.uuid4()), "name": "sw1"}
+            return {"id": device_id, "template_id": str(uuid.uuid4()), "name": "sw1"}
 
         async def _fetch_template(_template_id):
-            return {}
+            return {"sections": []}
 
-        async def _run(*_args, **_kwargs):
-            return SimpleNamespace(id=None, status="SUCCESS", output=None)
+        async def _run(_db, device, _template, action, *_args, **_kwargs):
+            if action == "login" and self.during_poll is not None:
+                await self.during_poll(device["id"])
+            status = "FAILED" if device["id"] in self.failing else "SUCCESS"
+            return SimpleNamespace(id=None, status=status, output=None)
 
         self.module.datetime = Clock
         self.module.fetch_device = _fetch_device
