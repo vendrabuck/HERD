@@ -145,8 +145,8 @@ type Stored = {
 /** How the next preferences read ends; "held" waits for `release`. */
 type ReadMode = "ok" | "failed" | "held" | "misshapen";
 
-/** How a PATCH ends; "held" never answers. */
-type SaveMode = "ok" | "failed" | "held";
+/** How a PATCH ends; "invalid" is refused for what it holds, "held" never answers. */
+type SaveMode = "ok" | "failed" | "invalid" | "held";
 
 /** The preferences service in memory: what is stored, every PATCH body, every read. */
 function servePreferences(stored: Stored, mode: ReadMode) {
@@ -180,6 +180,10 @@ function servePreferences(stored: Stored, mode: ReadMode) {
       if (prefs.saveMode === "held") await new Promise(() => {});
       if (prefs.saveMode === "failed") {
         return HttpResponse.json({ detail: "saving is down" }, { status: 503 });
+      }
+      if (prefs.saveMode === "invalid") {
+        const item = { type: "value_error", loc: ["body", "saved_filters"], msg: "too large" };
+        return HttpResponse.json({ detail: [item] }, { status: 422 });
       }
       const filters = { ...body.saved_filters };
       for (const [key, names] of Object.entries(body.saved_filter_fields ?? {})) {
@@ -1054,6 +1058,24 @@ describe("a change is saved, or the page says that it is not (issues #2272 and #
     prefs.saveMode = "ok";
     fireEvent.click(button);
     await waitFor(() => expect(alerts()).toEqual([]));
+  });
+
+  it("a change the service refuses is said, and holds back the later ones until it is corrected", async () => {
+    const prefs = await changeWith(READS[0], "invalid");
+    const refused = [saveNotice("saved_filters: too large")];
+    expect(alerts()).toEqual(refused);
+    fireEvent.change(screen.getByLabelText("Rows per page"), { target: { value: "100" } });
+    await waitFor(() => expect(prefs.patches).toHaveLength(2));
+    await settle();
+    expect(alerts()).toEqual(refused);
+    expect(prefs.stored).toEqual(storedFor(inventory));
+
+    prefs.saveMode = "ok";
+    pick("Status", "AVAILABLE");
+    await waitFor(() => expect(alerts()).toEqual([]));
+    expect(prefs.patches).toHaveLength(3);
+    expect(prefs.stored.saved_filters.inventory).toEqual({ ...inventory.saved, status: "AVAILABLE" });
+    expect(prefs.stored.page_sizes.inventory).toBe(100);
   });
 
   it("a save tried again on a page change says nothing new, and fails quietly", async () => {

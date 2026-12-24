@@ -411,6 +411,35 @@ it.each(Object.entries(CHANGES))(
   },
 );
 
+it("a Retry of the first account still out leaves the next account's Retry working", async () => {
+  const prefs = serve("read");
+  prefs.refuseAlicesSaves = true;
+  signedInAsAlice();
+  renderApp("/inventory");
+  await aliceWorksOn(PAGES[0], prefs, "read");
+  const retry = { name: "Retry saving your list settings" };
+  const button = await screen.findByRole("button", retry);
+  let saves = 0;
+  server.use(
+    http.patch("/api/user-profile/preferences", async ({ request }) => {
+      saves += 1;
+      if (request.headers.get("Authorization") === `Bearer ${ALICE}`) await new Promise(() => {});
+      return HttpResponse.json({ detail: "saving is down" }, { status: 503 });
+    }),
+  );
+  fireEvent.click(button);
+  await waitFor(() => expect(saves).toBe(1));
+  expect(button).toHaveTextContent("Retrying...");
+
+  // Carol's tokens replace alice's with no moment of nobody: the layout stays.
+  act(() => useAuthStore.getState().setTokens(CAROL, "RC"));
+  await waitFor(() => expect(control(PAGES[0].searchLabel).value).toBe("carol-search"));
+  change(PAGES[0].label, PAGES[0].carolValue);
+  await settle();
+  fireEvent.click(await screen.findByRole("button", retry));
+  await waitFor(() => expect(saves).toBe(3));
+});
+
 it("a sign-in answered after its page is gone leaves the signed-in account as it is", async () => {
   const page = PAGES[0];
   const prefs = serve("read");
