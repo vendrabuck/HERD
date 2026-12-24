@@ -85,10 +85,31 @@ way; the signal tests accept and pin either ending there, but no test here can f
 it. Only a preload that holds make's fatal signals blocked during `wait()` (kept
 outside the repository) forces real make to end so, the outer make included.
 
-Every wait of these tests is on a condition, bounded by `DEADLINE` (a liveness bound,
-never a speed bound). A wait that gives up, and a started process still running after
-`DEADLINE` (`Started.wait`), report every process of the test still running, one row
-each by pid: its parent, state, pending, blocked, ignored, and caught signals, its
+A test of a gate recipe or of the runner sends a signal only once it has seen the state
+the signal is meant to meet (issue #2046), and no number of seconds stands for one:
+- a long phase: its `sleep` runs;
+- a teardown of the stand-in gate: its holder (HOLD) has said, once SIGINT has its
+  default action in it as the other signals do, that it is ready
+  (`_HeldTeardowns.wait_for_teardown`), so the signal is certain to end it. A command
+  line in /proc is no such proof: a SIGINT that reached a holder still starting was
+  printed and ignored, and the teardown never ended;
+- a stubbed step or suite: it has logged its `hold`, after it set its own signals;
+- a process a test holds stopped: its state reads `T`;
+- a gate that was reaped: its pid is gone from /proc.
+Where the order of two events decides the outcome, the test sees the first before it
+causes the second (`_see_signal_handled`): a held step is released only once the recipe's
+shell has handled the SIGTERM make sends on, and a held teardown, or what a gate left
+behind, only once the runner has handled the signal sent to it, or the stack line's shell
+the late one from the gate's make; and after a hangup under the runner the held step is
+never released, but ends of the SIGTERM the runner sends on. In the phase with a hung
+suite only that suite keeps the bound of one second. A pause that remains (a suite held past
+the second a stray SUITE_SECONDS names, output written two seconds after the gate exited)
+is a lower bound that only gives a defect time to show: no pause can fail a sound recipe.
+
+Every wait of the tests that signal a gate is on a condition, bounded by `DEADLINE` (a
+liveness bound, never a speed bound). A wait that gives up, and a started process still
+running after `DEADLINE` (`Started.wait`), report every process of the test still
+running, one row each by pid: its parent, state, pending, blocked, ignored, and caught signals, its
 voluntary and involuntary context switches, where in the kernel it sleeps (`?` when
 that cannot be read), and its command line, each argument cut to its first 80
 characters (then `...`) and quoted by `repr` unless it is made only of word characters
@@ -110,6 +131,7 @@ shell ran the check.)
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -129,6 +151,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable, Iterator
 
 import pytest
 
@@ -1890,6 +1913,72 @@ def _marked_processes(token: str) -> list[int]:
     ]
 
 
+def _process_state(pid: int) -> tuple[str, int]:
+    """The process's state letter and its count of voluntary context switches: a
+    process asleep in `wait` switches once more only when something wakes it."""
+    with open(f"/proc/{pid}/stat") as stat:
+        state = stat.read().rpartition(")")[2].split()[0]
+    with open(f"/proc/{pid}/status") as status:
+        (switches,) = [
+            int(line.split()[1]) for line in status if line.startswith("voluntary_ctxt_switches:")
+        ]
+    return state, switches
+
+
+def _asleep_in(pid: int) -> dict[str, str]:
+    """The kernel function each thread of the process sleeps in, by thread id, when the
+    process sleeps until something wakes it: its state is `S` and every thread is off the
+    processor, in a function `wchan` names; empty when it does not. The state alone is
+    not enough: a process shows `S` a moment before it gives the processor up (longer
+    when it is preempted there), and that sleep is not yet in its count of voluntary
+    context switches; `wchan` reads `0` until it is off the processor."""
+    try:
+        threads = {
+            task.name: (task / "wchan").read_text().strip()
+            for task in Path(f"/proc/{pid}/task").iterdir()
+        }
+        asleep = _process_state(pid)[0] == "S" and not {"", "0"} & set(threads.values())
+    except OSError:
+        return {}
+    return threads if asleep else {}
+
+
+def _see_signal_handled(pid: int, send: Callable[[], None], what: str) -> None:
+    """Calls `send`, which leads to a signal the process has a handler for, and waits
+    until the handler has run. The process must sleep where nothing but a signal wakes it
+    until the test lets it go on (a shell in `wait` on a held step, the runner in `wait` on
+    the gate or in its drain), so its count of voluntary context switches rising, and
+    every thread asleep again where it was, is the handler run to its end; a handler that
+    itself sleeps does so somewhere else."""
+    before: dict[str, str] = {}
+
+    def asleep() -> bool:
+        before.update(_asleep_in(pid))
+        return bool(before)
+
+    wait_until(asleep, f"process {pid} to sleep before the signal: {what}")
+    switches = _process_state(pid)[1]
+    send()
+    wait_until(lambda: _asleep_in(pid) == before and _process_state(pid)[1] > switches, what)
+
+
+@contextlib.contextmanager
+def _stopped(pid: int) -> Iterator[Callable[[], None]]:
+    """Holds the process stopped (SIGSTOP), and its state seen so, for the block or until
+    the block calls what it is given, which lets the process go on."""
+
+    def go_on() -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGCONT)
+
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        wait_until(lambda: _process_state(pid)[0] == "T", f"process {pid} to stop")
+        yield go_on
+    finally:
+        go_on()
+
+
 @dataclass
 class Started:
     proc: subprocess.Popen
@@ -2000,14 +2089,15 @@ def processes(tmp_path):
 
 def _a_shell_waiting_on_a_sleep(processes: Processes) -> tuple[Started, int, int]:
     """A shell that prints a line, then waits on a `sleep 300`: (the run, the shell's
-    pid, the sleep's pid), once both are asleep, the shell in `wait` and the sleep in
-    its timer (a process just started or just back from `vfork` can still be runnable)."""
+    pid, the sleep's pid), once both are asleep (`_asleep_in`), the shell in `wait` and the
+    sleep in its timer (a process just started or just back from `vfork` can still be
+    runnable)."""
     run = processes.start(["/bin/sh", "-c", "echo before the wait; sleep 300; echo after"])
     run.wait_for("before the wait")
     wait_until(lambda: _running(processes.token, "sleep", "300"), "the sleep")
     (sleep,) = _running_pids(processes.token, "sleep", "300")
     shell = run.proc.pid
-    wait_until(lambda: _shell_state(shell)[0] == _shell_state(sleep)[0] == "S", "both to sleep")
+    wait_until(lambda: _asleep_in(shell) and _asleep_in(sleep), "both to sleep")
     return run, shell, sleep
 
 
@@ -2277,6 +2367,16 @@ LATE = (
     "sys.stdout.flush()\n"
 )
 
+# Holds the gate's output open until `<path>.go` exists, then says that it ended by itself.
+LEFT_BEHIND = (
+    "import os, sys, time\n"
+    "end = time.monotonic() + 300\n"
+    "while not os.path.exists(sys.argv[1] + '.go') and time.monotonic() < end:\n"
+    "    time.sleep(0.02)\n"
+    "sys.stdout.buffer.write(b'left behind, ended by itself\\n')\n"
+    "sys.stdout.flush()\n"
+)
+
 
 if mode == "payload":
     with open(path, "rb") as source:
@@ -2321,7 +2421,7 @@ elif mode == "holder":
     if path != "-":
         with open(path, "w") as pid_file:
             pid_file.write(str(os.getpid()))
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    holder = subprocess.Popen([sys.executable, "-I", "-c", LEFT_BEHIND, path])
     out.write(b"gate done\n")
     out.flush()
 sys.exit(status)
@@ -2557,32 +2657,30 @@ def test_a_gate_that_leaves_its_output_open_does_not_hold_the_summary(processes,
     assert "=== Gate summary: everything passed in " in text
 
 
-def _alive(pid: int) -> bool:
-    try:
-        with open(f"/proc/{pid}/stat") as stat:
-            return stat.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
-    except OSError:
-        return False
-
-
 def test_a_signal_after_the_gate_was_reaped_is_not_sent_on(tmp_path, processes, fake_gate):
     # Once the gate is reaped its pid, and with it the process group id, may name
     # another process. Here a process the gate started still holds the output pipe,
     # so the runner waits out its drain; a SIGTERM to the runner then must not reach
-    # that process through the gate's old group id.
+    # that process through the gate's old group id. The process ends only once the test
+    # has seen the runner handle the signal, and says so: a signalled one says nothing.
+    # The drain is longer than any wait of the test, so the signal always lands in it (a
+    # drain of 10 s let a slow test signal a runner that had already ended, and pass).
     pid_file = tmp_path / "gate.pid"
     run = processes.start(
-        _runner("run", "--drain-seconds", "10", *_gate(fake_gate, "holder", 0, pid_file))
+        _runner("run", "--drain-seconds", "300", *_gate(fake_gate, "holder", 0, pid_file))
     )
     run.wait_for("gate done")
     gate_pid = int(pid_file.read_text())
     wait_until(lambda: not os.path.exists(f"/proc/{gate_pid}"), "the runner to reap the gate")
-    run.proc.send_signal(signal.SIGTERM)
-    assert run.wait() == 0
-    assert "=== Gate summary: everything passed in " in run.text()
-    assert [pid for pid in _marked_processes(processes.token) if _alive(pid)], (
-        "the process the gate left behind was signalled"
+    _see_signal_handled(
+        run.proc.pid,
+        lambda: run.proc.send_signal(signal.SIGTERM),
+        "the runner to handle the SIGTERM",
     )
+    Path(f"{pid_file}.go").touch()
+    assert run.wait() == 0
+    assert run.text().startswith("gate done\nleft behind, ended by itself\n\n"), run.text()
+    assert "=== Gate summary: everything passed in " in run.text()
 
 
 def test_start_and_end_are_printed_in_utc_whatever_the_local_zone(processes, fake_gate, tmp_path):
@@ -2685,7 +2783,6 @@ _FAKE_EVERYTHING = """
 {variables}SUBMAKE := $(MAKE)
 GATEWAY_URL := https://localhost
 SLOW ?= 0
-TEARDOWN ?= 0
 INNER_STATUS ?= 0
 EVERYTHING_LOAD ?= 1
 
@@ -2724,18 +2821,24 @@ inner:
 _down:
 \t@echo ""
 \t@echo "=== Tearing down ephemeral gate stack ==="
-\t@echo "teardown start"; $(if $(HOLD),$(PY) -I -c "$$HOLDER" $(HOLD),sleep $(TEARDOWN)); \\
-\t\techo "teardown done"
+\t@echo "teardown start"; $(if $(HOLD),$(PY) -I -c "$$HOLDER" $(HOLD);) echo "teardown done"
 """
 
 # With HOLD=<path>, each teardown of the stand-in waits for that file to exist (at most
-# 300 s) instead of sleeping: a test can signal a teardown while it is certainly
-# running and let the last one end when it chooses. Like `sleep`, it dies by a SIGINT
-# or SIGTERM it does not ignore (Python's own SIGINT handler would exit 1 instead).
+# 300 s) instead of ending at once: a test can signal a teardown while it is certainly
+# running and let the last one end when it chooses. Once every signal the tests send has
+# its default action, so that the holder is certain to die of it, the holder appends its
+# pid to `<path>.holders`, and only then may a test signal it. Until its second statement
+# a SIGINT raises KeyboardInterrupt wherever Python's start has got to, and inside a
+# callback Python prints that and goes on: such a holder outlived the SIGINT, so its
+# teardown never ended and no other started (a CI run of issue #2046).
 _HOLDER = (
     "import os, signal, sys, time\n"
     "if signal.getsignal(signal.SIGINT) is signal.default_int_handler:\n"
     "    signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+    "holders = os.open(sys.argv[1] + '.holders', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)\n"
+    "os.write(holders, b'%d\\n' % os.getpid())\n"
+    "os.close(holders)\n"
     "end = time.monotonic() + 300\n"
     "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
     "    time.sleep(0.02)\n"
@@ -3056,23 +3159,23 @@ def test_a_late_second_sigterm_from_the_gate_s_make_runs_no_third_teardown(
     # from the gate's make. Mostly both land before the shell runs its trap and count
     # as one; on a starved core make's can land after the shell has begun its trap,
     # and a TERM trap that ran the teardown on each delivery then ran it a third time
-    # (once in CI). Holding the gate's make stopped until the teardown has started
-    # lands make's SIGTERM there every time (make sends SIGINT on to no child, so the
-    # SIGINT case runs the same steps with no second signal).
-    run = processes.start(
-        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=1"))
-    )
-    _wait_for_the_slow_phase(processes, run.wait_for)
-    (gate_make,) = [p for p in _marked_processes(processes.token) if _parent(p) == run.proc.pid]
-    os.kill(gate_make, signal.SIGSTOP)
-    try:
-        run.proc.send_signal(signum)
-        run.wait_for("teardown start")
-    finally:
-        os.kill(gate_make, signal.SIGCONT)
-    seen = run.wait()
+    # (once in CI). Holding the gate's make stopped until the first teardown is held, and
+    # that teardown until the shell has handled make's SIGTERM, lands it there every time
+    # (make sends SIGINT on to no child, so the SIGINT case runs the same steps with no
+    # second signal).
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", runner=True)
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    runner = gate.run.proc
+    (gate_make,) = [p for p in _marked_processes(processes.token) if _parent(p) == runner.pid]
+    shell = _stack_shell(gate_make, processes.token)
     sent = gs.SENT_AS.get(signum, signum)
-    assert seen == _assert_stopped_at_once_with_its_teardown(run.text(), head, sent, status)
+    with _stopped(gate_make) as go_on:
+        runner.send_signal(signum)
+        gate.wait_for_teardown(1)
+        if sent == signal.SIGTERM:
+            _see_signal_handled(shell, go_on, "the shell to handle the SIGTERM make sends on")
+    seen, text = gate.finish()
+    assert seen == _assert_stopped_at_once_with_its_teardown(text, head, sent, status)
 
 
 @_needs_make
@@ -3100,44 +3203,59 @@ def _teardowns(text: str) -> list[str]:
 
 
 class _HeldTeardowns:
-    """A plain stand-in gate (no runner: a signal to its process group reaches every
-    process of it, as `kill -TERM -- -<pid>` on a detached run does) whose teardowns
-    each wait for a file (HOLD), so a test signals each one while it certainly runs
-    and lets the last one end only once it has sent its last signal."""
+    """A stand-in gate whose teardowns each wait for a file (HOLD), so a test signals each
+    one while it certainly runs and certainly dies of the signal, and lets the last one
+    end only once it has sent its last signal. By default a plain gate, with no runner: a
+    signal to its process group (`signal`) reaches every process of it, as
+    `kill -TERM -- -<pid>` on a detached run does. With `runner` the gate runs under the
+    summary's runner; `target` names what make runs."""
 
-    def __init__(self, processes: Processes, make_dir: Path, *args: str, **start):
+    def __init__(
+        self,
+        processes: Processes,
+        make_dir: Path,
+        *args: str,
+        runner: bool = False,
+        target: str = "everything",
+        **start,
+    ):
         self.processes = processes
         self.release = processes.tmp_path / "release-the-teardown"
         self.holder = (sys.executable, "-I", "-c", _HOLDER, str(self.release))
-        self.seen: set[int] = set()
-        self.run = processes.start(
-            _make(make_dir, "everything", f"HOLD={self.release}", *args),
-            stderr=subprocess.STDOUT,
-            **start,
-        )
+        command = _make(make_dir, target, f"HOLD={self.release}", *args)
+        if runner:
+            command = _runner("run", "--", *command)
+        self.run = processes.start(command, stderr=subprocess.STDOUT, **start)
 
     def signal(self, signum: int) -> None:
         os.killpg(self.run.proc.pid, signum)
 
+    def ready_holders(self) -> list[int]:
+        """The pid of each teardown's holder that has said it is certain to die of a
+        signal (`_HOLDER`), in the order they said so."""
+        try:
+            return [int(pid) for pid in Path(f"{self.release}.holders").read_text().split()]
+        except FileNotFoundError:
+            return []
+
     def wait_for_teardown(self, number: int) -> None:
-        """Waits until the `number`-th teardown has started and its holder runs (a
-        holder this test has not seen before: the one a signal just killed may not be
-        gone yet), and checks that no other teardown started."""
-
-        def new_holders() -> list[int]:
-            pids = _running_pids(self.processes.token, *self.holder)
-            return [pid for pid in pids if pid not in self.seen]
-
+        """Waits until the `number`-th teardown has started and its holder has said it is
+        ready to be signalled, and checks that no other teardown started. A holder whose
+        command line shows is not ready yet: it may still be starting (`_HOLDER`). Every
+        teardown before this one was waited for too, so the `number`-th line is its."""
         wait_until(
             lambda: (
-                (_teardowns(self.run.text()).count("start") >= number and new_holders())
+                (
+                    _teardowns(self.run.text()).count("start") >= number
+                    and len(self.ready_holders()) >= number
+                )
                 or self.run.proc.poll() is not None
             ),
             f"teardown {number} to start and wait",
         )
         found = _teardowns(self.run.text())
         assert found.count("start") == number, (found, self.run.text())
-        self.seen.update(new_holders())
+        assert len(self.ready_holders()) == number, (self.ready_holders(), self.run.text())
 
     def end_the_running_teardown(self, shell: str = "/bin/sh") -> None:
         """Lets the running teardown run to its end while the stack line's shell is
@@ -3145,8 +3263,7 @@ class _HeldTeardowns:
         the hold back on for every later teardown."""
         stack_shell = _stack_shell(self.run.proc.pid, self.processes.token, shell)
         done = _teardowns(self.run.text()).count("done")
-        os.kill(stack_shell, signal.SIGSTOP)
-        try:
+        with _stopped(stack_shell):
             self.release.touch()
             wait_until(
                 lambda: _teardowns(self.run.text()).count("done") > done,
@@ -3156,13 +3273,11 @@ class _HeldTeardowns:
                 lambda: not _running(self.processes.token, *self.holder), "its holder to end"
             )
             self.release.unlink()
-        finally:
-            os.kill(stack_shell, signal.SIGCONT)
 
     def finish(self) -> tuple[int, str]:
-        """Lets every teardown end, then waits for the gate's make, and for every
-        process of the gate, to exit: (the make's status as Popen reports it; the
-        output)."""
+        """Lets every teardown end, then waits for the process the test started (the gate's
+        make, or what runs it), and for every process of the gate, to exit: (that
+        process's status as Popen reports it; the output)."""
         self.release.touch()
         status = self.run.wait()
         wait_until(lambda: not _marked_processes(self.processes.token), "the gate to end")
@@ -3247,14 +3362,11 @@ def test_a_signal_that_cuts_the_exit_trap_s_teardown_after_a_finished_one_starts
     shell = _stack_shell(gate.run.proc.pid, processes.token)
     gate.signal(signal.SIGTERM)
     gate.wait_for_teardown(1)
-    os.kill(shell, signal.SIGSTOP)
-    try:
+    with _stopped(shell):
         gate.release.touch()
         wait_until(lambda: "teardown done" in gate.run.text(), "the first teardown to end")
         wait_until(lambda: not _running(processes.token, *gate.holder), "the holder to end")
         gate.release.unlink()
-    finally:
-        os.kill(shell, signal.SIGCONT)
     gate.wait_for_teardown(2)
     gate.signal(signal.SIGTERM)
     gate.wait_for_teardown(3)
@@ -3318,14 +3430,11 @@ def test_a_sigterm_to_the_shell_alone_landing_with_a_sigint_that_cut_the_teardow
     shell = _stack_shell(gate.run.proc.pid, processes.token)
     gate.signal(signal.SIGTERM)
     gate.wait_for_teardown(1)
-    os.kill(shell, signal.SIGSTOP)
-    try:
+    with _stopped(shell):
         gate.signal(signal.SIGINT)
         os.kill(shell, signal.SIGTERM)
         # The teardown's processes die by the SIGINT while the shell is stopped.
         wait_until(lambda: not _running(processes.token, *gate.holder), "the holder to die")
-    finally:
-        os.kill(shell, signal.SIGCONT)
     gate.wait_for_teardown(2)
     status, text = gate.finish()
     assert _teardowns(text) == ["start", "start", "done", "start", "done"], text
@@ -3476,7 +3585,7 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
     # no teardown. Before the runner handled it, SIGQUIT killed the runner alone and the
     # gate ran on.
     plain = processes.start(
-        _make(make_dir, "everything", "SLOW=300", "TEARDOWN=0"),
+        _make(make_dir, "everything", "SLOW=300"),
         stderr=subprocess.STDOUT,
         preexec_fn=_no_core_files,
     )
@@ -3495,7 +3604,7 @@ def test_sigquit_to_the_runner_alone_ends_the_gate_as_a_group_sigquit_ends_a_pla
     assert (gs.MAKE_LOST_CHILD_NOTE in plain_summary) == noted, plain_summary
 
     run = processes.start(
-        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=0")),
+        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300")),
         preexec_fn=_no_core_files,
     )
     _wait_for_the_slow_phase(processes, run.wait_for)
@@ -3550,19 +3659,21 @@ def test_a_wrapper_log_is_summarized_from_the_gate_s_line_not_the_outer_make_s(
     # The outer make prints its own line after the summary, with the runner's exit
     # status: summarizing the whole log reads the signal the run's own summary names.
     first = signals[0]
-    teardown = "TEARDOWN=0" if first == signal.SIGQUIT else "TEARDOWN=3"
-    run = processes.start(
-        _make(make_dir, "everything-withsummary", "SLOW=300", teardown),
-        stderr=subprocess.STDOUT,
+    gate = _HeldTeardowns(
+        processes,
+        make_dir,
+        "SLOW=300",
+        target="everything-withsummary",
         preexec_fn=_no_core_files,
     )
-    _wait_for_the_slow_phase(processes, run.wait_for)
-    os.killpg(run.proc.pid, first)
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(first)
     if len(signals) > 1:
-        run.wait_for("teardown start")
-        os.killpg(run.proc.pid, signals[1])
-    seen = run.wait()
-    text = run.text()
+        # The second signal lands while the first one's teardown is held.
+        gate.wait_for_teardown(1)
+        gate.signal(signals[1])
+        gate.wait_for_teardown(2)
+    seen, text = gate.finish()
     expected = f"=== Gate summary: everything INTERRUPTED (signal {first}, {first.name}) during "
     assert _summary_of(text).startswith(expected), text
     if len(signals) > 1:
@@ -3621,16 +3732,20 @@ def test_a_repeated_signal_is_not_sent_on_so_it_cannot_cut_the_teardown_short(
     # a SIGHUP too: the runner sends a hangup on as SIGTERM, so the SIGTERM is a repeat.
     # The stack line traps HUP as well (issue #1999), so a hangup sent on as itself
     # would also tear down, but the SIGTERM after it would then be sent on and cut that
-    # teardown short (three teardowns started, not two).
-    run = processes.start(
-        _runner("run", "--", *_make(make_dir, "everything", "SLOW=300", "TEARDOWN=3"))
+    # teardown short (three teardowns started, not two). The teardown is held until the
+    # runner has handled the SIGTERM (a teardown of 3 s let a slow test send it after the
+    # last teardown had ended, and pass over a runner that sends repeats on).
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300", runner=True)
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    runner = gate.run.proc
+    runner.send_signal(first)
+    gate.wait_for_teardown(1)
+    _see_signal_handled(
+        runner.pid,
+        lambda: runner.send_signal(signal.SIGTERM),
+        "the runner to handle the repeated SIGTERM",
     )
-    _wait_for_the_slow_phase(processes, run.wait_for)
-    run.proc.send_signal(first)
-    run.wait_for("teardown start")
-    run.proc.send_signal(signal.SIGTERM)
-    seen = run.wait()
-    text = run.text()
+    seen, text = gate.finish()
     assert seen == _assert_stopped_at_once_with_its_teardown(text, head, signal.SIGTERM, 143)
 
 
@@ -4113,6 +4228,12 @@ class _StubbedRecipe:
         held = [s for s in self.steps() if s.startswith(prefix)]
         assert held and held[0][len(prefix) :].startswith(step), (self.steps(), self.run.text())
 
+    def runs_step(self, step: str) -> bool:
+        """Whether the stub of the step (its whole command) is running."""
+        name, *args = step.split(" ")
+        stub = str(self.dir / "bin" / name)
+        return _running(self.processes.token, sys.executable, "-I", stub, *args)
+
     def lines(self) -> list[tuple[int, str]]:
         """How each recipe line `_LINE_SHELL` ran ended, in order: its status (128 plus N
         when its shell died by signal N) and its text."""
@@ -4171,18 +4292,6 @@ def _assert_stopped_at_the_phase_boundary(recipe: _Recipe, text: str, steps: lis
     assert downs and downs[-1].startswith("end "), steps
     if target.done is not None:
         assert target.done not in text, text
-
-
-def _shell_state(pid: int) -> tuple[str, int]:
-    """The process's state letter and its count of voluntary context switches: a
-    process asleep in `wait` switches once more only when something wakes it."""
-    with open(f"/proc/{pid}/stat") as stat:
-        state = stat.read().rpartition(")")[2].split()[0]
-    with open(f"/proc/{pid}/status") as status:
-        (switches,) = [
-            int(line.split()[1]) for line in status if line.startswith("voluntary_ctxt_switches:")
-        ]
-    return state, switches
 
 
 def _green_run(processes: Processes, target: _Target, shell: str) -> list[str]:
@@ -4298,20 +4407,20 @@ def test_a_sigint_to_a_recipe_s_shell_alone_stops_it_at_the_next_step_and_fails_
 @pytest.mark.parametrize("name", list(_RECIPES))
 def test_a_sigterm_to_make_alone_stops_the_recipe_at_the_next_step(processes, name, shell):
     # GNU make sends a SIGTERM it gets on to its running recipe's shell alone, waits for
-    # it, then dies by the signal. The step is released only once the shell has taken
+    # it, then dies by the signal. The step is released only once the shell has handled
     # the signal: the shell sleeps in `wait` on the held step, and nothing but a signal
     # wakes it before that step ends, so its count of voluntary context switches rising
-    # is make's SIGTERM arriving. Released any earlier, a make slow to send it on (one
-    # at the lowest priority on a busy core) let the shell reach the next check first.
+    # is make's SIGTERM arriving (`_see_signal_handled`). Released any earlier, a make slow
+    # to send it on (one at the lowest priority on a busy core) let the shell reach the
+    # next check first.
     recipe = _RECIPES[name]
     run = _StubbedRecipe(processes, recipe.target, shell, hold=recipe.hold)
     run.wait_for_hold(1, recipe.hold)
-    shell_pid = run.shell_pid()
-    wait_until(lambda: _shell_state(shell_pid)[0] == "S", "the shell to wait on the held step")
-    before = _shell_state(shell_pid)[1]
-    os.kill(run.run.proc.pid, signal.SIGTERM)
-    wait_until(
-        lambda: _shell_state(shell_pid)[1] > before, "make to send the SIGTERM on to the shell"
+    make = run.run.proc.pid
+    _see_signal_handled(
+        run.shell_pid(),
+        lambda: os.kill(make, signal.SIGTERM),
+        "the shell to handle the SIGTERM make sends on",
     )
     status, text, steps = run.finish()
     assert status in (-signal.SIGTERM, 2), (status, text)
@@ -5269,7 +5378,10 @@ def test_after_a_hangup_under_the_summary_runner_the_teardown_runs_to_its_end(pr
     # writes to the runner's pipe, not to the terminal, so its traps leave its output
     # alone; the runner keeps reading the pipe after its own writes to the terminal
     # fail, so the stack line's two teardowns, the real `_master-stack-down` over strict
-    # stubs, run to their end, and the line fails.
+    # stubs, run to their end, and the line fails. The held step is never released: it
+    # ends of the SIGTERM the runner sends on. (Released as soon as the runner had its
+    # SIGHUP, it let a runner slow to send the SIGTERM find the whole line run to its end,
+    # with no teardown.)
     processes.env.pop("COMPOSE_PROJECT_NAME", None)
     recipe = _RECIPES["everything-middle-phase"]
     makefile = _recipe_makefile("everything", _CLEANUP_TARGETS) + "\n" + _wrapper_rule()
@@ -5288,9 +5400,10 @@ def test_after_a_hangup_under_the_summary_runner_the_teardown_runs_to_its_end(pr
         )
         terminal.given()
         run.wait_for_hold(1, recipe.hold)
+        assert run.runs_step(recipe.hold), run.steps()
         terminal.hang_up()
         os.killpg(run.run.proc.pid, signal.SIGHUP)
-        run.release()
+        wait_until(lambda: not run.runs_step(recipe.hold), "the held step to end of the SIGTERM")
         run.run.wait()
         wait_until(lambda: not _marked_processes(processes.token), "the gate to end")
     finally:
@@ -5398,7 +5511,7 @@ def _hang_up_run(tmp_path: Path, shell: str, kind: str, place: int, output: str)
         WROTE_ERR=str(directory / "wrote-err"),
     )
     command = ["make", "--no-print-directory", "-C", str(directory), kind, f"SHELL={shell}"]
-    start = dict(env=env, stdin=subprocess.DEVNULL, preexec_fn=_default_signals, timeout=60)
+    start = dict(env=env, stdin=subprocess.DEVNULL, preexec_fn=_default_signals, timeout=DEADLINE)
     kinds = _HANG_UP_OUTPUTS[output]
     if kinds == ("pipe", "pipe"):
         run = subprocess.run(command, capture_output=True, **start)
@@ -5606,7 +5719,7 @@ def test_a_signal_handled_anywhere_in_a_cleanup_trap_still_removes_its_directory
         capture_output=True,
         text=True,
         preexec_fn=_default_signals,
-        timeout=60,
+        timeout=DEADLINE,
     )
     assert (tmp_path / "signalled").exists(), (script, run)
     assert list(work.iterdir()) == [], (script, run)
@@ -5678,6 +5791,18 @@ log("end " + suite)
 sys.exit(int(os.environ.get("SUITE_FAIL_STATUS", "1")) if failing else 0)
 """
 
+# Stands in for `python3`, first on PATH: runs the real one with the arguments it got, but
+# with a bound of 1800 s (the gate's own) in place of the one given for every suite but
+# ONLY_BOUND's, so how fast the host runs the other suites decides nothing.
+_ONE_BOUND = r"""
+import os, sys
+
+args = sys.argv[1:]
+if "--seconds" in args and args[args.index("--name") + 1] != os.environ["ONLY_BOUND"]:
+    args[args.index("--seconds") + 1] = "1800"
+os.execv(sys.executable, [sys.executable, *args])
+"""
+
 _BACKEND = "Backend tests with coverage (13 services)"
 _SERVICES = re.search(r"^SERVICES := (.+)$", _MAKEFILE.read_text(), re.M)[1].split()
 # Every suite `coverage` runs, by the directory it runs in: test-root, the restarter,
@@ -5699,7 +5824,9 @@ class _GatePhase:
     """Real make running the gate's backend phase over the stub suites, under `shell`,
     with every suite allowed to start at once (GATE_JOBS=16), or running `target` of
     the real Makefile the same way; `repo` is the directory make runs in (`-C`), the
-    repository unless a test gives a copy of the Makefile and the script elsewhere."""
+    repository unless a test gives a copy of the Makefile and the script elsewhere. With
+    `only_bound` (a suite target), only that target's suite keeps the bound the phase
+    gives every suite (`_ONE_BOUND`)."""
 
     def __init__(
         self,
@@ -5711,6 +5838,7 @@ class _GatePhase:
         target: str | None = None,
         env: dict[str, str] | None = None,
         repo: Path = _REPO_ROOT,
+        only_bound: str = "",
     ):
         self.processes = processes
         self.dir = processes.tmp_path / f"phase-{len(processes.popens)}"
@@ -5719,6 +5847,10 @@ class _GatePhase:
         for stub, text in (("uv", _SUITE_STUB), ("docker", _STEP)):
             path = bin_dir / stub
             path.write_text(f"#!{sys.executable} -I\n{text}")
+            path.chmod(0o755)
+        if only_bound:
+            path = bin_dir / "python3"
+            path.write_text(f"#!{sys.executable} -I\n{_ONE_BOUND}")
             path.chmod(0o755)
         outer = self.dir / "outer.mk"
         outer.write_text(f"everything:\n\t{_phase_line()}\n")
@@ -5732,6 +5864,7 @@ class _GatePhase:
             STEP_REPO=str(repo),
             SUITE_HOLD=hold,
             SUITE_FAIL=fail,
+            ONLY_BOUND=only_bound,
         )
         environ.update(env or {})
         make = ["make", "-C", str(repo)]
@@ -5865,8 +5998,15 @@ def test_a_failing_suite_fails_the_phase_by_name_and_loses_no_other_suite_s_outp
 @pytest.mark.parametrize("shell", _SHELLS)
 def test_a_hung_suite_fails_the_phase_by_name_at_its_bound(processes, shell):
     # One suite never ends; with the bound at one second the script stops it, names it,
-    # and its target fails with 124 while the others finish and print.
-    run = _GatePhase(processes, shell, "GATE_SUITE_SECONDS=1", hold="services/execution")
+    # and its target fails with 124 while the others finish and print. Only the hung suite
+    # keeps that second: the others finish however long the host takes to run them.
+    run = _GatePhase(
+        processes,
+        shell,
+        "GATE_SUITE_SECONDS=1",
+        hold="services/execution",
+        only_bound="coverage-execution",
+    )
     status, text = run.run.wait(), run.run.text()
     assert status == 2, text
     assert "run_bounded: coverage-execution still running after 1 s; stopping it" in text
