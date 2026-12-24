@@ -1,0 +1,2 @@
+- Fixed: The AI commit dialog says that a commit failed only when the server said so. After no answer, one it cannot read, a gateway's own 502 or 504, or a 500 with no sentence, it says that the topology and the reservation may have been created and names both pages to look on; that message stays until dismissed (AI-UI-24, #2321).
+- Changed: The AI commit dialog shows why a commit failed in the dialog itself, which covers the toast while it is open, and shows a 502's own sentence without `Commit failed:` before it (AI-UI-24, #2321).

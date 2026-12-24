@@ -167,8 +167,9 @@ the whole suite (docs/specs/TESTING.md). Remaining UI gaps:
 
 - [MEDIUM] AI Generate: the commit itself. `tests/e2e/test_ai_generate_window_playwright.py`
   submits a prompt on the AI mock stack, accepts the proposal, and reads the commit dialog,
-  then cancels it. No browser test presses the dialog's commit button and reads back the
-  topology and the reservation it creates.
+  then cancels it. `tests/e2e/test_ai_commit_outcome_playwright.py` presses the dialog's
+  commit button and reads back the topology and the reservation, but drops the answer. No
+  browser test sees the page after a commit that is answered.
 - [LOW] Device-config apply UI flow, remainder. `tests/e2e/test_device_config_apply_playwright.py`
   (issue #1100) drives Apply now, Schedule (watched in the Scheduled applies panel
   until the scheduler fires it), Cancel from the panel, and the dry-run review's
