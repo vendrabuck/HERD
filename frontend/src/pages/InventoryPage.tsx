@@ -36,6 +36,7 @@ import {
   parseSavedInventoryFilter,
   serializeInventoryFilter,
   type InventoryFilterState,
+  type InventorySavedFilter,
 } from "@/lib/inventoryFilters";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -357,8 +358,8 @@ export function InventoryPage() {
   const templatePending = template.pending;
 
   // The last value of every persisted field. Both the search debounce and the
-  // filter handlers write the WHOLE object through persistFilters, so whichever
-  // write lands last carries all fields.
+  // filter handlers write through persistFilters, which names the one stored field
+  // the person changed: a save changes no other (issue #2271).
   const latestRef = useRef<InventoryFilterState>({
     search: debouncedSearch,
     status,
@@ -368,9 +369,12 @@ export function InventoryPage() {
   useEffect(() => {
     latestRef.current = { search: debouncedSearch, status, templateId: template.keep, topologyType };
   }, [debouncedSearch, status, template.keep, topologyType]);
-  const persistFilters = (patch: Partial<InventoryFilterState>) => {
+  const persistFilters = (
+    patch: Partial<InventoryFilterState>,
+    changed: keyof InventorySavedFilter,
+  ) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current));
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), [changed]);
   };
   useRestartOnLatePreferences(
     JSON.stringify([limit, debouncedSearch, status, rawTemplate, topologyType]),
@@ -397,7 +401,7 @@ export function InventoryPage() {
     const timer = setTimeout(() => {
       setDebouncedUserSearch(userSearch);
       setSkip(0);
-      persistFilters({ search: userSearch });
+      persistFilters({ search: userSearch }, "search");
     }, 300);
     return () => clearTimeout(timer);
     // persistFilters is excluded: it is a new function at every render.
@@ -431,18 +435,18 @@ export function InventoryPage() {
     const next = DEVICE_STATUSES.find((v) => v === value) ?? "";
     setUserStatus(next);
     setSkip(0);
-    persistFilters({ status: next });
+    persistFilters({ status: next }, "status");
   };
   const changeTemplate = (value: string) => {
     setUserTemplate(value);
     setSkip(0);
-    persistFilters({ templateId: value });
+    persistFilters({ templateId: value }, "template_id");
   };
   const changeTopology = (value: string) => {
     const next = TOPOLOGY_TYPES.find((v) => v === value) ?? "";
     setUserTopology(next);
     setSkip(0);
-    persistFilters({ topologyType: next });
+    persistFilters({ topologyType: next }, "topology_type");
   };
   const clearFilters = () => {
     setUserSearch("");
@@ -453,7 +457,7 @@ export function InventoryPage() {
     setSkip(0);
     // Every field is the person's choice, also over preferences not read yet.
     latestRef.current = { search: "", status: "", templateId: "", topologyType: "" };
-    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), true);
+    setSavedFilter("inventory", serializeInventoryFilter(latestRef.current), "all");
   };
   const showClear = filtersApplied || searchInput !== "" || template.keep !== "";
   const listLoading = devicesQuery.isLoading || templatePending;
