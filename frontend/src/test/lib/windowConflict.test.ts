@@ -75,6 +75,11 @@ describe("windowConflictDetail (issue #1939)", () => {
     expect(windowConflictDetail(conflictError(body))).not.toBeNull();
   });
 
+  it("reads an entry of the device_id alone, beside one with its times", () => {
+    const body = { detail: SENTENCE, conflicts: [conflictEntry(), { device_id: DEV_B }] };
+    expect(windowConflictDetail(conflictError(body))).toEqual(body);
+  });
+
   // Each malformed field, one at a time, on an otherwise well-formed body.
   const MALFORMED: [string, unknown][] = [
     ["no body", undefined],
@@ -118,6 +123,10 @@ describe("windowConflictDetail (issue #1939)", () => {
         conflicts: [conflictEntry({ busy: [{ start_time: "2030-01-07T10:00:00Z" }] })],
       },
     ],
+    ["free_at alone missing", { detail: SENTENCE, conflicts: [conflictEntry({ free_at: undefined })] }],
+    ["runs and no free_at", { detail: SENTENCE, conflicts: [{ device_id: DEV_A, busy: [] }] }],
+    ["every time null", { detail: SENTENCE, conflicts: [{ device_id: DEV_A, free_at: null, free_at_is_lower_bound: null, busy: null }] }],
+    ["an entry with no field", { detail: SENTENCE, conflicts: [{}] }],
     [
       "the second entry malformed",
       { detail: SENTENCE, conflicts: [conflictEntry(), conflictEntry({ device_id: null })] },
@@ -278,6 +287,16 @@ describe("bookedInWindowText and windowConflictLines (issues #1939, #2140)", () 
     ]);
     expect(windowConflictLines([], nameOf)).toEqual([]);
   });
+
+  it("ends an entry with no times after busy in this window, Hidden device where it has no name", () => {
+    const a = new Date("2030-01-07T12:00:00Z").toLocaleString();
+    const entries = [{ device_id: "no-name" }, { device_id: DEV_B }, conflictEntry()];
+    expect(windowConflictLines(entries, nameOf)).toEqual([
+      "Hidden device: busy in this window",
+      "\u2068switch-beta\u2069: busy in this window",
+      `\u2068router-alpha\u2069: busy in this window, free from ${a}`,
+    ]);
+  });
 });
 
 describe("aiCommitWindowConflictDetail (issue #2140)", () => {
@@ -290,6 +309,8 @@ describe("aiCommitWindowConflictDetail (issue #2140)", () => {
 
   it("reads the AI commit's structured relay", () => {
     expect(aiCommitWindowConflictDetail(relay(BODY))).toEqual(BODY);
+    const oneWithoutTimes = { ...BODY, conflicts: [{ device_id: DEV_B }, conflictEntry()] };
+    expect(aiCommitWindowConflictDetail(relay(oneWithoutTimes))).toEqual(oneWithoutTimes);
   });
 
   const NOT_A_RELAY: [string, unknown][] = [
