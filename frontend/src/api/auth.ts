@@ -66,12 +66,9 @@ export function adoptSignInTokens(
   queryClient.invalidateQueries({ queryKey: ["currentUser"] });
 }
 
+/** Answers the pair; the page that sent it adopts it (`adoptSignInTokens`) while it is still there. */
 export function useLogin() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: login,
-    onSuccess: (data) => adoptSignInTokens(queryClient, data),
-  });
+  return useMutation({ mutationFn: login });
 }
 
 /**
@@ -145,9 +142,9 @@ export function useLogout() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => logoutUnderRefreshLock(logout),
+    // Signed in here now means another account's session, whose data stays.
     onSettled: () => {
-      useAuthStore.getState().clearAuth();
-      queryClient.clear();
+      if (!useAuthStore.getState().isAuthenticated) queryClient.clear();
     },
   });
 }

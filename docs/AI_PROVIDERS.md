@@ -1,12 +1,14 @@
 # Configuring HERD's AI provider
 
-HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
+HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`, recipe drafting, and purpose classification) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
 
 This document covers the operational steps to switch providers on a running deployment. For the env-var reference, see [ENV_VARS.md](ENV_VARS.md). For the user-facing flows, see [AI_GENERATE.md](AI_GENERATE.md) and [AI_ASSISTANT.md](AI_ASSISTANT.md).
 
 ## What changes when you switch
 
 Only two services consume the AI environment variables: `ai-orchestrator` (the service that calls the LLM) and `config` (the service that surfaces these settings in the in-app config editor). Other services do not care about the provider. That means switching requires recreating those two containers, not the whole stack.
+
+A setting saved on the HERD Configuration page (`/config`) outranks `.env`. If anyone has saved that page, change the AI settings there instead of in `.env`; the steps below edit `.env` and work only while the page has never been saved. [ENV_VARS.md](ENV_VARS.md) has the exact order.
 
 ## Before you switch
 
@@ -45,8 +47,10 @@ Only two services consume the AI environment variables: `ai-orchestrator` (the s
    Expected:
 
    ```json
-   {"enabled": true, "provider": "openai_compat", "model": "your-model-identifier", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false}
+   {"enabled": true, "provider": "openai_compat", "model": "your-model-identifier", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
    ```
+
+   `generation_window` repeats the reservation window bounds the generate dialog checks, so its numbers follow your `RESERVATION_*` settings.
 
 4. Make a real call to confirm end-to-end wiring. The cheapest one is `suggest-identity`; it is a single round trip and exercises tool-use:
 
@@ -61,7 +65,7 @@ Only two services consume the AI environment variables: `ai-orchestrator` (the s
      -d '{"name":"FW-400 Firewall"}'
    ```
 
-   A clean response looks like `{"vendor":"...","model":"...","confidence":"high","reasoning":"..."}`. If you get back HTML, your stack URL is wrong (Traefik fell through to the SPA catch-all). If you get back a 503, the provider thinks it is unconfigured: re-check `AI_PROVIDER` and `AI_BASE_URL` on the running container with `docker compose exec ai-orchestrator env | grep AI_`.
+   A clean response looks like `{"vendor":"...","model":"...","confidence":"high","reasoning":"..."}`. The route needs an admin account. A 503 with the detail `AI orchestrator is not configured` means that HERD sees no usable provider settings: re-check `AI_PROVIDER` and `AI_BASE_URL` on the running container with `docker compose exec ai-orchestrator env | grep AI_`. A 503 with `AI provider is unreachable` means that the settings are there and the endpoint did not answer. A 503 with `This part of HERD is not answering right now. Try again in a moment.` means that the ai-orchestrator container is not up or not healthy yet, or that the path is misspelled.
 
 ## Step-by-step: switch to the Anthropic API
 
@@ -92,7 +96,7 @@ Only two services consume the AI environment variables: `ai-orchestrator` (the s
    Expected:
 
    ```json
-   {"enabled": true, "provider": "anthropic", "model": "claude-sonnet-4-6", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false}
+   {"enabled": true, "provider": "anthropic", "model": "claude-sonnet-4-6", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
    ```
 
 4. Same smoke call (`suggest-identity`).
@@ -104,7 +108,7 @@ To disable AI without removing the configuration, blank the credential for the a
 - Under `anthropic`: set both `AI_API_KEY=` and `AI_BASE_URL=` (empty); either one alone keeps the provider configured and AI enabled.
 - Under `openai_compat`: set `AI_BASE_URL=` (empty).
 
-Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "degraded": false, "reason": null, "purpose_classification": false}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab and the **Draft with AI** panel, and the guarded endpoints will return 503.
+Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {...}}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab, the template editor's **Suggest with AI** button, and the **Draft with AI** button, and the guarded endpoints will return 503. A browser page that is already open can go on showing the old state; reload it.
 
 ## Choosing a model
 
@@ -199,7 +203,7 @@ Token budget on those models: HERD sends no `thinking` field, and Anthropic docu
 - **`/api/ai/status` returns `{"enabled": false}` after the switch**: the orchestrator does not see the new config. Check `docker compose exec ai-orchestrator env | grep AI_` to confirm the env actually reached the container. If the env is correct but the status is wrong, the container is still the pre-edit one; rerun `docker compose up -d --force-recreate ai-orchestrator`.
 - **`/api/ai/status` returns `{"enabled": false, "degraded": true, "reason": "..."}`**: settings look sufficient but the provider failed to CONSTRUCT (issue #606), for example an `AI_CA_CERT` path that does not exist, or an SDK/http-client version mismatch. `reason` is the exception class name only (never the message, which can carry a base URL or key material); check the ai-orchestrator container logs for the full `ai_status_construction_probe_failed` or `ai_client_construction_failed` line. The result is cached for 30 seconds, so a config fix needs up to that long (or a container recreate, which resets the cache) to be reflected.
 
-- **`/api/ai/status` returns the HTML SPA index**: you hit the Traefik catch-all. Either the URL is wrong (the path was not `/api/ai/status` exactly) or the ai-orchestrator container is not healthy yet (Traefik falls back to the SPA when the labelled service has no healthy endpoints). Wait a few seconds and retry, or `docker compose ps ai-orchestrator` to confirm health.
+- **`/api/ai/status` returns 503 `This part of HERD is not answering right now. Try again in a moment.`**: no service took the request. Either the URL is wrong (a path under `/api` that no service owns) or the ai-orchestrator container is not up or not healthy yet (the gateway routes only to healthy containers). Wait a few seconds and retry, or `docker compose ps ai-orchestrator` to confirm health.
 
 - **TLS handshake error from a local self-signed LLM**: set `AI_TLS_VERIFY=false`. The error in `ai-orchestrator` logs will mention `SSLCertVerificationError` or `CERTIFICATE_VERIFY_FAILED`.
 

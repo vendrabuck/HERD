@@ -70,6 +70,8 @@ import {
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
+import { forTheAccountSignedIn, isSignedInAs } from "@/lib/signedInAccount";
+import { useAuthStore } from "@/stores/authStore";
 import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import type { ReservationListFilters } from "@/lib/reservationFilters";
 
@@ -316,7 +318,9 @@ export async function readAdminReservationsByIds(
   await Promise.all(
     ids.map(async (id) => {
       try {
-        const reservation = await queryClient.fetchQuery(adminLookup(id));
+        const reservation = await forTheAccountSignedIn(() =>
+          queryClient.fetchQuery(adminLookup(id)),
+        );
         if (reservation) found.set(id, reservation);
       } catch {
         // Left out: named by its short id.
@@ -342,7 +346,9 @@ export async function readReservationDeviceIds(
   id: string,
   readMode: ReservationReadMode = "owner",
 ): Promise<string[]> {
-  const read = await queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 });
+  const read = await forTheAccountSignedIn(() =>
+    queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 }),
+  );
   // An answer with no list of ids is no answer: read as "none held", it would drop them.
   if (!isStringList(read?.device_ids)) throw new Error("The reservation answer could not be read");
   return read.device_ids;
@@ -829,22 +835,50 @@ async function fetchReservationFork(reservationId: string): Promise<ReservationF
 // The writes of each reservation's fork this tab has sent, or is about to send, and has
 // no answer to yet. They outlive the editor that made them: a draft flushed on leaving, a
 // Commit or a Restore still under way.
-const forkWritesOut = new Map<string, Set<Promise<unknown>>>();
+const forkWritesOut = new Map<string, Set<ForkWrite>>();
+
+interface ForkWrite {
+  /** The access token held when the write was made, which names its account. */
+  sentAs: string | null;
+  ended: Promise<void>;
+  end: () => void;
+}
 
 /** Counts `write` as under way for the fork until it settles; returns it as given. */
 export function trackForkWrite<T>(reservationId: string, write: Promise<T>): Promise<T> {
-  const out = forkWritesOut.get(reservationId) ?? new Set();
-  forkWritesOut.set(reservationId, out.add(write));
-  const settled = () => {
-    out.delete(write);
+  const out = forkWritesOut.get(reservationId) ?? new Set<ForkWrite>();
+  let resolve!: () => void;
+  const entry: ForkWrite = {
+    sentAs: useAuthStore.getState().accessToken,
+    ended: new Promise<void>((done) => (resolve = done)),
+    end: () => {
+      out.delete(entry);
+      resolve();
+    },
   };
-  write.then(settled, settled);
+  forkWritesOut.set(reservationId, out.add(entry));
+  write.then(entry.end, entry.end);
   return write;
 }
 
-/** Settles, and never rejects, once every write under way at the call has settled. */
+/**
+ * Count every write under way for `FORK_RESTORE_TIMEOUT_MS` more at most: the tab signed
+ * out or its account changed (`resetOnSignOut`), and an answer that arrives while the
+ * write's account is not signed in is dropped (IAM-UI-2), so it would never settle.
+ */
+export function releaseForkWrites(): void {
+  for (const out of forkWritesOut.values()) {
+    for (const write of out) setTimeout(write.end, FORK_RESTORE_TIMEOUT_MS);
+  }
+}
+
+/**
+ * Settles, and never rejects, once every write under way at the call for the account
+ * signed in then has settled or is no longer counted.
+ */
 function forkWritesSettled(reservationId: string): Promise<unknown> {
-  return Promise.allSettled(forkWritesOut.get(reservationId) ?? []);
+  const writes = [...(forkWritesOut.get(reservationId) ?? [])];
+  return Promise.all(writes.filter((w) => isSignedInAs(w.sentAs)).map((w) => w.ended));
 }
 
 // Loose-draft store: no version, no reconcile. Used by the debounced autosave.
@@ -922,8 +956,10 @@ export function useReservationForkToEdit(reservationId: string | null) {
   return useQuery({
     queryKey: [...forkKey(reservationId ?? ""), "editor", mount],
     queryFn: async () => {
-      await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
-        Promise.race([earlierWrites, rejectOnAbort(bound)]),
+      await forTheAccountSignedIn(() =>
+        withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+          Promise.race([earlierWrites, rejectOnAbort(bound)]),
+        ),
       );
       return fetchReservationFork(reservationId!);
     },

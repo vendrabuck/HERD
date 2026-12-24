@@ -1727,6 +1727,17 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   reason and Retry (issue #2192). \
   Enforced in: `frontend/src/components/inventory/DeviceInfoPanel.tsx` (`DeviceInfoPanel`); `frontend/src/lib/loadState.ts` (`loadState`, `noEntries`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
   Pinned by: `frontend/src/test/components/DeviceInfoPanel.test.tsx` (`shows Loading... and never None while the first read is out`, `shows the load error with Retry, and never None, when the read failed`, `reads again on Retry and shows the groups once the read succeeds`, `shows None, and no error, when the answer is an empty list`, `renders group memberships with nested user group names`, `shows the load error, never None, when the answer is %s`, `shows one error strip, and no refresh notice, when the Retry of an unreadable answer fails`, `keeps %s under a refresh notice when a later read fails`); `tests/e2e/test_device_panel_groups_load_error_playwright.py` (`test_a_failed_groups_read_shows_an_error_and_retry_shows_the_group`)
+- **INV-GRP-22.** In the device group page's two transfer lists (devices, and user groups
+  that may see the group) a move sends only the ids of items that are listed and ticked in
+  that pane when its button is pressed, and the button says how many that is and is
+  disabled when there are none (issue #2269). A search or a new read that takes a ticked
+  item from its pane drops the tick for good, and a status line under that pane's search
+  box says how many were dropped until the next tick, untick, or move in that pane:
+  `1 ticked item left the list, so it was unticked.`, or, with their number,
+  `2 ticked items left the list, so they were unticked.` It is the user group
+  page's component and its rule (`identity-and-access.md`, IAM-GROUP-15). \
+  Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`, `droppedText`) \
+  Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `the pane says how many ticks were dropped, until the next tick or move there`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls

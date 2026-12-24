@@ -5,7 +5,9 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-vi.mock("react-hot-toast", () => ({ default: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("react-hot-toast", () => ({
+  default: { error: vi.fn(), success: vi.fn(), remove: vi.fn() },
+}));
 
 import { server } from "./mocks/server";
 import { fakeJwt } from "./fixtures/jwt";

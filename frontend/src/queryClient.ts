@@ -1,5 +1,9 @@
 import type { QueryClient } from "@tanstack/react-query";
+import toast from "react-hot-toast";
+import { releaseForkWrites } from "@/api/reservations";
+import { releaseReservationLocks } from "@/hooks/useReservationLocks";
 import { createQueryClient } from "@/lib/createQueryClient";
+import { sameAccount } from "@/lib/signedInAccount";
 import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
@@ -29,7 +33,14 @@ export const queryClient = createQueryClient({
  * replaces one account's tokens with another's (issue #2253). Both are then
  * cleared as well. The app's layout stays mounted, so the queries in use are
  * reset, which also asks for them again, where `clear` would leave their
- * observers on the old answers. Returns the unsubscribe.
+ * observers on the old answers.
+ *
+ * Either way the mutation cache is emptied too (`clear` does it on a sign-out),
+ * so a change waiting for the network to come back is not sent, and the
+ * reservation locks are released, since the answer that would release one is
+ * dropped (IAM-UI-2); the live editor's wait for the fork writes under way is
+ * bounded for the same reason. The messages on screen go when another account than the
+ * last one is signed in. Returns the unsubscribe.
  *
  * No import cycle: this module imports the two stores, and nothing under
  * src/stores or src/api imports it; only main.tsx (and tests) do.
@@ -39,9 +50,20 @@ export function resetOnSignOut(client: QueryClient): () => void {
     if (previous.isAuthenticated && !state.isAuthenticated) {
       client.clear();
       usePreferencesStore.getState().clear();
-    } else if (previous.isAuthenticated && previous.lastSubject !== state.lastSubject) {
+      releaseReservationLocks(client);
+      releaseForkWrites();
+    } else if (
+      previous.isAuthenticated &&
+      !sameAccount(previous.accessToken, state.accessToken)
+    ) {
       usePreferencesStore.getState().clear();
+      client.getMutationCache().clear();
+      releaseReservationLocks(client);
+      releaseForkWrites();
       void client.resetQueries();
+    }
+    if (previous.lastSubject !== null && previous.lastSubject !== state.lastSubject) {
+      toast.remove();
     }
   });
 }

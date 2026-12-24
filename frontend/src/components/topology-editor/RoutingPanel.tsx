@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/Button";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { useDeviceConfigVersions, useDeviceConfigVersion } from "@/api/deviceConfig";
 import { errorDetail } from "@/lib/errors";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 import { l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
 import { nodeDisplayName } from "@/lib/canvasConnect";
 import {
@@ -251,7 +252,7 @@ export function RoutingPanel({ node, problems }: RoutingPanelProps) {
   // ever reaches setNodeL3Routes, whether directly (empty table) or after
   // confirmation (table already had rows).
   async function handleImportClick() {
-    const result = await latestVersionQuery.refetch();
+    const result = await forTheAccountSignedIn(() => latestVersionQuery.refetch());
     if (result.isError) {
       toast.error(errorDetail(result.error, "Failed to load the device config version"));
       return;

@@ -1,7 +1,12 @@
 import { http, HttpResponse } from "msw";
 import { server } from "../mocks/server";
+import { fakeJwt } from "../fixtures/jwt";
 import { useAuthStore } from "@/stores/authStore";
 import apiClient, { REFRESH_SKIP_PATHS, skipsRefresh } from "@/api/client";
+
+// Two access tokens of one account: a refresh keeps the account (IAM-UI-2).
+const OLD_ACCESS = fakeJwt("user-1", "old");
+const NEW_ACCESS = fakeJwt("user-1", "new");
 
 describe("apiClient interceptors", () => {
   beforeEach(() => {
@@ -32,24 +37,24 @@ describe("apiClient interceptors", () => {
   });
 
   it("refreshes token and retries original request on 401", async () => {
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
 
     let callCount = 0;
     server.use(
       http.get("/api/test-endpoint", ({ request }) => {
         callCount++;
         const auth = request.headers.get("Authorization");
-        if (auth === "Bearer old-access") {
+        if (auth === `Bearer ${OLD_ACCESS}`) {
           return HttpResponse.json({ detail: "Unauthorized" }, { status: 401 });
         }
-        if (auth === "Bearer new-access") {
+        if (auth === `Bearer ${NEW_ACCESS}`) {
           return HttpResponse.json({ data: "success" });
         }
         return HttpResponse.json({ detail: "Unexpected" }, { status: 500 });
       }),
       http.post("/api/auth/refresh", () => {
         return HttpResponse.json({
-          access_token: "new-access",
+          access_token: NEW_ACCESS,
           refresh_token: "new-refresh",
         });
       }),
@@ -58,12 +63,12 @@ describe("apiClient interceptors", () => {
     const response = await apiClient.get("/test-endpoint");
     expect(response.data).toEqual({ data: "success" });
     expect(callCount).toBe(2);
-    expect(useAuthStore.getState().accessToken).toBe("new-access");
+    expect(useAuthStore.getState().accessToken).toBe(NEW_ACCESS);
     expect(useAuthStore.getState().refreshToken).toBe("new-refresh");
   });
 
   it("clears auth when refresh request itself fails", async () => {
-    useAuthStore.getState().setTokens("old-access", "bad-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "bad-refresh");
 
     server.use(
       http.get("/api/test-endpoint", () => {
@@ -101,7 +106,7 @@ describe("apiClient interceptors", () => {
   });
 
   it("does not loop refresh when the refresh endpoint itself returns 401", async () => {
-    useAuthStore.getState().setTokens("old-access", "bad-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "bad-refresh");
 
     let refreshCalls = 0;
     server.use(
@@ -120,7 +125,7 @@ describe("apiClient interceptors", () => {
   });
 
   it("queues concurrent 401s behind a single refresh and retries all of them", async () => {
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
 
     let protectedCalls = 0;
     let refreshCalls = 0;
@@ -128,13 +133,13 @@ describe("apiClient interceptors", () => {
       http.get("/api/endpoint-a", ({ request }) => {
         protectedCalls++;
         const auth = request.headers.get("Authorization");
-        if (auth === "Bearer new-access") return HttpResponse.json({ data: "a" });
+        if (auth === `Bearer ${NEW_ACCESS}`) return HttpResponse.json({ data: "a" });
         return HttpResponse.json({ detail: "Unauthorized" }, { status: 401 });
       }),
       http.get("/api/endpoint-b", ({ request }) => {
         protectedCalls++;
         const auth = request.headers.get("Authorization");
-        if (auth === "Bearer new-access") return HttpResponse.json({ data: "b" });
+        if (auth === `Bearer ${NEW_ACCESS}`) return HttpResponse.json({ data: "b" });
         return HttpResponse.json({ detail: "Unauthorized" }, { status: 401 });
       }),
       http.post("/api/auth/refresh", async () => {
@@ -143,7 +148,7 @@ describe("apiClient interceptors", () => {
         // rather than starting its own refresh.
         await new Promise((r) => setTimeout(r, 20));
         return HttpResponse.json({
-          access_token: "new-access",
+          access_token: NEW_ACCESS,
           refresh_token: "new-refresh",
         });
       }),
@@ -160,11 +165,11 @@ describe("apiClient interceptors", () => {
     // twice (initial 401 plus the retry with the new token).
     expect(refreshCalls).toBe(1);
     expect(protectedCalls).toBe(4);
-    expect(useAuthStore.getState().accessToken).toBe("new-access");
+    expect(useAuthStore.getState().accessToken).toBe(NEW_ACCESS);
   });
 
   it("rejects queued requests when the shared refresh fails", async () => {
-    useAuthStore.getState().setTokens("old-access", "bad-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "bad-refresh");
 
     server.use(
       http.get("/api/endpoint-a", () =>
@@ -212,7 +217,7 @@ describe("refresh skip list (ADR 0016)", () => {
     ["/auth/login-options", "get"],
     ["/auth/oidc/exchange", "post"],
   ] as const)("a 401 from %s is passed through with no refresh", async (path, method) => {
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
     let refreshCalls = 0;
     let calls = 0;
     server.use(
@@ -222,13 +227,13 @@ describe("refresh skip list (ADR 0016)", () => {
       }),
       http.post("/api/auth/refresh", () => {
         refreshCalls += 1;
-        return HttpResponse.json({ access_token: "new-access", refresh_token: "new-refresh" });
+        return HttpResponse.json({ access_token: NEW_ACCESS, refresh_token: "new-refresh" });
       }),
     );
     await expect(apiClient.request({ url: path, method, data: {} })).rejects.toThrow();
     expect(calls).toBe(1);
     expect(refreshCalls).toBe(0);
-    expect(useAuthStore.getState().accessToken).toBe("old-access");
+    expect(useAuthStore.getState().accessToken).toBe(OLD_ACCESS);
   });
 
   it.each([
@@ -250,17 +255,17 @@ describe("refresh skip list (ADR 0016)", () => {
   });
 
   it("a 401 from a route not on the list still refreshes and retries", async () => {
-    useAuthStore.getState().setTokens("old-access", "valid-refresh");
+    useAuthStore.getState().setTokens(OLD_ACCESS, "valid-refresh");
     let refreshCalls = 0;
     server.use(
       http.get("/api/auth/login-history", ({ request }) =>
-        request.headers.get("Authorization") === "Bearer new-access"
+        request.headers.get("Authorization") === `Bearer ${NEW_ACCESS}`
           ? HttpResponse.json({ ok: true })
           : HttpResponse.json({ detail: "expired" }, { status: 401 }),
       ),
       http.post("/api/auth/refresh", () => {
         refreshCalls += 1;
-        return HttpResponse.json({ access_token: "new-access", refresh_token: "new-refresh" });
+        return HttpResponse.json({ access_token: NEW_ACCESS, refresh_token: "new-refresh" });
       }),
     );
     await expect(apiClient.get("/auth/login-history")).resolves.toMatchObject({ data: { ok: true } });

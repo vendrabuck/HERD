@@ -502,13 +502,22 @@ describe("two tabs share one rotating session (issue #1316)", () => {
     // Another tab logged out and bob logged in; this tab saw no event yet.
     signIn(fakeJwt("bob", 1), "RB");
 
-    await expect(a.client.get("/thing")).rejects.toMatchObject({ response: { status: 401 } });
+    const states: boolean[] = [];
+    a.store.subscribe((state) => states.push(state.isAuthenticated));
+    // What a page does that goes on after a failure, and waits in between.
+    void (async () => {
+      for (let step = 0; step < 3; step++) {
+        await a.client.get("/thing").catch(() => undefined);
+        await sleep(5);
+      }
+    })();
+    await vi.waitFor(() => expect(a.store.getState().accessToken).toBe(fakeJwt("bob", 1)));
+    await sleep(60);
+    expect(states).toEqual([false, true]);
     expect(seen).toEqual([`Bearer ${T(1)}`]);
     expect(model.refreshCalls).toEqual([]);
-    expect(a.store.getState().accessToken).toBeNull();
-    // Bob's session in storage is untouched, and the tab adopts it next.
+    // Bob's session in storage is untouched.
     expect(stored()).toEqual({ access: fakeJwt("bob", 1), refresh: "RB" });
-    await vi.waitFor(() => expect(a.store.getState().accessToken).toBe(fakeJwt("bob", 1)));
   });
 
   it("storage that fails a write: the tab keeps its new pair in memory and never adopts the older stored one", async () => {
@@ -552,5 +561,86 @@ describe("two tabs share one rotating session (issue #1316)", () => {
     expect(model.live.has("R2")).toBe(false);
     expect(stored()).toEqual({ access: null, refresh: null });
     expect(a.store.getState().isAuthenticated).toBe(false);
+  });
+
+  describe("a tab acts for its own account only (IAM-UI-2, IAM-UI-4, IAM-UI-12)", () => {
+    const BOB = fakeJwt("bob", 1);
+
+    it("a logout answered after another account's session was stored leaves that session as it is", async () => {
+      installAuthModel();
+      signIn(T(1), "R1");
+      const a = await openTab();
+      let answer!: () => void;
+      const sent: string[] = [];
+      const out = a.logout(async (token) => {
+        sent.push(token);
+        await new Promise<void>((resolve) => (answer = resolve));
+      });
+      await vi.waitFor(() => expect(sent).toEqual(["R1"]));
+      signIn(BOB, "RB");
+      answer();
+      await out;
+      expect(stored()).toEqual({ access: BOB, refresh: "RB" });
+      await vi.waitFor(() => expect(a.store.getState().accessToken).toBe(BOB));
+    });
+
+    it("a logout that finds another account's session stored revokes the token this tab held, and follows storage", async () => {
+      const model = installAuthModel(["R1", "RB"]);
+      signIn(T(1), "R1");
+      const a = await openTab();
+      signIn(BOB, "RB");
+      const send = vi.fn(async () => {});
+      await a.logout(send);
+      expect(send).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(model.logoutCalls).toEqual(["R1"]));
+      expect(stored()).toEqual({ access: BOB, refresh: "RB" });
+      await vi.waitFor(() => expect(a.store.getState().accessToken).toBe(BOB));
+    });
+
+    it("a logout revokes the newest token of its own account", async () => {
+      installAuthModel();
+      signIn(T(1), "R1");
+      const a = await openTab();
+      signIn(T(2), "R2");
+      const sent: string[] = [];
+      await a.logout(async (token) => void sent.push(token));
+      expect(sent).toEqual(["R2"]);
+      expect(stored()).toEqual({ access: null, refresh: null });
+      expect(a.store.getState().isAuthenticated).toBe(false);
+    });
+
+    // Memory is all a tab has when storage cannot be used (IAM-UI-11).
+    describe.each([
+      ["accepted", ["R1"]],
+      ["refused", []],
+    ])("with storage blocked, a refresh %s after the tab's session changed", (_name, live) => {
+      const blockStorage = () => {
+        for (const method of ["getItem", "setItem", "removeItem"] as const) {
+          vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+            throw new DOMException("blocked", "SecurityError");
+          });
+        }
+      };
+
+      it.each([
+        ["another account signed in", BOB, "RB"],
+        ["signed out", null, null],
+      ])("leaves the tab as it is: %s", async (_state, access, refresh) => {
+        const model = installAuthModel(live);
+        model.refreshDelays = [60];
+        blockStorage();
+        const a = await openTab();
+        a.store.getState().setTokens(T(1), "R1");
+        const goesOn = vi.fn();
+        a.client.get("/thing").then(goesOn, goesOn);
+        await vi.waitFor(() => expect(model.refreshCalls).toEqual(["R1"]));
+        if (access && refresh) a.store.getState().setTokens(access, refresh);
+        else a.store.getState().clearAuth();
+        await sleep(150);
+        expect(a.store.getState().accessToken).toBe(access);
+        // Dropped for another account; a session that ended rejects its request.
+        expect(goesOn).toHaveBeenCalledTimes(access ? 0 : 1);
+      });
+    });
   });
 });
