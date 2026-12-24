@@ -277,6 +277,7 @@ The fixed test FAILS with the guarded code changed (a scratchpad-only pytest plu
 - An ordering test inserts newest first with distinct timestamps (SQLite CURRENT_TIMESTAMP ties at one second and an unordered SELECT returns insertion order).
 - A concurrency test holds the first writer open (an asyncio.Event at its UPDATE, a barrier) or it pins scheduling, not the invariant.
 - An absence check awaits an ordering anchor (the frontend's `src/test/flushPending.ts` inside `act`, an execution-observable stamp such as `last_applied_fork_version`, a later reservation's event) and never a fixed sleep read synchronously after the click.
+- A frontend test that asks for the one alert on the page, or for none, answers every read its tree makes whose failure shows an alert, unless that failure is what it tests: a read with no handler fails too, at a time the test does not control (`src/test/components/cableFarEnds.test.tsx` failed on the health and device-groups alerts of the Inventory list's expanded row).
 - A fake must not implement the behavior under test.
 - A Selenium assertion reads the changed element with exact text, never a whole-body substring (every static label satisfies "name", "port", "device a").
 - A Playwright wait that orders a read-back is the action's own response (`pw_click_for_response`), never a toast an earlier action could have raised (#1169).
