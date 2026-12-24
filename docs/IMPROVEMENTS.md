@@ -1,95 +1,86 @@
 # HERD Improvement Directions
 
-This document is a standing, forward-looking assessment of how HERD gets faster, more
-secure, and better structured. It is deliberately separate from
-[PLANNED_FEATURES.md](../PLANNED_FEATURES.md) (new capabilities) and
-[FEATURES.md](../FEATURES.md) (what ships today): this file is about the quality of what
-already exists, the non-functional work, and the refactors worth doing before the
-codebase grows further.
+This document lists how HERD gets faster, more reliable, and easier to change. It is
+deliberately separate from [PLANNED_FEATURES.md](../PLANNED_FEATURES.md) (new
+capabilities) and [FEATURES.md](../FEATURES.md) (what ships today): this file is about the
+quality of what already exists, the non-functional work, and the refactors worth doing
+before the codebase grows further. Nothing here is a new feature.
 
-It doubles as the scoping document for a larger refactor. Nothing here is a new feature;
-it is all about making the current thirteen services faster, safer, and easier to change.
-Each item is grounded in a specific file and, where one exists, a tracking issue. Items
-are ordered within each section by impact.
+Each item names a file, an open issue that holds the full description, or both. Bugs are
+not listed here; they are in the issue queue under the `bug` label. Items are ordered within each section by impact.
 
 Last substantive review: 2026-07-02 (four read-only audit passes: security, integration
-correctness, performance, source-vs-symptom).
-
-## Security
-
-The four issues previously tracked here (config session-secret forgeability #246,
-cleartext `field_data` password read #247, api-token role clamp #248, and the
-non-constant-time internal-token comparison #311) have all closed and are pruned per this
-doc's own rule. Remaining security-adjacent work is tracked in the issue queue rather than
-here (at the time of this refresh: the assistant message-retention decision in
-[#338](https://github.com/vendrabuck/HERD/issues/338)).
-
-Outbound webhook targets, once noted here for a hardening pass, now follow a destination
-rule: a target must resolve to public addresses only, checked at registration and before
-every delivery, and the operator admits internal receivers through
-`WEBHOOK_ALLOWED_HOSTS` (see [EXTERNAL_API.md](EXTERNAL_API.md#destination-rule)).
+correctness, performance, source-vs-symptom). Each item was checked against the code and
+the issue queue on 2026-12-23.
 
 ## Performance and scalability
 
-The backend hot paths are in good shape: conflict detection is an indexed join, the list
-endpoints paginate and eager-load, the calendar endpoint bounds its window span (issue
-#315), the reporting rollup batches its lookups, the
-outbox relay claims with `FOR UPDATE SKIP LOCKED`, and per-event connection pooling
-(issue #137, landed) removed the provisioning fan-out. The remaining quantifiable costs are
-all in the frontend data layer fanning out per item because the backend exposes no batch
-endpoints.
+- **Canvases read and thrown away by list routes
+  ([#2198](https://github.com/vendrabuck/HERD/issues/2198)).** The topology, version, and
+  topology template lists select whole rows, `canvas_data` included, and leave the canvas
+  out of the answer (`services/cabling/app/routes/topologies.py`, `list_topologies`), so a
+  page costs what its canvases weigh and not what it returns.
+- **The utilization report's activity pass
+  ([#2015](https://github.com/vendrabuck/HERD/issues/2015)).** It does a second round of
+  work per reservation (`services/reservations/app/services/reporting_service.py`,
+  `_add_activity`). The report's window is capped by `UTILIZATION_MAX_SPAN_DAYS` (366 by
+  default).
+- **One round trip per device lock
+  ([#1966](https://github.com/vendrabuck/HERD/issues/1966)).** The booking gate takes its
+  device locks one statement at a time
+  (`services/reservations/app/services/reservation_service.py`, `_acquire_device_locks`).
+- **Requests per keystroke in device searches
+  ([#1994](https://github.com/vendrabuck/HERD/issues/1994),
+  [#1995](https://github.com/vendrabuck/HERD/issues/1995)).** Edit devices and the device
+  typeaheads search on every keystroke, where the list pages wait 300 ms, and Edit devices
+  can send a burst of availability checks
+  (`frontend/src/components/reservations/EditDevicesModal.tsx`).
 
-- **Per-pair pathfind fan-out ([#249](https://github.com/vendrabuck/HERD/issues/249), landed).**
-  The reservation Routes tab used to issue one `POST /cabling/pathfind` per device pair
-  (n(n-1)/2 requests for n reserved devices, 435 at n=30), and the topology editor one
-  per edge on every canvas load, with each server call rebuilding the entire fabric
-  component (`services/cabling/app/services/pathfind_service.py` `build_adjacency_graph`).
-  `POST /cabling/pathfind/batch` now builds the graph once and answers all pairs
-  (capped at 2000 per request) in memory, and `usePathfindPairs` sends one request, so
-  both UI paths collapsed O(pairs) graph builds to one.
-- **Per-device hydration fan-out ([#250](https://github.com/vendrabuck/HERD/issues/250), landed).**
-  The topology editor used to fetch each canvas device with an individual
-  `GET /inventory/devices/{id}` on every open. `POST /inventory/devices/batch` (one
-  `id.in_(...)` query, capped at 500 ids, with the same visibility filtering and
-  password redaction as the existing device reads) now replaces n round trips with
-  one; the editor's hydration calls it.
+## Reliability and operations
 
-Deferred-but-known: the reporting rollup loads an unbounded in-window result set into
-memory and is fine at current volumes but should gain a guard before long-window
-heavy-usage reports become common
-(`services/reservations/app/services/reporting_service.py:65-73`).
-
-## Reliability and correctness
-
-The one issue previously tracked here (AI provider misconfiguration returning 500 instead
-of 503, [#245](https://github.com/vendrabuck/HERD/issues/245)) has closed and is pruned
-per this doc's own rule.
+- **Request ids, metrics, and readiness
+  ([#1343](https://github.com/vendrabuck/HERD/issues/1343)).** No request id crosses the
+  services, no service exposes metrics, and `/health` proves only that a service answers.
+- **No bound on a lock wait or a statement
+  ([#1967](https://github.com/vendrabuck/HERD/issues/1967)).** The shared engine
+  (`services/common/herd_common/database.py`) sets no lock or statement timeout, so a
+  booking can wait on another writer without end.
+- **Numeric settings with no upper bound
+  ([#1763](https://github.com/vendrabuck/HERD/issues/1763)).** Most durations accept any
+  size, so a value in the wrong unit loads without a word.
 
 ## Structural and refactor directions
 
 These are not bugs; they are shape improvements that reduce the cost of the next change.
-They are the core of the "larger refactor another time" scope.
 
-- **Extract the per-switch driver-execution loop.** The three layered reconcile appliers
-  (`_apply_wiring_pairs` for L1, `_apply_l2_memberships`, `_apply_l3_adjacency`) in
-  `services/execution/app/services/nats_consumer.py` share a near-identical per-switch
-  skeleton: load the driver, one login, a guarded per-item action loop with ExecutionRun
-  bookkeeping and result-gated ledger writes, one logout. (ADR 0009 phase 7 deleted the
-  previous three `_execute_*_switch_operations` copies of this pattern; the reconcile
-  appliers inherited its shape.) A shared helper that takes a per-connection-type "plan"
-  (the ordered list of guarded actions plus their kwargs and identity) would collapse the
-  copies into one skeleton plus three small planners, and would make a future Layer 4 or
-  vendor-specific contract a planner rather than a fourth copy.
-- **Frontend batch-fetch hooks.** The two perf items above are symptoms of the same
-  structural gap: `frontend/src/api/` has per-item fetch hooks but no batch primitives.
-  Adding `useDevicesByIds` and `usePathfindBatch` (backed by the new endpoints) and making
-  them the default in the editor and Routes tab removes the fan-out at the source rather
-  than capping concurrency downstream.
-- **Consolidate the config-schema resolution path.** Driver-published schema vs registry
-  fallback is resolved in inventory (`_validate_config_for_device`), consumed in execution
-  (config extraction), and read again by the AI assistant. The resolution rule is
-  documented but lives in three places; a single `herd_common` resolver would keep them
-  from diverging.
+- **Split execution's consumer
+  ([#1341](https://github.com/vendrabuck/HERD/issues/1341)).**
+  `services/execution/app/services/nats_consumer.py` is over 7,400 lines. The reads of
+  other services have moved to `services/execution/app/services/wiring/upstream.py`; the
+  Layer 1, 2, and 3 wiring, the dynamic instances, and the event dispatch are still in the
+  one file.
+- **Extract the per-switch driver-execution loop.** The three layered reconcile appliers in
+  that file (`_apply_wiring_pairs` for L1, `_apply_l2_memberships`, `_apply_l3_adjacency`)
+  share a near-identical per-switch skeleton: load the driver, one login, a guarded
+  per-item action loop with ExecutionRun bookkeeping and result-gated ledger writes, one
+  logout. A shared helper that takes a per-connection-type plan would leave one skeleton
+  and three small planners.
+- **One pooled internal HTTP client everywhere
+  ([#1346](https://github.com/vendrabuck/HERD/issues/1346)).** acl, notifications,
+  integration, and secrets share the pooled client of
+  `services/common/herd_common/internal_client.py`; the other services still open a client
+  per call.
+- **One consumer runtime ([#1350](https://github.com/vendrabuck/HERD/issues/1350)).** The
+  shared pieces are in `services/common/herd_common/jetstream.py`
+  (`run_durable_consumer`); execution still runs a loop of its own.
+- **Consolidate the config-schema resolution path.** Driver-published schema or registry
+  fallback is resolved in inventory (`services/inventory/app/routers/device_configs.py`,
+  `_validate_config_for_device`), in execution before a
+  `configure` call, and by the AI assistant's schema tool. A single `herd_common` resolver
+  would keep the three from diverging.
+- **Standard static gates ([#1304](https://github.com/vendrabuck/HERD/issues/1304)).** ruff
+  runs three rule sets (`E`, `F`, `I`), no Python type checker runs, and nothing enforces a
+  coverage floor.
 
 ## How to use this document
 
