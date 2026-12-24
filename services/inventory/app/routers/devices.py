@@ -150,7 +150,9 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
     # (INV-COL-7), so only a row stored before the bound can be deeper, and past 255
     # levels no response could serialize it: every read answering the row would be a
     # 500. Each answer that withholds keys logs one warning naming the device by id,
-    # never a key or the content; the stored value is not changed.
+    # never a key or the content; the stored value is not changed. A non-admin read
+    # answers no value at all, with the same flag, when the template does not name its
+    # fields (INV-RED-6).
     field_data, withheld = answer_stored_object(
         device.field_data,
         logger=logger,
@@ -158,7 +160,8 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         extra={"action": "device_field_data_withheld", "device_id": str(device.id)},
     )
     if redact_passwords:
-        field_data = redact_row_field_data(device.template, field_data)
+        field_data, unnamed = redact_row_field_data(device.template, field_data)
+        withheld = withheld or unnamed
     return DeviceResponse(
         id=device.id,
         name=device.name,

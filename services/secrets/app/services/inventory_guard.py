@@ -39,6 +39,12 @@ import uuid
 import httpx
 from fastapi import HTTPException
 from herd_common.internal_client import InternalTokenAuth, call_service
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -55,10 +61,10 @@ async def find_hypervisors_referencing_secret(secret_id: uuid.UUID) -> list[dict
 
     Calls inventory's by-secret internal endpoint with X-Internal-Token.
     Raises HTTPException(503) on a transport error, a non-200 response, or a
-    200 whose body is not a JSON list of objects, instead of failing open;
-    see the module docstring for why. With INTERNAL_API_TOKEN unset it raises
-    the non-200 answer's 503 without calling inventory, whose internal route
-    refuses an empty token.
+    200 whose body is not a JSON list of objects each with a UUID `id` and a
+    string `name`, instead of failing open; see the module docstring for why.
+    With INTERNAL_API_TOKEN unset it raises the non-200 answer's 503 without
+    calling inventory, whose internal route refuses an empty token.
     """
     if not settings.internal_api_token:
         # Every internal route refuses an empty token (403), which this guard
@@ -90,21 +96,30 @@ async def find_hypervisors_referencing_secret(secret_id: uuid.UUID) -> list[dict
         )
         raise HTTPException(status_code=503, detail=UPSTREAM_ERROR_DETAIL)
 
-    # Issue #1084: a 200 whose body is not a JSON list of objects is as
+    # Issues #1084 and #2256: a 200 whose body is not the documented list is as
     # unverifiable as a 5xx (the rule inventory follows for reservations'
-    # answers, issue #1019), so it fails closed with the same 503 instead of
-    # raising an unhandled JSONDecodeError or AttributeError (500) later.
+    # answers, issue #1019), so it fails closed with the same 503.
     try:
-        body = resp.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, list) or not all(isinstance(item, dict) for item in body):
+        body = read_json_body(resp, expect=list)
+        if not all(_is_reference(item) for item in body):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
         logger.error(
-            "inventory service answered 200 with an unreadable body while checking "
-            "secret references",
+            "inventory service answered 200 with an unusable body while checking "
+            "secret references (%s)",
+            exc.reason,
         )
-        raise HTTPException(status_code=503, detail=UPSTREAM_ERROR_DETAIL)
+        raise HTTPException(status_code=503, detail=UPSTREAM_ERROR_DETAIL) from None
     return body
+
+
+def _is_reference(item: object) -> bool:
+    """Whether `item` is an object with the two fields the 409 names a hypervisor by."""
+    return (
+        isinstance(item, dict)
+        and is_uuid_text(item.get("id"))
+        and isinstance(item.get("name"), str)
+    )
 
 
 def secret_in_use_http(referencing: list[dict]) -> HTTPException:

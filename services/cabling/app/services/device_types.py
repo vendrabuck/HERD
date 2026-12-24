@@ -17,7 +17,12 @@ from dataclasses import dataclass
 import httpx
 from herd_common.connection_types import connection_type_is_dut
 from herd_common.internal_client import InternalTokenAuth, call_service
-from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -70,15 +75,12 @@ async def _read_batch(
     answer: dict[uuid.UUID, dict[str, str | None]] = {}
     try:
         for item in read_json_body(resp, expect=list):
-            if not isinstance(item, dict) or "id" not in item:
+            if not isinstance(item, dict) or not is_uuid_text(item.get("id")):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             values = {field: item[field] for field in fields if field in item}
             if any(v is not None and not isinstance(v, str) for v in values.values()):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
-            try:
-                answer[uuid.UUID(str(item["id"]))] = values
-            except ValueError:
-                raise UpstreamBodyUnusable(WRONG_FIELD) from None
+            answer[uuid.UUID(item["id"])] = values
     except UpstreamBodyUnusable as exc:
         raise DeviceTypesUnavailable(exc.reason) from None
     return answer
