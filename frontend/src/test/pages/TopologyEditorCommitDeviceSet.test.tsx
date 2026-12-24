@@ -484,7 +484,10 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     takeOff("n");
     lab.booked.n = JOINED_LATER;
     draw("m");
+    // The first of these tells the page that n is booked; its save is refused.
+    lab.refuseSave.push(refusal(409, "Reservation is not ACTIVE"));
     expect(await commit(lab)).toEqual([["a", "b", "x", "n", "m"], "save"]);
+    expect(await commit(lab)).toEqual(["save"]);
   });
 
   it("when the stored draft holds no canvas, which nobody emptied", async () => {
