@@ -17,6 +17,21 @@ describe("configStore", () => {
     expect(sessionStorage.getItem("config_token")).toBe("abc");
   });
 
+  it("holds the sign-in's answer with its token, and never past it", () => {
+    const store = useConfigStore.getState();
+    store.setConfigToken("abc", false);
+    expect(useConfigStore.getState().passwordChanged).toBe(false);
+    store.setConfigToken("def", true);
+    expect(useConfigStore.getState().passwordChanged).toBe(true);
+    store.requirePasswordChange();
+    expect(useConfigStore.getState().passwordChanged).toBe(false);
+    store.setConfigToken("ghi");
+    expect(useConfigStore.getState().passwordChanged).toBeNull();
+    store.setConfigToken("jkl", true);
+    store.clearConfigToken();
+    expect(useConfigStore.getState().passwordChanged).toBeNull();
+  });
+
   it("clearConfigToken nulls the state and removes the sessionStorage entry", () => {
     useConfigStore.getState().setConfigToken("abc");
     useConfigStore.getState().clearConfigToken();
