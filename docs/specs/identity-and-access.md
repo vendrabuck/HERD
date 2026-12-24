@@ -152,7 +152,8 @@ except in the window IAM-SERIAL-5 names after a lost lock connection.
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_provenance_gate`, `test_sweep_guarded_update_yields_to_concurrent_admin_write`)
 - **IAM-ACCT-5.** An inactive account cannot log in (local or LDAP), refresh, exchange
   an API token for itself, or pass any JWT-guarded auth route (401), and auth's internal
-  group lookup answers 404 for it. Other services keep accepting an access token it
+  group lookup answers 404 for it (IAM-INTERNAL-5), which the no-user check reads as no
+  (IAM-HELPER-4). Other services keep accepting an access token it
   already holds until that token expires (IAM-CLAIM-2). \
   Enforced in: `services/auth/app/dependencies/auth.py` (`get_current_user`); `services/auth/app/services/auth_service.py` (`_authenticate_local`, `_authenticate_ldap`, `rotate_refresh_token`); `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/routers/internal.py` (`get_user_groups_internal`) \
   Pinned by: `services/auth/tests/test_auth.py` (`test_inactive_user_blocked_from_me_and_refresh`); `services/auth/tests/test_auth_service_unit.py` (`test_authenticate_user_rejects_deactivated_local_user`); `services/auth/tests/test_auth_ldap.py` (`test_ldap_login_inactive_user_returns_401`); `services/auth/tests/test_api_tokens.py` (`test_exchange_inactive_principal_returns_none`); `services/auth/tests/test_internal.py` (`test_internal_user_groups_404_for_inactive_user`)
@@ -438,7 +439,7 @@ None. Neither service publishes or consumes a NATS event.
 |---|---|---|---|---|---|
 | GET | `/internal/admins` (auth) | `X-Internal-Token` | notifications (health fan-out); reservations (whether a reservation's owner is an admin, `reservations.md`) | list of user ids | IAM-INTERNAL-2, IAM-INTERNAL-3 |
 | GET | `/internal/users/{user_id}/contact` (auth) | `X-Internal-Token` | notifications (outbound channels) | `{user_id, email, username}`; `email` is the contact email when set, else the login email | IAM-INTERNAL-2, IAM-INTERNAL-4 |
-| GET | `/internal/users/{user_id}/groups` (auth) | `X-Internal-Token` | acl (`POST /internal/check`) | list of groups, same shape as `GET /groups/user/{user_id}` | IAM-INTERNAL-2, IAM-INTERNAL-5 |
+| GET | `/internal/users/{user_id}/groups` (auth) | `X-Internal-Token` | acl (`POST /internal/check`); inventory (whether a scheduled job's creator has an active account, through `herd_common`) | list of groups, same shape as `GET /groups/user/{user_id}` | IAM-INTERNAL-2, IAM-INTERNAL-5, IAM-HELPER-4 |
 | POST | `/internal/check` (acl) | `X-Internal-Token` | inventory (scheduled apply re-check, through `herd_common`) | `{allowed, grants}` | IAM-INTERNAL-2, IAM-ACL-12 |
 
 Two user-facing auth routes are also called service to service with a forwarded user
@@ -2116,12 +2117,15 @@ check.
   a non-200 answer, or an unreadable body. \
   Enforced in: `services/common/herd_common/acl.py` (`_owns_active_reservation`) \
   Pinned by: `services/common/tests/test_acl.py` (`test_no_internal_token_skips_reservation_lookup`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`)
-- **IAM-HELPER-4.** The no-user variant asks acl `POST /internal/check`, then the
-  reservation leg, both with the internal token, for a background job that can ask
-  again. A yes from either is true, a no from both is false, and anything else raises
-  `AuthorityNotKnown`, so a failure is neither a yes nor a no (issue #2254; CFG-AUTH-7). \
-  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`)
+- **IAM-HELPER-4.** The no-user variant, for a background job that can ask again, first
+  asks auth whether the account is active, by the internal groups route
+  (IAM-INTERNAL-5): a 404 is false, and without a usable answer it raises
+  `AuthorityNotKnown`; in both cases nobody else is asked. For an active account it asks acl
+  `POST /internal/check`, then the reservation leg. A yes from either is true, a no from
+  both is false, and anything else raises `AuthorityNotKnown`, so a failure is neither a
+  yes nor a no (issue #2254; CFG-AUTH-7). Every call carries the internal token. \
+  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_account_is_active`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
+  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_is_yes_only_for_an_active_account`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`)
 
 **Out of scope.** Each other service's internal routes and their callers are in that
 service's area. What reservations answers at `GET /internal/active` is
@@ -3242,6 +3246,7 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for a check | 503, never a yes, an unusable 200 included; a 401 from auth is no groups (IAM-ACL-9) |
 | Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for the internal check | 503, never a yes, an unusable 200 included; a 404 from auth is no groups (IAM-ACL-12) |
 | Out (`herd_common`) | acl | `POST /check` (caller's JWT, 5 s) | explicit grant | Fail closed: false (IAM-HELPER-1) |
+| Out (`herd_common`) | auth | `GET /internal/users/{user_id}/groups` (internal token, 5 s) | whether an absent user's account is active | Not known: raised to the caller (IAM-HELPER-4) |
 | Out (`herd_common`) | acl | `POST /internal/check` (internal token, 5 s) | explicit grant without a user token | Not known: raised to the caller unless reservations says yes (IAM-HELPER-4) |
 | Out (`herd_common`) | reservations | `GET /internal/active` (internal token, 5 s) | reservation-owner pass | Fail closed: false (IAM-HELPER-3); in the no-user variant not known (IAM-HELPER-4) |
 
