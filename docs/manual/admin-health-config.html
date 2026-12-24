@@ -92,7 +92,7 @@
       <li><b>The health badge.</b> One of four states (below); a device that has never been polled shows Unknown. Hover it for the time of the last poll.</li>
       <li><b>The cadence.</b> "polled every 60s" shows only when the device or its template has an interval.</li>
     </ol>
-    <p>Every device shows a badge, and one whose polling stopped after a poll keeps its last result. The hover text reads "Last polled: ..." in your local time, or "Never polled". If HERD cannot read a device's health, the panel says "Could not load this device's health." with the reason and a <b>Retry</b> button in place of the badge; that says nothing about the device itself.</p>
+    <p>Every device shows a badge, or an error if HERD cannot read it, and one whose polling stopped after a poll keeps its last result. The hover text reads "Last polled: ..." in your local time, or "Never polled".</p>
 
     <div class="hd-card" style="margin:18px 0;">
       <table class="hd-table">
