@@ -468,10 +468,12 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     takeOff("b");
     await commit(lab);
     lab.booked.b = JOINED_LATER;
-    expect(await commit(lab)).toEqual(["save"]);
     draw("n");
+    // This one tells the page that b is booked again, and its save is refused. Nobody
+    // took this b off, so the next one leaves it.
+    lab.refuseSave.push(refusal(409, "Reservation is not ACTIVE"));
     expect(await commit(lab)).toEqual([["a", "x", "b", "n"], "save"]);
-    // The page knows of b now, which it once drew: still nobody took this b off.
+    expect(await commit(lab)).toEqual(["save"]);
     expect(await commit(lab)).toEqual(["save"]);
   });
 
