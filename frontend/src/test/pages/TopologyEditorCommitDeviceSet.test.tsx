@@ -374,6 +374,13 @@ describe("a device the person took off the canvas leaves the reservation (issue 
     expect(await commit(lab)).toEqual(["save", ["a", "b"]]);
   });
 
+  it("when only the stored draft drew it", async () => {
+    const lab = startLab({ ...start, draft: canvasOf("a", "b", "x") });
+    await openEditor();
+    takeOff("x");
+    expect(await commit(lab)).toEqual(["save", ["a", "b"]]);
+  });
+
   it("when an earlier Commit put it on the canvas", async () => {
     const lab = startLab(start);
     await openEditor();
@@ -427,6 +434,14 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     expect(await commit(lab)).toEqual(["save"]);
   });
 
+  it("drawn by an older version and not by the last one", async () => {
+    const lab = startLab({ ...start, saved: canvasOf("a", "b", "x") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
+    lab.draft = canvasOf("a", "b");
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
   it("added elsewhere while the editor is open, through a Commit", async () => {
     const lab = startLab(start);
     await openEditor();
@@ -456,6 +471,8 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     expect(await commit(lab)).toEqual(["save"]);
     draw("n");
     expect(await commit(lab)).toEqual([["a", "x", "b", "n"], "save"]);
+    // The page knows of b now, which it once drew: still nobody took this b off.
+    expect(await commit(lab)).toEqual(["save"]);
   });
 
   it("refused by a Commit, taken off the canvas, then added elsewhere", async () => {
