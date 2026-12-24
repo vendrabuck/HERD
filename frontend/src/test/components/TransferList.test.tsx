@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
-import { TransferList } from "@/components/ui/TransferList";
+import { render, screen, fireEvent, within } from "@testing-library/react";
+import { TransferList, type TransferItem } from "@/components/ui/TransferList";
 
 const available = [
   { id: "1", label: "Alice", sublabel: "alice@test.com" },
@@ -138,5 +138,198 @@ describe("TransferList", () => {
     );
 
     expect(screen.getByText("Loading...")).toBeDefined();
+  });
+});
+
+// Issue #2269: a move takes only the items listed and ticked when the button is
+// pressed, and the button says how many that is. Each case runs in both panes.
+describe.each([
+  { pane: "available", index: 0, to: "assigned" },
+  { pane: "assigned", index: 1, to: "available" },
+])("a move from the $pane pane takes only what is listed and ticked (issue #2269)", ({ index, to }) => {
+  const people: TransferItem[] = [
+    { id: "a", label: "admin", sublabel: "root@test.com" },
+    { id: "u1", label: "user1", sublabel: "one@test.com" },
+    { id: "u2", label: "user2", sublabel: "two@test.com" },
+  ];
+  // The other pane always lists one item of its own, so a mix-up of the two shows.
+  const other: TransferItem[] = [{ id: "z", label: "zoe", sublabel: "zoe@test.com" }];
+
+  function mount(items: TransferItem[] = people) {
+    const onAssign = vi.fn();
+    const onUnassign = vi.fn();
+    const ui = (now: TransferItem[], isLoading = false) => (
+      <TransferList
+        availableItems={index === 0 ? now : other}
+        assignedItems={index === 0 ? other : now}
+        onAssign={onAssign}
+        onUnassign={onUnassign}
+        isLoading={isLoading}
+      />
+    );
+    const view = render(ui(items));
+    return {
+      moved: index === 0 ? onAssign : onUnassign,
+      otherMoved: index === 0 ? onUnassign : onAssign,
+      setItems: (now: TransferItem[], isLoading?: boolean) => view.rerender(ui(now, isLoading)),
+    };
+  }
+
+  const search = (text: string, at = index) =>
+    fireEvent.change(screen.getAllByPlaceholderText("Search...")[at], { target: { value: text } });
+  const box = (label: string) =>
+    within(screen.getByText(label).closest("label") as HTMLElement).getByRole("checkbox");
+  const tick = (label: string) => fireEvent.click(box(label));
+  const moveButton = () => screen.getAllByRole("button")[index];
+
+  /** The button says the count in its text and its tooltip, and is live only for one or more. */
+  function expectWillMove(count: number) {
+    expect(moveButton()).toHaveAttribute("title", `Move ${count} to ${to}`);
+    if (count === 0) {
+      expect(moveButton().textContent).not.toMatch(/[0-9]/);
+      expect(moveButton()).toBeDisabled();
+    } else {
+      expect(moveButton()).toHaveTextContent(`Move ${count}`);
+      expect(moveButton()).toBeEnabled();
+    }
+  }
+
+  it("with two ticked and a search for one of them, only that one moves", () => {
+    const { moved, otherMoved } = mount();
+    tick("admin");
+    tick("user2");
+    expectWillMove(2);
+    search("user2");
+    expect(box("user2")).toBeChecked();
+    expectWillMove(1);
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u2"]]]);
+    expect(otherMoved).not.toHaveBeenCalled();
+    expectWillMove(0);
+  });
+
+  it("with a search that hides every ticked item, nothing can be moved", () => {
+    const { moved } = mount();
+    tick("admin");
+    search("user2");
+    expect(box("user2")).not.toBeChecked();
+    expectWillMove(0);
+    fireEvent.click(moveButton());
+    expect(moved).not.toHaveBeenCalled();
+  });
+
+  it("a tick the search hid does not come back when the search is cleared, and one it kept stays", () => {
+    const { moved } = mount();
+    tick("admin");
+    tick("user2");
+    search("user2");
+    search("");
+    expect(box("admin")).not.toBeChecked();
+    expect(box("user1")).not.toBeChecked();
+    expect(box("user2")).toBeChecked();
+    expectWillMove(1);
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u2"]]]);
+  });
+
+  it("the pane says how many ticks were dropped, until the next tick or move there", () => {
+    const { setItems } = mount();
+    const said = () => screen.getAllByRole("status").map((s) => s.textContent);
+    const inPane = (text: string) => (index === 0 ? [text, ""] : ["", text]);
+    tick("admin");
+    tick("user1");
+    tick("user2");
+    expect(said()).toEqual(["", ""]);
+    search("user");
+    expect(said()).toEqual(inPane("1 ticked item left the list, so it was unticked."));
+    search("user2");
+    search("");
+    expect(said()).toEqual(inPane("2 ticked items left the list, so they were unticked."));
+    tick("user1");
+    expect(said()).toEqual(["", ""]);
+    setItems(people.filter((p) => p.id !== "u1"));
+    expect(said()).toEqual(inPane("1 ticked item left the list, so it was unticked."));
+    fireEvent.click(moveButton());
+    expect(said()).toEqual(["", ""]);
+    // What a move took leaves the pane without a word: it was not unticked by the page.
+    setItems(people.filter((p) => p.id !== "u2"));
+    expect(said()).toEqual(["", ""]);
+  });
+
+  it("items ticked under a search move with that search still typed", () => {
+    const { moved } = mount();
+    search("user");
+    tick("user2");
+    tick("user1");
+    expectWillMove(2);
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u1", "u2"]]]);
+  });
+
+  it("a search that matches by the second line keeps the tick", () => {
+    mount();
+    tick("admin");
+    search("ROOT@");
+    expect(box("admin")).toBeChecked();
+    expectWillMove(1);
+  });
+
+  it("a search in the other pane leaves the ticks alone", () => {
+    mount();
+    tick("admin");
+    search("nobody", 1 - index);
+    expect(box("admin")).toBeChecked();
+    expectWillMove(1);
+  });
+
+  it("with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays", () => {
+    const { moved, otherMoved } = mount();
+    search("user");
+    tick("user1");
+    tick("zoe");
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u1"]]]);
+    expect(otherMoved).not.toHaveBeenCalled();
+    expectWillMove(0);
+    expect(screen.getAllByPlaceholderText("Search...")[index]).toHaveValue("user");
+    expect(box("zoe")).toBeChecked();
+    fireEvent.click(screen.getAllByRole("button")[1 - index]);
+    expect(otherMoved.mock.calls).toEqual([[["z"]]]);
+    expect(moved).toHaveBeenCalledTimes(1);
+  });
+
+  it("a ticked item that a new read takes from the list is not moved, and comes back not ticked", () => {
+    const { moved, setItems } = mount();
+    tick("admin");
+    tick("user2");
+    setItems(people.filter((p) => p.id !== "a"));
+    expectWillMove(1);
+    setItems(people);
+    expect(box("admin")).not.toBeChecked();
+    expect(box("user2")).toBeChecked();
+    fireEvent.click(moveButton());
+    expect(moved.mock.calls).toEqual([[["u2"]]]);
+  });
+
+  it("a ticked item that a new read renames out of the search is not moved", () => {
+    const { moved, setItems } = mount();
+    tick("user2");
+    search("user");
+    setItems(people.map((p) => (p.id === "u2" ? { ...p, label: "renamed" } : p)));
+    expectWillMove(0);
+    fireEvent.click(moveButton());
+    expect(moved).not.toHaveBeenCalled();
+  });
+
+  it("a new read of the same items, or Loading in between, keeps the ticks and the search", () => {
+    const { setItems } = mount();
+    tick("user2");
+    search("user");
+    setItems(people.map((p) => ({ ...p })), true);
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    setItems(people.map((p) => ({ ...p })));
+    expect(box("user2")).toBeChecked();
+    expect(screen.getAllByPlaceholderText("Search...")[index]).toHaveValue("user");
+    expectWillMove(1);
   });
 });
