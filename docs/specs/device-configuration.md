@@ -1909,8 +1909,13 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
 - **CFG-EXEC-25.** The result of a driver call that returned is stored by the ONE writer
   `store_run_result`, on a connection taken after the call, so a connection lost during the
   call changes nothing (issue #2386). A write that fails is made again, on a connection
-  taken from the pool again, at once and then after 0.5, 1, 2, 4, and 8 seconds, no try
-  beginning more than 60 seconds after the first. The write moves only a run that is
+  taken from the pool again: at once, then after 0.5, 1, 2, and 4 seconds, then after every
+  8 seconds. The trying ends 60 seconds after it began, however each try fails: no try
+  begins later, and tries that fail at once, as they do while the database restarts, go on
+  to the 56th second. A try that hangs is cut after 20 seconds, the last one at the 60th,
+  and dropping its silent connection takes about 2 seconds more. The caller waits meanwhile,
+  a request, a poll, or a wiring pass; a consumed message is kept from a second delivery by
+  its heartbeat. The write moves only a run that is
   `PENDING` or `RUNNING`: a run another writer finished meanwhile keeps what is stored,
   logged at WARNING (`run_already_finished`), and an on-demand call answers that stored run.
   When every try failed, or the row is gone, the result is logged at ERROR
@@ -1924,8 +1929,8 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   its call; its command transcript is not tried again (CFG-EXEC-12); and a wiring row or an
   instance row is written once, after the run, so a database still gone then fails the event,
   which is delivered again and drives its idempotent action again. \
-  Enforced in: `services/execution/app/services/execution_service.py` (`store_run_result`, `update_execution_run`, `RESULT_WRITE_DELAYS_SECONDS`, `RESULT_WRITE_WINDOW_SECONDS`, `_drive_run`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`, `_apply_one_port_action`, `_apply_one_vlan_action`, `_drive_l3_route`, `_run_vlan_definition_op`) \
-  Pinned by: `services/execution/tests/test_run_result_write.py` (`test_a_run_that_ended_keeps_its_outcome`, `test_a_status_write_changes_no_other_run`, `test_a_result_write_that_fails_is_made_again`, `test_the_tries_wait_as_long_as_the_database_may_take_to_come_back`, `test_no_try_begins_after_the_window`, `test_a_result_that_cannot_be_stored_is_answered_and_the_row_stays_unfinished`, `test_a_result_whose_row_is_gone_is_answered_at_once`, `test_a_write_that_landed_and_lost_its_answer_is_not_made_twice`, `test_a_session_that_cannot_be_rolled_back_drops_its_connection`, `test_a_cancelled_result_write_stays_cancelled`, `test_a_database_lost_for_good_during_the_call_never_changes_what_the_driver_did`, `test_a_transcript_that_cannot_be_stored_costs_the_result_nothing`); `services/execution/tests/test_driver_call_connection_live_pg.py` (`test_a_connection_lost_during_the_call_changes_nothing`, `test_a_run_another_writer_finished_during_the_call_keeps_its_outcome`, `test_a_run_removed_during_the_call_is_answered_with_what_the_driver_did`)
+  Enforced in: `services/execution/app/services/execution_service.py` (`store_run_result`, `update_execution_run`, `RESULT_WRITE_DELAYS_SECONDS`, `RESULT_WRITE_TRY_SECONDS`, `RESULT_WRITE_WINDOW_SECONDS`, `_drive_run`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`, `_apply_one_port_action`, `_apply_one_vlan_action`, `_drive_l3_route`, `_run_vlan_definition_op`) \
+  Pinned by: `services/execution/tests/test_run_result_write.py` (`test_a_run_that_ended_keeps_its_outcome`, `test_a_status_write_changes_no_other_run`, `test_a_result_write_that_fails_is_made_again`, `test_a_result_is_tried_for_the_whole_window_and_no_longer`, `test_a_message_stays_claimed_while_its_result_is_tried_for`, `test_a_result_that_cannot_be_stored_is_answered_and_the_row_stays_unfinished`, `test_a_result_whose_row_is_gone_is_answered_at_once`, `test_a_write_that_landed_and_lost_its_answer_is_not_made_twice`, `test_a_session_that_cannot_be_rolled_back_drops_its_connection`, `test_a_cancelled_result_write_stays_cancelled`, `test_a_database_lost_for_good_during_the_call_never_changes_what_the_driver_did`, `test_a_transcript_that_cannot_be_stored_costs_the_result_nothing`); `services/execution/tests/test_driver_call_connection_live_pg.py` (`test_a_connection_lost_during_the_call_changes_nothing`, `test_a_result_write_that_hangs_is_made_again`, `test_a_run_another_writer_finished_during_the_call_keeps_its_outcome`, `test_a_run_removed_during_the_call_is_answered_with_what_the_driver_did`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`),

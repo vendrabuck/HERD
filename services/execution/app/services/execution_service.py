@@ -1,11 +1,11 @@
 import asyncio
 import json
 import logging
-import time
 import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import partial
+from itertools import chain, repeat
 
 import httpx
 from fastapi import HTTPException
@@ -213,10 +213,13 @@ async def action_already_succeeded(
 # them, so a run that ended keeps its outcome.
 UNFINISHED_RUN_STATUSES = ("PENDING", "RUNNING")
 
-# The waits between the tries of a finished driver call's result write: 15.5 seconds in
-# all, which outlasts a restart of the database. No try begins once the window is over: one
-# try can itself wait out a pool or a connect timeout.
+# How long a finished driver call's result is tried for. The window alone ends the trying:
+# the waits between tries are these, the last one repeated, so tries that fail at once, as
+# they do while the database restarts, use the window too. A try that hangs, on a connection
+# that went silent, is cut so that another connection gets its turn, and the last one is cut
+# where the window ends.
 RESULT_WRITE_DELAYS_SECONDS = (0, 0.5, 1, 2, 4, 8)
+RESULT_WRITE_TRY_SECONDS = 20
 RESULT_WRITE_WINDOW_SECONDS = 60
 
 
@@ -290,24 +293,25 @@ async def store_run_result(
 ) -> ExecutionRun:
     """Store what a driver call that has ended left behind: THE writer of a run's result.
 
-    `update_execution_run`, tried again after each of `RESULT_WRITE_DELAYS_SECONDS` when
-    it fails, within `RESULT_WRITE_WINDOW_SECONDS`, each time on a connection taken from
-    the pool again. When every try failed, or the row is gone,
-    the result is logged as not stored and the run is returned with it all the same: the
-    device did what the driver answered, so the caller goes on with that answer, and a
-    lost database never makes a failure of it. The row then stays as it was, unfinished
-    (issue #2386, CFG-EXEC-25). Never raises an `Exception`.
+    `update_execution_run`, tried again when it fails or hangs until
+    `RESULT_WRITE_WINDOW_SECONDS` are over, each time on a connection taken from the pool
+    again. When every try failed, or the row is gone, the result is logged as not stored
+    and the run is returned with it all the same: the device did what the driver answered,
+    so the caller goes on with that answer, and a lost database never makes a failure of
+    it. The row then stays as it was, unfinished (issue #2386, CFG-EXEC-25). Never raises
+    an `Exception`.
     """
     error_class = None
-    over_at = time.monotonic() + RESULT_WRITE_WINDOW_SECONDS
-    for delay in (*RESULT_WRITE_DELAYS_SECONDS, None):
+    now = asyncio.get_running_loop().time
+    over_at = now() + RESULT_WRITE_WINDOW_SECONDS
+    for delay in chain(RESULT_WRITE_DELAYS_SECONDS, repeat(RESULT_WRITE_DELAYS_SECONDS[-1])):
         try:
-            return await update_execution_run(db, run, status, **fields)
+            async with asyncio.timeout_at(min(now() + RESULT_WRITE_TRY_SECONDS, over_at)):
+                return await update_execution_run(db, run, status, **fields)
         except Exception as exc:
             error_class = type(exc).__name__
             await _forget_failed_write(db, run)
-            gone = isinstance(exc, RunRowGone)
-            if gone or delay is None or time.monotonic() + delay > over_at:
+            if isinstance(exc, RunRowGone) or now() + delay >= over_at:
                 break
         await asyncio.sleep(delay)
     logger.error(

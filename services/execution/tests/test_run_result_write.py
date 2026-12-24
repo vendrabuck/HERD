@@ -13,13 +13,16 @@ import json
 import logging
 import uuid
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock
+from itertools import pairwise
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app.database import Base
 from app.models.configure_lease import ConfigureLease
 from app.models.execution_run import ExecutionRun, RunInitiator
 from app.services import execution_service as ex_service
+from app.services import nats_consumer
 from sqlalchemy import delete, inspect, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -37,7 +40,9 @@ FINISHED = ["SUCCESS", "FAILED", "TIMEOUT"]
 
 @pytest.fixture(autouse=True)
 async def setup_db(monkeypatch):
-    monkeypatch.setattr(ex_service, "RESULT_WRITE_DELAYS_SECONDS", (0, 0, 0))
+    # Three tries at once: the wait after the third would end after the window.
+    delays = (0, 0, ex_service.RESULT_WRITE_WINDOW_SECONDS)
+    monkeypatch.setattr(ex_service, "RESULT_WRITE_DELAYS_SECONDS", delays)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield
@@ -142,31 +147,94 @@ async def test_a_result_write_that_fails_is_made_again(db, monkeypatch):
     assert (stored.status, stored.output) == (answer.status, answer.output) == ("SUCCESS", "o")
 
 
-async def test_the_tries_wait_as_long_as_the_database_may_take_to_come_back(db, monkeypatch):
-    """One try, then one after each delay; none after the last."""
-    delays = (0, 0.5, 1, 2, 4, 8)
-    monkeypatch.undo()
-    assert ex_service.RESULT_WRITE_DELAYS_SECONDS == delays
-    assert ex_service.RESULT_WRITE_WINDOW_SECONDS == 60
-    waited = AsyncMock()
-    monkeypatch.setattr(ex_service.asyncio, "sleep", waited)
-    run = await _new_run(db)
-    write = AsyncMock(side_effect=RuntimeError("gone"))
-    monkeypatch.setattr(ex_service, "update_execution_run", write)
-    await ex_service.store_run_result(db, run, "SUCCESS")
-    assert [call.args[0] for call in waited.await_args_list] == list(delays)
-    assert write.await_count == len(delays) + 1
+class _ClockLoop(asyncio.SelectorEventLoop):
+    """An event loop on a clock of its own: when nothing is ready it moves the clock to the
+    next timer instead of waiting, so a minute passes at once and to the exact second."""
+
+    def __init__(self):
+        super().__init__()
+        self._now = 0.0
+        ready = self._selector.select
+
+        def select(timeout=None):
+            events = ready(0)
+            if not events and timeout:
+                self._now += timeout
+            return events
+
+        self._selector.select = select
+
+    def time(self) -> float:
+        return self._now
 
 
-async def test_no_try_begins_after_the_window(db, monkeypatch):
-    """One try can wait out a pool or a connect timeout; seven of them would hold the
-    caller for minutes."""
-    run = await _new_run(db)
-    monkeypatch.setattr(ex_service, "RESULT_WRITE_WINDOW_SECONDS", -1)
-    write = AsyncMock(side_effect=RuntimeError("gone"))
+# How each try ends, and the seconds at which the tries begin and the trying ends.
+SCHEDULES = {
+    "fails_at_once": (0, [0, 0, 0.5, 1.5, 3.5, 7.5, 15.5, 23.5, 31.5, 39.5, 47.5, 55.5], 55.5),
+    "fails_after_3_seconds": (3, [0, 3, 6.5, 10.5, 15.5, 22.5, 33.5, 44.5, 55.5], 58.5),
+    "hangs": (3600, [0, 20, 40.5], 60),
+}
+
+
+THE_DELAYS = ex_service.RESULT_WRITE_DELAYS_SECONDS  # what `setup_db` replaces
+
+
+def _on_the_products_schedule(monkeypatch, write):
+    """`store_run_result` with `write` as each try and the delays the product has."""
+    monkeypatch.setattr(ex_service, "RESULT_WRITE_DELAYS_SECONDS", THE_DELAYS)
     monkeypatch.setattr(ex_service, "update_execution_run", write)
-    answer = await ex_service.store_run_result(db, run, "SUCCESS")
-    assert (answer.status, write.await_count) == ("SUCCESS", 1)
+    db = MagicMock(rollback=AsyncMock())
+    return ex_service.store_run_result(db, ExecutionRun(id=uuid.uuid4()), "SUCCESS")
+
+
+@pytest.mark.parametrize("takes, begins, ends", SCHEDULES.values(), ids=SCHEDULES)
+def test_a_result_is_tried_for_the_whole_window_and_no_longer(monkeypatch, takes, begins, ends):
+    """A try that fails at once does not shorten the trying, and one that hangs neither
+    lengthens it nor uses it up."""
+    began = []
+
+    async def write(*args, **fields):
+        began.append(asyncio.get_running_loop().time())
+        await asyncio.sleep(takes)
+        raise OperationalError("UPDATE", {}, Exception(SECRET))
+
+    async def store():
+        answer = await _on_the_products_schedule(monkeypatch, write)
+        return answer.status, asyncio.get_running_loop().time()
+
+    with asyncio.Runner(loop_factory=_ClockLoop) as runner:
+        assert runner.run(store()) == ("SUCCESS", ends)
+    assert began == begins
+
+
+def test_a_message_stays_claimed_while_its_result_is_tried_for(monkeypatch):
+    """The whole window is longer than JetStream waits for a sign of life: without one the
+    event would be delivered again, and its driver called again, beside this delivery."""
+    settled, alive = [], []
+
+    async def handler(*args, **kwargs):
+        write = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception(SECRET)))
+        await _on_the_products_schedule(monkeypatch, write)
+        assert write.await_count == len(SCHEDULES["fails_at_once"][1])
+
+    async def in_progress():
+        alive.append(asyncio.get_running_loop().time())
+
+    msg = SimpleNamespace(
+        data=b"{}",
+        metadata=SimpleNamespace(num_delivered=1),
+        in_progress=in_progress,
+        ack=AsyncMock(side_effect=lambda: settled.append("ack")),
+        nak=AsyncMock(side_effect=lambda **kwargs: settled.append("nak")),
+    )
+    monkeypatch.setattr(nats_consumer, "_verify_reservation_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(nats_consumer, "handle_reservation_event", handler)
+    with asyncio.Runner(loop_factory=_ClockLoop) as runner:
+        runner.run(nats_consumer.process_batch([msg], None, Sessions))
+    assert settled == ["ack"]
+    signs = [0, *alive, ex_service.RESULT_WRITE_WINDOW_SECONDS]
+    waits = [later - sooner for sooner, later in pairwise(signs)]
+    assert max(waits) < nats_consumer.NATS_ACK_WAIT_SECONDS < sum(waits)
 
 
 @pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])

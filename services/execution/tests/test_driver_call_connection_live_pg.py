@@ -7,7 +7,8 @@ from outside: none is in a transaction, each is ended by the server, and the run
 stored with the driver's own answer. The space: every way a run is started (an on-demand
 action, real and dry; a recipe step; a wiring action with its ledger row), what another
 writer did to the run meanwhile, a pool that does not test a connection before it hands it
-out, and a pool of one with more slow calls than connections.
+out, a connection that goes silent instead of closing, and a pool of one with more slow
+calls than connections.
 
 The suite commits in a scratch schema of its own (issue #2245), which its connections
 also carry as their application name, so it sees and ends no session but its own.
@@ -31,6 +32,7 @@ from app.services import driver_sandbox, nats_consumer
 from app.services import execution_service as ex_service
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, select, text, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._port_clearance import cleared
@@ -96,9 +98,9 @@ async def make_engine(schema):
     """Engines on the scratch schema, each with the pool the test asks for."""
     made = []
 
-    async def make(name=schema, **pool):
+    async def make(name=schema, dsn=PG_DSN, **pool):
         engine = create_async_engine(
-            PG_DSN,
+            dsn,
             connect_args={
                 "server_settings": {
                     "search_path": schema,
@@ -209,6 +211,65 @@ async def test_a_connection_lost_during_the_call_changes_nothing(service, driver
         async with service.outside() as s:
             [row] = (await s.execute(select(L1ConnectionAssignment))).scalars()
         assert (row.status, row.last_error) == ("ACTIVE", None)
+
+
+class _Line:
+    """A TCP line to the database. Once `cut_at` is set, the first connection that sends
+    it hears nothing more, though the database hears it: a line that went silent."""
+
+    cut_at: bytes | None = None
+
+    async def carry(self, reader, writer):
+        url = make_url(PG_DSN)
+        from_db, to_db = await asyncio.open_connection(url.host, url.port or 5432)
+        silent = False
+
+        async def there():
+            nonlocal silent
+            while data := await reader.read(65536):
+                if self.cut_at and self.cut_at in data:
+                    silent, self.cut_at = True, None
+                to_db.write(data)
+            to_db.close()
+
+        async def back():
+            while data := await from_db.read(65536):
+                if not silent:
+                    writer.write(data)
+            writer.close()
+
+        await asyncio.gather(there(), back(), return_exceptions=True)
+
+
+@pytest.fixture
+async def line():
+    line = _Line()
+    server = await asyncio.start_server(line.carry, "127.0.0.1", 0)
+    line.port = server.sockets[0].getsockname()[1]
+    yield line
+    server.close()
+
+
+@pytest.mark.parametrize("cut_at", [b"BEGIN", b"UPDATE", b"COMMIT"])
+async def test_a_result_write_that_hangs_is_made_again(
+    make_engine, schema, driver, monkeypatch, line, cut_at
+):
+    """Silent at the pool's own test, at the write, or at its commit, which then landed: the
+    try is cut, its connection dropped, and the next one is made on another."""
+    monkeypatch.setattr(ex_service, "RESULT_WRITE_TRY_SECONDS", 1)
+    through = make_url(PG_DSN).set(host="127.0.0.1", port=line.port)
+    engine = await make_engine(dsn=through, pool_pre_ping=True)
+    service = _Service(engine, await make_engine(f"{schema}_outside"), schema)
+    async with service.sf() as db:
+        call = asyncio.create_task(_on_demand(db, "status"))
+        await driver.running()
+        line.cut_at = cut_at
+        driver.go_on.set()
+        answer = await call
+    assert line.cut_at is None
+    [run] = await service.runs()
+    assert (run.status, json.loads(run.output)) == ("SUCCESS", OUTPUT)
+    assert (answer.status, answer.output) == (run.status, run.output)
 
 
 async def test_a_run_another_writer_finished_during_the_call_keeps_its_outcome(service, driver):
