@@ -1,0 +1,1 @@
+- Fixed: A refused AI commit whose new topology could not be deleted says so after the reason and gives the topology's name; a window conflict and lines that cannot be wired carry the sentence as `topology_left` beside their fields. Every other message about a topology that was kept or may be left now gives its name too (AI-COMMIT-13, #2322).
