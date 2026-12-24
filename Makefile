@@ -143,7 +143,7 @@ override STACK_COMPOSE_FILE := $(TEST_STACK_COMPOSE_FILE):docker-compose.stack.y
 override STACK_PORT_BASES := 10000 20000 30000 40000 50000
 override STACK_NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 - _
 override STACK_TARGETS := stack-up stack-down gateway-url down logs \
-	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load \
+	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load test-load-slow-drivers \
 	seed seed-frr seed-nos seed-manual manual-screenshots manual-screenshots-check \
 	migrate $(addprefix migrate-,$(DB_SERVICES))
 override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
@@ -311,7 +311,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix coverage-,$(SERVICES)) \
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
-	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
+	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-load-slow-drivers test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
 	test-root test-restarter test-ai-mock recursion-census coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
 	coverage-shard-guards coverage-shard-execution coverage-shard-rest \
 	install frontend-install frontend-dev manual-index manual-screenshots manual-screenshots-check lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos seed-manual \
@@ -1414,8 +1414,8 @@ test-frontend-tz:  ## Run the frontend vitest suite under TZ=America/Los_Angeles
 # check prints one line naming `make install` on stderr and fails, before the
 # target starts anything (the e2e run's Selenium container included); when it is
 # installed the check prints nothing and the target runs as before. Any other
-# failure of `uv run` keeps uv's own message and exit status. test-load and
-# test-load-ui are not in the list: they run locust, which the root dev group
+# failure of `uv run` keeps uv's own message and exit status. test-load,
+# test-load-slow-drivers, and test-load-ui are not in the list: they run locust, which the root dev group
 # installs, so they work before `make install`. ci.yml and nightly.yml run
 # `uv sync --all-extras` before any of these targets. Pinned by
 # tests/unit/test_stack_test_preflight.py.
@@ -1462,6 +1462,12 @@ HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
 # shape (20 users, 5 a second, one minute) is the one the budgets were derived from.
 test-load:  ## Run headless locust load test, judged against the p95 budgets (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m --csv "$(HERD_LOAD_RESULTS_DIR)/load" --p95-budgets p95_budgets.json; rc=$$?; echo "Load stats and the p95 budget verdict: $(HERD_LOAD_RESULTS_DIR)/load_stats.csv, $(HERD_LOAD_RESULTS_DIR)/load_p95_budgets.txt"; exit $$rc
+
+# More slow driver calls at once than execution's pool has connections, with the run list
+# beside them (issue #2386): one user, judged by the locustfile itself, never by the p95
+# budgets. No gate runs it. The stop timeout outlasts the calls that are out when it ends.
+test-load-slow-drivers:  ## Run the slow-driver load test alone (needs a running stack)
+	cd tests/load && HERD_LOAD_SLOW_DRIVERS=1 uv run locust -f locustfile.py SlowDriverCaller --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 1m --stop-timeout 60 --csv "$(HERD_LOAD_RESULTS_DIR)/slow_drivers"
 
 test-load-ui:  ## Run locust with its web UI (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST)
@@ -1999,7 +2005,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-eight today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-nine today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2203,6 +2209,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_request_column_bounds_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_configure_lease_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_driver_call_connection_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_ledger_port_width_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

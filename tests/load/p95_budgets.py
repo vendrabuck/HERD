@@ -210,6 +210,11 @@ STATS_ARTIFACT = "nightly-load-stats"
 STATS_CSV = "load_stats.csv"
 LIST_LIMIT = 200
 
+_SLOW_DRIVERS_ONLY = (
+    "SlowDriverCaller runs alone, only under `make test-load-slow-drivers` (issue #2386), which "
+    "judges itself; no nightly records it"
+)
+
 # Rows the locustfile can send that no run in the store recorded, each with the reason.
 # tests/unit/test_load_p95_budgets.py fails on a row the locustfile sends that is
 # neither in the table nor here, on an entry here that the table holds, and on an
@@ -264,6 +269,10 @@ NOT_IN_THE_DATA = {
         "ReservationEditor's edits refused because another user holds the device, added by "
         "issue #2230 after every run in the store; most runs have none"
     ),
+    "POST /api/inventory [slow driver setup]": _SLOW_DRIVERS_ONLY,
+    "DELETE /api/inventory [slow driver setup]": _SLOW_DRIVERS_ONLY,
+    "POST /api/execution/execute [slow driver call]": _SLOW_DRIVERS_ONLY,
+    "GET /api/execution/runs [beside slow driver calls]": _SLOW_DRIVERS_ONLY,
 }
 
 # Rows that stored runs recorded and whose request was removed on purpose, each with why

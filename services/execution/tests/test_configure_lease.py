@@ -360,9 +360,9 @@ async def test_a_run_is_written_and_found_under_the_id_its_sender_chose(lab):
     assert sent.json()["id"] == run_id
     found = await lab.get(f"/runs/{run_id}/internal", headers=TOKEN)
     assert found.status_code == 200
-    assert found.json() == {
-        key: sent.json()[key] for key in ("id", "status", "error", "started_at")
-    }
+    answered = {key: sent.json()[key] for key in ("id", "status", "error", "started_at")}
+    answered["started_at"] = answered["started_at"].removesuffix("Z")  # SQLite drops the zone
+    assert found.json() == answered
 
 
 async def test_the_outcome_read_needs_the_internal_token(lab):

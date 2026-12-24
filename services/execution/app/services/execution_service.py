@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 import uuid
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from herd_common.field_masking import (
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.config import settings
 from app.models.execution_command import ExecutionCommand
@@ -57,6 +59,7 @@ from app.services.protected_ports import (
     clear_port_operation,
     named_ports,
 )
+from app.services.read_transaction import end_read_transaction
 from app.services.wiring import upstream
 
 logger = logging.getLogger(__name__)
@@ -94,6 +97,10 @@ async def create_execution_run(
     raises KeyError before the row is added to the session. `retried_by` is the
     retrying admin's id, given exactly when the initiator is `retry`; anything else
     raises ValueError.
+
+    Every column is given a value here, so the row needs no read after the commit and the
+    session is left in no transaction: the caller's next step is usually a driver call
+    (issue #2386, CFG-EXEC-24).
     """
     initiator = RunInitiator(initiator)
     if initiator is RunInitiator.UNKNOWN:
@@ -147,6 +154,11 @@ async def create_execution_run(
         port_b=port_b,
         dedupe_key=dedupe_key,
         created_at=created_at,
+        output=None,
+        error=None,
+        started_at=None,
+        completed_at=None,
+        duration_ms=None,
     )
     db.add(run)
     # Staged before the commit, so the run row and its event commit together or not
@@ -159,7 +171,6 @@ async def create_execution_run(
         occurred_at=created_at,
     )
     await db.commit()
-    await db.refresh(run)
     return run
 
 
@@ -198,30 +209,134 @@ async def action_already_succeeded(
     return result.scalar_one_or_none() is not None
 
 
-async def update_execution_run(
-    db: AsyncSession,
-    run: ExecutionRun,
+# The statuses a run can still move from; every write of a run's status is conditional on
+# them, so a run that ended keeps its outcome.
+UNFINISHED_RUN_STATUSES = ("PENDING", "RUNNING")
+
+# The waits between the tries of a finished driver call's result write: 15.5 seconds in
+# all, which outlasts a restart of the database. No try begins once the window is over: one
+# try can itself wait out a pool or a connect timeout.
+RESULT_WRITE_DELAYS_SECONDS = (0, 0.5, 1, 2, 4, 8)
+RESULT_WRITE_WINDOW_SECONDS = 60
+
+
+class RunRowGone(Exception):
+    """The run's row does not exist, so nothing can be stored on it."""
+
+
+def _run_values(
     status: str,
     output: str | None = None,
     error: str | None = None,
     started_at: datetime | None = None,
     completed_at: datetime | None = None,
     duration_ms: int | None = None,
-) -> ExecutionRun:
-    run.status = status
-    if output is not None:
-        run.output = output
-    if error is not None:
-        run.error = error
-    if started_at is not None:
-        run.started_at = started_at
-    if completed_at is not None:
-        run.completed_at = completed_at
-    if duration_ms is not None:
-        run.duration_ms = duration_ms
-    await db.commit()
-    await db.refresh(run)
+) -> dict:
+    """The columns one status write sets: the status and every argument that is not None."""
+    given = {
+        "output": output,
+        "error": error,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_ms": duration_ms,
+    }
+    return {"status": status} | {key: value for key, value in given.items() if value is not None}
+
+
+def _show_on(run: ExecutionRun, values: dict) -> ExecutionRun:
+    """Set `values` on the loaded row as already stored, so no later flush writes them."""
+    for key, value in values.items():
+        set_committed_value(run, key, value)
     return run
+
+
+async def update_execution_run(
+    db: AsyncSession, run: ExecutionRun, status: str, **fields
+) -> ExecutionRun:
+    """Move an unfinished run to `status`, set the `fields` that are not None (those of
+    `_run_values`), and return the run as it is stored.
+
+    One compare-and-swap on `UNFINISHED_RUN_STATUSES`. A run another writer finished
+    meanwhile keeps what is stored, which is returned after a WARNING; a row that is gone
+    raises RunRowGone. The session is left in no transaction (issue #2386, CFG-EXEC-24).
+    """
+    run_id = run.id
+    values = _run_values(status, **fields)
+    moved = await db.execute(
+        update(ExecutionRun)
+        .where(ExecutionRun.id == run_id, ExecutionRun.status.in_(UNFINISHED_RUN_STATUSES))
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    if moved.rowcount == 1:
+        return _show_on(run, values)
+    stored = await db.get(ExecutionRun, run_id, populate_existing=True)
+    await end_read_transaction(db)
+    if stored is None:
+        raise RunRowGone(str(run_id))
+    logger.warning(
+        "Run %s was already %s when it was to be stored as %s; it is left as it is",
+        run_id,
+        stored.status,
+        status,
+        extra={"action": "run_already_finished", "run_id": str(run_id)},
+    )
+    return stored
+
+
+async def store_run_result(
+    db: AsyncSession, run: ExecutionRun, status: str, **fields
+) -> ExecutionRun:
+    """Store what a driver call that has ended left behind: THE writer of a run's result.
+
+    `update_execution_run`, tried again after each of `RESULT_WRITE_DELAYS_SECONDS` when
+    it fails, within `RESULT_WRITE_WINDOW_SECONDS`, each time on a connection taken from
+    the pool again. When every try failed, or the row is gone,
+    the result is logged as not stored and the run is returned with it all the same: the
+    device did what the driver answered, so the caller goes on with that answer, and a
+    lost database never makes a failure of it. The row then stays as it was, unfinished
+    (issue #2386, CFG-EXEC-25). Never raises an `Exception`.
+    """
+    error_class = None
+    over_at = time.monotonic() + RESULT_WRITE_WINDOW_SECONDS
+    for delay in (*RESULT_WRITE_DELAYS_SECONDS, None):
+        try:
+            return await update_execution_run(db, run, status, **fields)
+        except Exception as exc:
+            error_class = type(exc).__name__
+            await _forget_failed_write(db, run)
+            gone = isinstance(exc, RunRowGone)
+            if gone or delay is None or time.monotonic() + delay > over_at:
+                break
+        await asyncio.sleep(delay)
+    logger.error(
+        "The result of run %s (%s) could not be stored (%s); its row is not changed",
+        run.id,
+        status,
+        error_class,
+        extra={
+            "action": "run_result_not_stored",
+            "run_id": str(run.id),
+            "error_class": error_class,
+        },
+    )
+    return _show_on(run, _run_values(status, **fields))
+
+
+async def _forget_failed_write(db: AsyncSession, run: ExecutionRun) -> None:
+    """Make a session usable again after a write on it failed, without losing `run`.
+
+    A rollback expires every row of the session, and reading an expired row needs the
+    database, so `run` leaves the session first and keeps what it holds.
+    """
+    if run in db:
+        db.expunge(run)
+    try:
+        await db.rollback()
+    except Exception:
+        # The connection cannot even be rolled back: drop it, and the transaction with it.
+        await db.invalidate()
 
 
 async def get_execution_run(db: AsyncSession, run_id: uuid.UUID) -> ExecutionRun | None:
@@ -960,7 +1075,8 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
     write is a compare-and-swap on PENDING or RUNNING, so a run that already
     reached a final status keeps it. The session is rolled back first, since the
     exception may have left its transaction unusable (an IntegrityError does).
-    If the write itself fails, the ORIGINAL exception is re-raised.
+    If the write itself fails, the ORIGINAL exception is re-raised. It is never reached by
+    a run whose driver call returned: `store_run_result` raises nothing.
     """
     logger.error(
         "Run %s interrupted by %s: %s",
@@ -975,7 +1091,7 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
             update(ExecutionRun)
             .where(
                 ExecutionRun.id == run_id,
-                ExecutionRun.status.in_(("PENDING", "RUNNING")),
+                ExecutionRun.status.in_(UNFINISHED_RUN_STATUSES),
             )
             .values(
                 status="FAILED",
@@ -985,6 +1101,7 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
         )
         await db.commit()
         run = await db.get(ExecutionRun, run_id, populate_existing=True)
+        await end_read_transaction(db)
     except Exception:
         logger.exception("Could not record run %s as FAILED", run_id)
         raise exc
@@ -1052,10 +1169,8 @@ async def _drive_run(
     if action == "configure":
         try:
             published_schema = await get_driver_config_schema(db, driver_id)
-            # Nothing is pending: the commit ends the read, so a run waiting for its turn
-            # to be judged holds no pooled connection. A commit, not close(): the run is
-            # written again below through this session.
-            await db.commit()
+            # A run waiting for its turn to be judged holds no pooled connection.
+            await end_read_transaction(db)
             judged = False
             try:
                 await judge_on_a_worker(
@@ -1108,8 +1223,12 @@ async def _drive_run(
     # never actually overlap. The run_tick semaphore bounds the scheduler's
     # polls; other callers of this function (manual executions, provisioning)
     # are bounded only by the shared default thread pool.
+    # The write below ends the session's transaction, and no pooled connection is taken
+    # again before the call has returned (issue #2386, CFG-EXEC-24).
     started_at = datetime.now(timezone.utc)
     run = await update_execution_run(db, run, status="RUNNING", started_at=started_at)
+    if run.status != "RUNNING":
+        return run  # finished by another writer since it was written: nothing is driven
 
     try:
         drive = execute_driver_method
@@ -1175,7 +1294,7 @@ async def _drive_run(
         # Transport-level success. Whether the run is SUCCESS or FAILED depends
         # on the driver's RETURN VALUE (issue #370); the output payload is
         # persisted either way, on FAILED rows as the debugging evidence.
-        run = await update_execution_run(
+        run = await store_run_result(
             db,
             run,
             status="FAILED" if result_failed else "SUCCESS",
@@ -1222,7 +1341,7 @@ async def _drive_run(
                 },
             )
         is_timeout = "timed out" in (error_msg or "")
-        run = await update_execution_run(
+        run = await store_run_result(
             db,
             run,
             status="TIMEOUT" if is_timeout else "FAILED",

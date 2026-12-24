@@ -58,6 +58,7 @@ from app.services.l1_assignment_service import (
     get_wiring_state,
 )
 from app.services.l2_membership_service import all_memberships_for_reservation
+from app.services.read_transaction import end_read_transaction
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
 from app.services.wiring.upstream import TransientUpstreamError
@@ -710,6 +711,9 @@ async def retry_run(
                 "retried; start a new run instead"
             ),
         )
+
+    # The reads of other services below hold no pooled connection (CFG-EXEC-24).
+    await end_read_transaction(db)
 
     # Recover method_kwargs. A row whose stored copy is masked is read back from
     # its config version (CFG-RUN-7); any other row stored its arguments as sent

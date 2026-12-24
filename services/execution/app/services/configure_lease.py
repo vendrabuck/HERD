@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.configure_lease import ConfigureLease
+from app.services.read_transaction import end_read_transaction
 from app.services.wiring_claim import install_ms_per_action
 
 logger = logging.getLogger(__name__)
@@ -154,8 +155,7 @@ async def latest_start(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID
             ConfigureLease.device_id == device_id, ConfigureLease.holder == holder
         )
     )
-    # Ends the read: no pooled connection is held for the length of the driver call.
-    await db.commit()
+    await end_read_transaction(db)
     if held_until is None:
         raise ConfigureLeaseSpent
     if held_until.tzinfo is None:  # SQLite drops the zone
