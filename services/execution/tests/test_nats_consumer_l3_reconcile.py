@@ -2746,7 +2746,7 @@ async def test_a_reconcile_route_limit_refusal_after_the_freeze_keeps_the_teardo
     stored = _limit_routes(MAX_ROUTES_PER_SWITCH + 1)
     async with TestSessionLocal() as db:
         await record_route_failed(db, RES_ID, SW_L3, stored, 1, "boom", intended="ACTIVE")
-        db.add(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), frozen=True))
+        await db.merge(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), frozen=True))
         await db.commit()
 
     execute_fn, calls = _l3_recorder(fail={"login"})
@@ -3080,7 +3080,8 @@ async def test_a_failed_provision_whose_pin_the_tick_flips_active_after_its_read
 
             async def _execute(statement, *a, **k):
                 result = await real_execute(statement, *a, **k)
-                if getattr(statement, "_for_update_arg", None) is not None and not tick:
+                lock = getattr(statement, "_for_update_arg", None)
+                if lock is not None and not lock.read and not tick:
                     ok_fn, ok_calls = _l3_recorder()
                     tick["stats"] = await _retry_tick(ok_fn, l3_routes=intent)
                     tick["calls"] = ok_calls

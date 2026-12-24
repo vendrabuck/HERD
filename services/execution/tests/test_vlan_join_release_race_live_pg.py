@@ -92,6 +92,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
 from app.services.l2_membership_service import (
@@ -107,6 +108,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tests._upstream_stub import StubUpstreamReader, always
+from tests._wiring_state_row import give_state_row
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -511,6 +513,9 @@ async def _cleanup(session_factory, h: _Harness):
         await s.execute(delete(L2PortAssignment).where(L2PortAssignment.reservation_id.in_(ids)))
         await s.execute(delete(VlanAssignment).where(VlanAssignment.reservation_id.in_(ids)))
         await s.execute(delete(ExecutionRun).where(ExecutionRun.reservation_id.in_(ids)))
+        await s.execute(
+            delete(ReservationWiringState).where(ReservationWiringState.reservation_id.in_(ids))
+        )
         await s.commit()
 
 
@@ -623,6 +628,7 @@ async def test_a_join_holding_its_lock_makes_the_release_wait_and_lose(
     (vlan_id,) = await _free_vlan_numbers(session_factory, 1)
     try:
         alloc = await _seed(session_factory, h, vlan_id, scope=h.switches, defined=h.switches)
+        await give_state_row(session_factory, h.reservation)
         before = await _foreign_snapshot(session_factory, h)
         gate = pending.gate()
         join_engine, _ = tagged("join")
@@ -672,6 +678,7 @@ async def test_two_joins_of_one_allocation_do_not_wait_for_each_other(
     (vlan_id,) = await _free_vlan_numbers(session_factory, 1)
     try:
         alloc = await _seed(session_factory, h, vlan_id, scope=h.switches, defined=h.switches)
+        await give_state_row(session_factory, h.reservation)
         before = await _foreign_snapshot(session_factory, h)
         gate = pending.gate()
         first_engine, _ = tagged("join-a")
@@ -1492,7 +1499,6 @@ async def test_a_join_waiting_on_a_release_of_a_frozen_holders_row_never_rewrite
     `status = ACTIVE` on the row as committed and skips it: the RELEASED row is not
     rewritten FAILED, and J records its own membership ACTIVE. Every other foreign row
     is unchanged."""
-    from app.models.reservation_wiring_state import ReservationWiringState
     from app.services.l2_membership_service import release_l2_membership
 
     h = _Harness(n_switches=1)
@@ -1761,7 +1767,7 @@ async def test_two_joins_on_one_port_lock_its_foreign_rows_in_one_order(
         await pending.settle()
         extra = [*holders, second]
         async with session_factory() as s:
-            for model in (L2PortAssignment, VlanAssignment):
+            for model in (L2PortAssignment, VlanAssignment, ReservationWiringState):
                 await s.execute(delete(model).where(model.reservation_id.in_(extra)))
             await s.commit()
         await _cleanup(session_factory, h)
@@ -1802,16 +1808,12 @@ async def _seed_teardown_row(session_factory, h: _Harness, allocation_id, switch
 
 
 async def _freeze(session_factory, h: _Harness):
-    from app.models.reservation_wiring_state import ReservationWiringState
-
     async with session_factory() as s:
-        s.add(ReservationWiringState(reservation_id=h.reservation, frozen=True))
+        await s.merge(ReservationWiringState(reservation_id=h.reservation, frozen=True))
         await s.commit()
 
 
 async def _unfreeze(session_factory, h: _Harness):
-    from app.models.reservation_wiring_state import ReservationWiringState
-
     async with session_factory() as s:
         await s.execute(
             delete(ReservationWiringState).where(

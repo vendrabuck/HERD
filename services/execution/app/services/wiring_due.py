@@ -129,7 +129,8 @@ def frozen_build_failure_values(
     last_error: str | None = None,
     frozen_last_error: str | None = None,
 ) -> dict:
-    """The `intended` and `attempts` of a key-based BUILD failure write (issue #1501).
+    """The `intended` and `attempts` of a BUILD failure write, by key or by a retry pass on
+    an L1 or L2 row it holds (issue #1501).
 
     On a reservation whose wiring is frozen, a build failure is recorded the way the
     terminal teardown parks a FAILED intended-ACTIVE row: intended RELEASED, attempts
@@ -140,8 +141,9 @@ def frozen_build_failure_values(
     Both values are CASE expressions on `reservation_frozen`, so the frozen fact is
     read inside the write's own statement (no window between the check and the
     write) and is never older than that statement's snapshot. Freezing is
-    forward-only (WIRE-FREEZE-1), so the one stale read is a freeze that commits
-    after that snapshot. `reservation_id` is for the insert branch (see
+    forward-only (WIRE-FREEZE-1), and every caller holds the reservation's wiring state to
+    its commit (`l1_assignment_service.hold_wiring_state`), so no freeze commits between
+    that snapshot and the write's commit. `reservation_id` is for the insert branch (see
     `reservation_frozen`); an update correlates with the row it writes.
 
     `frozen_last_error`, when given, also returns `last_error` as the same CASE: the

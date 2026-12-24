@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
-from app.services.l1_assignment_service import get_wiring_state
+from app.services.l1_assignment_service import get_wiring_state, hold_wiring_state
 from app.services.ledger_live_key import (
     LIVE_ROW_ROUNDS,
     LiveRowWriteRefused,
@@ -750,8 +750,12 @@ async def _record_l2_membership_active_once(
     """One round of `record_l2_membership_active` (see its docstring): the row it
     answers, or `_ROUND_LOST` when a write lost to a concurrent writer of the key and the
     session was rolled back (issue #2029)."""
+    # Held to this round's commit or rollback, before any ledger read (WIRE-LEDGER-4).
+    frozen = await hold_wiring_state(db, res_uuid)
     existing = await _find_active(db, switch_uuid, port, vlan_uuid)
     if existing is not None:
+        # Nothing is written: end the transaction so the wiring state is not held.
+        await db.commit()
         return existing
 
     # Issue #479: another reservation's ACTIVE membership on this (switch, port)
@@ -829,8 +833,7 @@ async def _record_l2_membership_active_once(
     # always differ from the new row in vlan_assignment_id (allocations are
     # per-reservation), so the partial-unique index cannot collide.
 
-    state = await get_wiring_state(db, res_uuid)
-    if state is not None and state.frozen:
+    if frozen:
         # Issue #1413: why this join's allocation is not recorded, when it is not.
         left_action = None
         row, parked_on = await _find_reusable_failed(
@@ -1306,7 +1309,9 @@ async def _record_l2_failed_for_row(
     `RETURNING intended` tell an admitted write from a refused one; a refused write is
     rolled back, which is what leaves every value as it was, returns None, and adds the
     row to `claims.wrong_direction`. A row this pass holds takes no compare: its claim
-    compared the direction already. Known gap: with `claims` None a refused write is
+    compared the direction already. Its build failure is recorded as the key-based path
+    records one (WIRE-LEDGER-17): on a frozen reservation as a pending release, read under
+    the wiring state (`hold_wiring_state`). Known gap: with `claims` None a refused write is
     recorded nowhere and logs nothing (no retry caller passes `row_id` without
     `claims` today).
     """
@@ -1340,8 +1345,18 @@ async def _record_l2_failed_for_row(
             (_names_an_active_allocation(), L2PortAssignment.vlan_assignment_id),
             else_=literal(vlan_uuid, type_=L2PortAssignment.vlan_assignment_id.type),
         )
-    if claims is None or row_id not in claims.held:
+    held = claims is not None and row_id in claims.held
+    if not held:
         values = direction_guarded_values(L2PortAssignment, values, intended)
+    elif intended == "ACTIVE" and is_retryable_failure(last_error):
+        # Held to this write's commit, so the frozen fact its statement reads stands.
+        await hold_wiring_state(db, res_uuid)
+        # A write that names no allocation keeps the row's own, as the key-based path does.
+        own = await db.scalar(
+            select(L2PortAssignment.vlan_assignment_id).where(L2PortAssignment.id == row_id)
+        )
+        if (vlan_uuid or own) not in (None, _NIL):
+            values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
     try:
         result = await db.execute(
             update(L2PortAssignment)
@@ -1383,7 +1398,7 @@ async def _record_l2_failed_for_row(
             claims=claims,
         )
     found = result.first()
-    if found is not None and found[0] != intended:
+    if not held and found is not None and found[0] != intended:
         # The direction is not admitted (issue #1496): every value was written back
         # as it was.
         await db.rollback()
@@ -1489,15 +1504,19 @@ async def record_l2_failed(
     write changes nothing, returns None, and adds the row to `claims.lost`. The
     key-based upsert ignores `claims`.
 
-    Issue #1501, the key-based path only, the record_l1_failed rule: a BUILD failure
+    Issue #1501, the record_l1_failed rule, on the key-based path: a BUILD failure
     with a hardware-retryable reason whose row ends with a real (not nil) allocation,
     landing on a reservation whose wiring is frozen, is recorded intended RELEASED
     with attempts 0, the state the terminal teardown parks such a row in
     (`TEARDOWN_PENDING_VLAN_REMOVAL`), so the release-direction retry channels remove
     whatever the join may have landed. The frozen fact is read inside the UPDATE or
-    INSERT itself (`wiring_due.frozen_build_failure_values`). A row with a nil
+    INSERT itself (`wiring_due.frozen_build_failure_values`), under the reservation's
+    wiring state (`hold_wiring_state`), as on L1. A row with a nil
     allocation, a pinned-reason failure, a release failure, and every write on a
-    reservation that is not frozen are unchanged; the row-id path is unchanged.
+    reservation that is not frozen are unchanged. The row-id path records the same on a row
+    the calling pass holds, also when its move onto another allocation is refused and the
+    row keeps its own; on a row it does not hold nothing was driven, and the write is
+    unchanged.
 
     Issue #1413: a row parked for the removal of an add known to have landed on its
     number (JOIN_UNDO_PENDING_REMOVAL, FROZEN_JOIN_PENDING_REMOVAL) keeps naming that
@@ -1586,6 +1605,9 @@ async def record_l2_failed(
     # Issue #2029: at most LIVE_ROW_ROUNDS rounds; a round whose write a unique index
     # refuses reads the key again and writes on the winner.
     for _round in range(LIVE_ROW_ROUNDS):
+        if intended == "ACTIVE":
+            # Held to this write's commit, so the frozen fact its statement reads stands.
+            await hold_wiring_state(db, res_uuid)
         result = await db.execute(
             select(L2PortAssignment)
             .where(
@@ -2163,11 +2185,12 @@ async def settle_removal_if_number_held(
     row: L2PortAssignment,
     vlan_id: int | None,
 ) -> bool:
-    """The own-number rule of the passes that remove a FAILED row's number with no claim
-    (issues #2081 and #2092): True when the pass must not drive the removal of `vlan_id`
-    from this row's port, False when it may.
+    """The own-number rule at a FAILED row's removal (issues #2081 and #2092): True when the
+    pass must not drive the removal of `vlan_id` from this row's port, False when it may.
 
-    Two callers, each holding the row's lock in `db` when it calls this. The terminal
+    Three callers, each holding the row's lock in `db` when it calls this. A retry pass
+    (`nats_consumer._apply_one_vlan_action`) calls it for a release row it claimed, inside
+    `write_guard` under that claim, before the removal's driver call. The terminal
     teardown (`_teardown_ledger_rows`) calls it inside the `write_guard` that locks the
     row, before the row's park, for each row it would park and remove: a row that owes
     a lost join's removal (JOIN_UNDO_PENDING_REMOVAL) or a landed join's
@@ -2189,7 +2212,7 @@ async def settle_removal_if_number_held(
     nothing written, when `vlan_id` is None (a row with no resolvable number is never
     settled here) and when no such membership exists. A membership on the port in
     another number does not count: the ordinary rule of WIRE-LEDGER-16 is not applied
-    to these rows. The check and the removal the pass drives after a False are two
+    here. The check and the removal the pass drives after a False are two
     steps, as in the undo.
     """
     if vlan_id is None:

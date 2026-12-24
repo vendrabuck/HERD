@@ -215,7 +215,7 @@ def _expired():
 
 async def _freeze() -> None:
     async with TestSessionLocal() as s:
-        s.add(ReservationWiringState(reservation_id=RES_ID, frozen=True))
+        await s.merge(ReservationWiringState(reservation_id=RES_ID, frozen=True))
         await s.commit()
 
 

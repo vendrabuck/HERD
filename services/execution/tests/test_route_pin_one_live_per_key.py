@@ -51,6 +51,7 @@ from sqlalchemy.pool import StaticPool
 from tests import _route_pin_fold_cases as fold
 from tests import _route_pin_races as races
 from tests._route_pin_index import restore_pre_2007_index
+from tests._wiring_state_row import give_state_row
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -221,6 +222,7 @@ async def test_a_lost_rounds_compare_and_swap_that_matches_nothing_goes_round_ag
     refusals: list[bool] = []
     moved: list[int] = []
     real_insert = route_service._insert_live_pin
+    await give_state_row(TestSessionLocal, RES)
 
     async with TestSessionLocal() as s:
         real_execute, real_commit = s.execute, s.commit
@@ -288,6 +290,7 @@ async def test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried():
         commits.append(1)
         raise IntegrityError("INSERT", {}, _NotNull())
 
+    await give_state_row(TestSessionLocal, RES)
     for kind in ("active", "build-failure"):
         commits.clear()
         async with TestSessionLocal() as s:

@@ -438,7 +438,9 @@ async def _reattempt_rows(
     cross-connect a newer build on another reservation already destroyed is flipped
     RELEASED with no driver call and reported "superseded", never entering the release
     set (ADR 0009 phase 3, issue #369). Both retry channels reach this function, so
-    both get the guard.
+    both get the guard. A release that goes on to the apply is asked again at its own driver
+    call, under its claim (`nats_consumer._claimed_release_is_due`), so the rule reads the
+    ledger as it stands then. One settled there reads "superseded" too (`claims.superseded`).
 
     Build-intent revalidation (issue #491): before any BUILD-direction row is driven,
     cabling's CURRENT intended set is fetched once per reservation and the row's
@@ -616,7 +618,7 @@ async def _reattempt_rows(
         row = by_id.get(rid)
         if row is None:
             continue
-        if rid in superseded_ids:
+        if rid in superseded_ids or rid in claims.superseded:
             outcome = "superseded"
         elif row.status == "ACTIVE":
             outcome = "reconnected"
@@ -719,6 +721,9 @@ async def _reattempt_l2_rows(
     reconcile. Before the release set is built, each release-direction row runs through
     supersede_l2_release_if_reclaimed: a leave whose port another reservation's ACTIVE
     membership already reclaimed is settled RELEASED with no driver call ("superseded").
+    A leave that goes on to the apply is checked at its own driver call too, under its claim,
+    by the own-number rule alone (settle_removal_if_number_held): one settled there reads
+    "superseded" as well.
     Outcomes are read back by id: ACTIVE is "reconnected", RELEASED is "released", else
     "still_failed"; each carries layer "l2" plus its switch/port/vlan.
 
@@ -1094,7 +1099,7 @@ async def _reattempt_l2_rows(
         row = by_id.get(rid)
         if row is None:
             continue
-        if rid in superseded_ids:
+        if rid in superseded_ids or rid in claims.superseded:
             outcome = "superseded"
         elif row.status == "ACTIVE":
             outcome = "reconnected"

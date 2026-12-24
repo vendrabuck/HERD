@@ -109,6 +109,9 @@ LISTED: dict[str, dict[str, str]] = {
             "a migration's old shape; it reads the migrated schema's indexes"
         ),
         _EXECUTION + "test_run_initiator_migration_live_pg.py": "a migration's old shape",
+        _EXECUTION + "test_wiring_record_under_state_live_pg.py": (
+            "in a scratch schema; the suite it takes its seams from names the migrated one"
+        ),
         _INVENTORY + "test_apply_job_put_back_live_pg.py": "older than the helper",
         _RESERVATIONS + "test_one_connection_at_a_time_live_pg.py": (
             "older than the helper; it reads that the stack's schema holds none of its rows"
