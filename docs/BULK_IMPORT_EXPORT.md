@@ -20,6 +20,12 @@ UUID. The identity keys are:
 | template | `name` | driver by `driver_name` and, for a dynamic template, hypervisor by `hypervisor_name`; resolved against this instance's drivers and hypervisors |
 | topology | `name` | each canvas device node by device `name`; resolved against this instance's inventory over HTTP |
 
+For a device or a template the key is the name exactly as the file writes it, spaces at
+its ends and upper and lower case included, so a row never updates another device or
+template than the one whose name it carries, and HERD's own export, imported back
+unchanged, gives each its own values. See [Names with a space at the start or
+end](#names-with-a-space-at-the-start-or-end).
+
 Import order matters: import templates before devices (so a device's
 `template_name` resolves), and import devices before topologies (so a topology's
 canvas device names resolve).
@@ -188,6 +194,33 @@ the reader still cannot read is refused as a whole with HTTP 422 `Invalid CSV: l
 <n> could not be read; fix it and retry`, naming the line where reading stopped (the
 header is line 1).
 
+### Names with a space at the start or end
+
+HERD keeps the name of a device or a template as it was sent, so `led` and `led ` (with a
+space at the end) are two devices. A row of a device or template import finds a stored
+name only when it is the same character for character:
+
+| Stored | Row | Result |
+|---|---|---|
+| `led` and `led ` | `led ` | updates `led ` |
+| `led` | `led ` | rejected; nothing is written |
+| `led ` | `led` | creates `led` |
+| neither | `led ` | creates `led `, with its space |
+
+The rejected row's reason names both: `no device is named 'led ', but one is named 'led',
+and the names differ only by a space at the start or end; correct the name to update
+'led', or give a new device another name`. A tab, a line break, or a no-break space counts
+as a space here. A device or template that an earlier row of the same file created counts
+as stored, so a file that holds `led` and then `led ` creates the first and rejects the
+second on an instance that has neither. A new name with a stray space is kept, and the
+report does not point it out: before you import a file written by hand, read the
+`identity` of the rows a dry run would create (the web dialog only counts them).
+
+A name that refers to something else (a device row's `template_name`, a template row's
+`driver_name` and `hypervisor_name`) is looked up as the row writes it, upper and lower
+case and spaces included, and only when nothing has that name, with the spaces at its ends
+removed.
+
 ### Devices
 
 JSON export is an object with a `resource`, a `version`, and an `items` list;
@@ -230,11 +263,9 @@ template 'Arista 7050' and the row names 'Arista 7280'; an import cannot move a 
 to another template`. A row reports `update` only when the device then holds every
 value the row carries in the columns above, except that a `field_data` key sent null or
 empty takes its field's default when the template sets one; a CSV column or a JSON key
-that is none of the columns is not read. The import looks for the template with the
-name exactly as the row writes it, upper and lower case and spaces included, and only
-when there is none, for the one with the name trimmed; so beside templates `Twin` and
-`Twin ` (with a space at the end, which only the API stores) a row names each of them as
-the export writes it. A row for a new device must carry
+that is none of the columns is not read. Beside templates `Twin` and `Twin ` (with a
+space at the end, which the API stores) a row names each of them as the export writes it.
+A row for a new device must carry
 `topology_type`, or it is rejected with `missing required field: topology_type`.
 
 ### Templates
@@ -379,7 +410,10 @@ the inventory exports, and the utilization report's owner, device, and group
 names) is passed through `herd_common.csv_safety.csv_safe_cell` before
 it is written. A cell whose text begins with a spreadsheet formula trigger
 (`=`, `+`, `-`, `@`, a tab, or a carriage return), ignoring any leading ASCII
-spaces, gets a single quote prefixed. That is the OWASP-recommended
+spaces, gets a single quote prefixed. A text that is one or more apostrophes and then
+such a text gets one more too (`'=1+1` is written `''=1+1`): written as it is, it would
+be the same cell as the name `=1+1`, and an import would read the two as one (issue
+#2377). The quote is the OWASP-recommended
 neutralization: every common spreadsheet application treats a leading `'` as
 a marker that the cell is literal text and never evaluates what follows, and
 the quote itself is not shown to the user. This exists because topology
@@ -398,14 +432,16 @@ or `[`.
 
 The topology, device, and template CSV **importers** are the exact inverse: a
 leading single quote is stripped from a text cell, via
-`herd_common.csv_safety.csv_unsafe_cell`, but only when the character after
-it (ignoring leading spaces) is itself a trigger, i.e. only when the quote is
+`herd_common.csv_safety.csv_unsafe_cell`, but only when what follows it is a
+text the export quotes, i.e. only when the quote is
 one `csv_safe_cell` could have added on export. A value that legitimately
 begins with an apostrophe for its own reason (a name like `'quoted`) carries
 no trigger after that quote and is left completely alone, so it is never
 mangled by an import. This is what makes the round trip exact: exporting a
 topology, device, or template named `=1+1` and importing that CSV straight
-back in restores the literal name `=1+1`, not `'=1+1`. The utilization
+back in restores the literal name `=1+1`, not `'=1+1`. A CSV exported before issue
+#2377 was fixed holds the cell `'=1+1` for both names and is read as `=1+1`; export
+again, or use JSON, when a name starts with an apostrophe and a trigger. The utilization
 report has no CSV importer at all, so it needs only the export-side
 neutralization.
 
