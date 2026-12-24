@@ -340,6 +340,63 @@ def test_bulk_topology_import_dialog_dry_run_then_commit(pw_page):
             _api(pw_page, "DELETE", f"/inventory/drivers/{seed['driver_id']}", allow_errors=True)
 
 
+def test_bulk_topology_import_dialog_names_the_row_no_topology_can_be_told_for(pw_page):
+    """Issue #2382: two topologies of one name, a file whose only row has the name and no
+    id. The dialog lists the row with its reason, on the dry run and on the commit; the
+    export the page downloads, which has the ids, is taken with both rows updates."""
+    pw_login(pw_page)
+    name = f"pw-bulk-twin-{uuid.uuid4().hex[:8]}"
+    made: list[str] = []
+    try:
+        for _ in range(2):
+            made.append(
+                _api(pw_page, "POST", "/cabling/topologies", json={"name": name}).json()["id"]
+            )
+        before = [_api(pw_page, "GET", f"/cabling/topologies/{tid}").json() for tid in made]
+
+        pw_page.goto(f"{HOST_BASE_URL}/topology")
+        with pw_page.expect_download() as download:
+            pw_page.get_by_role("button", name="Export JSON", exact=True).click()
+        exported = json.loads(Path(download.value.path()).read_text())
+        exported["items"] = [item for item in exported["items"] if item["name"] == name]
+        assert sorted(item["id"] for item in exported["items"]) == sorted(made)
+
+        pw_page.get_by_role("button", name="Import", exact=True).click()
+        dialog = pw_page.locator("dialog[open]")
+        report = dialog.locator('[role="status"]')
+
+        def choose(content: object) -> None:
+            pw_page.set_input_files(
+                "#bulk-file",
+                files=[
+                    {
+                        "name": "topologies.json",
+                        "mimeType": "application/json",
+                        "buffer": json.dumps(content).encode(),
+                    }
+                ],
+            )
+
+        choose([{"name": name, "canvas": {"nodes": [], "edges": []}}])
+        line = (
+            f"Row 1 ({name}): more than one topology is named '{name}', and this row has no id "
+            "to say which one it is; add its id, which an export writes"
+        )
+        for button, heading in (("Dry run", "Dry-run preview"), ("Import now", "Import result")):
+            dialog.get_by_role("button", name=button, exact=True).click()
+            expect(report).to_contain_text(f"{heading}: 1 row(s), 0 create, 0 update")
+            expect(report.get_by_role("listitem")).to_have_text([line])
+
+        choose(exported)
+        dialog.get_by_role("button", name="Import now", exact=True).click()
+        expect(report).to_contain_text("Import result: 2 row(s), 0 create, 2 update")
+        expect(report.get_by_role("listitem")).to_have_count(0)
+        assert [_api(pw_page, "GET", f"/cabling/topologies/{tid}").json() for tid in made] == before
+    finally:
+        for tid in made:
+            _api(pw_page, "DELETE", f"/cabling/topologies/{tid}", allow_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # issue #1575: a refused import shows the server's reason inside the dialog
 # ---------------------------------------------------------------------------
