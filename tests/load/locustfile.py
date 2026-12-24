@@ -1596,6 +1596,7 @@ SLOW_DRIVERS_LOAD = os.getenv(SLOW_DRIVERS_SELECTOR_ENV) == "1"
 # More at once than execution's pool holds (DB_POOL_SIZE 5 + DB_MAX_OVERFLOW 10).
 SLOW_CALLS_AT_ONCE = 30
 SLOW_CALL_SECONDS = 2
+SLOW_SETUP_ROW = "/api/inventory [slow driver setup]"
 SLOW_CALL_ROW = "/api/execution/execute [slow driver call]"
 BESIDE_SLOW_CALLS_ROW = "/api/execution/runs [beside slow driver calls]"
 # Under the length of one call, which a list that waited for a connection would take.
@@ -1649,7 +1650,7 @@ class SlowDriverCaller(HerdUser):
     wait_time = constant(0)
 
     def _create(self, path: str, **kwargs) -> str | None:
-        resp = self._auth_post(path, name=f"{path} [slow driver setup]", **kwargs)
+        resp = self._auth_post(path, name=SLOW_SETUP_ROW, **kwargs)
         return resp.json()["id"] if resp.status_code == 201 else None
 
     def on_start(self):
@@ -1695,8 +1696,7 @@ class SlowDriverCaller(HerdUser):
 
     def on_stop(self):
         for path in reversed(self._made):
-            name = path.rsplit("/", 1)[0] + "/[id] [slow driver setup]"
-            self._auth_delete(path, name=name)
+            self._auth_delete(path, name=SLOW_SETUP_ROW)
 
     def _slow_call(self):
         with self._auth_post(
