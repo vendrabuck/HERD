@@ -40,15 +40,21 @@ from pydantic import ValidationError
 SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 INTERNAL = {"X-Internal-Token": "test-token"}
 
+_EXECUTE_ARGUMENTS = (
+    THROUGH_A_DRIVER,
+    "execution_runs.input_params (json), stored masked, and the driver's command "
+    "lines built from it, execution_command_log.command",
+)
 CLASSIFICATION = {
+    # `POST /execute/internal` takes the same fields, and two that are not text.
+    "InternalExecuteRequest.action": written_to(ExecutionRun.action),
+    "InternalExecuteRequest.port_a": written_to(ExecutionRun.port_a),
+    "InternalExecuteRequest.port_b": written_to(ExecutionRun.port_b),
+    "InternalExecuteRequest.method_kwargs": _EXECUTE_ARGUMENTS,
     "ManualExecuteRequest.action": written_to(ExecutionRun.action),
     "ManualExecuteRequest.port_a": written_to(ExecutionRun.port_a),
     "ManualExecuteRequest.port_b": written_to(ExecutionRun.port_b),
-    "ManualExecuteRequest.method_kwargs": (
-        THROUGH_A_DRIVER,
-        "execution_runs.input_params (json), stored masked, and the driver's command "
-        "lines built from it, execution_command_log.command",
-    ),
+    "ManualExecuteRequest.method_kwargs": _EXECUTE_ARGUMENTS,
     "ValidatePackageRequest.package_b64": (NOT_STORED, "decoded and validated in a sandbox"),
     "ValidatePackageRequest.filename": (NOT_STORED, "its suffix picks the archive format"),
     "ValidatePackageRequest.connection_type": (FIXED_SET, "SUPPORTED_CONNECTION_TYPES"),

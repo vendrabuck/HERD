@@ -71,6 +71,11 @@ class Device(Base):
         ),
         nullable=True,
     )
+    # When the run that applied that version started, by execution's clock (issue #2296):
+    # an outcome learned late never moves the pointer back over a newer apply.
+    current_config_applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     poll_interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     template = relationship("DeviceTemplate", lazy="joined")

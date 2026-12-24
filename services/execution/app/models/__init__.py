@@ -1,3 +1,4 @@
+from app.models.configure_lease import ConfigureLease
 from app.models.device_health_status import DeviceHealthStatus
 from app.models.driver_cache import DriverCache
 from app.models.dynamic_instance import DynamicInstance
@@ -11,6 +12,7 @@ from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 
 __all__ = [
+    "ConfigureLease",
     "DeviceHealthStatus",
     "DriverCache",
     "DynamicInstance",
