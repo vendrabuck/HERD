@@ -3,11 +3,11 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@te
 import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { Routes, Route } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { NodeChangeset, type Node } from "@xyflow/react";
+import { EdgeChangeset, NodeChangeset, type Edge, type Node, type NodeChange } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { MemoryDataRouter } from "../dataRouter";
 import type { AIGenerateResponse } from "@/types/ai.types";
-import type { CanvasData, CanvasNodeData } from "@/types/topology.types";
+import type { CanvasData, CanvasNodeData, LayerEdgeData } from "@/types/topology.types";
 
 // Issues #2241 and #2242: while a stored version (or a diff) is on screen, no write and
 // no booking the editor can make acts on it. Through the real page, store, and hooks,
@@ -25,6 +25,7 @@ vi.mock("react-hot-toast", () => ({
 }));
 
 const flowProps = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
+const controlsProps = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
 vi.mock("@xyflow/react", async () => {
   const actual = await vi.importActual<typeof import("@xyflow/react")>("@xyflow/react");
   return {
@@ -34,7 +35,10 @@ vi.mock("@xyflow/react", async () => {
       return <div data-testid="react-flow">{props.children}</div>;
     },
     Background: () => null,
-    Controls: () => null,
+    Controls: (props: Record<string, unknown>) => {
+      controlsProps.current = props;
+      return null;
+    },
     MiniMap: () => null,
   };
 });
@@ -134,7 +138,7 @@ function serve() {
   const answer = {
     put: async (): Promise<Response | void> => {},
     draft: async (): Promise<Response | void> => {},
-    forkSave: async (): Promise<void> => {},
+    forkSave: async (): Promise<Response | void> => {},
     restore: async (): Promise<Response | void> => {},
     version: async (): Promise<Response | void> => {},
     forkRead: async (): Promise<Response | void> => {},
@@ -235,7 +239,8 @@ function serve() {
     }),
     http.post(`/api/reservations/${RES_ID}/fork/save`, async ({ request }) => {
       sent.forkSaves.push(((await request.json()) as { canvas_data: CanvasData }).canvas_data);
-      await answer.forkSave();
+      const other = await answer.forkSave();
+      if (other) return other;
       fork.canvas = sent.forkSaves[sent.forkSaves.length - 1];
       return HttpResponse.json({ fork_id: "fork-1", version_number: 3, released: [], built: [], unchanged_count: 0 });
     }),
@@ -1021,6 +1026,347 @@ describe("a Commit and a Restore of one fork never overlap in the editor (issue 
     expect(lab.sent.forkSaves).toEqual([]);
     await confirmForkRestore();
     await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
+  });
+});
+
+// The invariant: whatever a person tries while a Commit is out, and whenever they leave, the
+// canvas they last saw as their own is the stored one. Every edit goes in the way the page
+// gets it (React Flow's callbacks, the toolbar, the dialogs), never straight to the store.
+describe("a Commit holds its canvas until its last answer (issues #2288 and #2308)", () => {
+  const NOTICE = "The canvas is read-only until this Commit has ended, so that no edit is lost.";
+  const REASON = "Not available while the canvas is read-only for a Commit.";
+  const LINE: Edge<LayerEdgeData> = {
+    id: "e-1",
+    source: "n-own",
+    target: "n-seg",
+    type: "layerEdge",
+    data: { layer: "L2", source_port_id: "p-1", source_port_name: "eth1", pathValid: null },
+  };
+  const SEGMENT = {
+    id: "n-seg",
+    type: "networkElementNode",
+    position: { x: 300, y: 0 },
+    data: { element: { id: "el-1", element_type: "vlan", label: "seg", attrs: {} } },
+  } as unknown as Node<CanvasNodeData>;
+  const NEW = deviceNode("n-new", "d-new");
+  // Drawn and stored as a draft before the page opened; d-new is not booked yet, so a
+  // Commit of it sends the device change first.
+  const WITH_NEW: CanvasData = { ...OWN, nodes: [...OWN.nodes, NEW, SEGMENT], edges: [LINE] };
+  const BOOKED_ONLY: CanvasData = { ...OWN, nodes: [...OWN.nodes, SEGMENT], edges: [LINE] };
+
+  const flow = <T,>(name: string) => flowProps.current[name] as (arg: T) => void;
+  function reported(...changes: NodeChange<Node<CanvasNodeData>>[]) {
+    act(() => flow<NodeChangeset<Node<CanvasNodeData>>>("onNodesChange")(new NodeChangeset(changes)));
+  }
+  const drag = (x: number, dragging = true) =>
+    reported({ id: "n-own", type: "position", position: { x, y: 0 }, dragging });
+
+  const EDITS: Record<string, () => void> = {
+    "a drag already under way that goes on": () => {
+      drag(40);
+      drag(77, false);
+    },
+    "a node deleted": () => {
+      act(() => flow<Node[]>("onNodesDelete")([SEGMENT]));
+      reported({ id: "n-seg", type: "remove" });
+    },
+    "a line deleted": () =>
+      act(() =>
+        flow<EdgeChangeset<Edge<LayerEdgeData>>>("onEdgesChange")(
+          new EdgeChangeset<Edge<LayerEdgeData>>([{ id: "e-1", type: "remove" }]),
+        ),
+      ),
+    "a device dropped": () =>
+      act(() =>
+        flow<unknown>("onDrop")({
+          preventDefault: () => {},
+          clientX: 10,
+          clientY: 10,
+          dataTransfer: {
+            getData: (type: string) =>
+              type === "application/herd-device"
+                ? JSON.stringify({ id: "d-drop", name: "drop", topology_type: "PHYSICAL", status: "AVAILABLE" })
+                : "",
+          },
+        }),
+      ),
+    "another edge layer": () => fireEvent.click(button(/^L1:/)),
+    "the canvas cleared": () => {
+      fireEvent.click(button("Clear canvas"));
+      const clear = screen.queryByRole("button", { name: "Clear" });
+      if (clear) fireEvent.click(clear);
+    },
+    "an AI proposal answered": () => propose(),
+  };
+
+  // What of a canvas a person made: where each node is, the lines, the layer.
+  const drawn = (canvas: CanvasData) => ({
+    nodes: canvas.nodes.map((n) => [n.id, n.position]),
+    edges: canvas.edges.map((e) => e.id),
+    layer: canvas.selectedEdgeLayer,
+  });
+
+  // A Commit a failed test left waiting would hold the next test's read of the fork.
+  const waiting: (() => void)[] = [];
+  afterEach(async () => {
+    waiting.splice(0).forEach((release) => release());
+    await wait(50);
+  });
+  function heldAnswer() {
+    const answer = held();
+    waiting.push(answer.release);
+    return answer;
+  }
+
+  // The editor open on a stored draft, its Commit pressed and waiting on `waitsOn`.
+  async function commitWaitingOn(
+    waitsOn: "the device change" | "the fork save",
+    before = () => {},
+    refusedWith?: number,
+  ) {
+    const lab = serve();
+    lab.fork.canvas = waitsOn === "the device change" ? WITH_NEW : BOOKED_ONLY;
+    const view = await open("live");
+    before();
+    const answered = heldAnswer();
+    const atClick = drawn(store());
+    lab.answer[waitsOn === "the device change" ? "patch" : "forkSave"] = async () => {
+      await answered.until;
+      if (refusedWith) return HttpResponse.json({ detail: "Not now" }, { status: refusedWith });
+    };
+    fireEvent.click(button("Commit to reservation"));
+    await waitFor(() =>
+      expect(waitsOn === "the device change" ? lab.sent.patches : lab.sent.forkSaves).toHaveLength(1),
+    );
+    return { lab, view, answered, atClick };
+  }
+
+  const CELLS = (["the device change", "the fork save"] as const).flatMap((waitsOn) =>
+    Object.keys(EDITS).map((edit) => [waitsOn, edit] as const),
+  );
+
+  it.each(CELLS)("waiting on %s, %s: changes nothing, and leaving right after the answer loses nothing", async (waitsOn, edit) => {
+    const { lab, view, answered, atClick } = await commitWaitingOn(waitsOn);
+    EDITS[edit]();
+    const seen = drawn(store());
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    view.unmount();
+    await wait(100);
+    expect(drawn(lab.fork.canvas)).toEqual(seen);
+    expect(seen).toEqual(atClick);
+  });
+
+  it.each(CELLS)("waiting on %s, %s, and the page left before the answer: the stored canvas is the one last seen", async (waitsOn, edit) => {
+    const { lab, view, answered } = await commitWaitingOn(waitsOn);
+    EDITS[edit]();
+    const seen = drawn(store());
+    view.unmount();
+    await wait(50);
+    answered.release();
+    await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+    await wait(100);
+    expect(drawn(lab.fork.canvas)).toEqual(seen);
+  });
+
+  it("a drag that goes on past the autosave's delay stores no draft for the Commit to replace", async () => {
+    const { lab, view, answered, atClick } = await commitWaitingOn("the device change");
+    drag(77);
+    const seen = drawn(store());
+    await wait(FORK_AUTOSAVE_DELAY_MS + 300);
+    expect(lab.sent.drafts).toEqual([]);
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    await wait(FORK_AUTOSAVE_DELAY_MS + 300);
+    expect(drawn(lab.fork.canvas)).toEqual(seen);
+    expect(seen).toEqual(atClick);
+    // The drag is let go after the Commit has ended: an edit like any other.
+    drag(90);
+    drag(90, false);
+    view.unmount();
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(1));
+    expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 90, y: 0 });
+  });
+
+  it("a drag let go during the Commit is not left as one under way", async () => {
+    const { answered } = await commitWaitingOn("the fork save", () => drag(40));
+    expect(store().nodes[0].dragging).toBe(true);
+    drag(77, false);
+    expect(store().nodes[0]).toMatchObject({ position: { x: 40, y: 0 }, dragging: false });
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+  });
+
+  it("the page says the canvas is read-only and why, and takes edits again once the Commit has ended", async () => {
+    const { answered } = await commitWaitingOn("the device change");
+    expect(screen.getByText(NOTICE).parentElement).toHaveAttribute("aria-live", "polite");
+    expect(flowProps.current).toMatchObject({
+      nodesDraggable: false,
+      nodesConnectable: false,
+      elementsSelectable: false,
+      deleteKeyCode: null,
+    });
+    // React Flow's lock button would undo the four above.
+    expect(controlsProps.current).toMatchObject({ showInteractive: false });
+    act(() =>
+      flow<unknown>("onConnect")({ source: "n-own", target: "n-seg", sourceHandle: null, targetHandle: null }),
+    );
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    const layer = button(/^L1:/);
+    const useAI = await screen.findByRole("button", { name: "Use AI" });
+    for (const control of [layer, useAI]) {
+      expect(control).toHaveAttribute("aria-disabled", "true");
+      expect(control).toHaveAccessibleDescription(REASON);
+      fireEvent.click(control);
+    }
+    expect(aiDialogProps.current).toMatchObject({ open: false });
+    propose();
+    expect(toastText(toastError.mock.calls[toastError.mock.calls.length - 1][0])).toBe(
+      "The AI proposal was not added, because the canvas is read-only for a Commit. Generate it again once the canvas is editable.",
+    );
+
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(screen.queryByText(NOTICE)).toBeNull();
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true, deleteKeyCode: "Delete" });
+    expect(controlsProps.current).toMatchObject({ showInteractive: true });
+    fireEvent.click(layer);
+    expect(store().selectedEdgeLayer).toBe("L1");
+    drag(12, false);
+    expect(store().nodes[0].position).toEqual({ x: 12, y: 0 });
+  });
+
+  it("a Commit that takes a device off holds the canvas until that has answered too", async () => {
+    const lab = serve();
+    lab.fork.canvas = BOOKED_ONLY;
+    await open("live");
+    reported({ id: "n-own", type: "remove" });
+    act(() => store().addDeviceNode(NEW));
+    const answered = heldAnswer();
+    // The first change adds d-new; the second, after the save, takes d-own off.
+    lab.answer.patch = () => (lab.sent.patches.length === 2 ? answered.until : Promise.resolve());
+    fireEvent.click(button("Commit to reservation"));
+    await waitFor(() => expect(lab.sent.patches).toHaveLength(2));
+    expect(lab.sent.forkSaves).toHaveLength(1);
+    screen.getByText(NOTICE);
+    const atClick = drawn(store());
+    reported({ id: "n-new", type: "position", position: { x: 77, y: 0 }, dragging: false });
+    expect(drawn(store())).toEqual(atClick);
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(drawn(lab.fork.canvas)).toEqual(atClick);
+  });
+
+  it.each([
+    ["the device change", 409],
+    ["the device change", 503],
+    ["the fork save", 409],
+    ["the fork save", 503],
+  ] as const)("%s refused with %i gives the canvas back, and an edit from just before the click is still sent", async (waitsOn, status) => {
+    const { lab, view, answered } = await commitWaitingOn(waitsOn, () => drag(40, false), status);
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+    expect(lab.sent.drafts).toEqual([]);
+    view.unmount();
+    await wait(50);
+    expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 40, y: 0 });
+  });
+
+  it.each(["the device change", "the fork save"] as const)(
+    "the page left while %s waits, and it is refused then: an edit from just before the click is the stored draft",
+    async (waitsOn) => {
+      const { lab, view, answered, atClick } = await commitWaitingOn(waitsOn, () => drag(40, false), 409);
+      view.unmount();
+      await waitFor(() => expect(lab.sent.log).toEqual(["draft", "draft answered"]));
+      answered.release();
+      await wait(100);
+      expect(drawn(lab.fork.canvas)).toEqual(atClick);
+    },
+  );
+
+  it("an edit from just before the click goes out as a draft of the Commit's own canvas while it waits", async () => {
+    const { lab, answered, atClick } = await commitWaitingOn("the device change", () => drag(40, false));
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(1), { timeout: FORK_AUTOSAVE_DELAY_MS + 1000 });
+    expect(drawn(lab.sent.drafts[0])).toEqual(atClick);
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    await wait(FORK_AUTOSAVE_DELAY_MS + 300);
+    expect(lab.sent.drafts).toHaveLength(1);
+    expect(drawn(lab.fork.canvas)).toEqual(atClick);
+  });
+
+  it.each(["before", "after"])("a version preview opened during the Commit and left %s its answer: no edit in between, and none lost", async (left) => {
+    const { lab, view, answered, atClick } = await commitWaitingOn("the fork save");
+    drag(77);
+    const seen = drawn(store());
+    await previewForkVersion(1);
+    if (left === "before") {
+      fireEvent.click(button("Exit preview (v1)"));
+      expect(flowProps.current).toMatchObject({ nodesDraggable: false });
+      drag(78);
+      answered.release();
+    } else {
+      answered.release();
+      await wait(50);
+      fireEvent.click(button("Exit preview (v1)"));
+    }
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    expect(drawn(store())).toEqual(seen);
+    view.unmount();
+    await wait(100);
+    expect(drawn(lab.fork.canvas)).toEqual(seen);
+    expect(seen).toEqual(atClick);
+  });
+
+  it("with no edit since, leaving after a Commit sends no draft", async () => {
+    const { lab, view, answered } = await commitWaitingOn("the fork save", () => drag(40, false));
+    answered.release();
+    await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+    view.unmount();
+    await wait(100);
+    expect(lab.sent.drafts).toEqual([]);
+    expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 40, y: 0 });
+  });
+
+  it("a route typed and not added stays, held, through the Commit, and an import that loads meanwhile changes nothing", async () => {
+    const lab = serve();
+    const router = deviceNode("n-own", "d-own");
+    (router.data as unknown as { device: Record<string, unknown> }).device.connection_type = "Layer 3 Switch";
+    lab.fork.canvas = canvasOf([router]);
+    const config = held();
+    const version = { id: "cv-1", version_number: 1, config: { routes: [{ destination: "10.0.0.0/24", interface: "e1" }] } };
+    server.use(
+      http.get("/api/inventory/devices/d-own/config-versions", () =>
+        HttpResponse.json({ items: [version], total: 1, skip: 0, limit: 1 }),
+      ),
+      http.get("/api/inventory/devices/d-own/config-versions/cv-1", async () => {
+        await config.until;
+        return HttpResponse.json(version);
+      }),
+    );
+    await open("live");
+    reported({ id: "n-own", type: "select", selected: true });
+    const destination = screen.getByLabelText("New destination");
+    fireEvent.change(destination, { target: { value: "10.9.0.0/16" } });
+    const importRoutes = button("Import from device config");
+    await waitFor(() => expect(importRoutes).toBeEnabled());
+    fireEvent.click(importRoutes);
+    const answered = heldAnswer();
+    lab.answer.forkSave = () => answered.until;
+    fireEvent.click(button("Commit to reservation"));
+    await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+    expect(destination).toBeDisabled();
+    config.release();
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "The routes were not imported, because the canvas is read-only. Import them again once it is editable.",
+      ),
+    );
+    expect(store().nodes[0].data).not.toHaveProperty("l3");
+    answered.release();
+    await waitFor(() => expect(destination).toBeEnabled());
+    expect(destination).toHaveValue("10.9.0.0/16");
   });
 });
 

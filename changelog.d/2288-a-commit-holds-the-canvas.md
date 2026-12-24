@@ -1,0 +1,3 @@
+- Fixed: In live edit, the canvas is read-only from the click of Commit until the Commit has ended, and the page says so. Before, a device moved while a Commit was under way counted as saved and was lost when the page was left soon after (#2288), and an edit already stored as a draft while the Commit waited on its device change was replaced by the Commit's older canvas (#2308).
+- Fixed: Routes whose import from the device configuration loads while the canvas is read-only are not written to it, and a message says so (#2288).
+- Manual: Live-editing a reservation says that the canvas is read-only while a commit is under way (#2288).

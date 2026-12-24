@@ -115,6 +115,77 @@ describe("useForkAutosave", () => {
     expect(putForkCanvasMock).not.toHaveBeenCalled();
   });
 
+  // An explicit save names the canvas it carried (issue #2288): an edit made since is
+  // unsaved, whether or not a draft of it went out before the save was stored.
+  describe("markClean with a canvas other than the one held now", () => {
+    async function editedSince() {
+      const hook = renderHook(
+        (props: { canvas: CanvasData }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+        { initialProps: { canvas: canvasWith("committed") } },
+      );
+      hook.rerender({ canvas: canvasWith("edited") });
+      return hook;
+    }
+    const DRAFT = [RES_ID, canvasWith("edited")];
+
+    it("leaves the current one unsaved: leaving sends it", async () => {
+      const { result, unmount } = await editedSince();
+      act(() => result.current.markClean(canvasWith("committed")));
+      unmount();
+      expect(putForkCanvasMock.mock.calls).toEqual([DRAFT]);
+    });
+
+    it("leaves the current one unsaved: a flush sends it, and then leaving sends nothing", async () => {
+      const { result, unmount } = await editedSince();
+      act(() => result.current.markClean(canvasWith("committed")));
+      await act(async () => void (await result.current.flush()));
+      unmount();
+      expect(putForkCanvasMock.mock.calls).toEqual([DRAFT]);
+    });
+
+    it("a draft of the edit stored before the save is sent again by the debounce", async () => {
+      const { result } = await editedSince();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+      expect(putForkCanvasMock.mock.calls).toEqual([DRAFT]);
+      act(() => result.current.markClean(canvasWith("committed")));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+      expect(putForkCanvasMock.mock.calls).toEqual([DRAFT, DRAFT]);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("the canvas held now, named by the save, is sent neither by its waiting timer nor on leaving", async () => {
+      const { result, unmount } = await editedSince();
+      act(() => result.current.markClean(canvasWith("edited")));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(3000)));
+      unmount();
+      expect(putForkCanvasMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("an older draft answered last is not what is stored now: the current one is sent again", async () => {
+    const answers: (() => void)[] = [];
+    putForkCanvasMock.mockImplementation(
+      () => new Promise((resolve) => answers.push(() => resolve({ id: "f-1", valid: true, invalid_edges: [] }))),
+    );
+    const { rerender } = renderHook(
+      (props: { canvas: CanvasData }) =>
+        useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+      { initialProps: { canvas: canvasWith("a") } },
+    );
+    for (const label of ["b", "c"]) {
+      rerender({ canvas: canvasWith(label) });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+    }
+    expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
+    await act(async () => answers[1]());
+    await act(async () => answers[0]());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+    expect(putForkCanvasMock).toHaveBeenCalledTimes(3);
+    expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("c"));
+  });
+
   // The editor stores each line's pathfind answer on the line after every
   // load; that is not an edit, so opening live edit writes nothing. Every
   // other line field still counts, and a PUT sent for an edit carries the
@@ -298,7 +369,7 @@ describe("useForkAutosave", () => {
       const { result, rerender, unmount } = mount();
       rerender({ canvas: canvasWith("a"), enabled: false });
       result.current.forgetBaseline();
-      act(() => result.current.markClean());
+      act(() => result.current.markClean(canvasWith("a")));
       rerender({ canvas: canvasWith("restored"), enabled: true });
       await act(async () => void (await vi.advanceTimersByTimeAsync(3000)));
       expect(putForkCanvasMock).not.toHaveBeenCalled();

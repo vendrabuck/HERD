@@ -14,6 +14,7 @@ import {
   type Edge,
   type EdgeChange,
   type Node,
+  type NodeChangeset,
   type OnConnect,
   type XYPosition,
 } from "@xyflow/react";
@@ -107,6 +108,7 @@ import {
 import { UNKNOWN_DEVICE_LABEL, UNNAMED_DEVICE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
 import { NOMINAL_NODE_SIZE, findFreeCanvasPosition } from "@/lib/canvasPlacement";
 import { revealAfterAdd } from "@/lib/canvasReveal";
+import { viewChangesOnly } from "@/lib/canvasViewChanges";
 import type { CanvasAddRequest } from "@/lib/canvasAdd";
 import {
   isBlockingRouteProblem,
@@ -275,12 +277,15 @@ const NODE_ARIA_LABEL_CONFIG_READ_ONLY = {
 const DUPLICATE_PLACEHOLDER_MESSAGE =
   "This template already has a placeholder: change its instance count instead";
 
-// While a fork restore holds the canvas read-only (TOPO-UIFORK-6, TOPO-UIFORK-15), an AI
-// proposal could be neither placed on it nor decided on.
-const USE_AI_DURING_RESTORE_TEXT =
-  "Not available while the canvas is read-only for a restore.";
-const PROPOSAL_DURING_RESTORE_TEXT =
-  "The AI proposal was not added, because the canvas is read-only for a restore. Generate it again once the canvas is editable.";
+// What holds the live canvas read-only for as long as it lasts: a fork restore
+// (TOPO-UIFORK-6, TOPO-UIFORK-15) or a Commit (TOPO-UIFORK-18). An AI proposal could
+// then be neither placed on it nor decided on, and no control may change it.
+type CanvasHold = "restore" | "Commit";
+const heldControlText = (hold: CanvasHold) =>
+  `Not available while the canvas is read-only for a ${hold}.`;
+const proposalWhileHeldText = (hold: CanvasHold) =>
+  `The AI proposal was not added, because the canvas is read-only for a ${hold}. Generate it again once the canvas is editable.`;
+const HELD_REASON_ID = "canvas-held-reason";
 
 const LAYER_DESCRIPTIONS: Record<EdgeLayerType, string> = {
   L1: "Physical / fiber",
@@ -587,6 +592,13 @@ function TopologyEditorInner() {
   // so: nothing of the canvas held here may be sent over it. The server cannot refuse
   // it, since a draft and a Commit name no revision (TOPO-UIFORK-6, TOPO-UIFORK-15).
   const isHeldByRestore = forkPreview.isRestoring || forkPreview.unsettledRestore !== null;
+  // A Commit sends the canvas it was pressed with, some of it only after its device change
+  // has answered, and names no revision. An edit made meanwhile could be stored as a draft
+  // that the Commit then replaces, so none can be made until its last answer
+  // (TOPO-UIFORK-18, issues #2288 and #2308). The autosave goes on, since an edit made
+  // just before the click is still owed if the Commit fails or the page is left: any draft
+  // it sends holds the canvas the Commit sends.
+  const canvasHold: CanvasHold | null = isHeldByRestore ? "restore" : isCommitting ? "Commit" : null;
 
   // The person's own canvas as a save would send it, whatever is on screen: while a
   // version or a diff stands in for it, the one Exit brings back (TOPO-UI-41,
@@ -605,8 +617,9 @@ function TopologyEditorInner() {
   // made while it is up would corrupt the overlay and, if it ever reached
   // autosave, the draft itself. So does a restore, from its confirm until the
   // restored canvas is on screen: it replaces whatever is there (issue #2241). And
-  // so does a restore no answer settled: an edit made then could never be stored.
-  const isReadOnly = isArchivedFork || isHistoryViewActive || isHeldByRestore;
+  // so does a restore no answer settled: an edit made then could never be stored. And
+  // so does a Commit, from its click until its last answer.
+  const isReadOnly = isArchivedFork || isHistoryViewActive || canvasHold !== null;
   // A stored version (or a fork diff) stands in for the live canvas. The proposal
   // bar is hidden meanwhile, since the items it decides on are not on screen; they
   // and it come back on exit (issue #2228).
@@ -692,6 +705,7 @@ function TopologyEditorInner() {
     (changes: EdgeChangeset<RenderEdge>) => {
       const expanded: EdgeChange<Edge<LayerEdgeData>>[] = [];
       for (const change of changes) {
+        if (isReadOnly && change.type !== "select") continue;
         if (bundleMembers.has(change.id)) {
           if (change.type === "select" || change.type === "remove") {
             for (const id of bundleMembers.get(change.id)!) expanded.push({ ...change, id });
@@ -710,7 +724,15 @@ function TopologyEditorInner() {
       }
       onEdgesChange(new EdgeChangeset(expanded));
     },
-    [onEdgesChange, bundleMembers],
+    [onEdgesChange, bundleMembers, isReadOnly],
+  );
+
+  // A drag under way when the canvas becomes read-only goes on in React Flow, which only
+  // refuses to start one, so what it reports then is kept out of the store.
+  const handleNodesChange = useCallback(
+    (changes: NodeChangeset<Node<CanvasNodeData>>) =>
+      onNodesChange(isReadOnly ? viewChangesOnly(changes) : changes),
+    [onNodesChange, isReadOnly],
   );
 
   // Belt-and-suspenders for node deletion (review item 3, re-examined in the
@@ -733,9 +755,10 @@ function TopologyEditorInner() {
   // that untestable question.
   const handleNodesDelete = useCallback(
     (deleted: Node[]) => {
+      if (isReadOnly) return;
       removeEdgesIncidentToNodes(deleted.map((n) => n.id));
     },
-    [removeEdgesIncidentToNodes],
+    [removeEdgesIncidentToNodes, isReadOnly],
   );
 
   // Reconcile pathfind results back onto each edge so LayerEdge renders the
@@ -798,10 +821,12 @@ function TopologyEditorInner() {
   // selectRoutingPanelNode's own doc comment). isReadOnly already covers both
   // an archived fork's as-built record and a fork-history preview/diff
   // overlay (the same flag every other edit affordance gates on, e.g.
-  // nodesDraggable), so the panel disappears there for free.
+  // nodesDraggable), so the panel disappears there for free. During a Commit it stays,
+  // held, so a route typed and not added yet is still there afterwards.
+  const isHeldByCommitOnly = canvasHold === "Commit" && !isHistoryViewActive;
   const selectedL3Node = useMemo(
-    () => selectRoutingPanelNode(nodes, isReadOnly),
-    [nodes, isReadOnly],
+    () => selectRoutingPanelNode(nodes, isReadOnly && !isHeldByCommitOnly),
+    [nodes, isReadOnly, isHeldByCommitOnly],
   );
 
   // This node's slice of the last validation result (E5), by node_id (the
@@ -960,6 +985,12 @@ function TopologyEditorInner() {
   // as it is: its other consumers (dragging, selecting, drawing lines, the
   // routing panel, the edge grouping) keep their plain-preview behavior.
   const isPaletteLocked = isReadOnly || previewVersion !== null;
+  // For what answers later than the render that asked: a route import still loading.
+  const isPaletteLockedRef = useRef(false);
+  useEffect(() => {
+    isPaletteLockedRef.current = isPaletteLocked;
+  }, [isPaletteLocked]);
+  const takesEdits = useCallback(() => !isPaletteLockedRef.current, []);
   const restoreVersion = useRestoreVersion(id);
   // Issue #1653 review: a Restore is in flight from its click until the
   // restored canvas is on screen or the restore has failed. The mutation's own
@@ -1622,18 +1653,19 @@ function TopologyEditorInner() {
   // overwrite the stored canvas with, or drop, the one on screen, so that must be the
   // person's own, not a version's that landed since or is still loading (issue #2241).
   const endViewForRefusedSaveRef = useRef<() => void>(() => {});
-  // A ref for the same reason: a restore may hold the canvas since Generate was pressed.
-  const heldByRestoreRef = useRef(false);
+  // A ref for the same reason: a restore or a Commit may hold the canvas since Generate
+  // was pressed.
+  const canvasHoldRef = useRef<CanvasHold | null>(null);
   useEffect(() => {
-    heldByRestoreRef.current = isHeldByRestore;
-  }, [isHeldByRestore]);
+    canvasHoldRef.current = canvasHold;
+  }, [canvasHold]);
 
   const handleAIProposal = useCallback(
     (response: AIGenerateResponse) => {
       if (!canvasReady) return;
-      // Its bar is hidden while a restore holds the canvas, so nobody could decide on it.
-      if (heldByRestoreRef.current) {
-        toast.error(PROPOSAL_DURING_RESTORE_TEXT);
+      // Nothing is placed on a held canvas, and nobody could decide on it there.
+      if (canvasHoldRef.current) {
+        toast.error(proposalWhileHeldText(canvasHoldRef.current));
         return;
       }
       // A proposal is reviewed on the live canvas, so a version on screen goes first:
@@ -2112,8 +2144,8 @@ function TopologyEditorInner() {
         return;
       }
 
-      // The reconcile captured this canvas, so cancel any pending draft flush.
-      autosave.markClean();
+      // The reconcile captured this canvas, the one it was sent: no draft of it is owed.
+      autosave.markClean(persistableCanvas);
       canvasDevicesHeld.committed(allDeviceIds, removedDeviceIds);
       setDraftOfVersion(result.version_number);
       // A successful save means any prior routing-intent refusal no longer
@@ -2656,11 +2688,12 @@ function TopologyEditorInner() {
             {LAYER_OPTIONS.map((layer) => (
               <button
                 key={layer}
-                onClick={() => setSelectedEdgeLayer(layer)}
-                title={LAYER_DESCRIPTIONS[layer]}
+                {...holdControl(canvasHold !== null, () => setSelectedEdgeLayer(layer))}
+                aria-describedby={canvasHold ? HELD_REASON_ID : undefined}
+                title={canvasHold ? heldControlText(canvasHold) : LAYER_DESCRIPTIONS[layer]}
                 aria-label={`${layer}: ${LAYER_DESCRIPTIONS[layer]}`}
                 aria-pressed={selectedEdgeLayer === layer}
-                className={`px-3 py-1 rounded text-sm font-medium transition-colors ${
+                className={`px-3 py-1 rounded text-sm font-medium transition-colors ${HELD_CONTROL_CLASS} ${
                   selectedEdgeLayer === layer
                     ? "bg-blue-600 text-white"
                     : "bg-gray-100 text-gray-700 hover:bg-gray-200"
@@ -2712,16 +2745,16 @@ function TopologyEditorInner() {
             </>
           )}
           <div className="ml-auto flex items-center gap-2">
-            {isHeldByRestore && (
-              <span id="use-ai-restore-reason" className="sr-only">
-                {USE_AI_DURING_RESTORE_TEXT}
+            {canvasHold && (
+              <span id={HELD_REASON_ID} className="sr-only">
+                {heldControlText(canvasHold)}
               </span>
             )}
             {aiStatus?.enabled ? (
               <button
-                {...holdControl(isHeldByRestore, () => setShowAIDialog(true))}
-                aria-describedby={isHeldByRestore ? "use-ai-restore-reason" : undefined}
-                title={isHeldByRestore ? USE_AI_DURING_RESTORE_TEXT : undefined}
+                {...holdControl(canvasHold !== null, () => setShowAIDialog(true))}
+                aria-describedby={canvasHold ? HELD_REASON_ID : undefined}
+                title={canvasHold ? heldControlText(canvasHold) : undefined}
                 disabled={!canvasReady}
                 className={`text-sm text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50 ${HELD_CONTROL_CLASS}`}
               >
@@ -2869,7 +2902,17 @@ function TopologyEditorInner() {
 
           {selectedL3Node && (
             <FloatingPanel title="Routing" defaultPosition={{ x: 16, y: 320 }}>
-              <RoutingPanel node={selectedL3Node} problems={routeProblemsForSelectedNode} />
+              <fieldset
+                disabled={canvasHold !== null}
+                aria-describedby={canvasHold ? HELD_REASON_ID : undefined}
+                className="min-w-0"
+              >
+                <RoutingPanel
+                  node={selectedL3Node}
+                  problems={routeProblemsForSelectedNode}
+                  takesEdits={takesEdits}
+                />
+              </fieldset>
             </FloatingPanel>
           )}
 
@@ -2926,7 +2969,7 @@ function TopologyEditorInner() {
             onDragOver={onDragOver}
             nodes={renderNodes}
             edges={renderEdges}
-            onNodesChange={onNodesChange}
+            onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onNodesDelete={handleNodesDelete}
             onConnect={handleConnect}
@@ -2955,6 +2998,8 @@ function TopologyEditorInner() {
             <Background gap={16} size={1} color="#e5e7eb" />
             <Controls
               fitViewOptions={V12_FIT_VIEW_OPTIONS}
+              // Its lock button would make a read-only canvas interactive again.
+              showInteractive={!isReadOnly}
               onZoomIn={() => {
                 viewChosenRef.current = true;
               }}
