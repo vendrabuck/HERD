@@ -3393,7 +3393,8 @@ socket proxy and sends the browser security headers the owner decided on, and th
 images run the locked dependency set. The
 frontend build fails when its bundle breaks its budget, and the frontend's nginx never
 lets a browser reuse a cached `index.html` without asking. One more static test keeps
-every service's reads of another service's answers on one reader (OPS-GUARD-21).
+every service's reads of another service's answers on one reader (OPS-GUARD-21), and one
+keeps product functions from growing past a size limit (OPS-GUARD-22).
 
 **Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`,
 `docker-compose.ai-mock.yml`, `.github/dependabot.yml`, `docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
@@ -3870,6 +3871,19 @@ job, the gates' "Building frontend" step, and the frontend image build).
   which no scanned service reads that way. \
   Enforced in: `services/common/herd_common/upstream_body.py` (`read_json_body`, `read_relayed_body`) \
   Pinned by: `tests/unit/test_upstream_json_reads.py` (`test_a_peers_json_is_read_only_through_the_shared_helper`, `test_the_scan_covers_every_service_and_leaves_out_only_config`, `test_a_service_added_to_the_tree_is_scanned`, `test_a_service_may_parse_text_that_is_no_peers_body`, `test_the_scan_finds_each_form_and_passes_the_helper_call`)
+- **OPS-GUARD-22.** A Python function under `services/*/app/`,
+  `services/common/herd_common/`, or `drivers/` has at most 100 code lines and complexity
+  20, or is listed in the budget file with its present numbers. A listed function may not
+  exceed either of its numbers, and the guard fails until a smaller number is recorded and
+  until the entry of a deleted function is removed. A function that moves keeps its entry
+  by its name when the old place is gone; one renamed in its file keeps it when both
+  numbers are the same. Numbers the `make function-budget` target did not write need a
+  reason in the same line. Lines and complexity are counted from the syntax tree: a
+  comment, a docstring, a blank line, or a reformat changes neither, and a table of
+  constants is one line. The guard does not see code outside functions, the frontend, or
+  whether a reason is a good one. \
+  Enforced in: `tests/unit/function_budget.py` (`judge`, `pair`, `lower`, `MAX_LINES`, `MAX_COMPLEXITY`); `Makefile` (`function-budget`) \
+  Pinned by: `tests/unit/test_function_budget.py` (`test_every_product_function_is_within_the_limit_or_its_budget`, `test_every_service_the_shared_package_and_the_drivers_are_scanned`, `test_a_change_that_must_fail`, `test_a_change_that_must_pass`, `test_only_product_code_is_scanned`, `test_the_limits_are_100_lines_and_complexity_20`, `test_a_raise_without_a_reason_for_its_numbers_fails`, `test_lines`, `test_a_layout_does_not_change_the_size`, `test_complexity`, `test_lower_records_a_gain_and_nothing_else`, `test_make_function_budget_lowers_the_file`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -4552,6 +4566,9 @@ and removed from each service it newly scans; it is a static repository guard, s
 functional, integration, load, and browser tests do not apply to it. The reads it covers
 have their unit and functional tests beside their own rules; no stack test makes a HERD
 service answer an unusable body, since none can be made to.
+
+OPS-GUARD-22 was added with its unit tests run; it is a static repository guard, so
+functional, integration, load, and browser tests do not apply to it.
 
 OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
 and a production `vite build` read for the policy's sources. The stack-free browser tests

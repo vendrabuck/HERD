@@ -1,0 +1,2 @@
+- Tests: `tests/unit/test_function_budget.py` fails when a product function (Python, under the services, `herd_common`, and the drivers) goes over 100 code lines or complexity 20, or when one of the functions already over a limit, listed with their numbers in `tests/unit/function_budget.txt`, grows. After a shrink the smaller number must be recorded; an entry is raised only with a reason in its line (OPS-GUARD-22).
+- Build: `make function-budget` lowers that file to the present sizes and never raises an entry.
