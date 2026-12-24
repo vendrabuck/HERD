@@ -366,8 +366,10 @@ async def test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was(cl
 
 
 async def test_the_add_judges_the_marker_under_its_lock_not_as_first_read(client, fork):
-    """Another edit's removal of B is owed only after this edit read the row."""
+    """Another edit's removal of B is owed only after this edit read the row. An attempt at
+    it began since, too, on a host whose clock is ahead: this edit's stamp is later still."""
     rid = await _book(A)
+    theirs = datetime.now(timezone.utc) + timedelta(days=1)
     real = svc._assert_row_as_read
 
     async def marked_meanwhile(db, *args):
@@ -375,7 +377,7 @@ async def test_the_add_judges_the_marker_under_its_lock_not_as_first_read(client
             await other.execute(
                 update(Reservation)
                 .where(Reservation.id == rid)
-                .values(pending_fork_prune_device_ids=[B])
+                .values(pending_fork_prune_device_ids=[B], pending_fork_prune_attempted_at=theirs)
             )
             await other.commit()
         await real(db, *args)
@@ -383,6 +385,9 @@ async def test_the_add_judges_the_marker_under_its_lock_not_as_first_read(client
     with patch(f"{SVC}._assert_row_as_read", new=marked_meanwhile):
         await _set_devices(client, rid, A, B)
     assert (await _held(rid), await _owed(rid)) == ({A, B}, SQL_NULL)
+    async with Session() as db:
+        stamp = await db.scalar(select(Reservation.pending_fork_prune_attempted_at))
+    assert svc.to_utc_instant(stamp) == theirs + timedelta(microseconds=1)
 
 
 async def test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen(client, fork):
