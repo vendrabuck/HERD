@@ -48,17 +48,17 @@ a commit: a config version create or restore, a schedule, or a dry-run confirm w
 device is deleted (the route's 404), a template, hypervisor, device group, or driver
 deleted after its create committed, and a device deleted before or after an internal
 status write commits; a device deleted before a device or dynamic instance create's "No
-Pool" membership commits answers 404 (a "No Pool" group is made for the test when the
-database holds none); a job whose device is deleted after the scheduler's claim is not
-fired.
+Pool" membership commits answers 404 (a "No Pool" group is made for the test); a job
+whose device is deleted after the scheduler's claim is not fired.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
-HERD_TEST_PG_REQUIRED). Used-ledger scoping (docs/specs/TESTING.md, issue #819): every
-named row this suite writes carries a random tag in its name, but for the "No Pool"
-group it makes when the database holds none; a foreign template, device, port, and
-hypervisor are seeded; every template, device, port, hypervisor, and driver it does
-not own is snapshotted before and after each test and must be unchanged; its own and
-its seeded rows are deleted in a finally.
+HERD_TEST_PG_REQUIRED). Each test runs in a scratch schema of its own (issue #2245), so
+the running stack's outbox relay never sees the activity events of its config versions.
+Used-ledger scoping (docs/specs/TESTING.md, issue #819): every named row a test writes
+carries a random tag in its name, but for the "No Pool" group it makes; a foreign
+template, device, port, and hypervisor are seeded; every template, device, port,
+hypervisor, and driver the test does not own is snapshotted before and after it and
+must be unchanged.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from app.database import get_db
+from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device, DeviceStatus
@@ -81,12 +81,11 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
-from app.models.outbox import OutboxEvent
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.services import apply_scheduler, device_group_service, inventory_service, port_service
 from herd_common.enums import TopologyType
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Delete
@@ -94,9 +93,6 @@ from sqlalchemy.sql.dml import Delete
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
-# The unit-suite conftest sets DB_SCHEMA="", so the mapped tables carry no schema;
-# the live database keeps them under "inventory".
-_CONNECT_ARGS = {"server_settings": {"search_path": "inventory"}}
 ADMIN = {"sub": "00000000-0000-0000-0000-00000000a004", "role": "admin", "username": "pg"}
 # How long a blocked request is given to prove it is blocked.
 BLOCK_SECONDS = 0.5
@@ -121,10 +117,13 @@ def _fail_when_pg_live_cannot_run():
 
 @pytest.fixture
 async def session_factory():
-    engine = create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-    await assert_connected_schema(engine, "inventory")
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    async with scratch_schema(PG_DSN, Base.metadata, "reference_overlap") as schema:
+        engine = create_async_engine(
+            PG_DSN, connect_args={"server_settings": {"search_path": schema}}
+        )
+        await assert_connected_schema(engine, schema)
+        yield async_sessionmaker(engine, expire_on_commit=False)
+        await engine.dispose()
 
 
 @pytest.fixture
@@ -178,27 +177,6 @@ async def _foreign_snapshot(session_factory, tag: str) -> dict:
             "hypervisors": {r[0]: tuple(r[1:]) for r in hypervisors},
             "drivers": {r[0]: tuple(r[1:]) for r in drivers},
         }
-
-
-async def _delete_tagged(session_factory, tag: str) -> None:
-    """Every row named with `tag`, children first (ports go with their devices), and
-    the activity events of the tagged devices' config versions (issue #1945), which
-    have no foreign key to go with them."""
-    async with session_factory() as s:
-        tagged = select(Device.id).where(Device.name.contains(tag))
-        device_ids = [str(d) for d in (await s.execute(tagged)).scalars().all()]
-        if device_ids:
-            await s.execute(
-                delete(OutboxEvent).where(
-                    OutboxEvent.payload["device_id"].as_string().in_(device_ids)
-                )
-            )
-        await s.execute(delete(Port).where(Port.name.contains(tag)))
-        await s.execute(delete(Device).where(Device.name.contains(tag)))
-        await s.execute(delete(DeviceTemplate).where(DeviceTemplate.name.contains(tag)))
-        await s.execute(delete(Hypervisor).where(Hypervisor.name.contains(tag)))
-        await s.execute(delete(DriverPackage).where(DriverPackage.name.contains(tag)))
-        await s.commit()
 
 
 def _driver(tag: str, connection_type: str = "Management") -> DriverPackage:
@@ -277,8 +255,7 @@ async def _count(session_factory, model, *where) -> int:
 @pytest.fixture
 async def ledger(session_factory, tag):
     """A foreign hypervisor, dynamic and device templates, a device, and a port;
-    every row not of this test is snapshotted, and this test's own rows and the
-    seeded ones are deleted."""
+    every row not of this test is snapshotted and compared after."""
     foreign = uuid.uuid4().hex[:10]
     (hv,) = await _add(session_factory, _hypervisor(foreign))
     (drv, hv_drv) = await _add(session_factory, _driver(foreign), _driver(foreign, "Hypervisor"))
@@ -290,16 +267,10 @@ async def ledger(session_factory, tag):
     )
     (device,) = await _add(session_factory, _device(foreign, dev_tpl.id))
     await _add(session_factory, _port(foreign, device.id, port_tpl.id))
-    try:
-        before = await _foreign_snapshot(session_factory, tag)
-        assert all(before.values())
-        try:
-            yield
-        finally:
-            await _delete_tagged(session_factory, tag)
-            assert await _foreign_snapshot(session_factory, tag) == before
-    finally:
-        await _delete_tagged(session_factory, foreign)
+    before = await _foreign_snapshot(session_factory, tag)
+    assert all(before.values())
+    yield
+    assert await _foreign_snapshot(session_factory, tag) == before
 
 
 @contextmanager
@@ -632,21 +603,13 @@ async def configurable_device(session_factory, tag, device_template):
         DeviceConfigApplyJob(
             device_id=device.id,
             version_id=version.id,
-            # Long past, and finished: the live scheduler fires only pending jobs.
             scheduled_for=datetime.now(timezone.utc) - timedelta(days=1),
             dry_run=True,
             status="success",
             created_by=uuid.UUID(ADMIN["sub"]),
         ),
     )
-    yield device, version, dry_run
-    async with session_factory() as s:
-        await s.execute(
-            delete(OutboxEvent).where(
-                OutboxEvent.payload["device_id"].as_string() == str(device.id)
-            )
-        )
-        await s.commit()
+    return device, version, dry_run
 
 
 CONFIG_WRITES = {
