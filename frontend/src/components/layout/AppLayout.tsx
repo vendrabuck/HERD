@@ -6,7 +6,7 @@ import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
-import { PreferencesLoadNotice } from "@/components/layout/PreferencesLoadNotice";
+import { PreferencesNotice } from "@/components/layout/PreferencesNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
@@ -15,7 +15,6 @@ import { useRouteTitle } from "@/hooks/useRouteTitle";
 
 export function AppLayout() {
   const { data: user } = useCurrentUser();
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const account = useAuthStore((s) => s.lastSubject);
   const logout = useLogout();
   const navigate = useNavigate();
@@ -48,8 +47,7 @@ export function AppLayout() {
   useEffect(() => {
     useAuthStore.getState().setUser(user ?? null);
   }, [user]);
-  // The cached user outlives a sign-out until this layout unmounts.
-  usePreferencesLoad(isAuthenticated ? (user?.id ?? null) : null, location.pathname);
+  usePreferencesLoad(location.pathname);
 
   const handleLogout = async () => {
     // A refused logout still signs the user out: logoutUnderRefreshLock clears
@@ -210,7 +208,7 @@ export function AppLayout() {
         </div>
       </header>
 
-      <PreferencesLoadNotice key={account} />
+      <PreferencesNotice key={account} />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">
         {/* Issue #2253: a page holds filters and typed text of its own, so it
