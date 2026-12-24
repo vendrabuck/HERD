@@ -342,10 +342,19 @@ export async function readReservationDeviceIds(
   id: string,
   readMode: ReservationReadMode = "owner",
 ): Promise<string[]> {
+  return (await readReservationAgain(queryClient, id, readMode)).device_ids;
+}
+
+/** The same read, for a caller that also needs when each device joined (issue #2320). */
+export async function readReservationAgain(
+  queryClient: QueryClient,
+  id: string,
+  readMode: ReservationReadMode = "owner",
+): Promise<Reservation> {
   const read = await queryClient.fetchQuery({ ...reservationRead(id, readMode), staleTime: 0 });
   // An answer with no list of ids is no answer: read as "none held", it would drop them.
   if (!isStringList(read?.device_ids)) throw new Error("The reservation answer could not be read");
-  return read.device_ids;
+  return read;
 }
 
 export function useReservation(

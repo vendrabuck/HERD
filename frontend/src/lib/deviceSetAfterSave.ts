@@ -34,9 +34,10 @@ export const TAKE_LINE_OFF_IN_LIVE_EDIT_TEXT =
 
 export const TAKE_REFUSED_OFF_TEXT =
   "Take each refused device off the canvas, or ask an admin for access to it, then commit.";
-/** After a 403, whose sentence does not say which device it is about. */
+/** After a 403, whose sentence does not say which device it is about: one that stays on
+ * the reservation, drawn on the canvas or not. */
 export const ASK_FOR_ACCESS_TEXT =
-  "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. Ask an admin for access to it, then commit.";
+  "One of the reservation's devices is no longer visible to you, or to the reservation's owner. Ask an admin for access to it and commit again before you leave this page, or ask the admin to make the change.";
 export const RELOAD_RESERVATION_TEXT = "Reload the page to see the reservation as it is now.";
 
 const TOAST_ID = "device-set-after-save";

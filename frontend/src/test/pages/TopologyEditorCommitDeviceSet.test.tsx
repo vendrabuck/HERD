@@ -3,7 +3,7 @@
 // answering at the network: it holds the booked set with when each device joined, the
 // draft, and the saved versions, so a second Commit is judged on what the first left.
 import { delay, http, HttpResponse } from "msw";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route } from "react-router-dom";
@@ -38,7 +38,11 @@ import { waitForCanvasReady } from "../canvasReady";
 import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useTopologyStore } from "@/stores/topologyStore";
-import { COMMITTED_CANVAS_UNREAD_TEXT, NO_DEVICE_COMMIT_TEXT } from "@/lib/deviceSetAfterSave";
+import {
+  COMMITTED_CANVAS_UNREAD_TEXT,
+  NO_DEVICE_COMMIT_TEXT,
+  RESERVATION_UNREAD_COMMIT_TEXT,
+} from "@/lib/deviceSetAfterSave";
 
 const TOPO_ID = "topo-1";
 const RES_ID = "res-1";
@@ -57,7 +61,7 @@ const node = (deviceId: string) => ({
   },
 });
 const canvasOf = (...ids: string[]) => ({ nodes: ids.map(node), edges: [], selectedEdgeLayer: "L2" });
-type Canvas = ReturnType<typeof canvasOf>;
+type Canvas = ReturnType<typeof canvasOf> & { draftOfVersion?: number };
 const drawnIn = (canvas: Canvas) => canvas.nodes.map((n) => n.data.device.id);
 
 interface LabStart {
@@ -76,6 +80,7 @@ function startLab({ booked, draft, saved }: LabStart) {
     /** What was sent, in order. A PATCH is the device set it named. */
     sent: [] as (string | string[])[],
     versionReads: 0,
+    refuseReservation: [] as (() => Response)[],
     restores: 0,
     // An answer put in place of the service's own, once each.
     refusePatch: [] as (() => Response)[],
@@ -165,7 +170,7 @@ function startLab({ booked, draft, saved }: LabStart) {
       lab.booked = Object.fromEntries(ids.map((id) => [id, lab.booked[id] ?? JOINED_LATER]));
       return HttpResponse.json(reservation());
     }),
-    http.get(base, () => HttpResponse.json(reservation())),
+    http.get(base, () => lab.refuseReservation.shift()?.() ?? HttpResponse.json(reservation())),
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: false })),
     http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
       HttpResponse.json({
@@ -221,12 +226,14 @@ const takeOff = (id: string) =>
 
 /** Restores a version from the history panel and waits until its canvas is on screen. */
 async function restore(lab: Lab, name: string) {
+  const before = lab.restores;
   fireEvent.click(screen.getByRole("button", { name: "History" }));
   const row = (await screen.findByText(name, { selector: "span" })).closest("div.px-4") as HTMLElement;
   fireEvent.click(within(row).getByRole("button", { name: "Restore" }));
   const dialog = (await screen.findByText(`Restore ${name}?`)).closest("dialog") as HTMLElement;
   fireEvent.click(within(dialog).getByRole("button", { name: "Restore" }));
-  await waitFor(() => expect(lab.restores).toBe(1));
+  await waitFor(() => expect(lab.restores).toBe(before + 1));
+  fireEvent.click(screen.getByRole("button", { name: "History" }));
   await waitFor(() => expect(commitButton()).toBeEnabled());
 }
 
@@ -355,6 +362,28 @@ describe("a device the person took off the canvas leaves the reservation (issue 
     expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
   });
 
+  it("when the draft was stored before a newer version, from one that draws it", async () => {
+    const lab = startLab({ ...start, draft: { ...canvasOf("a"), draftOfVersion: 1 } });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: JOINED_LATER });
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
+  });
+
+  it("when it joined in the instant the version was saved", async () => {
+    const lab = startLab({ ...start, booked: { ...start.booked, b: SAVED_AT }, draft: canvasOf("a") });
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
+  });
+
+  it("nothing is sent when the reservation cannot be read again for it, and the next Commit carries it out", async () => {
+    const lab = startLab({ ...start, draft: canvasOf("a") });
+    await openEditor();
+    lab.refuseReservation.push(refusal(503, "Reservations service unavailable"));
+    expect(await commit(lab)).toEqual([]);
+    expect(errorTexts()).toEqual([RESERVATION_UNREAD_COMMIT_TEXT]);
+    expect(await commit(lab)).toEqual(["save", ["a", "x"]]);
+  });
+
   it("when a version was restored that does not draw it", async () => {
     const lab = startLab({ ...start, saved: canvasOf("a") });
     lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
@@ -426,6 +455,82 @@ describe("a device the person took off the canvas leaves the reservation (issue 
 describe("a device the person did not take off stays (issue #2320)", () => {
   const start: LabStart = { booked: { ...drawnTwo, x: BOOKED_AT }, saved: canvasOf("a", "b") };
 
+  // An editor opened before a Commit elsewhere stores its older canvas over the draft.
+  it("committed elsewhere, missing from the draft this page stored since, once opened again", async () => {
+    const lab = startLab(start);
+    await openEditor();
+    lab.booked.n = SAVED_AT;
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b", "n"), created_at: JOINED_LATER });
+    lab.draft = lab.versions[1].canvas;
+    takeOff("b");
+    // Leaving the page stores the draft, which names the version it was edited from.
+    cleanup();
+    await waitFor(() => expect(drawnIn(lab.draft!)).toEqual(["a"]));
+    expect(lab.draft!.draftOfVersion).toBe(1);
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save", ["a", "x", "n"]]);
+    expect(lab.draft!.draftOfVersion).toBeUndefined();
+    // The next draft is one of the version that Commit saved.
+    draw("x");
+    cleanup();
+    await waitFor(() => expect(lab.draft!.draftOfVersion).toBe(3));
+  });
+
+  it.each([0, 9])("when the draft names version %d, which is not listed", async (draftOfVersion) => {
+    const lab = startLab({ ...start, draft: { ...canvasOf("a"), draftOfVersion } });
+    await openEditor();
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("drawn only by a version that was restored and then replaced by another", async () => {
+    const lab = startLab({ ...start, saved: canvasOf("a", "b", "x") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
+    lab.draft = canvasOf("a", "b");
+    await openEditor();
+    await restore(lab, "v1");
+    await restore(lab, "v2");
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("drawn by a restored version, taken off by a Commit, then added again elsewhere", async () => {
+    const lab = startLab({ ...start, saved: canvasOf("a", "b", "x") });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
+    lab.draft = canvasOf("a", "b");
+    await openEditor();
+    await restore(lab, "v1");
+    takeOff("x");
+    expect(await commit(lab)).toEqual(["save", ["a", "b"]]);
+    lab.booked.x = JOINED_LATER;
+    // The first of these tells the page that x is booked again; its save is refused.
+    draw("n");
+    lab.refuseSave.push(refusal(409, "Reservation is not ACTIVE"));
+    expect(await commit(lab)).toEqual([["a", "b", "x", "n"], "save"]);
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("stored as proposed in a restored version, which leaves it out, then added elsewhere", async () => {
+    const proposed = canvasOf("a", "b", "p");
+    Object.assign(proposed.nodes[2].data, { isProposal: true });
+    const lab = startLab({ ...start, saved: proposed });
+    lab.versions.push({ id: "fv-2", canvas: canvasOf("a", "b"), created_at: SAVED_AT });
+    lab.draft = canvasOf("a", "b");
+    await openEditor();
+    await restore(lab, "v1");
+    lab.booked.p = JOINED_LATER;
+    // The first of these tells the page that p is booked; its save is refused.
+    draw("n");
+    lab.refuseSave.push(refusal(409, "Reservation is not ACTIVE"));
+    expect(await commit(lab)).toEqual([["a", "b", "x", "p", "n"], "save"]);
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("taken off in an earlier visit, then removed and added again elsewhere while the page is open", async () => {
+    const lab = startLab({ ...start, draft: canvasOf("a") });
+    await openEditor();
+    lab.booked.b = JOINED_LATER;
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
   it("put on the canvas and taken off again with no Commit between", async () => {
     const lab = startLab(start);
     await openEditor();
@@ -496,6 +601,16 @@ describe("a device the person did not take off stays (issue #2320)", () => {
     const lab = startLab({ ...start, draft: null });
     await openEditor();
     draw("a");
+    expect(await commit(lab)).toEqual(["save"]);
+  });
+
+  it("when the stored draft held no canvas, and the page then stored one", async () => {
+    const lab = startLab({ ...start, draft: null });
+    await openEditor();
+    draw("a");
+    cleanup();
+    await waitFor(() => expect(lab.draft?.draftOfVersion).toBe(0));
+    await openEditor();
     expect(await commit(lab)).toEqual(["save"]);
   });
 

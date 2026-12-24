@@ -66,8 +66,8 @@ describe("deviceSetAfterSaveText", () => {
 
   it("tells a person refused access what they can do, though the answer names no device", () => {
     expect(ASK_FOR_ACCESS_TEXT).toBe(
-      "One of the devices on the canvas is no longer visible to you, or to the reservation's owner. " +
-        "Ask an admin for access to it, then commit.",
+      "One of the reservation's devices is no longer visible to you, or to the reservation's owner. " +
+        "Ask an admin for access to it and commit again before you leave this page, or ask the admin to make the change.",
     );
   });
 

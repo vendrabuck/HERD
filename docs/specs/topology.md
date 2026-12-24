@@ -2780,8 +2780,10 @@ reservation's fork opens read-only.
   says the removal was not confirmed, not that the devices are still booked. It says to
   commit again only where a second try can succeed: with no answer, a status of 500 or
   more, 408, 429, and RES-PATCH-15's concurrent-edit 409. After a 403, whose sentence names
-  no device, it says that one of the devices on the canvas is no longer visible to the
-  person or to the reservation's owner, and to ask an admin for access. An add refused for a line of the
+  no device, it says that one of the reservation's devices, which may be one the canvas does
+  not draw, is no longer visible to the person or to the reservation's owner, and to ask an
+  admin for access and commit again before leaving the page, or to ask the admin to make the
+  change. An add refused for a line of the
   reservation's own wiring (RES-PATCH-8) says so, and that the last committed canvas has
   the line, and to commit without the new devices first. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`); `frontend/src/lib/deviceSetAfterSave.ts` (`deviceSetAfterSaveText`, `toastDeviceSetAfterSave`, `NO_DEVICE_COMMIT_TEXT`, `COMMIT_WITHOUT_NEW_DEVICES_TEXT`) \
@@ -2812,7 +2814,9 @@ reservation's fork opens read-only.
   edit, so neither the debounce nor the flush on leaving sends a PUT for it, while every
   other field of a line's data still counts. A PUT sent for an edit carries the whole canvas,
   the path answers included, but nothing of an AI proposal under review, which on its own
-  sends no PUT (TOPO-UI-39). \
+  sends no PUT (TOPO-UI-39). It also names the saved version the canvas was edited from, as
+  `draftOfVersion` beside the nodes (TOPO-UIFORK-17): the one the stored draft named when
+  the page opened it, else the last one then, and after a Commit the version it saved. \
   Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`, `forgetBaseline`, `FORK_AUTOSAVE_DELAY_MS`, `canvasSignature`, `EDGE_COMPUTED_FIELDS`) \
   Pinned by: `frontend/src/test/hooks/useForkAutosave.test.tsx` (`does not autosave the freshly loaded canvas (baseline is not an edit)`, `debounces rapid edits into a single PUT of the final canvas`, `flushes an unsaved draft on unmount (navigate-away)`, `stays inert when disabled (read-only fork)`, `landing after the load is not an edit: no PUT, no flush on unmount`, `an edit after it sends one PUT carrying the answer`, `a change to %s is still an edit`, `an edit undone before the delay sends nothing`); `frontend/src/test/pages/TopologyEditorForkMode.test.tsx` (`opening live edit sends no draft PUT past the autosave delay; the first edit sends exactly one`, `leaving live edit after the path answers landed, with no edit, sends no draft PUT`)
 - **TOPO-UIFORK-5.** An archived fork, or a fork while a version is previewed or compared
@@ -3023,32 +3027,38 @@ reservation's fork opens read-only.
   did on the canvas (issue #2320). A device the canvas draws and the reservation does not
   hold is added. A booked device the canvas does not draw is taken off only when the
   person took it off the canvas, which is so for:
-  - a device the fork's canvas held when this page opened it, when it restored a version
-    onto it, or when it last committed it, and one a Commit of this page added, also
+  - a device the fork's canvas held when this page opened it or last committed it, one of
+    the version last restored onto it since, and one a Commit of this page added, also
     when no save followed;
   - a device a Commit of this page took off whose removal was refused or not confirmed:
     the next Commit takes it off;
-  - a device the opened draft did not draw and the last saved version did, taken off in an
-    earlier visit, when it was on the reservation as that version was saved
-    (`device_added_at`, RES-VIEW-11, no later than the version's `created_at`). The version
-    is read for this only when a booked device could be decided by it.
+  - a device the opened draft did not draw and the saved version it was edited from did,
+    taken off in an earlier visit, when it was on the reservation as that version was saved
+    (`device_added_at`, RES-VIEW-11, no later than the version's `created_at`). That version
+    is the one the draft names (`draftOfVersion`, TOPO-UIFORK-4), or the last one when it
+    names none: a Commit stores its canvas as both, and a restore replaces the draft. It is
+    read for this only when a booked device could be decided by it, and the reservation is
+    read again before such a device is taken off.
 
-  Every other booked device stays, and no request leaves it out and no message names it: a
-  dynamic instance (ADR 0004), a device added with Edit Resources, by its owner or an admin,
-  one the topology stopped drawing before activation, and one removed and added again
-  since the last version, which that version still draws when the removal released no
-  wire (TOPO-FVER-4). It leaves by Edit Resources. What cannot be told is
-  not taken off: a device whose join time the answer does not give, any device when the
-  fork had no stored canvas, and, once the page has been left, a device whose removal
-  was refused after the save. When the last version is needed and cannot be read, nothing is
-  sent, and the page says `Could not read the last committed canvas, so nothing was
+  Every other booked device stays, and no request leaves it out and no message names it as
+  taken off: a dynamic instance (ADR 0004), a device added with Edit Resources, by its owner or an admin,
+  one the topology stopped drawing before activation, one removed and added again since the
+  draft's version, which that version still draws when the removal released no wire
+  (TOPO-FVER-4), and one that only a version newer than the draft's own draws, since an
+  editor opened before that version was committed stored its older canvas over the draft. It
+  leaves by Edit Resources. What cannot be told is not taken off: a device whose join time
+  the answer does not give, any device when the fork had no stored canvas or the draft names
+  a version that is not listed, and, once the page has been left, a device whose removal was
+  not accepted after the save. When the draft's version is needed and cannot be read, nothing
+  is sent, and the page says `Could not read the last committed canvas, so nothing was
   committed. Commit again to retry.` A PATCH names the whole set, so each one is made from
   the set as read right before it: a device added elsewhere while the editor is open stays.
-  When that read fails before an add, nothing is sent and the page says the reservation
-  could not be loaded; when it fails after the save, the message is that of a removal not
-  accepted (TOPO-UIFORK-2). A change made elsewhere between that read and the PATCH is not
+  When that read fails before an add, or the read that comes before a device is taken off by
+  its draft's version does, nothing is sent and the page says the reservation could not be
+  loaded; when it fails after the save, the message is that of a removal not accepted
+  (TOPO-UIFORK-2). A change made elsewhere between that read and the PATCH is not
   seen: the PATCH names no version of the set. \
-  Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `handleDraftReplaced`); `frontend/src/hooks/useForkVersionPreview.ts` (`onDraftReplaced`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`); `frontend/src/lib/deviceSetAfterSave.ts` (`COMMITTED_CANVAS_UNREAD_TEXT`, `RESERVATION_UNREAD_COMMIT_TEXT`) \
+  Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleCommitToReservation`, `handleDraftReplaced`); `frontend/src/hooks/useForkVersionPreview.ts` (`onDraftReplaced`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`, `readReservationAgain`); `frontend/src/lib/deviceSetAfterSave.ts` (`COMMITTED_CANVAS_UNREAD_TEXT`, `RESERVATION_UNREAD_COMMIT_TEXT`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorCommitDeviceSet.test.tsx` (`%s, which the canvas does not hold (issue #2320)`, `a device the person took off the canvas leaves the reservation (issue #2320)`, `a device the person did not take off stays (issue #2320)`, `a Commit that would leave no device is refused before anything is sent`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_the_canvas_does_not_draw_stays_through_a_commit`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_booked_device_the_canvas_never_drew_stays_through_a_commit`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends

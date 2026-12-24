@@ -33,6 +33,7 @@ import {
   validateTopology,
 } from "@/api/topologies";
 import {
+  readReservationAgain,
   readReservationDeviceIds,
   useReservation,
   useUpdateReservation,
@@ -554,6 +555,9 @@ function TopologyEditorInner() {
   const forgetDraftBaselineRef = useRef<() => void>(() => {});
   // Which booked devices a Commit takes off the reservation (TOPO-UIFORK-17).
   const canvasDevicesHeld = useCanvasDevicesHeld(reservationId);
+  // The saved version the canvas on screen was edited from, which each draft names
+  // (TOPO-UIFORK-17); null until the fork's canvas is on screen.
+  const [draftOfVersion, setDraftOfVersion] = useState<number | null>(null);
   const handleDraftReplaced = useCallback(
     (restored: Node<CanvasNodeData>[]) => {
       canvasDevicesHeld.restored(restored);
@@ -1093,7 +1097,9 @@ function TopologyEditorInner() {
                 persisted,
                 (canvas) => {
                   if (!isCurrent()) return;
-                  canvasDevicesHeld.opened(canvas.nodes, fork.versions);
+                  setDraftOfVersion(
+                    canvasDevicesHeld.opened(canvas.nodes, fork.versions, persisted.draftOfVersion),
+                  );
                   loadCanvas(canvas);
                   toastLeftOutProposal(
                     persisted,
@@ -1105,7 +1111,7 @@ function TopologyEditorInner() {
               )
             : Promise.resolve().then(() => {
                 if (!isCurrent()) return;
-                canvasDevicesHeld.opened(null, fork.versions);
+                setDraftOfVersion(canvasDevicesHeld.opened(null, fork.versions));
                 clearTopology();
               });
         void readHeldDeviceIds(persisted).then(
@@ -1165,9 +1171,13 @@ function TopologyEditorInner() {
   const handleDraftValidated = useCallback((result: ForkCanvasDraftResult) => {
     setServerEdgeProblems(serverEdgeProblemsFrom(result.invalid_edges));
   }, []);
+  const draftCanvas = useMemo<CanvasData>(
+    () => (draftOfVersion === null ? persistableCanvas : { ...persistableCanvas, draftOfVersion }),
+    [persistableCanvas, draftOfVersion],
+  );
   const autosave = useForkAutosave({
     reservationId: isLiveEdit ? reservationId : null,
-    canvas: persistableCanvas,
+    canvas: draftCanvas,
     enabled: isLiveEdit && !isArchivedFork && !isHeldByRestore && forkLoaded,
     onDraftValidated: handleDraftValidated,
   });
@@ -1968,10 +1978,18 @@ function TopologyEditorInner() {
       // Only what the person took off the canvas leaves the reservation, never a booked
       // device the canvas did not hold (TOPO-UIFORK-17, issue #2320).
       let removedDeviceIds: string[];
+      let unread = COMMITTED_CANVAS_UNREAD_TEXT;
       try {
-        removedDeviceIds = await canvasDevicesHeld.takenOff(liveReservation, allDeviceIds);
+        removedDeviceIds = await canvasDevicesHeld.takenOff(liveReservation, allDeviceIds, () => {
+          unread = RESERVATION_UNREAD_COMMIT_TEXT;
+          return readReservationAgain(
+            queryClient,
+            reservationId,
+            reservationReadAs(editorUser) ?? undefined,
+          );
+        });
       } catch {
-        toast.error(COMMITTED_CANVAS_UNREAD_TEXT);
+        toast.error(unread);
         return;
       }
       // An empty device set is refused (RES-PATCH-6): said before the save, so the
@@ -2094,6 +2112,7 @@ function TopologyEditorInner() {
       // The reconcile captured this canvas, so cancel any pending draft flush.
       autosave.markClean();
       canvasDevicesHeld.committed(allDeviceIds, removedDeviceIds);
+      setDraftOfVersion(result.version_number);
       // A successful save means any prior routing-intent refusal no longer
       // applies to what is now on the fork (issue #34): clear rather than
       // leave a stale red badge/reason line from before this commit.
