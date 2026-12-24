@@ -722,6 +722,7 @@ describe("a fork Restore is read-only until the restored canvas is on screen (is
       expect(layer).toHaveAttribute("title", reason);
       fireEvent.click(layer);
       expect(store().selectedEdgeLayer).toBe("L2");
+      expect(screen.queryByRole("button", { name: "Connect selected" })).toBeNull();
       expect(aiDialogProps.current).toMatchObject({ open: false });
       propose(generated);
       expect(onScreen()).toEqual(["n-own"]);
@@ -1351,6 +1352,7 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     drag(77);
     const seen = drawn(store());
     await previewForkVersion(1);
+    expect(screen.queryByRole("button", { name: "Connect selected" })).toBeNull();
     if (left === "before") {
       fireEvent.click(button("Exit preview (v1)"));
       expect(flowProps.current).toMatchObject({ nodesDraggable: false });
@@ -1445,7 +1447,11 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     await open("live");
     try {
       act(() => onlineManager.setOnline(false));
+      // Pressed from the keyboard, the button has the focus, and keeps it: only a field is left.
+      act(() => button("Commit to reservation").focus());
       fireEvent.click(button("Commit to reservation"));
+      expect(button("Commit to reservation")).toHaveFocus();
+      expect(toastError.mock.calls[0][1]).toMatchObject({ duration: Infinity });
       expect(toastText(toastError.mock.calls[0][0])).toContain(
         "Nothing was committed, because the browser is offline. Your canvas is unchanged. Commit again once you are back online.",
       );
