@@ -92,6 +92,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._fork_prune_permits import GivingPermits
 from tests._prune_marker_snapshot import SQL_NULL, foreign_marker_violations
 from tests._scratch_ledger import scratch_ledger
 
@@ -574,7 +575,7 @@ def _cabling_by_reservation(ticks: list[list[uuid.UUID]], succeeds: set[uuid.UUI
 
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     )
 
 

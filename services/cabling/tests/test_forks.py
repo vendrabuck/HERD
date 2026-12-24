@@ -94,7 +94,7 @@ def test_fork_mutating_routes_load_the_fork_row_for_update():
     hold window, so it would keep passing even if a future edit quietly dropped
     for_update=True from one of the routes below. This test closes that gap by
     reading each route function's own source and pinning the exact call shape:
-    restore, the loose canvas PUT, save, and prune-devices must all load locked,
+    restore, the loose canvas PUT, save, prune-permit, and prune-devices must all load locked,
     while the two GET routes must stay unlocked since they only ever read.
     """
     import inspect
@@ -105,6 +105,7 @@ def test_fork_mutating_routes_load_the_fork_row_for_update():
         "restore_fork_version_internal",
         "update_fork_canvas_internal",
         "save_fork_internal",
+        "issue_fork_prune_permit_internal",
         "prune_fork_devices_internal",
     ):
         source = inspect.getsource(getattr(forks_module, fn_name))

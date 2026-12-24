@@ -2460,6 +2460,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/cabling/internal/forks/{reservation_id}/canvas` | PUT | internal | internal | internal |
 | `/api/cabling/internal/forks/{reservation_id}/save` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/{reservation_id}/validate` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/prune-permit` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/{reservation_id}/prune-devices` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/{reservation_id}/archive` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/{reservation_id}/versions/{vid}` | GET | internal | internal | internal |

@@ -46,6 +46,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from tests._fork_prune import prune_fork
+
 TOKEN = "test-internal-token"
 HDR = {"X-Internal-Token": TOKEN}
 
@@ -754,9 +756,7 @@ async def test_prune_keeps_the_paths_of_the_links_left(client, types):
     rid = await _new_fork(client)
     with_d5 = _canvas([d1, d2, s2, d5], [(0, 1), (0, 2), (3, 1)], ["A", "B", "C"])
     await _save(client, rid, with_d5)
-    pruned = await client.post(
-        f"/internal/forks/{rid}/prune-devices", json={"device_ids": [str(d5)]}, headers=HDR
-    )
+    pruned = await prune_fork(client, rid, [d5], HDR)
     assert pruned.status_code == 200, pruned.text
     stored = await _latest_link_paths(rid)
     assert sorted(entry["link"] for entry in stored) == sorted(

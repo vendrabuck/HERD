@@ -78,6 +78,10 @@
     ],
     [
       "POST",
+      "/internal/forks/{reservation_id}/prune-permit"
+    ],
+    [
+      "POST",
       "/internal/forks/{reservation_id}/save"
     ],
     [
@@ -525,12 +529,25 @@
       ],
       "type": "object"
     },
-    "ForkPruneRequest": {
+    "ForkPrunePermitResponse": {
       "properties": {
-        "device_ids": "array"
+        "fork_id": "string",
+        "permit": "string"
       },
       "required": [
-        "device_ids"
+        "fork_id",
+        "permit"
+      ],
+      "type": "object"
+    },
+    "ForkPruneRequest": {
+      "properties": {
+        "device_ids": "array",
+        "permit": "string"
+      },
+      "required": [
+        "device_ids",
+        "permit"
       ],
       "type": "object"
     },

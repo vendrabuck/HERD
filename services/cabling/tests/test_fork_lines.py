@@ -26,6 +26,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._fork_prune import prune_fork
+
 pytestmark = pytest.mark.asyncio
 
 HDR = {"X-Internal-Token": "test-internal-token"}
@@ -336,11 +338,7 @@ async def case(request, client):
 
 
 async def _prune(client, rid, *devices) -> dict:
-    resp = await client.post(
-        f"/internal/forks/{rid}/prune-devices",
-        json={"device_ids": [str(d) for d in devices]},
-        headers=HDR,
-    )
+    resp = await prune_fork(client, rid, devices, HDR)
     assert resp.status_code == 200, resp.text
     return resp.json()
 

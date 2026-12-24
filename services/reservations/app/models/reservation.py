@@ -185,7 +185,8 @@ class Reservation(Base):
     # Durable fork-prune marker (issue #462): device ids (JSON list of UUID strings)
     # removed from this ACTIVE reservation whose fork wiring release has not yet
     # converged. Written in the SAME transaction as the device-set edit, cleared per
-    # id when cabling's prune-devices call succeeds, and retried each tick by the
+    # id when cabling's prune-devices call succeeds or the device is booked again
+    # (RES-FORK-26), and retried each tick by the
     # expiration sweep's pending-prune reconciler while it is non-null. Null means
     # nothing pending. Stored states are exactly two: SQL NULL (nothing pending) or a
     # non-empty list. `none_as_null=True` is load-bearing (issue #1522): the generic

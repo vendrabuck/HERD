@@ -2838,7 +2838,11 @@ async def test_prune_fork_devices_handler_releases_wiring():
     """prune_fork_devices_internal releases a removed device's saved wiring and
     reports it as changed (routes/forks.py lines 460-475)."""
     from app.config import settings
-    from app.routes.forks import prune_fork_devices_internal, save_fork_internal
+    from app.routes.forks import (
+        issue_fork_prune_permit_internal,
+        prune_fork_devices_internal,
+        save_fork_internal,
+    )
     from app.schemas.fork import ForkPruneRequest, ForkSaveRequest
 
     a, b = uuid.uuid4(), uuid.uuid4()
@@ -2867,9 +2871,12 @@ async def test_prune_fork_devices_handler_releases_wiring():
 
     async with TestSession() as db:
         with patch.object(settings, "internal_api_token", "tok"):
+            given = await issue_fork_prune_permit_internal(
+                reservation_id=rid, x_internal_token="tok", db=db
+            )
             resp = await prune_fork_devices_internal(
                 reservation_id=rid,
-                body=ForkPruneRequest(device_ids=[a]),
+                body=ForkPruneRequest(device_ids=[a], permit=given.permit),
                 x_internal_token="tok",
                 db=db,
             )
@@ -2898,7 +2905,7 @@ async def test_prune_fork_devices_handler_refuses_archived():
             with pytest.raises(HTTPException) as exc:
                 await prune_fork_devices_internal(
                     reservation_id=rid,
-                    body=ForkPruneRequest(device_ids=[uuid.uuid4()]),
+                    body=ForkPruneRequest(device_ids=[uuid.uuid4()], permit="any"),
                     x_internal_token="tok",
                     db=db,
                 )

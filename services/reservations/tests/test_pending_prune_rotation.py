@@ -49,6 +49,8 @@ from sqlalchemy import Text, event, literal, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._fork_prune_permits import GivingPermits
+
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 USER_ID = uuid.uuid4()
@@ -171,7 +173,7 @@ def _cabling(ticks: list[list[uuid.UUID]], succeeds: set[uuid.UUID]):
 
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=AsyncMock(side_effect=fork_call),
+        new=GivingPermits(AsyncMock(side_effect=fork_call)),
     )
 
 
@@ -305,7 +307,7 @@ def _sweep_cabling(status_code: int | None):
         # A 404 is cabling's own "no fork", the only one that can converge.
         detail = "Fork not found" if status_code == 404 else "x"
         mock = AsyncMock(return_value=_resp(status_code, {"detail": detail}))
-    return patch("app.services.reservation_service._cabling_fork_call", new=mock)
+    return patch("app.services.reservation_service._cabling_fork_call", new=GivingPermits(mock))
 
 
 # (status, stored marker, topology, cabling's answer or None for unreachable, the

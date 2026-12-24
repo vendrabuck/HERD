@@ -23,6 +23,7 @@ seeding convention.
 """
 
 import asyncio
+import contextlib
 import io
 import tarfile
 import uuid
@@ -34,6 +35,7 @@ import pytest
 
 from ._device_teardown import delete_device_checked
 from ._topology_teardown import delete_topology_checked
+from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -593,3 +595,102 @@ async def test_a_device_added_again_joined_after_the_version_that_draws_it(
             await admin_client.delete(f"/reservations/{reservation_id}")
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
+
+
+def _sql(statement: str) -> str:
+    done = _psql(statement, tuples_only=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+@contextlib.contextmanager
+def _a_version_without_the_device_is_refused(fork_id: str, device_id: str):
+    """While this holds, cabling's database refuses any version of this ONE fork whose
+    canvas does not draw the device: a prune of the device fails and stays owed, and a
+    Commit that draws it is saved. Yields a call that ends it early."""
+    name = f"int_refuse_prune_{uuid.uuid4().hex[:12]}"
+    fork, device = uuid.UUID(fork_id), uuid.UUID(device_id)
+
+    def end() -> None:
+        _sql(
+            f"DROP TRIGGER IF EXISTS {name} ON cabling.fork_versions;"
+            f" DROP FUNCTION IF EXISTS cabling.{name}()"
+        )
+
+    _sql(
+        f"CREATE FUNCTION cabling.{name}() RETURNS trigger LANGUAGE plpgsql AS"
+        " $$ BEGIN RAISE EXCEPTION 'refused by an integration test'; END $$;"
+        f" CREATE TRIGGER {name} BEFORE INSERT ON cabling.fork_versions FOR EACH ROW"
+        f" WHEN (NEW.fork_id = '{fork}' AND NEW.canvas_data::text NOT LIKE '%{device}%')"
+        f" EXECUTE FUNCTION cabling.{name}()"
+    )
+    try:
+        yield end
+    finally:
+        end()
+
+
+@pytest.mark.timeout(150)
+async def test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed(
+    admin_client, wired_line
+):
+    """RES-FORK-26 (issue #2379), the issue's steps. B and C are taken off while cabling
+    cannot carry out the prune, and B is added again. B's line is never released, B stays
+    on the stored draft, no version is saved without it, and it stays on the reservation,
+    through a Commit, a later draft, and the sweep's retry of what is still owed for C."""
+    reservation_id, a, b, c = wired_line
+
+    async def fork() -> dict:
+        resp = await admin_client.get(f"/reservations/{reservation_id}/fork")
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def owed() -> str:
+        return _sql(
+            "SELECT coalesce(pending_fork_prune_device_ids::text, 'nothing')"
+            f" FROM reservations.reservations WHERE id = '{uuid.UUID(reservation_id)}'"
+        )
+
+    async def set_devices(device_ids: list[str]) -> None:
+        resp = await admin_client.patch(
+            f"/reservations/{reservation_id}", json={"device_ids": device_ids}
+        )
+        assert resp.status_code == 200, resp.text
+
+    before = await fork()
+    with _a_version_without_the_device_is_refused(before["id"], b) as prunes_work_again:
+        await set_devices([a])
+        assert b in owed() and c in owed(), "the prune did not fail, so nothing is proved"
+
+        await set_devices([a, b])
+        assert b not in owed(), "a booked device is still marked for a prune"
+
+        # The tab still draws B: its Commit changes no wire of the line, then it stores
+        # a moved device.
+        committed = _canvas([a, b], [(a, b)])
+        saved = await _save(admin_client, reservation_id, committed)
+        assert (saved["released"], saved["built"], saved["unchanged_count"]) == ([], [], 2)
+        moved = _canvas([a, b], [(a, b)])
+        moved["nodes"][0]["position"] = {"x": 40, "y": 60}
+        put = await admin_client.put(
+            f"/reservations/{reservation_id}/fork/canvas", json={"canvas_data": moved}
+        )
+        assert put.status_code == 200, put.text
+
+        prunes_work_again()
+        deadline = asyncio.get_event_loop().time() + 90
+        while owed() != "nothing":
+            assert asyncio.get_event_loop().time() < deadline, "the sweep never settled the prune"
+            await asyncio.sleep(1)
+
+    after = await fork()
+    assert {n["data"]["device"]["id"] for n in after["canvas_data"]["nodes"]} == {a, b}
+    assert after["canvas_data"]["edges"] == moved["edges"]
+    assert after["versions"][0]["version_number"] == saved["version_number"]
+    assert len(after["connections"]) == len(before["connections"]) == 2
+    held = (await admin_client.get(f"/reservations/{reservation_id}")).json()["device_ids"]
+    assert sorted(held) == sorted([a, b])
+    # Execution's record agrees: the line is ACTIVE and the switch was asked for it once.
+    assert await _live_pairs(admin_client, reservation_id) == [("p1", "p2")]
+    assert _pairs(await _runs(admin_client, reservation_id, "connect_ports")) == [("p1", "p2")]
+    assert await _runs(admin_client, reservation_id, "disconnect_ports") == []

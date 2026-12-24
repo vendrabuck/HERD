@@ -382,8 +382,8 @@ Issue #626 closed this with a row lock rather than a version column:
 that issues `SELECT ... FOR UPDATE` (a no-op on SQLite, since SQLAlchemy
 only emits it on dialects that support it). Every route that mutates the
 fork row loads it locked and holds that lock from the load through its own
-final commit or rollback: restore, the loose canvas PUT, save, and
-prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
+final commit or rollback: restore, the loose canvas PUT, save,
+prune-permit, and prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
 last-writer-wins by design; the lock's job is only to stop the marker field
 from being lost mid-flight, not to change that.
 

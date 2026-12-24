@@ -249,7 +249,8 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
 | POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
-| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-4, TOPO-FVER-4, TOPO-SHAPE-8 |
+| POST | `/internal/forks/{reservation_id}/prune-permit` | `X-Internal-Token` | reservations (before each prune, and an edit that adds a device back whose prune is owed) | `{fork_id, permit}` | TOPO-PRUNE-5 |
+| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-FVER-4, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
 ## 8. Features
@@ -1365,6 +1366,19 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   with the current version number. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`, `ForkPruneResult`) \
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
+- **TOPO-PRUNE-5.** A prune names a permit and is carried out only when that permit is the
+  newest given for the fork and nothing has written the fork since it was given; any other
+  answers 412 and changes nothing (issue #2379). `POST .../prune-permit` gives one, which
+  voids every earlier one; it changes nothing of the fork but its row's `updated_at`,
+  which it moves forward, also past a stored time that is ahead of the clock. The permit
+  is that time and the latest version number, so a stored draft, a restore, a save, and a
+  prune that released something void it too. Both routes hold the fork's row lock from the
+  read to the commit, so a prune that waited for the row, after its caller gave up for
+  example, is judged by the permit as it stands when it gets the row. No permit is given
+  for a fork that does not exist (404) or is archived (409). A prune that names none is
+  422. Which devices a prune may name is reservations' to judge (RES-FORK-26). \
+  Enforced in: `services/cabling/app/routes/forks.py` (`issue_fork_prune_permit_internal`, `prune_fork_devices_internal`, `PRUNE_PERMIT_VOID`); `services/cabling/app/services/fork_save_service.py` (`issue_fork_prune_permit`, `fork_prune_permit`) \
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_whose_permit_is_void_changes_nothing`, `test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice`, `test_a_prune_that_names_no_permit_is_refused`, `test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one`); `services/cabling/tests/test_fork_prune_permit_live_pg.py` (`test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is_refused`, `test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out`, `test_a_permit_is_good_on_another_connection_until_the_draft_is_stored`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
   (forks created at the same instant by fork id ascending, issue #1589), with each
   fork's latest version number (0 when none) and `latest_saved_at`, the latest
@@ -3072,12 +3086,6 @@ reservation's fork opens read-only.
   - One that only a version restored in an earlier visit draws, or that a Commit added whose
     save was refused, deleted in that visit, when the page is left before the next Commit: a
     restore does not change the name, and the draft's version does not draw it.
-
-  One device is taken off that nobody took off the canvas: one removed with Edit Resources
-  and added again, when a later Commit saved a version that draws it, the page then stored an
-  edit of that version, and only after that the prune of the first removal, retried by the
-  sweep (RES-FORK-17), took it off the draft. Nothing the page reads tells it from a device
-  deleted in an earlier visit. It is never a dynamic instance, which its first removal destroys.
 
   When the draft's version is needed and cannot be read, nothing
   is sent, and the page says `Could not read the saved version your draft was edited from,

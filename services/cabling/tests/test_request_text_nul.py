@@ -75,6 +75,10 @@ CLASSIFICATION = {
     "ForkSaveRequest.created_by": written_to(ForkConnection.created_by, ForkL3Route.created_by),
     "ForkSaveRequest.canvas_data{key}": _CANVAS,
     "ForkSaveRequest.canvas_data{value}": _CANVAS,
+    "ForkPruneRequest.permit": (
+        FIXED_SET,
+        "compared with the one permit the fork's row gives now, never stored",
+    ),
     "ForkCanvasUpdate.canvas_data{key}": _CANVAS,
     "ForkCanvasUpdate.canvas_data{value}": _CANVAS,
     "GET /topologies query search": (COMPARED_WITH_TEXT, "matched against topologies.name"),

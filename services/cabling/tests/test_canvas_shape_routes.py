@@ -44,6 +44,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from tests._fork_prune import prune_fork
+
 INTERNAL_TOKEN = "test-internal-token-canvas-shape"
 
 USER_A = str(uuid.uuid4())
@@ -1202,11 +1204,7 @@ async def test_a_prune_over_a_bad_draft_and_saved_canvas_still_releases(client, 
     reservation_id, fork_id, _ = await _seed_fork(
         copy.deepcopy(BAD_STORED[kind]), copy.deepcopy(BAD_STORED[kind])
     )
-    resp = await client.post(
-        f"/internal/forks/{reservation_id}/prune-devices",
-        json={"device_ids": [DEV_B]},
-        headers=_internal(),
-    )
+    resp = await prune_fork(client, reservation_id, [DEV_B], _internal())
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["changed"] is True
