@@ -39,33 +39,26 @@ Env contract identical to test_reservation_status_cas_live_pg.py:
                             into an error at setup (herd_common.pg_live_suite).
 
 Gate-ledger scoping (issue #819). The gate runs this suite against its ALREADY-USED
-database while its reservations service's sweeper runs. Every test but the lock test
-and the stamp-wait test
-(`test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`, which
-commits one PENDING row of its own that no sweep step touches and deletes it in a
-`finally`; its docstring says why)
-works inside ONE transaction on one connection, at REPEATABLE READ, and rolls it back:
-its own rows (a random user_id) are never committed, so the live sweeper never sees
-them and nothing needs deleting, and the production clear's and heal's own sessions
-join that transaction through savepoints. The lock test
-(`test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update`) needs a heal that
-commits and a writer on a second connection, so it commits ONE row of its own (a
-COMPLETED reservation under a random id and user_id holding JSON "null"), writes no
-other row, and deletes its row in a `finally`; the live sweeper may heal that row
-first, which the test is built to tolerate (its docstring says how), and the heal
-holds that row's lock for about one second. Inside each rolled-back transaction (a
+database while its reservations service's sweeper runs. Every test but two works inside
+ONE transaction on one connection, at REPEATABLE READ, and rolls it back: its own rows
+(a random user_id) are never committed, so the live sweeper never sees them and nothing
+needs deleting, and the production clear's and heal's own sessions join that transaction
+through savepoints. The other two need a commit and a second connection
+(`test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update` and
+`test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote`), so each
+commits its one row in a scratch schema of its own (`tests/_scratch_ledger.py`, issue
+#2245), which the sweeper does not read. Inside each rolled-back transaction (a
 fixed snapshot) every foreign row's marker is compared exactly before and after: the
 ORM test and the other heal test must leave all of them as they were, and the
 migration test must change exactly the foreign rows holding an empty form (to SQL
 NULL; a database built by this code holds none, a database written before it may).
 The migration's UPDATE holds row locks on those rows until the rollback, a few
-milliseconds. After every test (the rollback, or the lock test's delete) the
-committed markers of the foreign rows that existed before the test are compared with
-a snapshot taken then, by `tests/_prune_marker_snapshot.py`'s
-`foreign_marker_violations`: a row that was SQL NULL must still be; a row holding any
-other non-list or empty value must be unchanged or SQL NULL (the running sweeper's
-heal); a row holding a list may change (the running sweeper may prune it); rows
-created or deleted meanwhile are ignored.
+milliseconds. After every test the committed markers of the foreign rows that existed
+before the test are compared with a snapshot taken then, by
+`tests/_prune_marker_snapshot.py`'s `foreign_marker_violations`: a row that was SQL
+NULL must still be; a row holding any other non-list or empty value must be unchanged or
+SQL NULL (the running sweeper's heal); a row holding a list may change (the running
+sweeper may prune it); rows created or deleted meanwhile are ignored.
 
 The engine pins search_path to the reservations schema: the models are mapped
 schema-less by the SQLite-oriented conftest.
@@ -100,6 +93,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._prune_marker_snapshot import SQL_NULL, foreign_marker_violations
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -146,6 +140,13 @@ async def pg_engine():
     await assert_connected_schema(engine, "reservations")
     yield engine
     await engine.dispose()
+
+
+@pytest.fixture
+async def ledger():
+    """A scratch schema for the two tests that commit."""
+    async with scratch_ledger(PG_DSN, "fork_prune") as made:
+        yield made
 
 
 async def _markers(conn, user_id: uuid.UUID, *, own: bool) -> dict[uuid.UUID, str]:
@@ -322,11 +323,11 @@ def _sqlstate(exc: DBAPIError) -> str | None:
     return getattr(orig, "sqlstate", None) or getattr(orig.__cause__, "sqlstate", None)
 
 
-async def _write_while_the_heal_holds_the_row(rid: uuid.UUID, marker: str) -> dict:
+async def _write_while_the_heal_holds_the_row(ledger, rid: uuid.UUID, marker: str) -> dict:
     """The concurrent writer: on its own engine (it runs on another thread's event
     loop), read the row's committed marker, then try to store a real list on it with
     a lock_timeout of one second. Returns what it saw and how the write ended."""
-    engine = _make_engine()
+    engine = ledger.engine()
     try:
         async with engine.connect() as conn:
             await conn.execute(text("SET lock_timeout = '1s'"))
@@ -360,7 +361,7 @@ async def _write_while_the_heal_holds_the_row(rid: uuid.UUID, marker: str) -> di
         await engine.dispose()
 
 
-async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(pg_engine):
+async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(ledger):
     """A real list written between the heal's re-read and its UPDATE must not be
     nulled. The heal re-reads the marker `FOR UPDATE`, so a concurrent writer cannot
     commit in that window: it waits for the heal's commit. Without the lock the
@@ -371,11 +372,9 @@ async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(pg_eng
     write before the heal starts, so the re-read alone passes it; this test needs a
     real second connection.
 
-    Isolation. Unlike the rest of this suite, the heal must commit and the writer
-    must run on its own connection, so the test COMMITS one row of its own: a
-    COMPLETED reservation under a random id and user_id holding JSON "null", seeded
-    with raw SQL, deleted in a `finally`. It touches no other row, and the committed
-    foreign markers are compared after it exactly as in the other tests.
+    Isolation. Unlike the rolled-back tests of this suite, the heal must commit and the
+    writer must run on its own connection, so the test commits one row, a COMPLETED
+    reservation holding JSON "null", seeded with raw SQL, in a scratch schema of its own.
 
     Ordering, without sleeps. `_prune_marker_actionable` runs exactly once in the heal,
     after the `FOR UPDATE` re-read and before the UPDATE; the patched one runs the
@@ -383,18 +382,8 @@ async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(pg_eng
     loop is blocked meanwhile, so its transaction cannot commit and the lock is
     certainly held while the writer waits). The writer's `lock_timeout` of one second
     bounds that wait; it never orders anything.
-
-    Beside the gate's running sweeper. That sweeper heals a JSON "null" in any status,
-    so it may store SQL NULL on this row before this heal reads it. The lock does not
-    depend on the value: `FOR UPDATE` locks the row whether its marker is JSON "null"
-    or SQL NULL, the predicate is called either way, and the writer is refused either
-    way; so the lock assertion holds in both cases and the mutant fails in both (its
-    writer commits, and the heal's UPDATE then matches the real list). The writer
-    records the committed marker the heal locked, and the heal must return True
-    exactly when that was JSON "null". COMPLETED keeps every other sweep step off the
-    row (the reminder, expiry, and fork backstop select ACTIVE rows; the fork archive
-    only acts on ids cabling reports; nothing requests a purpose classification).
     """
+    pg_engine = ledger.default_engine
     user_id = uuid.uuid4()
     committed_before = await _committed_foreign(pg_engine, user_id)
     real = f'["{uuid.uuid4()}"]'
@@ -411,31 +400,23 @@ async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(pg_eng
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     outcome.update(
                         pool.submit(
-                            asyncio.run, _write_while_the_heal_holds_the_row(rid, real)
+                            asyncio.run, _write_while_the_heal_holds_the_row(ledger, rid, real)
                         ).result()
                     )
             except BaseException as exc:  # surfaced by the assertions below
                 outcome["error"] = repr(exc)
         return actionable
 
-    try:
-        with (
-            patch(
-                "app.services.reservation_service.AsyncSessionLocal",
-                new=async_sessionmaker(pg_engine, expire_on_commit=False),
-            ),
-            patch(
-                "app.services.reservation_service._prune_marker_actionable",
-                new=_actionable_then_concurrent_write,
-            ),
-        ):
-            healed = await _heal_non_actionable_prune_marker(rid)
-        async with pg_engine.connect() as conn:
-            after = (await _markers(conn, user_id, own=True))[rid]
-    finally:
-        async with pg_engine.connect() as conn:
-            await conn.execute(text("DELETE FROM reservations WHERE id = :id"), {"id": rid})
-            await conn.commit()
+    with (
+        patch("app.services.reservation_service.AsyncSessionLocal", new=ledger.sessions),
+        patch(
+            "app.services.reservation_service._prune_marker_actionable",
+            new=_actionable_then_concurrent_write,
+        ),
+    ):
+        healed = await _heal_non_actionable_prune_marker(rid)
+    async with pg_engine.connect() as conn:
+        after = (await _markers(conn, user_id, own=True))[rid]
 
     assert "error" not in outcome, outcome
     assert outcome["write"] == _LOCK_NOT_AVAILABLE, (
@@ -443,11 +424,9 @@ async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(pg_eng
         f"{outcome['write']!r}, and after the heal the marker is {after!r} (a real "
         f"list, {real}, was written between the heal's re-read and its UPDATE)"
     )
-    assert outcome["seen"] in ("null", SQL_NULL)
-    assert healed is (outcome["seen"] == "null")
+    assert outcome["seen"] == "null"
+    assert healed is True
     assert after == SQL_NULL
-    async with pg_engine.connect() as conn:
-        assert await _markers(conn, user_id, own=True) == {}
     await _assert_committed_foreign_as_expected(pg_engine, user_id, committed_before)
 
 
@@ -741,7 +720,7 @@ async def test_the_rotation_order_and_the_starvation_case_on_postgres(pg_engine,
     await _assert_committed_foreign_as_expected(pg_engine, user_id, committed_before)
 
 
-async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote(pg_engine):
+async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wrote(ledger):
     """The stamp against a status compare-and-swap that holds the row (issue #1528): a
     second connection runs the real `_claim_status_transition` (PENDING to CANCELLED,
     which also moves updated_at) and holds its transaction open; the stamp, started
@@ -752,12 +731,8 @@ async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wro
     fails here.
 
     Isolation: the waiting stamp needs a committed row and two connections, so the test
-    COMMITS one row of its own (a PENDING reservation under a random id and user_id,
-    starting in a week, with no marker), writes no other row, and deletes it in a
-    `finally`. No sweep step of a running service touches it: activation waits for its
-    start, the reminder and the fork backstop select ACTIVE rows, the pending-prune
-    reconciler selects marked rows, nothing requests a purpose classification, and the
-    fork archive acts only on ids cabling reports."""
+    commits one PENDING row with no marker in a scratch schema of its own."""
+    pg_engine = ledger.default_engine
     user_id = uuid.uuid4()
     committed_before = await _committed_foreign(pg_engine, user_id)
     long_ago = datetime.now(timezone.utc) - timedelta(days=2)
@@ -769,57 +744,52 @@ async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wro
 
     stamp_at = datetime.now(timezone.utc).replace(microsecond=123456)
     waited = False
-    try:
-        async with pg_engine.connect() as cas_conn:
-            cas_trans = await cas_conn.begin()
-            cas_session = async_sessionmaker(bind=cas_conn, expire_on_commit=False)()
-            assert await _claim_status_transition(
-                cas_session,
-                rid,
-                (ReservationStatus.PENDING,),
-                ReservationStatus.CANCELLED,
-                ended_at=datetime.now(timezone.utc),
+    async with pg_engine.connect() as cas_conn:
+        cas_trans = await cas_conn.begin()
+        cas_session = async_sessionmaker(bind=cas_conn, expire_on_commit=False)()
+        assert await _claim_status_transition(
+            cas_session,
+            rid,
+            (ReservationStatus.PENDING,),
+            ReservationStatus.CANCELLED,
+            ended_at=datetime.now(timezone.utc),
+        )
+        cas_updated_at = (
+            await cas_conn.execute(
+                text("SELECT updated_at FROM reservations WHERE id = :id"), {"id": rid}
             )
-            cas_updated_at = (
-                await cas_conn.execute(
-                    text("SELECT updated_at FROM reservations WHERE id = :id"), {"id": rid}
-                )
-            ).scalar_one()
-            assert cas_updated_at != long_ago
+        ).scalar_one()
+        assert cas_updated_at != long_ago
 
-            with patch(
-                "app.services.reservation_service.AsyncSessionLocal",
-                new=async_sessionmaker(pg_engine, expire_on_commit=False),
-            ):
-                stamp = asyncio.create_task(_stamp_pending_prune_attempt(rid, stamp_at))
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + 10
-                async with pg_engine.connect() as watch:
-                    while not waited and loop.time() < deadline:
-                        waited = (
-                            await watch.execute(
-                                text(
-                                    "SELECT count(*) FROM pg_stat_activity WHERE"
-                                    " wait_event_type = 'Lock' AND query LIKE"
-                                    " '%pending_fork_prune_attempted_at%'"
-                                    " AND pid <> pg_backend_pid()"
-                                )
+        with patch(
+            "app.services.reservation_service.AsyncSessionLocal",
+            new=ledger.sessions,
+        ):
+            stamp = asyncio.create_task(_stamp_pending_prune_attempt(rid, stamp_at))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
+            async with pg_engine.connect() as watch:
+                while not waited and loop.time() < deadline:
+                    waited = (
+                        await watch.execute(
+                            text(
+                                "SELECT count(*) FROM pg_stat_activity WHERE"
+                                " wait_event_type = 'Lock' AND query LIKE"
+                                " '%pending_fork_prune_attempted_at%'"
+                                " AND pid <> pg_backend_pid()"
                             )
-                        ).scalar_one() == 1
-                        await watch.rollback()
-                        if not waited:
-                            await asyncio.sleep(0.02)
-                held = not stamp.done()
-                await cas_trans.commit()
-                await cas_session.close()
-                wrote = await asyncio.wait_for(stamp, timeout=10)
+                        )
+                    ).scalar_one() == 1
+                    await watch.rollback()
+                    if not waited:
+                        await asyncio.sleep(0.02)
+            held = not stamp.done()
+            await cas_trans.commit()
+            await cas_session.close()
+            wrote = await asyncio.wait_for(stamp, timeout=10)
 
-        async with pg_engine.connect() as conn:
-            final = (await _rotation_state(conn, user_id, own=True))[rid]
-    finally:
-        async with pg_engine.connect() as conn:
-            await conn.execute(text("DELETE FROM reservations WHERE id = :id"), {"id": rid})
-            await conn.commit()
+    async with pg_engine.connect() as conn:
+        final = (await _rotation_state(conn, user_id, own=True))[rid]
 
     assert waited, "the stamp was never seen waiting on a lock"
     assert held, "the stamp finished while the CAS held the row"
@@ -829,6 +799,4 @@ async def test_the_stamp_waits_for_a_concurrent_status_cas_and_keeps_what_it_wro
     assert marker == SQL_NULL
     assert attempted_at == stamp_at
     assert updated_at == cas_updated_at
-    async with pg_engine.connect() as conn:
-        assert await _markers(conn, user_id, own=True) == {}
     await _assert_committed_foreign_as_expected(pg_engine, user_id, committed_before)
