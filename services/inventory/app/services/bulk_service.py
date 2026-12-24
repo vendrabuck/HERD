@@ -144,6 +144,15 @@ POLL_NOT_A_WHOLE_NUMBER_REASON = "poll_interval_seconds: must be a whole number"
 # a list, nor JSON text (a number or a boolean).
 JSON_CELL_NOT_JSON_REASON = "a JSON cell must be an object, a list, or JSON text"
 
+# A row for an existing device that names another template (issue #2336): the update
+# route cannot move a device either, so the row is refused rather than reported as an
+# update that left the template as it was. The reason names both templates: only an
+# admin runs an import (INV-BULK-1), and an admin may list every template.
+DEVICE_ON_ANOTHER_TEMPLATE_REASON = (
+    "the device is on template {stored!r} and the row names {named!r}; "
+    "an import cannot move a device to another template"
+)
+
 # A row the database refuses. The reason names the refusal's class, read from the
 # SQLSTATE Postgres (asyncpg) gives, or the error code SQLite gives, never from the
 # exception's text. The create and update functions answer a duplicate name or a
@@ -557,6 +566,15 @@ def _coerce_int(value: Any) -> int | None:
         raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON) from None
 
 
+def _device_poll_cell(value: Any) -> int | None:
+    """A device row's poll interval cell: `_coerce_int`, with a JSON number that has a
+    fraction refused too. Cut to a whole number, the row would be reported as written
+    while the device held another value than the row says (issue #2336)."""
+    if isinstance(value, float) and not value.is_integer():
+        raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON)
+    return _coerce_int(value)
+
+
 def _coerce_bool(value: Any, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -665,7 +683,7 @@ async def _import_device_rows(
                 continue
 
             field_data = _coerce_json_cell(raw_row.get("field_data"), {})
-            poll = _coerce_int(raw_row.get("poll_interval_seconds"))
+            poll = _device_poll_cell(raw_row.get("poll_interval_seconds"))
 
             existing = (
                 await db.execute(select(Device).where(Device.name == name))
@@ -685,16 +703,30 @@ async def _import_device_rows(
                         )
                     )
                     continue
+                # Only an absent, null, or empty status is the default: any other value
+                # that is not a status, 0 and false included, is the schema's to refuse.
+                status = raw_row.get("status")
                 create = DeviceCreate(
                     name=name,
                     template_id=template_id,
                     topology_type=raw_row.get("topology_type"),
-                    status=raw_row.get("status") or "AVAILABLE",
+                    status="AVAILABLE" if status in (None, "") else status,
                     field_data=field_data,
                     poll_interval_seconds=poll,
                 )
                 await create_device(db, create, created_by=actor_id, created_by_name=actor_name)
                 report.rows.append(RowResult(row=index, action="create", identity=name))
+            elif existing.template_id != template_id:
+                report.rows.append(
+                    RowResult(
+                        row=index,
+                        action="reject",
+                        identity=name,
+                        reason=DEVICE_ON_ANOTHER_TEMPLATE_REASON.format(
+                            stored=existing.template.name, named=template_name
+                        ),
+                    )
+                )
             else:
                 # Build the update kwargs conditionally, as the template importer
                 # does (issue #283): a column the row omits, or leaves empty, is
@@ -712,9 +744,13 @@ async def _import_device_rows(
                 if poll is not None:
                     update_kwargs["poll_interval_seconds"] = poll
                 update = DeviceUpdate(**update_kwargs)
-                await update_device(
+                updated = await update_device(
                     db, existing.id, update, modified_by=actor_id, modified_by_name=actor_name
                 )
+                if updated is None:
+                    # Another request deleted the device after the lookup above: the row
+                    # is refused with the create path's detail for the same case.
+                    raise HTTPException(status_code=404, detail="Device not found")
                 report.rows.append(RowResult(row=index, action="update", identity=name))
         except HTTPException as exc:
             await db.rollback()

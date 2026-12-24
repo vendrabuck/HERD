@@ -42,6 +42,7 @@ same way with another SQLSTATE. The same races on two real PostgreSQL sessions a
 `test_reference_overlap_races_live_pg.py`.
 """
 
+import json
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -943,6 +944,41 @@ async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
     assert pending == []
     assert (resp.status_code, resp.json()) == (404, {"detail": detail})
     assert await _count(sessions, model, model.id == row_id) == 0
+
+
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+async def test_a_device_deleted_around_its_import_update_is_a_rejected_row(
+    client, sessions, device_template, when
+):
+    """Another request deletes the device an import row matched: the row is rejected
+    with the unknown device's detail, as a create row whose device is gone is, never
+    reported as an update of a device that does not exist; the next row is judged on
+    its own (INV-BULK-7, INV-BULK-12)."""
+    gone, kept = await _add(sessions, _device(device_template.id), _device(device_template.id))
+    rows = [
+        {"name": d.name, "template_name": device_template.name, "status": "OFFLINE"}
+        for d in (gone, kept)
+    ]
+    step = lambda: _delete_row(sessions, Device, gone.id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    with guard as pending:
+        resp = await client.post(
+            "/devices/import",
+            params={"format": "json"},
+            files={"file": ("d.json", json.dumps(rows).encode(), "application/json")},
+        )
+    assert pending == []
+    assert resp.status_code == 200, resp.text
+    assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+        (gone.name, "reject", "Device not found"),
+        (kept.name, "update", None),
+    ]
+    assert await _count(sessions, Device, Device.id == gone.id) == 0
+    assert await _count(sessions, Device, Device.status == DeviceStatus.OFFLINE) == 1
 
 
 # ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----
