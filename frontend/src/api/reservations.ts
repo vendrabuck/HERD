@@ -70,7 +70,8 @@ import {
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
-import { forTheAccountSignedIn } from "@/lib/signedInAccount";
+import { forTheAccountSignedIn, isSignedInAs } from "@/lib/signedInAccount";
+import { useAuthStore } from "@/stores/authStore";
 import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import type { ReservationListFilters } from "@/lib/reservationFilters";
 
@@ -834,30 +835,50 @@ async function fetchReservationFork(reservationId: string): Promise<ReservationF
 // The writes of each reservation's fork this tab has sent, or is about to send, and has
 // no answer to yet. They outlive the editor that made them: a draft flushed on leaving, a
 // Commit or a Restore still under way.
-const forkWritesOut = new Map<string, Set<Promise<unknown>>>();
+const forkWritesOut = new Map<string, Set<ForkWrite>>();
+
+interface ForkWrite {
+  /** The access token held when the write was made, which names its account. */
+  sentAs: string | null;
+  ended: Promise<void>;
+  end: () => void;
+}
 
 /** Counts `write` as under way for the fork until it settles; returns it as given. */
 export function trackForkWrite<T>(reservationId: string, write: Promise<T>): Promise<T> {
-  const out = forkWritesOut.get(reservationId) ?? new Set();
-  forkWritesOut.set(reservationId, out.add(write));
-  const settled = () => {
-    out.delete(write);
+  const out = forkWritesOut.get(reservationId) ?? new Set<ForkWrite>();
+  let resolve!: () => void;
+  const entry: ForkWrite = {
+    sentAs: useAuthStore.getState().accessToken,
+    ended: new Promise<void>((done) => (resolve = done)),
+    end: () => {
+      out.delete(entry);
+      resolve();
+    },
   };
-  write.then(settled, settled);
+  forkWritesOut.set(reservationId, out.add(entry));
+  write.then(entry.end, entry.end);
   return write;
 }
 
 /**
- * Forget every write under way: the signed-in account changed (`resetOnSignOut`), so
- * the answers that would settle them are dropped (IAM-UI-2).
+ * Count every write under way for `FORK_RESTORE_TIMEOUT_MS` more at most: the tab signed
+ * out or its account changed (`resetOnSignOut`), and an answer that arrives while the
+ * write's account is not signed in is dropped (IAM-UI-2), so it would never settle.
  */
 export function releaseForkWrites(): void {
-  forkWritesOut.clear();
+  for (const out of forkWritesOut.values()) {
+    for (const write of out) setTimeout(write.end, FORK_RESTORE_TIMEOUT_MS);
+  }
 }
 
-/** Settles, and never rejects, once every write under way at the call has settled. */
+/**
+ * Settles, and never rejects, once every write under way at the call for the account
+ * signed in then has settled or is no longer counted.
+ */
 function forkWritesSettled(reservationId: string): Promise<unknown> {
-  return Promise.allSettled(forkWritesOut.get(reservationId) ?? []);
+  const writes = [...(forkWritesOut.get(reservationId) ?? [])];
+  return Promise.all(writes.filter((w) => isSignedInAs(w.sentAs)).map((w) => w.ended));
 }
 
 // Loose-draft store: no version, no reconcile. Used by the debounced autosave.

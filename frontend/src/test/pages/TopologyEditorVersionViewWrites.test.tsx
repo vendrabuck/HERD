@@ -77,7 +77,7 @@ import { ALICE, ALICE_NEXT, CAROL, changeAccount, sentBy, signIn, startSignedOut
 import { waitForCanvasReady } from "../canvasReady";
 import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
-import { FORK_RESTORE_TIMEOUT_MS, trackForkWrite, useReservationForkToEdit } from "@/api/reservations";
+import { FORK_RESTORE_TIMEOUT_MS, releaseForkWrites, trackForkWrite, useReservationForkToEdit } from "@/api/reservations";
 import { FORK_AUTOSAVE_DELAY_MS } from "@/hooks/useForkAutosave";
 import { resetOnSignOut, stopResetOnSignOut } from "@/queryClient";
 import { useAuthStore } from "@/stores/authStore";
@@ -1364,8 +1364,13 @@ describe("the live editor's writes belong to the account that made them (IAM-UI-
     signIn(ALICE, "RA");
   });
   afterEach(() => {
+    // The writes a test leaves without an answer stop counting before the next one.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    act(() => {
+      releaseForkWrites();
+      vi.advanceTimersByTime(FORK_RESTORE_TIMEOUT_MS);
+    });
     vi.useRealTimers();
-    // While the reset still listens: it empties the list of writes never answered here.
     act(() => useAuthStore.getState().clearAuth());
     stopReset();
     server.events.removeListener("request:start", record);
@@ -1441,6 +1446,13 @@ describe("the live editor's writes belong to the account that made them (IAM-UI-
       },
       sent: [RESTORE],
     },
+    "a Restore waiting for its version": {
+      start: async (lab, until) => {
+        lab.answer.version = () => until;
+        await confirmForkRestore();
+      },
+      sent: [],
+    },
   };
 
   describe.each(["a sign-out, then a sign-in", "new tokens of another account"])("on %s", (way) => {
@@ -1465,6 +1477,61 @@ describe("the live editor's writes belong to the account that made them (IAM-UI-
         expect(flowProps.current).toMatchObject({ nodesDraggable: true });
       },
     );
+  });
+
+  /** The same account signs out, then in again with new tokens. */
+  function signOutAndIn() {
+    act(() => useAuthStore.getState().clearAuth());
+    signIn(ALICE_NEXT, "RA2");
+  }
+
+  // A write paused for the network is not among them: a sign-out drops it (IAM-UI-19).
+  it.each([
+    ["a draft", ["n-own@40"]],
+    ["a Commit at its device change", ["n-own@0", "n-new@0"]],
+    ["a Commit at its fork save", ["n-own@0"]],
+    ["a Restore", ["n-v1@0", "n-v1-extra@0"]],
+    ["a Restore waiting for its version", ["n-v1@0", "n-v1-extra@0"]],
+  ])("%s still out is waited for by the same account's next editor", async (write, stored) => {
+    const lab = serve();
+    await openAsAlice();
+    const answered = held();
+    await WRITES[write].start(lab, answered.until);
+    await waitFor(() => expect(writes).toEqual(WRITES[write].sent));
+    signOutAndIn();
+    await wait(200);
+    expect(lab.sent.forkReads).toBe(1);
+    expect(flowProps.current).toMatchObject({ nodesDraggable: false });
+    answered.release();
+    await commitOffered();
+    const places = (canvas: CanvasData) => canvas.nodes.map((n) => `${n.id}@${n.position.x}`);
+    expect(places(lab.fork.canvas)).toEqual(stored);
+    expect(places(canvasOf(store().nodes))).toEqual(stored);
+  });
+
+  it("a write never answered holds the same account's next editor until 15 seconds after the sign-out, then it opens", async () => {
+    const lab = serve();
+    await openAsAlice();
+    await WRITES["a draft"].start(lab, new Promise<void>(() => {}));
+    await waitFor(() => expect(writes).toEqual([PUT]));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const turn = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await new Promise((resolve) => realSetTimeout(resolve, 5));
+      });
+    act(() => useAuthStore.getState().clearAuth());
+    await turn(1000);
+    signIn(ALICE_NEXT, "RA2");
+    await turn(FORK_RESTORE_TIMEOUT_MS - 1001);
+    for (let i = 0; i < 20; i++) await turn(0);
+    expect(lab.sent.forkReads).toBe(1);
+    await turn(1);
+    const offered = () => screen.queryByRole<HTMLButtonElement>("button", { name: "Commit to reservation" });
+    for (let i = 0; i < 300 && offered()?.disabled !== false; i++) await turn(1);
+    expect(offered()).toBeEnabled();
+    expect(lab.sent.forkReads).toBe(2);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   describe("a restore's bounds", () => {

@@ -2819,7 +2819,7 @@ reservation's fork opens read-only.
 - **TOPO-UIFORK-6.** Restore is shown only for an `ACTIVE` reservation and asks for
   confirmation; a draft restored and not yet saved shows a chip from the fork's restore
   marker. The confirmation closes at once and nothing waits on the restore, so a failure
-  is shown and never passed on (`restoreVersion` always fulfils, and leaves no unhandled
+  is shown and never passed on (`restoreVersion` never rejects, so it leaves no unhandled
   rejection). The restore takes the version's canvas from the query cache when the cache
   holds it (a preview or diff of that version loaded it), and otherwise fetches it by a
   request of its own that leaves the cache as it was, so a failed fetch is never read as the open view's own failed load
@@ -3007,16 +3007,17 @@ reservation's fork opens read-only.
   draft PUT, a Commit from its click to its last answer, a restore from its confirm to its
   end), since it could otherwise answer with the draft from before one; an attempt at the
   read fails when they have not settled within `FORK_RESTORE_TIMEOUT_MS` (15 seconds), and
-  the app tries a failed read once more before it shows the error. A sign-out or a change
-  of account empties the list of writes under way, since the answers that would settle them
-  are dropped (IAM-UI-2 in `identity-and-access.md`), so an editor opened after it waits for
-  none of them. Another tab's or
+  the app tries a failed read once more before it shows the error. Only writes of
+  the account signed in when the editor opens are waited for. One still under way at a
+  sign-out or a change of account counts for 15 seconds more at most, since an answer that
+  arrives while its account is not signed in is dropped (IAM-UI-2 in
+  `identity-and-access.md`); after that an editor opens without waiting for it. Another tab's or
   another person's writes are not waited for: drafts and Commits of one fork from two
   editors stay last-writer-wins (ADR 0006). A plain topology may open on a cached copy,
   since its Save names the revision that copy was read at and is refused when the
   topology was stored again since (TOPO-UI-37). \
   Enforced in: `frontend/src/api/reservations.ts` (`useReservationForkToEdit`, `trackForkWrite`, `putForkCanvas`, `releaseForkWrites`); `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/pages/TopologyEditorPage.tsx` (`useReservationForkToEdit`, `trackForkWrite`); `frontend/src/hooks/useForkVersionPreview.ts` (`restoreVersion`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`after a restore with no answer that %s`, `after an edit the autosave stored, %s, with no restore at all`, `while the read is out nothing is editable and the bar says it is loading`, `when the read fails the load error stands, no canvas does, and Retry opens the stored draft`, `%s still out from the visit before is answered before the fork is read`, `a write from the visit before that is never answered ends the wait at the bound, in the load error`, `the plain editor opened on a cached copy cannot store it over a newer topology`, `%s still out is not waited for by the editor opened next, and nothing follows its answer`, `the editor's wait for earlier writes goes on to its read by account: %s`); `tests/e2e/test_version_view_writes_playwright.py` (`test_the_live_editor_opened_again_keeps_the_edit_stored_before`, `test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`after a restore with no answer that %s`, `after an edit the autosave stored, %s, with no restore at all`, `while the read is out nothing is editable and the bar says it is loading`, `when the read fails the load error stands, no canvas does, and Retry opens the stored draft`, `%s still out from the visit before is answered before the fork is read`, `a write from the visit before that is never answered ends the wait at the bound, in the load error`, `the plain editor opened on a cached copy cannot store it over a newer topology`, `%s still out is not waited for by the editor opened next, and nothing follows its answer`, `%s still out is waited for by the same account's next editor`, `a write never answered holds the same account's next editor until 15 seconds after the sign-out, then it opens`, `the editor's wait for earlier writes goes on to its read by account: %s`); `tests/e2e/test_version_view_writes_playwright.py` (`test_the_live_editor_opened_again_keeps_the_edit_stored_before`, `test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may

@@ -38,8 +38,8 @@ export const queryClient = createQueryClient({
  * Either way the mutation cache is emptied too (`clear` does it on a sign-out),
  * so a change waiting for the network to come back is not sent, and the
  * reservation locks are released, since the answer that would release one is
- * dropped (IAM-UI-2); the list of fork writes under way is emptied for the same
- * reason. The messages on screen go when another account than the
+ * dropped (IAM-UI-2); the live editor's wait for the fork writes under way is
+ * bounded for the same reason. The messages on screen go when another account than the
  * last one is signed in. Returns the unsubscribe.
  *
  * No import cycle: this module imports the two stores, and nothing under
