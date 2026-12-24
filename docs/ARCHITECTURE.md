@@ -25,7 +25,7 @@ PostgreSQL 16 (a schema per service, no cross-schema joins) and NATS JetStream f
 | integration | `/api/v1` | Versioned `/api/v1` reservation facade + outbound webhooks (NATS consumer) |
 | secrets | `/api/secrets` | Encrypted-at-rest credential store (envelope encryption under the env-supplied `SECRETS_KEK`, ACL-gated) |
 
-The gateway prefixes are the Traefik `PathPrefix` rules in `docker-compose.yml`; every other path goes to the frontend.
+The gateway prefixes are the Traefik `PathPrefix` rules in `docker-compose.yml`; every other path goes to the frontend. The gateway cuts the prefix off, and a service answers a route at that route's own path: `/api/inventory/devices` is a route, `/api/inventory/devices/` is a 404. The reservations collection, the root of its service, answers at `/api/reservations` and `/api/reservations/`.
 
 Each service has its own Docker container. The eleven services other than config each own a Postgres schema, an Alembic migration chain, and an `app/config.py` settings module; config has none of the three.
 
