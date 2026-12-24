@@ -1462,14 +1462,18 @@ kinds on the Settings page.
   saved`, and the page shows what is stored then, what another tab stored included, with no
   change left to save. A save with no answer 15 s after the click (`PREFERENCES_TIMEOUT_MS`)
   is given up, also when it waits on a token refresh, and one made while the browser is
-  offline fails at once; the page sends neither again by itself. A save refused with a 4xx toasts the server's reason,
-  or `Failed to save preferences` when it gives none; any other failure, a 503 included
-  (INTEG-PREFS-3), may follow a save that was stored, and toasts `No usable answer came back,
+  offline fails at once; the page sends neither again by itself. A save refused with a 4xx
+  toasts the server's reason, or `Failed to save preferences` when it gives none; any other
+  failure, a 503 included (INTEG-PREFS-3), may follow a save that was stored, and toasts `No usable answer came back,
   so your changes may or may not have been saved. Check your choices in Settings, then save
   again.` in a toast that stays until it is dismissed, Save is pressed again, or the page is
   left; a save that fails after the page was left shows it on the page open then. After any
   failure the changes stay for the next Save and the page reads the preferences again, which
-  ends those that were stored after all.
+  ends those the answer shows as stored. Until the page reads it as stored, a save that was
+  stored and lost its answer looks to the page like one that was never stored. When another
+  tab undoes it in that time, the next Save sends its change again (#2372 is the same limit
+  of the list settings). When the user sets the switch back in that time, that is no change:
+  Save does not send it, and the page's next answer shows the switch as it is stored.
   A tab opened before the upgrade sends every switch until it is reloaded. When the
   preferences read fails, the Notifications section shows `Could not load your notification preferences.` with the server's reason
   and Retry, and no toggles and no Save, so a save never replaces the stored choices with
