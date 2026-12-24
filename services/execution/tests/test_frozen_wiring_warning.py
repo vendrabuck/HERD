@@ -897,10 +897,9 @@ async def test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_thr
 ):
     """The known limit WIRE-TEARDOWN-6 leaves behind: a retry pass holds a live claim on
     a FAILED intended-ACTIVE L1 row when the reservation ends, the teardown leaves the
-    row alone, and the holder's failure lands under its claim. No pass drives the row.
-    Before the threshold the tick says nothing; once it has passed, the line names the
-    reservation with one L1 row, and the row is still as the holder left it."""
-    from app.services.l1_assignment_service import record_l1_failed
+    row alone, and the holder's process ends before its record, so its claim expires. No
+    pass drives the row. Before the threshold the tick says nothing; once it has passed,
+    the line names the reservation with one L1 row, and the row is still as it was."""
     from app.services.wiring_claim import WiringRowClaims
 
     reservation = uuid.uuid4()
@@ -914,18 +913,8 @@ async def test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_thr
     assert calls == []
     async with TestSessionLocal() as s:
         row = await s.get(L1ConnectionAssignment, row_id)
-        assert await record_l1_failed(
-            s,
-            reservation,
-            SWITCH["l1"],
-            row.port_a,
-            row.port_b,
-            3,
-            "holder timeout",
-            intended="ACTIVE",
-            row_id=row_id,
-            claims=holder,
-        )
+        row.claimed_until = row.claimed_until - timedelta(days=1)
+        await s.commit()
 
     with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
         early = await _tick(execute_fn)
@@ -945,7 +934,7 @@ async def test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_thr
     )
     async with TestSessionLocal() as s:
         row = await s.get(L1ConnectionAssignment, row_id)
-    assert (row.status, row.intended, row.last_error) == ("FAILED", "ACTIVE", "holder timeout")
+    assert (row.status, row.intended, row.last_error) == ("FAILED", "ACTIVE", "driver timeout")
     assert [c for c in calls if c in WIRING_ACTIONS] == []
 
 

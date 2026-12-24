@@ -1,0 +1,1 @@
+- Fixed: When the read of the signed-in user's account (`/api/auth/me`) fails or does not answer, the saved filters, sorting, and rows per page are read all the same, and changes of them are saved. Before, the lists opened with their defaults and every change was held without a word until a reload or a return to the browser tab.

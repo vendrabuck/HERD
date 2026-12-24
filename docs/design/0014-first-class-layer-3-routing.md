@@ -711,7 +711,9 @@ what a frozen partial drive actually removed, since removing an already-removed
 route is idempotent), never frozen advances the pin normally. An earlier draft tried
 to compute a partial pin inside `_apply_l3_adjacency` itself for the frozen case; it
 was dead code (the record-time check always wins once frozen persists) and was
-removed in favor of this simpler, single-authority design.
+removed in favor of this simpler, single-authority design. The parked pin keeps
+its prior routes and gains the routes the delta configured (WIRE-LEDGER-14), and
+`_apply_l3_adjacency` passes the prior routes when it skipped `add_routes`.
 
 **Retry channel (X5).** `_reattempt_l3_rows` now derives adjacency with the X-B-aware
 `_derive_l3_adjacency` (passing the fork's current `l3_routes`), and for a

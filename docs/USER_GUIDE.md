@@ -252,7 +252,7 @@ LDAP-authenticated and local accounts share the same notification prefs; they li
 
 The **Settings** page (reachable from the user menu or the bell's Settings link) holds two sections: **Profile** (below) and the Notifications section above. Additional sections (theme, default landing page) are planned; your saved filters, sorting, and page-size choices on the lists are already persisted automatically and don't need a setting here.
 
-Your saved filters, sorting, and rows per page on the Inventory, Reservations, and Topologies lists are read when you sign in. If they cannot be read, a strip under the header says so, with a **Retry** button, and the lists open with their defaults. You can keep working: what you change meanwhile is kept until you reload the page or sign out, and once your settings load it is saved together with everything you had stored. HERD also tries again when you open another page, and when you come back to its browser tab from another tab or after minimizing the window.
+Your saved filters, sorting, and rows per page on the Inventory, Reservations, and Topologies lists are read when you sign in. If they cannot be read, a strip under the header says so, with a **Retry** button, and the lists open with their defaults. You can keep working: what you change meanwhile is kept until you reload the page or sign out, and once your settings load it is saved together with everything you had stored. HERD also tries again when you open another page, and when you come back to its browser tab from another tab or after minimizing the window. If a change cannot be saved, the strip says that instead, and HERD keeps the change and tries again in the same way, or with your next change.
 
 ## Profile and password
 
