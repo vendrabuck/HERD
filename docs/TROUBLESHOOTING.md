@@ -487,7 +487,7 @@ A `FAILED` reservation has ended: it holds no device and is kept for audit. Each
 - `reservation_provision_result_failed`: execution reported that it could not create the reservation's dynamic instances; `error_class` names the exception. Execution's log and the reservation's runs say why (see "Drivers and execution" below).
 - `reservation_provision_result_conflict`: another reservation holds one of the instance devices execution reported.
 - `provision_timeout_failed`: a reservation with dynamic instances was still `PENDING_PROVISION` after `PROVISION_TIMEOUT_SECONDS` (900 by default).
-- `reservation_window_elapsed` (issue #898): a `PENDING` reservation's whole window had already elapsed when the expiration sweep reached it (the sweep was down, or the window was very short). Nothing was provisioned.
+- `reservation_window_elapsed` (issue #898): a `PENDING` reservation's whole window had already elapsed when the expiration sweep reached it: inventory refused its devices at every try (see "Reservation stuck in `PENDING`" below), the sweep was down, or the window was very short. Nothing was provisioned.
 
 Recover: fix the cause and create a new reservation. A `FAILED` reservation stays `FAILED`: cancelling it changes nothing.
 
@@ -515,7 +515,7 @@ The reservations calendar, for a non-admin, could not get the caller's visible d
 
 ### `422 The following devices are not available`
 
-A device's status is not compatible with a booking that starts now (within `RESERVATION_START_GRACE_SECONDS`, 300 by default); a booking for later is judged by its window only. An edit that adds a device to an `ACTIVE` reservation answers the same text with 400.
+A device's status is not compatible with a booking that starts now (within `RESERVATION_START_GRACE_SECONDS`, 300 by default); a booking for later is judged by its window only. An edit that adds an exclusive device to an `ACTIVE` reservation answers the same text with 400 when the device is not `AVAILABLE`; it does not judge the status of a non-exclusive one.
 
 - **Exclusive devices** must be `AVAILABLE`. If one shows `RESERVED`, it's held by another reservation. If it shows `OFFLINE` or `MAINTENANCE`, an admin marked it so.
 - **Non-exclusive devices** can be `AVAILABLE` or `RESERVED`, but not `OFFLINE` or `MAINTENANCE`.
@@ -731,7 +731,7 @@ The execution service itself could not start this call's driver process, or the 
 
 ### Execution run status `FAILED` with `driver load failed: DriverPackageError`
 
-The driver package validation failed. Execution's log line `Driver load failed on run <id> (DriverPackageError): Driver validation failed: ...` names what is wrong, for example `driver.py must define a class named Driver`, `Missing driver.py at package root`, or `Driver class is missing required method: <name>`. Any other class after `driver load failed:` means the package could not be downloaded or extracted. Confirm `driver.py` exists in the package root and defines `Driver` with a plain top-level `class Driver` statement that provides the required methods for its connection type (the check parses `driver.py`; it does not import it). See [DRIVERS.md](DRIVERS.md), "Package structure".
+The driver package validation failed. Execution's log line `Driver load failed on run <id> (DriverPackageError): Driver validation failed: ...` names what is wrong, for example `driver.py must define a class named Driver`, `Missing driver.py at package root`, or `Driver class is missing required method: <name>`. `DriverDigestMismatchError` means the downloaded package is not the one the device's template names, usually because the driver file was replaced in between, and `DriverDigestInvalidError` that the template names no usable SHA256: start the run again ([DRIVERS.md](DRIVERS.md#debugging-tips) says what to do when it comes back). Any other class means the package could not be downloaded or extracted. Confirm `driver.py` exists in the package root and defines `Driver` with a plain top-level `class Driver` statement that provides the required methods for its connection type (the check parses `driver.py`; it does not import it). See [DRIVERS.md](DRIVERS.md), "Package structure".
 
 ### A reservation owner's run list is missing runs, or answers `503 Could not verify device visibility`
 

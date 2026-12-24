@@ -574,7 +574,7 @@ cd tests/load && uv run locust -f locustfile.py <YourClass> \
   --host https://localhost --headless -u 3 -r 3 --run-time 30s
 ```
 
-The class should appear in the "All users spawned" line, and each of its tasks in the stats table; raise the run time if a task with a low weight has not run yet. Without a class name a run this small shows none of the weighted classes: locust starts the four classes that are always exactly one user first, so a user of every class needs `-u 20`, as `make test-load` runs.
+The class should appear in the "All users spawned" line, and each of its tasks in the stats table; raise the run time if a task with a low weight has not run yet. Without a class name a run this small shows none of the weighted classes: locust starts the four classes that are always exactly one user first, so it takes at least `-u 13` to start a user of every class; `make test-load` runs `-u 20`.
 
 ## Troubleshooting
 

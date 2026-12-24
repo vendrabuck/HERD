@@ -804,21 +804,34 @@ What to preserve:
   ```bash
   docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > backup-$(date +%Y%m%d).sql
   ```
-  Restore into an EMPTY database. The dump creates every schema and table itself and removes nothing, so in a database whose services have already started (a fresh stack after its first `make up` included) `psql` reports `already exists` errors, goes on, and leaves the rows that were there: tables that hold a row with the same key get none of the dump's. The steps below DELETE the current database first (under `make prod` add `-f docker-compose.yml` after `docker compose`):
+  A complete dump file ends with a `PostgreSQL database dump complete` line. Check for it when you make the dump, since a dump that was cut short can load without an error:
   ```bash
-  docker compose stop                # no service may write during the restore
-  docker compose up -d postgres
-  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1 -c "DROP DATABASE \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\""'
-  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backup-YYYYMMDD.sql
+  tail -n 10 backup-YYYYMMDD.sql | grep 'database dump complete'
+  ```
+  Restore into an EMPTY database. The dump creates every schema and table itself and removes nothing, so in a database whose services have already started (a fresh stack after its first `make up` included) `psql` reports `already exists` errors, goes on, and leaves the rows that were there: tables that hold a row with the same key get none of the dump's. Before you start:
+  - The steps below DELETE the current database. If it still answers, dump it first, under another file name than the dump you are restoring.
+  - Put back the `.env`, the config volume, and the driver storage that belong to the dump (the next three items). A driver whose stored file is not the one the restored database records does not load (`driver load failed: DriverDigestMismatchError`). The stack must use the `POSTGRES_USER` the dump was made with, because the dump names it as the owner of every table.
+  - Use the release that wrote the dump or a later one. A dump from an older release is upgraded when the services start ([Upgrade path](#upgrade-path)); a service refuses to start on a schema a newer release wrote.
+
+  Run the commands one at a time, and go on only when the last one succeeded (under `make prod` add `-f docker-compose.yml` after `docker compose`):
+  ```bash
+  docker compose stop                    # no service may write during the restore
+  docker compose up -d --wait postgres   # returns once Postgres answers
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d template1 -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\""'
+  docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' < backup-YYYYMMDD.sql
   docker compose exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/init.sql'
   ```
-  The last command sets the database's default search path, which a dump does not carry; its schemas already exist and are skipped. Then start the stack with `make up` or `make prod`. A dump from an older release is upgraded when the services start ([Upgrade path](#upgrade-path)).
-- **`.env`**: it holds `SECRETS_KEK`, without which the stored secrets in the dump cannot be decrypted ([Secrets-service key rotation](#secrets-service-key-rotation)). Keep it apart from the dump.
+  The dump is loaded in one transaction, so a load that fails leaves the database empty. If a command fails, do not run the ones after it and do not start the stack: once the last command has run on an empty database, the services would set up a new, empty installation there. Fix the cause and repeat from the `DROP DATABASE` command, not from the top: a database without the service schemas makes Postgres unhealthy, and `--wait` then fails.
+
+  The last command sets the database's default search path, which a dump does not carry; its schemas already exist and are skipped. Then start the stack with `make up` or `make prod`.
+
+  A restore changes the database only, not the equipment. A cross-connect, VLAN membership, route, or dynamic instance that HERD made after the dump was taken stays where it is, and the restored database has no record of it: check the switches and hypervisors for what was booked since. Under `make prod` the broker's messages stay too (the `nats-data` volume). Execution drops a waiting reservation event when the restored database does not have that reservation, or has it in a status the event does not fit (log action `nats_event_unverified`).
+- **`.env`**: it holds `SECRETS_KEK`, without which the stored secrets in the dump cannot be decrypted. Keep it apart from the dump. With another key the secrets service refuses to start on the restored database, even one that holds no secret, and Traefik, which waits for it, does not start either. If you rotated the key after the dump, set `SECRETS_KEK_PREVIOUS` to the key of the dump's time before you start the stack ([Secrets-service key rotation](#secrets-service-key-rotation)).
 - **Config volume** (`herd-config`): holds `config.json` and `config_auth.json`. Copy the contents out:
   ```bash
   docker compose cp config:/data/herd-config ./herd-config-backup
   ```
-  The config service must own the files to write them: after you copy them back, run the `chown` command in [Upgrade path](#upgrade-path).
+  Copy them back with `docker compose cp ./herd-config-backup/. config:/data/herd-config/`, then run the `chown` command in [Upgrade path](#upgrade-path): the config service must own the files to write them.
 - **Driver storage**: either the `driver-storage` Docker volume (default local filesystem at `/data/drivers`) or your MinIO bucket if configured. Back up with `docker compose cp` or MinIO's replication.
 - **Uploaded topologies, reservations, etc.**: all in Postgres; covered by the DB dump.
 
@@ -826,7 +839,7 @@ Test restore at least annually on a throwaway stack.
 
 ## Log inspection recipes
 
-Every backend service but config emits JSON logs via `herd_common.logging.setup_logging`; config logs plain text, WARNING and higher only, so read it with `docker compose logs config`. Per-service tail plus `jq` filter is usually enough:
+Every backend service but config emits JSON logs via `herd_common.logging.setup_logging`; config logs plain text, its own lines at WARNING and higher only, between the web server's `INFO:` lines (one per request), so read it with `docker compose logs config`. Per-service tail plus `jq` filter is usually enough:
 
 ```bash
 # --no-log-prefix strips the "container | " prefix so jq can parse the lines;
@@ -836,7 +849,8 @@ Every backend service but config emits JSON logs via `herd_common.logging.setup_
 docker compose logs reservations --no-log-prefix --tail 1000 | \
   jq -R 'fromjson? | select(.level=="ERROR")'
 
-# Every reservation action (create, update, provisioning, ...) in the last 500 lines
+# The reservation actions named reservation_... (create, update, cancel, ...) in the last 500 lines;
+# a scheduled activation is named scheduled_..., a provision timeout provision_timeout_failed
 docker compose logs reservations --no-log-prefix --tail 500 | \
   jq -R 'fromjson? | select((.action? // "") | startswith("reservation_"))'
 
@@ -949,7 +963,7 @@ A missing `config.json` is not an error for the app services: every setting fall
 
 ### Main commit accidentally force-pushed
 
-The project's repository refuses force pushes to `main` and `release/*`, and their deletion, by a branch ruleset (`docs/specs/DEVELOPMENT.md`). A fork or mirror of your own needs a rule of its own; without one, push the last good commit back from a clone that still has it.
+The project's repository refuses force pushes to `main` and `release/*`, and their deletion, by a branch ruleset (`docs/specs/DEVELOPMENT.md`). A fork or mirror of your own needs a rule of its own; without one, force-push the last good commit back from a clone that still has it (`git fetch origin`, then `git push --force-with-lease origin <commit>:main`).
 
 ## Useful cross-references
 
