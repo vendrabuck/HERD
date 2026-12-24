@@ -353,10 +353,10 @@ as confirmed under its lock (RES-PATCH-15).
 | PATCH | `/{id}/purpose-category` | owner, or any admin | 200 | RES-PURPOSE-1, RES-PURPOSE-2, RES-PURPOSE-3, RES-PURPOSE-17 |
 | GET | `/{id}/activity` | owner, or any admin | 200 | RES-ACTIVITY-7, RES-ACTIVITY-8, RES-ACTIVITY-9 |
 | GET | `/{id}/fork` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-5, RES-FORK-10 |
-| PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only; an admin's draft of another user's reservation names only devices the owner can see | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10 |
-| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-FORK-24, RES-ACTIVITY-10 |
+| PUT | `/{id}/fork/canvas` | owner, or any admin; ACTIVE only; an admin's draft of another user's reservation names only devices the owner can see | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-10, RES-FORK-26 |
+| POST | `/{id}/fork/save` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-7, RES-FORK-8, RES-FORK-10, RES-FORK-24, RES-FORK-26, RES-ACTIVITY-10 |
 | GET | `/{id}/fork/versions/{vid}` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-10 |
-| POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10 |
+| POST | `/{id}/fork/versions/{vid}/restore` | owner, or any admin; ACTIVE only | 200 | RES-FORK-4, RES-FORK-6, RES-FORK-9, RES-FORK-10, RES-FORK-26 |
 | GET | `/{id}/wiring-status` | owner, or any admin | 200 | RES-FORK-4, RES-FORK-18 |
 | POST | `/{id}/wiring/retry` | owner, or any admin; not `PENDING` or `PENDING_PROVISION` | 200 | RES-FORK-4, RES-FORK-18 |
 | GET | `/admin/purpose-review` | admin | 200 | RES-PURPOSE-9, RES-PURPOSE-14, RES-PURPOSE-15, RES-PURPOSE-17 |
@@ -2222,9 +2222,9 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/routers/reservations.py` (`FORK_EDIT_REQUIRES_ACTIVE`, `FORK_SAVE_REQUIRES_ACTIVE`, `FORK_RESTORE_REQUIRES_ACTIVE`) \
   Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_put_canvas_non_active_409_pinned_wording`, `test_save_non_active_409_pinned_wording`); `services/reservations/tests/test_fork_version_endpoints.py` (`test_restore_409_body_is_structured_error_shape`)
 - **RES-FORK-7.** Save stamps `created_by` with the caller and `member_device_ids` with
-  the reservation's devices (not from the client) and forwards with a 20 second timeout. \
+  the reservation's devices (not from the client). \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `ForkSaveBody`) \
-  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_active_forwards_and_stamps_created_by`, `test_save_forwards_at_fork_save_timeout_not_default`)
+  Pinned by: `services/reservations/tests/test_fork_endpoints.py` (`test_save_active_forwards_and_stamps_created_by`)
 - **RES-FORK-8.** After cabling accepts a save, `reservation.wiring_changed` with
   cabling's `released` and `built` arrays is staged with the ledger advance in one
   commit; a staging failure is logged and the save still answers 200 (the sweep heals
@@ -2240,7 +2240,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-9.** Restore forwards to cabling and stages no event. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`restore_reservation_fork_version`) \
   Pinned by: `services/reservations/tests/test_fork_version_endpoints.py` (`test_restore_does_not_stage_wiring_changed`)
-- **RES-FORK-10.** A cabling 4xx is relayed with its status and unwrapped detail; a 5xx
+- **RES-FORK-10.** A cabling 4xx is relayed with its status and unwrapped detail (but for
+  the one RES-FORK-26 answers as a 503); a 5xx
   becomes 503 carrying cabling's JSON detail when there is one, else `Cabling service is
   unavailable`; a transport failure is 503. An error body that does not parse (not JSON,
   not UTF-8, nested deeper than the decoder's recursion limit, or holding `NaN`,
@@ -2506,6 +2507,24 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   already shows them of the same booking. \
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`); `services/common/herd_common/reservation_names.py` (`may_see_reservation`, `purpose_as_name`) \
   Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_the_holders_purpose_is_one_bounded_line_or_null`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
+- **RES-FORK-26.** A canvas write that is answered here as failed for running out of time is
+  not stored afterwards (issue #2425). Cabling carries on when this service stops waiting,
+  so each draft, save, and restore forwarded to it carries `apply_by`, the moment its commit
+  must start by: 20 seconds after the forward for a save, 10 for a draft or a restore.
+  Cabling refuses the write after that and changes nothing (TOPO-ORDER-2), and this service
+  waits 3 seconds longer for each step of the request (the connection, the sending, and the
+  answer). Cabling's refusal is answered as 503 with its detail, since the caller asked for
+  nothing wrong and may ask again; a save so refused stages nothing. The two services'
+  clocks must agree to within those 3 seconds, less what a commit takes: with cabling's
+  further behind, a write can be stored after it was answered as failed, and with cabling's
+  ahead, each write has that much less time. In the compose deployment they share one host's
+  clock. A connection that breaks before `apply_by` is answered at once, and the write may
+  still be stored within its time. The body's optional `write_order` is checked for its
+  shape (422) and passed on as it is (TOPO-ORDER-1); an `apply_by` in the caller's body is
+  ignored. A cabling from before this rule ignores both fields and takes the write as it
+  arrives, and so does this one from a reservations service that sends neither. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_cabling_canvas_write`, `_relay_cabling_fork_response`, `ForkCanvasBody`, `ForkSaveBody`, `ForkRestoreBody`); `services/reservations/app/services/reservation_service.py` (`FORK_SAVE_APPLY_SECONDS`, `FORK_DRAFT_APPLY_SECONDS`, `FORK_WRITE_MARGIN_SECONDS`) \
+  Pinned by: `services/reservations/tests/test_fork_write_order.py` (`test_the_order_is_passed_on_and_the_wait_outlasts_the_time_the_write_has`, `test_a_caller_that_names_no_session_is_forwarded_without_an_order`, `test_a_restore_with_no_body_at_all_is_still_forwarded`, `test_the_callers_own_apply_by_is_not_passed_on`, `test_an_order_out_of_shape_is_422_and_nothing_is_forwarded`, `test_a_write_cabling_gave_up_as_too_late_is_503_with_its_words`, `test_a_canvas_older_than_the_stored_one_stays_a_409`); `tests/unit/test_fork_write_time_limits.py` (`test_a_save_has_more_time_than_cablings_routing_pass`, `test_the_page_waits_for_a_restore_longer_than_reservations_does`)
 - **RES-FORK-25.** The owner is told once when a refusal clears. A clear of a stored
   refusal (RES-FORK-21) that writes the row stages `reservation.wiring_unblocked` on
   `herd.reservations.wiring_unblocked` in the same transaction as the write, when the
@@ -3369,6 +3388,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
 | 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
+| 503 | `{"error": "fork_write_expired", "message": "The server took too long, so nothing was stored. Try again."}` | cabling refused a forwarded canvas write past its `apply_by` | RES-FORK-26 |
 | 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
 | 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse or nests past 63 levels | RES-FORK-18 |
 | 503 | `Cabling fork-create returned <status>` | a lazy fork create was refused or failed | RES-FORK-5, RES-UPSTREAM-1 |
