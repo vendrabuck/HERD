@@ -8,10 +8,10 @@ flipping its status to `running`, then resolved in one of four ways:
 - `success` if the execution service returns 2xx with a SUCCESS run.
 - `skipped` if the job had a `reservation_id` and the reservations service
   reports the reservation is not currently active, OR (issue #704) the
-  creator no longer passes the same authority check schedule_apply_job
-  required (explicit `manage` ACL, or reservation-owner of an active
-  reservation containing the device), re-evaluated at fire time with no
-  user JWT via herd_common.acl's internal-token variants.
+  creator's account is not active, or the creator does not pass the authority
+  check schedule_apply_job required (explicit `manage` ACL, or reservation-owner
+  of an active reservation containing the device), re-evaluated at fire time with
+  no user JWT via herd_common.acl's internal-token variants.
 - `failed` for any other outcome (HTTP error, non-2xx, malformed payload).
 - back to `pending`, to be tried at a later tick, when one of the two checks above
   could not be answered (issue #2254): a service that decides it was unreachable or
@@ -24,7 +24,7 @@ waits while one due before it is not finished. A dry run changes no device and h
 turn to keep.
 
 The loop authenticates to execution via INTERNAL_API_TOKEN at
-`/execute/internal`; the reservations and ACL checks use the same token
+`/execute/internal`; the reservations, auth, and ACL checks use the same token
 where needed. The pipeline never raises out of the loop, so a single bad
 job cannot stall the others.
 """
@@ -234,12 +234,14 @@ async def _creator_still_authorized(job: DeviceConfigApplyJob) -> bool:
     still has ANY standing to apply configs to this device at all (e.g. a
     manage grant that never involved a reservation).
 
-    False only when both services answered no; raises AuthorityNotKnown when
-    they did not settle it (issue #2254).
+    Auth is asked first whether the creator's account is active. False when it is
+    not, or when acl and reservations both answered no; raises AuthorityNotKnown
+    when the services did not settle it (issue #2254).
     """
     return await user_has_manage_or_owns_active_reservation_internal(
         user_id=job.created_by,
         device_id=job.device_id,
+        auth_service_url=settings.auth_service_url,
         acl_service_url=settings.acl_service_url,
         reservations_service_url=settings.reservations_service_url,
         internal_api_token=settings.internal_api_token,
@@ -299,8 +301,8 @@ async def _resweep_stale_running(
     from `scheduled_for`: a job claimed late (after a scheduler outage, behind a
     backlog, or created with a time already in the past) is legitimately being
     fired long after its scheduled time, and re-queuing it would let a second
-    scheduler fire it again. A healthy fire takes at most the reservation, ACL,
-    and execute timeouts (well under a minute) from its claim, so a job still
+    scheduler fire it again. A healthy fire takes at most the reservation, auth,
+    ACL, and execute timeouts (under a minute) from its claim, so a job still
     running five minutes after its claim has crashed. A row claimed before
     `claimed_at` existed has it null and falls back to `scheduled_for`, the old
     rule. The re-queue clears `claimed_at` so the next claim restarts the clock.

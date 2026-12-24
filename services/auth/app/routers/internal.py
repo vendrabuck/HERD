@@ -112,7 +112,8 @@ async def get_user_groups_internal(
     re-check, where there is no user JWT to forward. Scoped to active users
     only, unlike get_user_contact above: 404 for an unknown OR a deactivated
     user, since an authority re-check must never resolve group membership
-    for an account that has since been disabled.
+    for an account that has since been disabled. The same re-check reads the
+    status itself, through herd_common.acl: 200 is an active account, 404 is not.
     """
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()

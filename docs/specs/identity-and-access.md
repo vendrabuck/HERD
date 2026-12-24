@@ -152,7 +152,8 @@ except in the window IAM-SERIAL-5 names after a lost lock connection.
   Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_sweep_provenance_gate`, `test_sweep_guarded_update_yields_to_concurrent_admin_write`)
 - **IAM-ACCT-5.** An inactive account cannot log in (local or LDAP), refresh, exchange
   an API token for itself, or pass any JWT-guarded auth route (401), and auth's internal
-  group lookup answers 404 for it. Other services keep accepting an access token it
+  group lookup answers 404 for it (IAM-INTERNAL-5), which the no-user check reads as no
+  (IAM-HELPER-4). Other services keep accepting an access token it
   already holds until that token expires (IAM-CLAIM-2). \
   Enforced in: `services/auth/app/dependencies/auth.py` (`get_current_user`); `services/auth/app/services/auth_service.py` (`_authenticate_local`, `_authenticate_ldap`, `rotate_refresh_token`); `services/auth/app/services/api_token_service.py` (`exchange_api_token`); `services/auth/app/routers/internal.py` (`get_user_groups_internal`) \
   Pinned by: `services/auth/tests/test_auth.py` (`test_inactive_user_blocked_from_me_and_refresh`); `services/auth/tests/test_auth_service_unit.py` (`test_authenticate_user_rejects_deactivated_local_user`); `services/auth/tests/test_auth_ldap.py` (`test_ldap_login_inactive_user_returns_401`); `services/auth/tests/test_api_tokens.py` (`test_exchange_inactive_principal_returns_none`); `services/auth/tests/test_internal.py` (`test_internal_user_groups_404_for_inactive_user`)
@@ -438,7 +439,7 @@ None. Neither service publishes or consumes a NATS event.
 |---|---|---|---|---|---|
 | GET | `/internal/admins` (auth) | `X-Internal-Token` | notifications (health fan-out); reservations (whether a reservation's owner is an admin, `reservations.md`) | list of user ids | IAM-INTERNAL-2, IAM-INTERNAL-3 |
 | GET | `/internal/users/{user_id}/contact` (auth) | `X-Internal-Token` | notifications (outbound channels) | `{user_id, email, username}`; `email` is the contact email when set, else the login email | IAM-INTERNAL-2, IAM-INTERNAL-4 |
-| GET | `/internal/users/{user_id}/groups` (auth) | `X-Internal-Token` | acl (`POST /internal/check`) | list of groups, same shape as `GET /groups/user/{user_id}` | IAM-INTERNAL-2, IAM-INTERNAL-5 |
+| GET | `/internal/users/{user_id}/groups` (auth) | `X-Internal-Token` | acl (`POST /internal/check`); inventory (whether a scheduled job's creator has an active account, through `herd_common`) | list of groups, same shape as `GET /groups/user/{user_id}` | IAM-INTERNAL-2, IAM-INTERNAL-5, IAM-HELPER-4 |
 | POST | `/internal/check` (acl) | `X-Internal-Token` | inventory (scheduled apply re-check, through `herd_common`) | `{allowed, grants}` | IAM-INTERNAL-2, IAM-ACL-12 |
 
 Two user-facing auth routes are also called service to service with a forwarded user
@@ -1275,8 +1276,9 @@ leave guard, and the request hook are shared with the Webhooks page, INTEG-UI-8 
   have been created without being shown, to check the list before creating another and
   to revoke it if it is there. Either way the form stays as typed, so creating again is
   the admin's choice, made with the refetched list on the page. An answer that lands
-  after the flow unmounted (Leave, a sign-out) is never shown and never toasted as a
-  success: an error toast names the token as created but not shown, to be revoked; the
+  after the flow unmounted (Leave) is never shown and never toasted as a
+  success: an error toast names the token as created but not shown, to be revoked (one
+  that lands after a sign-out is dropped, IAM-UI-2, and the list shows the token); the
   name is operator text, held as `isolated` gives it (`containedText` of it between
   U+2068 and U+2069, CONVENTIONS, Toasts) and broken anywhere (`BREAK_ANYWHERE_CLASS`).
   That toast and the may-have-been-created one stay
@@ -1468,6 +1470,26 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   viewer. \
   Enforced in: `frontend/src/pages/admin/GroupDetailPage.tsx` (`GroupDetailPage`) \
   Pinned by: `frontend/src/test/pages/GroupDetailPage.test.tsx` (`does not fetch the user list for a non-admin viewer`)
+- **IAM-GROUP-15.** On the group detail page a move between Available Users and Members
+  sends only the ids of users who are listed and ticked in that pane when its button is
+  pressed (issue #2269). The button says how many that is, in its text (`Move 2`) and its
+  tooltip (`Move 2 to members`), and is disabled when there are none. A tick lasts only
+  while its user is listed: a search that hides the user, or a read of the group or of
+  the users that takes them from the pane, drops the tick for good, so it is not back
+  when the user is listed again; a tick on a user who stays listed is kept until the
+  button is pressed. A press clears that pane's ticks whatever the server answers, so
+  after a refused move they are ticked again by hand; it leaves the other pane's ticks
+  and both searches. The pane says how many ticks were dropped, in a status line under
+  its search box (`role="status"`, so a screen reader announces a change of it politely):
+  `1 ticked item left the list, so it was unticked.`, or, with their number,
+  `2 ticked items left the list, so they were unticked.` The number counts every
+  tick dropped since the last tick, untick, or move in that pane, any of which empties
+  the line; the line stays when a dropped item is listed again. The rule is the page's:
+  the bulk routes judge the ids alone and cannot know what was listed (IAM-GROUP-8,
+  IAM-GROUP-9, IAM-GROUP-13). The device group page's two lists are the same component
+  (`inventory.md`, INV-GRP-22). \
+  Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`, `droppedText`) \
+  Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays`, `the pane says how many ticks were dropped, until the next tick or move there`, `with two ticked and a search for one of them, only that one moves`, `with a search that hides every ticked item, nothing can be moved`, `a tick the search hid does not come back when the search is cleared, and one it kept stays`, `a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `a ticked item that a new read renames out of the search is not moved`, `a new read of the same items, or Loading in between, keeps the ticks and the search`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`); `tests/e2e/test_user_groups_playwright.py` (`test_a_move_leaves_out_a_ticked_user_the_search_hides`)
 
 **Out of scope.** Device groups and device visibility are in `inventory.md`.
 
@@ -2116,12 +2138,15 @@ check.
   a non-200 answer, or an unreadable body. \
   Enforced in: `services/common/herd_common/acl.py` (`_owns_active_reservation`) \
   Pinned by: `services/common/tests/test_acl.py` (`test_no_internal_token_skips_reservation_lookup`, `test_reservations_service_unreachable_returns_false`, `test_reservations_non_200_returns_false`, `test_malformed_reservation_response_returns_false`)
-- **IAM-HELPER-4.** The no-user variant asks acl `POST /internal/check`, then the
-  reservation leg, both with the internal token, for a background job that can ask
-  again. A yes from either is true, a no from both is false, and anything else raises
-  `AuthorityNotKnown`, so a failure is neither a yes nor a no (issue #2254; CFG-AUTH-7). \
-  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
-  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`)
+- **IAM-HELPER-4.** The no-user variant, for a background job that can ask again, first
+  asks auth whether the account is active, by the internal groups route
+  (IAM-INTERNAL-5): a 404 is false, and without a usable answer it raises
+  `AuthorityNotKnown`; in both cases nobody else is asked. For an active account it asks acl
+  `POST /internal/check`, then the reservation leg. A yes from either is true, a no from
+  both is false, and anything else raises `AuthorityNotKnown`, so a failure is neither a
+  yes nor a no (issue #2254; CFG-AUTH-7). Every call carries the internal token. \
+  Enforced in: `services/common/herd_common/acl.py` (`user_has_manage_or_owns_active_reservation_internal`, `_account_is_active`, `_explicit_acl_manage_internal`, `_owns_active_reservation`, `AuthorityNotKnown`) \
+  Pinned by: `services/common/tests/test_acl.py` (`test_the_internal_check_is_yes_no_or_not_known`, `test_the_internal_check_is_yes_only_for_an_active_account`, `test_the_internal_check_without_a_token_is_not_known_and_calls_nobody`)
 
 **Out of scope.** Each other service's internal routes and their callers are in that
 service's area. What reservations answers at `GET /internal/active` is
@@ -2308,14 +2333,30 @@ page and the `/login/sso` page are in section 8.19.
   the tokens storage holds at that moment, not on the tab's memory: when storage holds an
   access token of the same account other than the one the request carried, the request
   is retried with it and no refresh is sent; otherwise the tab refreshes with the stored
-  refresh token. A stored token of another account is never sent for this tab's request:
-  the tab is signed out (IAM-UI-16) and the request is rejected. One refresh at a time
-  runs per tab: every 401 that arrives while it is in flight waits for it, then is
-  retried with its access token or rejected with its error. Each request is retried at
-  most once, and the refresh request times out after 15 s (`REFRESH_TIMEOUT_MS`). When
-  storage cannot be used (IAM-UI-11), the tab uses its own memory. \
-  Enforced in: `frontend/src/api/client.ts` (`apiClient`, `freshAccessToken`, `refreshOnce`, `adoptStored`, `REFRESH_TIMEOUT_MS`, `skipsRefresh`) \
-  Pinned by: `frontend/src/test/api/client.test.ts` (`refreshes token and retries original request on 401`, `queues concurrent 401s behind a single refresh and retries all of them`, `does not loop refresh when the refresh endpoint itself returns 401`, `does not attempt refresh for non-401 errors`); `frontend/src/test/api/clientMultiTab.test.ts` (`A refreshes, then B's request with the rotated-away token 401s: B retries with A's token and never posts R1`, `storage that throws: the tab refreshes from its own memory and still signs out on a refusal`, `a request is retried at most once: a retry that answers 500 is not retried again`, `a request is retried at most once: a retry that answers 401 again is rejected without another refresh`, `a 401 while storage holds another account's token signs this tab out and never sends that token`)
+  refresh token. One refresh at a time runs per tab: every 401 that arrives while it is
+  in flight waits for it, then is retried with its access token or rejected with its
+  error. Each request is retried at most once, and the refresh request times out after
+  15 s (`REFRESH_TIMEOUT_MS`). When storage cannot be used (IAM-UI-11), the tab uses its
+  own memory.
+  A request, its retry, and its answer belong to the account they were sent for. The
+  request carries the access token of the account signed in at the call. A retry carries
+  a token of that account or is not sent: when storage holds a token of another account,
+  the tab is signed out (IAM-UI-16) and the request is dropped, as it is when another
+  account is signed in in the tab by the end of the refresh, the refresh's own answer
+  included. An answer, a failure included, reaches the code that waits for it only while
+  the account is signed in in the tab; after a sign-out or a change of account it is
+  dropped. One failure is passed on with nobody signed in: that of a request whose 401
+  arrived while the account was signed in, when no account's session is left after it
+  (IAM-UI-3). Dropped means that nothing that waited runs, neither for a success nor for
+  a failure, so nothing is stored, shown, said, or sent next for it. New tokens of the
+  same account change nothing. A request sent with nobody signed in is never retried: its
+  401 is rejected, or dropped when an account is signed in by then, and any other answer
+  to it is passed on. The five routes named above judge what the request holds and not
+  who sent it, so their answers are always passed on to the code that sent them. The
+  assistant's stream (AI-UI-20), which does not go through `apiClient`, follows the same
+  rule, frame by frame. \
+  Enforced in: `frontend/src/api/client.ts` (`apiClient`, `freshAccessToken`, `freshTokenOfSameAccount`, `answersItsAccount`, `refreshOnce`, `adoptStored`, `REFRESH_TIMEOUT_MS`, `skipsRefresh`); `frontend/src/lib/signedInAccount.ts` (`sameAccount`, `isSignedInAs`, `dropped`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
+  Pinned by: `frontend/src/test/api/client.test.ts` (`refreshes token and retries original request on 401`, `queues concurrent 401s behind a single refresh and retries all of them`, `does not loop refresh when the refresh endpoint itself returns 401`, `does not attempt refresh for non-401 errors`); `frontend/src/test/api/clientMultiTab.test.ts` (`A refreshes, then B's request with the rotated-away token 401s: B retries with A's token and never posts R1`, `storage that throws: the tab refreshes from its own memory and still signs out on a refusal`, `a request is retried at most once: a retry that answers 500 is not retried again`, `a request is retried at most once: a retry that answers 401 again is rejected without another refresh`, `a 401 while storage holds another account's token signs this tab out and never sends that token`); `frontend/src/test/api/requestBelongsToItsAccount.test.ts` (`is dropped when it is %s`, `answered before it, keeps its answer, and the next request is the new account's`, `keeps its answer when the same account signs in again first`, `a request that is %s reaches its caller, once`, `a request answered 401 is sent again with the new token, and answered`, `also when the account changes in the same task`, `a request sent with nobody signed in is never sent again with a token, and a 401 to it is dropped after a sign-in`, `a request sent with nobody signed in gets its 401 while nobody is, with no refresh`, `a request sent with nobody signed in keeps any other answer after a sign-in`, `is dropped when the refresh %s`, `%s passes its answer on whoever is signed in by then`, `a flow of several requests stops with the account that began it`); `frontend/src/test/api/answersBelongToTheirAccount.test.tsx` (`a %s writes nothing, says nothing, and is not sent again`, `is written when the same account has new tokens by then`); `frontend/src/test/pages/answersOnThePage.test.tsx` (`that is %s is not applied, and a later save holds what the form shows`, `a save is shown when the same account has new tokens by then`); `frontend/src/test/lint/requestSenders.test.ts` (`only the listed files send a request by other means than apiClient`); `tests/e2e/test_multi_tab_session_playwright.py` (`test_a_save_belongs_to_the_account_it_was_sent_for`)
 - **IAM-UI-3.** Only a 401 from the refresh route ends the session (auth refuses a used
   refresh token with no grace window and no other effect, IAM-SESSION-2). A refused tab
   first polls storage for up to 2 s (`REFUSAL_GRACE_MS`), with or without Web Locks,
@@ -2331,9 +2372,13 @@ page and the `/login/sso` page are in section 8.19.
 - **IAM-UI-4.** Logout waits for the tab's refresh in flight, then, holding the refresh
   lock of IAM-UI-12 when Web Locks exist, revokes the refresh token storage holds at
   that moment (memory when storage cannot be used) and clears the stored tokens and
-  cached data, even when the server call fails. \
-  Enforced in: `frontend/src/api/auth.ts` (`useLogout`); `frontend/src/api/client.ts` (`logoutUnderRefreshLock`) \
-  Pinned by: `frontend/src/test/api/auth.test.tsx` (`useLogout clears auth even when the server errors`); `frontend/src/test/api/clientMultiTab.test.ts` (`logout waits for another tab's refresh holding the lock and revokes the token that refresh stored, not this tab's stale one`); `tests/e2e/test_register_and_roles.py` (`test_logout_returns_to_login_and_clears_tokens`)
+  cached data, even when the server call fails. It ends the session of the account that
+  asked for it and no other: when the tokens held are another account's, it revokes the
+  refresh token the tab held at the click and the tab follows storage, and when they
+  become another account's before the call answers, they, their cached data, and the
+  page shown stay. \
+  Enforced in: `frontend/src/api/auth.ts` (`useLogout`); `frontend/src/api/client.ts` (`logoutUnderRefreshLock`); `frontend/src/components/layout/AppLayout.tsx` (`handleLogout`) \
+  Pinned by: `frontend/src/test/api/auth.test.tsx` (`useLogout clears auth even when the server errors`); `frontend/src/test/api/clientMultiTab.test.ts` (`logout waits for another tab's refresh holding the lock and revokes the token that refresh stored, not this tab's stale one`, `a logout answered after another account's session was stored leaves that session as it is`, `a logout that finds another account's session stored revokes the token this tab held, and follows storage`, `a logout revokes the newest token of its own account`); `frontend/src/test/pages/answersOnThePage.test.tsx` (`Logout answered after another tab signed in leaves that account on its page`, `Logout goes to the login page`); `tests/e2e/test_register_and_roles.py` (`test_logout_returns_to_login_and_clears_tokens`)
 - **IAM-UI-5.** `AuthGuard` sends a signed-out visitor to `/login`, recording the path,
   query, and hash they asked for and the account last signed in in the tab (IAM-UI-13);
   `GuestGuard` sends a signed-in visitor away from `/login`, `/login/sso`, and
@@ -2366,9 +2411,12 @@ page and the `/login/sso` page are in section 8.19.
   `Retry-After` wait when it is a whole number of seconds; any other status shows
   `Sign-in failed with an unexpected answer. Try again in a moment.` Auth answers a
   login 429 for its per-source attempt limit (IAM-LOGIN-7) and never a 403; its 503 for
-  password checking at capacity (IAM-HASH-7) is a 5xx like the directory's. \
+  password checking at capacity (IAM-HASH-7) is a 5xx like the directory's. An answer
+  that arrives after the login page unmounted (for example after another tab's sign-in
+  made `GuestGuard` send the tab away) causes no navigation, no token adoption, and no
+  message, as on `/login/sso` (IAM-OIDC-27). \
   Enforced in: `frontend/src/pages/LoginPage.tsx` (`LoginPage`); `frontend/src/lib/login.ts` (`loginErrorText`); `frontend/src/api/auth.ts` (`useLogin`); `frontend/src/api/client.ts` (`LOGIN_TIMEOUT_MS`, `withClientTimeout`) \
-  Pinned by: `frontend/src/test/pages/LoginPage.test.tsx` (`shows the unconfigured banner and disables fields when configured=false`, `toasts an error when login is rejected`, `a network error says HERD is unreachable`, `a login that never answers is given up after 15 seconds and says HERD is unreachable`, `a 422 names the length limits instead of the credentials`, `a 429 says to wait, with the Retry-After seconds`, `a 403 gets the unexpected-answer wording, never the server's text`); `frontend/src/test/lib/login.test.ts` (`calls only a 401 a credential refusal`, `names both password bounds on a 422, since the page cannot tell which mode judged it`, `gives a 429 the rate-limit wording, with the wait when Retry-After is whole seconds`)
+  Pinned by: `frontend/src/test/pages/LoginPage.test.tsx` (`shows the unconfigured banner and disables fields when configured=false`, `toasts an error when login is rejected`, `a network error says HERD is unreachable`, `a login that never answers is given up after 15 seconds and says HERD is unreachable`, `a 422 names the length limits instead of the credentials`, `a 429 says to wait, with the Retry-After seconds`, `a 403 gets the unexpected-answer wording, never the server's text`, `%s answered after the page is gone stores nothing, navigates nowhere, and says nothing`, `an accepted sign-in answered while the page is there signs the tab in, under StrictMode too`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`a sign-in answered after its page is gone leaves the signed-in account as it is`); `frontend/src/test/lib/login.test.ts` (`calls only a 401 a credential refusal`, `names both password bounds on a 422, since the page cannot tell which mode judged it`, `gives a 429 the rate-limit wording, with the wait when Retry-After is whole seconds`)
 - **IAM-UI-10.** Registration success sends the user to `/login`; a failure shows the
   server's detail. \
   Enforced in: `frontend/src/pages/RegisterPage.tsx` (`RegisterPage`) \
@@ -2396,7 +2444,9 @@ page and the `/login/sso` page are in section 8.19.
   same refresh token, and auth admits one (IAM-SESSION-2); the loser's refusal is
   handled by IAM-UI-3. A refreshed pair is stored only when storage still holds the
   refresh token that was sent; when it does not (another tab logged out or logged in
-  meanwhile), the pair is revoked with `POST /logout` and the tab follows storage. What
+  meanwhile), the pair is revoked with `POST /logout` and the tab follows storage. A tab
+  that cannot use storage judges the same by the refresh token it holds in memory, for a
+  refused refresh too (IAM-UI-3). What
   this guarantees: within one tab, and across tabs when Web Locks exist and the logout
   holds the lock, a refresh in flight never undoes a logout, because the logout runs
   before or after the whole refresh. What it does not: without Web Locks (or after a
@@ -2437,11 +2487,14 @@ page and the `/login/sso` page are in section 8.19.
   subscription to the true-to-false edge of `isAuthenticated` beside the app's query
   client, so the next account to sign in in the tab never sees the previous account's
   data. The same subscription does so when the signed-in account changes while
-  `isAuthenticated` stays true (new tokens whose `sub` is another, issue #2253): the
+  `isAuthenticated` stays true (new tokens of another account, issue #2253): the
   preferences store is cleared and read again, and the query cache is cleared, the
-  queries in use being asked again. The open page then starts anew. \
-  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`, `queryClient`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`) \
-  Pinned by: `frontend/src/test/sessionReset.test.tsx` (`deliberate logout`, `another tab's logout arriving as a storage event`, `a refused refresh`, `another tab clearing the whole storage`, `a switch to another account processed late (storage already holds bob's session)`, `the preferences store is cleared, and a change not yet sent is dropped`, `the query cache is cleared: a query in use is asked again, one out is not accepted`, `new tokens of the same account clear neither`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`starts anew with the new account's stored filters`)
+  queries in use being asked again. The open page, the notifications bell, and the
+  preferences strip then start anew. Both times the reservation locks are released, and
+  when an account signs in that is not the one last signed in in the tab, the messages
+  on screen are taken down. \
+  Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`, `queryClient`); `frontend/src/hooks/useReservationLocks.ts` (`releaseReservationLocks`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`) \
+  Pinned by: `frontend/src/test/sessionReset.test.tsx` (`deliberate logout`, `another tab's logout arriving as a storage event`, `a refused refresh`, `another tab clearing the whole storage`, `a switch to another account processed late (storage already holds bob's session)`, `the preferences store is cleared, and a change not yet sent is dropped`, `the query cache is cleared: a query in use is asked again, one out is not accepted`, `new tokens of the same account clear neither`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`starts anew with the new account's stored filters`); `frontend/src/test/api/answersBelongToTheirAccount.test.tsx` (`a reservation lock is released on %s`, `a reservation lock holds when the same account has new tokens`, `the messages on screen go with the account they were for`, `they stay for new tokens, a sign-out, and a sign-in of the same account`, `a message drawn by the real toaster is taken down`); `frontend/src/test/pages/answersOnThePage.test.tsx` (`the page stays, with its text, when the account's profile answers`, `the page and the open bell stay for new tokens of the same account`, `the bell starts closed, with no message, for another account`, `the preferences strip offers Retry at once to another account`)
 - **IAM-UI-16.** When storage holds an access token whose `sub` differs from the one in
   memory (a token whose `sub` cannot be read counts as different), the tab does not
   adopt it directly: it first takes the signed-out state (no tokens, no user), so every
@@ -2487,6 +2540,17 @@ page and the `/login/sso` page are in section 8.19.
   panes, a typed search, and the checked items as they are. \
   Enforced in: `frontend/src/pages/admin/GroupsPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleUnassign`, `REMOVE_MEMBERS_ANSWER_LOST_TEXT`); `frontend/src/pages/admin/LdapSyncPage.tsx` (`handleDeleteMapping`); `frontend/src/pages/admin/GrantsPage.tsx` (`handleDelete`); `frontend/src/api/groups.ts` (`useDeleteGroup`, `useBulkRemoveMembers`); `frontend/src/api/ldapSync.ts` (`useDeleteMapping`); `frontend/src/api/acl.ts` (`useDeleteGrant`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/pages/admin/GroupsPage.tsx` (`listRead`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`groupQuery`) \
   Pinned by: `frontend/src/test/removal/removalPages.test.tsx` (`a removal the server takes shows no error and reads the list again`, `%s shows its text while the read it starts is held, then the list is read again`); `frontend/src/test/removal/removalScan.test.ts` (`every call of a removal hook outside src/api has a row, and every row is such a call`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/removal/transferLists.test.tsx` (`shows Loading while the group is read again, sends the moved item nowhere, then shows it moved`); `frontend/src/test/removal/transferLists.test.tsx` (`a window-focus refetch of the group leaves the panes as they are: the typed search and the checked item survive`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
+- **IAM-UI-19.** A write held back for later is sent only while the account that made it
+  is signed in in the tab, and dropped otherwise: the live-edit draft, by its timer, by
+  its flush, and by the flush when the editor closes (TOPO-UIFORK-4), the preferences
+  (OPS-PREF-12), and a change made while the browser was offline, which waits for the
+  network. A wait that can end without an answer to one request follows IAM-UI-2 the
+  same way: reading a canvas's devices, which has a time limit of its own, and each wait
+  on a read through the query cache. So do the time limits of a fork
+  restore and of the availability read, and the live editor's wait before it reads its
+  fork (TOPO-UIFORK-6, TOPO-UIFORK-16). New tokens of the same account change nothing. \
+  Enforced in: `frontend/src/hooks/useForkAutosave.ts` (`useForkAutosave`); `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/lib/signedInAccount.ts` (`forTheAccountSignedIn`); `frontend/src/api/client.ts` (`rejectOnAbort`); `frontend/src/api/inventory.ts` (`hydrateCanvasNodes`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`, `readAdminReservationsByIds`, `useReservationForkToEdit`); `frontend/src/pages/TopologyEditorPage.tsx` (`recheckLostRestore`, `handleConflictReload`); `frontend/src/components/topology-editor/RoutingPanel.tsx` (`handleImportClick`) \
+  Pinned by: `frontend/src/test/api/answersBelongToTheirAccount.test.tsx` (`a change waiting for the network is dropped on %s`, `a change waiting for the network is sent when the same account has new tokens by then`, `is not sent by %s`, `an unsent draft is not sent by the editor's end while nobody is signed in`, `an unsent draft is sent, once, when the same account has new tokens by then`, `a canvas waiting for its devices is not handed on, also once its time limit has passed`, `%s, whose read is cancelled by the change, does not go on`); `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`%s still out is not waited for by the editor opened next, and nothing follows its answer`, `%s unanswered: the bound says and holds nothing once the account changed`, `%s unanswered: the bound ends the restore for new tokens of the same account`, `the editor's wait for earlier writes goes on to its read by account: %s`); `frontend/src/test/api/requestBelongsToItsAccount.test.ts` (`then with %s`); `frontend/src/test/lint/requestSenders.test.ts` (`every wait on a read through the query cache belongs to the account that began it`); `frontend/src/test/sessionReset.test.tsx` (`the preferences store is cleared, and a change not yet sent is dropped`)
 
 **Out of scope.** Theming and preferences (`operations-and-observability.md`). How the
 login page adapts to the authentication mode, including hiding the Register link in
@@ -2811,7 +2875,7 @@ skip list). Recovery: `POST /admin/federated-identities/rewrite-issuer` and
   `GuestGuard` send the tab away) causes no navigation, no token adoption, and no
   message. No token or server text is written to a URL, the console, or the page. \
   Enforced in: `frontend/src/pages/OidcCompletePage.tsx` (`OidcCompletePage`); `frontend/src/api/auth.ts` (`exchangeOidcHandoff`, `adoptSignInTokens`, `OIDC_EXCHANGE_PATH`); `frontend/src/lib/sso.ts` (`parseOidcExchange`, `SSO_COMPLETE_PATH`, `SSO_EXCHANGE_FAILED_PATH`); `frontend/src/lib/login.ts` (`safeReturnPath`); `frontend/src/routes.tsx` (`appRouteElements`) \
-  Pinned by: `frontend/src/test/pages/OidcCompletePage.test.tsx` (`shows a status line while the exchange runs`, `posts {} once with credentials, stores the pair like a password login, and replaces itself with next`, `refetches the signed-in user, as a password login does`, `spends the handoff exactly once under StrictMode's double effect and on re-render`, `navigates only within the app: next %j lands on /topology`, `on %s stores nothing and shows the failed message on the login page`, `an exchange that never answers is given up after 15 seconds as a failure`, `writes no token to a URL or the console, on success or failure`, `a visitor already signed in is sent on by GuestGuard and spends no handoff`, `records the return path bound to the exchanged token's account, never to any account`, `an access token whose account cannot be read is a failure that stores nothing`, `the review's race: another tab signs in while the exchange is in flight; its late %s changes nothing`, `after the page unmounts, a late %s causes no navigation, no token adoption, and no toast`, `a return path the flow recorded for one account is not honored for another`, `on %s the page replaces itself: Back lands on the page before it and never re-posts`); `frontend/src/test/lib/sso.test.ts` (`replaces %s with /topology`, `refuses an answer with %s`, `the completion page is never a return path (it sits under GuestGuard)`); `frontend/src/test/api/sso.test.tsx` (`posts exactly {} as JSON, with credentials, and returns the tokens and a safe next`, `rejects on %s with no server text in the error`, `stores the pair in shared storage, signs the tab in, and refetches the current user`, `is what useLogin runs on success`); `frontend/src/test/routes.test.tsx` (`renders OidcCompletePage inside GuestGuard, outside AuthGuard and AppLayout`); `frontend/src/test/pages/pageScrollContainer.test.tsx` (`the outside-layout allowlist is exactly the pages the route table renders outside AppLayout`)
+  Pinned by: `frontend/src/test/pages/OidcCompletePage.test.tsx` (`shows a status line while the exchange runs`, `posts {} once with credentials, stores the pair like a password login, and replaces itself with next`, `refetches the signed-in user, as a password login does`, `spends the handoff exactly once under StrictMode's double effect and on re-render`, `navigates only within the app: next %j lands on /topology`, `on %s stores nothing and shows the failed message on the login page`, `an exchange that never answers is given up after 15 seconds as a failure`, `writes no token to a URL or the console, on success or failure`, `a visitor already signed in is sent on by GuestGuard and spends no handoff`, `records the return path bound to the exchanged token's account, never to any account`, `an access token whose account cannot be read is a failure that stores nothing`, `the review's race: another tab signs in while the exchange is in flight; its late %s changes nothing`, `after the page unmounts, a late %s causes no navigation, no token adoption, and no toast`, `a return path the flow recorded for one account is not honored for another`, `on %s the page replaces itself: Back lands on the page before it and never re-posts`); `frontend/src/test/lib/sso.test.ts` (`replaces %s with /topology`, `refuses an answer with %s`, `the completion page is never a return path (it sits under GuestGuard)`); `frontend/src/test/api/sso.test.tsx` (`posts exactly {} as JSON, with credentials, and returns the tokens and a safe next`, `rejects on %s with no server text in the error`, `stores the pair in shared storage, signs the tab in, and refetches the current user`); `frontend/src/test/routes.test.tsx` (`renders OidcCompletePage inside GuestGuard, outside AuthGuard and AppLayout`); `frontend/src/test/pages/pageScrollContainer.test.tsx` (`the outside-layout allowlist is exactly the pages the route table renders outside AppLayout`)
 - **IAM-OIDC-28.** Until the `GET /api/auth/login-options` request settles, the login
   page renders no sign-in method (issue #1420): no password form, no `Sign in with`
   button, no `Administrator sign-in` toggle, and no Register link. It shows the card's
@@ -3242,6 +3306,7 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for a check | 503, never a yes, an unusable 200 included; a 401 from auth is no groups (IAM-ACL-9) |
 | Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for the internal check | 503, never a yes, an unusable 200 included; a 404 from auth is no groups (IAM-ACL-12) |
 | Out (`herd_common`) | acl | `POST /check` (caller's JWT, 5 s) | explicit grant | Fail closed: false (IAM-HELPER-1) |
+| Out (`herd_common`) | auth | `GET /internal/users/{user_id}/groups` (internal token, 5 s) | whether an absent user's account is active | Not known: raised to the caller (IAM-HELPER-4) |
 | Out (`herd_common`) | acl | `POST /internal/check` (internal token, 5 s) | explicit grant without a user token | Not known: raised to the caller unless reservations says yes (IAM-HELPER-4) |
 | Out (`herd_common`) | reservations | `GET /internal/active` (internal token, 5 s) | reservation-owner pass | Fail closed: false (IAM-HELPER-3); in the no-user variant not known (IAM-HELPER-4) |
 

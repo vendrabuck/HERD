@@ -727,8 +727,9 @@ A scheduled (`POST .../schedule`) apply job's authorization is not evaluated onc
 forgotten: issue #704 re-checks the creator's authority at fire time, using the same
 two grounds (explicit `manage` grant, or reservation-owner of an active reservation
 containing the device) via ACL's and reservations' internal-token routes, since the
-scheduler has no user JWT to re-forward. If the creator's authority has lapsed by fire
-time (grant revoked, reservation ended), the job resolves `skipped` with the error
+scheduler has no user JWT to re-forward. Auth is asked first whether the creator's
+account is active, and a yes needs an active account. If the creator has no authority at fire
+time (grant revoked, reservation ended, account not active), the job resolves `skipped` with the error
 `creator no longer authorized for this device` rather than firing. When the question
 cannot be answered at that moment (ACL, auth, or reservations is out), the job is not
 fired and not refused: it stays `pending` and is asked about again at later ticks, and
@@ -1943,7 +1944,8 @@ X-Internal-Token: <internal-api-token>
 
 Same response shape as `GET /groups/user/{id}`, for a caller with no user JWT to
 forward. Used by ACL's `POST /internal/check` (issue #704) to resolve group
-membership for inventory's apply-job fire-time authority re-check. Scoped to active
+membership for inventory's apply-job fire-time authority re-check, and by inventory for
+the same re-check, to learn whether the job creator's account is active. Scoped to active
 users only, unlike `/internal/users/{id}/contact` above: 404 for an unknown OR a
 deactivated user, since an authority re-check must never resolve group membership
 for an account that has since been disabled. Internal-token only.
