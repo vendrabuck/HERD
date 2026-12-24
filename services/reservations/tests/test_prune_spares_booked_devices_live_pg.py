@@ -420,7 +420,8 @@ async def test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held(actor
     fork = StandInFork([a, b, c])
     with patch(f"{SVC}._cabling_fork_call", new=fork):
         await asyncio.wait_for(asyncio.gather(actors.sweep(), actors.sweep()), LIMIT)
-        # One of the two may have found its permit void, and kept what is still owed.
+        assert fork.drawn == {str(a), str(b)}, "neither sweep's prune was carried out"
+        # One may have kept the other from clearing the marker.
         await actors.sweep()
     assert {d for named in fork.asked for d in named} == {str(c)}
     assert fork.drawn == {str(a), str(b)}

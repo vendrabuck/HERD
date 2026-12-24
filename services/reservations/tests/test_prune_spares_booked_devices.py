@@ -8,6 +8,8 @@ Postgres in `test_prune_spares_booked_devices_live_pg.py` and cabling's
 """
 
 import asyncio
+import contextlib
+import contextvars
 import itertools
 import logging
 import uuid
@@ -402,8 +404,8 @@ async def test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen(c
 
     with patch(f"{SVC}._devices_due_a_prune", new=after_the_add):
         await _run_pending_prune_reconcile()
-    # The add outran this tick's attempt, C included; the next one's stands.
-    assert (fork.asked, fork.drawn) == ([], {A, B, C})
+    # The add voided this tick's permit, so C waits for the next tick too.
+    assert (fork.asked, fork.refused_as_void, fork.drawn) == ([[C]], 1, {A, B, C})
     assert await _owed(rid) == [C]
     await _run_pending_prune_reconcile()
     assert fork.drawn == {A, B}
@@ -632,7 +634,7 @@ async def test_a_held_device_an_old_marker_names_is_owed_its_prune_once_removed(
     assert await _owed(rid) == [B]
 
 
-async def test_an_attempt_that_a_newer_one_outran_sends_no_prune(client, fork, caplog):
+async def test_an_attempt_sends_no_prune_for_what_a_newer_one_settled(client, fork, caplog):
     """The second begins, and settles B, between the first one's permit and its judgment."""
     rid = await _book(A, marker=[B])
     real = svc._devices_due_a_prune
@@ -646,14 +648,10 @@ async def test_an_attempt_that_a_newer_one_outran_sends_no_prune(client, fork, c
         await _run_pending_prune_reconcile()
     assert (fork.asked, fork.refused_as_void) == ([[B]], 0)
     assert (fork.drawn, await _owed(rid)) == ({A, C}, SQL_NULL)
-    [failed] = [
-        r for r in caplog.records if getattr(r, "action", "") == "reservation_fork_prune_failed"
-    ]
-    assert failed.reservation_id == str(rid)
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
-async def test_a_removal_outrun_by_a_sweep_begins_again(client, fork):
-    """And finds that the sweep has settled its device."""
+async def test_a_removal_that_a_sweep_outran_finds_its_device_settled(client, fork):
     rid = await _book(A, B)
     real = svc._ask_fork_prune_permit
 
@@ -665,6 +663,98 @@ async def test_a_removal_outrun_by_a_sweep_begins_again(client, fork):
     with patch(f"{SVC}._ask_fork_prune_permit", new=after_a_sweep):
         await _set_devices(client, rid, A)
     assert (fork.asked, fork.drawn, await _owed(rid)) == ([[B]], {A, C}, SQL_NULL)
+
+
+@contextlib.asynccontextmanager
+async def _two_attempts(rid, fork):
+    """Two attempts at one reservation, as two instances make them. Gives `step(n)`, which
+    lets attempt n take its next step to the end: it begins, gets its permit, judges the
+    devices, its prune arrives, its end is stored. Past its last step it does nothing. What
+    is left at the end is done then, attempt 0 first."""
+    mine = contextvars.ContextVar("mine", default=None)
+    waits, turns = ([asyncio.Event(), asyncio.Event()] for _ in range(2))
+
+    def in_turn(real):
+        async def step(*args, **kwargs):
+            n = mine.get()
+            if n is not None:
+                waits[n].set()
+                await turns[n].wait()
+                turns[n].clear()
+            return await real(*args, **kwargs)
+
+        return step
+
+    prune = in_turn(fork)
+
+    async def cabling(method, path, **kwargs):
+        return await (prune if path.endswith("/prune-devices") else fork)(method, path, **kwargs)
+
+    async def attempt(n):
+        mine.set(n)
+        await svc._prune_removed_devices_from_fork_best_effort(rid, [uuid.UUID(B)], attempts=1)
+
+    async def step(n):
+        for last in (False, True):
+            waiting = asyncio.create_task(waits[n].wait())
+            await asyncio.wait({tasks[n], waiting}, return_when=asyncio.FIRST_COMPLETED)
+            waiting.cancel()
+            if tasks[n].done() or last:
+                return
+            waits[n].clear()
+            turns[n].set()
+
+    names = ("_begin_prune_attempt", "_ask_fork_prune_permit", "_devices_due_a_prune")
+    with contextlib.ExitStack() as patches:
+        for name in (*names, "_clear_pending_fork_prune"):
+            patches.enter_context(patch(f"{SVC}.{name}", new=in_turn(getattr(svc, name))))
+        patches.enter_context(patch(f"{SVC}._cabling_fork_call", new=cabling))
+        tasks = [asyncio.create_task(attempt(n)) for n in (0, 1)]
+        try:
+            yield step
+            for n in (0, 1):
+                while not tasks[n].done():
+                    await step(n)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_of_two_attempts_one_is_carried_out_in_whatever_order_their_steps_come(client, fork):
+    """So a second reservations instance adds no tick to the wait for a release. When the
+    other attempt's stamp is the newer one the marker keeps the device, and the next attempt
+    settles it with a prune that changes nothing."""
+    kept = 0
+    for first in itertools.combinations(range(10), 5):
+        fork.__init__([A, B])
+        rid = await _book(A, marker=[B])
+        async with _two_attempts(rid, fork) as step:
+            for place in range(10):
+                await step(0 if place in first else 1)
+        assert (fork.drawn, fork.released) == ({A}, [{B}]), first
+        kept += await _owed(rid) != SQL_NULL
+        await _run_pending_prune_reconcile()
+        assert (fork.drawn, await _owed(rid)) == ({A}, SQL_NULL), first
+    assert 0 < kept < 252
+
+
+async def test_an_attempt_that_goes_on_keeps_the_newer_one_from_clearing(client, fork):
+    """The second began later, and its prune is carried out. A tab that still draws B stores
+    its draft, and the first gets its permit and judges B due. The second's end must leave B
+    in the marker, or an edit that adds B now would not void the first one's prune."""
+    rid = await _book(A, marker=[B])
+    async with _two_attempts(rid, fork) as step:
+        for n in (0, 1, 1, 1, 1):
+            await step(n)
+        assert fork.drawn == {A, C}
+        fork.draw(B)
+        for n in (0, 0, 1):
+            await step(n)
+        assert await _owed(rid) == [B]
+        await _set_devices(client, rid, A, B)
+    assert (fork.asked, fork.refused_as_void) == ([[B], [B]], 1)
+    assert (await _held(rid), fork.drawn, await _owed(rid)) == ({A, B}, {A, B, C}, SQL_NULL)
 
 
 @pytest.mark.usefixtures("clock")

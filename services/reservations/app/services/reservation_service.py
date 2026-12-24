@@ -1590,11 +1590,6 @@ async def _void_fork_prune_permits(reservation_id: uuid.UUID) -> None:
         raise UpstreamAnswerUnusable(CABLING_PRUNE_PERMIT_ANSWER_UNUSABLE) from None
 
 
-class ForkPruneOutrun(RuntimeError):
-    """A newer attempt at the same reservation, or an edit that added or removed a device
-    the marker names, came after this attempt began: it ends here (RES-FORK-26)."""
-
-
 def _next_prune_stamp(stored: datetime | None) -> datetime:
     """The value that marks a new attempt in `pending_fork_prune_attempted_at`: the time,
     and always later than the stored value the caller read under the row lock.
@@ -1656,16 +1651,20 @@ def _prune_stamp_stands(stored: datetime | None, stamp: datetime) -> bool:
 
 
 async def _devices_due_a_prune(
-    reservation_id: uuid.UUID, device_ids: list[uuid.UUID], stamp: datetime
-) -> list[uuid.UUID]:
-    """The attempt's devices that the reservation does not hold now (RES-FORK-26), read
-    under the row lock every device-set change holds to its commit. Raises
-    `ForkPruneOutrun` when the attempt's stamp no longer stands.
+    reservation_id: uuid.UUID, stamp: datetime
+) -> tuple[list[uuid.UUID], datetime]:
+    """Which devices the attempt's prune may name, and the stamp it holds from here on
+    (RES-FORK-26): those the marker names and the reservation does not hold, read under the
+    row lock every device-set change holds to its commit.
 
-    While it stands the marker names every one of them, so an edit that adds one after
-    this finds it there and voids the prune. A held device is owed no prune, so its id
-    leaves the marker here. An edit that books a device takes the id out itself; this
-    settles a marker an earlier release stored.
+    The marker names every one of them until this attempt clears them, or a later one whose
+    permit voids this one's. So an edit that adds one finds it there and voids the prune.
+    For that, a stamp that a newer attempt or edit replaced is replaced again: nobody that
+    came before this may clear anything now. The attempt goes on, since of two that cross
+    its permit may be the one that is good.
+
+    A held device is owed no prune, so its id leaves the marker here. An edit that books a
+    device takes the id out itself; this settles a marker an earlier release stored.
     """
     async with AsyncSessionLocal() as db:
         row = (
@@ -1678,8 +1677,9 @@ async def _devices_due_a_prune(
                 .with_for_update()
             )
         ).one_or_none()
-        if row is None or not _prune_stamp_stands(row[1], stamp):
-            raise ForkPruneOutrun("a newer attempt or edit outran this fork prune")
+        marked = _marked_device_ids(row[0]) if row is not None else set()
+        if not marked:
+            return [], stamp
         held = {
             uuid.UUID(str(d))
             for d in (
@@ -1690,17 +1690,23 @@ async def _devices_due_a_prune(
                 )
             ).scalars()
         }
-        spared = [d for d in device_ids if d in held]
-        if not spared:
-            return list(device_ids)
+        if not _prune_stamp_stands(row[1], stamp):
+            stamp = _next_prune_stamp(row[1])
         remaining = [d for d in row[0] if _parse_prune_marker_entry(d) not in held]
         await db.execute(
             update(Reservation)
             .where(Reservation.id == reservation_id)
-            .values(pending_fork_prune_device_ids=remaining or null())
+            .values(
+                pending_fork_prune_device_ids=remaining or null(),
+                pending_fork_prune_attempted_at=stamp,
+                updated_at=Reservation.updated_at,
+            )
             .execution_options(synchronize_session=False)
         )
         await db.commit()
+    due, spared = sorted(marked - held), sorted(marked & held)
+    if not spared:
+        return due, stamp
     logger.info(
         "Fork prune for reservation %s leaves out %d devices the reservation holds",
         reservation_id,
@@ -1711,7 +1717,7 @@ async def _devices_due_a_prune(
             "device_ids": [str(d) for d in spared],
         },
     )
-    return [d for d in device_ids if d not in held]
+    return due, stamp
 
 
 async def _prune_removed_devices_from_fork(
@@ -1726,8 +1732,9 @@ async def _prune_removed_devices_from_fork(
     1. the attempt stamps the reservation, and takes every device the marker names; when
        none of the given ones is among them it ends (`_begin_prune_attempt`);
     2. cabling gives a permit, which voids every earlier one (TOPO-PRUNE-5);
-    3. the devices the reservation holds are read under its row lock and left out, and
-       the attempt ends here when its stamp no longer stands (`_devices_due_a_prune`);
+    3. under the row lock again, it takes what the marker names now, less every device the
+       reservation holds, and a new stamp when its own no longer stands
+       (`_devices_due_a_prune`);
     4. the prune names the permit, and cabling refuses it once the permit is void;
     5. the caller clears what was settled, if the stamp still stands
        (`_clear_pending_fork_prune`).
@@ -1749,16 +1756,16 @@ async def _prune_removed_devices_from_fork(
     staged all the same. A pure release builds nothing and checks no port claims, so a
     concurrent draft can no longer 409 the release (issue #462's no-outage trigger).
 
-    Returns the outcome, the ids it settles, which are the marker's less those step 3 left
-    out, and the attempt's stamp (None when step 1 left nothing to do). The
+    Returns the outcome, the ids it settles, which are those the prune named (those step 1
+    read when cabling had no fork to prune), and the attempt's stamp (None when step 1 left
+    nothing to do). The
     outcome is _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK
     (cabling's own "no fork", `_says_no_fork`: PENDING, or Case A before lazy-create, or a
     failed activation-time fork create). A 409 is ARCHIVED-only for this endpoint and
     converges: the reservation ended and the terminal teardown releases from execution's
     ledgers. Raises on a transport failure and on every other error answer, another 404
     and a void permit's 412 included, so the callers' retry loops can see it: such an
-    answer says nothing about the fork, and the next attempt takes a new permit. An
-    attempt that was outrun raises `ForkPruneOutrun`, for the same reason.
+    answer says nothing about the fork, and the next attempt takes a new permit.
     Idempotent: a replay releases nothing, reports changed false, and stages nothing.
     """
     stamp, owed = await _begin_prune_attempt(reservation_id, removed_device_ids)
@@ -1767,7 +1774,7 @@ async def _prune_removed_devices_from_fork(
     permit, outcome = await _ask_fork_prune_permit(reservation_id)
     if outcome is not None:
         return outcome, owed, stamp
-    due = await _devices_due_a_prune(reservation_id, owed, stamp)
+    due, stamp = await _devices_due_a_prune(reservation_id, stamp)
     if not due:
         return _PRUNE_OUTCOME_CONVERGED, due, stamp
     resp = await _cabling_fork_call(
