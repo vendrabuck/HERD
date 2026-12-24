@@ -2790,9 +2790,12 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   change different filters of one list both keep their change, and of two that change the
   same filter the later save stands. The PATCH carries the page's whole filter object as
   the tab shows it and names the changed fields in `saved_filter_fields`: each field
-  changed since the last save of it that succeeded, so a field whose save failed is named
-  again by that page's next filter change, and by nothing sooner. Clear filters chooses
-  every field: its PATCH names none and replaces the page's object. A tab does not show
+  changed since the last save of it that succeeded, so a field whose save failed, or is
+  not answered yet, is named again by that page's next filter change, and by nothing
+  sooner. That save then stores this tab's value of the field, or removes it, even over
+  a value another tab saved in between. Clear filters chooses every field: its PATCH names
+  none and replaces the page's object, and so does each later PATCH of that page until one
+  of them has succeeded, whatever another tab saved in between. A tab does not show
   what another one stored until it reads the preferences again, on a reload or a new
   sign-in. The object is sent whole for a service that does not know
   `saved_filter_fields`: it ignores the field and replaces the page's object, as it did

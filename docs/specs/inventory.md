@@ -1236,9 +1236,10 @@ filter pages through the device templates instead of stopping at the first 500
 - **INV-LIST-8.** A saved status or topology outside the known values falls back to All
   and is never sent. A saved template id is checked against the device templates, and only
   a read of that list that succeeded counts (issue #2226): when the list read does not have
-  the id, the filter falls back to All and the id is not sent; it stays stored, without
-  effect, until the person changes the Template filter or clears the filters, since a save
-  of another filter changes only that one (OPS-PREF-15). While the list is loading or its read has failed, the id is
+  the id, the filter falls back to All and the id is not sent; it stays stored, and is
+  checked again on each visit, until the person picks a template or clears the filters,
+  since a save of another filter changes only that one (OPS-PREF-15). While the list is
+  loading or its read has failed, the id is
   not sent either, and it stays saved. While the list loads, the
   device query waits and the page shows its loading state and no device, not even one
   fetched before the preferences arrived, so nothing can be selected. When the read failed, the page asks for the devices without the

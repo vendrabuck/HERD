@@ -36,8 +36,9 @@ interface PreferencesState {
    * succeeded, and joins a read already out, so any caller may ask again. */
   load: () => Promise<void>;
   /** `filter` is the page's whole filter object as this tab shows it; `changed`
-   * names the stored fields of it the person just changed, the only ones the save
-   * changes, or "all" when the person chose every field (Clear filters). */
+   * names the stored fields of it the person just changed, or is "all" when the person
+   * chose every field (Clear filters). The save changes the fields named and those of
+   * earlier changes no save has carried yet, and no others. */
   setSavedFilter: (page: string, filter: object, changed: readonly string[] | "all") => void;
   getPageSize: (page: string, fallback: number) => number;
   setPageSize: (page: string, size: number) => void;
@@ -57,7 +58,7 @@ let patchTimer: ReturnType<typeof setTimeout> | null = null;
 // a save names the fields the person changed here (`saved_filter_fields`) and the
 // service leaves every other stored field alone. Each change has a number, so
 // a save that succeeds settles the changes made up to it and none made since; after
-// one that fails the page's next save names its fields too.
+// one that failed, or is not answered yet, the page's next save names its fields too.
 interface UnsavedFilter {
   /** The number of the last change of each stored field the person changed. */
   fields: Map<string, number>;

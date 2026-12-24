@@ -1549,8 +1549,9 @@ section 5), and cabling's `GET /topologies` for the names (`topology.md`, TOPO-L
 - **RES-LIST-11.** A saved filter value that no longer exists (status, period, or a
   removed category) falls back to All and is never sent. A saved category is checked
   against the configured categories by the rule of INV-LIST-8 (issue #2226): only a read
-  of that list that succeeded can say it is gone; it then stays stored, without effect,
-  until the person changes the Category filter or clears the filters (OPS-PREF-15). While
+  of that list that succeeded can say it is gone; it then stays stored, and
+  applies again if the category is configured again, until the person picks a category or
+  clears the filters (OPS-PREF-15). While
   the list is loading (the reservations query waits, and the page shows its loading state
   and no reservation) or its read has failed, or answered
   without a list, the category stays saved. After a failed

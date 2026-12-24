@@ -533,11 +533,25 @@ describe("preferencesStore names what a filter save changes (issue #2271)", () =
     store().setSavedFilter("topologies", { search: "", owner: "mine" }, ["owner"]);
     expect(send()).toBeUndefined();
     expect(mockedPatch.mock.lastCall?.[0].saved_filter_fields).toEqual({ topologies: ["owner"] });
+    // Nor does the other page's save, once it succeeded, settle it.
+    await answered();
     change({ search: "x", topology_type: "CLOUD", status: "OFFLINE" }, "search");
     expect(send()).toEqual(["status", "search"]);
     await answered();
     change({ search: "y", topology_type: "CLOUD", status: "OFFLINE" }, "search");
     expect(send()).toEqual(["search"]);
+  });
+
+  it("replaces the object again with the page's next change when the save of Clear filters failed", async () => {
+    mockedPatch.mockRejectedValueOnce(new Error("down"));
+    store().setSavedFilter("inventory", { search: "" }, "all");
+    send();
+    await answered();
+    change({ search: "", status: "OFFLINE" }, "status");
+    expect(send()).toBeUndefined();
+    expect(mockedPatch.mock.lastCall?.[0].saved_filters).toEqual({
+      inventory: { search: "", status: "OFFLINE" },
+    });
   });
 
   it("still names a field changed again while its save was out", async () => {
@@ -562,6 +576,19 @@ describe("preferencesStore names what a filter save changes (issue #2271)", () =
     await answered();
     change({ search: "bar", status: "OFFLINE" }, "search");
     expect(send()).toEqual(["status", "search"]);
+  });
+
+  it("a save answered after a sign-out settles no change of the next account", async () => {
+    let answer: (value: object) => void = () => {};
+    mockedPatch.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve as never; }));
+    change({ search: "a" }, "search");
+    send();
+    store().clear();
+    usePreferencesStore.setState({ loaded: true });
+    change({ search: "b" }, "search");
+    answer({});
+    await answered();
+    expect(send()).toEqual(["search"]);
   });
 
   it("a sign-out forgets the changes whose save failed", async () => {

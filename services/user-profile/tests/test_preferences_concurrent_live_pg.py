@@ -7,7 +7,9 @@ suites run on, has no row lock to show it with. Here every request has a session
 own on PostgreSQL, and the order is forced, not hoped for: a transaction of the test
 holds the row, each request is sent once `pg_stat_activity` shows the one before it
 waiting for a lock, and the row is let go when all of them wait. PostgreSQL then serves
-them in that order.
+them in that order. For a user with no row yet, the transaction inserts one it never
+commits: each request finds no row, its own insert waits, and all go on at once, in no
+order of the test's choosing.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Each test writes one row, under a random user id, and deletes it
@@ -76,7 +78,11 @@ async def live():
 
     async def queued(*requests: tuple[str, dict]):
         async with factory() as holder:
-            await holder.execute(select(UserPreferences).where(own_row).with_for_update())
+            held = await holder.scalar(select(UserPreferences).where(own_row).with_for_update())
+            if held is None:
+                # No row yet: one not committed makes each request's insert wait for it.
+                holder.add(UserPreferences(user_id=user_id))
+                await holder.flush()
             sent = []
             for method, body in requests:
                 sent.append(asyncio.create_task(c.request(method, "/preferences", json=body)))
@@ -156,8 +162,6 @@ async def test_a_put_or_a_delete_queued_behind_a_patch_stands_whole(live, method
 
 
 async def test_first_writes_at_once_converge_on_one_row(live):
-    answers = await asyncio.gather(
-        *(live.patch("/preferences", json={"page_sizes": {f"p{n}": 10}}) for n in range(6))
-    )
+    answers = await live.queued(*(("PATCH", {"page_sizes": {f"p{n}": 10}}) for n in range(6)))
     assert [answer.status_code for answer in answers] == [200] * 6
     assert (await live.stored()).page_sizes == {f"p{n}": 10 for n in range(6)}
