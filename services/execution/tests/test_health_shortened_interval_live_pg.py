@@ -200,7 +200,8 @@ def _hooked(world: _World, matches, hook):
         async def execute(self, statement, *args, **kwargs):
             if not seen and matches(statement):
                 seen.append(statement)
-                statement = await hook() or statement
+                instead = await hook()
+                statement = statement if instead is None else instead
             return await super().execute(statement, *args, **kwargs)
 
     return async_sessionmaker(world.engine, expire_on_commit=False, class_=_Session), seen
@@ -257,7 +258,8 @@ async def test_the_step_before_that_fails_in_the_database_does_not_stop_the_pull
         await world.refresh(world.poller(sf))
 
     assert seen
-    assert [r.action for r in caplog.records] == ["health_rows_not_made_due"]
+    (record,) = caplog.records
+    assert (record.action, record.error_class) == ("health_rows_not_made_due", "DataError")
     assert await world.next_polls([gone, device]) == [START + DAY, START + MINUTE]
 
 
