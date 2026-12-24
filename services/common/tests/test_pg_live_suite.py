@@ -12,6 +12,7 @@ a database or touches the variables itself.
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
@@ -29,7 +30,9 @@ from herd_common.pg_live_suite import (
     display_url,
     pg_live_target,
     probe_database,
+    scratch_schema,
 )
+from sqlalchemy import Column, Integer, MetaData, Table
 
 DSN = "postgresql+asyncpg://herd:s3cret@db.example.test:6543/herd"
 SHOWN = "postgresql+asyncpg://db.example.test:6543/herd"
@@ -390,3 +393,37 @@ async def test_any_other_current_schema_fails(current, expected):
         current=current, expected=expected, search_path="whatever"
     )
     assert engine.disposed is True
+
+
+# scratch_schema (issue #2245): what it refuses before it connects to anything. The live
+# half is test_scratch_schema_live_pg.py.
+
+
+def _metadata(schema: str | None = None, table_schema: str | None = None) -> MetaData:
+    metadata = MetaData(schema=schema)
+    Table("outbox", metadata, Column("id", Integer), schema=table_schema)
+    return metadata
+
+
+@pytest.mark.parametrize(
+    ("metadata", "label", "said"),
+    [
+        (_metadata(), "Status-CAS", "a plain lower-case name, not 'Status-CAS'"),
+        (_metadata(), 'x"; DROP SCHEMA auth; --', "a plain lower-case name"),
+        (_metadata(), "", "a plain lower-case name"),
+        (_metadata(), "a" * 41, "a plain lower-case name"),
+        (MetaData(), "x", "the metadata holds no table: import the models first"),
+        (_metadata("execution"), "x", "the metadata names the schema execution: run with"),
+        (_metadata(table_schema="cabling"), "x", "the metadata names the schema cabling: run"),
+    ],
+)
+async def test_a_scratch_schema_that_would_not_hold_the_tables_is_refused_unconnected(
+    monkeypatch, metadata, label, said
+):
+    def _never(*args, **kwargs):
+        raise AssertionError("an engine was built")
+
+    monkeypatch.setattr("sqlalchemy.ext.asyncio.create_async_engine", _never)
+    with pytest.raises(ValueError, match=re.escape(said)):
+        async with scratch_schema(DSN, metadata, label):
+            pytest.fail("the body ran")
