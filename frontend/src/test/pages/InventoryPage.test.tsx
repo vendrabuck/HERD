@@ -1808,7 +1808,7 @@ describe("InventoryPage", () => {
       expect((screen.getByLabelText("Topology") as HTMLSelectElement).value).toBe("");
     });
 
-    it("a stale saved template is dropped from the next write while other fields persist", async () => {
+    it("a stale saved template leaves the filter this tab holds at the next write while other fields persist", async () => {
       usePreferencesStore.setState({
         savedFilters: { inventory: { template_id: "99999999-0000-0000-0000-000000000000" } },
       });

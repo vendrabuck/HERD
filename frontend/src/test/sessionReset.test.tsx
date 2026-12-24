@@ -250,7 +250,7 @@ describe("a change of the signed-in account with no sign-out clears both too (is
   });
 
   it("the preferences store is cleared, and a change not yet sent is dropped", async () => {
-    usePreferencesStore.getState().setSavedFilter("inventory", FILTER);
+    usePreferencesStore.getState().setSavedFilter("inventory", FILTER, ["status"]);
     useAuthStore.getState().setTokens(BOB, "RB");
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
     expect(cacheSizeAtSignOut).toEqual([]);

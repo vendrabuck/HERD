@@ -46,7 +46,7 @@ describe("preferencesStore", () => {
   });
 
   it("setSavedFilter updates state and queues a debounced patch", () => {
-    usePreferencesStore.getState().setSavedFilter("inventory", { search: "r" });
+    usePreferencesStore.getState().setSavedFilter("inventory", { search: "r" }, ["search"]);
     expect(usePreferencesStore.getState().savedFilters).toEqual({
       inventory: { search: "r" },
     });
@@ -56,6 +56,7 @@ describe("preferencesStore", () => {
     expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
       inventory: { search: "r" },
     });
+    expect(mockedPatch.mock.calls[0][0].saved_filter_fields).toEqual({ inventory: ["search"] });
   });
 
   it("setPageSize updates state and queues a debounced patch", () => {
@@ -68,8 +69,8 @@ describe("preferencesStore", () => {
 
   it("rapid updates coalesce into one patch", () => {
     const s = usePreferencesStore.getState();
-    s.setSavedFilter("inventory", { search: "a" });
-    s.setSavedFilter("inventory", { search: "ab" });
+    s.setSavedFilter("inventory", { search: "a" }, ["search"]);
+    s.setSavedFilter("inventory", { search: "ab" }, ["search"]);
     s.setPageSize("inventory", 25);
     _flushPendingPatchForTest();
     expect(mockedPatch).toHaveBeenCalledTimes(1);
@@ -177,10 +178,11 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
     const pending = deferredGet();
     const loading = usePreferencesStore.getState().load();
     // The page serializes its whole filter from the unloaded defaults.
-    usePreferencesStore.getState().setSavedFilter("inventory", {
-      search: "",
-      status: "OFFLINE",
-    });
+    usePreferencesStore.getState().setSavedFilter(
+      "inventory",
+      { search: "", status: "OFFLINE" },
+      ["status"],
+    );
     _flushPendingPatchForTest();
     expect(mockedPatch).not.toHaveBeenCalled();
 
@@ -202,7 +204,7 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
     deferredGet();
     void usePreferencesStore.getState().load();
     const s = usePreferencesStore.getState();
-    s.setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    s.setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
     s.setPageSize("inventory", 100);
     s.setSortState("reservations", { sortBy: "status", sortDir: "asc" });
     _flushPendingPatchForTest();
@@ -215,8 +217,8 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
     const pending = deferredGet();
     const loading = usePreferencesStore.getState().load();
     const s = usePreferencesStore.getState();
-    s.setSavedFilter("inventory", { search: "", status: "OFFLINE" });
-    s.setSavedFilter("inventory", { search: "" });
+    s.setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
+    s.setSavedFilter("inventory", { search: "" }, ["status"]);
     pending.resolve(
       prefs({ saved_filters: { inventory: { search: "foo", status: "RESERVED", topology_type: "CLOUD" } } }),
     );
@@ -231,28 +233,12 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
   it("a search typed before the load wins over the saved search", async () => {
     const pending = deferredGet();
     const loading = usePreferencesStore.getState().load();
-    usePreferencesStore.getState().setSavedFilter("topologies", { search: "edge" });
+    usePreferencesStore.getState().setSavedFilter("topologies", { search: "edge" }, ["search"]);
     pending.resolve(prefs({ saved_filters: { topologies: { search: "foo", owner: "mine" } } }));
     await loading;
     _flushPendingPatchForTest();
     expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
       topologies: { search: "edge", owner: "mine" },
-    });
-  });
-
-  it("a write that changes nothing the user chose still sends no defaults over the saved values", async () => {
-    const pending = deferredGet();
-    const loading = usePreferencesStore.getState().load();
-    usePreferencesStore.getState().setSavedFilter("reservations", { search: "" });
-    pending.resolve(prefs({ saved_filters: { reservations: { search: "lab", period: "past" } } }));
-    await loading;
-    expect(usePreferencesStore.getState().savedFilters.reservations).toEqual({
-      search: "lab",
-      period: "past",
-    });
-    _flushPendingPatchForTest();
-    expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
-      reservations: { search: "lab", period: "past" },
     });
   });
 
@@ -293,7 +279,7 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
   it("writes after the load go out as before", async () => {
     mockedGet.mockResolvedValue(prefs());
     await usePreferencesStore.getState().load();
-    usePreferencesStore.getState().setSavedFilter("inventory", { search: "r" });
+    usePreferencesStore.getState().setSavedFilter("inventory", { search: "r" }, ["search"]);
     _flushPendingPatchForTest();
     expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({ inventory: { search: "r" } });
   });
@@ -301,7 +287,7 @@ describe("preferencesStore writes made before the load resolves (issue #985)", (
   it("clear drops writes held for a load", async () => {
     const pending = deferredGet();
     const loading = usePreferencesStore.getState().load();
-    usePreferencesStore.getState().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    usePreferencesStore.getState().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
     usePreferencesStore.getState().clear();
     pending.resolve(prefs());
     await loading;
@@ -366,7 +352,7 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
       expect(store().loaded).toBe(false);
       expect(store().loadFailure).not.toBeNull();
 
-      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
       store().setPageSize("inventory", 100);
       store().setSortState("reservations", { sortBy: "status", sortDir: "desc" });
       _flushPendingPatchForTest();
@@ -382,6 +368,7 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
         [
           {
             saved_filters: { inventory: { ...STORED.saved_filters.inventory, status: "OFFLINE" } },
+            saved_filter_fields: { inventory: ["status"] },
             page_sizes: { inventory: 100 },
             extras: { "sort:reservations": { sortBy: "status", sortDir: "desc" } },
           },
@@ -394,12 +381,12 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
   );
 
   it("a change held through several failed reads is still saved once", async () => {
-    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
     for (let i = 0; i < 3; i++) {
       mockedGet.mockRejectedValueOnce(FAILED);
       await store().load();
     }
-    store().setSavedFilter("inventory", { search: "typed", status: "OFFLINE" });
+    store().setSavedFilter("inventory", { search: "typed", status: "OFFLINE" }, ["search"]);
     _flushPendingPatchForTest();
     expect(mockedPatch).not.toHaveBeenCalled();
     mockedGet.mockResolvedValueOnce(STORED);
@@ -409,17 +396,22 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
     expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
       inventory: { ...STORED.saved_filters.inventory, search: "typed", status: "OFFLINE" },
     });
+    expect(mockedPatch.mock.calls[0][0].saved_filter_fields).toEqual({
+      inventory: ["status", "search"],
+    });
   });
 
   it("a filter saved whole leaves no stored field behind, nor does a change after it", async () => {
-    store().setSavedFilter("inventory", { search: "" }, true);
-    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    store().setSavedFilter("inventory", { search: "" }, "all");
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
     mockedGet.mockResolvedValueOnce(STORED);
     await store().load();
     _flushPendingPatchForTest();
     expect(mockedPatch.mock.calls[0][0].saved_filters).toEqual({
       inventory: { search: "", status: "OFFLINE" },
     });
+    // Not named, so the service replaces the stored object whole.
+    expect(mockedPatch.mock.calls[0][0].saved_filter_fields).toEqual({});
   });
 
   it("asks again after a failure, never twice at once, and not at all after a success", async () => {
@@ -459,7 +451,7 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
       // Still one read out: the first one's end did not free the second's place.
       void store().load();
       expect(mockedGet).toHaveBeenCalledTimes(2);
-      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+      store().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
 
       answerSecond({ ...STORED, saved_filters: { inventory: { search: "bob" } } });
       await second;
@@ -473,12 +465,113 @@ describe("preferencesStore when the read fails (issue #2253)", () => {
   it("sign-out drops the failure and the writes held through it", async () => {
     mockedGet.mockRejectedValueOnce(FAILED);
     await store().load();
-    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" });
+    store().setSavedFilter("inventory", { search: "", status: "OFFLINE" }, ["status"]);
     store().clear();
     expect(store()).toMatchObject({ loaded: false, loadFailure: null });
     mockedGet.mockResolvedValueOnce(STORED);
     await store().load();
     _flushPendingPatchForTest();
     expect(mockedPatch).not.toHaveBeenCalled();
+  });
+});
+
+// Issue #2271: another tab of the account may have saved a newer value of any field
+// this tab shows, so a save names the fields the person changed here and no others.
+describe("preferencesStore names what a filter save changes (issue #2271)", () => {
+  const store = () => usePreferencesStore.getState();
+  /** Sends what is queued and answers what the PATCH named for the Inventory list. */
+  const send = () => {
+    _flushPendingPatchForTest();
+    return mockedPatch.mock.lastCall?.[0].saved_filter_fields.inventory;
+  };
+  /** Lets the answers of the PATCHes sent reach the store. */
+  const answered = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const change = (filter: object, ...changed: string[]) =>
+    store().setSavedFilter("inventory", filter, changed);
+
+  beforeEach(() => {
+    mockedPatch.mockReset();
+    mockedPatch.mockResolvedValue({});
+    store().clear();
+    usePreferencesStore.setState({
+      loaded: true,
+      savedFilters: { inventory: { search: "r", topology_type: "CLOUD" } },
+    });
+  });
+
+  it("names each field changed since the last save, once, and forgets it once saved", async () => {
+    change({ search: "r", topology_type: "CLOUD", status: "OFFLINE" }, "status");
+    change({ search: "r", status: "OFFLINE" }, "topology_type");
+    change({ search: "r", status: "RESERVED" }, "status");
+    expect(send()).toEqual(["status", "topology_type"]);
+    await answered();
+    change({ search: "x", status: "RESERVED" }, "search");
+    expect(send()).toEqual(["search"]);
+  });
+
+  it("names a cleared field, which the object it sends does not hold", () => {
+    change({ search: "r" }, "topology_type");
+    expect(send()).toEqual(["topology_type"]);
+    expect(mockedPatch.mock.lastCall?.[0].saved_filters).toEqual({ inventory: { search: "r" } });
+  });
+
+  it("names nothing after Clear filters, and only the later change once that is saved", async () => {
+    store().setSavedFilter("inventory", { search: "" }, "all");
+    expect(send()).toBeUndefined();
+    change({ search: "", status: "OFFLINE" }, "status");
+    await answered();
+    // Clear filters was saved while the change waited: the change alone is left.
+    expect(send()).toEqual(["status"]);
+  });
+
+  it("names a field again with the page's next change when its save failed", async () => {
+    mockedPatch.mockRejectedValueOnce(new Error("down"));
+    change({ search: "r", topology_type: "CLOUD", status: "OFFLINE" }, "status");
+    send();
+    await answered();
+    // Nothing is sent again by itself, and another page's change does not carry it.
+    store().setSavedFilter("topologies", { search: "", owner: "mine" }, ["owner"]);
+    expect(send()).toBeUndefined();
+    expect(mockedPatch.mock.lastCall?.[0].saved_filter_fields).toEqual({ topologies: ["owner"] });
+    change({ search: "x", topology_type: "CLOUD", status: "OFFLINE" }, "search");
+    expect(send()).toEqual(["status", "search"]);
+    await answered();
+    change({ search: "y", topology_type: "CLOUD", status: "OFFLINE" }, "search");
+    expect(send()).toEqual(["search"]);
+  });
+
+  it("still names a field changed again while its save was out", async () => {
+    change({ search: "r", status: "OFFLINE" }, "status");
+    send();
+    change({ search: "r", status: "RESERVED" }, "status");
+    await answered();
+    expect(send()).toEqual(["status"]);
+  });
+
+  it("keeps a change held through the read named until a save of it succeeds", async () => {
+    store().clear();
+    change({ search: "", status: "OFFLINE" }, "status");
+    mockedGet.mockResolvedValueOnce({
+      saved_filters: { inventory: { search: "foo" } },
+      page_sizes: {},
+      extras: {},
+    });
+    await store().load();
+    mockedPatch.mockRejectedValueOnce(new Error("down"));
+    expect(send()).toEqual(["status"]);
+    await answered();
+    change({ search: "bar", status: "OFFLINE" }, "search");
+    expect(send()).toEqual(["status", "search"]);
+  });
+
+  it("a sign-out forgets the changes whose save failed", async () => {
+    mockedPatch.mockRejectedValueOnce(new Error("down"));
+    change({ search: "r", status: "OFFLINE" }, "status");
+    send();
+    await answered();
+    store().clear();
+    usePreferencesStore.setState({ loaded: true });
+    change({ search: "x" }, "search");
+    expect(send()).toEqual(["search"]);
   });
 });
