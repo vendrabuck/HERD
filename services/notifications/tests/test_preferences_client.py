@@ -25,7 +25,7 @@ async def test_get_returns_defaults_when_no_stored_prefs():
     client = PreferencesClient(ttl_seconds=60)
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(None)
+    resp.json = lambda **_hooks: _make_upstream(None)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
         inst = MockClient.return_value.__aenter__.return_value
@@ -43,7 +43,7 @@ async def test_get_returns_stored_prefs():
     stored = {"channels": {"in_app": False}, "events": {"reservation.completed": False}}
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(stored)
+    resp.json = lambda **_hooks: _make_upstream(stored)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
         inst = MockClient.return_value.__aenter__.return_value
@@ -61,7 +61,7 @@ async def test_cache_hit_avoids_second_http_call():
     client = PreferencesClient(ttl_seconds=60)
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(None)
+    resp.json = lambda **_hooks: _make_upstream(None)
     get_mock = AsyncMock(return_value=resp)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
@@ -79,7 +79,7 @@ async def test_invalidate_forces_refetch():
     client = PreferencesClient(ttl_seconds=60)
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(None)
+    resp.json = lambda **_hooks: _make_upstream(None)
     get_mock = AsyncMock(return_value=resp)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
@@ -118,13 +118,13 @@ async def test_failed_fetch_is_not_cached_so_an_opt_out_applies_next_call(failur
     stored = {"events": {"reservation.created": False}}
     ok = AsyncMock()
     ok.status_code = 200
-    ok.json = lambda: _make_upstream(stored)
+    ok.json = lambda **_hooks: _make_upstream(stored)
     if failure == "transport":
         first = httpx.ConnectError("boom")
     else:
         first = AsyncMock()
         first.status_code = 503
-        first.json = lambda: {}
+        first.json = lambda **_hooks: {}
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
         inst = MockClient.return_value.__aenter__.return_value
@@ -144,7 +144,7 @@ async def test_fetch_falls_back_on_non_200():
     client = PreferencesClient(ttl_seconds=60)
     resp = AsyncMock()
     resp.status_code = 503
-    resp.json = lambda: {}
+    resp.json = lambda **_hooks: {}
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
         inst = MockClient.return_value.__aenter__.return_value
@@ -163,7 +163,7 @@ async def test_cache_expires_after_ttl_forces_refetch():
     client = PreferencesClient(ttl_seconds=0)
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(None)
+    resp.json = lambda **_hooks: _make_upstream(None)
     get_mock = AsyncMock(return_value=resp)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
@@ -202,7 +202,7 @@ async def test_concurrent_callers_fetch_once():
         await release.wait()
         resp = AsyncMock()
         resp.status_code = 200
-        resp.json = lambda: _make_upstream(None)
+        resp.json = lambda **_hooks: _make_upstream(None)
         return resp
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
@@ -239,7 +239,7 @@ async def test_preferences_predating_reservation_failed_read_it_as_on():
     client = PreferencesClient(ttl_seconds=60)
     resp = AsyncMock()
     resp.status_code = 200
-    resp.json = lambda: _make_upstream(stored)
+    resp.json = lambda **_hooks: _make_upstream(stored)
 
     with patch("herd_common.internal_client.httpx.AsyncClient") as MockClient:
         inst = MockClient.return_value.__aenter__.return_value

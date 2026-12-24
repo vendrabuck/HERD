@@ -476,6 +476,7 @@ STORE_FAILURES = [
     ("201-list", _answer(201, []), "wrong_type"),
     ("201-no-id", _answer(201, {"name": "n"}), "no usable id"),
     ("201-bad-id", _answer(201, {"id": "not-a-uuid"}), "no usable id"),
+    ("201-id-a-number", _answer(201, {"id": int("1" * 32)}), "no usable id"),
 ]
 
 
