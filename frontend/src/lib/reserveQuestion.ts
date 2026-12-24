@@ -15,6 +15,8 @@ export const SAVE_AND_RESERVE_LABEL = "Save and reserve";
 export const CLONE_TO_RESERVE_TITLE = "You cannot save this topology";
 export const CLONE_TO_RESERVE_TEXT =
   "The canvas on screen is not the saved topology, and a reservation gets the devices, lines, and routes of the saved one. Only the person who created this topology or an admin can save it. Clone it to keep this canvas as a topology of your own, then reserve the clone.";
+/** Added only when a reload lets the person reserve (`isReservableAsSaved`). */
+export const RELOAD_TO_RESERVE_TEXT = "To reserve the saved one instead, reload the page first.";
 export const CLONE_LABEL = "Clone topology";
 
 /** The check before Create could not read the saved topology, so nothing was booked. */

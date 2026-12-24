@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { bookingDiffers } from "@/lib/bookedCanvas";
+import { bookingDiffers, isReservableAsSaved } from "@/lib/bookedCanvas";
 import type { CanvasData } from "@/types/topology.types";
 
 // TOPO-UI-9 (issue #2343): whether a booking made from one canvas would hold something
@@ -173,5 +173,30 @@ describe("bookingDiffers: a booking would hold the same", () => {
     } as unknown as CanvasData;
     expectBothWays(odd, JSON.parse(JSON.stringify(odd)) as CanvasData, false);
     expectBothWays(odd, { ...odd, edges: [] }, true);
+  });
+});
+
+describe("isReservableAsSaved: the topology, read again, can be reserved with no save (issue #2343)", () => {
+  const carrier = (id: string, deviceId: string) =>
+    ({ ...element(id, `el-${id}`), data: { ...element(id, `el-${id}`).data, device: { id: deviceId } } }) as AnyNode;
+
+  it.each<[string, CanvasData]>([
+    ["an ordinary canvas", SAVED],
+    ["a device node with no type", nodes({ ...A, type: undefined } as AnyNode, B, V)],
+    ["a line marked as proposed, which neither side reads", edges(AB, AV, line("e-p", "n-a", "n-b", { isProposal: true }))],
+    ["a network element that carries a device drawn beside it", nodes(A, B, V, carrier("n-w", "d-a"))],
+  ])("yes: %s", (_label, stored) => {
+    expect(isReservableAsSaved(stored)).toBe(true);
+  });
+
+  it.each<[string, CanvasData | null | undefined]>([
+    ["a device marked as proposed, which the load leaves out", nodes(A, B, V, device("n-p", "d-p", { isProposal: true }))],
+    ["a network element that carries a device, which the form does not send", nodes(A, B, V, carrier("n-w", "d-w"))],
+    ["no device", { nodes: [V], edges: [] }],
+    ["an empty canvas", { nodes: [], edges: [] }],
+    ["a topology never saved", null],
+    ["no topology", undefined],
+  ])("no: %s", (_label, stored) => {
+    expect(isReservableAsSaved(stored)).toBe(false);
   });
 });

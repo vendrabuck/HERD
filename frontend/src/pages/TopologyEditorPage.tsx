@@ -117,7 +117,7 @@ import {
   selectRoutingPanelNode,
   type ResolvedRouteProblem,
 } from "@/lib/l3";
-import { bookingDiffers } from "@/lib/bookedCanvas";
+import { bookingDiffers, isReservableAsSaved } from "@/lib/bookedCanvas";
 import { canvasHasUnsavedEdits } from "@/lib/forkDiff";
 import {
   SAVED_TOPOLOGY_UNREAD_TEXT,
@@ -3088,6 +3088,7 @@ function TopologyEditorInner() {
         <ReserveQuestionDialog
           open={reserveStep === "question"}
           maySave={maySaveTopology}
+          reloadHelps={reserveStep === "question" && isReservableAsSaved(topology?.canvas_data)}
           saving={updateTopology.isPending}
           onSave={handleSaveAndReserve}
           onClone={handleCloneToReserve}

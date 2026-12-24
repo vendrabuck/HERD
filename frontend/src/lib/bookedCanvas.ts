@@ -1,4 +1,4 @@
-import { hasDeviceObject, isNetworkElement } from "@/lib/canvasNodes";
+import { hasDeviceObject, isNetworkElement, splitProposalItems } from "@/lib/canvasNodes";
 import { canvasRecord, isRecord } from "@/lib/canvasValues";
 import type { CanvasData } from "@/types/topology.types";
 
@@ -81,4 +81,19 @@ export function bookingDiffers(
   shown: Partial<CanvasData> | null | undefined,
 ): boolean {
   return bookedContent(stored) !== bookedContent(shown);
+}
+
+/**
+ * Whether a person who only reads the topology again can reserve it as it is saved, as far
+ * as the canvas tells: it holds a device, and the form would send every device the server
+ * counts. The load leaves out an item still marked as proposed (`splitProposalItems`), and
+ * the form never sends the device a network element carries (`canvasDeviceIds`), so a
+ * canvas with such a device needs a save first.
+ */
+export function isReservableAsSaved(stored: Partial<CanvasData> | null | undefined): boolean {
+  const { nodes, edges } = splitProposalItems(stored);
+  const sent = nodes.map((node) =>
+    isNetworkElement(node) ? ({ ...node, data: { ...node.data, device: undefined } } as typeof node) : node,
+  );
+  return sent.some((node) => canvasRecord(canvasRecord(node.data).device).id) && !bookingDiffers(stored, { nodes: sent, edges });
 }

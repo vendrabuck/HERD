@@ -528,7 +528,8 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     expect(cloneQuestion()).toHaveAccessibleDescription(
       "The canvas on screen is not the saved topology, and a reservation gets the devices, lines, and routes of the saved one. " +
         "Only the person who created this topology or an admin can save it. " +
-        "Clone it to keep this canvas as a topology of your own, then reserve the clone.",
+        "Clone it to keep this canvas as a topology of your own, then reserve the clone. " +
+        "To reserve the saved one instead, reload the page first.",
     );
     expect(within(cloneQuestion()!).queryByRole("button", { name: /save/i })).toBeNull();
     fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
@@ -545,6 +546,33 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     await waitFor(() => expect(store().nodes.map((n) => n.id)).toContain("n-c"));
     pressReserve();
     expect(form()).toBeInTheDocument();
+  });
+
+  it("is asked when only the owner changed the topology, and told how to reserve it as saved", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.savedElsewhere(THEIRS);
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(cloneQuestion()).not.toBeNull());
+    expect(cloneQuestion()).toHaveAccessibleDescription(/To reserve the saved one instead, reload the page first\.$/);
+    expect(lab.sent.bookings).toEqual([]);
+  });
+
+  it.each<[string, CanvasData]>([
+    ["holds a device still marked as proposed", { ...STORED, nodes: [...STORED.nodes, deviceNode("n-p", "d-p", { isProposal: true })] }],
+    ["was emptied", { nodes: [], edges: [] }],
+  ])("is not told to reload when that would not help: the saved topology %s", async (_label, canvas) => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.savedElsewhere(canvas);
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(cloneQuestion()).not.toBeNull());
+    expect(cloneQuestion()).toHaveAccessibleDescription(/then reserve the clone\.$/);
+    expect(lab.sent.bookings).toEqual([]);
   });
 
   it("reserves an unchanged canvas with no question", async () => {
