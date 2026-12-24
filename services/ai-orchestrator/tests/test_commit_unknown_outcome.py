@@ -162,6 +162,27 @@ async def test_a_booking_that_was_never_sent_is_rolled_back(caplog, error, delet
     assert (record["topology_id"], record["error_class"]) == (TOPOLOGY_ID, error.__name__)
 
 
+@pytest.mark.parametrize(
+    ("answer", "undone"),
+    [
+        (httpx.ReadTimeout(_INTERNAL), False),
+        ((504, None), False),
+        (httpx.ConnectError(_INTERNAL), True),
+        ((500, None), True),
+        ((409, {"detail": "a sentence"}), True),
+    ],
+    ids=["no answer", "a 5xx it does not send", "never sent", "a 500", "refused"],
+)
+async def test_a_commit_that_carries_no_configuration_ends_by_the_same_rule(answer, undone):
+    """It reads no device (AI-COMMIT-22); what becomes of its topology follows from the
+    booking alone."""
+    body = commit_body()
+    del body["devices"][0]["config"]
+    resp, called = await commit({"book": answer}, body=body)
+    assert resp.is_error
+    assert called == [*TO_THE_BOOKING[1:], *(["rollback"] if undone else [])]
+
+
 @pytest.mark.parametrize("status", [501, 502, 504, 599])
 async def test_a_5xx_reservations_does_not_send_is_no_answer(caplog, status):
     """Something between the two services spoke, so the create may still be running."""
@@ -330,9 +351,10 @@ async def test_no_step_with_no_answer_leaves_the_route_as_a_500(step, error):
     assert called == ended_at + (["rollback"] if undone else [])
 
 
-@pytest.mark.parametrize("error", ERRORS, ids=lambda e: e.__name__)
+@pytest.mark.parametrize("error", [*ERRORS, ValueError], ids=lambda e: e.__name__)
 async def test_a_device_read_with_no_answer_is_a_worded_503(caplog, error):
-    """Whatever the error's class; the record holds the class and no text of the error."""
+    """Whatever the error's class, the ValueError `fetch_devices_batch` raises for an id
+    included; the record holds the class and no text of the error."""
     with caplog.at_level("WARNING"):
         resp, called = await commit({"devices": error(_INTERNAL)})
     assert (resp.status_code, resp.json()) == (503, {"detail": "Failed to fetch devices"})

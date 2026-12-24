@@ -1218,9 +1218,9 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_topology`, `_create_reservation`, `_answered_id`, `TOPOLOGY_ANSWER_UNREADABLE_TEXT`, `TOPOLOGY_NOT_SENT_TEXT`, `TOPOLOGY_NO_ANSWER_TEXT`, `PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_happy_path_creates_topology_and_reservation`, `test_commit_surfaces_topology_create_failure_without_rollback`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_topology_answer_it_cannot_read_is_a_502_that_says_what_may_be_left`, `test_a_save_is_judged_by_its_status_alone`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_topology_create_with_no_answer_is_a_worded_502`)
 - **AI-COMMIT-9.** The wireability check calls cabling's user-facing
-  `POST /topologies/{id}/validate` and fails closed: a transport error, a 5xx, a 200 or a
-  redirect that is not JSON or is nested too deep to read, a 200 without a boolean `valid`, or a `valid:
-  false` whose `invalid_edges` is not a list of objects each with a text `edge_id`, a text
+  `POST /topologies/{id}/validate` and fails closed: a transport error, a 5xx, or an
+  answer below 400 whose body is not JSON or is nested too deep to read, has no boolean
+  `valid`, or has a `valid: false` whose `invalid_edges` is not a list of objects each with a text `edge_id`, a text
   `reason` with no UUID in it, and device ids that are text or absent, answers 503
   (`Failed to validate topology wireability: ...` naming which, with the status for a 5xx
   and `cabling unreachable` for a transport error, never upstream text); another 4xx is
@@ -1318,9 +1318,10 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Any other exception in the three steps after the topology create, such as a transport error
   of the save, also deletes the topology, since nothing was booked, and answers 502
   `Unexpected upstream failure (<ExceptionClass>)`; the exception is logged. A commit
-  cancelled because the service stops sends nothing more, the delete included. \
+  that is cut off, by a cancellation or because its process ends, sends nothing more, so
+  a topology it had made is left, unless its delete was already sent. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_booking_may_be_running`, `BookingMayBeRunning`, `BookingNotSent`, `BOOKING_NO_ANSWER_TEXT`, `BOOKING_NOT_SENT_TEXT`, `TOPOLOGY_LEFT_TEXT`, `PUSH_NOT_SENT_ERRORS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_unexpected_error_rolls_back_and_wraps_502`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_booking_that_may_still_be_running_keeps_the_topology_and_says_so`, `test_a_commit_cancelled_while_it_books_sends_no_delete`, `test_a_commit_cancelled_before_it_books_sends_nothing_more`, `test_a_booking_that_was_never_sent_is_rolled_back`, `test_a_5xx_reservations_does_not_send_is_no_answer`, `test_no_order_of_events_leaves_a_reservation_whose_topology_is_gone`, `test_no_step_with_no_answer_leaves_the_route_as_a_500`)
+  Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_unexpected_error_rolls_back_and_wraps_502`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_booking_that_may_still_be_running_keeps_the_topology_and_says_so`, `test_a_commit_cancelled_while_it_books_sends_no_delete`, `test_a_commit_cancelled_before_it_books_sends_nothing_more`, `test_a_commit_that_carries_no_configuration_ends_by_the_same_rule`, `test_a_booking_that_was_never_sent_is_rolled_back`, `test_a_5xx_reservations_does_not_send_is_no_answer`, `test_no_order_of_events_leaves_a_reservation_whose_topology_is_gone`, `test_no_step_with_no_answer_leaves_the_route_as_a_500`)
 - **AI-COMMIT-13.** The topology's delete never raises; a refusal (status 300 or above, for
   example 409 `topology_in_use` when the reservation was booked and its answer did not say
   so, AI-COMMIT-11) keeps the
@@ -3074,7 +3075,7 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | inventory | `GET /devices?template_id&dut_only&limit=500` (JWT) | windowed summary and candidates | Fail closed: 503, pinned detail (AI-GEN-18, AI-RESOLVE-16) |
 | Out | reservations | `POST /availability` (JWT, 15 s) | windowed summary and candidates | Fail closed: 503, pinned detail, no fallback to status; a 400 or 422: 422, pinned detail (AI-GEN-19) |
 | Out | cabling | `POST /pathfind/batch` (JWT) | resolver reachability | Fail closed: 503 (AI-RESOLVE-6) |
-| Out | inventory | `POST /devices/batch` (JWT, one per commit carrying a configuration) | the commit's devices exist and are visible to the caller | Fail closed before anything is judged or written: 503 for a transport error, a 5xx, or an unreadable 200; another refusal is relayed (AI-COMMIT-22) |
+| Out | inventory | `POST /devices/batch` (JWT, one per commit carrying a configuration) | the commit's devices exist and are visible to the caller | Fail closed before anything is judged or written: 503 for any error of the request, a 5xx, or an unreadable 200; another refusal is relayed (AI-COMMIT-22) |
 | Out | inventory | `GET /devices/{id}/ports` (JWT) | element attachment port at commit | 404 and other 4xx: no ports, attachment dropped. 5xx, an unreadable 200, and transport: fail closed, 503 before anything is written (AI-COMMIT-6) |
 | Out | cabling | `POST /topologies`, `PUT /topologies/{id}`, `POST /topologies/{id}/validate`, `DELETE /topologies/{id}` (JWT) | commit and rollback | Create and save: relayed status. Validate: fail closed, 503. Delete: logged, never raised (AI-COMMIT-13) |
 | Out | reservations | `POST /` (JWT) | commit's reservation | Relayed status; topology rolled back. An unreadable 2xx answer or a 500: 502, worded by the outcome of the topology's delete (AI-COMMIT-11). No answer: 502, topology kept, no delete sent (AI-COMMIT-12). Never sent: 502, delete sent; it is refused while reservations is down, and the answer says so (AI-COMMIT-12) |
