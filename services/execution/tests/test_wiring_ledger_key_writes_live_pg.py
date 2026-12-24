@@ -228,6 +228,8 @@ class _Ledger:
         # reservation on the switch, or the reservation on another switch; the cleanup
         # reaches both through `res` and `sw`.
         self.third_res, self.third_sw = uuid.uuid4(), uuid.uuid4()
+        # Reservations a test records a build of itself.
+        self.connectors: list[uuid.UUID] = []
         self.va: uuid.UUID | None = None
         self.ids: dict[str, uuid.UUID] = {}
         low, high = sorted([uuid.uuid4(), uuid.uuid4()])
@@ -349,7 +351,7 @@ class _Ledger:
             )
 
     async def cleanup(self):
-        reservations = [self.res, self.foreign_res]
+        reservations = [self.res, self.foreign_res, *self.connectors]
         switches = [self.sw, self.foreign_sw]
         async with self.sf() as s:
             for model in MODELS.values():
@@ -487,7 +489,9 @@ async def _run_held_after_locked_read(pg_engine, led, writer, other, tagged):
 
         async def _execute(statement, *args, **kwargs):
             result = await real_execute(statement, *args, **kwargs)
-            if getattr(statement, "_for_update_arg", None) is not None and "task" not in seen:
+            lock = getattr(statement, "_for_update_arg", None)
+            # Not the share lock on the wiring state, which a build's record takes first.
+            if lock is not None and not lock.read and "task" not in seen:
                 seen["task"] = asyncio.ensure_future(_other())
                 seen["waited"] = await _seen_waiting(pg_engine, name, seen["task"])
             return result
@@ -874,6 +878,7 @@ async def test_a_connect_waits_on_a_moving_row_and_leaves_it_as_its_reservation_
     await led.seed([("meant", "ACTIVE", T0, "low")])
     before = await led.foreign_snapshot()
     connector = uuid.uuid4()
+    led.connectors.append(connector)
 
     async def _move(led, s):
         if move == "failed_disconnect":

@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.route_assignment import RouteAssignment
 from app.services._uuid_utils import as_uuid as _as_uuid
-from app.services.l1_assignment_service import get_wiring_state
+from app.services.l1_assignment_service import hold_wiring_state
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
@@ -289,12 +289,14 @@ async def record_route_active(
     functions' Python-level equality check below): `status` is a plain string column,
     not JSON, so a `WHERE` clause on it is portable and cheap.
 
-    Mirrors record_l1_connect's record-time freeze re-check (issue #461, the #412
+    Mirrors record_l1_connect's record-time freeze check (issue #461, the #412
     discipline): a provision whose reservation froze while the driver call was in
     flight must not be recorded ACTIVE (the terminal teardown has already snapshotted
     the ledger), so it is parked FAILED intended RELEASED
     (FROZEN_PROVISION_PENDING_REMOVAL) for the release-direction retry channels, which
-    run while frozen and drive the route removal with the pinned set.
+    run while frozen and drive the route removal with the pinned set. The frozen fact is
+    read under the reservation's wiring state, held to the record's commit
+    (`hold_wiring_state`).
 
     Issue #1987: with more than one FAILED pin for the key (or, frozen, more than one
     non-RELEASED one), the pin flipped or parked is the first in `KEY_PIN_ORDER`, the
@@ -312,10 +314,11 @@ async def record_route_active(
     this provision never saw the winner's, so the pin keeps both (`union_routes`, the
     pin's routes first): an ACTIVE pin is widened by `_widen_pin`, a FAILED pin is
     flipped ACTIVE by the compare-and-swap below with the union, and on a frozen
-    reservation the pin is parked with this provision's routes added, as the park
-    always does. A lost round reads the pin it writes `FOR UPDATE`, and a compare-and-swap
-    of a lost round that matches nothing goes round again instead of answering the pin
-    as it stands. At most `LIVE_PIN_INSERT_ATTEMPTS` rounds; then `LivePinInsertRefused`
+    reservation the pin, an ACTIVE one without every route of this provision included, is
+    parked with this provision's routes added, as the park always does. A lost round reads
+    the pin it writes `FOR UPDATE`, and a compare-and-swap of a lost round that matches
+    nothing goes round again instead of answering the pin as it stands. At most
+    `LIVE_PIN_INSERT_ATTEMPTS` rounds; then `LivePinInsertRefused`
     is raised, nothing written. The first round is the serial order's, unchanged: an
     ACTIVE pin found there is returned unchanged and a FAILED one flipped with `routes`
     alone. Before #2007 the index covered ACTIVE pins only, so an ACTIVE insert beside a
@@ -343,6 +346,8 @@ async def _record_route_active_once(
     `_ROUND_LOST` when it lost to a concurrent writer and the session was rolled back.
     `lost_race`: an earlier round of this call lost, so the key's pin was written by a
     writer that never saw `routes`."""
+    # Held to this round's commit or rollback, before any ledger read (WIRE-LEDGER-4).
+    frozen = await hold_wiring_state(db, res_uuid)
     active = select(RouteAssignment).where(
         RouteAssignment.reservation_id == res_uuid,
         RouteAssignment.device_id == dev_uuid,
@@ -351,13 +356,16 @@ async def _record_route_active_once(
     if lost_race:
         active = active.with_for_update()
     existing = (await db.execute(active)).scalar_one_or_none()
-    if existing is not None:
-        if lost_race:
-            return await _widen_pin(db, existing, routes, res_uuid, dev_uuid)
+    if existing is not None and not lost_race:
+        # Nothing is written: end the transaction so the wiring state is not held.
+        await db.commit()
         return existing
+    # On a frozen reservation the winner's pin is not widened as ACTIVE: one without every
+    # route of this provision is parked with them below.
+    if existing is not None and not (frozen and routes_not_in(routes, existing.routes)):
+        return await _widen_pin(db, existing, routes, res_uuid, dev_uuid)
 
-    state = await get_wiring_state(db, res_uuid)
-    if state is not None and state.frozen:
+    if frozen:
         # Issue #2008: the pin parked is read under its row lock, held to the commit
         # below (nothing on SQLite), so the park is written on the pin as read.
         row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid))).scalars().first()
@@ -481,6 +489,19 @@ async def _record_route_active_once(
     return row
 
 
+async def _record_added_routes_when_frozen(
+    db: AsyncSession, res_uuid: uuid.UUID, dev_uuid: uuid.UUID, added: list[dict], frozen: bool
+) -> RouteAssignment | None:
+    """What an intent delta records when its pin is no longer ACTIVE: on a frozen reservation
+    a pending release of the routes the delta added, as `record_route_active` records a
+    provision there (its frozen branch); otherwise nothing, and None."""
+    if frozen and added:
+        return await record_route_active(db, res_uuid, dev_uuid, added)
+    # Nothing is written: end the transaction so the wiring state is not held.
+    await db.commit()
+    return None
+
+
 async def record_route_reconciled(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
@@ -500,8 +521,8 @@ async def record_route_reconciled(
     _apply_l3_adjacency's "reconcile" item kind, after a clean drive of that
     switch's remove/add delta; `routes` is the new FULL set to pin (not just the
     added routes), computed by the caller from the delta actually driven (the
-    caller passes a partial set instead of the full target when the reservation
-    froze mid-reconcile and only removals ran; see ADR 0014 addendum X3).
+    caller passes the previous set instead of the full target when the reservation
+    was frozen before the delta and only removals ran; see ADR 0014 addendum X3).
 
     Compare-and-swap (review fix P2, issue #34 phase 3 review; extends the #412
     "an ACTIVE row is immutable to a stale writer" invariant to this new writer):
@@ -529,23 +550,25 @@ async def record_route_reconciled(
     pin and correctly no-ops instead of racing this one between an unlocked
     compare and write.
 
-    Mirrors record_route_active's frozen re-check: a reconcile whose reservation
-    froze mid-flight (between this function being called and its own read) must
-    not silently advance the pin past what the terminal teardown already
-    snapshotted, so it is instead parked FAILED intended RELEASED
+    Mirrors record_route_active's frozen check, read under the reservation's wiring
+    state held to this record's commit (`hold_wiring_state`): on a frozen reservation the
+    pin is not advanced but parked FAILED intended RELEASED
     (FROZEN_PROVISION_PENDING_REMOVAL), exactly like record_route_active's frozen
-    branch; the release-direction retry channel then removes whatever this row's
-    `routes` were BEFORE this call (left untouched on that branch). The frozen
-    check runs AFTER the compare-and-swap: a stale writer must never touch the
-    row at all, frozen or not.
+    branch, with the routes it had and `routes` (`union_routes`), so the
+    release-direction retry channel removes both. The frozen fact is judged AFTER the
+    compare-and-swap: a stale writer must never touch the row at all, frozen or not.
 
     Returns None when no ACTIVE row exists for this (reservation, device) (the
     caller guarantees one; a concurrent writer released it between the caller's
-    read and this call) or when the compare-and-swap found a stale writer.
+    read and this call) or when the compare-and-swap found a stale writer. With no ACTIVE
+    row on a frozen reservation, the routes the delta added are recorded as a pending
+    release (`_record_added_routes_when_frozen`), whose row is answered.
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
 
+    # Held to this record's commit or rollback, before any ledger read (WIRE-LEDGER-14).
+    frozen = await hold_wiring_state(db, res_uuid)
     row = (
         (
             await db.execute(
@@ -562,7 +585,9 @@ async def record_route_reconciled(
         .first()
     )
     if row is None:
-        return None
+        return await _record_added_routes_when_frozen(
+            db, res_uuid, dev_uuid, routes_not_in(routes, previous_routes), frozen
+        )
 
     if row.routes != previous_routes:
         logger.info(
@@ -571,10 +596,13 @@ async def record_route_reconciled(
             dev_uuid,
             res_uuid,
         )
+        await db.commit()
         return None
 
-    state = await get_wiring_state(db, res_uuid)
-    if state is not None and state.frozen:
+    if frozen:
+        # The delta configured its added routes before it was recorded, so the pin keeps
+        # its own routes and gains them (union_routes), as record_route_active's park does.
+        row.routes = union_routes(row.routes, routes)
         row.status = "FAILED"
         row.intended = "RELEASED"
         row.last_error = FROZEN_PROVISION_PENDING_REMOVAL
@@ -651,10 +679,13 @@ async def record_route_reconcile_failed(
     Returns None when the row is no longer ACTIVE by the time this runs (a
     concurrent writer released or already failed it first) or when the
     compare-and-swap found a stale writer: whichever writer got there first (or
-    is still working from current data) owns the row's fate.
+    is still working from current data) owns the row's fate. With no ACTIVE row on a frozen
+    reservation, the routes the delta tried to add are recorded as `record_route_reconciled`
+    records them there.
 
     Issue #1501, the record_route_failed rule: on a reservation whose wiring is
-    frozen (read inside this UPDATE, `wiring_due.frozen_build_failure_values`) the
+    frozen (read inside this UPDATE, `wiring_due.frozen_build_failure_values`, under the
+    reservation's wiring state, `hold_wiring_state`) the
     failure is recorded intended RELEASED with attempts 0 and the reason
     `TEARDOWN_PENDING_REMOVAL` (what the teardown's park records), keeping the routes
     above, so the release-direction retry channels remove everything the failed delta may
@@ -663,6 +694,8 @@ async def record_route_reconcile_failed(
     """
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
+    # Held to this write's commit or rollback, so the frozen fact its UPDATE reads stands.
+    frozen = await hold_wiring_state(db, res_uuid)
     row = (
         (
             await db.execute(
@@ -679,7 +712,9 @@ async def record_route_reconcile_failed(
         .first()
     )
     if row is None:
-        return None
+        return await _record_added_routes_when_frozen(
+            db, res_uuid, dev_uuid, routes_not_in(possibly_installed, previous_routes), frozen
+        )
     if row.routes != previous_routes:
         logger.info(
             "stale reconcile writer skipped for L3 switch %s, reservation %s: "
@@ -687,6 +722,7 @@ async def record_route_reconcile_failed(
             dev_uuid,
             res_uuid,
         )
+        await db.commit()
         return None
     row.status = "FAILED"
     # Issue #1501: on a frozen reservation, the teardown park's state (intended RELEASED,
@@ -798,6 +834,11 @@ async def _record_route_failed_for_row(
             row_id,
             expected_status,
         )
+        if holder_or_unclaimed and intended == "ACTIVE" and routes:
+            # The holder drove these routes: the end of the reservation may have removed and
+            # released the pin meanwhile, and only this write names what is on the switch.
+            frozen = await hold_wiring_state(db, res_uuid)
+            await _record_added_routes_when_frozen(db, res_uuid, dev_uuid, routes, frozen)
         return None
     await db.commit()
     return (
@@ -912,7 +953,8 @@ async def record_route_failed(
     (removing an absent route is idempotent by driver contract). A pinned reason is not
     kept: the teardown's park does not keep it either, and a removal that then fails
     for the same cause records it again, release-direction (#1199). The frozen fact is
-    read inside the UPDATE or INSERT itself (`wiring_due.frozen_build_failure_values`).
+    read inside the UPDATE or INSERT itself (`wiring_due.frozen_build_failure_values`),
+    under the reservation's wiring state (`hold_wiring_state`), as on L1.
     The stored routes are written as before. A release failure and every write on a reservation
     that is not frozen are unchanged; the row-id path is unchanged.
 
@@ -1013,6 +1055,10 @@ async def _record_route_failed_by_key_once(
     answers, or `_ROUND_LOST` when it lost to a concurrent writer and the session was
     rolled back. `lost_race`: an earlier round of this call lost, so the key's pin was
     written by a writer that never saw `routes`."""
+    if intended == "ACTIVE":
+        # Held to this round's commit or rollback, so the frozen fact its statement reads
+        # stands.
+        await hold_wiring_state(db, res_uuid)
     # Issue #2008: the pin is read under its row lock and written by a compare-and-swap
     # on the status it was read in (see the docstring).
     row = (await db.execute(_key_pin_for_write(res_uuid, dev_uuid))).scalars().first()

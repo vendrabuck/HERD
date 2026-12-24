@@ -47,6 +47,7 @@ from alembic.operations import Operations
 from app.models.execution_run import PORT_MAX_LENGTH
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services.l1_assignment_service import record_l1_connect, record_l1_failed
 from app.services.l2_membership_service import record_l2_membership_active
@@ -129,7 +130,12 @@ async def _foreign_snapshot(session_factory, own: set[uuid.UUID]) -> dict:
 
 async def _delete_own(session_factory, own: set[uuid.UUID]) -> None:
     async with session_factory() as s:
-        for model in (L1ConnectionAssignment, L2PortAssignment, VlanAssignment):
+        for model in (
+            L1ConnectionAssignment,
+            L2PortAssignment,
+            VlanAssignment,
+            ReservationWiringState,
+        ):
             await s.execute(delete(model).where(model.reservation_id.in_(own)))
         await s.commit()
 

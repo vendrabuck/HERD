@@ -25,6 +25,8 @@ from app.services.route_service import (
     record_route_failed,
 )
 
+from tests._wiring_state_row import give_state_row
+
 WIN_ROUTES = [{"destination": "10.9.0.0/24", "next_hop": "192.0.2.9", "interface": "eth9"}]
 LOSE_ROUTES = [{"destination": "10.5.0.0/24", "next_hop": "192.0.2.5", "interface": "eth5"}]
 
@@ -171,7 +173,11 @@ FROZEN = {"frozen-park"}
 async def race(session_factory, loser: str, winner: str, res, sw, routes=LOSE_ROUTES):
     """Run `loser` with `routes`; the first time it commits, `winner` first runs to its
     commit in a session of its own: the winner's pin lands between the loser's reads
-    and its insert. Answer (the loser's answer, what each of its inserts answered)."""
+    and its insert. Answer (the loser's answer, what each of its inserts answered). The
+    freeze of "active-then-frozen" waits for the loser's round, which holds the wiring
+    state, so it runs once that round is rolled back."""
+    await give_state_row(session_factory, res)
+    freezes_after = winner == "active-then-frozen"
     if loser in FROZEN or winner in FROZEN:
         async with session_factory() as s:
             await freeze_reservation_wiring(s, res)
@@ -192,11 +198,21 @@ async def race(session_factory, loser: str, winner: str, res, sw, routes=LOSE_RO
             if not ran:
                 ran.append(1)
                 async with session_factory() as other:
-                    await WINNERS[winner](other, res, sw, WIN_ROUTES)
+                    await WINNERS["active" if freezes_after else winner](other, res, sw, WIN_ROUTES)
             await real_commit()
+
+        real_rollback = s.rollback
+
+        async def rollback_then_freeze():
+            await real_rollback()
+            if freezes_after and len(ran) == 1:
+                ran.append(2)
+                async with session_factory() as other:
+                    await freeze_reservation_wiring(other, res)
 
         with (
             patch.object(s, "commit", new=commit_after_the_winner),
+            patch.object(s, "rollback", new=rollback_then_freeze),
             patch.object(route_service, "_insert_live_pin", new=recorded_insert),
         ):
             row = await WRITERS[loser](s, res, sw, routes)

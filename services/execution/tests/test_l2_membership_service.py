@@ -344,7 +344,7 @@ async def test_record_active_frozen_reuses_failed_row_and_keeps_attempts(db):
 
     res, va, sw = _ids()
     failed = await record_l2_failed(db, res, None, sw, "eth1", 3, "boom", intended="ACTIVE")
-    db.add(ReservationWiringState(reservation_id=res, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=res, frozen=True))
     await db.commit()
 
     row = await _join(db, res, va, sw, "eth1")
@@ -616,7 +616,7 @@ async def test_a_lost_join_parks_no_other_reservations_row(db):
     sw = uuid.uuid4()
     stale_res = uuid.uuid4()
     stale = await _join(db, stale_res, uuid.uuid4(), sw, "eth1")
-    db.add(ReservationWiringState(reservation_id=stale_res, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=stale_res, frozen=True))
     await db.commit()
 
     res = uuid.uuid4()

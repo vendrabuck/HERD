@@ -1026,7 +1026,7 @@ async def test_a_lost_join_on_a_reservation_frozen_meanwhile_is_left_for_removal
 
     async def _freeze_then_hold(db, va_id):
         async with TestSessionLocal() as s:
-            s.add(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), frozen=True))
+            await s.merge(ReservationWiringState(reservation_id=uuid.UUID(RES_ID), frozen=True))
             await s.commit()
         return await real_hold(db, va_id)
 
