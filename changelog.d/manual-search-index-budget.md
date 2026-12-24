@@ -1,0 +1,1 @@
+- Docs: the manual's search index may grow to 600 KB before its size guard fails (it was 400 KB, and the index was 123 bytes under it); the index is still loaded only when a reader first uses the search box, and its text is still not truncated.
