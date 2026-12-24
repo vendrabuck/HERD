@@ -1911,15 +1911,15 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
 - **CFG-EXEC-25.** The result of a driver call that returned is stored by the ONE writer
   `store_run_result`, on a connection taken after the call, so a connection lost during the
   call changes nothing (issue #2386). A write that fails is made again, on a connection
-  taken from the pool again: at once, then after 0.5, 1, 2, and 4 seconds, then after every
-  8 seconds. The trying ends 60 seconds after it began, however each try fails: no try
-  begins later, and tries that fail at once, as they do while the database restarts, go on
-  to the 56th second. A try that hangs is cut after 20 seconds, the last one at the 60th,
-  and dropping its silent connection takes about 2 seconds more. The caller waits meanwhile,
-  a request, a poll, or a wiring pass; a consumed message is kept from a second delivery by
-  its heartbeat. The write moves only a run that is
-  `PENDING` or `RUNNING`: a run another writer finished meanwhile keeps what is stored,
-  logged at WARNING (`run_already_finished`), and an on-demand call answers that stored run.
+  taken from the pool again: at once, then after 0.5, 1, 2, and 4 seconds, then after 8
+  seconds each time, as long as the try begins within 60 seconds of the first. Tries that
+  fail at once, as they do while the database restarts, so go on until 55.5 seconds have
+  passed. A try that hangs is cut after 20 seconds, and any try at the 60th second; dropping
+  a silent connection takes about 2 seconds more. The caller waits meanwhile, a request, a
+  poll, or a wiring pass; a consumed message is kept from a second delivery by its
+  heartbeat. The write moves only a run that is `PENDING` or `RUNNING`: a run another writer
+  finished meanwhile keeps what is stored, logged at WARNING (`run_already_finished`), and
+  an on-demand call answers that stored run.
   When every try failed, or the row is gone, the result is logged at ERROR
   (`run_result_not_stored`, with `run_id` and `error_class`, the class name alone) and the
   caller goes on with the driver's own answer: `POST /execute` answers 201 with it, a poll
