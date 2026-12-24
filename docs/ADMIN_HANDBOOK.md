@@ -8,9 +8,10 @@ Operational playbook for administrators. For the permission matrix, see [ROLES.m
 |---|:---:|:---:|:---:|
 | Register, log in, edit own profile | yes | yes | yes |
 | Browse inventory (within visibility) | yes | yes | yes |
-| Create/cancel own reservations | yes | yes | yes |
+| Create, edit, cancel, and release own reservations | yes | yes | yes |
 | List every user's reservations (`GET /reservations/?all=true`) | - | yes | yes |
-| Cancel any user's reservation | - | yes | yes |
+| Edit, cancel, and release any user's reservation, and edit its live topology | - | yes | yes |
+| Declare a long-running test | own only | own only | own only |
 | Upload drivers, create templates | - | yes | yes |
 | Create/delete devices and ports | - | yes | yes |
 | Create/delete device groups and assign permissions | - | yes | yes |
@@ -29,7 +30,7 @@ that endpoint is rejected 403. Full API-level matrix with every endpoint:
 The superadmin is seeded from env vars on first startup. After that:
 
 1. **Log in as superadmin.** HERD has no password change or reset route, so the seeded `SUPERADMIN_PASSWORD` stays the account's password; do not seed a default.
-2. **Promote anyone else who needs admin**: `PUT /api/auth/users/{id}/role` with body `{"role": "admin"}` (or use the admin UI if exposed).
+2. **Promote anyone else who needs admin**: **Administration > Users**, then **Promote to admin** on the person's row (or `PUT /api/auth/users/{id}/role` with body `{"role": "admin"}`).
 3. **Create a few user groups** to start (e.g. `networking`, `security`, `qa`). New users land in `Not Grouped` automatically.
 4. **Upload one or more drivers** (see [Seeding drivers](#seeding-drivers) below).
 5. **Create a template per device class**, pointing at the matching driver. Mark DUT templates `Management`; infrastructure templates use the relevant switch type.
@@ -45,7 +46,7 @@ A driver is a Python package that teaches HERD how to log into and configure a r
 
 1. Get the driver package (`.zip` or `.tar.gz`, ≤10 MB). Driver authors: see [DRIVERS.md](DRIVERS.md) and its packaging-quickstart section.
 2. Go to **Drivers** (under the Administration menu).
-3. Click **Upload**. Fill in:
+3. Click **Upload Driver**. Fill in:
    - **Name** (unique; e.g. `juniper-fw-mgmt`).
    - **Description** (what it drives).
    - **Connection type** (`Management` for DUTs, `Layer 1 Switch` / `Layer 2 Switch` / `Layer 3 Switch` for infrastructure, or `Hypervisor` for a dynamic-resources recipe driver).
@@ -132,13 +133,14 @@ Setup is symmetrical to device groups: **Administration > User Groups > Create U
 
 ## Promoting and demoting users
 
-Only superadmins. From the Users admin page, pick a user, use the role picker. Under the hood this is `PUT /api/auth/users/{id}/role` with the new role. Only `user` and `admin` are assignable; a request with `role: "superadmin"` is refused with HTTP 400, since the superadmin role can only be set outside the API (see [ROLES.md](ROLES.md#superadmin)).
+Only superadmins. On **Administration > Users**, each row has a **Promote to admin** or **Demote to user** button; an admin sees the page without them. The superadmin's row and your own have none. Under the hood this is `PUT /api/auth/users/{id}/role` with the new role. Only `user` and `admin` are assignable; a request with `role: "superadmin"` is refused with HTTP 400, since the superadmin role can only be set outside the API (see [ROLES.md](ROLES.md#superadmin)).
 
 ## Reservations administration
 
 ### Viewing anyone's reservations
 
-The calendar is cross-user for every role, filtered to device visibility. The
+The calendar is cross-user for every role. A non-admin sees a reservation there only
+when they can see every device in it. The
 reservations list (`/reservations`) is scoped to your own reservations by default for
 every role. Admins and superadmins get an "All reservations" toggle on that page that
 switches the list to every user's reservations; it is wired to the admin-only
@@ -158,15 +160,23 @@ total:
 | `purpose_category` | One configured category, or `none` for reservations with no category. | 422 for a category not in the configured list, including one since removed from it |
 | `starts_after`, `starts_before` | `start_time` at or after, or strictly before, a timezone-aware ISO 8601 instant. | 422, including a timestamp with no offset |
 | `ends_after`, `ends_before` | The same bounds on `end_time`. | 422 |
+| `id` | Only the reservations with exactly these ids; repeat the parameter for several, at most 100 (issue #2164). | 422 for more than 100, or for an id that is not a UUID |
 
 The bounds are half-open, so for one instant `now` the page's three periods partition
 the rows: Upcoming is `starts_after=now`, Current is `starts_before=now&ends_after=now`,
 and Past is `ends_before=now`. The `/api/v1/reservations` facade does not take these
 parameters; it still forwards only `skip` and `limit`.
 
-### Cancelling someone else's reservation
+### Acting on someone else's reservation
 
-Admins and superadmins can cancel any reservation, not just their own: turn on the
+Admins and superadmins can cancel or release any reservation, change its devices, end
+time, and purpose, and edit its live topology, not just their own (issue #2164). When you
+add a device to a regular user's reservation, it must be one that user can see; the
+dialog marks the others and the save refuses them. Reading one reservation by id
+(`GET /reservations/{id}`) stays with its owner, so the page finds other people's through
+the list.
+
+To cancel one, turn on the
 "All reservations" toggle, then use the Cancel action on the target row (or call
 `DELETE /reservations/{id}` directly). This frees a stuck or abandoned lab without
 database surgery. The cancel is audited: when an admin cancels a reservation they do
@@ -174,15 +184,15 @@ not own, the reservation's `cancelled_by` field records the acting admin's user 
 owner cancelling their own reservation leaves `cancelled_by` null. The cancel emits the
 same `reservation.cancelled` event as an owner self-cancel, so the owner is still
 notified and the devices are released. A non-admin cancelling a reservation they do not
-own still gets 404, unchanged.
+own gets 404.
 
 ### Recovering a FAILED reservation
 
-The reservation row is audit-only: no devices were actually reserved. If you need to investigate:
+A FAILED reservation never became active and holds no devices; the row is kept for audit. What it held while it was being set up is released. If you need to investigate, there are three causes:
 
-- Check reservations service logs for `action=reservation_provision_failed`. The message includes the reservation id.
-- The most common cause is the inventory service being unreachable during the provisioning retry window (3 attempts, ~1.5s total backoff).
-- Create a new reservation for the same devices and window; the retry should succeed once inventory is healthy.
+- **The devices could not be reserved** when an immediate booking was made: the log of the reservations service has `action=reservation_provision_failed` with the reservation id. The usual cause is that inventory did not answer during the three attempts. Book again once inventory is healthy.
+- **A dynamic instance could not be created**, or execution reported no result within `PROVISION_TIMEOUT_SECONDS` (900 by default). Look at the execution runs of the reservation, and see [Hypervisors](#hypervisors).
+- **The window passed before the reservation could start**, for example because HERD was down. A scheduled reservation whose devices cannot be reserved at its start goes back to `PENDING` and is tried again until its end time.
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#reservation-is-failed).
 
@@ -204,7 +214,8 @@ Admin-only page at `/reporting`. Answers "who used what, for how long" across co
 - **AI-suggested (`ai_suggested`) purpose bucket** (issue #646 phase 2, ADR 0013 point 9): `by_purpose_suggested` in the same report, same shape as `by_purpose` (`purpose_category`, `reservations`, `device_hours`), keyed by the AI suggestion's top category for every reservation that has a suggestion but no confirmed `purpose_category` yet (dismissed suggestions still count here; dismissing only removes a row from the review queue below, not from reporting). A row never appears in both `by_purpose` and `by_purpose_suggested`: the moment an owner or admin confirms a category, the row moves into `by_purpose` under that value and drops out of the suggested bucket, even if the suggestion itself is still stored. CSV: a standalone `purpose_suggested` section (`section=purpose_suggested`), same two-column shape as `purpose`.
 - **Purpose review** (issue #646 phase 2, ADR 0013 point 10; reconciler task and outcome taxonomy per the 2026-09-05 amendment, issues #702/#706): a separate admin-only page at `/admin/purpose-review` (**Purpose Review** under **Administration** in the nav), not part of the Reporting page itself, backed by a background reconciler on its own task (`purpose_classify_loop`, its own `PURPOSE_CLASSIFY_INTERVAL_SECONDS` interval, independent of the reservations expiration task since issue #702) that picks up to `PURPOSE_CLASSIFY_BATCH_SIZE` terminal reservations per tick, oldest-requested first, and calls the AI orchestrator's internal classify-purpose endpoint for each, storing the returned suggestion without ever writing `purpose_category` itself. A reservation becomes eligible the moment it goes terminal (COMPLETED, CANCELLED, or FAILED): that transition stamps `purpose_classify_requested_at` automatically, so nothing needs enabling per reservation. If the orchestrator's `AI_PURPOSE_CLASSIFICATION_ENABLED` flag is off, the reconciler sees a `403` carrying a structured `purpose_classification_disabled` marker; the same not-available treatment applies to a `404`, which means the running orchestrator image predates the classify endpoint entirely (a mixed-version deployment mid-upgrade, or a stack where only reservations was updated). Either way the reconciler logs it once (403 and 404 are kept distinguishable in that log line) and ends that tick without marking any row as attempted. Since issue #706, two more outcomes also end the tick without counting an attempt: a `403` WITHOUT that marker (most likely a stale internal token after a rotation, logged as a warning rather than the flag-off info) and a `transient` outcome (a 429 rate limit, a 502/503/504, or a transport error other than a timeout, since a rate limit or an outage can outlast the attempt cap many times over). A per-call timeout is deliberately NOT treated as transient (2026-09-05 amendment, proven live on the dev stack: one slow-answering reservation was stalling every eligible row behind it forever, oldest-requested-first): it is per-row evidence rather than provider-wide evidence, so it counts an attempt on that row and the reconciler moves on to the next row in the same tick. A genuine per-row rejection (any other non-200 status, or a 200 whose body is not a usable suggestion: one that does not parse, or anything but a JSON object with a string `top_category`, issue #1543) also increments that row's attempt count; a timeout or a rejection each move a row toward `PURPOSE_CLASSIFY_MAX_ATTEMPTS` before it stops retrying on its own (the backfill endpoint below resets a capped row to try again). `GET /api/reservations/admin/purpose-review?skip=&limit=&category=` (admin-only) pages through reservations that have an undismissed suggestion still worth a look: a row with no confirmed category, or a confirmed category that disagrees with the suggestion's top category, so an admin can catch a bad self-classification too; a confirmed row that agrees with the AI drops out of the queue on its own. Each item carries `reservation_id, user_id, purpose, start_time, end_time, status, purpose_category, purpose_suggestion, purpose_suggested_at, device_count`; `category` filters on the suggestion's top category. `POST /api/reservations/admin/purpose-review/{id}/accept` (JSON body `{"purpose_category": <value>}`; a JSON `null` VALUE, as in `{"purpose_category": null}`, accepts the suggestion's own top category, while a bare `null` or empty body is a 422; a non-null value must be in the configured taxonomy) writes `purpose_category`/`purpose_category_set_by`/`purpose_category_set_at` with the accepting admin as `set_by`, even when the value it writes equals what an owner had already picked. `POST /api/reservations/admin/purpose-review/{id}/dismiss` marks the suggestion reviewed-and-declined (it keeps its `ai_suggested` status and stays in the reporting bucket above; only the review queue stops surfacing it). Both return 404 for an unknown reservation and 409 `Reservation has no suggestion to accept` when the reservation has none yet.
 - **Classify now** (issue #822): the Purpose Review page lists only reservations that already carry a suggestion, so a finished reservation with none is classified from its detail view instead. Open the reservation on the Reservations page (admins can list everyone's with the "All reservations" toggle), and on the Details tab click **Classify now**; the button appears only for an admin, on a COMPLETED, CANCELLED, or FAILED reservation with no suggestion. It calls `POST /api/reservations/admin/purpose-review/{id}/classify`, runs the classifier for that one reservation immediately, and ignores `PURPOSE_CLASSIFY_MAX_ATTEMPTS`, so it is also the retry for a single exhausted row. A successful answer toasts the suggested category and the row appears on the Purpose Review page; a timeout, transient, failed, or forbidden outcome toasts a sentence naming it, so check the AI orchestrator; with `AI_PURPOSE_CLASSIFICATION_ENABLED` off the toast reads "Purpose classification is disabled." and nothing is stored.
-- **Classify history (backfill)**: `POST /api/reservations/admin/purpose/backfill` (admin-only, no body) marks every terminal reservation that has no suggestion and no classify stamp yet, confirmed or not, as eligible for the sweep, by stamping `purpose_classify_requested_at`; the same timestamp the terminal-transition sites stamp automatically. It also resets `purpose_classify_attempts` to 0 on any row that already hit `PURPOSE_CLASSIFY_MAX_ATTEMPTS` and still has no suggestion, so a batch of rows capped out by a transient condition (a mixed-version deployment where the orchestrator did not yet expose the classify endpoint, for example) gets another run instead of needing a manual database edit. Both kinds of row count into the single `{"marked": <count>}` response, and the endpoint is idempotent: running it again after the sweep has caught up returns `{"marked": 0}`.
+- **Classify history (backfill)**: the **Classify history** button on the Purpose Review page, or `POST /api/reservations/admin/purpose/backfill` (admin-only, no body), marks every terminal reservation that has no suggestion and no classify stamp yet, confirmed or not, as eligible for the sweep, by stamping `purpose_classify_requested_at`; the same timestamp the terminal-transition sites stamp automatically. It also resets `purpose_classify_attempts` to 0 on any row that already hit `PURPOSE_CLASSIFY_MAX_ATTEMPTS` and still has no suggestion, so a batch of rows capped out by a transient condition (a mixed-version deployment where the orchestrator did not yet expose the classify endpoint, for example) gets another run instead of needing a manual database edit. Both kinds of row count into the single `{"marked": <count>}` response, and the endpoint is idempotent: running it again after the sweep has caught up returns `{"marked": 0}`.
+- **Activity through HERD** section: active device-hours beside reserved device-hours, by user, by group, and by device, with the hours a **Long-running test** declaration covers and the hours of cancelled reservations in columns of their own. An hour is active for a device when someone started a driver run on it, a scheduled apply fired, a configuration version was saved, or a commit of the reservation's topology changed its connections; HERD's own wiring and health polls do not count, and a session opened directly on a device is not seen. HERD started to measure when the release with this feature was installed, so a reservation that ended before that reads "Not measured". The figures are a hint about unused equipment, not a verdict: ask before you act on one.
 - Reservations are clamped to the window: a 30-day reservation seen through a 7-day window contributes 7 days, not 30.
 - Only COMPLETED reservations count by default; Fleet Utilization adds ACTIVE, and Activity through HERD counts ACTIVE, COMPLETED and CANCELLED. The underlying endpoint accepts an optional `status` query param if you want a different slice.
 - **CSV export**: "Download CSV" button on the By User, By Device, By Template, Fleet Utilization, Purpose, and Activity through HERD tables. User/device/fleet/purpose CSVs come from the server; the template CSV is serialized in the browser from the same rollup the table uses. A free-text cell that would otherwise open as a spreadsheet formula (an owner_name or device name beginning with `=`, `+`, `-`, `@`, a tab, or a carriage return) is neutralized with a leading single quote before it is written, server-side via `herd_common.csv_safety.csv_safe_cell` and, for the browser-built template CSV, the page's own `csvSafeCell` (issue #910, see [BULK_IMPORT_EXPORT.md](BULK_IMPORT_EXPORT.md#csv-formula-injection-neutralization-issue-910)); this report has no CSV importer, so the neutralization is one-way.
@@ -224,7 +235,7 @@ Under the hood:
 
 The execution service runs driver code on infrastructure at reservation lifecycle events. Admins can:
 
-- **View execution runs** at `/api/execution/runs` (paginated). Each run records the driver, action, status (`SUCCESS`, `FAILED`, `TIMEOUT`), output, error, duration, and input params. The driver method's keyword arguments are stored masked: a value under a credential-named key, and the rest of a configuration line after a keyword such as `password`, `secret`, `community`, `key`, or `md5`, read `[redacted]`, and `input_params.method_kwargs_redacted` says whether anything was masked. A reservation owner who is not an admin can list the runs of their own reservation, but only those on devices inside their device-group visibility; a run on a transit switch they cannot see is left out of the list and its transcript answers 404. Runs a dynamic-resource recipe makes are filed under the hypervisor, not a device, so only admins see them.
+- **View execution runs** at `/api/execution/runs` (paginated). Each run records the driver, action, status (`PENDING` and `RUNNING`, then `SUCCESS`, `FAILED`, or `TIMEOUT`), output, error, duration, and input params. The driver method's keyword arguments are stored masked: a value under a credential-named key, and the rest of a configuration line after a keyword such as `password`, `secret`, `community`, `key`, or `md5`, read `[redacted]`, and `input_params.method_kwargs_redacted` says whether anything was masked. A reservation owner who is not an admin can list the runs of their own reservation, but only those on devices inside their device-group visibility; a run on a transit switch they cannot see is left out of the list and its transcript answers 404. Runs a dynamic-resource recipe makes are filed under the hypervisor, not a device, so only admins see them.
 - **Manually execute** a driver method: `POST /api/execution/execute` with device id, action, user id, reservation id, and method_kwargs. A reservation id must name a reservation that holds the device (and, for a non-admin caller, one they own), or the call is refused with 422 before anything runs.
 - **Retry a failed run**: `POST /api/execution/runs/{id}/retry`. Only runs with status `FAILED` or `TIMEOUT` can be retried; successful runs are immutable. A retried dry run stays a dry run (the run records `dry_run` in its `input_params`); a run created before that record existed cannot be retried (409). A run stores its arguments masked; when masking changed them, the retry reads the configuration back from the config version the run names (inventory's apply paths always name one) and refuses with 409 when there is none or it no longer matches.
 
@@ -242,7 +253,26 @@ covers topology, reservation, and secret resources.
 - `POST /api/acl/check` checks if a user has a given permission on a resource.
 - `GET /api/acl/resources?user_id=&resource_type=&permission=` lists resources accessible to a user.
 
-In practice you rarely need manual ACL grants for daily use; the defaults (topologies are visible to admins; reservations are visible to their owner and admins) cover most cases.
+The **Grants** page (Administration) lists, creates, and deletes grants, and names the device, topology, reservation, or secret each one is about.
+
+What a grant changes today: a device `manage` grant lets the group run `configure` on the device, save its configuration versions, and apply or schedule them; a secret grant opens the secret's metadata (`view`), or its value (`manage`); creating, replacing, and deleting a secret stays with admins. A device grant does not make the device visible; that is what device groups do. HERD stores topology grants, reservation grants, and device `view` grants and answers `/check` for them, but no service asks, so they open nothing.
+
+In practice you rarely need manual ACL grants for daily use. Without any grant, every signed-in user can open and clone every topology, and only its creator and admins can change or delete it; a reservation is open to its owner and admins, and shows on the calendar to anyone who can see all of its devices.
+
+When the auth service does not answer, the ACL service answers a check with 503 `Could not read the user's groups, so the permission was not checked. Retry the request.`, and HERD treats that as no grant. A scheduled configuration apply is the exception: it waits and asks again (see below).
+
+## Device configuration versions and applies
+
+Every device page ends with **Configuration history** and **Scheduled applies**; [USER_GUIDE.md](USER_GUIDE.md#device-configuration) describes what each person may do there. For an operator:
+
+- A config apply needs a `Management` driver; for any other the apply and the schedule are refused with 409 `driver_cannot_configure`, and the versions store intent only.
+- `APPLY_JOB_MAX_HORIZON_DAYS` (30) is how far ahead an apply may be scheduled, `APPLY_SCHEDULER_INTERVAL_SECONDS` (30) how often due jobs are looked for, and `APPLY_JOB_CHECK_RETRY_SECONDS` (600) how long a job whose checks get no answer from acl, auth, or reservations stays `pending` before it ends `skipped` with `could not check in time whether the creator is authorized for this device` or `could not check in time whether the reservation is active`.
+- A job ends `skipped` with `creator no longer authorized for this device` when its creator lost the right in the meantime, for example because their reservation ended. The admin role does not count at that check: a job an admin scheduled fires only while that admin is in a group with a `manage` grant on the device or owns an active reservation that holds it, and otherwise ends `skipped` with the same reason. An immediate **Apply** needs neither from an admin. A job made by the AI assistant is tied to its reservation too, and ends `skipped` with `reservation not currently active` once that is over.
+- The version marked **Current** is the last one HERD pushed with success. A change made on the device itself does not show there.
+
+## API tokens and webhooks
+
+**Administration > API Tokens** creates and revokes the tokens that automation signs in with, and **Administration > Webhooks** registers endpoints that HERD posts reservation and health events to. [EXTERNAL_API.md](EXTERNAL_API.md) describes both, and the API behind them.
 
 ## Secrets (encrypted credential store)
 
@@ -251,7 +281,7 @@ Admins manage named secrets in the secrets service; values are encrypted at rest
 - `POST /api/secrets/secrets` creates a secret: `{name, type, description, data: {key: value, ...}}`. The response carries metadata only; plaintext is never echoed on create, list, or get.
 - `GET /api/secrets/secrets/{id}/value` reveals the plaintext. Non-admin reveal requires a `manage` grant on the secret (`view` sees metadata only, and gets 403 on reveal).
 - `PUT /api/secrets/secrets/{id}` replaces the payload (re-encrypted wholesale); `DELETE` removes it, refused with 409 (naming the blockers) while any hypervisor still references the secret: delete or re-point the hypervisor first. The check fails closed with 503 if inventory is unreachable or answers with anything other than a list of hypervisors.
-- A secret a service manages on a subscription's behalf (today the signing key of an outbound webhook, named `webhook-signing-key-<subscription id>`) shows `managed_by` in the list and the metadata read. Its reveal, `PUT`, and `DELETE` answer 409 and change nothing, for an admin and a `manage` holder alike (a reveal without `manage` is refused first, as above); deleting the webhook removes its key. `POST /api/secrets/secrets` refuses a name that starts with `webhook-signing-key-` with 422. Administration, then Hypervisors offers only secrets no service manages, and inventory answers 422 for a registration, or an update that changes the secret, endpoint, or type, that would leave a managed secret as the credential.
+- A secret a service manages on a subscription's behalf (today the signing key of an outbound webhook, named `webhook-signing-key-<subscription id>`) shows `managed_by` in the list and the metadata read. Its reveal answers 409, for an admin and a `manage` holder alike (a reveal without `manage` is refused first, as above), and so do an admin's `PUT` and `DELETE`, which change nothing (anyone else's are 403, as for every secret); deleting the webhook removes its key. `POST /api/secrets/secrets` refuses a name that starts with `webhook-signing-key-` with 422. Administration, then Hypervisors offers only secrets no service manages, and inventory answers 422 for a registration, or an update that changes the secret, endpoint, or type, that would leave a managed secret as the credential.
 - `POST /api/secrets/keys/rotate` (admin) introduces a new encryption-key version and re-encrypts every secret. Other secrets replicas pick up the new version without a restart; a rotation that collides with another answers 409 and changed nothing, so retry it (issue #1085).
 - `SECRETS_KEK` in `.env` is the key-encryption key; the service refuses to boot without it. See `docs/ENV_VARS.md` for generation and the `SECRETS_KEK_PREVIOUS` rotation flow.
 
@@ -269,10 +299,11 @@ Admins manage named secrets in the secrets service; values are encrypted at rest
 
 The AI feature is opt-in and gated by `ai_is_configured()`:
 
-- For the default `AI_PROVIDER=anthropic`, either `AI_API_KEY` (hosted API) or `AI_BASE_URL` (a local Anthropic-compatible endpoint, e.g. vLLM) being set is enough. For `AI_PROVIDER=openai_compat`, `AI_BASE_URL` must be set. Set the relevant variable(s) in `.env` and run `make up` (`make prod` on a production host), which recreates the containers whose environment changed, or set them in the config UI's AI Integration section and click **Save and Restart**. `make restart` is not enough after a `.env` edit: `docker compose restart` keeps each container's creation-time environment. The frontend checks `GET /api/ai/status` on load, so the **Use AI** button appears on the topology editor only when the provider is configured.
+- For the default `AI_PROVIDER=anthropic`, either `AI_API_KEY` (hosted API) or `AI_BASE_URL` (a local Anthropic-compatible endpoint, e.g. vLLM) being set is enough. For `AI_PROVIDER=openai_compat`, `AI_BASE_URL` must be set. Set the relevant variable(s) in `.env` and run `make up` (`make prod` on a production host), which recreates the containers whose environment changed, or set them in the config UI's AI Integration section and click **Save and Restart**. `make restart` is not enough after a `.env` edit: `docker compose restart` keeps each container's creation-time environment. The frontend checks `GET /api/ai/status` on load: the **Use AI** button of the topology editor works only while the provider is configured, and is otherwise greyed out with the reason on hover, which for an admin names the settings to set.
 - Optional `AI_MODEL` (default `claude-sonnet-4-6`) lets you bias for quality (`claude-opus-4-7`) or cost (`claude-haiku-4-5`). On the Claude models Anthropic documents as refusing a forced tool choice (Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, Mythos 5.1 and 5.2) the structured AI calls make at least one extra request and may need a higher `AI_MAX_TOKENS`; that fallback follows Anthropic's documentation and is tested against HERD's scripted AI mock, not yet against a live model. See [AI_PROVIDERS.md](AI_PROVIDERS.md#anthropic).
-- To turn the feature off cleanly, blank the relevant variable(s) the same way (`make up` or `make prod` after a `.env` edit, **Save and Restart** in the config UI); users will see the button disappear on reload.
-- `/api/ai/status` is unauthenticated by design (no secret content) so the frontend can decide whether to render the button before any user logs in. It returns `{enabled, provider, model, recipe_authoring, purpose_classification, degraded, reason}`.
+- To turn the feature off cleanly, blank the relevant variable(s) the same way (`make up` or `make prod` after a `.env` edit, **Save and Restart** in the config UI); users will see the button greyed out on reload.
+- `/api/ai/status` is unauthenticated by design (no secret content) so the frontend can decide whether to render the button before any user logs in. It returns `{enabled, provider, model, recipe_authoring, degraded, reason, purpose_classification, generation_window}`, the last one being the window bounds the generate dialog checks.
+- What each AI feature sends to the provider, stores, and logs is in its own guide: [AI_GENERATE.md](AI_GENERATE.md#what-is-sent-stored-and-logged), [AI_ASSISTANT.md](AI_ASSISTANT.md#privacy-and-safety), [AI_PURPOSE_CLASSIFICATION.md](AI_PURPOSE_CLASSIFICATION.md#signals), and [AI_RECIPES.md](AI_RECIPES.md#what-is-sent-and-stored).
 
 See [AI_GENERATE.md](AI_GENERATE.md) for the user-facing flow and [TROUBLESHOOTING.md](TROUBLESHOOTING.md#ai-topology-generation) for failure modes.
 
@@ -282,7 +313,7 @@ Notifications is a pair of durable NATS consumers plus a small REST API; there's
 
 - Two consumers join two streams on startup. `notifications-consumer` on `HERD_RESERVATIONS` (DLQ `herd.reservations.dlq.notifications`) handles reservation lifecycle events, including `reservation.wiring_refused`, which tells an owner once that the wiring of an active reservation was not set up, and `reservation.wiring_unblocked`, which tells them once that it is no longer blocked and HERD is setting it up (both under the "Wiring not set up" toggle on Settings; integration's webhooks cannot subscribe to either). `notifications-health-consumer` on `HERD_HEALTH` (DLQ `herd.health.dlq.notifications`) handles `device.health_transition` events published by the execution-service health-poll scheduler. Distinct durables so a stuck health-event consumer cannot block reservation events.
 - Per-user preferences live under `user_preferences.extras.notifications` in the user-profile service. Users manage them at `/settings`; admins don't need to touch prefs directly, but if a user reports silence the fastest check is their Settings page (per-channel toggles + per-event checkboxes; the `device.health_transition` toggle is fleet-wide). In-app is on by default; the outbound channels (email, chat, webhook) default off, so a user hears nothing on a new channel until they opt in.
-- The consumer reads prefs via user-profile's internal endpoint and resolves a recipient's email and username via auth's `/internal/users/{id}/contact` endpoint, so `INTERNAL_API_TOKEN` must be identical on the notifications, user-profile, auth, and reservations containers. If you rotate the token, restart all four so none is stuck on the old value.
+- The consumer reads prefs via user-profile's internal endpoint and resolves a recipient's email and username via auth's `/internal/users/{id}/contact` endpoint, so `INTERNAL_API_TOKEN` must be identical on the notifications, user-profile, auth, and reservations containers. If you rotate the token, run `make up` (`make prod` on a production host) so that every service that reads it is recreated and none is stuck on the old value.
 - NATS absence is non-fatal: the notifications REST API (list, mark-read, preferences) stays up even if JetStream is unreachable, and the consumers reconnect when NATS returns. A notifications service that STARTED while NATS was down keeps retrying the connect in the background, waiting 1 second and then twice as long each time up to 60 seconds, and starts its consumers once NATS answers, with no restart (issue #1350; see the NATS-down section of `docs/OPERATIONS.md`). Reservation and health events produced during the outage are not lost: the reservations and execution services stage them in a transactional outbox (issue #21) and a relay delivers them once NATS is back.
 - Iteration 1 of notifications notified only the reservation owner. Iteration 2 (ROADMAP #13) added health-transition fan-out to admins + active reservation holders, deduped, with emit-on-Nth-failure suppression.
 - ROADMAP #40 shipped the three outbound dispatchers as peers of the in-app one: `EmailDispatcher` (SMTP), `ChatDispatcher` (Slack-style incoming webhook), and `WebhookDispatcher` (HMAC-signed POST). Channel transport is instance-level config on the notifications service (see [ENV_VARS.md](ENV_VARS.md#notifications-service)); per-user opt-in is the channel toggle. A channel that a user has enabled but whose transport you have not configured is a logged no-op, not an error, so opt-in can precede wiring. A send failure on one channel is logged and isolated: it never blocks the other channels or in-app delivery. Outbound sends are deduped on the stable event id (the payload `event_id`, falling back to the source NATS stream+sequence for pre-outbox events) via the `outbound_deliveries` ledger, so a JetStream redelivery or a relay republish does not resend an email or re-POST a webhook.
@@ -291,22 +322,22 @@ Notifications is a pair of durable NATS consumers plus a small REST API; there's
 
 ## Device health monitoring
 
-Each device template and each device can carry a `poll_interval_seconds` field (minimum 30, NULL means no polling). Device-level value wins; falls back to the template value; both NULL means the device is not polled. Set this in the device-edit form or template editor.
+Each device template and each device can carry a `poll_interval_seconds` field (minimum 30, NULL means no polling). Device-level value wins; falls back to the template value; both NULL means the device is not polled. Set the template's value in the template editor, and a device's own value in the **Add Device** form when you create it. The device's edit form has no field for it: change it on an existing device with `PUT /api/inventory/devices/{id}` (body `{"poll_interval_seconds": 60}`, or `null` to go back to the template's), or set it with a [bulk import](BULK_IMPORT_EXPORT.md).
 
 The execution service runs an asyncio background scheduler that scans `device_health_status` every `HEALTH_POLL_SCHEDULER_TICK_SECONDS` (default 30) for rows due to poll. Each due device runs the existing `login` / `status` / `logout` driver sequence; the outcome lands in `device_health_status` (HEALTHY, DEGRADED, UNREACHABLE, UNKNOWN) and three rows go into `execution_runs` for audit. The frontend renders the snapshot as a colored badge on the device-detail page.
 
 What admins typically check:
 
 - **A device flipped UNREACHABLE or DEGRADED.** Inspect `GET /api/execution/device-health` (admin-only list endpoint) to see the snapshot. Then look at the most recent `execution_runs` for that device to see which step failed: a failed read of the device or its template, or a login failure, reads UNREACHABLE and means credentials or reachability; a status failure reads DEGRADED and means the login worked but the status check did not. A `status` run that ended `SUCCESS` is a failed status too when its output holds a `reachable` key with a falsy value (the driver answered that the device is not reachable, issue #1694); the badge reads DEGRADED, and any reason the driver gave is in that run's output. Both succeeded with logout failing means the driver's cleanup is buggy but the device is fine; a failed logout does not change the badge.
-- **A device should be polled but isn't.** Check that `poll_interval_seconds` is set on either the device or its template, and that it is at least 30: a stored interval below 30 (HERD refuses one on every write, so only a direct database change leaves one) is not polled, the device's health badge stops changing, and execution logs `skipped N of M registry rows` once per refresh; save an interval of 30 or more to poll it again. The resolved value appears in the device-detail response under `resolved_poll_interval_seconds`. The scheduler refreshes its in-memory registry every `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (default 300), so newly-opted-in devices may take up to five minutes to be picked up.
+- **A device should be polled but isn't.** Check that `poll_interval_seconds` is set on either the device or its template, and that it is at least 30: a stored interval below 30 (HERD refuses one on every write, so only a direct database change leaves one) is not polled, the device's health badge stops changing, and execution logs `skipped N of M registry rows` once per refresh; save an interval of 30 or more to poll it again. The resolved value appears in the device-detail response under `resolved_poll_interval_seconds`. The scheduler refreshes its in-memory registry every `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` (default 300), so newly-opted-in devices may take up to five minutes to be picked up. The health row of a deleted device goes away by itself, at the default settings within about 11 minutes.
 - **Notifications fire too often or not at all.** The bad-news event fires only when `consecutive_failures` crosses `HEALTH_POLL_MAX_CONSECUTIVE_FAILURES` (default 3). Below the threshold, polls are silent; past it, the next poll triggers exponential backoff with jitter capped at `HEALTH_POLL_BACKOFF_CAP_SECONDS` (default 3600). Recovery fires on the first successful poll that resets `consecutive_failures` to zero. If transitions need to be quieter, raise the threshold; if they need to fire sooner, lower it (devices already past the new threshold do NOT re-fire, which is correct dedupe behavior).
-- **Silence the publisher entirely.** Set `HEALTH_POLL_NOTIFY_ENABLED=false` and restart execution. The scheduler still polls and updates snapshots; only the NATS publish is skipped.
+- **Silence the publisher entirely.** Set `HEALTH_POLL_NOTIFY_ENABLED=false` in `.env` and run `make up` (`make prod` on a production host), which recreates execution; a restart alone keeps the old value. The scheduler still polls and updates snapshots; only the NATS publish is skipped.
 
 ## Backup and restore
 
 See [OPERATIONS.md](OPERATIONS.md#backup-and-restore). In short, preserve:
 
-- Postgres volumes (one per service schema).
+- The `postgres-data` Docker volume: the one PostgreSQL database, which holds every service's schema.
 - The `herd-config` Docker volume (has `config.json` and password hash).
 - `driver-storage` volume (or MinIO bucket) for uploaded driver packages.
 
@@ -346,7 +377,8 @@ Saved values outrank `.env`: once you save the config page, a later `.env` chang
 
 ## Things you cannot do from the admin UI today
 
-- Password reset for a locked-out user. You'd need to update the auth DB directly or delete and re-register the user.
+- Password reset for a locked-out user. No route sets a local account's password or deletes an account, so it takes a change in the auth database.
+- Deactivate or reactivate an account. Admins do it with `POST /api/auth/users/{id}/deactivate` and `POST /api/auth/users/{id}/activate`; your own account and the superadmin's cannot be deactivated.
 - Schema migration from the UI. None is needed: since issue #1349 each service upgrades its own schema when it starts on a new release (`make prod`); see [OPERATIONS.md](OPERATIONS.md#upgrade-path).
 - Cert rotation from the UI. Run `make certs CERT_FORCE=1` (or replace the two files under `infra/traefik/certs/`) and recreate Traefik; see [OPERATIONS.md](OPERATIONS.md#tls-certificate-rotation).
 - Inspect or replay NATS DLQ from the UI. Use the `nats` CLI (see [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq)).

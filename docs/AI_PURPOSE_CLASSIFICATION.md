@@ -24,7 +24,11 @@ state as `purpose_classification: bool`.
 Called by the create-reservation modal while the user is still filling out
 the form, so it runs on the caller's own JWT and has no reservation yet:
 there is only a candidate topology and/or a device/dynamic-template
-selection. Body:
+selection. While the feature is on, the modal makes this call by itself, without a
+click: about 0.7 seconds after the last change, once the purpose text is 12 characters
+or longer or a topology is selected, and again after each later change. So the text of
+an unfinished purpose, and the names and templates of the selected devices, reach the
+provider before the reservation is created and also when it never is. Body:
 
 ```json
 {
@@ -97,6 +101,7 @@ earlier suggestion.
 across exactly the categories the caller supplied (a category the model
 never mentioned appears with probability 0.0, sorted last). `pass` is
 `"creation"` from the preview endpoint and `"end"` from the internal one.
+`rationale` is cut to 500 characters.
 `signals_used` lists which of the signals below actually made it into the
 prompt for this call; a signal that failed to fetch (see below) is simply
 absent, never a reason to fail the request.
@@ -241,21 +246,22 @@ posture the rest of this reconciler's writes already take.
 ## Signals
 
 Both endpoints assemble a compact, XML-tagged prompt block from whatever
-signals are available, then make exactly one forced `classify_purpose` tool
+signals are available, then ask for one forced `classify_purpose` tool
 call through the `LLMProvider` abstraction (see
 `app/services/purpose_classifier.py`), the same forced-tool-call pattern the
-recipe-drafting and topology-generation endpoints already use.
+recipe-drafting and topology-generation endpoints already use. An answer with no
+usable distribution is asked for once more, with the same prompt.
 
 | Signal | `signals_used` name | Preview (creation) | Internal (end) | Source |
 |---|---|---|---|---|
 | The `purpose` field, verbatim | `purpose_text` | yes, if given | yes, if given | request body |
-| Device names and templates | `topology` | yes, from the topology's canvas (cabling) + inventory | yes, per device (inventory) | cabling `GET /topologies/{id}` + inventory `POST /devices/batch` (preview); inventory `GET /devices/{id}/internal` (internal, no batch endpoint exists for the internal-token path) |
-| Wiring shape (layer counts) | `topology` | from the topology canvas's edges | from the fork's resolved connections | cabling canvas `edges` (preview) / cabling `GET /internal/forks/{reservation_id}` `connections` (internal) |
+| Device names and templates, with the template's vendor and model | `topology` | yes, from the topology's canvas (cabling) + inventory | yes, per device (inventory) | cabling `GET /topologies/{id}` + inventory `POST /devices/batch` (preview); inventory `GET /devices/{id}/internal` (internal, no batch endpoint exists for the internal-token path) |
+| Wiring shape (layer counts) | `topology` (preview), `fork` (internal) | from the topology canvas's edges, when its devices could be read | from the fork's resolved connections | cabling canvas `edges` (preview) / cabling `GET /internal/forks/{reservation_id}` `connections` (internal) |
 | Dynamic template names | `dynamic_templates` | yes, if `dynamic_requests` given | yes, if `dynamic_requests` given | inventory `GET /templates/{id}` (preview) / `GET /templates/{id}/internal` (internal) |
-| Config-apply job names and counts | `config_apply_jobs` | not applicable (no reservation yet) | yes, per device | inventory `GET /devices/{id}/apply-jobs/internal` (new, internal-token only; see below) |
+| Config-apply job names and counts | `config_apply_jobs` | not applicable (no reservation yet) | yes, per device: every apply job the device ever had, not only this reservation's, and at most 20 names | inventory `GET /devices/{id}/apply-jobs/internal` (new, internal-token only; see below) |
 | Fork version count | `fork` | not applicable | yes | cabling `GET /internal/forks/{reservation_id}` `versions` |
 | Duration and terminal status | `duration_status` | not applicable | always | request body (`start_time`, `end_time`, `status`) |
-| Reservation assistant transcripts | `transcripts` | never (no reservation yet) | yes, when `AI_PURPOSE_INCLUDE_TRANSCRIPTS=true` | this service's own `assistant_conversations`/`assistant_messages` tables |
+| Reservation assistant transcripts | `transcripts` | never (no reservation yet) | yes, when `AI_PURPOSE_INCLUDE_TRANSCRIPTS=true` (the default): the newest messages, up to about 12,000 characters | this service's own `assistant_conversations`/`assistant_messages` tables |
 
 **Not a signal, by design:** the natural-language generation prompt for an
 AI-built topology. Nothing in this service or in cabling's `Topology` model
@@ -268,19 +274,19 @@ the natural place to wire it in as an additional signal.
 **Not a signal, out of scope (ADR 0013):** uploaded bulk-import file
 contents, and anything from device configuration contents or secrets.
 
-### The config-apply job summary is a new inventory endpoint
+### The config-apply job summary has its own inventory endpoint
 
-The fixed contract for this feature calls for "config-apply job names and
-counts... never job contents or configs" as an end-of-reservation signal, but
-inventory's existing apply-job listing
+The end-of-reservation signal is config-apply job names and counts, never job
+contents or configs. Inventory's apply-job listing for people
 (`GET /devices/{device_id}/apply-jobs`) requires a user JWT, which the
-internal, no-acting-user reconciler call never has. Inventory gained one
-small additive endpoint for this: `GET /devices/{device_id}/apply-jobs/internal`
+internal, no-acting-user reconciler call never has, so inventory answers this
+one on an internal endpoint: `GET /devices/{device_id}/apply-jobs/internal`
 (`X-Internal-Token`), returning `{"count": int, "names": [str, ...]}` where
 `names` is the deduplicated, non-null set of the associated config versions'
-free-text `description` field (a human label the scheduling user wrote), not
-the version's `config` JSON. It cannot leak configuration contents or
-credentials by construction. See
+free-text `description` field (a label the version's author wrote, or the
+assistant when it proposed the version), not the version's `config` JSON. Both
+cover the device's whole history: jobs of earlier reservations and other people
+are counted, and their labels are among the names. See
 `services/inventory/app/routers/apply_jobs.py`.
 
 ### Signal-fetch failures never fail the request
@@ -341,8 +347,11 @@ next sweep after the TTL. Classify now still works on such a row, without the
 transcript once it is gone, and the admin backfill resets its attempts, which
 makes it pending again.
 
-The prompt assembled for either pass never includes credentials, secret
-values, or device configuration contents: `field_data` is never forwarded,
+HERD reads no credential, secret value, or device configuration for the prompt of
+either pass. Text is sent as it was written: a purpose, a description, and, while
+`AI_PURPOSE_INCLUDE_TRANSCRIPTS` is on, your chat messages and the assistant's replies,
+which can quote the configurations and run output its tools read. `field_data` is never
+forwarded,
 config versions contribute only their free-text `description` label (never
 their `config` JSON), and the transcript extraction keeps only `TextBlock`
 content from `USER`/`ASSISTANT` turns, skipping `TOOL`-role echoes and
@@ -368,11 +377,10 @@ suggestions day to day; that surface, the review queue, accept/override/
 dismiss, and the `Classify history` backfill action, lives in the
 reservations service and is described in `docs/ADMIN_HANDBOOK.md` (the
 Utilization report section, "Purpose review" and "Classify history
-(backfill)" entries). The `POST /admin/purpose-review/{id}/classify` trigger
-(issue #808) is API-only as of this writing, no Purpose Review page button
-yet; an operator reaches for it from a terminal (or an admin script) when
-one reservation's suggestion needs a nudge without waiting on the sweep or
-running a full backfill.
+(backfill)" entries). One reservation can be classified without waiting for the
+sweep and without a full backfill: the **Classify now** button of the reservation's
+detail modal, or the `POST /admin/purpose-review/{id}/classify` route behind it
+(issues #808 and #822).
 
 Privacy, restated from above since it is the one operating decision most
 likely to matter to a deployment: the end-of-reservation pass resends the
