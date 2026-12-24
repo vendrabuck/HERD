@@ -1137,6 +1137,11 @@ def test_stack_up_is_refused_while_another_stack_holds_its_ports(tmp_path):
     assert result.returncode != 0
     assert "another stack already publishes host port 20080 or 20443." in result.stdout
     assert "Held by compose project herd-y" in result.stdout
+    # The port settings are set from the base here, so the way out is another base.
+    assert result.stdout.splitlines()[-1] == (
+        "  Or give this stack another port base, one no other stack uses: make stack-up"
+        " STACK=herd-x STACK_PORT_BASE=<base>. Every host port follows the base."
+    )
     assert _compose_calls(calls) == []
 
 

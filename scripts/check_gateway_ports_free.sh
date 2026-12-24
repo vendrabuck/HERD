@@ -15,7 +15,8 @@
 # holder otherwise, and 2 on a usage error, when the own project name is empty
 # (the caller could not resolve it), when a port is not a number from 1 to
 # 65535, or when Docker cannot be asked. The retry
-# text (default "run 'make up'") is what the message tells the user to do once
+# text (default "run 'make up'", or the `make stack-up` command when
+# HERD_STACK_PORT_BASE is set) is what the message tells the user to do once
 # the ports are free. HERD_GATE_PROJECT, when set, names the gate project THIS
 # checkout's `make gate-down` purges; a holder of exactly that name is called
 # this checkout's gate stack, and any other `*-gate` holder another checkout's,
@@ -29,8 +30,14 @@
 # (default empty) follows that URL, after a space, on each "use it as is" line: the
 # Makefile passes its GATEWAY_URL_HINT, which says how to reach a loopback address
 # from another machine (issue #2116), and is empty for any other address.
-# A refusal ends with one line naming the two port settings, so a stack can move
-# off the held ports instead of stopping the holder.
+# A refusal ends with one line that says how to start this stack beside the holder
+# instead of stopping it, the same line whoever holds the ports. It names the setting
+# of every host port the stack files publish without a compose profile, not only the
+# two checked here: a HERD stack on the default ports holds all of them, and any
+# other holder may hold more than the two.
+# HERD_STACK_PORT_BASE (default empty) is the STACK_PORT_BASE of an extra stack, which
+# the Makefile passes under `make stack-up`. There make sets every port from the base,
+# whatever .env says, so the last line names another base instead of the settings.
 # With --list it prints one line per holder that is not ours, nothing else, and
 # exits 0: "project <name> herd" for a compose project whose every container on
 # those ports is its `traefik` service (com.docker.compose.service), as on every
@@ -65,7 +72,11 @@ if [ "$#" -lt 1 ]; then
 fi
 own=$1
 retry=${2:-}
-[ -n "$retry" ] || retry="run 'make up'"
+stack_base=${HERD_STACK_PORT_BASE:-}
+if [ -z "$retry" ]; then
+    retry="run 'make up'"
+    [ -z "$stack_base" ] || retry="run 'make stack-up STACK=$own STACK_PORT_BASE=$stack_base'"
+fi
 if [ -z "$own" ]; then
     echo "Could not determine this checkout's compose project name (docker compose config" >&2
     echo "printed no top-level name); refusing to start rather than guess." >&2
@@ -192,5 +203,11 @@ while IFS='|' read -r holder workdir; do
 done <<BLOCKING
 $blocking
 BLOCKING
-echo "  Or give this stack other host ports: they are the settings HERD_GATEWAY_HTTP_PORT and HERD_GATEWAY_HTTPS_PORT (see .env.example)."
+# tests/unit/test_gateway_ports_guard.py compares the settings named here with the
+# host ports the compose files publish.
+if [ -n "$stack_base" ]; then
+    echo "  Or give this stack another port base, one no other stack uses: make stack-up STACK=$own STACK_PORT_BASE=<base>. Every host port follows the base."
+else
+    echo "  Or give this stack host ports of its own: set each of HERD_GATEWAY_HTTP_PORT, HERD_GATEWAY_HTTPS_PORT, HERD_GATEWAY_DASHBOARD_PORT, POSTGRES_PORT, HERD_NATS_PORT, and HERD_NATS_MONITOR_PORT to a free port (see .env.example)."
+fi
 exit 1

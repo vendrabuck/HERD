@@ -1145,9 +1145,11 @@ stack-down:  ## Remove an extra stack: its containers, volumes, networks, and bu
 # and spaces where DEV_PROJECT turns them into `-`, and compose also honours
 # COMPOSE_PROJECT_NAME from `.env`, which make never reads. When compose
 # cannot answer (the name comes back empty) the guard fails closed (exit 2).
+# HERD_STACK_PORT_BASE is empty except under `stack-up`, where the port settings a
+# refusal otherwise names are set from the base, so the refusal names another base.
 _assert-gateway-ports-free:
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
+		HERD_STACK_PORT_BASE="$(STACK_PORT_BASE)" HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
 
 # Refuses `make up`/`dev`/`prod`/`stack-up` and the gate's `_master-stack-up` when
 # an init file compose mounts into the postgres container (POSTGRES_INIT_FILES) is
