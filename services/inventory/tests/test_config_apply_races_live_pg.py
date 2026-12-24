@@ -23,23 +23,19 @@ a real Postgres, through the production functions:
     waiting on them.
   - #1945, rule CFG-VER-16: concurrent creates whose numbers collide each commit
     with exactly one `device.activity` outbox event; the rolled-back attempts leave
-    none. The suite deletes its own device's events, which have no foreign key to go
-    with the device.
+    none.
   - #1834, rule CFG-STATE-7: the real stale sweep re-queues a job while its execute
     call is out. Left unclaimed, the execute's outcome is stored (job row, version
     run, device pointer) and a second fire of the job executes nothing; claimed again
     by another scheduler, nothing of the first outcome is stored. The claim is made
-    with a claim time 400 seconds back and the sweep runs on the real clock, so on a
-    shared database it re-queues only jobs already stale by its own rule.
+    with a claim time past the stale threshold and the sweep runs on the real clock.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
-HERD_TEST_PG_REQUIRED). Gate-ledger scoping (issue #819): the gate runs this against
-its ALREADY-USED database, so every row this suite writes hangs off one device it
-creates (template and device named with a random suffix), every job is scheduled an
-hour ahead so the gate's live apply scheduler never finds it due (the test drives
-`fire_job` directly), foreign config versions and foreign terminal jobs are
-snapshotted before and after and must be unchanged, and the device and template are
-deleted in a finally (versions and jobs cascade with the device).
+HERD_TEST_PG_REQUIRED). Each test runs in a scratch schema of its own (issue #2245): the
+running stack's outbox relay never sees the suite's activity events, and its apply
+scheduler never sees a job, the claimed one past the stale threshold included. Another
+device's version and finished jobs are seeded first (issue #819), snapshotted, and must
+be unchanged after.
 """
 
 from __future__ import annotations
@@ -50,6 +46,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from app.database import Base
 from app.models.device import Device, DeviceStatus
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
@@ -62,35 +59,19 @@ from app.services.apply_scheduler import fire_job
 from fastapi import HTTPException
 from herd_common.activity import ActivityKind, parse_activity_event
 from herd_common.enums import TopologyType
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select, text, update
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
-# The unit-suite conftest sets DB_SCHEMA="", so the mapped tables carry no schema;
-# the live database keeps them under "inventory". The server ends a session left idle
-# inside a transaction for 30 seconds, so a test that fails while a session it lost
-# track of holds row locks (the scheduler stall of #1834) fails instead of leaving
-# its teardown waiting on those locks.
-_CONNECT_ARGS = {
-    "server_settings": {
-        "search_path": "inventory",
-        "idle_in_transaction_session_timeout": "30000",
-    }
-}
-
 TERMINAL_JOB_STATUSES = ("success", "failed", "skipped", "cancelled")
 # How long a blocked task is given to prove it is blocked.
 BLOCK_SECONDS = 0.5
-# How far ahead each job is scheduled, so the gate's live scheduler never claims it.
+# How far ahead each job is scheduled: the tests fire it themselves.
 LEAD = timedelta(hours=1)
 ADMIN = {"sub": "00000000-0000-0000-0000-00000000a001", "role": "admin", "username": "pg"}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
 
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
@@ -104,10 +85,22 @@ def _fail_when_pg_live_cannot_run():
 
 @pytest.fixture
 async def session_factory():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "inventory")
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    # The server ends a session left idle inside a transaction for 30 seconds, so a test
+    # that fails while a session it lost track of holds row locks (the scheduler stall of
+    # #1834) fails instead of leaving its teardown waiting on those locks.
+    async with scratch_schema(PG_DSN, Base.metadata, "config_apply") as schema:
+        engine = create_async_engine(
+            PG_DSN,
+            connect_args={
+                "server_settings": {
+                    "search_path": schema,
+                    "idle_in_transaction_session_timeout": "30000",
+                }
+            },
+        )
+        await assert_connected_schema(engine, schema)
+        yield async_sessionmaker(engine, expire_on_commit=False)
+        await engine.dispose()
 
 
 async def _foreign_snapshot(session_factory, device_id: uuid.UUID) -> dict:
@@ -129,9 +122,7 @@ async def _foreign_snapshot(session_factory, device_id: uuid.UUID) -> dict:
         }
 
 
-@pytest.fixture
-async def device_id(session_factory):
-    """One device of this test's own; foreign rows snapshotted; own rows deleted."""
+async def _add_device(session_factory) -> uuid.UUID:
     suffix = uuid.uuid4().hex[:10]
     template = DeviceTemplate(name=f"pg-live-cfg-{suffix}", sections=[])
     async with session_factory() as s:
@@ -146,22 +137,40 @@ async def device_id(session_factory):
         )
         s.add(device)
         await s.commit()
-    before = await _foreign_snapshot(session_factory, device.id)
-    try:
-        yield device.id
-    finally:
-        async with session_factory() as s:
-            # The device's config versions stage activity events (issue #1945), which
-            # have no foreign key to go with the device.
-            await s.execute(
-                delete(OutboxEvent).where(
-                    OutboxEvent.payload["device_id"].as_string() == str(device.id)
+    return device.id
+
+
+async def _add_foreign_jobs(session_factory) -> None:
+    """Another device with a version and a finished job in every terminal status."""
+    other = await _add_device(session_factory)
+    async with session_factory() as s:
+        version = _new_version(other, 0)
+        version.version_number = 1
+        s.add(version)
+        await s.flush()
+        for status in TERMINAL_JOB_STATUSES:
+            s.add(
+                DeviceConfigApplyJob(
+                    device_id=other,
+                    version_id=version.id,
+                    scheduled_for=datetime.now(timezone.utc) - LEAD,
+                    status=status,
+                    created_by=uuid.uuid4(),
                 )
             )
-            await s.execute(delete(Device).where(Device.id == device.id))
-            await s.execute(delete(DeviceTemplate).where(DeviceTemplate.id == template.id))
-            await s.commit()
-        assert await _foreign_snapshot(session_factory, device.id) == before
+        await s.commit()
+
+
+@pytest.fixture
+async def device_id(session_factory):
+    """One device of this test's own, beside another device's version and finished jobs,
+    which must come through unchanged."""
+    await _add_foreign_jobs(session_factory)
+    mine = await _add_device(session_factory)
+    before = await _foreign_snapshot(session_factory, mine)
+    assert all(before.values())
+    yield mine
+    assert await _foreign_snapshot(session_factory, mine) == before
 
 
 def _new_version(device_id: uuid.UUID, tag: int) -> DeviceConfigVersion:
@@ -217,8 +226,7 @@ async def test_concurrent_creates_each_commit_with_exactly_one_activity_event(
     and retry. Each committed version has exactly one outbox event, at its
     `created_at`, and no event exists without a version. On PostgreSQL the staging's
     `pg_notify` statement autoflushes the session, so this also pins that a collision
-    is raised at the commit, inside the retry, not at the staging. The `device_id`
-    fixture deletes the events after."""
+    is raised at the commit, inside the retry, not at the staging."""
     writers = 4
     all_read = asyncio.Barrier(writers)
     real_next = device_configs._next_version_number
