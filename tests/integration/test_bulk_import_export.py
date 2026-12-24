@@ -326,8 +326,8 @@ async def test_topology_import_rejects_unknown_device_name(admin_client):
 async def test_topology_export_roundtrips_isolated_node(admin_client, fresh_device):
     """A topology with a single device node (no edges) exports and re-imports,
     resolving the device by name on the way back in. Re-importing the exported
-    file updates the original in place by name rather than creating a duplicate
-    (issue #336)."""
+    file updates the original, which its id names, rather than creating a duplicate
+    (issues #336 and #2382)."""
     name = f"int-bulk-rt-{uuid.uuid4().hex[:8]}"
     create = await admin_client.post("/cabling/topologies", json={"name": name})
     assert create.status_code == 201, create.text
@@ -369,7 +369,7 @@ async def test_topology_export_roundtrips_isolated_node(admin_client, fresh_devi
         )
         assert resp.status_code == 200, resp.text
         report = resp.json()
-        # Update-by-name: the existing topology is updated, not duplicated.
+        # The existing topology is updated, not duplicated.
         assert report["updated"] == 1
         assert report["created"] == 0
         listing = await admin_client.get("/cabling/topologies", params={"limit": 500})
@@ -384,7 +384,8 @@ async def test_topology_export_roundtrips_isolated_node(admin_client, fresh_devi
 async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh_devices):
     """Issue #1006: CSV export writes the ports the editor stored (never a React Flow
     handle id), and importing that CSV writes them back where the fork-save resolver
-    reads them, so a round trip keeps every port assignment."""
+    reads them, so a round trip keeps every port assignment. The CSV is imported under a
+    new name with no id, so what is read back was written by the import."""
     a, b = await fresh_devices(2)
     for port in ("eth1", "eth2"):
         cable = await admin_client.post(
@@ -416,9 +417,11 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
             for port in ("eth1", "eth2")
         ],
     }
+    copy_name = f"{name}-copy"
     create = await admin_client.post("/cabling/topologies", json={"name": name})
     assert create.status_code == 201, create.text
     tid = create.json()["id"]
+    failure: BaseException | None = None
     try:
         upd = await admin_client.put(f"/cabling/topologies/{tid}", json={"canvas_data": canvas})
         assert upd.status_code == 200, upd.text
@@ -433,7 +436,7 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
 
         body = "topology_name,source_device,source_port,target_device,target_port,layer\n"
         body += "".join(
-            f"{name},{r['source_device']},{r['source_port']},{r['target_device']},"
+            f"{copy_name},{r['source_device']},{r['source_port']},{r['target_device']},"
             f"{r['target_port']},{r['layer']}\n"
             for r in rows
         )
@@ -443,15 +446,151 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
             files={"file": ("t.csv", io.BytesIO(body.encode()), "text/csv")},
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["updated"] == 1, resp.text
+        assert resp.json()["created"] == 1, resp.text
 
-        detail = await admin_client.get(f"/cabling/topologies/{tid}")
+        [copied] = await _topologies_named(admin_client, copy_name)
+        detail = await admin_client.get(f"/cabling/topologies/{copied['id']}")
         edges = detail.json()["canvas_data"]["edges"]
         assert [
             (e["data"].get("source_port_name"), e["data"].get("target_port_name")) for e in edges
         ] == [("eth1", "eth1"), ("eth2", "eth2")]
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
         await delete_topology_checked(admin_client, tid)
+        await _delete_topologies_named(admin_client, copy_name, failure)
+
+
+async def _topologies_named(client, name: str) -> list[dict]:
+    listing = await client.get("/cabling/topologies", params={"search": name, "limit": 500})
+    assert listing.status_code == 200, listing.text
+    return [t for t in listing.json()["items"] if t["name"] == name]
+
+
+def _file_of(export: httpx.Response, fmt: str, names: set[str]) -> bytes:
+    """The rows of the topologies with these names, as the export wrote them and in its
+    order, so an import of the file writes no other topology of the stack."""
+    assert export.status_code == 200, export.text
+    if fmt == "json":
+        doc = export.json()
+        doc["items"] = [item for item in doc["items"] if item["name"] in names]
+        return json.dumps(doc).encode()
+    reader = csv.DictReader(io.StringIO(export.text, newline=""))
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=reader.fieldnames)
+    writer.writeheader()
+    writer.writerows(row for row in reader if row["topology_name"] in names)
+    return out.getvalue().encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_topologies_of_one_name_exported_and_imported_back_keep_their_canvases(
+    admin_client, user_client, fresh_devices, fmt
+):
+    """Issue #2382 through the gateway: two topologies of one name with two owners, and a
+    third whose name has a space at the end. Their export, imported back by an admin and
+    by the owner of one, a dry run first, changes no canvas, revision, or version, and
+    creates nothing. The same file without its ids, as an older release wrote it, is
+    refused for the shared name. The last row's canvas is then changed in the file, and
+    only the topology of that row changes."""
+    a, b = await fresh_devices(2)
+    ports = ("eth1", "eth2", "eth3")
+    for port in ports:
+        ends = {"device_a_id": a["id"], "port_a": port, "device_b_id": b["id"], "port_b": port}
+        cable = await admin_client.post("/cabling/connections", json=ends)
+        assert cable.status_code == 201, cable.text
+    name = f"int-bulk-twin-{uuid.uuid4().hex[:8]}"
+    made: list[tuple] = []
+
+    async def stored() -> list[dict]:
+        found = []
+        for _, tid in made:
+            detail = await admin_client.get(f"/cabling/topologies/{tid}")
+            versions = await admin_client.get(f"/cabling/topologies/{tid}/versions")
+            assert (detail.status_code, versions.status_code) == (200, 200)
+            found.append({"topology": detail.json(), "versions": versions.json()})
+        return found
+
+    async def import_as(client, body: bytes, dry_run: str) -> list[tuple]:
+        resp = await client.post(
+            "/cabling/topologies/import",
+            params={"format": fmt, "dry_run": dry_run},
+            files={"file": (f"t.{fmt}", io.BytesIO(body), "text/plain")},
+        )
+        assert resp.status_code == 200, resp.text
+        return [(r["action"], r["identity"], r["reason"]) for r in resp.json()["rows"]]
+
+    owners = ((admin_client, name), (user_client, name), (admin_client, name + " "))
+    try:
+        for x, ((client, given), port) in enumerate(zip(owners, ports, strict=True)):
+            created = await client.post("/cabling/topologies", json={"name": given})
+            assert created.status_code == 201, created.text
+            made.append((client, created.json()["id"]))
+            data = {"layer": "L1", "source_port_name": port, "target_port_name": port}
+            canvas = {
+                "nodes": [
+                    {
+                        "id": node_id,
+                        "position": {"x": x, "y": 40},
+                        "data": {"device": {"id": device["id"], "name": device["name"]}},
+                    }
+                    for node_id, device in (("n1", a), ("n2", b))
+                ],
+                "edges": [{"id": "e1", "source": "n1", "target": "n2", "data": data}],
+            }
+            saved = await client.put(
+                f"/cabling/topologies/{made[-1][1]}", json={"canvas_data": canvas}
+            )
+            assert saved.status_code == 200, saved.text
+
+        before = await stored()
+        export = await admin_client.get("/cabling/topologies/export", params={"format": fmt})
+        body = _file_of(export, fmt, {name, name + " "})
+        for dry_run in ("true", "false"):
+            rows = await import_as(admin_client, body, dry_run)
+            assert sorted(rows) == [
+                ("update", name, None),
+                ("update", name, None),
+                ("update", name + " ", None),
+            ]
+            assert await stored() == before
+            rows = await import_as(user_client, body, dry_run)
+            assert sorted(identity for _, identity, _ in rows) == [name, name, name + " "]
+            # The admin's two rows are refused; the user's own is at most a no-op.
+            assert [action for action, _, _ in rows].count("reject") >= 2
+            assert "create" not in {action for action, _, _ in rows}
+            assert await stored() == before
+        for given, count in ((name, 2), (name + " ", 1)):
+            assert len(await _topologies_named(admin_client, given)) == count
+
+        twin_ids = [tid for _, tid in made]
+        if fmt == "json":
+            doc = json.loads(body)
+            old = [{k: v for k, v in item.items() if k != "id"} for item in doc["items"]]
+            no_ids = json.dumps(old).encode()
+            doc["items"][-1]["canvas"]["edges"] = []
+            changed_id = doc["items"][-1]["id"]
+            changed = json.dumps(doc).encode()
+        else:
+            table = list(csv.reader(io.StringIO(body.decode(), newline="")))
+            no_ids = "".join(",".join(cells[:-1]) + "\n" for cells in table).encode()
+            table[-1][2] = table[-1][4] = ""
+            changed_id = table[-1][-1]
+            changed = "".join(",".join(cells) + "\n" for cells in table).encode()
+        refused = [r for r in await import_as(admin_client, no_ids, "false") if r[1] == name]
+        assert {action for action, _, _ in refused} == {"reject"}
+        assert await stored() == before
+
+        rows = await import_as(admin_client, changed, "false")
+        assert [action for action, _, _ in rows] == ["update"] * 3
+        after = await stored()
+        for tid, was, now in zip(twin_ids, before, after, strict=True):
+            assert (was != now) == (tid == changed_id)
+    finally:
+        for client, tid in made:
+            await delete_topology_checked(client, tid)
 
 
 @pytest.mark.asyncio

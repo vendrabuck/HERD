@@ -12,19 +12,21 @@ and RBAC as the interactive endpoints.
 Services reference each other by UUID, and those UUIDs do not match across two
 HERD instances. So export emits a resource's foreign references by natural
 identity (a name), and import resolves each name back to the target instance's
-UUID. The identity keys are:
+UUID. The one id a file carries is a topology's own, because topology names are not
+unique. The identity keys are:
 
 | Resource | Identity key | Foreign references resolved by |
 |---|---|---|
 | device | `name` | template by `template_name`; resolved against this instance's templates |
 | template | `name` | driver by `driver_name` and, for a dynamic template, hypervisor by `hypervisor_name`; resolved against this instance's drivers and hypervisors |
-| topology | `name` | each canvas device node by device `name`; resolved against this instance's inventory over HTTP |
+| topology | `id` (`topology_id` in a CSV), else `name` | each canvas device node by device `name`; resolved against this instance's inventory over HTTP |
 
 For a device or a template the key is the name exactly as the file writes it, spaces at
 its ends and upper and lower case included, so a row never updates another device or
 template than the one whose name it carries, and HERD's own export, imported back
 unchanged, gives each its own values. See [Names with a space at the start or
-end](#names-with-a-space-at-the-start-or-end).
+end](#names-with-a-space-at-the-start-or-end). A topology row updates only the topology it
+came from, or none: see [Which topology a row updates](#which-topology-a-row-updates).
 
 Import order matters: import templates before devices (so a device's
 `template_name` resolves), and import devices before topologies (so a topology's
@@ -90,13 +92,12 @@ credentials in it. The web UI does not show the header: a download from the page
 leave a device or a topology out without saying so there.
 
 Topology import enforces the same creator-or-admin gate as
-`PUT /api/cabling/topologies/{id}`, per row on the update path: a row whose
-name matches a topology created by another user is rejected with a
-`not_authorized` reason unless the caller is an admin. When several
-topologies share a name, the importer matches the caller's own topology
-before any other user's, so importing your own export never overwrites a
-same-named topology someone else created. Creating a new topology by import
-stays open to any authenticated user, matching
+`PUT /api/cabling/topologies/{id}`, per row on the update path: a row that names
+a topology created by another user, by its id or by a name only other users'
+topologies have, is rejected with a `not_authorized` reason unless the caller is
+an admin. So when a user who is not an admin imports the whole export back, their
+own topologies are updated and everyone else's rows are rejected. Creating a new
+topology by import stays open to any authenticated user, matching
 `POST /api/cabling/topologies`.
 
 ## Dry run and the per-row report
@@ -135,7 +136,9 @@ Every import returns a `BulkImportReport`:
   Import is per-row transactional: a rejected row is rolled back and
   leaves no partial write. In a JSON import, an item that is not an object is
   rejected with `row is not an object`, and one whose `name` is not a string with
-  `name: must be a string`. A topology item's `canvas` is held to the shape every
+  `name: must be a string`. A topology row whose `id` is present and not a UUID is
+  rejected with `id: must be a topology id as an export writes it; without one, the row is
+  matched by its name`. A topology item's `canvas` is held to the shape every
   canvas cabling stores must have (TOPO-SHAPE-1 to TOPO-SHAPE-3 in
   `docs/specs/topology.md`): an object whose `nodes` and `edges` are lists of objects;
   on a node, `id`, `data.label`, `data.topologyType`, the device's `id`, `name`,
@@ -161,8 +164,9 @@ versus driver connection type rule, unique names; for topologies: name
 resolution, validation, the ownership gate, the reservation edit lock, and the
 version write), inside a database transaction that is rolled back when the
 import ends. A later
-row sees an earlier row's write, so a name repeated in one file reports `create`
-and then `update`, exactly as the committing import does. On the same starting
+row sees an earlier row's write, so a device or template name repeated in one file
+reports `create` and then `update`, exactly as the committing import does. (Two
+topologies of one name in one file are told apart by their ids, or rejected.) On the same starting
 data, the dry-run report equals the committing report row for row. Run a dry run
 first to preview a migration; a committing import can still differ only when the
 data changes between the two runs.
@@ -330,22 +334,58 @@ the hypervisor on the target instance first.
 
 ### Topologies
 
-JSON is the lossless round-trip format. Each item is a topology `name` plus its
-`canvas` (the React Flow nodes and edges). On export, each node's
+JSON is the lossless round-trip format. Each item is a topology's `id` and `name` plus
+its `canvas` (the React Flow nodes and edges). On export, each node's
 `data.device.id` is replaced by the device `name` under `data.device.name`; on
 import, that name resolves back to a local device id. A topology whose stored canvas
 does not have the shape above is left out of the export, JSON or CSV, and the
 response header `X-Export-Skipped` says how many were left out (`0` when none was).
 
-Topology import is update-by-name, matching devices and templates: a row whose
-`name` already exists updates that topology in place (rewriting its canvas and
-appending a new version), while a new `name` creates a new topology. Re-importing
-an exported file therefore updates the originals rather than creating duplicates,
-and each row's report `action` reads `update` or `create` accordingly. A re-import
-that changes nothing on the canvas is a no-op update (no new version is appended);
-names and other fields the editor fills in from inventory do not count as a change. If
-historical create-only imports left duplicate names behind, the update targets
-the earliest-created topology of that name.
+#### Which topology a row updates
+
+Two topologies may have the same name, with one owner or with two, so the export writes
+each topology's id and the import goes by it. A row updates only the topology it came
+from, or none:
+
+| The row | Stored here | Result |
+|---|---|---|
+| has an id | the topology with that id, which you may update, under the row's name | updates it |
+| has an id | that topology, under another name | rejected: correct the name, or remove the id |
+| has an id | that topology, created by another user (you are not an admin) | rejected, `not_authorized` |
+| has an id | no topology with that id, and none with the name | creates it |
+| has an id | no topology with that id, but one you may update with the name | rejected: remove the id to update that one, or give the new one another name |
+| has no id | one topology you may update with exactly the name | updates it |
+| has no id | more than one you may update with the name; for a CSV, more than one at all | rejected: add the id |
+| has no id | only other users' with the name | rejected, `not_authorized` |
+| has no id | none with the name | creates it |
+| would create a topology | none with the name, but one with the name less the spaces at its ends | rejected: correct the name |
+
+And within one file, two rows with one id are both rejected, and so is a row with no id
+whose name another row has. Every rejection shows in the dry run, with its reason, and
+writes nothing. The name is taken exactly as the file writes it, spaces and upper and
+lower case included, and a created topology keeps it so. An import never renames a
+topology: rename it on its page.
+
+What this means for the usual files:
+
+- **HERD's own export, imported back here unchanged**, by anyone, changes no canvas,
+  creates no topology, and adds no version, whatever the topologies are called. Each row
+  reports `update` or, for a topology you may not update, `reject`. (A device that was
+  renamed since the canvas was last saved rejects the row, and when its old name now
+  belongs to another device, the topology is joined to that one, with a new version.)
+- **A file from another HERD** carries ids this one does not have. Each of its topologies
+  is created, those that share a name too, and importing the file a second time rejects
+  every row instead of overwriting or duplicating. To update the topologies here from it,
+  remove the ids (the `topology_id` column, or every item's `id`): the rows are then
+  matched by name.
+- **A file with no ids**, written by hand or exported before HERD wrote them, is matched
+  by name. A CSV of an older HERD has the edges of two topologies of one name under one
+  name; that row is rejected. Export again to get the ids.
+- **To make a copy**, give the item a new name and remove its id.
+
+A re-import that changes nothing on the canvas is a no-op update (no new version is
+appended); names and other fields the editor fills in from inventory do not count as a
+change. A changed row rewrites the canvas and appends a new version.
 
 Update safety mirrors the interactive `PUT /topologies/{id}` reservation-scoped
 lock: a topology whose canvas would change while a `PENDING`, `PENDING_PROVISION`, or
@@ -358,7 +398,7 @@ import, exactly as the interactive edit path behaves. When the reservations serv
 does not answer, the check is skipped and the update goes ahead.
 
 Unlike the interactive `PUT`, an import names no revision (issue #1813, TOPO-EDIT-7):
-a row replaces the stored canvas by name, from a file, not from a canvas it read. An
+a row replaces the stored canvas from a file, not from a canvas it read. An
 update the import writes moves the topology's `revision`, so an editor open on that
 topology is refused when it next saves the canvas it read before the import.
 
@@ -368,6 +408,7 @@ topology is refused when it next saves the canvas it read before the import.
   "version": 1,
   "items": [
     {
+      "id": "0d3f6a0e-6a0c-4b53-9a3e-3c1f5f1f8f43",
       "name": "Spine-Leaf Lab",
       "canvas": {
         "nodes": [
@@ -384,8 +425,12 @@ topology is refused when it next saves the canvas it read before the import.
 ```
 
 CSV is a flat edge list with the column order `topology_name, source_device,
-source_port, target_device, target_port, layer`. Each row is one canvas edge,
-with the endpoint devices named. The port cells carry the ports chosen for that
+source_port, target_device, target_port, layer, topology_id`. Each line is one canvas
+edge, with the endpoint devices named; the lines with one `topology_id` and one
+`topology_name` are one topology, and one row of the report. A line you add to an exported
+file needs its topology's id too: without it, it is read as another topology of that name
+and rejected. A topology, device, or port name is read exactly as its cell writes it, so
+do not put a space after the commas. The port cells carry the ports chosen for that
 edge in the editor (`data.source_port_name` and `data.target_port_name`, the keys
 the fork save honors); a canvas saved before those keys existed falls back to the
 legacy `data.sourcePort` and `data.targetPort`, and an edge with no chosen port
@@ -393,8 +438,11 @@ exports empty cells. Import writes a non-empty port cell back to
 `source_port_name` or `target_port_name` and leaves an empty cell's side
 unconstrained, so exporting and re-importing a topology keeps its port
 assignments (issue #1006). CSV is a convenience view of the wiring graph:
-it does not carry isolated nodes (a device node with no edges), so use JSON when
-a topology has unconnected devices.
+it does not carry isolated nodes (a device node with no edges) or where each device
+stands on the canvas, so use JSON when a topology has unconnected devices. A CSV whose
+lines are the topology's own edges, in any order, changes nothing, so those are kept; a
+CSV that changes any line of a topology replaces its whole canvas with what the file
+holds, and they are lost from it (the version before the import still has them).
 
 CSV also does not carry network element nodes or their attachment edges (see
 [TOPOLOGY_EDITOR.md](TOPOLOGY_EDITOR.md#network-elements)): the CSV row shape

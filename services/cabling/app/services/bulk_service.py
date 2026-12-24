@@ -4,26 +4,28 @@ A topology export is its canvas (nodes plus edges). Because device references
 inside a canvas are raw UUIDs that will not match across instances, export
 rewrites each `node.data.device.id` to the device's name (which the canvas
 already carries as `node.data.device.name`). Import resolves those names back to
-the target instance's device ids over HTTP to the inventory service, creates or
-updates the topology by name (a re-imported export updates the original rather
-than duplicating it), then runs the existing build_adjacency_graph / validate
-path so an imported topology with an unreachable edge is rejected exactly as an
-interactively drawn one is.
+the target instance's device ids over HTTP to the inventory service, runs the
+existing build_adjacency_graph / validate path so an imported topology with an
+unreachable edge is rejected exactly as an interactively drawn one is, then creates
+or updates the topology the row names.
 
-An update matched by name is guarded like PUT /topologies/{id}: only the
-topology's creator or an admin may update it, so a name match on another
-user's topology is rejected per-row (issue #464), and a topology held by
-another user's active reservation is not rewired, its row is rejected instead
-(admins bypass, matching the PUT). When several topologies share a name, the
-actor's own is matched before any other user's, so importing your own export
-never targets a same-named topology someone else created.
+Which topology that is (issue #2382): a row updates only the topology it came from,
+or none. The export carries each topology's id, and a row with an id names that
+topology and no other; a row without one names a topology by its name, exactly as the
+file writes it. `_row_target` holds the whole rule, `_file_refusals` the part that
+only the file decides. A row that says what the export says of the stored topology
+writes nothing (`_row_changes_canvas`).
+
+An update is guarded like PUT /topologies/{id}: only the topology's creator or an
+admin may update it, so a row naming another user's topology is rejected (issue
+#464), and a topology held by another user's active reservation is not rewired, its
+row is rejected instead (admins bypass, matching the PUT).
 
 Per-row error handling means one bad topology is rejected with a reason without
 aborting the batch. A dry_run import is a full rehearsal (issue #1064): every
 row runs through the same checks and writes as a committing import, on a
 `herd_common.rehearsal.rehearsal_session` whose outer transaction is always
-rolled back, so a later row sees an earlier row's write (a name repeated in one
-file reports `create` then `update`, as the commit does) and nothing is kept.
+rolled back, so a later row sees an earlier row's write and nothing is kept.
 
 Visibility (issue #908): the internal resolve-by-name call to inventory stays
 unfiltered (it still answers "does this name exist anywhere", the contract
@@ -55,6 +57,7 @@ import io
 import json
 import logging
 import uuid
+from collections import Counter
 from typing import Any
 
 from fastapi import HTTPException
@@ -114,10 +117,42 @@ IMPORT_JSON_UNREADABLE_DETAIL = (
 ROW_NOT_AN_OBJECT_REASON = "row is not an object"
 NAME_NOT_A_STRING_REASON = "name: must be a string"
 # A topology name the topology routes would refuse (`NAME_MAX_LENGTH`, and no NUL
-# character, which no database column takes), judged on the name as it is stored,
-# its surrounding whitespace stripped. A CSV record's name is judged the same way.
+# character, which no database column takes), judged on the name as the file writes it,
+# which is how it is stored. A CSV record's name is judged the same way.
 NAME_TOO_LONG_REASON = f"name: must be at most {NAME_MAX_LENGTH} characters"
 NAME_HOLDS_NUL_REASON = "name: must not hold a NUL character"
+
+# Which topology a row names (issue #2382), when that is none the import may write. Any
+# signed-in user may read every topology's name and id (`GET /topologies`), so a reason
+# that names one, or says that one exists, tells nobody anything new.
+MISSING_NAME_REASON = "missing required field: name"
+ID_NOT_AN_ID_REASON = (
+    "id: must be a topology id as an export writes it; without one, the row is matched by its name"
+)
+ID_REPEATED_REASON = (
+    "more than one topology in this file has this id; keep the id on the topology it belongs "
+    "to and remove it from the others"
+)
+NAME_REPEATED_REASON = (
+    "another topology in this file is also named {name!r}, and this one has no id to tell them "
+    "apart; add its id, which an export writes, or give it another name"
+)
+NAME_AMBIGUOUS_REASON = (
+    "more than one topology is named {name!r}, and this row has no id to say which one it is; "
+    "add its id, which an export writes"
+)
+NAME_IS_ANOTHERS_REASON = (
+    "the id is that of the topology named {stored!r}, not {name!r}; correct the name to update "
+    "that topology, or remove the id"
+)
+NAME_TAKEN_REASON = (
+    "no topology here has this row's id, but one is named {name!r}; remove the id to update "
+    "that one by its name, or give the new topology another name"
+)
+NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+    "no topology is named {name!r}, but one is named {stored!r}, and the names differ only by a "
+    "space at the start or end; correct the name, or give a new topology another name"
+)
 
 # A row whose handling raised something other than an HTTPException: the reason and
 # the log carry the exception's class name.
@@ -130,15 +165,52 @@ IMPORT_RESOLVE_UNAVAILABLE_DETAIL = (
 )
 
 
+def _topology_id(value: Any) -> uuid.UUID | None:
+    """The topology id a file gives, or None when the value is not one. It comes from
+    outside: it only ever selects a topology, which `_row_target` then holds to the same
+    creator-or-admin rule as every other row."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
+
+
+def _identity(name: Any) -> str | None:
+    """What the report calls a row: its name as the file writes it, none when that is
+    not text or is blank."""
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def _file_refusals(records: list[Any]) -> list[str | None]:
+    """For each record, why the file itself leaves open which topology it names, else
+    None: another record has the same id, or the record has no id and another has the
+    same name. So no two rows of a file ever write one topology. Every record counts,
+    one that is rejected for another reason too."""
+    fields = [rec if isinstance(rec, dict) else {} for rec in records]
+    ids = [_topology_id(rec.get("id")) for rec in fields]
+    names = [rec["name"] if isinstance(rec.get("name"), str) else None for rec in fields]
+    id_count, name_count = Counter(ids), Counter(names)
+    refusals: list[str | None] = []
+    for topology_id, name in zip(ids, names, strict=True):
+        if topology_id is not None:
+            refusals.append(ID_REPEATED_REASON if id_count[topology_id] > 1 else None)
+        elif name and name_count[name] > 1:
+            refusals.append(NAME_REPEATED_REASON.format(name=name))
+        else:
+            refusals.append(None)
+    return refusals
+
+
 def _record_shape_reason(rec: Any) -> str | None:
     """The fixed reject reason for a record the importer cannot read, else None.
 
-    Checked before anything reads the record. The item must be an object and its
-    `name` a string of at most `NAME_MAX_LENGTH` characters once stripped, holding no
-    NUL character; its `canvas` must have the shape `canvas_shape.canvas_problem`
-    checks, the one every canvas write is held to, reported as
-    `canvas.<path>: <message>`. A null or absent `name` or `canvas` passes; a null
-    item does not.
+    Checked before anything reads the record. The item must be an object, its `name`
+    a string of at most `NAME_MAX_LENGTH` characters, holding no NUL character, and its
+    `id` a UUID; its `canvas` must have the shape `canvas_shape.canvas_problem` checks,
+    the one every canvas write is held to, reported as `canvas.<path>: <message>`. A
+    null or absent `name`, `id`, or `canvas` passes; a null item does not.
     """
     if not isinstance(rec, dict):
         return ROW_NOT_AN_OBJECT_REASON
@@ -148,8 +220,10 @@ def _record_shape_reason(rec: Any) -> str | None:
     if name is not None:
         if "\x00" in name:
             return NAME_HOLDS_NUL_REASON
-        if len(name.strip()) > NAME_MAX_LENGTH:
+        if len(name) > NAME_MAX_LENGTH:
             return NAME_TOO_LONG_REASON
+    if rec.get("id") is not None and _topology_id(rec["id"]) is None:
+        return ID_NOT_AN_ID_REASON
     problem = canvas_problem(rec.get("canvas"))
     if problem is not None:
         return problem.text("canvas")
@@ -192,6 +266,7 @@ TOPOLOGY_CSV_COLUMNS = [
     "target_device",
     "target_port",
     "layer",
+    "topology_id",
 ]
 
 
@@ -293,6 +368,7 @@ def topology_to_record(topology: Topology) -> dict[str, Any]:
     # external file, so it strips again rather than trust that invariant
     # silently.
     return {
+        "id": str(topology.id),
         "name": topology.name,
         "canvas": strip_device_nodes(canvas_ids_to_names(topology.canvas_data)),
     }
@@ -347,6 +423,8 @@ def topology_to_csv_rows(topology: Topology) -> list[dict[str, Any]]:
                 "target_device": csv_safe_cell(node_to_name.get(edge.get("target"), "")),
                 "target_port": csv_safe_cell(_edge_port_name(edge_data, "target")),
                 "layer": csv_safe_cell(edge_data.get("layer") or ""),
+                # A UUID, never free text, so it needs no quote.
+                "topology_id": str(topology.id),
             }
         )
     return rows
@@ -405,26 +483,35 @@ def parse_json_topologies(raw: bytes) -> list[dict[str, Any]]:
 def parse_csv_topologies(raw: bytes) -> list[dict[str, Any]]:
     """Group flat CSV edge rows into per-topology canvas records.
 
+    The rows of one topology are those with the same id and the same name; without an
+    id, those with the same name. Two names under one id make two records, which
+    `_file_refusals` then rejects, so no two topologies' edges are ever joined.
+
     Each distinct source/target device name becomes a node; each row becomes an
     edge. Node ids are synthesized deterministically from the device name so an
-    edge can reference its endpoints.
+    edge can reference its endpoints. Topology, device, and port names are read exactly
+    as the cell writes them (issue #2382): HERD keeps the spaces at a name's ends, so
+    a trimmed name can be another device's or another port's.
     """
     # read_csv_rows (issue #1574) reads every line ending, lifts the field limit for
     # the read, and answers 422 for anything the csv module still refuses, before any
     # row is grouped, so a file it cannot read imports nothing.
-    by_topology: dict[str, dict[str, Any]] = {}
+    by_topology: dict[tuple[str | None, str], dict[str, Any]] = {}
     for row in read_csv_rows(_decode_import(raw)):
         # Every cell here may carry a csv_safe_cell neutralization quote
         # added by records_to_csv (issue #910); csv_unsafe_cell strips it
-        # back off before the value is stripped/used, so an exported name
-        # like "=1+1" round-trips through import to the exact original
-        # rather than staying quoted forever.
-        topo_name = (csv_unsafe_cell(row.get("topology_name")) or "").strip()
-        if not topo_name:
+        # back off before the value is used, so an exported name like "=1+1"
+        # round-trips through import to the exact original rather than staying
+        # quoted forever.
+        topo_name = csv_unsafe_cell(row.get("topology_name")) or ""
+        written_id = (row.get("topology_id") or "").strip()
+        # One spelling per id; a cell that is no id is kept for its reject reason.
+        topo_id = str(_topology_id(written_id) or written_id) or None
+        if not topo_name and topo_id is None:
             continue
-        bucket = by_topology.setdefault(topo_name, {"nodes": {}, "edges": []})
-        src = (csv_unsafe_cell(row.get("source_device")) or "").strip()
-        tgt = (csv_unsafe_cell(row.get("target_device")) or "").strip()
+        bucket = by_topology.setdefault((topo_id, topo_name), {"nodes": {}, "edges": []})
+        src = csv_unsafe_cell(row.get("source_device")) or ""
+        tgt = csv_unsafe_cell(row.get("target_device")) or ""
         for dev in (src, tgt):
             if dev and dev not in bucket["nodes"]:
                 node_id = f"node-{dev}"
@@ -443,7 +530,7 @@ def parse_csv_topologies(raw: bytes) -> list[dict[str, Any]]:
                 ("source_port", "source_port_name"),
                 ("target_port", "target_port_name"),
             ):
-                port = (csv_unsafe_cell(row.get(column)) or "").strip()
+                port = csv_unsafe_cell(row.get(column))
                 if port:
                     edge_data[key] = port
             bucket["edges"].append(
@@ -455,9 +542,10 @@ def parse_csv_topologies(raw: bytes) -> list[dict[str, Any]]:
                 }
             )
     records: list[dict[str, Any]] = []
-    for topo_name, bucket in by_topology.items():
+    for (topo_id, topo_name), bucket in by_topology.items():
         records.append(
             {
+                "id": topo_id,
                 "name": topo_name,
                 "canvas": {"nodes": list(bucket["nodes"].values()), "edges": bucket["edges"]},
             }
@@ -524,22 +612,95 @@ def rewrite_canvas_names_to_ids(
     return out, unresolved
 
 
+def _stored_as_imported(canvas: dict[str, Any], name_to_id: dict[str, str]) -> dict[str, Any]:
+    """The stored `canvas` as an import of its own export reads it, but for the ids of
+    its named devices, which stay the stored ones.
+
+    An export carries a device by name only, so an import gives a named node that has no
+    id the id of its name, and leaves one that has an id and no name with neither. A
+    named node keeps its stored id here: when the name now belongs to another device,
+    the import points the topology at that one, which is a change.
+    """
+    out = copy.deepcopy(canvas)
+    for node in out.get("nodes") or []:
+        device = _node_device(node)
+        name = device.get("name")
+        if not name:
+            device.pop("id", None)
+        elif not device.get("id") and name in name_to_id:
+            device["id"] = name_to_id[name]
+    return strip_device_nodes(out)
+
+
+def _csv_wiring(canvas: dict[str, Any]) -> tuple[Counter, set[Any]]:
+    """What a CSV carries of `canvas`: each edge between two named devices, as often as
+    it is drawn, and the named devices at the end of any other edge. Devices are told
+    apart by id. Positions, the order of the edges, a device with no edge, and a network
+    element are not in a CSV, so they are not here."""
+    devices: dict[Any, Any] = {}
+    for node in canvas.get("nodes") or []:
+        device = _node_device(node)
+        if node.get("id") and device.get("name"):
+            devices[node["id"]] = device.get("id")
+    lines: Counter = Counter()
+    ends: set[Any] = set()
+    for edge in canvas.get("edges") or []:
+        data = edge.get("data") or {}
+        pair = [devices[edge.get(e)] for e in ("source", "target") if edge.get(e) in devices]
+        ends.update(pair)
+        if len(pair) == 2:
+            ports = (_edge_port_name(data, "source"), _edge_port_name(data, "target"))
+            lines[(*pair, *ports, (data.get("layer") or "").strip())] += 1
+    return lines, ends
+
+
+def _row_changes_canvas(
+    rewritten: dict[str, Any], stored: dict[str, Any] | None, name_to_id: dict[str, str], fmt: str
+) -> bool:
+    """Whether an update row says anything else than the topology's own export would.
+
+    Judged on the save projection, as the topology PUT judges it (issue #1658), and on
+    no more than the file can carry (issue #2382): a JSON row against the stored canvas
+    as an import of its export reads it, a CSV row, which holds only edges, against the
+    stored edges. An unchanged row writes nothing, so a CSV that changes no edge costs a
+    topology none of its positions, unconnected devices, or network elements. A stored
+    canvas without the shape was never exported, so any row changes it.
+    """
+    stored = stored or {"nodes": [], "edges": []}
+    if not canvas_save_changed(rewritten, stored):
+        return False
+    if canvas_problem(stored) is not None:
+        return True
+    as_imported = _stored_as_imported(stored, name_to_id)
+    if fmt == "json":
+        return canvas_save_changed(rewritten, as_imported)
+    lines, ends = _csv_wiring(rewritten)
+    # Every node of a CSV row's canvas is the end of one of its lines, also of a line
+    # that names one device only and so makes no edge.
+    ends |= {_node_device(node).get("id") for node in rewritten["nodes"]}
+    return (lines, ends) != _csv_wiring(as_imported)
+
+
 # Import ----------------------------------------------------------------------
 
 
 def _read_import(raw: bytes, fmt: str) -> tuple[list[Any], list[str | None], set[str]]:
     """The import's CPU work, run on a bulk worker thread (issue #1417): the file
-    parsed into records, each record's shape reason (`_record_shape_reason`, None
-    for a record that has the shape), and every device name the records carry. The
-    row loop rejects a record by the reason computed here and judges its shape
-    nowhere else; a record with a reason adds no name."""
+    parsed into records, each record's reject reason (its shape's,
+    `_record_shape_reason`, else the file's, `_file_refusals`; None for a record that
+    has neither), and every device name the records carry. The row loop rejects a record
+    by the reason computed here and judges both nowhere else; a record with a reason
+    adds no name."""
     if fmt == "json":
         records = parse_json_topologies(raw)
     elif fmt == "csv":
         records = parse_csv_topologies(raw)
     else:
         raise HTTPException(status_code=422, detail="format must be 'csv' or 'json'")
-    reasons = [_record_shape_reason(rec) for rec in records]
+    reasons = [
+        _record_shape_reason(rec) or refusal
+        for rec, refusal in zip(records, _file_refusals(records), strict=True)
+    ]
     all_names: set[str] = set()
     for rec, reason in zip(records, reasons, strict=True):
         if reason is None:
@@ -591,7 +752,7 @@ async def import_topologies(
         raise HTTPException(status_code=503, detail=IMPORT_RESOLVE_UNAVAILABLE_DETAIL) from None
 
     is_admin = actor_role in ("admin", "superadmin")
-    rows_args = (records, reasons, name_to_id, visible_ids, actor_id, actor_name, is_admin)
+    rows_args = (records, reasons, name_to_id, visible_ids, actor_id, actor_name, is_admin, fmt)
     if dry_run:
         # Issue #1064: the dry run is a rehearsal of the commit, not a
         # separate code path, so its report equals the committing report row
@@ -604,6 +765,73 @@ async def import_topologies(
     return report
 
 
+async def _row_target(
+    db: AsyncSession,
+    topology_id: uuid.UUID | None,
+    name: str,
+    fmt: str,
+    actor_id: uuid.UUID,
+    is_admin: bool,
+    created: set[uuid.UUID],
+) -> tuple[Topology | None, str | None]:
+    """The topology the row updates, or why it is rejected; neither when the row creates
+    one (issue #2382, TOPO-BULK-14, TOPO-BULK-15, TOPO-BULK-25).
+
+    By its id: the topology that has it, when the actor may update it and the row gives
+    it its own name. An id no topology has (a file from another HERD, or a topology
+    deleted since) says the row came from none of these, so the row never updates one
+    that has its name; it creates one, unless the name is taken. `created` holds what
+    earlier rows of this file created, which takes no name from a row whose id tells it
+    apart.
+
+    By its name when the row has no id: the one topology of exactly that name that the
+    actor may update. A CSV row with no id is held to one topology of the name at all,
+    since the lines of two that share it have become one row.
+
+    An id that is not the actor's to update is rejected, never treated as unknown: the
+    export holds every user's topologies, and an unchanged one must create nothing. That
+    tells them no more than `GET /topologies/{id}` does.
+    """
+
+    def may_update(topology: Topology) -> bool:
+        return is_admin or str(topology.created_by) == str(actor_id)
+
+    if topology_id is not None:
+        found = (
+            await db.execute(select(Topology).where(Topology.id == topology_id))
+        ).scalar_one_or_none()
+        if found is not None:
+            if not may_update(found):
+                return None, _NOT_OWNED_TOPOLOGY_REASON
+            if found.name != name:
+                return None, NAME_IS_ANOTHERS_REASON.format(stored=found.name, name=name)
+            return found, None
+
+    trimmed = name.strip()
+    named = list(
+        (await db.execute(select(Topology).where(Topology.name.in_({name, trimmed}))))
+        .scalars()
+        .all()
+    )
+    if topology_id is not None:
+        named = [t for t in named if t.id not in created]
+    exact = [t for t in named if t.name == name]
+    updatable = [t for t in exact if may_update(t)]
+    if updatable:
+        if topology_id is not None:
+            return None, NAME_TAKEN_REASON.format(name=name)
+        if len(updatable) > 1 or (fmt == "csv" and len(exact) > 1):
+            return None, NAME_AMBIGUOUS_REASON.format(name=name)
+        return updatable[0], None
+    if exact:
+        return None, _NOT_OWNED_TOPOLOGY_REASON
+    if not trimmed:
+        return None, MISSING_NAME_REASON
+    if named:
+        return None, NAME_DIFFERS_BY_OUTER_SPACE_REASON.format(name=name, stored=trimmed)
+    return None, None
+
+
 async def _import_topology_rows(
     db: AsyncSession,
     records: list[dict[str, Any]],
@@ -613,36 +841,30 @@ async def _import_topology_rows(
     actor_id: uuid.UUID,
     actor_name: str,
     is_admin: bool,
+    fmt: str,
 ) -> BulkImportReport:
     """Run every topology row through the real create and update path on `db`
     (the request session, or a rehearsal session for a dry run). `reasons` holds
-    each record's shape reason, computed with the parse (`_read_import`)."""
+    what each record is rejected for, computed with the parse (`_read_import`)."""
     # Local import of the validator to avoid a circular import at module load
     # (routes/topologies imports nothing from here, but keep the dependency one-way).
     from app.services.topology_validation import run_full_topology_validation
 
     report = _empty_report(False)
+    # The topologies earlier rows created (`_row_target`).
+    created: set[uuid.UUID] = set()
 
-    for index, (rec, shape_reason) in enumerate(zip(records, reasons, strict=True)):
-        if shape_reason is not None:
-            name = rec.get("name") if isinstance(rec, dict) else None
+    for index, (rec, file_reason) in enumerate(zip(records, reasons, strict=True)):
+        name = (rec.get("name") if isinstance(rec, dict) else None) or ""
+        identity = _identity(name)
+        if file_reason is None and not name:
+            file_reason = MISSING_NAME_REASON
+        if file_reason is not None:
             report.rows.append(
-                RowResult(
-                    row=index,
-                    action="reject",
-                    identity=(name.strip() or None) if isinstance(name, str) else None,
-                    reason=shape_reason,
-                )
+                RowResult(row=index, action="reject", identity=identity, reason=file_reason)
             )
             continue
-        name = (rec.get("name") or "").strip()
         try:
-            if not name:
-                report.rows.append(
-                    RowResult(row=index, action="reject", reason="missing required field: name")
-                )
-                continue
-
             canvas = rec.get("canvas") or {"nodes": [], "edges": []}
             rewritten, unresolved = rewrite_canvas_names_to_ids(canvas, name_to_id)
             if visible_ids is not None:
@@ -662,7 +884,7 @@ async def _import_topology_rows(
                     RowResult(
                         row=index,
                         action="reject",
-                        identity=name,
+                        identity=identity,
                         reason="unresolved device names: " + ", ".join(sorted(set(unresolved))),
                     )
                 )
@@ -689,35 +911,23 @@ async def _import_topology_rows(
                     RowResult(
                         row=index,
                         action="reject",
-                        identity=name,
+                        identity=identity,
                         reason=f"topology validation failed: {', '.join(refused)}",
                     )
                 )
                 continue
 
-            # Match by name to update in place, mirroring the inventory device
-            # and template importers so a re-imported export updates the original
-            # rather than creating a silent duplicate (issue #336). Topology names
-            # carry no unique constraint, so multiple rows may match; the actor's
-            # own topology is preferred (issue #464: importing your own export
-            # must never target a same-named topology someone else created),
-            # falling back to the earliest-created row as the deterministic
-            # canonical target.
-            matches = list(
-                (
-                    await db.execute(
-                        select(Topology)
-                        .where(Topology.name == name)
-                        .order_by(Topology.created_at.asc(), Topology.id.asc())
-                    )
+            # Which topology the row updates, if any (issue #2382). It runs before the
+            # changed-canvas check because the interactive PUT refuses a non-owner
+            # regardless of body.
+            existing, refusal = await _row_target(
+                db, _topology_id(rec.get("id")), name, fmt, actor_id, is_admin, created
+            )
+            if refusal is not None:
+                report.rows.append(
+                    RowResult(row=index, action="reject", identity=identity, reason=refusal)
                 )
-                .scalars()
-                .all()
-            )
-            existing = next(
-                (t for t in matches if str(t.created_by) == str(actor_id)),
-                matches[0] if matches else None,
-            )
+                continue
 
             if existing is None:
                 topology = Topology(
@@ -739,41 +949,19 @@ async def _import_topology_rows(
                 )
                 db.add(snapshot)
                 await db.commit()
-                report.rows.append(RowResult(row=index, action="create", identity=name))
+                created.add(topology.id)
+                report.rows.append(RowResult(row=index, action="create", identity=identity))
                 continue
 
-            # Creator-or-admin gate, mirroring PUT /topologies/{id} (issue
-            # #464): a non-admin may only update a topology they created. A
-            # non-owned name match is rejected per-row with a pinned reason,
-            # never silently skipped and never a whole-request 403, keeping
-            # the batch semantics of the other reject paths. It runs before
-            # the changed-canvas check because the interactive PUT refuses a
-            # non-owner regardless of body. The create branch above stays
-            # open to any authenticated user, matching POST /topologies.
-            if not is_admin and str(existing.created_by) != str(actor_id):
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name,
-                        reason=_NOT_OWNED_TOPOLOGY_REASON,
-                    )
-                )
-                continue
-
-            # Update path. Only a canvas that actually differs rewires the
-            # topology, so a byte-identical re-import is a no-op update (no new
-            # version row, no lock check needed), and the reservation-lock guard
-            # only runs when the wiring would change. "Differs" is judged on the
-            # save projection, as the topology PUT judges it (issue #1658), but
-            # unlike the PUT an import that differs only in the fields the editor
-            # derives on load (a device's name and status, a line's path status,
-            # view state) writes nothing: a file's display fields are as old as
-            # its export, and storing them would put back older names and
+            # Update path. Only a row that differs from the topology's own export
+            # rewires the topology, so an unchanged re-import is a no-op update (no new
+            # version row, no lock check needed), and the reservation-lock guard only
+            # runs when the wiring would change. Unlike the PUT, an import that differs
+            # only in the fields the editor derives on load (a device's name and status,
+            # a line's path status, view state) writes nothing: a file's display fields
+            # are as old as its export, and storing them would put back older names and
             # statuses with no version to restore from and no lock check.
-            canvas_changed = canvas_save_changed(
-                rewritten, existing.canvas_data or {"nodes": [], "edges": []}
-            )
+            canvas_changed = _row_changes_canvas(rewritten, existing.canvas_data, name_to_id, fmt)
             if canvas_changed and not is_admin:
                 # Reservation-scoped lock, mirroring PUT /topologies/{id}: a
                 # topology held by another user's active reservation must not be
@@ -785,7 +973,7 @@ async def _import_topology_rows(
                         RowResult(
                             row=index,
                             action="reject",
-                            identity=name,
+                            identity=identity,
                             reason=_LOCKED_TOPOLOGY_REASON,
                         )
                     )
@@ -806,7 +994,7 @@ async def _import_topology_rows(
                 # constraint; commit_with_new_version serializes concurrent
                 # writers rather than risking a raw IntegrityError 500.
                 await commit_with_new_version(db, existing, snapshot)
-            report.rows.append(RowResult(row=index, action="update", identity=name))
+            report.rows.append(RowResult(row=index, action="update", identity=identity))
         except HTTPException as exc:
             await db.rollback()
             # S9 review fix, round 2: a 503 (l3_config_unavailable: inventory
@@ -826,7 +1014,7 @@ async def _import_topology_rows(
             if exc.status_code == 503:
                 raise
             report.rows.append(
-                RowResult(row=index, action="reject", identity=name or None, reason=str(exc.detail))
+                RowResult(row=index, action="reject", identity=identity, reason=str(exc.detail))
             )
         except Exception as exc:
             await db.rollback()
@@ -835,7 +1023,7 @@ async def _import_topology_rows(
                 RowResult(
                     row=index,
                     action="reject",
-                    identity=name or None,
+                    identity=identity,
                     reason=ROW_FAILED_REASON_PREFIX + type(exc).__name__,
                 )
             )
