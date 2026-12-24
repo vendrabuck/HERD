@@ -5,7 +5,7 @@ import httpx
 from fastapi import HTTPException
 from herd_common.auth import ADMIN_ROLES
 from herd_common.reservation_names import name_blocking_reservations
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 from app.services.visible_devices import fetch_visible_device_ids
@@ -26,9 +26,10 @@ async def find_blocking_reservations(topology_id: uuid.UUID) -> list[dict]:
     devices the caller cannot see).
 
     A reservation is blocking when its status is ACTIVE, PENDING_PROVISION, or
-    PENDING. Returns an empty list if the reservations service is unreachable
-    or answers a body this cannot read (fail-open: we would rather let an edit
-    proceed than block on a downed service).
+    PENDING. Returns an empty list if the reservations service is unreachable,
+    answers a status of 400 or above, or answers a body that is not a list of
+    objects (fail-open: we would rather let an edit proceed than block on a downed
+    service). A row with no usable status or topology id blocks nothing.
     """
     url = f"{settings.reservations_service_url.rstrip('/')}/internal/by-topology/{topology_id}"
     headers = {"X-Internal-Token": settings.internal_api_token}
@@ -41,15 +42,24 @@ async def find_blocking_reservations(topology_id: uuid.UUID) -> list[dict]:
                     extra={"status": resp.status_code, "topology_id": str(topology_id)},
                 )
                 return []
+            items = read_json_body(resp, expect=list)
+            if not all(isinstance(item, dict) for item in items):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
             blocking = [
                 item
-                for item in resp.json()
+                for item in items
                 if str(item.get("topology_id") or "") == str(topology_id)
                 and str(item.get("status") or "").upper() in _BLOCKING_STATUSES
             ]
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "reservation_guard_bad_body",
+            extra={"topology_id": str(topology_id), "reason": exc.reason},
+        )
+        return []
     except Exception as exc:
         # The detail and the log carry the class name; a failure that is not the
-        # call's own (the body's parsing here) also logs its traceback.
+        # call's own also logs its traceback.
         logger.warning(
             "reservation_guard_unreachable",
             extra={"topology_id": str(topology_id), "error": type(exc).__name__},
