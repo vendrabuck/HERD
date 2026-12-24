@@ -3143,7 +3143,7 @@ async def test_device_resolver_sends_every_batch_and_merges_the_answers():
 
     def answer(i: int, batch: list[str]) -> MagicMock:
         response = MagicMock()
-        response.json = MagicMock(return_value={"resolved": {batch[0]: str(i)}})
+        response.json = MagicMock(return_value={"resolved": {batch[0]: str(uuid.UUID(int=i))}})
         response.raise_for_status = MagicMock()
         return response
 
@@ -3153,7 +3153,7 @@ async def test_device_resolver_sends_every_batch_and_merges_the_answers():
         result = await device_resolver.resolve_device_names(names)
     batches = device_resolver.name_batches(names)
     assert client.post.await_count == len(batches)
-    assert result == {batch[0]: str(i) for i, batch in enumerate(batches)}
+    assert result == {batch[0]: str(uuid.UUID(int=i)) for i, batch in enumerate(batches)}
 
 
 def _names_measuring(total: int) -> list[str]:

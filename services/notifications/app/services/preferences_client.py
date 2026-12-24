@@ -4,6 +4,7 @@ import uuid
 import httpx
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.ttl_cache import TTLCache, Uncached
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 from app.schemas.preferences import NotificationPreferences
@@ -14,6 +15,22 @@ logger = logging.getLogger(__name__)
 # rather than USER_PROFILE_TIMEOUT_SECONDS (issue #1346: only the calls that took 10
 # seconds read the setting).
 PREFERENCES_FETCH_TIMEOUT_SECONDS = 5.0
+
+
+def read_stored_preferences(resp: httpx.Response) -> NotificationPreferences:
+    """The notification preferences in user-profile's 200 answer, for the proxy routes
+    and for the consumer.
+
+    user-profile always answers an object whose `extras` is an object. Any other body
+    raises `UpstreamBodyUnusable` and is never read as "nothing stored", which would
+    show, and on a write store, the defaults over a user's own choices. What `extras`
+    holds under `notifications` is the user's stored value: absent or malformed, it
+    reads as the defaults (`with_defaults`).
+    """
+    extras = read_json_body(resp, expect=dict).get("extras")
+    if not isinstance(extras, dict):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return NotificationPreferences.with_defaults(extras.get("notifications"))
 
 
 class PreferencesClient:
@@ -46,10 +63,11 @@ class PreferencesClient:
     ) -> NotificationPreferences | Uncached[NotificationPreferences]:
         """Fetch one user's preferences.
 
-        A transport error or non-200 returns the defaults wrapped in
-        `Uncached` (issue #1075): the event that hit the failure is delivered
-        under the defaults, and the next event asks user-profile again rather
-        than ignoring an opt-out for the whole TTL.
+        A transport error, a non-200, or a 200 whose body cannot be used
+        returns the defaults wrapped in `Uncached` (issues #1075, #2256): the
+        event that hit the failure is delivered under the defaults, and the next
+        event asks user-profile again rather than ignoring an opt-out for the
+        whole TTL.
         """
         try:
             resp = await call_service(
@@ -79,9 +97,18 @@ class PreferencesClient:
             )
             return Uncached(NotificationPreferences.with_defaults(None))
 
-        payload = resp.json()
-        stored = (payload.get("extras") or {}).get("notifications")
-        return NotificationPreferences.with_defaults(stored)
+        try:
+            return read_stored_preferences(resp)
+        except UpstreamBodyUnusable as exc:
+            logger.warning(
+                "Unusable body from user-profile /preferences/internal; falling back to defaults",
+                extra={
+                    "action": "prefs_fetch_malformed",
+                    "user_id": str(user_id),
+                    "reason": exc.reason,
+                },
+            )
+            return Uncached(NotificationPreferences.with_defaults(None))
 
     def invalidate(self, user_id: uuid.UUID) -> None:
         self._cache.invalidate(user_id)

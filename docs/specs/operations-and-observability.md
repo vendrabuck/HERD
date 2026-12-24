@@ -2199,9 +2199,13 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
   Pinned by: `services/secrets/tests/test_api.py` (`test_admin_create_returns_metadata_only`, `test_plaintext_never_hits_the_logs`)
 - **OPS-SECRET-5.** `GET /secrets` lists every secret, by name, for an admin; for anyone
   else only the secrets the ACL service reports a `view` or `manage` grant on, and none
-  when the ACL service fails or answers anything but a readable 200. \
+  from an answer that fails or is anything but a usable 200: a JSON list of objects each
+  with a UUID `resource_id` in the canonical spelling. A body that is not JSON, is nested
+  too deep, is of another type, or holds one entry without such an id (a number, null)
+  names no secret at all, and is logged `acl_resources_unusable` with the reader's fixed
+  reason (issue #2256). \
   Enforced in: `services/secrets/app/routers/secrets.py` (`list_secrets`, `_granted_secret_ids`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_list_sees_all`, `test_non_admin_list_is_acl_filtered`); `services/secrets/tests/test_managed_secrets.py` (`test_the_list_and_the_metadata_read_show_a_managed_secret_as_managed`); `services/secrets/tests/test_routers_direct.py` (`test_granted_secret_ids_transport_error_returns_empty_set`, `test_granted_secret_ids_non_200_returns_empty_set`, `test_granted_secret_ids_malformed_body_returns_empty_set`)
+  Pinned by: `services/secrets/tests/test_api.py` (`test_admin_list_sees_all`, `test_non_admin_list_is_acl_filtered`); `services/secrets/tests/test_managed_secrets.py` (`test_the_list_and_the_metadata_read_show_a_managed_secret_as_managed`); `services/secrets/tests/test_routers_direct.py` (`test_granted_secret_ids_transport_error_returns_empty_set`, `test_granted_secret_ids_non_200_returns_empty_set`, `test_granted_secret_ids_malformed_body_returns_empty_set`); `services/secrets/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_grant_list_that_cannot_be_used_names_no_secret`, `test_a_non_admins_list_shows_nothing_from_such_a_body`, `test_a_non_admins_list_shows_the_secret_a_usable_body_names`)
 - **OPS-SECRET-6.** `GET /secrets/{secret_id}` answers metadata to an admin or a holder of
   `view` or `manage`; anyone else gets the same 404 `Secret not found` as an unknown id. \
   Enforced in: `services/secrets/app/routers/secrets.py` (`get_secret`) \
@@ -2262,13 +2266,17 @@ hypervisor page's secret selector (`inventory.md`); key rotation in
 - **OPS-SECRET-14.** An unreachable inventory (a timeout of 5 seconds a phase, the wait
   for a pooled connection included), a non-200 answer whatever its body (a JSON list of
   objects, the empty list included, is not read unless the status is 200), or a 200
-  whose body is not a JSON list of objects refuses the delete with 503 and deletes
-  nothing; the unreadable 200 uses the non-200 wording. With `INTERNAL_API_TOKEN` unset
+  whose body cannot be used refuses the delete, the admin's and the internal one, with 503
+  and deletes nothing; the unusable 200 uses the non-200 wording. A body is usable only
+  when it is a JSON list of objects each with a UUID `id` in the canonical spelling and a
+  string `name`, so one that is not JSON, is nested too deep, is of another type, or holds
+  one entry without them (an id that is a number or null) is the 503, logged with the
+  reader's fixed reason (issue #2256). With `INTERNAL_API_TOKEN` unset
   the guard answers the
   non-200 503 without calling inventory, whose internal route refuses an empty token
   (issue #1346). \
   Enforced in: `services/secrets/app/services/inventory_guard.py` (`find_hypervisors_referencing_secret`, `UPSTREAM_ERROR_DETAIL`, `INVENTORY_TIMEOUT_SECONDS`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`, `test_unset_internal_token_fails_closed_503_without_calling`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`); `services/secrets/tests/test_reference_check_status.py` (`test_a_non_200_is_the_503_whatever_its_body`, `test_a_200_carrying_that_body_is_read`, `test_the_admin_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`, `test_the_internal_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`)
+  Pinned by: `services/secrets/tests/test_inventory_guard.py` (`test_transport_error_fails_closed_503`, `test_upstream_error_fails_closed_503`, `test_malformed_200_fails_closed_503`, `test_unset_internal_token_fails_closed_503_without_calling`); `services/secrets/tests/test_api.py` (`test_delete_fails_closed_when_inventory_unreachable`, `test_delete_fails_closed_on_malformed_inventory_200`); `services/secrets/tests/test_reference_check_status.py` (`test_a_non_200_is_the_503_whatever_its_body`, `test_a_200_carrying_that_body_is_read`, `test_the_admin_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`, `test_the_internal_delete_keeps_the_secret_on_a_non_200_carrying_an_empty_list`); `services/secrets/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_reference_list_that_cannot_be_used_is_the_503`, `test_neither_delete_removes_a_secret_on_such_a_body`, `test_either_delete_goes_through_on_the_empty_list`)
 - **OPS-SECRET-15.** The service refuses to start unless `SECRETS_KEK` is base64 for
   exactly 32 bytes, naming the variable; the base64 is strict, so a character outside
   its alphabet refuses the start even where the rest decodes to 32 bytes, and the
@@ -3159,7 +3167,8 @@ certificate the checkout generated, the gateway reads Docker only through a GET-
 socket proxy and sends the browser security headers the owner decided on, and the
 images run the locked dependency set. The
 frontend build fails when its bundle breaks its budget, and the frontend's nginx never
-lets a browser reuse a cached `index.html` without asking.
+lets a browser reuse a cached `index.html` without asking. One more static test keeps
+every service's reads of another service's answers on one reader (OPS-GUARD-21).
 
 **Surfaces.** `docker-compose.yml`, `docker-compose.override.yml`,
 `docker-compose.ai-mock.yml`, `.github/dependabot.yml`, `docker-compose.stack.yml` with `scripts/extra_stack.sh` and the Makefile's `stack-up`
@@ -3610,6 +3619,23 @@ job, the gates' "Building frontend" step, and the frontend image build).
   seconds, which is cut. \
   Enforced in: `docker-compose.yml` (`traefik`, `readTimeout`) \
   Pinned by: `tests/unit/test_gateway_read_timeout.py` (`test_the_base_compose_file_carries_a_value_in_range`, `test_a_missing_zero_out_of_range_or_malformed_value_fails`, `test_an_honest_value_passes`); `tests/unit/test_gateway_ports_guard.py` (`test_traefik_static_flags_are_exactly_the_old_files_settings`); `tests/unit/test_gateway_security_headers.py` (`test_the_baseline_is_attached_to_the_websecure_entry_point`, `test_the_base_file_alone_carries_every_header_line`)
+- **OPS-GUARD-21.** Every JSON body a service reads from another HERD service is parsed by
+  `herd_common.upstream_body.read_json_body` (a relay's by `read_relayed_body`, which calls
+  it), so a body that cannot be used takes the read's own documented failure, never an
+  unhandled 500 (issues #1577, #2032, #2249, #2256). A source scan holds the parse part of
+  that: under the `app/` directory of every directory of `services/` with a
+  `pyproject.toml`, and in `herd_common`, it fails on any attribute named `json` (the
+  reader's own is the one exception); in reservations on every `json.loads` and
+  `json.load` too; and in every other service but ai-orchestrator on those calls when an
+  argument holds an attribute named `text` or `content`. The services come from the tree,
+  so a new one is scanned without a change to the guard. Config is left out by name: it
+  imports nothing of `herd_common`, which the guard checks, and asks no HERD service. The
+  scan does not see whether a read checks its fields or what it answers (each read's own
+  rule and tests hold that), nor the forms its module docstring lists; and it flags an
+  attribute named `json` that is no HERD service's answer, such as an OIDC provider's,
+  which no scanned service reads that way. \
+  Enforced in: `services/common/herd_common/upstream_body.py` (`read_json_body`, `read_relayed_body`) \
+  Pinned by: `tests/unit/test_upstream_json_reads.py` (`test_a_peers_json_is_read_only_through_the_shared_helper`, `test_the_scan_covers_every_service_and_leaves_out_only_config`, `test_a_service_added_to_the_tree_is_scanned`, `test_a_service_may_parse_text_that_is_no_peers_body`, `test_the_scan_finds_each_form_and_passes_the_helper_call`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).
@@ -4132,7 +4158,7 @@ config service's own CORS rule (OPS-CONFIG-21).
 | 409 | `{"error": "secret_in_use", "hypervisor_ids", "hypervisor_names"}` | deleting a secret a hypervisor references, through the admin or the internal delete | OPS-SECRET-13, OPS-SECRET-23 |
 | 409 | `This secret is managed by the integration service; it can be changed or removed only through that service` (or the `... managed by a service; ...` fallback) | the admin reveal, update, or delete of a secret a service manages | OPS-SECRET-21 |
 | 409 | `This secret is not managed by the calling service` | the internal delete of a secret that is unmanaged or managed by another service | OPS-SECRET-23 |
-| 503 | `inventory service unreachable while checking secret references`, `inventory service returned an error while checking secret references` | the delete guard cannot ask inventory, or cannot read its 200 | OPS-SECRET-14 |
+| 503 | `inventory service unreachable while checking secret references`, `inventory service returned an error while checking secret references` | the delete guard cannot ask inventory, or cannot use its 200 | OPS-SECRET-14 |
 | 409 | `Another key rotation committed first; nothing was changed. Retry.` | two rotations at once that the lock did not serialize | OPS-SECRET-18 |
 | 409 | `Stored secret data is not valid UTF-8 text; an admin must replace it with PUT /secrets/{secret_id}` | a reveal or internal reveal of a secret stored with a lone surrogate before OPS-SECRET-1 refused one | OPS-SECRET-19 |
 | 503 | `Secret key material is unavailable to this service` | a key version that is missing or does not unwrap under this process's key | OPS-SECRET-17 |
@@ -4167,8 +4193,8 @@ Startup refusals (no HTTP answer; the container exits or waits):
 | Out (execution, device check) | inventory | device and template reads (internal token, 10 s) | the device check | Fail closed: 404 or 503 (OPS-HEALTH-7) |
 | Out (execution, health read) | inventory | `GET /device-groups/visible-devices` with the caller's token (10 s) | a non-admin's single-device health read | Fail closed: 503 (OPS-HEALTH-1) |
 | Out (execution, device check) | the device's driver | `login`, then `status` and `logout` in the sandbox | the device check | Answered 200 with the failed run's status and error (OPS-HEALTH-8, OPS-HEALTH-9) |
-| Out (secrets) | acl | `GET /resources` with the caller's token (5 s); the shared grant check | which secrets a user may see or reveal | Fail closed: nothing listed, 404 or 403 (OPS-SECRET-5) |
-| Out (secrets) | inventory | `GET /hypervisors/by-secret/{id}/internal` (internal token, 5 s) | delete guard | Fail closed: 503, a malformed 200 included (OPS-SECRET-14) |
+| Out (secrets) | acl | `GET /resources` with the caller's token (5 s); the shared grant check | which secrets a user may see or reveal | Fail closed, an unusable 200 included: nothing listed, 404 or 403 (OPS-SECRET-5) |
+| Out (secrets) | inventory | `GET /hypervisors/by-secret/{id}/internal` (internal token, 5 s) | delete guard | Fail closed: 503, an unusable 200 included (OPS-SECRET-14) |
 | Out (reservations, report) | cabling | `POST /internal/forks/devices/batch` (internal token, 10 s, chunks of 500) | transit devices | Fail closed, a 200 of the wrong shape included: 503 (OPS-REPORT-8); a wrongly typed entry is skipped and logged (OPS-REPORT-7) |
 | Out (reservations, report) | inventory | `GET /devices` with the caller's token (10 s, paged by 500) | fleet section | Fail open: `fleet` null, or 503 for the fleet CSV (OPS-REPORT-11, OPS-REPORT-14) |
 | Out (reservations, report) | auth | `POST /groups/users/groups` with the caller's token (5 s) | group section | Fail open: every user `Ungrouped` (OPS-REPORT-5) |
@@ -4284,6 +4310,12 @@ bytes; with the flag set to 900 seconds, and again to 300, both were answered 20
 and POST, over both protocols, and 130 seconds under 300. No stack test exercises it,
 since no HERD route can be made to read a body for over a minute without a fault seam;
 load and browser tests do not apply to one timeout value.
+
+OPS-GUARD-21 was added for issue #2256 with its unit tests run and a bare read added to
+and removed from each service it newly scans; it is a static repository guard, so
+functional, integration, load, and browser tests do not apply to it. The reads it covers
+have their unit and functional tests beside their own rules; no stack test makes a HERD
+service answer an unusable body, since none can be made to.
 
 OPS-GUARD-15 to OPS-GUARD-17 (issue #1332) were written with their `tests/unit/` guards run
 and a production `vite build` read for the policy's sources. The stack-free browser tests
