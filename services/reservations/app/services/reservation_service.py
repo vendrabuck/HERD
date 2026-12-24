@@ -5173,6 +5173,54 @@ async def _assert_row_as_read(
     raise ReservationChangedDuringEdit()
 
 
+def _claim_for_added_devices(
+    reservation: Reservation,
+    observed_status: ReservationStatus,
+    added_ids: list[uuid.UUID],
+    new_devices: list[dict],
+    new_end: datetime | None,
+) -> tuple[WindowClaim, list[uuid.UUID]]:
+    """The hold an edit takes on the devices it adds, for `_claim_device_windows` to judge
+    (RES-PATCH-9), and which of them are exclusive. `new_devices` are inventory's records
+    of the edit's devices, `new_end` the end time it sets, if any.
+
+    Raises ValueError when the reservation holds devices now and an added exclusive one is
+    not AVAILABLE.
+    """
+    added_devices = [d for d in new_devices if str(d["id"]) in {str(a) for a in added_ids}]
+    added_exclusive = {str(d["id"]) for d in added_devices if d.get("exclusive", True)}
+
+    # Current status matters only for a row that is about to HOLD the device (issue #999,
+    # decided 2026-10-05): an ACTIVE row needs it AVAILABLE now. A PENDING row holds
+    # nothing until activation, so, exactly like a create for a future window
+    # (RES-CREATE-12), the window conflict check of the claim is the only gate.
+    if observed_status in _DEVICE_HOLDING_STATUSES:
+        bad = [
+            d["name"]
+            for d in added_devices
+            if str(d["id"]) in added_exclusive and d["status"] != "AVAILABLE"
+        ]
+        if bad:
+            raise ValueError(f"The following devices are not available: {', '.join(bad)}")
+
+    # The window [max(now, start), end) as aware UTC instants, the end the new one when
+    # this edit sets it. A naive value bound to a timestamptz is read in the process's
+    # local zone, so none is bound here.
+    check_end = to_utc_instant(new_end if new_end is not None else reservation.end_time)
+    check_start = max(datetime.now(timezone.utc), to_utc_instant(reservation.start_time))
+    claim = WindowClaim(
+        added_ids,
+        check_start,
+        check_end,
+        added_exclusive,
+        exclude_id=reservation.id,
+        instance_request_ids=_instance_request_ids(added_devices),
+        # An added device the caller's read left out was refused above.
+        answered_device_ids={str(a) for a in added_ids},
+    )
+    return claim, [d for d in added_ids if str(d) in added_exclusive]
+
+
 async def update_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -5368,51 +5416,10 @@ async def update_reservation(
 
             # Check added exclusive devices are available and have no conflicts
             if added_ids:
-                added_devices = [
-                    d for d in new_devices if str(d["id"]) in {str(a) for a in added_ids}
-                ]
-                added_exclusive = {str(d["id"]) for d in added_devices if d.get("exclusive", True)}
-
-                # Current status matters only for a row that is about to HOLD the
-                # device (issue #999, decided 2026-10-05): an ACTIVE row needs it
-                # AVAILABLE now. A PENDING row holds nothing until activation, so,
-                # exactly like a create for a future window (RES-CREATE-12), the
-                # window conflict check below is the only gate.
-                if observed_status in _DEVICE_HOLDING_STATUSES:
-                    bad = [
-                        d["name"]
-                        for d in added_devices
-                        if str(d["id"]) in added_exclusive and d["status"] != "AVAILABLE"
-                    ]
-                    if bad:
-                        raise ValueError(
-                            f"The following devices are not available: {', '.join(bad)}"
-                        )
-
-                # The window [max(now, start), end) as aware UTC instants, the end
-                # the new one when this edit sets it. A naive value bound to a
-                # timestamptz is read in the process's local zone, so none is bound
-                # here.
-                check_end = to_utc_instant(
-                    data.end_time if data.end_time is not None else reservation.end_time
+                claim, added_exclusive_uuids = _claim_for_added_devices(
+                    reservation, observed_status, added_ids, new_devices, data.end_time
                 )
-                check_start = max(
-                    datetime.now(timezone.utc), to_utc_instant(reservation.start_time)
-                )
-                claims.append(
-                    WindowClaim(
-                        added_ids,
-                        check_start,
-                        check_end,
-                        added_exclusive,
-                        exclude_id=reservation.id,
-                        instance_request_ids=_instance_request_ids(added_devices),
-                        # An added device the caller's read left out was refused above.
-                        answered_device_ids={str(a) for a in added_ids},
-                    )
-                )
-
-                added_exclusive_uuids = [d for d in added_ids if str(d) in added_exclusive]
+                claims.append(claim)
 
     if claims:
         # The extension's devices and the added ones, locked in one sorted pass, then
