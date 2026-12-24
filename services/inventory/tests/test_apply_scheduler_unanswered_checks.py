@@ -7,6 +7,9 @@ authorized" or "not active". And the applies of one device are sent in the order
 were due, whichever of them is answered first (CFG-SCHED-2;
 `test_apply_job_put_back_live_pg.py` enumerates it on PostgreSQL).
 
+A second invariant (CFG-AUTH-7): a job is fired only for a creator whose account auth says
+is active. Not active is a no; not said is not known.
+
 Every test drives the real loop (`run_scheduler_loop`) on a fake clock: the loop's sleep
 moves the clock on by the seconds it was asked to wait and ends the run after the ticks
 asked for. The peers are faked at the HTTP transport, so the scheduler's own requests and
@@ -60,6 +63,16 @@ UNANSWERED = {
 }
 
 
+def _down(_request):
+    return httpx.ConnectError("down")
+
+
+def _account(active: bool) -> httpx.Response:
+    """Auth's answer about an account: its groups, or the 404 of one that is inactive or
+    that it does not know."""
+    return _json([]) if active else _json({"detail": "User not found"}, 404)
+
+
 class Lab:
     """The fake clock, the faked peers, and the jobs' database."""
 
@@ -72,7 +85,7 @@ class Lab:
         self.requests: Counter = Counter()
         # Per peer read: a bool (the flag it answers), or a callable giving a response
         # or an exception, called with the request.
-        self.acl = self.owner = self.status = True
+        self.account = self.acl = self.owner = self.status = True
         self.execute = lambda _request: _json(
             {"id": str(uuid.uuid4()), "status": "SUCCESS"}, status=201
         )
@@ -80,6 +93,7 @@ class Lab:
         monkeypatch.setattr(settings, "internal_api_token", "test-token")
         monkeypatch.setattr(settings, "apply_scheduler_interval_seconds", INTERVAL)
         monkeypatch.setattr(settings, "apply_job_check_retry_seconds", BOUND)
+        monkeypatch.setattr(settings, "auth_service_url", "http://auth")
         monkeypatch.setattr(settings, "acl_service_url", "http://acl")
         monkeypatch.setattr(settings, "reservations_service_url", "http://reservations")
         monkeypatch.setattr(settings, "execution_service_url", "http://execution")
@@ -97,6 +111,11 @@ class Lab:
             sent_at = (self.now - START).total_seconds()
             self.sent.append((sent_at, self.job_of_version[body["config_version_id"]]))
             answer = self.execute(request)
+        elif host == "auth":
+            assert (request.method, path.rsplit("/", 1)[1]) == ("GET", "groups")
+            self.requests["account"] += 1
+            answer = self.account
+            answer = _account(answer) if isinstance(answer, bool) else answer(request)
         else:
             name, key = {
                 ("acl", "/internal/check"): ("acl", "allowed"),
@@ -190,6 +209,12 @@ async def lab(monkeypatch):
 # Each check a job depends on: the peer read that decides it, what the other reads say,
 # whether the job names a reservation, and the reasons for "no" and for "not answered".
 CHECKS = {
+    "the creator's account": (
+        "account",
+        {},
+        False,
+        (CREATOR_UNAUTHORIZED_ERROR, CREATOR_UNCHECKED_ERROR),
+    ),
     "the creator's grant": (
         "acl",
         {"owner": False},
@@ -342,6 +367,70 @@ async def test_a_yes_from_one_service_fires_the_job_while_the_other_is_out(lab, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
+@pytest.mark.parametrize("owner", [True, False, _down], ids=["owner", "no owner", "owner out"])
+@pytest.mark.parametrize("acl", [True, False, _down], ids=["grant", "no grant", "acl out"])
+async def test_an_account_that_is_not_active_has_no_authority_at_the_due_time(
+    lab, acl, owner, tied
+):
+    """Skipped at its first tick with the reason of any other no, over every answer of acl
+    and reservations."""
+    lab.account, lab.acl, lab.owner = False, acl, owner
+    job_id = await lab.job(reservation=tied)
+    await lab.ticks(1)
+    assert await lab.outcome(job_id) == ("skipped", CREATOR_UNAUTHORIZED_ERROR, START)
+    assert lab.executed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tied", [False, True], ids=["untied", "tied"])
+@pytest.mark.parametrize("owner", [True, False, _down], ids=["owner", "no owner", "owner out"])
+@pytest.mark.parametrize("acl", [True, False, _down], ids=["grant", "no grant", "acl out"])
+async def test_an_active_accounts_job_follows_its_grant_and_its_reservation(lab, acl, owner, tied):
+    """A yes from either fires it, a no from both skips it, anything else keeps it."""
+    lab.acl, lab.owner = acl, owner
+    job_id = await lab.job(reservation=tied)
+    await lab.ticks(1)
+    if True in (acl, owner):
+        expected = ("success", None, START)
+    elif (acl, owner) == (False, False):
+        expected = ("skipped", CREATOR_UNAUTHORIZED_ERROR, START)
+    else:
+        expected = ("pending", None, None)
+    assert await lab.outcome(job_id) == expected
+    assert len(lab.executed) == (expected[0] == "success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [True, False], ids=["active", "not active"])
+async def test_the_state_of_the_account_when_auth_answers_again_decides_a_kept_job(lab, active):
+    """While auth does not answer the job is kept and nobody else is asked; the state the
+    account has at the first try that is answered decides, whatever it was before."""
+    job_id, _, (refused, _) = await _waiting_job(lab, "the creator's account")
+    await lab.ticks(3)
+    assert await lab.outcome(job_id) == ("pending", None, None)
+    assert (lab.requests["acl"], lab.requests["owner"]) == (0, 0)
+    lab.account = active
+    answered_at = lab.now
+    await lab.ticks(2)
+    fired, skipped = ("success", None, answered_at), ("skipped", refused, answered_at)
+    assert await lab.outcome(job_id) == (fired if active else skipped)
+    assert len(lab.executed) == active
+
+
+@pytest.mark.asyncio
+async def test_each_creators_own_account_decides_their_job(lab):
+    """Two jobs in one tick: the account asked about is the job's creator's."""
+    present, gone = uuid.uuid4(), uuid.uuid4()
+    lab.account = lambda request: _account(str(present) in request.url.path)
+    theirs, other = await lab.job(created_by=present), await lab.job(created_by=gone)
+    await lab.ticks(1)
+    assert (await lab.outcome(theirs))[0] == "success"
+    assert await lab.outcome(other) == ("skipped", CREATOR_UNAUTHORIZED_ERROR, START)
+    assert lab.sent == [(0, theirs)]
+
+
+@pytest.mark.asyncio
 async def test_without_an_internal_token_nobody_is_asked_and_the_job_waits(lab, monkeypatch):
     monkeypatch.setattr(settings, "internal_api_token", "")
     tied, untied = await lab.job(reservation=True), await lab.job()
@@ -380,10 +469,6 @@ async def test_waiting_jobs_take_turns_and_never_hold_up_one_that_can_be_checked
         asked.clear()
         await lab.ticks(3)
         assert len(set(asked)) == 25, "three ticks did not reach every waiting job"
-
-
-def _down(_request):
-    return httpx.ConnectError("down")
 
 
 @pytest.mark.asyncio

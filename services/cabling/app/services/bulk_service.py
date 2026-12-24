@@ -62,6 +62,7 @@ from herd_common.bulk_work import run_bulk_work
 from herd_common.csv_import import read_csv_rows
 from herd_common.csv_safety import csv_safe_cell, csv_unsafe_cell
 from herd_common.rehearsal import rehearsal_session
+from herd_common.upstream_body import UpstreamBodyUnusable
 from herd_common.validation_errors import holds_lone_surrogate
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -580,18 +581,14 @@ async def import_topologies(
     # so a hidden device produces the same outcome as a nonexistent one.
     try:
         name_to_id = await resolve_device_names(sorted(all_names)) if all_names else {}
+    except UpstreamBodyUnusable as exc:
+        # A resolved id is the one value name resolution writes into a canvas
+        # (`data.device.id`), so `resolve_device_names` takes only a UUID string.
+        logger.warning("import_device_name_resolve_unusable reason=%s", exc.reason)
+        raise HTTPException(status_code=503, detail=IMPORT_RESOLVE_UNAVAILABLE_DETAIL) from None
     except Exception as exc:
         logger.warning("import_device_name_resolve_failed error=%s", type(exc).__name__)
         raise HTTPException(status_code=503, detail=IMPORT_RESOLVE_UNAVAILABLE_DETAIL) from None
-    # A resolved id is the one value name resolution writes into a canvas
-    # (`data.device.id`), and the shape check requires a string there: an answer
-    # holding anything else is refused as one that could not be used (a null one
-    # leaves its name unresolved, as an absent one does).
-    if not all(
-        device_id is None or isinstance(device_id, str) for device_id in name_to_id.values()
-    ):
-        logger.warning("import_device_name_resolve_unusable reason=device_id_not_a_string")
-        raise HTTPException(status_code=503, detail=IMPORT_RESOLVE_UNAVAILABLE_DETAIL)
 
     is_admin = actor_role in ("admin", "superadmin")
     rows_args = (records, reasons, name_to_id, visible_ids, actor_id, actor_name, is_admin)

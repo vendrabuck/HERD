@@ -21,6 +21,7 @@ reservation_id check of CFG-JOB-4 passing against the real reservations service.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import tarfile
@@ -287,6 +288,98 @@ async def test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time(
         if grant_id is not None:
             await admin_client.delete(f"/acl/grants/{grant_id}")
         await admin_client.delete(f"/auth/groups/{group_id}")
+
+
+@contextlib.asynccontextmanager
+async def _account_with_standing(admin_client, base_url, device_id: str, standing: str):
+    """An account made for the test, its own client, and its standing on the device: a
+    `manage` grant to its group, or an ACTIVE reservation it books itself, for which its
+    group is given sight of the device. Yields the client and the account's id."""
+    email = f"int-apply-{uuid.uuid4().hex[:10]}@example.com"
+    password = f"Pw-{uuid.uuid4().hex}"
+    registered = await admin_client.post(
+        "/auth/register",
+        json={"email": email, "password": password, "username": email.split("@")[0]},
+    )
+    assert registered.status_code == 201, registered.text
+    user_id = registered.json()["id"]
+    undo: list[str] = []
+
+    async def make(path: str, body: dict, resource: str) -> str:
+        resp = await admin_client.post(path, json=body)
+        assert resp.status_code == 201, resp.text
+        undo.append(f"{resource}/{resp.json()['id']}")
+        return resp.json()["id"]
+
+    async def bulk(path: str, body: dict) -> None:
+        resp = await admin_client.post(path, json=body)
+        assert resp.status_code == 200, resp.text
+
+    try:
+        name = {"name": f"int-apply-{uuid.uuid4().hex[:8]}", "description": "integration"}
+        group_id = await make("/auth/groups", name, "/auth/groups")
+        await bulk(f"/auth/groups/{group_id}/members/bulk", {"user_ids": [user_id]})
+        if standing == "grant":
+            grant = {
+                "group_id": group_id,
+                "resource_type": "device",
+                "resource_id": device_id,
+                "permission": "manage",
+            }
+            await make("/acl/grants", grant, "/acl/grants")
+        else:
+            pool = "/inventory/device-groups"
+            pool_id = await make(pool, name, pool)
+            await bulk(f"{pool}/{pool_id}/devices/bulk", {"device_ids": [device_id]})
+            await bulk(f"{pool}/{pool_id}/permissions/bulk", {"user_group_ids": [group_id]})
+        async with httpx.AsyncClient(base_url=base_url, verify=False, timeout=30.0) as client:
+            login = await client.post("/auth/login", json={"email": email, "password": password})
+            assert login.status_code == 200, login.text
+            client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+            if standing == "reservation":
+                undo.append(f"/reservations/{(await _book(client, device_id))['id']}")
+            yield client, user_id
+    finally:
+        for path in reversed(undo):
+            await admin_client.delete(path)
+        await admin_client.post(f"/auth/users/{user_id}/deactivate")
+
+
+@pytest.mark.parametrize("account", ["active", "not active"])
+@pytest.mark.parametrize("standing", ["grant", "reservation"])
+async def test_a_scheduled_apply_fires_only_for_an_active_account(
+    admin_client, base_url, frr_device, standing, account
+):
+    """CFG-AUTH-7 against the real auth, acl, and reservations services: at its due time a
+    dry run fires when auth says its creator's account is active, and is skipped with the
+    reason of a no when auth says it is not."""
+    device_id = frr_device["id"]
+    version = await admin_client.post(
+        f"/inventory/devices/{device_id}/config-versions",
+        json={"config": {"commands": COMMANDS}, "description": "int account"},
+    )
+    assert version.status_code == 201, version.text
+    async with _account_with_standing(admin_client, base_url, device_id, standing) as made:
+        client, user_id = made
+        scheduled = await client.post(
+            f"/inventory/devices/{device_id}/config-versions/{version.json()['id']}/schedule",
+            json={
+                "scheduled_for": (datetime.now(timezone.utc) + timedelta(seconds=4)).isoformat(),
+                "dry_run": True,
+            },
+        )
+        assert scheduled.status_code == 201, scheduled.text
+        if account == "not active":
+            changed = await admin_client.post(f"/auth/users/{user_id}/deactivate")
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["is_active"] is False
+
+        job = await _wait_for_terminal(admin_client, scheduled.json()["id"], budget_seconds=18)
+        expected = {
+            "active": ("success", None),
+            "not active": ("skipped", "creator no longer authorized for this device"),
+        }[account]
+        assert (job["status"], job["error"]) == expected, job
 
 
 async def test_schedule_refuses_a_reservation_that_does_not_hold_the_device(
