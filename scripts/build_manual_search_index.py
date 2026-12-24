@@ -67,10 +67,11 @@ What a record is:
   index on every real page. That comparison is the backstop for any other divergence
   between the two readers: it fails once a page uses the markup they read differently,
   not before.
-- Body text is not truncated: the whole manual indexes to about 400 KB, about 122 KB
-  gzipped, and a page loads the file only when a reader first uses the search box. The
-  guard holds the file under `SIZE_BUDGET_BYTES` (600 KB); past it, cap per-section text
-  here and say so.
+- Body text is not truncated: on 2026-12-24 the whole manual indexed to about 400 KB,
+  about 122 KB gzipped, and a page loads the file only when a reader first uses the
+  search box. The guard holds the file under `SIZE_BUDGET_BYTES`. Past it, decide again:
+  measure the search at the new size and raise the limit, or shorten what is indexed
+  (the earlier release pages first), and say which here.
 - A page's kind is `release` for the newest `release-X-Y-Z.html` (ordered by the integer
   triple, as in `tests/unit/test_manual_release_pages.py`), `earlier-release` for every
   other release page, and `page` otherwise. The search ranks earlier releases last and
