@@ -4,11 +4,12 @@ holders via the notifications consumer.
 
 The full scheduler pipeline (poll a device until it fails N times,
 then watch for the publish) requires minutes of wall-clock waiting
-against a live driver, so this test instead publishes the NATS event
+against a live driver, so most tests here instead publish the NATS event
 directly. The producer (health scheduler) is exhaustively covered by
-unit tests; this integration test validates the consumer + recipient
+unit tests; these tests validate the consumer + recipient
 resolver end-to-end against real auth, reservations, and notifications
-services.
+services. The last test goes through the real scheduler (issue #2329): it sets
+its own two rows due in Postgres instead of waiting for their interval.
 
 Assumes a running HERD stack (make up) with NATS, notifications, auth,
 reservations, and inventory services reachable through Traefik.
@@ -27,15 +28,20 @@ outbox producer always does and gives every run its own dedupe key.
 """
 
 import asyncio
+import io
 import json
+import time
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import nats
 import pytest
 
+from ._device_teardown import delete_devices_checked
 from ._nats_helpers import NATS_URL_HOST
+from .conftest import _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -233,3 +239,218 @@ async def test_event_with_no_recipients_drops_silently(admin_client, user_client
         user_client, "device.health_transition", device_id, timeout=0.5
     )
     assert matched is None
+
+
+# --- Through the real scheduler (issue #2329) ---
+
+# A Management driver whose login answers what the device's own `answers` field says, so
+# a device is broken and repaired by editing it.
+_SWITCHED_DRIVER = b"""\
+class Driver:
+    def __init__(self, context):
+        self.up = context.get("HERD_answers") == "yes"
+
+    def login(self):
+        return {"success": self.up}
+
+    def logout(self):
+        return {"success": True}
+
+    def configure(self, **kwargs):
+        return {"success": True}
+
+    def backup(self):
+        return {"success": True}
+
+    def status(self):
+        return {"reachable": True}
+"""
+
+_SWITCHED_DRIVER_METADATA = (
+    b'{"supports_dry_run": false, "version": "1.0", "vendor": "integration"}'
+)
+
+# The reservation event's trip to execution: relay tick 5 s plus the consumer's fetch
+# wait 5 s, with room for a busy stack.
+EVENT_WAIT_SECONDS = 30
+# One 30 s scheduler tick, after the tick that may be running, which awaits its polls.
+TICK_WAIT_SECONDS = 120
+# Longer than the test: no poll runs but those the test asks for.
+POLL_INTERVAL_SECONDS = 3600
+
+
+def _switched_driver_zip() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("driver.py", _SWITCHED_DRIVER)
+        zf.writestr("driver_metadata.json", _SWITCHED_DRIVER_METADATA)
+    return buf.getvalue()
+
+
+async def _wait_for_health(client, device_id: str, seconds: float, holds) -> dict:
+    """The device's health row once `holds(row)`, or as it is when the bound runs out."""
+    deadline = time.monotonic() + seconds
+    while True:
+        resp = await client.get(f"/execution/device-health/{device_id}")
+        assert resp.status_code == 200, resp.text
+        row = resp.json()
+        if holds(row) or time.monotonic() >= deadline:
+            return row
+        await asyncio.sleep(1)
+
+
+async def _poll_once(client, expected: dict[str, tuple[str, int]]) -> None:
+    """Set the devices' rows due and wait until a tick has polled each of them once and
+    left it with the (status, failed polls in a row) given."""
+    before = {}
+    for device_id in expected:
+        row = await _wait_for_health(client, device_id, 0, lambda _: True)
+        before[device_id] = row["last_polled_at"]
+    ids = ", ".join(f"'{device_id}'" for device_id in expected)
+    due = _psql(
+        "UPDATE execution.device_health_status SET next_poll_at = 'epoch' "
+        f"WHERE device_id IN ({ids})"
+    )
+    assert due.returncode == 0, due.stderr
+    assert due.stdout.strip() == f"UPDATE {len(expected)}"
+    for device_id, wanted in expected.items():
+        row = await _wait_for_health(
+            client,
+            device_id,
+            TICK_WAIT_SECONDS,
+            lambda row, was=before[device_id]: row["last_polled_at"] != was,
+        )
+        assert (row["last_status"], row["consecutive_failures"]) == wanted, row
+
+
+async def _health_notices(client, device_id: str) -> list[str]:
+    """The `transition_kind` of every health notification the caller has for the device."""
+    kinds, offset = [], 0
+    while True:
+        resp = await client.get(
+            "/notifications/notifications", params={"limit": 50, "offset": offset}
+        )
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["items"]
+        kinds += [
+            item["data"]["transition_kind"]
+            for item in items
+            if item["event_type"] == "device.health_transition"
+            and (item.get("data") or {}).get("device_id") == device_id
+        ]
+        if len(items) < 50:
+            return kinds
+        offset += 50
+
+
+@pytest.mark.timeout(EVENT_WAIT_SECONDS + 5 * TICK_WAIT_SECONDS + 120)
+async def test_a_device_that_fails_once_and_recovers_sends_no_notification(admin_client):
+    """Two devices are polled by the real scheduler. One fails once and is repaired; the
+    other fails three times (`HEALTH_POLL_MAX_CONSECUTIVE_FAILURES`, 3 by default) and is
+    repaired. The admin is told that the second went bad and recovered, and nothing of
+    the first.
+
+    The absence is read after it is proven (issue #1147): the second device's recovery is
+    staged two polls after the first device's, and the relay and the consumer keep the
+    order, so once it has arrived nothing of the first is still on its way.
+
+    A booking inserts the two health rows, due at once, and the next tick's poll is each
+    device's first failure. The booking is released then, so the devices are free to edit
+    and to delete.
+    """
+    suffix = uuid.uuid4().hex[:8]
+    driver_id = template_id = None
+    devices: list[str] = []
+    try:
+        resp = await admin_client.post(
+            "/inventory/drivers",
+            files={"file": ("driver.zip", _switched_driver_zip(), "application/zip")},
+            data={
+                "name": f"int-recovery-driver-{suffix}",
+                "connection_type": "Management",
+                "description": "health recovery notice",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        driver_id = resp.json()["id"]
+        field = {"key": "answers", "label": "Answers", "type": "string", "required": True}
+        resp = await admin_client.post(
+            "/inventory/templates",
+            json={
+                "name": f"int-recovery-tmpl-{suffix}",
+                "template_type": "device",
+                "driver_id": driver_id,
+                "vendor": "IntegrationVendor",
+                "model": "IntegrationModel",
+                "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+                "sections": [{"name": "Test", "fields": [field]}],
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        template_id = resp.json()["id"]
+        for name in ("once", "outage"):
+            resp = await admin_client.post(
+                "/inventory/devices",
+                json={
+                    "name": f"int-recovery-{name}-{suffix}",
+                    "template_id": template_id,
+                    "topology_type": "PHYSICAL",
+                    "field_data": {"answers": "no"},
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            devices.append(resp.json()["id"])
+        once, outage = devices
+
+        async def _repair(device_id: str) -> None:
+            put = await admin_client.put(
+                f"/inventory/devices/{device_id}", json={"field_data": {"answers": "yes"}}
+            )
+            assert put.status_code == 200, put.text
+
+        now = datetime.now(timezone.utc)
+        booking = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": devices,
+                "purpose": f"health recovery notice {suffix}",
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert booking.status_code == 201, booking.text
+        try:
+            # The rows are due when the booking inserts them, so the next tick polls both.
+            for device_id in devices:
+                row = await _wait_for_health(
+                    admin_client,
+                    device_id,
+                    EVENT_WAIT_SECONDS + TICK_WAIT_SECONDS,
+                    lambda row: row["last_polled_at"],
+                )
+                assert (row["last_status"], row["consecutive_failures"]) == ("UNREACHABLE", 1), row
+        finally:
+            release = await admin_client.put(f"/reservations/{booking.json()['id']}/release")
+            assert release.status_code == 200, release.text
+
+        await _repair(once)
+        await _poll_once(admin_client, {once: ("HEALTHY", 0), outage: ("UNREACHABLE", 2)})
+        await _poll_once(admin_client, {outage: ("UNREACHABLE", 3)})
+        await _repair(outage)
+        await _poll_once(admin_client, {outage: ("HEALTHY", 0)})
+
+        deadline = time.monotonic() + 30
+        while "recovery" not in await _health_notices(admin_client, outage):
+            assert time.monotonic() < deadline, "the outage's recovery never arrived"
+            await asyncio.sleep(0.5)
+        assert sorted(await _health_notices(admin_client, outage)) == ["bad_news", "recovery"]
+        assert await _health_notices(admin_client, once) == []
+    finally:
+        # The rest of the cleanup runs even when the checked delete raises.
+        try:
+            await delete_devices_checked(admin_client, devices)
+        finally:
+            if template_id:
+                await admin_client.delete(f"/inventory/templates/{template_id}")
+            if driver_id:
+                await admin_client.delete(f"/inventory/drivers/{driver_id}")

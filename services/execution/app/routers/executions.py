@@ -31,8 +31,10 @@ from app.schemas.execution import (
     DeviceCheckRequest,
     DeviceCheckResponse,
     ExecutionRunResponse,
+    InternalExecuteRequest,
     ManualExecuteRequest,
     PaginatedExecutionRunResponse,
+    RunOutcomeResponse,
 )
 from app.services import device_names, device_visibility
 from app.services.driver_loader import (
@@ -348,6 +350,19 @@ async def get_run(
     return run
 
 
+@router.get("/runs/{run_id}/internal", response_model=RunOutcomeResponse)
+async def get_run_outcome_internal(
+    run_id: uuid.UUID,
+    _: None = Depends(_require_internal_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """How a run ended, for the service that chose its id (issue #2296, CFG-RUN-12)."""
+    run = await get_execution_run(db, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=RUN_NOT_FOUND_DETAIL)
+    return run
+
+
 @router.get("/runs/{run_id}/commands", response_model=list[CommandLogEntry])
 async def list_run_commands(
     run_id: uuid.UUID,
@@ -551,7 +566,7 @@ async def manual_execute(
 # `method_kwargs`, admitted through a large-JSON route (issues #1466, #1484).
 @extends_body_limit(lambda: LARGE_JSON_BODY_BYTES + FORWARD_ENVELOPE_BYTES)
 async def internal_execute(
-    body: ManualExecuteRequest,
+    body: InternalExecuteRequest,
     _: None = Depends(_require_internal_token),
     db: AsyncSession = Depends(get_db),
 ):
@@ -586,6 +601,8 @@ async def internal_execute(
         dry_run=body.dry_run,
         config_version_id=body.config_version_id,
         initiator=RunInitiator.SCHEDULED_APPLY,
+        run_id=body.run_id,
+        start_by=body.start_by,
     )
 
 
